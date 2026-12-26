@@ -15933,6 +15933,50 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
 124. **What is told to others.** Publication (10.23): the module rows of a unit are written from the tables of its exported modules; until its writer has them, a unit with a module is
     checked and compared and not published. R5b-6: 126 and 129 meet the frames here. R5c: a row's `resolved` may be a member of a module of the unit; the import list follows `read_units`, where an alias that nobody reads through is `READ` too, as in OCaml.
 
+**`@warning`, `@warnerror`, `@ppwarning`** (decisions 240 to 246). OCaml's answers, from programs run through the compiler with no attribute, with the
+warning off, with it an error, with a message, and with a payload that is no list; 244 and which of two sets 39 needs are read (typecore.ml:4998-5117), and agree with the programs.
+
+*Where one may stand and what it covers.* "47" is how often a payload that is no list is reported up to the end of type checking; translation reports it once
+more for a binding, for an expression and for a module expression.
+
+| Place | covers | 47 | does not cover |
+|---|---|---:|---|
+| floating `@@` in a structure or a signature | the items after it, to the end of that structure, modules in them too | 1, and 1 by the frontend when only `@@` stand before it | items before it, what is outside |
+| a binding of a `let` | its pattern, its variables, its body, the check of its pattern | 5, or 4 for one after the binding at which `List.exists` stops (244) | the other bindings; 39 is asked of the first, and must be on outside too |
+| a pattern of a parameter or a case | the pattern and the variables of it (26, 27) | 2 | 8 of the function, 11 and 57 of the case |
+| a pattern of a `let`, or in another pattern | types and labels in it (3, 9, 41, 52) | 1 | its variables: `let @warning("-26") a` still warns |
+| an expression, an argument, a default, a field, a case's body | all of it, with the matches in it (4, 8, 11) | 1 | what is around it, an open used in it (44 and 45 are its own, 33 is the open's) |
+| an expression item | the expression and 109 | 1 | |
+| an annotation, an argument of an arrow, a tag, a field of an object | the type in it | 1 | |
+| a declaration, a constructor, a label | the types in it | 1 | **34, 37, 30 of itself** |
+| an exception | the types in it | 1 | **38 of itself** |
+| an `external` | its type, its use as FFI, 32 of itself | 1 | |
+| `module M`, and the expression after `=` | what is in it | 1 each | **60 of itself** |
+| an `open` item | its path (3), 33 | 1 | 44 and 45, which have the set of the use |
+| `module M = ..` or `open M` in a block | nothing: the parser drops the attribute | 0 | |
+| a type parameter | a syntax error | | |
+
+*How lists are read.* `parse_opt` is the one reader. `""`, `"+3x"`, `"-1..2"`, `"-3..999"` and a letter alone are lists; `"3"`, `"+"`, `"-3+"`, `"- 3"`, `"-3 "`,
+`"-3.."`, `"-5..3"` are 47 and change nothing. `@warnerror("+3")` does not turn 3 on, `@warning("@3")` does both. Of the attributes of one node the last written is done first, so
+`@warning("-3") @warning("+3")` leaves 3 off, and 47 or 22 of one is under the set the later ones made. `-w` and `-warn-error` are the set the unit starts with.
+
+240. **The set is lexical state, given back by the construct that opened it.** `Walker::open_warnings(attributes, messages)` reads the attributes from the last to the first and answers the set
+    before; `close_warnings` puts it back. Without an attribute it is one test. An `Err` needs no repair: the unit starts again from its own set.
+241. **Whoever gives a set back knows it from the tree or from a frame, not from a flag at each node.** An expression, a pattern or an annotation with one of the three has a frame of its own
+    below its own, `Warnings`, which holds the set before and hands the answer on unchanged; a node without has none and asks nothing on the way out. The frame is no expression: what looks at the
+    frame above must not find it.
+242. **A binding opens its scope anew each time OCaml does**: for the pattern, in `List.exists`, where its variables are armed, for the body, for 39 (the first binding) and for the check. Only the
+    body and the pattern say 22 (`~ppwarning:false` elsewhere). An item gives back the set its structure has now; the end of a structure gives back that of its entry.
+243. **What is raised at the end has the set it was armed in** (116), and the table above says where that is: a type, a constructor, an exception and a module are armed after their scope is closed, an
+    `external`, an `open` and the variables of a binding inside it. A pattern of a parameter or of a case opens its scope a second time for its variables.
+244. **`List.exists` stops at the first binding for which one of 32 (in an expression 26), 27, or 39 of a recursive group is on.** The bindings after it are not asked, and so report 47 once
+    less. When none is on nothing is armed.
+245. **The check of a match types its cases again without their attributes** (118): the cases it makes have none, and what it reports has the set of the match.
+246. **A node typed twice reports twice.** The annotation of `let f: type a. ..` is; that of `'a. ..` is not. A second attempt of a speculation starts from the set of the first.
+
+*Not covered by a run*: signatures with an interface, `module rec`, functors and `include`, which decline for another reason. A derived item next to one of the three stays declined until the generator of
+derived codecs has a node a place.
+
 **The order that decides a message.** Names of the item; the path or the body; for a path its opens, marks and deprecations, module by module; the binding; at the end 111, then 122. For a `let` with attributes: each pattern under its own, each body under its own.
 
 | Rule | Line | Accepted | Refused, or warned |
