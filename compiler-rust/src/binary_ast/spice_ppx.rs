@@ -5596,8 +5596,7 @@ fn classify_group(
     scope: super::derive::Scope<'_>,
 ) -> super::derive::Classification {
     use super::derive::Classification;
-    let deriving = settings.iter().filter(|settings| settings.is_some()).count();
-    let shares_names = deriving > 1 && plan::group_shares_names(decls, arena);
+    let shares_names = decls.len() > 1 && plan::group_shares_names(decls, arena);
     let mut group = Classification::Plan;
     let mut bindings = 0;
     for (decl, settings) in decls.iter().zip(settings) {
