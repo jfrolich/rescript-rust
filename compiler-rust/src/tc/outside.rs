@@ -65,7 +65,7 @@ pub trait Outside {
     /// `PackageRow::longidents` ranges over (`SignaturePools::indices` for
     /// the rows of a segment): `row.longidents.start + i` for the `i`-th
     /// name. The kernel never reads that pool. O(components).
-    fn compare_names(&mut self, left: u32, right: u32) -> Ordering;
+    fn compare_names(&mut self, c: &mut Checker, left: u32, right: u32) -> Ordering;
     /// The answer of module type `path` (a `PackageRow::path`) for the
     /// type name `name`, as [`Completion`]; an instance is made in `c` at
     /// `level`. Asked once per name one package lists and the other
@@ -83,7 +83,7 @@ pub trait Outside {
     /// module type paths are one after `normalize_package_path`.
     /// Subtyping asks it apart from the test below (ctype.ml:4084).
     /// (R3j)
-    fn same_path(&mut self, left: u32, right: u32) -> bool;
+    fn same_path(&mut self, c: &mut Checker, left: u32, right: u32) -> bool;
     /// `!package_subtype env p1 nl1 tl1 p2 nl2 tl2`
     /// (compiler/ml/ctype.ml:4092; typemod.ml:1224-1238): whether the
     /// module type of the left package is included in the right one's,
@@ -125,7 +125,7 @@ impl Outside for Declines {
         Err(c.decline(Declined::PackageType))
     }
 
-    fn compare_names(&mut self, _: u32, _: u32) -> Ordering {
+    fn compare_names(&mut self, _: &mut Checker, _: u32, _: u32) -> Ordering {
         unreachable!("`packages` refused the pair")
     }
 
@@ -137,7 +137,7 @@ impl Outside for Declines {
         unreachable!("`packages` refused the pair")
     }
 
-    fn same_path(&mut self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: &mut Checker, _: u32, _: u32) -> bool {
         unreachable!("`packages` refused the pair")
     }
 
@@ -165,7 +165,7 @@ impl Outside for NoOutside {
         panic!("NoOutside::packages")
     }
 
-    fn compare_names(&mut self, _: u32, _: u32) -> Ordering {
+    fn compare_names(&mut self, _: &mut Checker, _: u32, _: u32) -> Ordering {
         panic!("NoOutside::compare_names")
     }
 
@@ -177,7 +177,7 @@ impl Outside for NoOutside {
         panic!("NoOutside::compatible")
     }
 
-    fn same_path(&mut self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: &mut Checker, _: u32, _: u32) -> bool {
         panic!("NoOutside::same_path")
     }
 

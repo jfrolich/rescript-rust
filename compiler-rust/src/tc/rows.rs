@@ -4320,7 +4320,7 @@ impl Checker {
             } else if j == n2 {
                 Ordering::Less
             } else {
-                outside.compare_names(name1, name2)
+                outside.compare_names(self, name1, name2)
             };
             let [l, r] = match order {
                 Ordering::Equal => [

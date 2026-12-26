@@ -2889,7 +2889,7 @@ impl Checker {
             } else if j == n2 {
                 Ordering::Less
             } else {
-                outside.compare_names(name1, name2)
+                outside.compare_names(self, name1, name2)
             };
             let mut pair = None;
             match order {
@@ -2913,7 +2913,7 @@ impl Checker {
                 self.subtyping.push(SubFrame { left, right, link, kind: SubKind::Constrain, dirty: false });
             }
         }
-        if ok && row1.path != row2.path && !outside.same_path(row1.path, row2.path) {
+        if ok && row1.path != row2.path && !outside.same_path(self, row1.path, row2.path) {
             let token = self.g.speculate();
             let trace = self.trace.len();
             for at in base..self.subtyping.len() {

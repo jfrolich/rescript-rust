@@ -2260,7 +2260,7 @@ impl Outside for FreshNames {
         Err(Clash)
     }
 
-    fn compare_names(&mut self, _: u32, _: u32) -> std::cmp::Ordering {
+    fn compare_names(&mut self, _: &mut Checker, _: u32, _: u32) -> std::cmp::Ordering {
         unreachable!("no answer about packages")
     }
 
@@ -2272,7 +2272,7 @@ impl Outside for FreshNames {
         unreachable!("no answer about packages")
     }
 
-    fn same_path(&mut self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: &mut Checker, _: u32, _: u32) -> bool {
         unreachable!("no answer about packages")
     }
 

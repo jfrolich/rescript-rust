@@ -4069,7 +4069,7 @@ impl Outside for Supplier {
     fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
         Ok(())
     }
-    fn compare_names(&mut self, left: u32, right: u32) -> std::cmp::Ordering {
+    fn compare_names(&mut self, _: &mut Checker, left: u32, right: u32) -> std::cmp::Ordering {
         self.names[left as usize].cmp(self.names[right as usize])
     }
     fn complete(&mut self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion {
@@ -4096,7 +4096,7 @@ impl Outside for Supplier {
             .push((path(c, left), "compatible", path(c, right)));
         self.compatible
     }
-    fn same_path(&mut self, left: u32, right: u32) -> bool {
+    fn same_path(&mut self, _: &mut Checker, left: u32, right: u32) -> bool {
         self.calls.borrow_mut().push((left, "same_path", right));
         false
     }
@@ -4423,7 +4423,7 @@ impl Outside for Fresh {
     fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
         Err(Clash)
     }
-    fn compare_names(&mut self, _: u32, _: u32) -> std::cmp::Ordering {
+    fn compare_names(&mut self, _: &mut Checker, _: u32, _: u32) -> std::cmp::Ordering {
         panic!("no packages")
     }
     fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
@@ -4432,7 +4432,7 @@ impl Outside for Fresh {
     fn compatible(&mut self, _: &mut Checker, _: Node, _: Node) -> bool {
         panic!("no packages")
     }
-    fn same_path(&mut self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: &mut Checker, _: u32, _: u32) -> bool {
         panic!("no packages")
     }
     fn subtype(&mut self, _: &mut Checker, _: Node, _: Node) -> bool {
@@ -9555,7 +9555,7 @@ impl Outside for Relating {
     fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
         Ok(())
     }
-    fn compare_names(&mut self, left: u32, right: u32) -> std::cmp::Ordering {
+    fn compare_names(&mut self, _: &mut Checker, left: u32, right: u32) -> std::cmp::Ordering {
         left.cmp(&right)
     }
     fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
@@ -9564,7 +9564,7 @@ impl Outside for Relating {
     fn compatible(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {
         self.run(c)
     }
-    fn same_path(&mut self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: &mut Checker, _: u32, _: u32) -> bool {
         false
     }
     fn subtype(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {
@@ -9989,7 +9989,7 @@ impl Outside for Nesting {
     fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
         Ok(())
     }
-    fn compare_names(&mut self, left: u32, right: u32) -> std::cmp::Ordering {
+    fn compare_names(&mut self, _: &mut Checker, left: u32, right: u32) -> std::cmp::Ordering {
         left.cmp(&right)
     }
     fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
@@ -9998,7 +9998,7 @@ impl Outside for Nesting {
     fn compatible(&mut self, c: &mut Checker, left: Node, right: Node) -> bool {
         self.check(c, left, right)
     }
-    fn same_path(&mut self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: &mut Checker, _: u32, _: u32) -> bool {
         false
     }
     fn subtype(&mut self, c: &mut Checker, left: Node, right: Node) -> bool {
@@ -10138,7 +10138,7 @@ impl Outside for Checks {
     fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
         Ok(())
     }
-    fn compare_names(&mut self, left: u32, right: u32) -> std::cmp::Ordering {
+    fn compare_names(&mut self, _: &mut Checker, left: u32, right: u32) -> std::cmp::Ordering {
         left.cmp(&right)
     }
     fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
@@ -10147,7 +10147,7 @@ impl Outside for Checks {
     fn compatible(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {
         self.check(c)
     }
-    fn same_path(&mut self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: &mut Checker, _: u32, _: u32) -> bool {
         false
     }
     fn subtype(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {

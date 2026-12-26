@@ -7036,6 +7036,10 @@ programs were put to a `bsc` built from this tree with `dune build`
 (`_build/default/compiler/bsc/rescript_compiler_main.exe -nostdlib
 -nopervasives -bs-no-builtin-ppx -color never`).
 
+(Decision 129, and every mention of `Checker::packages` and `Checker::locals` in this
+chapter and the next, is of the form before 10.28, decision 299: who answers is an
+argument now, `tc/outside.rs`.)
+
 129. **The supplier of package declarations is shared, not taken
      out** (item 3 of the eleventh turn's list). OCaml's
      `!package_subtype` is one global reference (2115); every
@@ -17289,7 +17293,7 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
 299. **Packages.** `module(S with type t = int)` is the kernel's `Package` node: a module type, its names in the order of `Longident.cmp`, its types. The annotation checks the constraints as a `with` would (typetexp.ml:572).
     - *Every constraint is applied or reported*, never left out. At an `unpack` OCaml reads the module types on the way to the constrained type outside of the package's signature (`package_constraints`, typemod.ml:1181), so with
       `module type P = {module N: {module type R = B.S; module Q: R}}` the `unpack` of `module(P with type N.Q.t = int)` is refused, "This module type is not a signature"; with `module Q: B.S` it is accepted. Today's checker accepts the first and drops the constraint. Both go into the oracle with OCaml's verdict.
-    - *The seam* is `PackageDecls`, whose methods have the checker and nothing else. So a module type that a package names is read WHOLE when the node is made, by an annotation or from another unit: the kernel can neither look a name up nor decline. Once a module type.
+    - *The seam* is `Outside` (below), whose methods are handed the checker. A module type that a package names is read WHOLE when the node is made, by an annotation or from another unit: a relation looks no name up. Once a module type.
       This holds for both sides of a pair: the kernel makes no package node itself, it copies them.
     - *How the kernel reaches `included`* (it replaces the handle of 8.6's decision 129): what a relation asks of the declarations is an ARGUMENT, `out: &mut dyn Outside`: the questions about packages, and R6c's `compare` and `fresh_abstract` (10.29, 363).
       One implementer holds the scopes, declarations, annotations, schemes and units, and can be made from `decl.rs` too; the checker is handed to it. `NoOutside`, for tests, panics with the name of the method. `Checker::packages` and `Checker::locals` go.
@@ -17316,7 +17320,7 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
       and sets `Checker::declined`; it is what an expansion asks, and until R6d and slice 3b also what the walk asks. The walk asks in one place, `Walker::unify`, an annotation and `decl.rs` in one, `Annot::unify` (with `unify_var` and `equal`), an inclusion in `Tables::equal`;
       the others name `Declines` themselves: `close_stubs`, `Publisher::variant`, `Includes::compare`, a coercion, and the tag shortcuts of a pattern. An `Annot` has no `Decls`: who fills in packages for annotations has to give it those of the module types.
       Until a package can be written, the two tests above are one each: an expansion with two packages in the kernel (`an_expansion_with_two_packages_declines_the_unit`), and the word before a walk or a publication (`a_question_without_an_answer_declines_the_unit`).
-
+      No test shows that the word stays out of `Mode::Explain` and `unexplained_failure`, by decision: outside of tests nothing reads that field or runs a unit again in that mode. Whoever first explains a failure in the new checker owes it.
 
       | Who catches a clash | What he does with it | With a decline |
       |---|---|---|
