@@ -88,8 +88,7 @@ use crate::types::type_expr::{
     RowFieldRef, TypeArg, TypeArgLabel, TypeArgList, TypeDesc, TypeExprRef, TypeRefList,
 };
 use crate::types::variant_runtime::{
-    Block, Configuration, ConstructorCase, ConstructorReference, Layout, LayoutRef, LiteralTag, Tag,
-    TaggedBlock,
+    Block, Configuration, ConstructorCase, ConstructorReference, Layout, LayoutRef, Tag, TaggedBlock,
 };
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
@@ -643,20 +642,7 @@ impl<'s> Rebuild<'s> {
     fn tag(&mut self, name: u32, literal: u32) -> Tag {
         Tag {
             name: self.name(name),
-            literal: self.literal(literal),
-        }
-    }
-
-    /// O(1) plus a string copy.
-    fn literal(&self, row: u32) -> LiteralTag {
-        match self.pools.literals[row as usize] {
-            LiteralRow::String(text) => LiteralTag::String(self.text(text).to_owned()),
-            LiteralRow::Int(value) => LiteralTag::Int(value),
-            LiteralRow::Float(text) => LiteralTag::Float(self.text(text).to_owned()),
-            LiteralRow::BigInt(text) => LiteralTag::BigInt(self.text(text).to_owned()),
-            LiteralRow::Bool(value) => LiteralTag::Bool(value),
-            LiteralRow::Null => LiteralTag::Null,
-            LiteralRow::Undefined => LiteralTag::Undefined,
+            literal: self.seg.literal(literal),
         }
     }
 
@@ -1459,7 +1445,7 @@ impl<'s> Rebuild<'s> {
         ConstructorDeclaration {
             cd_id: self.ident(constructor.ident),
             cd_runtime_tag: (constructor.runtime_tag != NONE)
-                .then(|| self.literal(constructor.runtime_tag)),
+                .then(|| self.seg.literal(constructor.runtime_tag)),
             cd_args: self.constructor_arguments(constructor.arguments),
             cd_res: self.opt_root(constructor.result),
             cd_loc: self.loc(constructor.loc),
@@ -1601,13 +1587,13 @@ impl<'s> Rebuild<'s> {
 
 /// The externals of a segment, each read alone: its strings are read where they stand.
 #[derive(Clone, Copy)]
-pub(super) struct Externals<'s> {
+pub(crate) struct Externals<'s> {
     seg: &'s Segment,
     pools: &'s SignaturePools,
 }
 
 impl<'s> Externals<'s> {
-    pub(super) fn new(seg: &'s Segment) -> Externals<'s> {
+    pub(crate) fn new(seg: &'s Segment) -> Externals<'s> {
         Externals {
             seg,
             pools: &seg.signature,
@@ -1641,7 +1627,7 @@ impl<'s> Externals<'s> {
     }
 
     /// O(the primitive's FFI description).
-    pub(super) fn primitive(&self, row: u32) -> PrimitiveDescription {
+    pub(crate) fn primitive(&self, row: u32) -> PrimitiveDescription {
         let primitive = self.pools.primitives[row as usize];
         let prim_kind = match primitive.kind {
             PrimitiveKindRow::Intrinsic => PrimKind::KindIntrinsic,
@@ -1859,7 +1845,7 @@ mod tests {
     use crate::tc::steps;
     use crate::types::shared_store::SharedTypePool;
     use crate::types::variant_runtime::{
-        BlockType, ClassBlocks, ClassName, Instance, ShapeAllocation, ValueShape,
+        BlockType, ClassBlocks, ClassName, Instance, LiteralTag, ShapeAllocation, ValueShape,
     };
 
     const N: u32 = 10_000;
@@ -3363,7 +3349,7 @@ mod tests {
             LiteralTag::Undefined,
         ];
         for (row, expected) in literals.iter().zip(expected_literals) {
-            assert_eq!(rebuild.literal(*row), expected);
+            assert_eq!(rebuild.seg.literal(*row), expected);
         }
         let class = BlockType::Instance(Instance::Class {
             name: ClassName::global("text"),
