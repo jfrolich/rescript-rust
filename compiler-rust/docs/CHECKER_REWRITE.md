@@ -15592,10 +15592,13 @@ and those that stay above it. The tree costs each case's own parts once.
   shared heads before it, and a last `_`. *Still quadratic*: cases that stay at a
   split, `(_, 1), (A, 2), (_, 3)`, or-patterns of the first head,
   `A | B`, `C | D`, and ranges. One case with a head among the wildcards is
-  enough: the cases that stay are not split at a later part. *Cubic*: wildcards on both sides,
-  `(A, _)`, `(_, B)`, `(C, _)`: each case is compatible with half of those before it, and
-  `minimal_before` asks those for the ones that cover each other, again for every case
-  (`get_mins` in `check_unused`, 2425). OCaml grows the same way in all of them.
+  enough: the cases that stay are not split at a later part. So are wildcards on both sides,
+  `(A, _)`, `(_, B)`, `(C, _)`: each case is compatible with half of those before it.
+  OCaml grows the same way in all of them, and with the cube in the last: `check_unused`
+  (2425) looks for the ones that cover each other among those, for every case again.
+  `minimal_before` marks a covered case once. What covers it matches all it does, so it is
+  compatible with a later case whenever the covered one is. `minimal_before_each` is
+  OCaml's way, for the tests.
 - *Three products beside it*: a guarded `_` asks every case before it that counts;
   a literal under an untagged payload looks through the constructors of the types around it
   (`Exhaust::shadowing`); and `Grouping::Covered`, the variables of one guarded case, looks

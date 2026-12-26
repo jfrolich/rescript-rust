@@ -263,6 +263,8 @@ struct Classes {
     of: Vec<u32>,
     /// The patterns others are compared with, in their order.
     counting: Vec<u32>,
+    /// By pattern: another that counts covers it (`Matrix::minimal_before`).
+    covered: Vec<bool>,
 }
 
 /// What [`Matrix::compare_sides`] visits: a side, or an or-pattern (its row of
@@ -2673,6 +2675,8 @@ impl Matrix {
         self.classes.order.clear();
         self.classes.of.clear();
         self.classes.of.resize(cases.len(), NONE);
+        self.classes.covered.clear();
+        self.classes.covered.resize(cases.len(), false);
         self.classes.counting.clear();
         self.classes
             .counting
@@ -3027,11 +3031,17 @@ impl Matrix {
     }
 
     /// The same of the cases before `case` that are compatible with it, the
-    /// last first (`check_unused`, 2425).
+    /// last first (`check_unused`, 2425). Asked of every case in order.
+    ///
+    /// OCaml looks among those for the ones that cover each other, for every case
+    /// again. Here a case that another before it, or a later one before `case`,
+    /// covers is marked once, in `Classes::covered`: what covers it matches all it
+    /// does, so it is compatible with `case` whenever that one is, and would go each
+    /// time. Of equal cases the first stays.
     ///
     /// A step for each case before it that counts or for each candidate,
-    /// whichever are fewer, and those of [`Matrix::relate`] and
-    /// [`Matrix::minimize`].
+    /// whichever are fewer, and those of [`Matrix::relate`]: one question a case not
+    /// covered, and at most two more for a compatible one.
     pub fn minimal_before(
         &mut self,
         types: &mut impl Types,
@@ -3039,6 +3049,56 @@ impl Matrix {
         case: usize,
         out: &mut Vec<u32>,
     ) {
+        self.gather_before(case);
+        let mut set = std::mem::take(&mut self.set);
+        set.retain(|&other| {
+            #[cfg(test)]
+            steps::tick();
+            !self.classes.covered[other as usize]
+                && self.relate(
+                    types,
+                    Relation::Compatible,
+                    cases[case],
+                    cases[other as usize],
+                )
+        });
+        set.sort_unstable_by_key(|&other| std::cmp::Reverse(other));
+        out.extend(set.iter().map(|&other| cases[other as usize]));
+        if self.classes.counting.binary_search(&(case as u32)).is_ok() {
+            self.mark_covered(types, cases, case, &set);
+        }
+        self.set = set;
+    }
+
+    /// `case` counts for those after it: mark it when one of `before`, those
+    /// before it that are compatible with it, covers it, else those of them it covers.
+    /// A step for each, and those of [`Matrix::relate`], at most twice.
+    fn mark_covered(
+        &mut self,
+        types: &mut impl Types,
+        cases: &[u32],
+        case: usize,
+        before: &[u32],
+    ) {
+        for &other in before {
+            #[cfg(test)]
+            steps::tick();
+            if self.relate(types, Relation::Covers, cases[other as usize], cases[case]) {
+                self.classes.covered[case] = true;
+                return;
+            }
+        }
+        for &other in before {
+            #[cfg(test)]
+            steps::tick();
+            if self.relate(types, Relation::Covers, cases[case], cases[other as usize]) {
+                self.classes.covered[other as usize] = true;
+            }
+        }
+    }
+
+    /// The cases before `case` that count and can be compatible with it, into `set`.
+    fn gather_before(&mut self, case: usize) {
         self.set.clear();
         let counting = &self.classes.counting;
         let before = counting.partition_point(|&other| (other as usize) < case);
@@ -3058,6 +3118,18 @@ impl Matrix {
                 self.set.push(other);
             }
         }
+    }
+
+    /// What [`Matrix::minimal_before`] answers, as OCaml finds it: the covered ones are
+    /// looked for among the compatible ones of each case.
+    #[cfg(test)]
+    pub fn minimal_before_each(
+        &mut self,
+        types: &mut impl Types,
+        cases: &[u32],
+        case: usize,
+    ) -> Vec<u32> {
+        self.gather_before(case);
         let mut set = std::mem::take(&mut self.set);
         set.retain(|&other| {
             #[cfg(test)]
@@ -3072,7 +3144,7 @@ impl Matrix {
         set.sort_unstable_by_key(|&other| std::cmp::Reverse(other));
         self.set = set;
         self.minimize(types, cases);
-        out.extend(self.set.iter().map(|&case| cases[case as usize]));
+        self.set.iter().map(|&case| cases[case as usize]).collect()
     }
 
     /// `every_satisfiables` of a case against `rows`: nothing when it is of

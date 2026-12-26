@@ -228,6 +228,8 @@ fn answers_are_those_of_all_values() {
         for q in 0..n {
             let mut rows = vec![];
             m.minimal_before(&mut T, &cases, q, &mut rows);
+            let each = m.minimal_before_each(&mut T, &cases, q);
+            assert_eq!(rows, each, "round {round} case {q}: mins before, type {t}");
             let before = (0..q).filter(|&i| !guard[i]).fold(0, |s, i| s | sets[i]);
             let used = sets[q] & !before != 0;
             let mut v = vec![];
@@ -428,6 +430,32 @@ fn no_case_is_compared_with_a_guarded_one() {
         },
         |size, case| 0 < case && case < size / 2,
     );
+}
+
+/// `(A, _), (_, A), (B, _), (_, B), ..`: every case is compatible with half of those
+/// before it, so the pairs are the cost; which of them cover each other is asked once a
+/// pair and not again for each case after them. Wrong body: `minimal_before_each`.
+#[test]
+fn wildcards_on_both_sides_cost_their_pairs() {
+    let steps_at = |size| {
+        steps_of(
+            size,
+            |m, size| {
+                (0..size)
+                    .map(|at| {
+                        let head = constructor(m, at / 2, &[]);
+                        let parts = if at % 2 == 0 { [head, ANY] } else { [ANY, head] };
+                        node(m, Kind::Tuple, 2, NONE, &parts)
+                    })
+                    .collect()
+            },
+            |_, _| false,
+        )
+    };
+    let (small, large) = (steps_at(100), steps_at(1_000));
+    println!("wildcards on both sides: {small} and {large}");
+    assert!(large <= 110 * small, "{small} and {large}");
+    assert!(small <= 40 * 100 * 100, "{small}");
 }
 
 #[test]
