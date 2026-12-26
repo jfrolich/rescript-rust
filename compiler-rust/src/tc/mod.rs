@@ -67,6 +67,12 @@ pub enum Declined {
     ObjectType,
     PolyVariantType,
     PolyType,
+    /// `module(S)` in a type. (R6d)
+    ///
+    /// Stays until `Checker::lower_scoped_loop` refuses a package whose module type
+    /// is bound above the level (compiler/ml/ctype.ml:609-614; CHECKER_REWRITE.md
+    /// 10.28, decision 299): without that one leaves its scope, and a number can be
+    /// typed as a string.
     PackageType,
     ExtensionType,
     /// A path of a type goes through a module of a named module type or a
