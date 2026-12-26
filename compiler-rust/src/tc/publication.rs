@@ -11,8 +11,8 @@
 //! path, is asked here only; an expansion never does.
 
 use super::decl::{
-    ABSTRACT, DeclRow, EXN, IMMEDIATE, LabelOrigin, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, PREDEFINED,
-    PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
+    ABSTRACT, DeclRow, EXN, IMMEDIATE, LabelOrigin, MEMBER_MUTABLE, MEMBER_OPTIONAL,
+    MEMBER_RENAMED, PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::decl_runtime::Represented;
 use super::expand::MEMO_PRIVATE;
@@ -1118,20 +1118,21 @@ pub(super) fn publish_unit(
                     WrittenLabel::Published(segment, row)
                 }
             };
-            let row = declaration.write(&mut out, &variances, len, runtime_name, label, |out, at| {
-                let member = members[at];
-                let first = out.w.root_count();
-                for &ty in &decls.types[member.types()] {
-                    root(&mut source.c.g, out, ty);
-                }
-                let types = tail(out.w.root_count() as usize, first);
-                let result = match member.stated() {
-                    Some(at) => root(&mut source.c.g, out, decls.types[at]),
-                    None => NONE,
-                };
-                let text = source.scopes.names.text(member.name);
-                (text, types, result, member.flags)
-            });
+            let row =
+                declaration.write(&mut out, &variances, len, runtime_name, label, |out, at| {
+                    let member = members[at];
+                    let first = out.w.root_count();
+                    for &ty in &decls.types[member.types()] {
+                        root(&mut source.c.g, out, ty);
+                    }
+                    let types = tail(out.w.root_count() as usize, first);
+                    let result = match member.stated() {
+                        Some(at) => root(&mut source.c.g, out, decls.types[at]),
+                        None => NONE,
+                    };
+                    let text = source.scopes.names.text(member.name);
+                    (text, types, result, member.flags)
+                });
             publisher.fill(&mut filled, Of::Declaration, &mut source, &mut out);
             out.w.close_scheme(roots);
             // `map_rec_type_with_row_types` (compiler/ml/typemod.ml:478-484).

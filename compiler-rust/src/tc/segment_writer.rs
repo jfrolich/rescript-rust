@@ -391,7 +391,9 @@ impl Writer {
         let row = from.signature.marshal_fragments[row as usize];
         let bytes = row.bytes.start as usize..(row.bytes.start + row.bytes.len) as usize;
         let start = u32::try_from(self.rows.bytes.len()).expect("segment byte limit");
-        self.rows.bytes.extend_from_slice(&from.signature.bytes[bytes]);
+        self.rows
+            .bytes
+            .extend_from_slice(&from.signature.bytes[bytes]);
         let row = MarshalFragmentRow {
             bytes: tail(self.rows.bytes.len(), start),
             ..row
