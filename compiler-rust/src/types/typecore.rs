@@ -26800,7 +26800,7 @@ fn build_functor_application_components(
     let mut applied_mty = match functor_path.view() {
         PathView::Pident(_) => {
             let stored = env.local_module_components_shared(functor_path)?;
-            stored.instantiate_functor_result_for_application(arg_path, ctx)?
+            stored.instantiate_functor_result_for_application(arg_path, pers_env, ctx)?
         }
         PathView::Pdot(parent, module_name, _) => {
             // OCaml compiler/ml/env.ml:781-793 resolves the functor path with
@@ -26822,7 +26822,7 @@ fn build_functor_application_components(
                 },
             )
             .flatten()?;
-            stored.instantiate_functor_result_for_application(arg_path, ctx)?
+            stored.instantiate_functor_result_for_application(arg_path, pers_env, ctx)?
         }
         PathView::Papply(_, _) => unreachable!("every application was taken off"),
     };
@@ -26838,7 +26838,7 @@ fn build_functor_application_components(
                 md_path: None,
             },
         );
-        applied_mty = functor.instantiate_functor_result_for_application(arg_path, ctx)?;
+        applied_mty = functor.instantiate_functor_result_for_application(arg_path, pers_env, ctx)?;
         applied_path = Path::papply(applied_path, *arg_path);
     }
 
