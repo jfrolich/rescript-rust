@@ -1,0 +1,19 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/local_module_type_escapes_nested_function.res[0m:[2m8:1[0m
+
+   6 [2m│[0m M.v}
+   7 [2m│[0m   let k = () => (mk, get)
+   [1;31m8[0m [2m│[0m [1;31mk[0m
+   9 [2m│[0m }
+  10 [2m│[0m let (mk, _) = f(1)()
+
+  This has type: [1;31munit => (unit => module(L.S), module(L.S) => a)[0m
+  But it's expected to have type: [1;33m'a[0m
+  This instance of module(L.S) is ambiguous:
+  it would escape the scope of its equation
+  
+  Possible solutions: 
+  - These types are compatible at runtime. You can use the coercion operator to convert to the expected type: [1;33m(k :> unit => (unit => module(L.S), module(L.S) => a))
+[0m
+  

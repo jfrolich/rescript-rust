@@ -1618,6 +1618,41 @@ fn many_types_and_chains_are_linear() {
     }
 }
 
+/// A type reached through n aliases of its unit, each used once and each used ten times: its
+/// parameters are translated once a spelling, and only when a constraint makes one no
+/// variable. A plain one costs the same whatever its constrained neighbour.
+#[test]
+fn parameters_are_translated_once_a_spelling() {
+    let steps = |n: usize, uses: usize, path: &str, argument: &str| {
+        let aliases: String = (0..n).map(|at| format!("module L{at} = Low\n")).collect();
+        let library = Library::new(&[
+            (
+                "Low",
+                "type base = A\ntype s<'a> constraint 'a = (base, base, base)\ntype p<'a> = P('a)",
+            ),
+            ("Mid", &aliases),
+        ]);
+        let text = tuple_of(n * uses, |at| format!("Mid.L{}.{path}<{argument}>", at % n));
+        steps_after(&library.segments, "type a = (Low.base, Mid.L0.base)", &text)
+    };
+    let whole = "(Low.base, Low.base, Low.base)";
+    for (path, argument) in [("s", whole), ("p", whole)] {
+        let [small, large] = [100, 1_000].map(|n| steps(n, 1, path, argument));
+        let ten = steps(100, 10, path, argument);
+        println!("{path}: {small} at 100 spellings, {large} at 1,000; {ten} for ten uses of 100");
+        // One search a component in a table ten times as long.
+        assert!(
+            large <= 10 * small + 8 * 1_000,
+            "{path}: {small}, then {large}"
+        );
+        // Ten uses of a spelling cost less than ten spellings used once.
+        assert!(
+            ten < large,
+            "{path}: {ten} for ten uses, {large} for ten spellings"
+        );
+    }
+}
+
 /// A path of n modules of this unit, plain and below an alias: the walk, the
 /// uses and the spelling are each a step a component.
 #[test]

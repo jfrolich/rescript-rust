@@ -7,10 +7,11 @@ pub(crate) mod builder_copy;
 pub(crate) mod builder_equal;
 pub(crate) mod builder_file;
 pub(crate) mod builder_jsx;
+pub(crate) mod builder_lower;
 pub(crate) mod builder_program;
 pub(crate) mod builder_seal;
 pub(crate) mod builder_shape;
-mod entry;
+pub(crate) mod entry;
 mod literal;
 mod naming;
 pub(crate) use naming::{
@@ -20,7 +21,7 @@ pub(crate) use naming::{
 pub(crate) use naming::pass_tables;
 #[cfg(test)]
 mod position_tests;
-mod program;
+pub(crate) mod program;
 pub mod row;
 mod raw;
 pub(crate) mod rules_e;

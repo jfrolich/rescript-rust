@@ -1,0 +1,1 @@
+- The checker being rewritten checks `@notUndefined`, `@instanceOf` and `@typeOf` on type declarations, `@as` on record fields, and `@unboxed`, `@tag` and `@as` on variants.

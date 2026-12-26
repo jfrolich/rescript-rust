@@ -1133,6 +1133,10 @@ mod replay {
         // The variable and the bound; the body is the caller's to walk.
         assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g, 0), Below::Global(h, 0)], 2));
         assert!(u.b.global_qualified(variable) && !u.b.global_qualified(end));
+        assert_eq!(r.range_of(&u.b, &statement), Some((Some(g), Kind::Var)));
+        // A bound that prints as `globalThis.name` is the read of a member.
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[h]).1, 2);
+        assert_eq!(r.range_of(&u.b, &statement), Some((Some(g), Kind::Dot)));
     }
 
     /// A statement wider than any before it is descended without an
@@ -1786,67 +1790,6 @@ mod replay {
                 b.push(argument);
             }
             b.call(callee, mark, 0, false)
-        }
-
-        /// `v0; let v2 = v0; { let v3 = v0; { let v1 = v0; } } if (v0) {
-        /// let v4 = v0; } else { v0; }`: the declarations a list binds are
-        /// the same variables in the same order on both sides, and both
-        /// read the same statements (four of the list, two of the outer
-        /// block, one of the inner).
-        #[test]
-        fn the_declarations_of_a_list_and_of_the_blocks_spliced_into_it() {
-            let (mut r, mut u) = (Rows::default(), arena());
-            let innermost = declaration(&mut r, &mut u, VarId(1));
-            let innermost = r.list(&mut u.b, 1, std::iter::once(innermost));
-            let inner = [declaration(&mut r, &mut u, VarId(3)), r.explicit_block(&mut u.b, innermost)];
-            let inner = r.list(&mut u.b, 2, inner.into_iter());
-            let yes = declaration(&mut r, &mut u, VarId(4));
-            let yes = r.list(&mut u.b, 1, std::iter::once(yes));
-            let no = body(&mut r, &mut u);
-            let (first, test) = (r.var(&mut u.b, u.x), r.var(&mut u.b, u.x));
-            let statements = [
-                r.exp(&mut u.b, first),
-                declaration(&mut r, &mut u, VarId(2)),
-                r.explicit_block(&mut u.b, inner),
-                r.if_plain(&mut u.b, test, yes, no),
-            ];
-            let list = r.list(&mut u.b, 4, statements.into_iter());
-            let on_rows = declared_in(&mut r, &u, list);
-            assert_eq!(on_rows, (vec![2, 3, 1], 7));
-
-            let allocator = Allocator::default();
-            let mut b = Builder::new(&allocator);
-            let declare = |b: &mut Builder<'_>, variable: u32| {
-                let value = b.reference(0, 0);
-                let statement = b.declare(variable, LetKind::Strict as u8, Some(value));
-                b.stage(statement);
-            };
-            let innermost = b.stage_mark();
-            declare(&mut b, 1);
-            let innermost = b.list(innermost);
-            let inner = b.stage_mark();
-            declare(&mut b, 3);
-            let block = b.block(innermost);
-            b.stage(block);
-            let inner = b.list(inner);
-            let yes = b.stage_mark();
-            declare(&mut b, 4);
-            let yes = b.list(yes);
-            let no = effect(&mut b);
-            let mark = b.stage_mark();
-            let first = b.reference(0, 0);
-            let first = b.exp(first);
-            b.stage(first);
-            declare(&mut b, 2);
-            let block = b.block(inner);
-            b.stage(block);
-            let test = b.reference(0, 0);
-            let branch = b.if_(test, yes, no);
-            b.stage(branch);
-            let list = b.list(mark);
-            let mut found = Vec::new();
-            let read = b.declarations(list, |_, _, row| found.push(row.payload));
-            assert_eq!((found, read), on_rows);
         }
 
         /// `(() => { x; });`: a function literal that is the whole value

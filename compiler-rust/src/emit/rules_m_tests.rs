@@ -2,7 +2,7 @@
 //! primitives"), in the oracle form of the header of `rules_e_tests.rs`.
 use super::*;
 use crate::lambda::js_exp_make as old;
-use crate::lambda::lam_compat::Comparison;
+use crate::lambda::lam_compat::{Comparison, FieldRef};
 use crate::string_literal::{TemplateSegment, template_from_semantic};
 
 type OldTwo = fn(Expr, Expr, &mut JsArena) -> Expr;
@@ -267,6 +267,65 @@ fn jm0_what_is_left_of_a_value_is_that_of_the_rule_in_use() {
 }
 
 #[test]
+fn jm11_a_projection_is_that_of_the_rule_in_use() {
+    let targets = [
+        Array(vec![v(1), Int(2)]),
+        Array(vec![]),
+        Array(vec![v(1), effect()]),
+        Tuple(vec![v(1), Str("a")]),
+        Constant(vec![Int(1), Int(2)]),
+        Tuple(vec![effect(), v(1)]),
+        Record(vec![v(1), Undefined(false), v(2)]),
+        Record(vec![Undefined(true), Undefined(false)]),
+        Record(vec![effect(), v(1)]),
+        // `{f0, f2}` of a record of four fields.
+        Sparse(vec![(0, v(1)), (2, v(2))], 4),
+        Sparse(vec![(2, effect())], 4),
+        v(1),
+        effect(),
+        some(v(1)),
+        Str("ab"),
+    ];
+    let mut projected = 0;
+    for t in &targets {
+        for index in -1..5i32 {
+            let plain_index = |a: &mut JsArena, value: Expr| {
+                let index = E::int(index, a);
+                a.expr(ExprKind::ArrayIndex(value, index))
+            };
+            let by_index = oracle(
+                std::slice::from_ref(t),
+                &|a, e| old::pure_indexed_block_item(a, e[0], FieldRef::at(index)).unwrap_or_else(|| plain_index(a, e[0])),
+                &|b, mut e, pool| match b.project_rule(e.pop().unwrap(), FieldRef::at(index), pool) {
+                    Ok(value) => value,
+                    Err(value) => {
+                        let index = b.int(index);
+                        b.index(value, index)
+                    }
+                },
+            );
+            projected += usize::from(!by_index.contains('['));
+            for name in ["f0", "f1", "f2", "f3", "none"] {
+                oracle(
+                    std::slice::from_ref(t),
+                    &|a, e| {
+                        old::pure_indexed_block_item(a, e[0], FieldRef::named(index, Option::Some(name))).unwrap_or_else(|| {
+                            let name = a.str(name);
+                            a.expr(ExprKind::StaticIndex(e[0], name, FieldPos::new(Option::Some(index.max(0)))))
+                        })
+                    },
+                    &|b, mut e, pool| match b.project_rule(e.pop().unwrap(), FieldRef::named(index, Option::Some(name)), pool) {
+                        Ok(value) => value,
+                        Err(value) => b.dot(value, name, Option::Some(index.max(0) as u32), false),
+                    },
+                );
+            }
+        }
+    }
+    assert!(projected > 10, "{projected}");
+}
+
+#[test]
 fn jm11_a_variant_gives_its_name_and_payload() {
     for t in [Tuple(vec![Str("a"), v(1)]), Tuple(vec![Str("a"), effect()]), v(1), effect(), Array(vec![v(1), v(2)])] {
         one_oracle(&t, old::poly_var_tag_access, |b, x, pool| b.poly_var_rule(x, false, pool));
@@ -332,7 +391,7 @@ fn costs() {
         }
         value
     }
-    let cases: [Cost; 8] = [
+    let cases: [Cost; 9] = [
         ("a sum made by the rule", 6, |b, pool, n| {
             let (mut value, from) = (b.reference(1, 0), b.steps);
             for at in 0..n {
@@ -381,6 +440,17 @@ fn costs() {
             }
             let from = b.steps;
             assert!(b.without_pure_rule(value, pool).is_some());
+            b.steps - from
+        }),
+        ("the last element of an array", 3, |b, pool, n| {
+            let mark = b.mark();
+            for at in 0..n {
+                let value = b.int(at as i32);
+                b.push(value);
+            }
+            let (array, from) = (b.array(mark, 1), b.steps);
+            let Ok(value) = b.project_rule(array, FieldRef::at(n as i32 - 1), pool) else { panic!("an element") };
+            assert_eq!(value.row.int(), Option::Some(n as i32 - 1));
             b.steps - from
         }),
         ("a template, every other value a literal", 3, |b, pool, n| {

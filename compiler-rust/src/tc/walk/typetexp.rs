@@ -38,15 +38,17 @@ pub struct CoreTypeRow {
     /// one `_` that stands for every argument of a constructor
     /// (compiler/ml/typetexp.ml:360-365) it is the last of them.
     pub ty: Ty,
-    /// For a constructor: the `Resolved` of its path (`Ttyp_constr`'s
-    /// path). [`NONE`] for every other node.
-    pub resolved: u32,
+    /// For a constructor: the type its path names, as [`Annot::find_type`]
+    /// found it, whose path is that of `Ttyp_constr`. `ty` cannot say it: a
+    /// unification may have made it a link to a node of another type.
+    /// [`NONE`] for every other node.
+    pub type_index: u32,
 }
 
 /// The row of a node that was not translated.
 pub const NO_ROW: CoreTypeRow = CoreTypeRow {
     ty: Ty(NONE),
-    resolved: NONE,
+    type_index: NONE,
 };
 
 /// `policy` of `transl_type` (compiler/ml/typetexp.ml:279).
@@ -1101,7 +1103,7 @@ impl Annot<'_> {
             }
             _ => unreachable!("{NOT_A_FRAME}"),
         };
-        self.set_row(node, CoreTypeRow { ty, resolved: NONE });
+        self.set_row(node, CoreTypeRow { ty, type_index: NONE });
         Ok(ty)
     }
 
@@ -1344,7 +1346,7 @@ impl Annot<'_> {
             // typetexp.ml:358-371: the type found first, then the count.
             CoreTypeDesc::Ptyp_constr((lid, list)) => {
                 let path = arena.get_longident(lid.txt);
-                let (resolved, type_index) = self.find_type(path, lid.loc.0)?;
+                let (_, type_index) = self.find_type(path, lid.loc.0)?;
                 let info = self.c.types.info(type_index);
                 let arity = u32::from(info.arity);
                 let args = arena.type_list(*list);
@@ -1354,7 +1356,7 @@ impl Annot<'_> {
                 if !repeated && args.len() != arity as usize {
                     return Err(self.st.fail(ErrorKind::TypeArityMismatch, core.ptyp_loc.0));
                 }
-                self.set_row(node, CoreTypeRow { ty: Ty(NONE), resolved });
+                self.set_row(node, CoreTypeRow { ty: Ty(NONE), type_index });
                 self.push_frame(node, type_index);
                 return Ok(());
             }
@@ -1440,7 +1442,7 @@ impl Annot<'_> {
             CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
             CoreTypeDesc::Ptyp_extension(_) => return Err(Stop::Declined(Declined::ExtensionType)),
         };
-        self.set_row(node, CoreTypeRow { ty: leaf, resolved: NONE });
+        self.set_row(node, CoreTypeRow { ty: leaf, type_index: NONE });
         self.st.values.push(leaf);
         Ok(())
     }

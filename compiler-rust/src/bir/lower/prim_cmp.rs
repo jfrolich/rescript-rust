@@ -310,7 +310,7 @@ mod tests {
                 comment: None,
             },
             C::Float("1.".into()),
-            C::Float("nan".into()),
+            C::Float("NaN".into()),
             C::String("a".into()),
             C::String("b".into()),
             C::BigInt {

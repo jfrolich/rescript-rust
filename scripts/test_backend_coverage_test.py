@@ -61,6 +61,32 @@ class CoverageGateTests(unittest.TestCase):
             self.assertEqual(summarize(directory, "lambda-bridge"), {
                 "units": 1, "identical": 0, "unsupported": {"reason": 1}})
 
+    def test_known_fallbacks_are_exactly_those_units(self):
+        def counts(reasons, known):
+            with tempfile.TemporaryDirectory() as temp:
+                for i, (unit, reason) in enumerate(reasons.items()):
+                    (Path(temp) / f"{i}.json").write_text(json.dumps({
+                        "unit": unit, "stage": "js-bridge",
+                        "identical": reason is None, "unsupported": reason}))
+                return summarize(Path(temp), "js-bridge", None, known)
+        known = {"A.res": "shared"}
+        # The known unit stands outside the counts; another one is counted.
+        self.assertEqual(counts({"A.res": "shared", "B.res": None}, known), {
+            "units": 1, "identical": 1, "unsupported": {}})
+        self.assertEqual(counts({"A.res": "shared", "B.res": "shared"}, known), {
+            "units": 1, "identical": 0, "unsupported": {"shared": 1}})
+        # Repaired, gone, or falling back for another reason: the entry is wrong.
+        for reasons in ({"A.res": None}, {"B.res": None}, {"A.res": "other"}):
+            with self.assertRaisesRegex(RuntimeError, "A.res: recorded with the fallback 'shared'"):
+                counts(reasons, known)
+
+    def test_a_record_keeps_the_known_fallbacks(self):
+        known = {"js-bridge": {"fixtures": {"A.res": "shared"}}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "ratchet.txt"
+            coverage.write_record(path, {stage: self.baseline[stage] for stage in coverage.STAGES}, {}, known)
+            self.assertEqual(json.loads(path.read_text())[coverage.KNOWN], known)
+
     def test_package_is_cleaned_and_zero_reports_still_fail(self):
         with patch("sys.argv", ["test_backend_coverage.py"]), patch.object(
                 coverage.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:

@@ -91,10 +91,7 @@ use crate::types::decl_loc::{DeclLoc, DeclLocKind};
 use crate::types::path::{Path, PathView};
 use crate::types::shared_store::SharedGraph;
 use crate::types::type_expr::{GENERIC_LEVEL, RowField, TypeDesc, TypeExprRef};
-use crate::types::variant_runtime::{
-    Block, BlockType, ClassName, ConstructorCase, Instance, LayoutRef, LiteralTag, TaggedBlock,
-    ValueShape,
-};
+use crate::types::variant_runtime::LayoutRef;
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
 
@@ -389,19 +386,6 @@ impl<'g> Convert<'g> {
             #[cfg(test)]
             old_visits: 0,
         }
-    }
-
-    /// Amortized O(names): a contiguous range of `indices`, a module
-    /// (`NONE` for a global) and a path for each class name.
-    fn class_names(&mut self, names: &'g [ClassName]) -> Range {
-        let start = self.w.rows.indices.len() as u32;
-        for name in names {
-            let module = self.w.opt_string(name.module_.as_deref());
-            self.w.rows.indices.push(module);
-            let path = self.w.string(&name.path);
-            self.w.rows.indices.push(path);
-        }
-        tail(self.w.rows.indices.len(), start)
     }
 
     /// Amortized O(1): a name the pool's table holds, as a string.
@@ -1180,7 +1164,7 @@ impl<'g> Convert<'g> {
             self.w.rows.inlined_records.push(row);
         }
         let inlined_records = tail(self.w.rows.inlined_records.len(), inlined_start);
-        let shape = self.shape(&decl.type_shape);
+        let shape = self.w.shape(&decl.type_shape);
         let (newtype_level, scope_level) = match decl.type_newtype_level {
             Some((newtype, scope)) => (newtype as u32, scope as u32),
             None => (NONE, NONE),
@@ -1245,7 +1229,7 @@ impl<'g> Convert<'g> {
     fn constructor(&mut self, constructor: &'g ConstructorDeclaration) -> u32 {
         let ident = self.ident(constructor.cd_id, NONE);
         let runtime_tag = match &constructor.cd_runtime_tag {
-            Some(tag) => self.literal(tag),
+            Some(tag) => self.w.literal(tag),
             None => NONE,
         };
         let row = ConstructorRow {
@@ -1320,88 +1304,9 @@ impl<'g> Convert<'g> {
         if self.layout_rows[offset] != NONE {
             return self.layout_rows[offset];
         }
-        let source = &graph.layouts()[offset];
-        let start = self.w.rows.runtime_constructors.len() as u32;
-        for case in &source.constructors {
-            let row = match case {
-                ConstructorCase::Constant(tag) => RuntimeConstructorRow::Constant {
-                    name: self.w.string(tag.name.as_str()),
-                    literal: self.literal(&tag.literal),
-                },
-                ConstructorCase::Block(Block::Tagged(TaggedBlock { tag, tag_name })) => {
-                    RuntimeConstructorRow::Tagged {
-                        name: self.w.string(tag.name.as_str()),
-                        literal: self.literal(&tag.literal),
-                        tag_name: self.w.opt_string(tag_name.as_deref()),
-                    }
-                }
-                ConstructorCase::Block(Block::Untagged { tag, block_type }) => {
-                    RuntimeConstructorRow::Untagged {
-                        name: self.w.string(tag.name.as_str()),
-                        literal: self.literal(&tag.literal),
-                        block_type: self.block_type(block_type),
-                    }
-                }
-            };
-            self.w.rows.runtime_constructors.push(row);
-        }
-        let row = LayoutRow {
-            constructors: tail(self.w.rows.runtime_constructors.len(), start),
-            tag_name: self.w.opt_string(source.matching_facts.tag_name.as_deref()),
-            unboxed: source.unboxed,
-        };
-        let row = push(&mut self.w.rows.layouts, row);
+        let row = self.w.layout(&graph.layouts()[offset]);
         self.layout_rows[offset] = row;
         row
-    }
-
-    /// O(1).
-    fn literal(&mut self, literal: &'g LiteralTag) -> u32 {
-        let row = match literal {
-            LiteralTag::String(text) => LiteralRow::String(self.w.string(text)),
-            LiteralTag::Int(value) => LiteralRow::Int(*value),
-            LiteralTag::Float(text) => LiteralRow::Float(self.w.string(text)),
-            LiteralTag::BigInt(text) => LiteralRow::BigInt(self.w.string(text)),
-            LiteralTag::Bool(value) => LiteralRow::Bool(*value),
-            LiteralTag::Null => LiteralRow::Null,
-            LiteralTag::Undefined => LiteralRow::Undefined,
-        };
-        push(&mut self.w.rows.literals, row)
-    }
-
-    /// O(ancestors).
-    fn block_type(&mut self, block_type: &'g BlockType) -> u32 {
-        let row = match block_type {
-            BlockType::Number => BlockTypeRow::Number,
-            BlockType::String => BlockTypeRow::String,
-            BlockType::Bigint => BlockTypeRow::Bigint,
-            BlockType::Boolean => BlockTypeRow::Boolean,
-            BlockType::Instance(Instance::Array(_)) => BlockTypeRow::Array,
-            BlockType::Instance(Instance::Class {
-                name, ancestors, ..
-            }) => BlockTypeRow::Class {
-                module: self.w.opt_string(name.module_.as_deref()),
-                name: self.w.string(&name.path),
-                ancestors: self.class_names(ancestors),
-            },
-            BlockType::Symbol => BlockTypeRow::Symbol,
-            BlockType::Function => BlockTypeRow::Function,
-            BlockType::Object => BlockTypeRow::Object,
-            BlockType::Unknown => BlockTypeRow::Unknown,
-        };
-        push(&mut self.w.rows.block_types, row)
-    }
-
-    /// O(ancestors).
-    fn shape(&mut self, shape: &'g ValueShape) -> u32 {
-        let row = match shape {
-            ValueShape::Unstated => ShapeRow::Unstated,
-            ValueShape::NeverUndefined => ShapeRow::NeverUndefined,
-            ValueShape::RecognizedAs(shape) => {
-                ShapeRow::Recognized(self.block_type(&shape.block_type))
-            }
-        };
-        push(&mut self.w.rows.shapes, row)
     }
 
     /// O(payload size): a payload with its location, if it has one.
@@ -1472,6 +1377,7 @@ mod tests {
     use crate::types::decl_loc::DeclLocTable;
     use crate::types::shared_store::{SharedGraphParts, SharedGraphPayloads};
     use crate::types::type_expr::TypeRefList;
+    use crate::types::variant_runtime::ValueShape;
     use std::fmt::Write as _;
 
     #[test]

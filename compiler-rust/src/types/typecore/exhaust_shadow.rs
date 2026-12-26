@@ -11,7 +11,7 @@ use crate::tc::graph::{NONE, Ty};
 use crate::tc::pattern::*;
 use crate::types::decl::{ConstructorDescription, ConstructorKind, LabelDescription};
 use crate::types::parmatch::{ParmatchWarning, Partiality};
-use crate::types::variant_runtime::{BlockType, ConstructorCase, LiteralTag};
+use crate::types::variant_runtime::{ConstructorCase, LiteralTag};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -652,11 +652,7 @@ impl Host for Shadow<'_, '_> {
     }
     fn runtime(&self, owner: u32, position: u32) -> Runtime<'_> {
         use crate::types::predef;
-        let Owner {
-            path,
-            constructors,
-            runtime,
-        } = &self.owners[owner as usize];
+        let Owner { path, runtime, .. } = &self.owners[owner as usize];
         if path.same(&predef::path_bool()) {
             return Runtime::Constant(Literal::Bool(position == 1));
         }
@@ -673,26 +669,28 @@ impl Host for Shadow<'_, '_> {
         match &runtime[position as usize] {
             ConstructorCase::Constant(tag) => Runtime::Constant(match &tag.literal {
                 LiteralTag::String(text) => Literal::String(text),
-                LiteralTag::Int(value) => Literal::Int(*value as i32),
+                LiteralTag::Int(value) => Literal::Int(*value),
                 LiteralTag::Float(text) => Literal::Float(text),
                 LiteralTag::BigInt(text) => Literal::Bigint(text),
                 LiteralTag::Bool(value) => Literal::Bool(*value),
                 LiteralTag::Null => Literal::Null,
                 LiteralTag::Undefined => Literal::Undefined,
             }),
-            ConstructorCase::Block(crate::types::VariantBlock::Untagged { block_type, .. }) => {
-                let ctx = self.tctx.type_ctx;
-                let bool = *block_type == BlockType::Boolean
-                    && {
-                        let argument = constructors[position as usize].cstr_args[0];
-                        let argument =
-                            ctx.repr(crate::types::ctype::expand_head(ctx, self.env, argument));
-                        matches!(&*ctx.get_desc(argument), TypeDesc::Tconstr { path, .. } if path.same(&predef::path_bool()))
-                    };
-                Runtime::Untagged { bool }
+            ConstructorCase::Block(crate::types::VariantBlock::Untagged { .. }) => {
+                Runtime::Untagged
             }
             ConstructorCase::Block(crate::types::VariantBlock::Tagged(_)) => Runtime::Tagged,
         }
+    }
+    fn holds_bool(&mut self, owner: u32, position: u32) -> bool {
+        let constructor = &self.owners[owner as usize].constructors[position as usize];
+        let &[argument] = constructor.cstr_args.as_slice() else {
+            return false;
+        };
+        let ctx = self.tctx.type_ctx;
+        let argument = ctx.repr(crate::types::ctype::expand_head(ctx, self.env, argument));
+        let bool = crate::types::predef::path_bool();
+        matches!(&*ctx.get_desc(argument), TypeDesc::Tconstr { path, .. } if path.same(&bool))
     }
     fn bool_owner(&self) -> u32 {
         0
@@ -747,7 +745,8 @@ impl Host for Shadow<'_, '_> {
             expected,
             &typed,
             loc,
-        );
+        )
+        .expect("no package type in error");
         Ok(again.map(|again| {
             let ta = std::mem::take(&mut self.tctx.typed);
             self.again = true;
