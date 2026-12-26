@@ -2830,15 +2830,21 @@ fn unify1_var_link(
 }
 
 /// OCaml `update_level !env`: [`update_level_checked`], or the plain update for
-/// a caller that has no environment and so no declaration to look up.
+/// a caller that has no environment and so no declaration to look up. Inline:
+/// most types are low enough already, which costs the test of the level alone.
+#[inline(always)]
 fn update_level_in(
     ctx: &TypeContext,
     env: Option<&Env>,
     level: i32,
     ty: TypeExprRef,
 ) -> Result<(), TypeError> {
+    let ty = ctx.repr(ty);
+    if ctx.get_level(ty) <= level {
+        return Ok(());
+    }
     match env {
-        Some(env) => update_level_checked(ctx, env, level, ty),
+        Some(env) => update_level_checked_above(ctx, env, level, ty),
         None => {
             update_level(ctx, level, ty);
             Ok(())
