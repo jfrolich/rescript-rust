@@ -161,6 +161,8 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::UndefinedMethod
         | ErrorKind::TypeParamsNotSupported
         | ErrorKind::RowTypeInSignature
+        | ErrorKind::NotRepeated
+        | ErrorKind::NotIncluded
         | ErrorKind::JsxUnboxedProps
         | ErrorKind::JsxWithoutMake
         | ErrorKind::BreakOutsideLoop

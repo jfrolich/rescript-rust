@@ -9,8 +9,9 @@ mod written;
 
 use self::builder::Builder;
 use super::super::graph::NONE;
+use super::super::include::{How, Includes};
 use super::super::names::READ;
-use super::super::scope::{BinderKind, Scopes};
+use super::super::scope::{Binder, BinderKind, Scopes};
 use super::super::segment::Segment;
 use super::super::unit::{Checked, Items, Unit, exported};
 use super::forms::{self, ItemForm, Missing, asked};
@@ -21,6 +22,7 @@ use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION
 use crate::parser::ast::{self, RecFlag};
 use crate::types::Variance;
 use crate::types::asttypes;
+use crate::types::context::TypeContext;
 use crate::types::decl::{
     ConstructorArguments, Signature, SignatureItem, TypeDeclaration, TypeKind, ValueDescription,
     ValueKind,
@@ -30,10 +32,11 @@ use crate::types::path::Path;
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
-    EnvRef, Structure, StructureItem, StructureItemDesc, TCoreTypeIdx, TExprIdx, TVbList,
-    TypedArena, TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType,
-    TypedCoreTypeDesc, TypedLabelDeclaration, TypedSignature, TypedSignatureItem,
-    TypedSignatureItemDesc, TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
+    EnvRef, ModuleCoercion, PrimitiveCoercion, Structure, StructureItem, StructureItemDesc,
+    TCoreTypeIdx, TExprIdx, TVbList, TypedArena, TypedConstructorArguments,
+    TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc, TypedLabelDeclaration,
+    TypedSignature, TypedSignatureItem, TypedSignatureItemDesc, TypedTypeDeclaration,
+    TypedTypeKind, TypedValueDescription,
 };
 use crate::types::typemod::{include_external_as_value, primitive_description_from_value_decl};
 
@@ -214,8 +217,8 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
     }
 }
 
-/// The tree of the unit held, for which [`missing`] said `None`, and `segment` its
-/// publication. `env` is the environment the unit starts with. `check` is a context whose
+/// The tree of the unit held, for which [`missing`] said `None`, and what makes its
+/// interface of it when it has one ([`coercion`]). `segment` is its publication. `env` is the environment the unit starts with. `check` is a context whose
 /// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
 /// as well (decision 165).
 ///
@@ -230,7 +233,7 @@ pub(crate) fn tree<T: Tree>(
     check: &mut TypeCheckContext<'_>,
     mut env: Env,
     written: bool,
-) -> T {
+) -> (T, Option<ModuleCoercion>) {
     let ctx = check.type_ctx;
     load_units(&checked.scopes, check);
     let published = own_signature(segment, ctx);
@@ -249,6 +252,8 @@ pub(crate) fn tree<T: Tree>(
     let (mut ends, mut arities) = (held.w.item_ends.iter(), held.w.arities.iter());
     // The values of the items before, in `WalkState::exports`.
     let mut bound = 0;
+    // The externals, by binder, with their place in `signature` and in the source.
+    let mut externals = Vec::new();
     for at in 0..unit.items.len() {
         #[cfg(test)]
         crate::tc::steps::tick();
@@ -309,6 +314,9 @@ pub(crate) fn tree<T: Tree>(
                 };
                 if arity.is_some() {
                     builder.declare(binder, value);
+                }
+                if arity.is_some() {
+                    externals.push((binder, signature.len(), loc));
                 }
                 let included = matches!(unit.items, Items::Implementation(_))
                     && binders.kind[at] == BinderKind::RelativeExternal;
@@ -379,8 +387,70 @@ pub(crate) fn tree<T: Tree>(
         published.next().is_none(),
         "every published item has its own"
     );
+    let coercion = unit.has_interface.then(|| {
+        coercion(
+            ctx,
+            unit.arena,
+            &mut builder.types,
+            held.includes,
+            &signature,
+            &externals,
+            &env,
+        )
+    });
     drop(builder);
-    T::new(check, items, signature, env)
+    (T::new(check, items, signature, env), coercion)
+}
+
+/// The coercion of the unit to its interface from what the inclusion found (decision
+/// 264), as `compunit` of today's checker gives it. `signature` is the unit's own, and
+/// `externals` its externals by binder with their place in it and in the source, which
+/// the publication may have left out. The unit has no module of
+/// its own ([`missing`]), so no name of one is given its place. 1 step a runtime item of
+/// the interface, and the type of an external it shows as a value.
+fn coercion(
+    ctx: &TypeContext,
+    arena: &ParseArena,
+    types: &mut Types<'_>,
+    includes: &Includes,
+    signature: &[SignatureItem],
+    externals: &[(Binder, usize, LocIdx)],
+    env: &Env,
+) -> ModuleCoercion {
+    if includes.identity {
+        return ModuleCoercion::Tcoerce_none;
+    }
+    let mut fields = Vec::with_capacity(includes.rows.len());
+    let mut names = Vec::with_capacity(includes.rows.len());
+    for row in &includes.rows {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        let id = types.ident(row.have);
+        names.push(id.name().to_string());
+        fields.push(match row.how {
+            How::AsIs => (row.position as usize, ModuleCoercion::Tcoerce_none),
+            How::External(wanted) => {
+                let at = externals.binary_search_by_key(&row.have, |external| external.0);
+                let (_, at, loc) = externals[at.expect("an external of the unit")];
+                let SignatureItem::SigValue(_, declared) = &signature[at] else {
+                    unreachable!("an external is a value")
+                };
+                let ValueKind::ValPrim(primitive) = &declared.val_kind else {
+                    unreachable!("an external has its primitive")
+                };
+                // It has no place, and nothing reads one.
+                let primitive = PrimitiveCoercion {
+                    pc_desc: (**primitive).clone(),
+                    pc_type: types.convert(wanted),
+                    pc_env: ctx.store_typed_env(env),
+                    pc_loc: ctx.intern_ast_loc(arena, loc),
+                    pc_id: id,
+                };
+                (0, ModuleCoercion::Tcoerce_primitive(primitive))
+            }
+        });
+    }
+    ModuleCoercion::Tcoerce_structure(fields, Vec::new(), names)
 }
 
 /// Load the units whose interface the unit read, as the lookups of today's checker

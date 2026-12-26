@@ -3,7 +3,7 @@
 
 use super::from_old::published_segment;
 use crate::cmi::persistent_env::PersistentEnv;
-use crate::cmi::portable_types::serialize_pers_struct;
+use crate::cmi::portable_types::{PortablePersStruct, serialize_pers_struct};
 use crate::fast_hash::AHashMap;
 use crate::tc::Stop;
 use crate::tc::scope::UnitSource;
@@ -65,7 +65,29 @@ impl<F: Fn() -> (TypeContext, PersistentEnv)> UnitSource for EnvUnits<'_, F> {
                 )
             }
         };
-        match published_segment(&published, ctx) {
+        self.converted(&published, file)
+    }
+
+    /// The entry of the registry; without one the unit is compiled alone, and its
+    /// interface is a file like any other.
+    fn interface(&mut self, name: &str) -> Option<Arc<Segment>> {
+        let (_, env) = self.env.get_or_insert_with(&self.make);
+        match env.published_interface(name) {
+            Some(published) => self.converted(&published, None),
+            None => self.segment(name),
+        }
+    }
+}
+
+impl<F: Fn() -> (TypeContext, PersistentEnv)> EnvUnits<'_, F> {
+    /// A published unit as a segment; `file` when it was loaded from one.
+    fn converted(
+        &mut self,
+        published: &Arc<PortablePersStruct>,
+        file: Option<(String, String)>,
+    ) -> Option<Arc<Segment>> {
+        let (ctx, _) = self.env.get_or_insert_with(&self.make);
+        match published_segment(published, ctx) {
             Ok(segment) => {
                 if let Some(file) = file {
                     self.loaded.insert(file, segment.clone());
