@@ -4244,35 +4244,28 @@ fn normalize_path_full_inner(
         );
     }
 
-    if let PathView::Pdot(parent, module_name, _) = path.view() {
-        let path_starts_with_implicit_opened_component =
-            env.path_starts_with_implicit_opened_component(path);
-        if !force_module_lookup_side_effects
-            && !path_starts_with_implicit_opened_component
-            && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
-            && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
-            && !alias_path.same(path)
-        {
-            // OCaml compiler/ml/env.ml:781-793 lets `find_module_descr`
-            // navigate persistent components through `ps_comps`, and
-            // env.ml:876-880 reads a dotted module from those components before
-            // alias normalization continues. `open_signature` at
-            // env.ml:1841-1877 installs opened child component tables too.
-            // Initial-env opens from compiler/core/res_compmisc.ml:48-63 keep
-            // their root force behavior; source-level opens follow the opened
-            // component descriptor path instead of forcing the opened root
-            // through env.ml:865-875. Side-effectful compare_type_path calls
-            // skip this shortcut so compiler/ml/env.ml:903-914 can reach
-            // find_module at env.ml:865-882 and force component module thunks.
-            return normalize_alias_target(
-                ctx,
-                env,
-                alias_path.clone(),
-                depth,
-                visiting,
-                force_module_lookup_side_effects,
-            );
-        }
+    if !force_module_lookup_side_effects
+        && let PathView::Pdot(parent, module_name, _) = path.view()
+        && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
+        && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
+        && !alias_path.same(path)
+    {
+        // OCaml compiler/ml/env.ml:781-793 lets `find_module_descr`
+        // navigate persistent components through `ps_comps`, and
+        // env.ml:876-880 reads a dotted module from those components before
+        // alias normalization continues. `open_signature` at
+        // env.ml:1841-1877 installs opened child component tables too.
+        // Side-effectful compare_type_path calls skip this shortcut so
+        // compiler/ml/env.ml:903-914 can reach find_module at env.ml:865-882
+        // and force component module thunks.
+        return normalize_alias_target(
+            ctx,
+            env,
+            alias_path.clone(),
+            depth,
+            visiting,
+            force_module_lookup_side_effects,
+        );
     }
 
     // First, recursively normalize module-path structure. OCaml

@@ -2395,7 +2395,6 @@ store binder; how the 4.6% splits between the steps.
 | `functor_args` | `HashSet<Ident>` | modules bound by `add_module_arg` |
 | `local_constraints` | persistent map `Path -> TypeDeclaration` | GADT equations |
 | `type_label_families` | persistent map `Ident -> LabelArrayRef` | the label array of each local record type |
-| `implicit_open_roots` | persistent set of names | `Pervasives`, `Stdlib` |
 | `flags` | `EnvFlags` | `in_signature`, `implicit_coercion` |
 | `pending_open_slot` | `Option<u32>` | armed before an open, cleared after it |
 
@@ -2435,7 +2434,6 @@ build is not measured, except for the totals in H.2.5.
 | `set_pending_open_slot(slot)` | - | no | 7 | `typecore.rs`: `type_open`; `typemod.rs`: `transl_signature`, `type_structure_item` | not an entry: make it an argument of the open (H.2.8 step 1) |
 | `add_local_constraint(path, decl)` | - | yes | 3 | `ctype.rs`: `add_gadt_equation`; `typecore.rs`: `add_missing_local_constraints` | one entry keyed by path; called on the unify state's own `Env` |
 | `add_gadt_instance_level()` | - | yes | 2 | `typecore.rs` | an entry with no payload |
-| `mark_implicit_open_root(name)` | - | yes | 2 | `driver.rs`: `load_pervasives` | one entry |
 | `implicit_coercion()`, `in_signature(b)` | new `Env` | no | 1 / 0 | `typemod.rs` | a flags entry |
 | `update_value_type_by_name(name, ty)` | bool | no | 1 | `typecore.rs`: `duplicate_ident_types_for_gadt_cases` | **replaces** the innermost binding of `name`, also when it comes from an open (H.2.4) |
 
@@ -2457,7 +2455,7 @@ build is not measured, except for the totals in H.2.5.
 | `lookup_module(path)`, `lookup_modtype(path)`, `find_modtype*` | declaration | 56 | `typemod.rs` (23), `typecore.rs`, `includemod.rs`, `raw_lambda/convert.rs` (7) | built on the above |
 | `with_local_module_components`, `local_module_components_shared` | the component thunk of a local module | 5 | `typecore.rs`: `with_resolved_module_components_for_lid_inner`; `env_lazy.rs` | exact identifier; the thunk is shared, not copied |
 | `open_slot_use(kind, name)` | slot of the open a name resolves through, and whether that open hides an earlier binding | 1 | `typecore.rs`: `mark_open_name_use` | D.7 |
-| `path_starts_with_opened_component`, `path_starts_with_implicit_opened_component` | bool | 4 | `ctype.rs`, `env_lazy.rs` | `find_module_with_path` and the implicit roots |
+| `path_starts_with_opened_component` | bool | 1 | `env_lazy.rs`: `access_path_is_direct_opened_component` | `find_module_with_path` |
 | `find_local_constraint(path)`, `has_local_constraints()`, `iter_local_constraints()` | declaration / bool / all | 10 / 6 / 1 | `ctype.rs`: `unify_types`, `try_expand_head_with_mode`; `typecore.rs` | `has_local_constraints` must stay a field read: it is tested on every `unify` |
 | `normalize_path`, `normalize_path_prefix` | path | 15 | `ctype.rs`, `includemod.rs`: `strict_normalized_alias_path`; `typecore.rs` | `lookup_module` |
 | `is_in_signature`, `is_implicit_coercion` | bool | 13 | `includemod.rs`, `typecore.rs`, `typemod.rs` | flags |
@@ -2948,11 +2946,10 @@ owned by the forced table, because the base is the seed's log. So:
   `update_type_variance` appends a type entry and leaves the family.
 - *`scope_id`* is `(log, scope_ver)`, and for a version with no
   scope-changing entry in its log, the base's. The scope-changing kinds
-  are type, module, module type, open, local constraint, GADT level and
-  implicit root; values, constructors, labels, label families, flags and
+  are type, module, module type, open, local constraint and GADT level;
+  values, constructors, labels, label families, flags and
   replacements are not. An open with every table empty adds no entry and
-  changes nothing, as today. `mark_implicit_open_root` gives a new `id`
-  (H.2.2 said it kept it).
+  changes nothing, as today.
 - *Marking.* `open_slot_use` is the lookup by name, then, for a name found
   through an open with a slot, a second lookup at the version before the
   open. "All candidates with marking" merges the `shadows` chain and the

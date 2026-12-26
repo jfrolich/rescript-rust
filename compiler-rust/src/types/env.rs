@@ -36,7 +36,6 @@ use crate::name::Name;
 use smol_str::SmolStr;
 
 type PersistentHashMap<K, V> = im_rc::HashMap<K, V, ahash::RandomState>;
-type PersistentHashSet<T> = im_rc::HashSet<T, ahash::RandomState>;
 /// Component table of one opened layer. Built once when the layer is opened
 /// and only read afterwards (a rare in-place update copies the layer), so a
 /// flat hash table replaces the persistent map: one allocation to build and
@@ -1581,15 +1580,6 @@ struct EnvData {
     /// Mirrors OCaml `Env.functor_args` and drives aliasability checks.
     functor_args: HashSet<Ident>,
 
-    /// Persistent roots opened by the initial environment.
-    ///
-    /// OCaml compiler/core/res_compmisc.ml:48-63 installs implicit opens before
-    /// typechecking source items. `Env.normalize_path` can still force those
-    /// roots through compiler/ml/env.ml:865-875 because no source open selected
-    /// them. Source-level opens use the same component tables but should not be
-    /// classified as initial-env roots.
-    implicit_open_roots: PersistentHashSet<String>,
-
     /// Local constraints (for GADTs).
     local_constraints: PersistentHashMap<Path, Arc<TypeDeclaration>>,
 
@@ -1693,7 +1683,6 @@ impl Env {
                 module_components: IdTbl::new(),
                 modtypes: IdTbl::new(),
                 functor_args: HashSet::new(),
-                implicit_open_roots: PersistentHashSet::default(),
                 local_constraints: PersistentHashMap::default(),
                 constrained: None,
                 gadt_instances: super::context::GadtScopeRef::NONE,
@@ -2408,21 +2397,6 @@ impl Env {
         self.find_module_with_path(component_path.last())
             .ok()
             .is_some_and(|(selected_path, _)| selected_path.same(&component_path))
-    }
-
-    pub(crate) fn mark_implicit_open_root(&mut self, name: &str) {
-        self.data_mut().implicit_open_roots.insert(name.to_string());
-        self.bump_scope();
-    }
-
-    pub(crate) fn path_starts_with_implicit_opened_component(&self, path: &Path) -> bool {
-        let Some(component_path) = Self::first_dotted_component_path(path) else {
-            return false;
-        };
-        self.data
-            .implicit_open_roots
-            .contains(component_path.head().name())
-            && self.path_starts_with_opened_component(path)
     }
 
     pub(crate) fn has_module_ident(&self, id: &Ident) -> bool {
@@ -3513,7 +3487,6 @@ mod tests {
             env.add_local_constraint(Path::pident(id), declaration.clone())
         );
         extends!(env, env.add_gadt_instance_level(&ctx, 1));
-        extends!(env, env.mark_implicit_open_root("Stdlib"));
         let coerced = retained.implicit_coercion();
         assert_ne!(coerced.id(), original_id);
         assert!(!retained.is_implicit_coercion());

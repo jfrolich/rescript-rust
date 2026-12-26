@@ -8324,7 +8324,6 @@ pub fn initial_type_env(
                 ctx,
                 None,
             ) {
-                env.mark_implicit_open_root(name);
                 // OCaml `Res_compmisc.initial_env` opens implicit modules
                 // through `type_open` (compiler/core/res_compmisc.ml:48-63). In
                 // in-process and standalone builds alike, that reaches
