@@ -454,6 +454,101 @@ fn a_variable_left_weak_is_not_filled_by_a_later_type() {
     );
 }
 
+/// The same path before and after what changes its meaning: a new module of the name,
+/// an open that has one, a scope that is left. A later use has its own answer.
+#[test]
+fn a_path_that_means_something_else_later() {
+    judged(
+        &[
+            (
+                "module M = {let x = 1}\nmodule P = {let a: int = M.x\nmodule M = {let x = \"\"}\nlet b: string = M.x}\nlet c: int = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule P = {let a: int = M.x\nmodule M = {let x = \"\"}\nlet b: int = M.x}",
+                false,
+            ),
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet a: int = M.x\nopen O\nlet b: string = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet a: int = M.x\nopen O\nlet b: int = M.x",
+                false,
+            ),
+            // The open is left again.
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet a: int = M.x\nlet b: string = {open O\nM.x}\nlet c: int = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet b: string = {open O\nM.x}\nlet c: string = M.x",
+                false,
+            ),
+            (
+                "module M = {let x = 1}\nlet a: int = M.x\nlet b: string = {module M = {let x = \"\"}\nM.x}\nlet c: int = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nlet a: int = M.x\nlet b: int = {module M = {let x = \"\"}\nM.x}",
+                false,
+            ),
+            // A unit, then a module of its name.
+            (
+                "let a: int = Dep.v\nmodule Dep = {let v = \"\"}\nlet b: string = Dep.v",
+                true,
+            ),
+            (
+                "let a: int = Dep.v\nmodule Dep = {let v = \"\"}\nlet b: int = Dep.v",
+                false,
+            ),
+            (
+                "module N = Dep.Sub\nlet a: string = N.u\nmodule P = {module N = Dep.Sub.Deep\nlet b = N.d}",
+                true,
+            ),
+            (
+                "module N = Dep.Sub\nlet a: string = N.u\nmodule P = {module N = Dep.Sub.Deep\nlet b = N.u}",
+                false,
+            ),
+            // Types, constructors and labels go through the same modules.
+            (
+                "let a = Dep.A\nmodule Dep = {type t = A(int)}\nlet b = Dep.A(1)",
+                true,
+            ),
+            (
+                "let a = Dep.A\nmodule Dep = {type t = A(int)}\nlet b = Dep.A",
+                false,
+            ),
+            (
+                "type a = Dep.t\nmodule Dep = {type t = int}\nlet b: Dep.t = 1",
+                true,
+            ),
+            (
+                "let a = {Dep.x: 1, y: \"\"}\nmodule Dep = {type r = {x: string}}\nlet b = {Dep.x: \"\"}",
+                true,
+            ),
+            (
+                "let a = {Dep.x: 1, y: \"\"}\nmodule Dep = {type r = {x: string}}\nlet b = {Dep.x: 1}",
+                false,
+            ),
+            // Two paths that end alike.
+            (
+                "module P = {module M = {let x = 1}}\nmodule Q = {module M = {let x = \"\"}}\nlet a: int = P.M.x\nlet b: string = Q.M.x\nlet c: int = P.M.x",
+                true,
+            ),
+            (
+                "module P = {module M = {let x = 1}}\nmodule Q = {module M = {let x = \"\"}}\nlet a: int = P.M.x\nlet b: int = Q.M.x",
+                false,
+            ),
+            (
+                "module M = {let x = 1\nmodule M = {let x = \"\"}}\nlet a: int = M.x\nlet b: string = M.M.x\nlet c: int = M.x",
+                true,
+            ),
+        ],
+        "",
+    );
+}
+
 /// The warnings of modules and opens: place, text and order.
 #[test]
 fn the_warnings_of_modules_and_opens() {
@@ -498,6 +593,14 @@ fn the_warnings_of_modules_and_opens() {
         "module M = {let f = (x: Dep.t) => switch x {| A => 1}}",
         "module M = {let f = (x: Dep.t) => {let y = 1\nswitch x {| _ => 1 | A => 2}}\nlet g = x => 1}",
         "module M = {let rec f = x => x}",
+        // Each use of a path counts and is reported at its own place, also when the
+        // path was used before: a deprecated module twice, each open used, and the
+        // module that an open hides.
+        "let a = Dep.Old.o\nlet b = Dep.Old.o",
+        "module O = {module M = {let x = 1}}\nlet a = {open O\nM.x}\nlet b = {open O\nM.x}",
+        "module O = {module M = {let x = 1}}\nlet a = {open O\nM.x}\nlet b = {open O\n1}",
+        "module M = {let x = 1}\nmodule O = {module M = {let x = 2}}\nlet a = M.x\nopen O\nlet b = M.x\nlet c = M.x",
+        "let f = () => {module M = {let x = 1}\nM.x}\nlet g = () => {module M = {let x = 1}\n1}",
     ] {
         let old = todays_reports(&library, &[], text);
         let new = new_reports(&mut side, &[], text);
@@ -646,7 +749,13 @@ type Shape = (&'static str, u64, fn(usize) -> String);
 /// At 1,000 and 10,000: the steps are linear and the stack is not used.
 #[test]
 fn structures_cost_what_they_have() {
-    let shapes: [Shape; 8] = [
+    let shapes: [Shape; 9] = [
+        ("uses of one path", 19, |n| {
+            format!(
+                "module M = {{module N = {{module O = {{let x = 1}}}}}}\nlet y = [{}]",
+                "M.N.O.x, ".repeat(n)
+            )
+        }),
         ("modules one after another", 60, |n| {
             (0..n)
                 .map(|i| format!("module M{i} = {{let x = 1}}\n"))
