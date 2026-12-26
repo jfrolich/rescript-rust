@@ -17,7 +17,7 @@ tests/tests Async 11
 tests/tests Coercion 2
 tests/tests Dict 11
 tests/tests Exception 45
-tests/tests Expression 170
+tests/tests Expression 171
 tests/tests ExtensibleType 5
 tests/tests FunctorApplication 1
 tests/tests GadtConstructor 15
@@ -25,11 +25,12 @@ tests/tests Include 40
 tests/tests InlineRecord 16
 tests/tests Interface 32
 tests/tests Loop 12
-tests/tests Module 81
-tests/tests ModuleType 87
+tests/tests Module 83
+tests/tests ModuleType 89
 tests/tests Newtype 2
 tests/tests ObjectType 1
 tests/tests PolyType 1
+tests/tests PolyVariantType 1
 tests/tests PrivateType 4
 tests/tests Raw 16
 tests/tests RecordAttribute 7

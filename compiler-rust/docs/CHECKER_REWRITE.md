@@ -5993,7 +5993,8 @@ questions of the sixth turn are decisions 72 to 76.
     without number and level on both sides (`OldSeen::bare_nil`); one
     explained seed where an instance of such a body shares the `nil`
     with the destination is listed
-    (`EXPLAINED_OLD_DIFFERS`, 11,000,046).
+    (`EXPLAINED_OLD_DIFFERS`, 11,000,046; since corrected on the old side,
+    whose copies make the `nil` anew, so the seed agrees).
 78. **In the explaining mode the old checker does not keep what the
     second pass of a failed lowering expanded.** Seed 8,000,098 of the
     explained pattern plan: `fn(..)` against an object whose field is
@@ -6510,7 +6511,8 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      and it is the trace expansion above, as is 4,000,045, which
      differs only once the new side traces. So after the build
      `EXPLAINED_UNTIL_R3S` is empty, `EXPLAINED_OLD_DIFFERS` stays
-     `[8_000_098, 11_000_046]`, and the two seeds are
+     `[8_000_098, 11_000_046]` (the second agrees since the correction in
+     decision 77), and the two seeds are
      `EXPLAINED_NEW_DIFFERS`, the new side's until it expands a
      failed trace.
 111. **The cost for a unit without a member, measured, and the
@@ -6724,7 +6726,9 @@ tables).
        corrected since, both lists are gone).
      - Today's copy keeps `Tnil` as it keeps a variable, where
        `Subst.typexp` copies it: 7 seeds (`ROWS_OLD_NIL_DIFFERS`,
-       `UNIVARS_OLD_NIL_DIFFERS`); the answers agree.
+       `UNIVARS_OLD_NIL_DIFFERS`); the answers agree (corrected since:
+       unifying two rows links the `Tnil`, so a shared one changed the
+       type that was copied; both lists are gone).
      - Five seeds were pinned unclassified at the end of the first
        turn and are decided (second turn of the tenth). Three were the
        DESIGN's fault (16000113, 20000085, 81000256): `duplicate_type`
@@ -16444,8 +16448,9 @@ offer_unit_to_checker
     `check_nongen_schemes`, the usage checks, and freezing the signature.
 
     *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
-    construct the new checker covers, and an interface. `rows::has_tree` leaves a unit
-    with a derived item (231), and one with a module, an alias or an `open`, to the old road. An external of a relative path is an `include`
+    construct the new checker covers, and an interface. `rows::missing` leaves a unit
+    with a derived item (231), and one with a module, an alias or an `open`, to the old
+    road. An external of a relative path is an `include`
     (182), which both roads make by `typemod::include_external_as_value`. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
     today's road. A reader on the new road gets the segment itself, with the digest a converted one
@@ -16482,10 +16487,23 @@ offer_unit_to_checker
     does: without it warning 8 of a `let` lacks its hint about `let?`.
     Test: one unit for each kind of warning, under `new`: the old road takes it and today's
     text is printed once.
-    Nor does a unit with a polymorphic variant, an object, a coercion or a pattern `...t` (R6b):
-    `bridge/rows` and `bridge/types` have no form for them yet, and `has_tree` says no when a descriptor
-    of the unit's types is one of a row or an object, or `Rows::formless` is set. Whoever writes those
-    forms takes both conditions out. `t#row` needs a path through the unit there, as in the publication.
+    *A form without a tree* takes the old road, and never stops the bridge. `bridge/forms.rs` says of
+    each kind of expression, pattern, type descriptor and item whether it has one, or which
+    `Missing` it is; no match there has an arm for the rest. The builders match on what it
+    returns and not on the syntax, so a new kind does not compile until it is given an answer, and
+    one that is said to have a tree does not until the builders make it. `rows::missing` asks it of every
+    item, every node the walk left, every pattern and every descriptor of the unit, before `publish`;
+    the driver logs the answer as `tc-kept`. So whoever teaches the checker a form does nothing here,
+    and whoever builds its tree moves one line from `Missing` to a form.
+
+    The compiler does not see a new meaning of a node that has a tree already. Three of those
+    are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a mark
+    of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not, has no tree), and a
+    new field of `PexpFun`. A member or a declaration with a new representation is not: for that
+    the JavaScript is compared with the OCaml compiler's (`scripts/tc_coverage.py`).
+
+    Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
+    (R6b), and derived items (231). `t#row` needs a path through the unit, as in the publication.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
     is given, through today's constructor of `PortablePersStruct`; so the
     fingerprint, the hashes by item and `published_digest` are the same functions over
