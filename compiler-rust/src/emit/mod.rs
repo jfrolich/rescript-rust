@@ -31,7 +31,7 @@ pub(crate) mod rules_s;
 pub use raw::RawSegment;
 pub mod sourcemap;
 #[cfg(test)]
-mod sourcemap_compare;
+pub(crate) mod sourcemap_compare;
 mod start;
 mod walk;
 
