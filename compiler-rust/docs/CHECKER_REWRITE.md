@@ -15912,7 +15912,9 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     A `let module` declines (`RepeatedField`) where the value of a polymorphic field may be typed twice, and (`Module`) in a `let rec` when its module evaluates something: `Rec_check` asks for the use of the whole of `M` at `M.x`.
 111. **What a structure leaves.** Its bindings live in one scope. At its end, in this order: `check_js_names` over its values,
     extensions and modules, in one list and in source order (1310; at the top `default` keeps its name, below it does not), `Scopes::seal`
-    from the mark, `Scopes::leave`. Then the enclosing item pushes a `Module` binder with the table, arms warning 60, binds it. Binders and type
+    from the mark, `Scopes::leave`. Of the unit itself they are compared only when it exports a value whose name is more than letters, digits and `_`
+    (`WalkState::odd_names`), or has bound something that is no value but has a name in JavaScript, a module or an exception (`Binders::js_others`, set by
+    `Binders::push` from `BinderKind::js_field`, so that a new kind has to say what it is): two values with plain names are never one. Then the enclosing item pushes a `Module` binder with the table, arms warning 60, binds it. Binders and type
     indices of the inside stay valid, so a use through `M.x` is the binder itself. The module of a declaration is one word of
     `DeclRow`, a row of (parent, binder): the path printed and published (10.23) follows it. Nothing is copied: `prefix_idents` (env.ml:1506) has no counterpart.
 112. **A name once a structure** (612-645) needs no table: a type or module of the name is a repetition when `Scopes::head` of its key is

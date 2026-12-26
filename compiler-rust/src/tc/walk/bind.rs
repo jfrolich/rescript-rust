@@ -136,7 +136,7 @@ impl<'a> Walker<'a> {
 
     /// The body of a binding of an item is typed.
     pub(super) fn resume_bindings(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
-        let Item::Values(recursive, bindings) = self.current_item() else {
+        let Item::Values(recursive, bindings) = self.item else {
             unreachable!("the frame of a let");
         };
         let recursive = recursive == RecFlag::Recursive;
@@ -185,8 +185,9 @@ impl<'a> Walker<'a> {
         }
         self.pop_frame();
         if self.in_unit() {
-            let bound = &self.w.variables[variables as usize..];
-            self.w.exports.extend_from_slice(bound);
+            for at in variables as usize..self.w.variables.len() {
+                self.export(self.w.variables[at]);
+            }
             self.w.item_ends.push(self.w.exports.len() as u32);
         }
         if recursive {
@@ -197,10 +198,7 @@ impl<'a> Walker<'a> {
         } else {
             self.bind_variables(variables);
         }
-        Ok(Flow::Done(Typed {
-            ty: Ty(NONE),
-            flags,
-        }))
+        self.end_bindings(flags)
     }
 
     /// `type_let` up to the bodies (compiler/ml/typecore.ml:4943-5062): one level

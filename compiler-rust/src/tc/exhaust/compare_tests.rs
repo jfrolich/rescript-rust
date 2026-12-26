@@ -576,6 +576,7 @@ fn rest() {
         decls: &mut worker.decls,
         w: &mut worker.w,
         unit: unit.items,
+        item: crate::tc::unit::Item::Nothing,
     };
     let member = walker.member(record, 0).expect("a label");
     let pats = &mut walker.w.pats;
