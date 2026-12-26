@@ -1,0 +1,1 @@
+- Rust compiler: give the operator and JSX fragment hints in a type error only where OCaml does, not for a qualified function or a record that has the same name.
