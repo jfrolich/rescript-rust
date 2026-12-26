@@ -865,6 +865,7 @@ fn generated_matches_with_a_rest_mean_what_is_said() {
         wrong.len(),
         shown.join("\n\n")
     );
+    assert_eq!(unsaid, 0, "cases no value reaches without a warning");
     // Every value of these types exists, so what is left for a case is never impossible.
     // OCaml says 56 for some of these cases, as it types the rest again (K-1).
     assert!(!seen.contains_key("56"), "a warning 56");
