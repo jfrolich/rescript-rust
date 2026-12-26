@@ -16920,7 +16920,7 @@ units fall back for a library that is curried or has other names; the census of 
 
 ### 10.28 R6d as designed: module types, functors, `include`, packages, `module rec`
 
-Decisions are numbered from 290. Nothing is built and no figure is measured. Files without a directory are in compiler/ml. The programs of the table
+Decisions are numbered from 290. Built: the alias of a module of another unit as an instance (290, 291); of the rest nothing, and no figure of it is measured. Files without a directory are in compiler/ml. The programs of the table
 were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,functor,package,recmodule}.rs`, `publication/modules.rs`; arms in `walk/structure.rs`,
 `names.rs`, `foreign.rs`. It stands on 110 to 124 (structures) and on the inclusion of R6f (10.27, on its branch), called and not written again.
 
@@ -16945,6 +16945,8 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
       followed to that prototype: a step for each signature it is nested in. So a module type in a functor sees the functor's parameter, in every application.
     - *A scheme without an owned type is shared*, not copied. A variable that is not generic is shared always (`Subst.typexp`): two applications of a functor whose body leaves `ref(None)` have ONE variable.
     - The kernel sees ordinary rows, and asks nothing of an instance: the types a manifest names are entered with it (decision 43).
+    - *Measured* (instructions a line, the same line without an alias taken off): a value through an alias costs 61 at a use, 68 before; at its FIRST use in the unit 438, 384 before.
+      For the tuning pass of the core: where the 54 come from is not known. A guess: `given` and `found` each have a list of keys, emptied at the end of the unit, where one list was enough.
 291. **Two sources of nodes, one rule.** A type of a prototype of this unit is copied from the graph, one of another unit is translated from its segment by `ForeignTypes::fill`, which has the context already
     (`named_in`). Both ask `type_of` which row a name gets. `Spelling` becomes `Instance` with `How::Same`, `spelled` and its key go to `instance.rs`: an alias is then one more instance, for this unit as for another, and
     `AliasedLocalType` is gone: `N.pair` for `module M = {type t; type pair = (t, t)}` is `(N.t, N.t)`.
