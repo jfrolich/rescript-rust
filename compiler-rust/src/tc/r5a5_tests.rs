@@ -295,7 +295,6 @@ fn what_is_not_built_declines_under_its_name() {
         ("A | @foo @ppwarning(\"x\") B(int)", WarningAttribute),
         ("A | B({x: int})", InlineRecord),
         ("A | ...k", VariantSpread),
-        ("k = K | L", Reexport),
         ("A | B(int, module(S))", PackageType),
     ] {
         for text in [

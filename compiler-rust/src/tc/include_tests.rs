@@ -845,6 +845,67 @@ fn a_declaration_is_linear_in_its_members() {
     }
 }
 
+/// Private types and types that repeat others: a group of n that name each other, and
+/// a chain in which each repeats the one before. The kernel expands a private type that
+/// repeats another at each comparison of its members.
+#[test]
+fn private_and_repeated_types_are_linear() {
+    use super::r5a3_tests::linear;
+    let group = |n: usize, one: &dyn Fn(usize) -> String| {
+        let all =
+            (0..n).map(|at| format!("{} {}\n", if at == 0 { "type rec" } else { "and" }, one(at)));
+        all.collect::<String>()
+    };
+    let next = |at: usize, n: usize| (at + 1) % n;
+    let private = |n: usize| {
+        group(n, &|at| {
+            format!("t{at} = private A{at} | B{at}(t{})", next(at, n))
+        })
+    };
+    linear("private variants", private, true, 100);
+    let chain = |n: usize| {
+        group(n, &|at| match at {
+            0 => "t0 = private int".to_string(),
+            _ => format!("t{at} = private t{}", at - 1),
+        })
+    };
+    linear("a chain of private types", chain, true, 100);
+    for private in ["", "private "] {
+        let repeated = |n: usize| {
+            let all = |own: &str, other: &str| {
+                group(n, &|at| {
+                    let other = other.replace('#', &at.to_string());
+                    format!("{own}{at} = {other}A{at} | B{at}({own}{})", next(at, n))
+                })
+            };
+            all("u", "") + &all("t", &format!("{private}u# = "))
+        };
+        linear("repeated types", repeated, true, 200);
+    }
+}
+
+/// `type rec t = private X.t = A | B(t)`, a thousand times over: each repeats the one
+/// before. OCaml compares two of its members by their expansions, which are as long.
+#[test]
+fn a_chain_of_repeated_private_types_ends() {
+    let steps_at = |n: usize| {
+        let mut text = "type rec t0 = A | B(t0)\n".to_string();
+        for at in 1..=n {
+            text += &format!("type rec t{at} = private t{} = A | B(t{at})\n", at - 1);
+        }
+        let (arena, structure) = parsed(&text);
+        let mut side = NewSide::new();
+        let unit = unit_of(&arena, &structure);
+        steps::scope(|| {
+            let answer = side.worker.walk(&unit, &mut side.units);
+            assert_eq!(answer, Ok(()));
+        })
+    };
+    let (small, large) = (steps_at(100), steps_at(1_000));
+    println!("{small} steps at 100, {large} at 1,000");
+    assert!(large <= 110 * small, "{small} {large}");
+}
+
 /// The runtime items of a module in the order of their binders are those of OCaml's
 /// signature in its order (compiler/ml/typedtree.ml:497-529), which is the order of
 /// the fields of the JavaScript object: a field by its place in the type, an alias

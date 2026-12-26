@@ -64,7 +64,6 @@ pub enum Declined {
     InlineRecord,
     RecordSpread,
     VariantSpread,
-    Reexport,
     ObjectType,
     PolyVariantType,
     PolyType,

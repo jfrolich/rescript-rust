@@ -6,6 +6,7 @@
 //! at the bottom. What needs no expression is done in [`Walker::next_item`]'s loop.
 
 use super::super::graph::{CONSTR, NONE, Ty, VAR};
+use super::super::include::Tables;
 use super::super::module::{ModuleItem, Structure};
 use super::super::names::{ModuleShape, PathError, PathErrorKind};
 use super::super::report::read_module_deprecation;
@@ -18,7 +19,7 @@ use super::{ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Wa
 use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, ModExprIdx};
 use crate::parser::ast::{
     Attributes, ExpressionDesc, ExtensionConstructor, ExtensionConstructorKind, Loc, ModuleBinding,
-    OpenDescription, OverrideFlag, StringLoc, TypeDeclaration,
+    OpenDescription, OverrideFlag, StringLoc, TypeDeclaration, TypeKind,
 };
 
 /// What the frame of a structure asked for.
@@ -323,6 +324,14 @@ impl<'a> Walker<'a> {
         }
         self.decls.check_group(&mut self.annot, recursive, group)?;
         let first = self.decls.group;
+        // `check_abbrev` of each (compiler/ml/typedecl.ml:1674), the last step of a group.
+        for (type_index, declaration) in (first..).zip(group) {
+            if declaration.ptype_manifest.is_some()
+                && declaration.ptype_kind != TypeKind::Ptype_abstract
+            {
+                self.reexport(type_index)?;
+            }
+        }
         if self.w.weak || open.scoped {
             let scope = self.annot.c.g.level;
             // The `t#row` of the group too.
@@ -342,6 +351,29 @@ impl<'a> Walker<'a> {
             structure: open.node,
         });
         Ok(())
+    }
+
+    /// `Declarations::reexport` of a type of the unit, and its cost.
+    fn reexport(&mut self, type_index: u32) -> Result<(), Stop> {
+        let mut repeated = std::mem::take(&mut self.w.repeated);
+        let mut tables = Tables {
+            c: &mut *self.annot.c,
+            scopes: &mut *self.annot.scopes,
+            decls: &*self.decls,
+            st: &mut *self.annot.st,
+            schemes: &self.w.schemes,
+            units: &mut *self.annot.units,
+            arena: self.annot.arena,
+            items: self.unit,
+            arities: &self.w.arities,
+        };
+        let same = repeated.reexport(&mut tables, type_index);
+        self.w.repeated = repeated;
+        if same? {
+            return Ok(());
+        }
+        let loc = self.decls.rows[type_index as usize].loc;
+        Err(self.refuse(ErrorKind::NotRepeated, loc, type_index))
     }
 
     /// `Pstr_exception` (compiler/ml/typemod.ml:1541): a name once a structure among its

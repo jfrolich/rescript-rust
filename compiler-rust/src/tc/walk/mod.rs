@@ -22,6 +22,7 @@ use super::names::PathErrorKind;
 use super::pattern::{Pats, is_var};
 use super::possible::Possible;
 use super::relate::Coercion;
+use super::same_declaration::Declarations;
 use super::scope::{Binder, TableId};
 use super::template::Template;
 use super::unify::GADT_MEMBER;
@@ -370,6 +371,9 @@ pub enum ErrorKind {
     /// `#...t` and `...t`.
     NotAVariantType,
     TypeParamsNotSupported,
+    /// `Definition_mismatch` of a type that repeats another with its members, at the
+    /// declaration. `a`: the type; `WalkState::repeated` has the differences.
+    NotRepeated,
     /// A value has the `t#row` of a fixed type in its type. `a`: its binder.
     RowTypeInSignature,
     /// The unit is not what its interface says (`Includemod.Error`). `a`: the binder
@@ -466,6 +470,8 @@ pub struct WalkState {
     /// (R5b-6)
     pub extensions: Vec<Binder>,
     pub js_names: JsNames,
+    /// The comparison of the last re-export with what it repeats. (R6f)
+    pub repeated: Declarations,
     /// The `t#row` of the fixed types, their binders ascending. (R6b)
     pub fixed_rows: Vec<FixedRow>,
     /// Kept from one use to the next, its content for none.
@@ -570,6 +576,7 @@ impl WalkState {
             item_ends,
             extensions,
             js_names: _,
+            repeated,
             fixed_rows,
             leaving: _,
             unpublished,
@@ -615,6 +622,7 @@ impl WalkState {
         groups.clear();
         item_ends.clear();
         extensions.clear();
+        repeated.reset();
         fixed_rows.clear();
         *unpublished = false;
         *odd_names = false;

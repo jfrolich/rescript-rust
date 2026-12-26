@@ -11867,7 +11867,7 @@ annotation node (N).
 | 19 | `name_recursion` (1656-1660) | nothing: it names the row of a fixed type, which is declined | | 0 |
 | 20 | `required`: `add_injectivity` of the written variances (1662-1667) | `Decls::properties` reads the marks from the parse tree (`Stated`, R5a-7) | | 1 a parameter |
 | 21 | `compute_properties_fixpoint env decls required ..` (1668-1672): on `env`, the environment BEFORE the group, to which the fixpoint adds the declarations itself each round; not on `newenv` | `Decls::properties` (R5a-7): immediacy, then `@immediate` (1420-1427), then the variances to their end by a work list, then the signs, with every variance final. The bytes of the group are read and written in place: 10.17 | `TypeTable::occurs` | 1 a node and part, again only when one grew |
-| 22 | `check_abbrev` each: re-exportation (1674; `check_coherence` raises `Definition_mismatch` 923, 925 and `Unavailable_type_constructor` 924) | declined (`Reexport`) | | 0 |
+| 22 | `check_abbrev` each: re-exportation (1674; `check_coherence` raises `Definition_mismatch` 923, 925 and `Unavailable_type_constructor` 924) | `Walker::reexport` (R6f) | `Declarations` | 1 a member, and its types |
 | 23 | the final declarations (1676-1680) | `Decls::properties` writes `TypeTable::variances`, `occurs`, `injective_bits` | | 1 a parameter |
 
 The 23 rows are the 23 steps of the first-pass reading of the pull
@@ -11974,7 +11974,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `InlineRecord` | `A({x: int})`, an inline record definition (`ptype_origin`) | R6e |
 | `RecordSpread` | `{...a, x: int}` in a record type | R6e |
 | `VariantSpread` | `A | ...b` in a variant type | R6e |
-| `Reexport` | `type t = M.t = A | B`, `type t = u = {x: int}` | R6f |
 | `Arity` | a type of more than 65,535 parameters, a constructor of more than 65,535 arguments (10.17, decision 55) | none |
 | `ObjectType` | `{"x": int}`, `{..}` in an annotation | R6b |
 | `PolyVariantType` | `[#a | #b]` in an annotation | R6b |
@@ -13448,8 +13447,7 @@ compiler, each program a file of its own.
     the row is a type without a definition, as a stub is.
 37. **What declines, by name:** a spread `RecordSpread`; an optional
     field, `@as` and any attribute of a field `RecordAttribute`; a record
-    in a record `InlineRecord`; `@unboxed` `Unboxed`; a manifest beside
-    the definition `Reexport`. An alias of a variable of a binder
+    in a record `InlineRecord`; `@unboxed` `Unboxed`. An alias of a variable of a binder
     declines as `PolyType` (10.12, decision 16), and is the only reason
     the generated records decline. Every attribute of a declaration is
     read: `@foo @unboxed` is `Unboxed`.
@@ -14254,7 +14252,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `PrivateRow`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -16974,8 +16972,7 @@ units fall back for a library that is curried or has other names; the census of 
 ### 10.27 R6f as designed: interfaces, inclusion, private and re-exported types
 
 Replaces 6.9 (f). Decisions are numbered from 260. Built: the comparison of values, types and exceptions, private rows included, the end of a unit
-with an interface, and its coercion for the lowering (264). Not built: modules, the printed text of its warning 3 (such a unit keeps the old road),
-re-exports (268). No figure is measured. Files without a directory are in
+with an interface, and its coercion for the lowering (264). Not built: modules, the printed text of its warning 3 (such a unit keeps the old road). No figure is measured. Files without a directory are in
 compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc/include.rs`; arms in `decl.rs`, `unit.rs`, `walk/structure.rs`.
 
 260. **One comparison, three callers.** `Includes::include(have, want)` compares two structures: a unit with its interface, a module inside
@@ -17036,7 +17033,7 @@ compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc
     made only when the names differ somewhere (`align`, includecore.ml:377). All label types are one call of `equal`; a second round, label by label, runs after a failure only.
 268. **Re-exports.** The manifest's HEAD as written is looked up, not expanded: `Z.v = A` for an abbreviation `v` of `X.t` is refused, "kinds differ". The arguments
     must be the parameters, in order. The declaration is asked with `equality`, which marks the constructors of both. Its own type is not substituted: it has the manifest, expands to
-    the other type, private or not, and `type rec t = private X.t = A | B(t)` is accepted. The scan stops declining; the manifest of a data type is an abbreviation for the kernel (`ABBREV | DATATYPE`).
+    the other type, private or not, and `type rec t = private X.t = A | B(t)` is accepted. Built: `Declarations::reexport`, asked by `Walker::type_item` after the group; the manifest of a data type is an abbreviation for the kernel (`ABBREV | DATATYPE`).
 269. **Private types that are no row.** The kernel has them (`expand::PRIVATE`, `ExpandMode::Opt`). Built: the bit in `Decls::enter`, and `PRIVATE` in place of `ABBREV` in its `TypeInfo` (`decl::expansion_flag`); decision 56's variance from
     the source instead of by hand; well-foundedness through the manifest as for a public one; building a private constructor or record is an error, matching and reading are not; writing a
     mutable field is warning 111. A manifest against a private one of the interface is expanded step by step, privately, until it is equal (`check_super`, includecore.ml:156-166).

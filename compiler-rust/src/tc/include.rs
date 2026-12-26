@@ -15,10 +15,9 @@ use super::decl::Decls;
 use super::foreign::{Origin, is_deprecated};
 use super::graph::{NONE, Ty};
 use super::module::Structure;
-use super::same_declaration::Declarations;
+use super::same_declaration::{Declarations, says_deprecated};
 use super::scope::{
-    Binder, BinderKind, DEPRECATED, HIDDEN, Key, Namespace, POSITIVE, Scopes, UnitSource,
-    WarningKind,
+    Binder, BinderKind, HIDDEN, Key, Namespace, POSITIVE, Scopes, UnitSource, WarningKind,
 };
 use super::segment::{Range, Segment, SignatureKind};
 use super::unify::Checker;
@@ -81,9 +80,7 @@ struct Pair<'a, 's> {
 /// compiler/ml/builtin_attributes.ml:122-125). O(1), and the attributes of a wanted
 /// item whose binder is.
 fn deprecated(scopes: &mut Scopes, binder: Binder, segment: &Segment, attributes: Range) {
-    let said = scopes.binders.used[binder.0 as usize] & DEPRECATED != 0
-        || scopes.quiet_deprecations.binary_search(&binder).is_ok();
-    if said && !is_deprecated(segment, attributes) {
+    if says_deprecated(scopes, binder) && !is_deprecated(segment, attributes) {
         scopes.warn(WarningKind::DeprecatedInclusion, NONE, binder.0, 0);
     }
 }

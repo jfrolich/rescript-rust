@@ -93,7 +93,7 @@ const BOTH: &[(&str, Says)] = &[
         Scan(Declined::VariantRuntime),
     ),
     ("type tNN = | @as(1) A", Scan(Declined::VariantRuntime)),
-    ("type tNN = int = A | B", Scan(Declined::Reexport)),
+    ("type tNN = int = A | B", Walk(Stop::Error)),
     ("type tNN = private int", Checked),
     (
         "type tNN = private ([> #a] as 'r)",
@@ -270,7 +270,6 @@ fn a_declaration_declines_for_what_is_written_first() {
             "@deprecated @unboxed type t = A(int)".into(),
             Declined::Unboxed,
         ),
-        ("type t = int = private A".into(), Declined::Reexport),
         (
             "type t = private A | ...int".into(),
             Declined::VariantSpread,
@@ -302,7 +301,7 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::Unboxed,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 14]
+    ] as [(String, Declined); 13]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));

@@ -631,11 +631,7 @@ fn a_written_unit_compiles_as_todays() {
     none_differs(&wrong);
     println!("{old_road:#?}\nwith links followed: {unlinked}");
     assert!((8..=14).contains(&unlinked), "{unlinked}");
-    // A repeated manifest is another slice's (`Declined::Reexport`).
-    assert!(
-        old_road.iter().all(|(_, text)| text.contains("= A")),
-        "{old_road:#?}"
-    );
+    assert!(old_road.is_empty(), "{old_road:#?}");
 }
 
 /// Those of [`PROGRAMS`] that the lowering refuses: their externals have names it does not
@@ -953,6 +949,24 @@ fn private_types_compile_as_todays() {
         "type t = private {a: int, b?: int}\nlet f = (x: t) => x.a\nlet g = ({a}: t) => a",
         "type rec t = private A(t) | B\nlet f = x => switch x { | A(A(_)) => 1 | A(B) => 2 | B => 3 }",
         "type u = private Far.p\ntype w = private Far.v\nlet f = (x: Far.v) => switch x { | A => 0 | B(n) => n }",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+}
+
+/// A unit with types that repeat others with their members, private ones too.
+#[test]
+fn repeated_types_compile_as_todays() {
+    let library = Library::new(&[(
+        "Far",
+        "type v = A | B(int)\ntype r<'a> = {a: 'a, mutable b?: int}\ntype rec g<'a> = N(int): g<int> | M: g<string>",
+    )]);
+    let texts = [
+        "type v = Far.v = A | B(int)\nlet x = B(1)\nlet f = (y: Far.v) => switch y { | A => x | B(_) => A }",
+        "type r<'a> = Far.r<'a> = {a: 'a, mutable b?: int}\nlet f = (x: Far.r<int>) => x.a\nlet y = f({a: 1})",
+        "type v = Far.v = private A | B(int)\nlet f = (x: v) => switch x { | A => 0 | B(n) => n }",
+        "type u = K | L(u)\ntype v = u = K | L(u)\nlet f = (x: v): u => L(x)\nlet y = f(K)",
+        "type rec g<'a> = Far.g<'a> = N(int): g<int> | M: g<string>\nlet x = N(1)",
+        "type rec t = private u = A | B(t) and u = A | B(u)\nlet f = x => switch x { | A => 0 | B(_) => 1 }",
     ];
     compile_as_todays(&library, &[&[]], &texts);
 }

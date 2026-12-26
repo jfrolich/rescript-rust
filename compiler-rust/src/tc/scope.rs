@@ -643,8 +643,9 @@ pub enum WarningKind {
     /// attributes. `a`: its row in `WalkState::external`, `b`: its
     /// number. (R6e)
     External,
-    /// Warning 3 of the inclusion of the unit in its interface, at the file: an item is
-    /// deprecated and the interface does not say so. `a`: its binder. (R6f)
+    /// Warning 3 of an inclusion: an item is deprecated and what is asked for does not say
+    /// so. At the file for the interface of the unit, at the declaration for a re-export.
+    /// `a`: the binder of the item, or of what repeats it. (R6f)
     DeprecatedInclusion,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill

@@ -308,10 +308,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     if u16::try_from(declaration.ptype_params.len()).is_err() {
         return Err(Declined::Arity);
     }
-    let abstract_kind = declaration.ptype_kind == TypeKind::Ptype_abstract;
-    if !abstract_kind && declaration.ptype_manifest.is_some() {
-        return Err(Declined::Reexport);
-    }
     if declaration.ptype_private == PrivateFlag::Private && is_fixed(arena, declaration) {
         // `t#row` would need the constraint too (typedecl.ml:1490), and a type
         // that holds itself through its alias a name (`name_recursion`,

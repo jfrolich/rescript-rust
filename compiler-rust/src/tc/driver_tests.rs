@@ -416,6 +416,221 @@ fn private_types_have_todays_verdict() {
     }
 }
 
+/// What the programs of [`REPEATED`] repeat.
+const REPEATED_TYPES: &str = r#"type v = A | B(int)
+type r = {a: int, mutable b: string, c?: int}
+type p<'a> = P('a) | Q
+type two<'a, 'b> = {x: 'a, y: 'b => unit}
+type pv = private A | B(int)
+type pr = private {a: int}
+type abs
+type ab = v
+type again = v = A | B(int)
+type d = @deprecated("no") D | E
+@deprecated("no") type dt = F | G
+type rec self = Leaf | Node(self, self)
+type rec g<'a> = N(int): g<int> | M: g<string>
+type con<'a> = K('a) constraint 'a = int
+type inv<'a> = {mutable i: 'a}
+type fn = Fn(v => r)"#;
+
+/// The same as what has a representation of its own, which a unit's own type cannot have
+/// yet.
+const REPEATED_FOREIGN: &str = r#"
+@unboxed type ub = U(int)
+@tag("k") type tg = T(int) | S(int)
+type asv = | @as("x") X | Y
+type asr = {@as("x") f: int}
+type inl = I({a: int})"#;
+
+/// Types that repeat another with its members, with OCaml's verdict (`check_coherence`,
+/// compiler/ml/typedecl.ml:901).
+const REPEATED: &[(&str, bool)] = &[
+    ("type v = Far.v = A | B(int)", true),
+    (
+        "type v = Far.v = A | B(int)\nlet f = (x: Far.v): v => x\nlet y: Far.v = A",
+        true,
+    ),
+    ("type v = Far.v = A", false),
+    ("type v = Far.v = A | B(int) | C", false),
+    ("type v = Far.v = B(int) | A", false),
+    ("type v = Far.v = A | B(string)", false),
+    ("type v = Far.v = A | B(int, int)", false),
+    ("type v = Far.v = A | C(int)", false),
+    ("type v = Far.v = {a: int}", false),
+    (
+        "type r = Far.r = {a: int, mutable b: string, c?: int}",
+        true,
+    ),
+    ("type r = Far.r = {a: int, b: string, c?: int}", false),
+    (
+        "type r = Far.r = {a: int, mutable b: string, c: int}",
+        false,
+    ),
+    (
+        "type r = Far.r = {a: int, mutable b: string, c: option<int>}",
+        false,
+    ),
+    (
+        "type r = Far.r = {mutable b: string, a: int, c?: int}",
+        false,
+    ),
+    ("type r = Far.r = {a: int, mutable b: string}", false),
+    (
+        "type r = Far.r = {a: string, mutable b: string, c?: int}",
+        false,
+    ),
+    ("type p<'a> = Far.p<'a> = P('a) | Q", true),
+    ("type p<'b> = Far.p<'b> = P('b) | Q", true),
+    ("type p = Far.p<int> = P(int) | Q", false),
+    ("type p<'a> = Far.p<int> = P(int) | Q", false),
+    ("type p<'a, 'b> = Far.p<'a> = P('a) | Q", false),
+    ("type p<'a> = Far.p<array<'a>> = P(array<'a>) | Q", false),
+    ("type p<'a> = Far.p<'a> = P(int) | Q", false),
+    (
+        "type two<'a, 'b> = Far.two<'a, 'b> = {x: 'a, y: 'b => unit}",
+        true,
+    ),
+    (
+        "type two<'a, 'b> = Far.two<'b, 'a> = {x: 'b, y: 'a => unit}",
+        false,
+    ),
+    (
+        "type two<'b, 'a> = Far.two<'b, 'a> = {x: 'b, y: 'a => unit}",
+        true,
+    ),
+    (
+        "type two<+'a, -'b> = Far.two<'a, 'b> = {x: 'a, y: 'b => unit}",
+        true,
+    ),
+    (
+        "type two<-'a, +'b> = Far.two<'a, 'b> = {x: 'a, y: 'b => unit}",
+        false,
+    ),
+    ("type v = Far.pv = A | B(int)", false),
+    ("type v = Far.pv = private A | B(int)", true),
+    ("type v = Far.v = private A | B(int)", true),
+    ("type v = Far.v = private A | B(int)\nlet x: v = A", false),
+    (
+        "type v = Far.v = private A | B(int)\nlet x: Far.v = A\nlet y = (x :> v)",
+        false,
+    ),
+    ("type r = Far.pr = {a: int}", false),
+    (
+        "type r = Far.pr = private {a: int}\nlet f = (x: r) => x.a",
+        true,
+    ),
+    ("type v = Far.abs = A", false),
+    ("type v = Far.ab = A | B(int)", false),
+    ("type v = Far.again = A | B(int)", true),
+    (
+        "type v = Far.again = A | B(int)\nlet f = (x: v): Far.v => x",
+        true,
+    ),
+    ("type v = int = A | B(int)", false),
+    ("type v = array<int> = A", false),
+    ("type v = (int, int) = A", false),
+    ("type v = int => int = A", false),
+    ("type v<'a> = 'a = A", false),
+    ("type v = no = A", false),
+    ("type v = Far.nothere = A", false),
+    ("type d = Far.d = D | E", true),
+    ("type d = Far.d = @deprecated(\"no\") D | E", true),
+    ("type d = Far.d = @deprecated(\"other\") D | E", true),
+    ("type d = Far.dt = F | G", true),
+    ("@deprecated(\"no\") type d = Far.dt = F | G", true),
+    ("type u = Far.ub = U(int)", false),
+    ("type u = Far.tg = T(int) | S(int)", false),
+    ("type u = Far.asv = X | Y", false),
+    ("type u = Far.asr = {f: int}", false),
+    ("type u = Far.inl = I(int)", false),
+    ("type rec s = Far.self = Leaf | Node(s, s)", true),
+    (
+        "type rec s = Far.self = Leaf | Node(Far.self, s)\nlet x = Node(Leaf, Leaf)",
+        true,
+    ),
+    ("type rec s = Far.self = Leaf | Node(int, s)", false),
+    ("type s = Far.self = Leaf | Node(Far.self, Far.self)", true),
+    (
+        "type rec g<'a> = Far.g<'a> = N(int): g<int> | M: g<string>",
+        true,
+    ),
+    (
+        "type rec g<'a> = Far.g<'a> = N(int): g<int> | M: g<int>",
+        false,
+    ),
+    ("type rec g<'a> = Far.g<'a> = N(int) | M", false),
+    (
+        "type rec g<'a> = Far.g<'a> = N(int): g<int> | M: g<string>\nlet f = (type a, x: g<a>): a => switch x { | N(n) => n | M => \"\" }",
+        true,
+    ),
+    ("type c<'a> = Far.con<'a> = K('a) constraint 'a = int", true),
+    ("type c<'a> = Far.con<'a> = K('a)", true),
+    ("type i<'a> = Far.inv<'a> = {mutable i: 'a}", true),
+    ("type i<+'a> = Far.inv<'a> = {mutable i: 'a}", false),
+    ("type fn = Far.fn = Fn(Far.v => Far.r)", true),
+    (
+        "type rec a = Far.v = A | B(int) and b = a = A | B(int)",
+        true,
+    ),
+    (
+        "type rec b = a = A | B(int) and a = Far.v = A | B(int)",
+        true,
+    ),
+    ("type rec t = t = A", false),
+    ("type rec t = u = A and u = t = A", false),
+    ("type o<'a> = option<'a> = None | Some('a)", true),
+    ("type l<'a> = list<'a> = Nil", false),
+    ("type b = bool = True | False", false),
+    (
+        "type rs<'a, 'b> = result<'a, 'b> = Ok('a) | Error('b)",
+        true,
+    ),
+    (
+        "type rs<'a, 'b> = result<'a, 'b> = Error('b) | Ok('a)",
+        false,
+    ),
+    ("type e = exn = A", false),
+    (
+        "module M = {type v = Far.v = A | B(int)}\nlet x: M.v = A\nlet f = (x: Far.v) => x == x\nlet y = f(x)",
+        true,
+    ),
+    (
+        "type v = Far.v = A | B(int)\nlet f = x => switch x { | A => 0 | B(n) => n }\nlet z = f((A: Far.v))",
+        true,
+    ),
+    (
+        "type r = Far.r = {a: int, mutable b: string, c?: int}\nlet f = (x: Far.r) => x.a\nlet y = f({a: 1, b: \"\"})\nlet z = {a: 2, b: \"\"}",
+        true,
+    ),
+    (
+        "type v = Far.v = A | B(int)\ntype w = v = A | B(int)\nlet x: w = B(2)\nlet y: Far.v = x",
+        true,
+    ),
+    ("@immediate type v = Far.v = A | B(int)", false),
+    (
+        "type v = Far.v = A | B(int)\ntype b = array<v>\nlet x: b = [A]\nlet y: array<Far.v> = x",
+        true,
+    ),
+];
+
+/// Each of a type of another unit and of one of a module of the unit.
+#[test]
+fn repeated_types_have_todays_verdict() {
+    let mut build = Build::new();
+    build.add("Far", &[REPEATED_TYPES, REPEATED_FOREIGN].concat());
+    let foreign = ["Far.ub", "Far.tg", "Far.asv", "Far.asr", "Far.inl"];
+    for &(text, accepted) in REPEATED {
+        assert_eq!(build.accepts("Case", text), accepted, "{text}");
+        if foreign.iter().any(|name| text.contains(name)) {
+            continue;
+        }
+        let text = text.replace("Far.", "Near.");
+        let text = format!("module Near = {{\n{REPEATED_TYPES}\n}}\n{text}");
+        assert_eq!(build.accepts("Case", &text), accepted, "{text}");
+    }
+}
+
 /// The opens and flags a file sets for itself, and those of the build.
 #[test]
 fn a_unit_is_checked_with_its_opens() {
