@@ -8347,7 +8347,8 @@ fn add_signature_to_env_with_options_inner(
     // Components of an in-process unit keep their value types naming the
     // unit's items (`Unit.t`); re-root the opened values at the component
     // path like `prefix_idents` does (env.ml:1454-1481, 1530-1538).
-    if let Some(source) = precomputed_components.and_then(|c| c.rerooted_value_source())
+    let strengthen_source = precomputed_components.and_then(|c| c.rerooted_value_source());
+    if let Some(source) = strengthen_source
         && !reroot_prefixes.iter().any(|(from, _)| from.same(source))
     {
         reroot_prefixes.push((*source, *module_path));
@@ -8594,6 +8595,17 @@ fn add_signature_to_env_with_options_inner(
                         }
                     }
                     ModuleType::MtySignature(_) | ModuleType::MtyFunctor { .. } => {}
+                }
+                // An alias of a module is scraped to that module's signature,
+                // strengthened: a child is an alias of the module's child
+                // (compiler/ml/env.ml:1440-1446, mtype.ml:93-97).
+                if let Some(source) = strengthen_source
+                    && !matches!(md.md_type, ModuleType::MtyAlias(..))
+                {
+                    md.md_type = ModuleType::MtyAlias(
+                        AliasPresence::MtaPresent,
+                        Arc::new(Path::pdot_pos(*source, id.name(), module_pos)),
+                    );
                 }
                 if as_opened {
                     let direct_persistent_alias = matches!(
