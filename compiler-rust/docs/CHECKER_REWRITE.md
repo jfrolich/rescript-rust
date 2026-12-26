@@ -14734,13 +14734,32 @@ its families to those above it. Whole units, and their share of the lines:
     structure's scope after its bodies, before them when recursive. The kernel's
     memos are forgotten when the environment changes
     (compiler/ml/ctype.ml:1163): `Scopes::environment` numbers them, and the walk
-    hands the number to `Checker::set_env` when the scope changed. A type, a module, a
-    module type, an open and a local constraint give a new number, a scope that is
-    left gives the old one back. A value gives none: it cannot change an expansion, and
-    OCaml, which compares environments by address, says itself that it forgets more
-    than it must (ctype.ml:1153-1158). `Scopes::number_values` numbers every binding, for
-    a test that the verdicts and the types are the same both ways. That
+    hands the number to `Checker::set_env` when the scope changed. A binding gives the
+    number of its binder, an open and a local constraint a new one, a scope that is
+    left the old one. So the environment of a pattern has a number before its variables
+    are in scope: the patterns of a `switch` are unified each in its own (4861). That
     answers question 4 of 8.6.
+    *Corrected by R5b-6:* a value gave none, since no type means another after it, and
+    OCaml says itself that it forgets more than it must (ctype.ml:1153-1158). But a
+    program can tell. An expansion is a graph, a use can name a part of it, and the next
+    use that finds it in the memo has the name. With `type il = list<int>` and
+    `type fn = int => list<int>`:
+
+    | Program | OCaml |
+    |---|---|
+    | `(f: fn, g: fn) => ((f(1): il), g(1))` | `(fn, fn) => (il, il)` |
+    | `(f: fn, g: fn) => (switch 1 { \| a => (f(1): il) }, g(1))` | `(fn, fn) => (il, list<int>)` |
+    | the same with `_` for `a` | `(fn, fn) => (il, il)` |
+    | `let a = (f: fn) => (f(1): il)`, then `let b = (f: fn) => f(1)` | `b: fn => list<int>` |
+
+    The last was right before too, since a `let` ends with a generalization, which
+    forgets the memo of the types without parameters (519); a parameter, the variables of
+    a case, a loop's index and a local exception end with none.
+    Nor is the memo forgotten when the scope changes, but at the next expansion in
+    another environment (1188), of any constructor: a copy links to the node the memo
+    has (779) without a look at the environment. With `Again.S.r4` an alias of
+    `Shapes.r4`, `({Again.S.y: "", x: 1}, (_x => {Again.S.y: "", x: 1})(1))` has one
+    node for both records: nothing was expanded below `_x`.
 82. **Levels, exactly where OCaml has them.** `g` is `generalize`, `gs`
     `generalize_structure`, `ge` `generalize_expansive`.
 
@@ -15350,7 +15369,7 @@ variable nobody uses is 26 in a `let` inside an expression,
 and 27 when another variable of its pattern is used (typecore.ml:5018-5051): a pattern
 of several variables there has a row, `Scopes::local_patterns`, read for a warning only.
 
-**Three lowerings that no test needs.** Each was left out alone, and all three at once,
+**Lowerings that no test needs.** Each of the first three was left out alone, and all three at once,
 and nothing failed: a program that shows one is not known, and that there is none is
 not proved. A slice that builds a construct which hands an expected type on, or binds a
 name in a new way, tries them again.
@@ -15360,6 +15379,8 @@ name in a new way, tries them again.
 | `if` without lowering the type of the first branch | decision 79, 3292-3331 | the function literal expected to have it lowers it (`Walker::commit_function`), and a `let` its own patterns |
 | `Checker::lower_args` at the callee | 2827-2829 | the same |
 | the callee not lowered after the arguments | 2842 | the same, and `lower_args` of the call around it |
+| `try` without lowering the type of its body (`Walker::resume_try`, R5b-6) | 2909-2940 | not known; ten programs written for it do not show it |
+| `finally` of a `try` in a `let rec` typed as the value of the whole (`Context::SAME` for `GUARD`, walk/recursive.rs, R5b-6) | 2174-2247 | not known; probably that a `try` is dynamic itself |
 
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in
@@ -15769,7 +15790,7 @@ Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
     then every pattern against an instance of the scrutinee, then `generalize` of every row, then a case
     at a time: scope, guard against `bool`, body. `unify_var t (newvar ())` (4872) changes no level and
     no answer here and is left out; the test with today's checker covers it. A match with an
-    `exception` case declines as `Try` (R5b-6), a GADT constructor as `GadtConstructor` (R6c).
+    `exception` case is decision 132's, a GADT constructor declines as `GadtConstructor` (R6c).
 
 **The order of unification**, where it decides a message. Left side first.
 
@@ -15967,7 +15988,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
 #### R5b-6 as designed: loops, templates, exceptions, `try`, async, dicts, spreads, `%raw`
 
 Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothing is built. Files:
-`walk/{small,loops,exception}.rs`; arms in `pattern.rs`, `possible.rs`, `walk/cases.rs`, `members.rs`,
+`walk/{small,loops,exception,asynchronous,raw}.rs`; arms in `pattern.rs`, `possible.rs`, `walk/cases.rs`, `members.rs`,
 `decl.rs`, `foreign.rs`, `unit.rs`. The decisions start at 125, so that R5b-5 has 109 to 124.
 
 125. **Where `break` may stand is two bits of `Walk::flags`**, `IN_LOOP` and `IN_FINALLY`. OCaml has a counter and a bool
@@ -15992,9 +16013,12 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
     the row. Binder kind `Extension`, payload the row. The nine predefined ones get rows with `MEMBER_LITERAL` (predef.ml:393).
     - *Two are the same when their PATHS are* (types.ml:297): `E` and `F` after `exception F = E` are two, and so are `M.E` and `N.E` after `module N = M`;
       `M.E` and `E` after `open M` are one. So one of another unit has a row a spelling, kept as `ForeignTypes` keeps the spellings of types. R5b-5 gives those of a local alias one each.
-    - *The choice*: when `exn` is expected, the innermost candidate that belongs to it, past variants of the same name (1033). None: `Wrong_name` for a plain name;
-      for a path `Name_type_mismatch`, or unbound when the module has no such name. `of_type` does this for a path already; a plain name at an `OPEN` type takes the same road.
-130. **`exception E(..)`** (typedecl.ml:1898): the name first when it is an item (`Multiple definition`, by structure: R5b-5's table), then the arguments with
+    - *The choice*: when `exn` is expected, the innermost candidate that belongs to it, past variants of the same name (1011-1016). The members of `exn` cannot answer this: exceptions
+      that are hidden or no longer in scope are among them. So an extension constructor is bound twice, as a `Constructor` and in a namespace of its own, `Extension`, where no
+      variant is. The first there is the answer: 1 step, however many variants have the name. What an open hides is still asked of the `Constructor` key, so warnings 44 and 45 are OCaml's.
+      None: `Wrong_name` for a plain name; for a path `Name_type_mismatch`, or unbound when the module has no such name.
+    - *Of another unit*: resolving a name makes an empty row, and only the chosen one is translated. So an exception with an inline record that is passed over does not decline.
+130. **`exception E(..)`** (typedecl.ml:1898): the name first when it is an item (`Multiple definition`: `Worker::unique_exception`, of a unit; of another structure R5b-5's table), then the arguments with
     `Policy::Fixed`, so `'a` and `_` are errors there. It EMPTIES the named type variables (1899), also in a function: after a local exception `'a` is a new variable.
     A local one is a scope around the body. Its warning 38 is armed at the declaration; an item of a unit without interface is exported and never warns.
     - *`exception F = E`* (typedecl.ml:1697-1772): `E` is chosen without a type and marked positive; not an exception is `Rebind_wrong_type` at `E`. `F` gets the nodes of `E`'s arguments and
@@ -16003,29 +16027,33 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
     for a use today, which loses these warnings. The repair is this slice's first commit.
 132. **The cases of exceptions are a second run of the same frame** (2870-2900). OCaml splits the cases: values first, all of them, their bodies and `check_partial`; then the exceptions. `try` has the second run only.
     One set of functions in `cases.rs`, told the run by a bit of the frame's state. The next case of a run is found by a scan forward, so a mixed list costs two loads a case and no list; a
-    `switch` without `exception` has one test a case, made once. A slot holds the pool row of the next case, since written and pooled places differ now.
+    `switch` without `exception` has one test a case, made once. A slot holds the pool row of the case that is typed, since written and pooled places differ now.
+    In `WalkState::cases` the values come first, then one row whose `pat` is the first row of the exceptions, then those: the reader knows from the syntax how many values there are.
     - The matched type of the second run is `exn`, with `partial_flag` false: `check_partial` is not asked, unused cases are (delayed). No value case at all is `No_value_clauses`, after the scrutinee.
     - The answer is expansive as soon as there is an exception case (2079), and for `try` always.
     - `exception` anywhere below the top of a case, in a `let` or a parameter is `Exception_pattern_below_toplevel`: an error, not a decline.
 133. **`try`** (2909): the body against the expected type, or its own answer lowered (decision 79); the cases against the same; `finally` last. So the body types the handlers, not the reverse.
 134. **Async.** The parser's `async` and `await` are read as they are; no call is made. OCaml types `Primitive_promise.unsafe_async(body)` and `unsafe_await(e)` (ast_async.ml:8, ast_await.ml:1). Here:
     - *a function*: `promise<'a>` is unified with its result, at the FIRST PARAMETER's pattern, before the body (2816); then the body against `'a`. When nothing is expected the answer is the promise of the body's type.
-    - *`await e`*: `e` against `promise<'a>`, a level more; then `'a` with the expected type, at `e`. Expansive.
-    - *The name* `Primitive_promise` is looked up as OCaml does: one `find`. Anything but the unit of that name declines (`ForeignValue`). It is the lookup that makes the unit a dependency.
+    - *A call the source writes*, `Primitive_promise.unsafe_async(e)` with one argument without a label, partial or not, has the same order: its result with the expected type, at the call, then `e` (2534, 2816). OCaml asks the PATH, so `open Primitive_promise` keeps the rule and an alias `P.unsafe_async` loses it: `{p: P.unsafe_async({x: 1})}` is refused where the other is accepted. The callee's answer carries the rule (`walk/rules.rs`); an alias in the unit itself named `Primitive_promise` keeps the rule in OCaml and is owed with local modules (R6d).
+    - *`await e`*: `e` against `promise<'a>`; then `'a` with the expected type, at `e`. Expansive. OCaml types `e` a level up; nothing that is seen asks for that level.
+    - *The name* `Primitive_promise` is looked up as OCaml does: one `find`. No such unit is `Unbound_module` where the call would stand; a module of the program by that name declines (`Module`). It is the lookup that makes the unit a dependency.
     - `await` outside an async function is an error of the pass before the checker (`binary_ast/ppx/check.rs`), for `for await` too.
 135. **Dicts and spreads** (3246, 3268). `element_type` gets the container as a parameter; the frame is `Parts`. The parts OCaml groups the items of a spread into have ghost places that no error shows: an item is typed against the
-    element's type, a spread against the container's, in the order written, and no node is made. All are expansive, `dict{}` too.
+    element's type, a spread against the container's, in the order written. Each spread gets a container node of its own (3247, 3271, 3284), or one would get the name of another's type. All are expansive, `dict{}` too.
 136. **A dict pattern** (1666). All its keys first: the second of two equal ones is an error before anything in the pattern is typed. Then the entries against `option<'v>` of ONE NEW variable, `Some` around one without `?` as decision 99 has it, then
-    `dict<'v>` with the expected type. So the expected type does not reach the entries: that is OCaml's order, and it refuses a program. Keys are compared as the parser keeps them (`"\x61"` is not `"a"`), by a mark at the key's `Name`.
-    In `possible` an entry is a goal, as a field is.
-137. **`%raw`** arrives rewritten: `let module J = {external unsafe_expr: _ => _ = "#raw_expr"}; J.unsafe_expr("..")`. The walk knows that shape (one test of the primitive's name at a `let module`) and answers with the expected type, or a new variable: no
+    `dict<'v>` with the expected type. So the expected type does not reach the entries: that is OCaml's order, and it refuses a program. Keys are compared as the parser keeps them (`"\x61"` is not `"a"`), by a sort of their `Name`s: the marks by `Name` are those of the variables, which may have the same names. As the dict comes last, `occur` walks all below it: patterns n deep cost O(n^2), as in OCaml (ctype.ml:2218, 2240).
+    In `possible` an entry is a goal, as a field is; one without `?` that is no constructor gets the `Some` first (1326, 1683), so `_` there is `Some(_)`.
+137. **`%raw`** arrives rewritten: `let module J = {external unsafe_expr: _ => _ = "#raw_expr"}; J.unsafe_expr("..")`. The walk asks at a `let module` for the primitive's name and the whole shape: one item, that
+    external of type `_ => _`, and below it nothing but its call with a text. The names must be the same twice; which they are is not asked, so a program's own module `J`, in or around it, changes nothing, and a program that
+    writes the same has the same type. The answer is the expected type, or a new variable: no
     unification can fail in it. Not expansive when it has `internal.expansive`, whose name says the opposite (2037). `%ffi` is that under an annotation of the function's arity, a regular expression under `RegExp.t`, `%todo` a call of another unit: they need R5b-1's annotation and values,
-    nothing here. `Pexp_raw`, `Pexp_todo` that reach the walk are OCaml's `uninterpreted` error (3820).
+    nothing here. A `Pexp_raw`, `Pexp_todo` or `Pexp_regexp` that reaches the walk is OCaml's `uninterpreted` error (3820).
 138. **`assert`** (3774): `bool`, then `unit`; of the literal `false`, looked for as `break` is in 126, any type. Expansive when its argument is.
 
 139. **`check_unused` types a pattern again and warns again.** Each case after the first that is not unused goes through `partial_pred` (parmatch.ml:2465), whose warnings OCaml does not take back: 3 for a
     deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none, but a missing case has both too, before warning 8. The one at the case is not reported (N-4). It holds for the
-    constructors of any variant. Built with decision 94 (`Walker::possible`), without the exceptions, which are this slice's.
+    constructors of any variant. Built with decision 94 (`Walker::warn_again`); the exceptions came with this slice.
 
 **Frames.** One child at a time; slots in `WalkState::values`. None holds a speculation. A scope or level that is open on `Err` is given back by `expression`, as before.
 
@@ -16096,7 +16124,7 @@ value of another unit: R5b-1. An exception of an interface is typed as an item; 
 | dict or spread, and a part; dict pattern, and an entry | 300, 40; 500, 250 |
 | `%raw`; `assert` | 60; 100 |
 
-**Steps** at 1,000 and 10,000: sequences and loops one after the other and nested; templates of n values and nested ones; exceptions declared, and one name among n types that have it, chosen by type (n a use, as OCaml's list: the test says so);
+**Steps** at 1,000 and 10,000: sequences and loops one after the other and nested; templates of n values and nested ones; exceptions declared, and one name among n types that have it, chosen by type (constant a use, where OCaml walks its list);
 cases of exceptions, alone and mixed with values; `try` nested in the body, in a handler and in `finally`; `await` nested; dicts and spreads of n parts, dict patterns of n keys and nested; `final_subexpression` n deep below n statements, which without a warning costs nothing.
 
 #### R6b as designed: polymorphic variants, objects, coercions
@@ -16466,7 +16494,10 @@ offer_unit_to_checker
     The compiler does not see a new meaning of a node that has a tree already. Three of those
     are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a mark
     of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not, has no tree), and a
-    new field of `PexpFun`. A member or a declaration with a new representation is not: for that
+    new field of `PexpFun`. Two the walk tells `rows::missing` (`Rows::unbridged`): a `switch` with a
+    case `exception _` or `exception e`, whose pattern has no mark, and an exception that is built,
+    `Not_found`, a constructor by its syntax. `Primitive_promise.unsafe_async(e)` written by hand is a
+    call as any other and has a tree. A member or a declaration with a new representation is not: for that
     the JavaScript is compared with the OCaml compiler's (`scripts/tc_coverage.py`).
 
     Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`

@@ -2159,27 +2159,13 @@ fn build_package_compiler_options(
     let runtime_path = get_runtime_path(&package.config, project_context).ok();
 
     let gentype_context = package.config.gentype_config.as_ref().map(|_| {
-        build_command_state.gentype_context(&package.path, || {
+        let list_dependencies =
+            || packages::list_gentype_dependencies(&package.config, &build_state.packages);
+        build_command_state.gentype_context(&package.path, list_dependencies, || {
             // Mirrors the bsc CLI path in compiler/bsc/rescript_compiler_main.ml:300-343:
             // rewatch first materializes the exact -bs-gentype-* flags, then the
             // Rust compiler builds GenTypeConfig.t from that flag stream.
             let current_package_dirs: &[PathBuf] = package.gentype_dirs.as_deref().unwrap_or(&[]);
-            let dep_paths: Vec<(String, PathBuf)> = package
-                .config
-                .dependencies
-                .as_ref()
-                .map(|deps| {
-                    deps.iter()
-                        .filter_map(|dep| {
-                            let name = dep.name();
-                            build_state
-                                .packages
-                                .get(name)
-                                .map(|pkg| (name.to_string(), pkg.path.clone()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
             // OCaml bsc wires -bs-project-root into GenTypeConfig.project_root at
             // compiler/bsc/rescript_compiler_main.ml:266-269 before
             // compiler/gentype/GenTypeConfig.ml:124-131 builds Config.t.
@@ -2190,7 +2176,7 @@ fn build_package_compiler_options(
             gentype_args.extend(package.config.get_gentype_args(
                 current_package_dirs,
                 Some(project_context.get_root_path()),
-                &dep_paths,
+                &[],
             ));
             rescript_compiler::gentype::config::build_config_from_cli_args(
                 package.config.get_namespace().to_suffix(),
