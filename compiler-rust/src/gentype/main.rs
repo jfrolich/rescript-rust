@@ -109,6 +109,12 @@ pub type EncodedTypeDeclarations = crate::binser::Encoded<InProcessTypeDeclarati
 /// Type declarations of the typed artifacts processed in this process, by
 /// normalized `.cmt`/`.cmti` path (OCaml GenType reads them from those files,
 /// which in-process builds do not write), and the paths each module owns.
+///
+/// One table for the process, so a process may run only one build at a time: within a
+/// build a module name is one module, but two builds would read, replace and clear each
+/// other's entries. Callers keep this (the watch loop runs its builds one after another
+/// and clears the table between them); nothing here checks it. Tests that run in
+/// parallel need unit names of their own.
 #[derive(Default)]
 struct InProcessTypeDeclarationsTables {
     by_cmt: HashMap<String, EncodedTypeDeclarations>,
