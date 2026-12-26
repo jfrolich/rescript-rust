@@ -6,15 +6,14 @@
 //! share its parameters, as `Ctype.equal` needs (PR#7378).
 //!
 //! What a declaration of the unit cannot have yet is not asked of it: the scan
-//! declines a runtime attribute, an inline record, a stated result, `..` and a
+//! declines a runtime attribute, an inline record, `..` and a
 //! private type that is no row (`unit::unbuilt`). The wanted one can have each of them.
 
 use std::collections::HashMap;
 
 use super::decl::{
-    ABSTRACT, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
-    MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, PRIVATE, RECORD, RECORD_ARRAY,
-    VARIANT, own_type,
+    ABSTRACT, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS,
+    MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, PRIVATE, RECORD, RECORD_ARRAY, VARIANT, own_type,
 };
 use super::decl_properties::{INJECTIVE, INV, NEG, POS};
 use super::expand::{ExpandMode, MAY_NEG, MAY_POS};
@@ -125,16 +124,19 @@ impl Want<'_> {
     }
 
     /// The roots of the arguments of a constructor, or `None` when it has an inline
-    /// record or states its result: no constructor of the unit does. O(1).
+    /// record: no constructor of the unit does. O(1).
     fn arguments(self, position: u32) -> Option<std::ops::Range<u32>> {
         let pools = &self.segment.signature;
         let constructor = self.constructor(position);
         match pools.constructor_arguments[constructor.arguments as usize] {
-            ConstructorArgumentsRow::Tuple(roots) if constructor.result == NONE => {
-                Some(roots.start..roots.start + roots.len)
-            }
+            ConstructorArgumentsRow::Tuple(roots) => Some(roots.start..roots.start + roots.len),
             _ => None,
         }
+    }
+
+    /// The root of the result a constructor states, or `NONE`. O(1).
+    fn stated(self, position: u32) -> u32 {
+        self.constructor(position).result
     }
 
     /// Whether the literal of the constructor at `position` is its name, which is
@@ -306,7 +308,7 @@ impl Declarations {
                     false => PRIVATIZE,
                 };
                 self.mark(tables, have, own.member_len, usage);
-                self.variants(tables, have, want, first_tag)?;
+                self.variants(tables, have, want, first_tag);
             }
             (RECORD, DeclarationKind::Record) => {
                 self.records(tables, have, want);
@@ -371,7 +373,12 @@ impl Declarations {
                 DeclarationKind::Record => self
                     .roots
                     .push(segment.signature.labels[member.args as usize].ty),
-                DeclarationKind::Variant => self.roots.extend(want.arguments(at).unwrap_or(0..0)),
+                DeclarationKind::Variant => {
+                    // The stated result first, then the arguments.
+                    let stated = Some(want.stated(at)).filter(|&root| root != NONE);
+                    self.roots.extend(stated);
+                    self.roots.extend(want.arguments(at).unwrap_or(0..0));
+                }
                 DeclarationKind::Abstract | DeclarationKind::Open => {
                     unreachable!("a type without members")
                 }
@@ -592,27 +599,16 @@ impl Declarations {
 
     /// `compare_variants` and `compare_constructors`. `first_tag` is the wanted
     /// type's first row of `runtime_constructors`.
-    fn variants(
-        &mut self,
-        tables: &mut Tables<'_>,
-        have: u32,
-        want: Want<'_>,
-        first_tag: u32,
-    ) -> Result<(), Stop> {
+    fn variants(&mut self, tables: &mut Tables<'_>, have: u32, want: Want<'_>, first_tag: u32) {
         let own = tables.decls.rows[have as usize];
         let type_index = have;
         let reordered = self.align(tables, own.members, own.member_len);
-        self.parameters(tables, have);
-        let arity = self.left.len();
         for at in 0..self.aligned.len() {
             let Aligned::Both { have, want: other } = self.aligned[at] else {
                 self.unpaired(at);
                 continue;
             };
             let member = tables.decls.members[(own.members + have) as usize];
-            if member.flags & MEMBER_RESULT != 0 {
-                return Err(Stop::Declined(Declined::GadtConstructor));
-            }
             if member.flags & (MEMBER_WARNS | MEMBER_WARNS_QUIETLY) != 0
                 && !is_deprecated(want.segment, want.constructor(other).attributes)
             {
@@ -620,14 +616,13 @@ impl Declarations {
                 let kind = WarningKind::DeprecatedInclusion;
                 tables.scopes.warn(kind, NONE, first + have, 0);
             }
-            let difference = match want.arguments(other) {
+            let results = self.results(tables, type_index, member, want.stated(other), other);
+            let difference = match want.arguments(other).filter(|_| results) {
                 None => Some(Difference::MemberType { have }),
                 Some(roots) if roots.len() as u32 != member.flags >> MEMBER_ARGS_SHIFT => {
                     Some(Difference::ConstructorArity { have })
                 }
                 Some(roots) => {
-                    self.left.truncate(arity);
-                    self.right.truncate(arity);
                     self.both(tables, member, other, roots.len());
                     if !self.equal(tables) {
                         Some(Difference::MemberType { have })
@@ -643,7 +638,34 @@ impl Declarations {
         if reordered {
             self.differences.push(Difference::Order);
         }
-        Ok(())
+    }
+
+    /// What the arguments of a constructor are compared with in `left` and `right`
+    /// (`compare_constructors`, 427-437): the parameters of both, or the results when both
+    /// state one, which are compared first. `false`: they differ, or one states none.
+    fn results(
+        &mut self,
+        tables: &mut Tables<'_>,
+        type_index: u32,
+        have: MemberRow,
+        stated: u32,
+        want: u32,
+    ) -> bool {
+        let Some(own) = have.stated() else {
+            self.parameters(tables, type_index);
+            return stated == NONE;
+        };
+        self.left.clear();
+        self.right.clear();
+        if stated == NONE {
+            return false;
+        }
+        self.left.push(tables.decls.types[own]);
+        let place = &mut self.members[want as usize].1;
+        self.right.push(self.wanted[*place as usize]);
+        // Its arguments follow it.
+        *place += 1;
+        self.equal(tables)
     }
 
     /// The types of a member of each in `left` and `right`.

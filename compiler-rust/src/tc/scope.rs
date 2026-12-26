@@ -567,6 +567,9 @@ pub enum WarningKind {
     /// Warning 30, two declarations of a group with a member of one name. `a`:
     /// its row in `Decls::warnings`.
     DuplicateMember,
+    /// Warning 62, at the first constraint of a type a constructor of which states
+    /// its result. (R6c)
+    ConstraintOnGadt,
     /// Warnings 4, 8, 11, 12, 25, 56 and 57, of a match. `a`: its text in
     /// `WalkState::found`. (R5b-4)
     Match,

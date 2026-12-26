@@ -6075,13 +6075,10 @@ mod tests {
     /// nullary constructor's memo while instances are traced; in
     /// 20,000,132 it is the old side that links a copy and the new one
     /// that makes a node, after a failed case: which memo holds the
-    /// expansion differs the same way). The last two are differences of
+    /// expansion differs the same way). The last one is a difference of
     /// the old checker from OCaml, on record in CHECKER_REWRITE 8.6
-    /// (decisions 77 and 78), which the build of R3s leaves listed:
+    /// (decision 78), which the build of R3s leaves listed:
     ///
-    /// - 11,000,046: the body of an equation keeps the `Tnil` of the
-    ///   destination on the old side (`OldSeen::bare_nil`), so an
-    ///   instance of the body shares it with the destination;
     /// - 8,000,098: a lowering that clashes on its first pass runs again
     ///   expanding every constructor with arguments in place
     ///   (`| Tconstr (_, _ :: _, _) when expand -> (try link_type ty
@@ -6090,7 +6087,7 @@ mod tests {
     ///   `po<int>` is its expansion afterwards. The old side leaves
     ///   `po<int>`.
     const EXPLAINED_UNTIL_R3S: [u64; 0] = [];
-    const EXPLAINED_OLD_DIFFERS: [u64; 2] = [8_000_098, 11_000_046];
+    const EXPLAINED_OLD_DIFFERS: [u64; 1] = [8_000_098];
     /// The seeds of the explained pattern plan on which the NEW side
     /// differs from OCaml and the old checker is right (see above):
     /// none until R3s is built.
@@ -6297,19 +6294,16 @@ mod tests {
             let (coverage, differing) = run_plan(Plan::new(Tier::Full, with), 1, programs, 100);
             let seeds: Vec<u64> = differing.iter().map(|(seed, _)| *seed).collect();
             let mut known: Vec<u64> = match at {
-                0 => Vec::new(),
-                1 => ROWS_OLD_NIL_DIFFERS.to_vec(),
-                _ => [&UNIVARS_OLD_NIL_DIFFERS[..], &UNIVARS_OLD_FREE_UNIVAR_DIFFERS[..]].concat(),
+                0 | 1 => Vec::new(),
+                _ => UNIVARS_OLD_FREE_UNIVAR_DIFFERS.to_vec(),
             };
             known.sort_unstable();
             let unknown = differing.iter().find(|(seed, _)| !known.contains(seed));
             assert!(seeds == known, "plan {with:#x}: {seeds:?}\n{}", unknown.map_or("", |(_, report)| report.as_str()));
             assert_eq!(coverage.cases + known.len(), programs as usize * 100);
             let lists: &[(&str, &[u64], SeedClass)] = match at {
-                0 => &[],
-                1 => &[("ROWS_OLD_NIL_DIFFERS", &ROWS_OLD_NIL_DIFFERS, SeedClass::Nil)],
+                0 | 1 => &[],
                 _ => &[
-                    ("UNIVARS_OLD_NIL_DIFFERS", &UNIVARS_OLD_NIL_DIFFERS, SeedClass::Nil),
                     ("UNIVARS_OLD_FREE_UNIVAR_DIFFERS", &UNIVARS_OLD_FREE_UNIVAR_DIFFERS, SeedClass::FreeUnivar),
                 ],
             };
@@ -6335,16 +6329,6 @@ mod tests {
         }
     }
 
-    /// Seeds on which TODAY'S CHECKER differs from OCaml in the copy of
-    /// `moregeneral`: its `subst_identity_copy` keeps a `Tnil` node as
-    /// it keeps a variable (types/ctype.rs, the arm `Tvar | Tunivar |
-    /// Tnil`), where `Subst.typexp` copies it (compiler/ml/subst.ml:
-    /// 135-143 keeps `Tvar` and `Tunivar` only), and a `Tnil` of the
-    /// pattern is then one node with a `Tnil` of the subject. The
-    /// answers agree; the old form has fewer `nil` nodes of their own.
-    const ROWS_OLD_NIL_DIFFERS: [u64; 4] = [32000157, 54000224, 69000217, 84000296];
-    /// As [`ROWS_OLD_NIL_DIFFERS`], on the plan with universal variables.
-    const UNIVARS_OLD_NIL_DIFFERS: [u64; 3] = [5000060, 12000099, 14000052];
     /// Seeds on which TODAY'S CHECKER differs from OCaml in
     /// `moregen_occur`: `moregeneral` with `inst_nongen` of a weak
     /// variable against a FREE universal variable. OCaml refuses it
@@ -6363,11 +6347,6 @@ mod tests {
     /// differently and nothing more.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum SeedClass {
-        /// [`ROWS_OLD_NIL_DIFFERS`], [`UNIVARS_OLD_NIL_DIFFERS`]: today's
-        /// copy inside `moregeneral` keeps a `nil` node where OCaml copies
-        /// it, so a `nil` of the subject is the node of a `nil` of the
-        /// pattern on the old side and a node of its own on the new.
-        Nil,
         /// [`UNIVARS_OLD_FREE_UNIVAR_DIFFERS`]: today's `moregeneral`
         /// accepts a weak variable against a free universal variable and
         /// links it, where OCaml refuses.
@@ -6407,71 +6386,6 @@ mod tests {
             _ => return None,
         };
         Some((index, relation, answer))
-    }
-
-    /// O(text): a form with the sharing of `nil` nodes taken out. A node
-    /// prints as `&n[level]` and its description at its first visit and
-    /// as `@n` at every later one (`old_form`, `New::node_form`). Every
-    /// `nil` node, its mark `&n[level]nil` and every reference `@n` to
-    /// it, becomes the bare `nil`, with no number and no level, as the
-    /// harness prints the `nil` of an equation (`OldSeen::bare_nil`):
-    /// the copy of the new side may be made at another level than the
-    /// node the old side kept (seed 54,000,224: `@8`, a `nil` at level 0,
-    /// against `&20[1]nil`). Every other mark and reference is then
-    /// renumbered in the order of first appearance, so that a `nil`
-    /// taken out does not shift the numbers of the nodes after it.
-    /// Nothing else is changed: a node other than a `nil` that is shared
-    /// on one side and not on the other still prints differently.
-    fn unshare_nil(form: &str) -> String {
-        let bytes = form.as_bytes();
-        // The number after a mark or a reference at `at`, and its end.
-        let number = |at: usize| -> Option<(usize, usize)> {
-            let end = (at + 1..bytes.len()).find(|&i| !bytes[i].is_ascii_digit()).unwrap_or(bytes.len());
-            form[at + 1..end].parse().ok().map(|n| (n, end))
-        };
-        // The end of `[level]nil` at `at`, when that is what is there.
-        let nil_at = |at: usize| -> Option<usize> {
-            if bytes.get(at) != Some(&b'[') {
-                return None;
-            }
-            let close = at + form[at..].find(']')?;
-            let end = close + 1 + "nil".len();
-            let word = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'\'');
-            (form[close + 1..].starts_with("nil") && !word(end)).then_some(end)
-        };
-        let mut nils = std::collections::HashSet::new();
-        for (at, &byte) in bytes.iter().enumerate() {
-            if byte == b'&'
-                && let Some((n, end)) = number(at)
-                && nil_at(end).is_some()
-            {
-                nils.insert(n);
-            }
-        }
-        let mut renumbered: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        let mut out = String::with_capacity(form.len());
-        let (mut at, mut copied) = (0, 0);
-        while at < bytes.len() {
-            let Some((n, end)) = matches!(bytes[at], b'&' | b'@').then(|| number(at)).flatten() else {
-                at += 1;
-                continue;
-            };
-            out.push_str(&form[copied..at]);
-            if nils.contains(&n) {
-                out.push_str("nil");
-                at = match bytes[at] {
-                    b'&' => nil_at(end).expect("a nil mark"),
-                    _ => end,
-                };
-            } else {
-                let next = renumbered.len();
-                let _ = write!(out, "{}{}", bytes[at] as char, renumbered.entry(n).or_insert(next));
-                at = end;
-            }
-            copied = at;
-        }
-        out.push_str(&form[copied..]);
-        out
     }
 
     /// O(line): the index, the constraints (each `left :> right`, as
@@ -6657,40 +6571,14 @@ mod tests {
                 }
                 Ok(())
             }
-            SeedClass::Nil => {
-                if !same_rest {
-                    return failed();
-                }
-                let Some(_) = first else {
-                    return refuse("no line differs", None, None);
-                };
-                for at in 0..lines {
-                    let (left, right) = (o.get(at).copied(), n.get(at).copied());
-                    let answer = left.and_then(answer_line).is_some() || right.and_then(answer_line).is_some();
-                    if answer && left != right {
-                        return refuse("an answer line differs", left, right);
-                    }
-                }
-                let (old_unshared, new_unshared) = (unshare_nil(&old.form), unshare_nil(&new.form));
-                let (o, n): (Vec<&str>, Vec<&str>) = (old_unshared.lines().collect(), new_unshared.lines().collect());
-                match (0..o.len().max(n.len())).find(|&at| o.get(at) != n.get(at)) {
-                    None => Ok(()),
-                    Some(at) => refuse(
-                        "the forms differ with the sharing of `nil` nodes taken out",
-                        o.get(at).copied(),
-                        n.get(at).copied(),
-                    ),
-                }
-            }
         }
     }
 
     /// `fits` takes each class's real pair and refuses a fault the
     /// seed list alone does not see. The pairs are cut from the forms
-    /// both sides print against the prototype of R3i: `Nil` from seed
-    /// 54,000,224 of [`ROWS_OLD_NIL_DIFFERS`], `FreeUnivar` from seed
-    /// 5,000,086 of [`UNIVARS_OLD_FREE_UNIVAR_DIFFERS`]; each fault edits
-    /// one or two lines of one side.
+    /// both sides print against the prototype of R3i: `FreeUnivar` from
+    /// seed 5,000,086 of [`UNIVARS_OLD_FREE_UNIVAR_DIFFERS`]; each fault
+    /// edits one or two lines of one side.
     #[test]
     fn a_listed_seed_must_fit_its_class() {
         let outcome = |form: &str| Outcome {
@@ -6700,33 +6588,6 @@ mod tests {
             changed: 0,
         };
         let pair = |class: SeedClass, old: &str, new: &str| fits(class, &outcome(old), &outcome(new));
-        // Seed 54,000,224: the old subject (operand 2) refers to the
-        // pattern's `nil` nodes (`@8`, `@12`), the new one has its own.
-        let nil_old = "4: equal = true\n6: moregeneral = true\n8: equal = true\n\
-            0 = &0[0]obj{&1[0]x: &2[0]poly(&3[0][closed #A?c() | &4[0]'];); &5[0]y: &6[0]poly(&7[0][closed #A #B | &8[0]nil];); &9[0]z: &10[0]poly(&11[0]a2;); &12[0]nil}\n\
-            1 = @0\n\
-            2 = &13[1]obj{&14[1]x: &15[1]poly(&16[1][closed #A?c() | @4];); &17[1]y: &18[1]poly(&19[1][closed #A #B | @8];); &20[1]z: &21[1]poly(&22[1]a2;); @12}\n";
-        let nil_new = "4: equal = true\n6: moregeneral = true\n8: equal = true\n\
-            0 = &0[0]obj{&1[0]x: &2[0]poly(&3[0][closed #A?c() | &4[0]'];); &5[0]y: &6[0]poly(&7[0][closed #A #B | &8[0]nil];); &9[0]z: &10[0]poly(&11[0]a2;); &12[0]nil}\n\
-            1 = @0\n\
-            2 = &13[1]obj{&14[1]x: &15[1]poly(&16[1][closed #A?c() | @4];); &17[1]y: &18[1]poly(&19[1][closed #A #B | &20[1]nil];); &21[1]z: &22[1]poly(&23[1]a2;); &24[1]nil}\n";
-        assert_eq!(pair(SeedClass::Nil, nil_old, nil_new), Ok(()));
-        assert!(pair(SeedClass::Nil, nil_old, nil_old).is_err(), "Nil took: no line differs");
-        let refused = pair(SeedClass::Nil, nil_old, &nil_new.replace("6: moregeneral = true", "6: moregeneral = false")).unwrap_err();
-        assert!(refused.contains("an answer line differs"), "{refused}");
-        // The row variable `@4`, not a `nil`, printed in place on the new
-        // side: shared on the old side only.
-        let unshared_variable = nil_new.replace(
-            "2 = &13[1]obj{&14[1]x: &15[1]poly(&16[1][closed #A?c() | @4];); &17[1]y: &18[1]poly(&19[1][closed #A #B | &20[1]nil];); &21[1]z: &22[1]poly(&23[1]a2;); &24[1]nil}",
-            "2 = &13[1]obj{&14[1]x: &15[1]poly(&16[1][closed #A?c() | &17[0]'];); &18[1]y: &19[1]poly(&20[1][closed #A #B | &21[1]nil];); &22[1]z: &23[1]poly(&24[1]a2;); &25[1]nil}",
-        );
-        assert_ne!(unshared_variable, nil_new);
-        let refused = pair(SeedClass::Nil, nil_old, &unshared_variable).unwrap_err();
-        assert!(refused.contains("taken out"), "{refused}");
-        // A level that differs on a node that is not a `nil`.
-        let refused = pair(SeedClass::Nil, nil_old, &nil_new.replace("&22[1]poly(&23[1]a2;)", "&22[1]poly(&23[0]a2;)")).unwrap_err();
-        assert!(refused.contains("taken out"), "{refused}");
-
         // Seed 5,000,086.
         let univar_old = "1: equal = true\n2: matches = true\n5: moregeneral = true\n0 = &0[0]!\n1 = @0\n2 = @0\n";
         let univar_new = "1: equal = true\n2: matches = true\n5: moregeneral = false\n0 = &0[0]'\n1 = &1[0]!\n2 = @0\n";
@@ -6738,13 +6599,6 @@ mod tests {
         let refused = pair(SeedClass::FreeUnivar, univar_old, &univar_new.replace("1: equal = true", "1: equal = false")).unwrap_err();
         assert!(refused.contains("old: 1: equal = true\n  new: 1: equal = false"), "{refused}");
         assert!(pair(SeedClass::FreeUnivar, univar_old, univar_old).is_err());
-
-        // The normalisation itself: a `nil` by reference and in place are
-        // one text, and the marks after it are renumbered.
-        assert_eq!(unshare_nil("0 = &0[0]nil\n1 = &1[1]t<@0, &2[0]'>\n"), "0 = nil\n1 = &0[1]t<nil, &1[0]'>\n");
-        assert_eq!(unshare_nil("0 = &0[0]nil\n1 = &1[1]t<&2[G]nil, &3[0]'>\n"), "0 = nil\n1 = &0[1]t<nil, &1[0]'>\n");
-        // A constructor whose name starts with `nil` is not a `nil`.
-        assert_eq!(unshare_nil("0 = &0[0]nilx\n1 = @0\n"), "0 = &0[0]nilx\n1 = @0\n");
     }
 
     /// The plan of the cases of GADT instances.
@@ -6796,8 +6650,7 @@ mod tests {
     /// 100 cases) on which the two sides differ, with the side that
     /// differs from OCaml for each class, read against the lines:
     ///
-    /// - 8,000,098 and 11,000,046: `EXPLAINED_OLD_DIFFERS` (decisions
-    ///   77 and 78);
+    /// - 8,000,098: `EXPLAINED_OLD_DIFFERS` (decision 78);
     /// - 17,000,064 and 20,000,132: the NEW side differs. After a
     ///   unification that failed, OCaml's `unify` expands the types of
     ///   the trace with tracing off (compiler/ml/ctype.ml:2728-2733,
@@ -6806,7 +6659,7 @@ mod tests {
     ///   as on the old side (`ctype::record_trace_expansions`,
     ///   types/ctype.rs). The new side expands no trace yet; owed by
     ///   the design turn after R3s.
-    const EXPLAINED_INSTANCES_DIFFER: [u64; 4] = [8_000_098, 11_000_046, 17_000_064, 20_000_132];
+    const EXPLAINED_INSTANCES_DIFFER: [u64; 3] = [8_000_098, 17_000_064, 20_000_132];
 
     /// The acceptance test of R3s on generated cases (section 8.11;
     /// decisions 103 and 110): the fixed cases of

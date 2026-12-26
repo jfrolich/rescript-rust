@@ -551,6 +551,115 @@ pub(super) const TYPES: &[(&str, &str, &str)] = &[
         "type t = private [> #a]\ntype v = private [> #a]",
         "Privacy",
     ),
+    // Constructors that state their result (compiler/ml/includecore.ml:427-437).
+    (
+        "type rec t<_> = I(int): t<int> | B(bool): t<bool>",
+        "type rec t<_> = I(int): t<int> | B(bool): t<bool>",
+        "",
+    ),
+    (
+        "type rec t<_> = I(int): t<int> | B(bool): t<bool>",
+        "type rec t<_> = I(int): t<int> | B(bool): t<int>",
+        "MemberType { have: 1 }",
+    ),
+    (
+        "type rec t<_> = V('a): t<'a>",
+        "type rec t<_> = V('b): t<'b>",
+        "",
+    ),
+    (
+        "type rec t<_> = E('a, 'b): t<'a>",
+        "type rec t<_> = E('b, 'a): t<'b>",
+        "",
+    ),
+    (
+        "type rec t<_> = E('a, 'b): t<'a>",
+        "type rec t<_> = E('b, 'a): t<'a>",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type rec t<_> = E('a, 'b): t<int>",
+        "type rec t<_> = E('a, 'a): t<int>",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type rec t<_> = E('a, 'a): t<int>",
+        "type rec t<_> = E('a, 'b): t<int>",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type rec t<_> = I(int): t<int>",
+        "type rec t<_> = I(string): t<int>",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type rec t<_> = I(int): t<int>",
+        "type rec t<_> = I(int, int): t<int>",
+        "ConstructorArity { have: 0 }",
+    ),
+    (
+        "type rec t<_> = I(int): t<int>",
+        "type rec t<_> = I: t<int>",
+        "ConstructorArity { have: 0 }",
+    ),
+    (
+        "type rec t<_> = I(int, int): t<int>",
+        "type rec t<_> = I(int): t<bool>",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type rec t = A: t | B",
+        "type rec t = A | B",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type rec t = A | B",
+        "type rec t = A: t | B",
+        "MemberType { have: 0 }",
+    ),
+    ("type rec t = A: t | B", "type rec t = A: t | B", ""),
+    (
+        "type rec t<'a> = V('a)",
+        "type rec t<'a> = V('a): t<'a>",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type rec t<_> = I: t<int> | J: t<bool>",
+        "type rec t<_> = J: t<bool> | I: t<int>",
+        "Order",
+    ),
+    (
+        "type rec t<_> = I: t<int>",
+        "type rec t<_> = I: t<int> | J: t<bool>",
+        "OnlyHave { have: 1 }",
+    ),
+    ("type t<_>", "type rec t<_> = I: t<int>", ""),
+    ("type t<+'a>", "type rec t<_> = I: t<int>", "Variance"),
+    (
+        "type rec t<_> = private I: t<int>",
+        "type rec t<_> = I: t<int>",
+        "",
+    ),
+    (
+        "type rec t<_> = I: t<int>",
+        "type i = int\ntype rec t<_> = I: t<i>",
+        "",
+    ),
+    (
+        "type rec t<'a, 'b> = P('a): t<'a, int> | Q('b): t<'b, 'b> | N('a)",
+        "type rec t<'a, 'b> = P('c): t<'c, int> | Q('a): t<'a, 'a> | N('a)",
+        "",
+    ),
+    (
+        "type rec t<'a, 'b> = P('a): t<'a, int> | N('a)",
+        "type rec t<'a, 'b> = P('c): t<'c, int> | N('b)",
+        "MemberType { have: 1 }",
+    ),
+    (
+        "type rec t<_> = I({x: int}): t<int>",
+        "type rec t<_> = I(int): t<int>",
+        "MemberType { have: 0 }",
+    ),
 ];
 
 /// The differences between two declarations, in OCaml's order.

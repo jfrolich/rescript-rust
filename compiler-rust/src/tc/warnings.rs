@@ -186,6 +186,7 @@ impl Scopes {
             WarningKind::UselessSpread => 23,
             WarningKind::WildcardOfConstant => 28,
             WarningKind::DuplicateMember => 30,
+            WarningKind::ConstraintOnGadt => 62,
             WarningKind::UnusedOpen => 33,
             WarningKind::UnusedRecFlag => 39,
             WarningKind::AmbiguousName => 41,

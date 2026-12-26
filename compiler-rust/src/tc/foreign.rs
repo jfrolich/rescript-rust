@@ -769,6 +769,9 @@ impl ForeignTypes {
             NONE => own_type(&mut c.g, row.type_index, &self.params),
             _ => stated,
         };
+        if stated.0 != NONE {
+            types.push(stated);
+        }
         self.close(c, declared, scopes, source, at, first_row)?;
         Ok(MemberRow {
             name,

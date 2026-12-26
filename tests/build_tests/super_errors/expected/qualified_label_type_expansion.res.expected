@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/qualified_label_type_expansion.res[0m:[2m8:15-17[0m
+
+  6 [2m│[0m   type s = {a: string}
+  7 [2m│[0m }
+  [1;31m8[0m [2m│[0m let y: Y.u = {[1;31mZ.a[0m: 1}
+  9 [2m│[0m 
+
+  The field Z.a belongs to one of the following record types: Z.s  Z.r
+  but a field was expected belonging to the record type Y.u = N.t

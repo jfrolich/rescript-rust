@@ -3231,7 +3231,20 @@ fn rewrite_substituted_type_paths(
             rewrite_substituted_type_paths(type_ctx, *rest, subst, seen);
         }
         TypeDesc::Tvariant(row0) => {
-            let row = crate::types::btype::row_repr(type_ctx, &type_ctx.row_desc(row0));
+            let row0 = type_ctx.row_desc(row0);
+            // subst.ml:226-231: the name of the row is a type path too.
+            if let Some((path, args)) = &row0.row_name {
+                let new_path = substitute_type_constructor_path(path, subst);
+                if !new_path.identical(path) {
+                    let mut named = row0.clone();
+                    named.row_name = Some((new_path, args.clone()));
+                    type_ctx.set_desc(ty, TypeDesc::Tvariant(type_ctx.new_row_desc(named)));
+                }
+                for &arg in args {
+                    rewrite_substituted_type_paths(type_ctx, arg, subst, seen);
+                }
+            }
+            let row = crate::types::btype::row_repr(type_ctx, &row0);
             for (_, field) in &row.row_fields {
                 match field {
                     RowField::Rpresent(Some(arg)) => {
@@ -4580,6 +4593,45 @@ mod tests {
         let full = compunit(type_ctx, env, "Unit.res", unit, "(inferred signature)", &simple)
             .expect("a unit includes its inferred signature");
         (fast, format!("{full:?}"))
+    }
+
+    /// The name of a variant is a type path (subst.ml:226-231): in the copy it
+    /// gets the path that the other paths get, and its arguments theirs.
+    #[test]
+    fn the_name_of_a_variant_is_substituted() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let theirs = Path::pident(Ident::create_local("L"));
+        let ours = Path::pdot(Path::pident(Ident::create_persistent("B")), "L");
+        let mut subst = InclusionSubst::default();
+        subst.module_paths.insert(theirs, ours);
+        let argument = ctx.new_constr(Path::pdot(theirs, "a"), vec![]);
+        let variant = ctx.new_variant(crate::types::type_expr::RowDesc {
+            row_fields: Vec::new().into(),
+            row_more: ctx.new_type(TypeDesc::Tnil),
+            row_closed: true,
+            row_fixed: false,
+            row_name: Some((Path::pdot(theirs, "c"), vec![argument])),
+        });
+        let name = |ty| {
+            let TypeDesc::Tvariant(row) = ctx.get_desc(ctx.repr(ty)).into_desc() else {
+                panic!("not a variant");
+            };
+            let (path, arguments) = ctx.row_desc(row).row_name.expect("a name");
+            let TypeDesc::Tconstr { path: argument, .. } =
+                ctx.get_desc(ctx.repr(arguments[0])).into_desc()
+            else {
+                panic!("not a constructor");
+            };
+            (path, argument)
+        };
+
+        let copied = substitute_value_type_paths(&ctx, variant, &subst);
+
+        assert_eq!(name(copied), (Path::pdot(ours, "c"), Path::pdot(ours, "a")));
+        assert_eq!(
+            name(variant),
+            (Path::pdot(theirs, "c"), Path::pdot(theirs, "a"))
+        );
     }
 
     #[test]
