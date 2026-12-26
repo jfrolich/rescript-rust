@@ -17,11 +17,16 @@ use crate::types::path::{Path, PathView};
 /// are looked up in the signatures (and functor parameters) that enclose
 /// them, and an alias may not start at the item it declares; a type
 /// expression, which one entry of `graph` may share between items, among all
-/// binders of the signature.
+/// binders of the signature and the functor parameters `removed`, of which a
+/// private open row may keep a type (compiler/ml/ctype.ml:4445-4457).
 ///
 /// Cost: one step an item and a type node, and for a path one probe of the
 /// binders by stamp. A stack of its own, no recursion in the module depth.
-pub(crate) fn unbound_paths(sig: &Signature, graph: &PortableTypeGraph) -> Vec<String> {
+pub(crate) fn unbound_paths(
+    sig: &Signature,
+    graph: &PortableTypeGraph,
+    removed: &[Ident],
+) -> Vec<String> {
     let mut walk = Walk::default();
     walk.signature(sig);
     while let Some(work) = walk.work.pop() {
@@ -34,6 +39,9 @@ pub(crate) fn unbound_paths(sig: &Signature, graph: &PortableTypeGraph) -> Vec<S
                 }
             }
         }
+    }
+    for id in removed {
+        walk.binders.insert((id.stamp(), id.name_atom()), 0);
     }
     for entry in &graph.entries {
         match &entry.desc {
@@ -200,7 +208,7 @@ mod tests {
                 variant_layouts: vec![],
                 mutabilities: vec![],
             };
-            unbound_paths(&sig, &types)
+            unbound_paths(&sig, &types, &[])
         };
         assert!(unbound(al).is_empty());
         assert!(unbound(Ident::create_persistent("Unit")).is_empty());

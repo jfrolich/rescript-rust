@@ -13575,7 +13575,7 @@ fn copy_sep_inner(
         }
         TypeDesc::Tpoly { body, vars } => {
             if !vars.is_empty() {
-                ctx.note_bound_universal();
+                ctx.note_unit_may_not_include_itself();
             }
             let vars: Vec<_> = ctx
                 .type_list(vars)
@@ -14468,11 +14468,16 @@ pub fn subst_identity_copy(ctx: &TypeContext, ty: TypeExprRef) -> TypeExprRef {
 }
 
 /// [`subst_identity_copy`] of several types in one copy session, so nodes
-/// they share stay shared in the copies.
-pub fn subst_identity_copy_many(ctx: &TypeContext, types: &[TypeExprRef]) -> Vec<TypeExprRef> {
+/// they share stay shared in the copies. When they are the parts of a
+/// declaration whose manifest is its own row, `own_row` is that manifest.
+pub fn subst_identity_copy_many(
+    ctx: &TypeContext,
+    types: &[TypeExprRef],
+    own_row: Option<TypeExprRef>,
+) -> Vec<TypeExprRef> {
     if ctx.counts_this_call() {
         return ctx.counted_copy(crate::perf_counters::CopyCause::SubstIdentity, || {
-            subst_identity_copy_many(ctx, types)
+            subst_identity_copy_many(ctx, types, own_row)
         });
     }
     let mut seen = super::type_marks::ref_table();
@@ -14487,7 +14492,7 @@ pub fn subst_identity_copy_many(ctx: &TypeContext, types: &[TypeExprRef]) -> Vec
                 subst_identity_copy_rec(
                     ctx,
                     *ty,
-                    SubstCopyMode::IDENTITY,
+                    SubstCopyMode { for_saving: false, own_row },
                     &mut seen,
                     &mut row_more_markers,
                 )
@@ -14507,6 +14512,7 @@ pub fn subst_for_saving_copy(ctx: &TypeContext, ty: TypeExprRef) -> TypeExprRef 
         ty,
         SubstCopyMode {
             for_saving: true,
+            own_row: None,
         },
     )
 }
@@ -14524,11 +14530,15 @@ fn subst_norm(desc: &TypeDesc, _node: TypeExprRef) -> TypeDesc {
 #[derive(Clone, Copy)]
 struct SubstCopyMode {
     for_saving: bool,
+    /// The row of the declaration that is copied, if it is its own
+    /// ([`super::decl::OwnRows`]): it stays a row.
+    own_row: Option<TypeExprRef>,
 }
 
 impl SubstCopyMode {
     const IDENTITY: Self = Self {
         for_saving: false,
+        own_row: None,
     };
 }
 
@@ -14601,6 +14611,22 @@ fn subst_identity_copy_rec(
             // copied manifest to be reused and mutated by later unification.
             let placeholder = ctx.new_generic_type(TypeDesc::Tvar(None));
             seen.insert(ty, placeholder);
+
+            if mode.own_row != Some(ty)
+                && matches!(&*desc, TypeDesc::Tvariant(_) | TypeDesc::Tobject { .. })
+                && let Some(TypeDesc::Tconstr { path, args, abbrev }) =
+                    private_row_constructor(ctx, ty)
+            {
+                // The arguments too: a caller renames the copy in place.
+                let args: Vec<_> = ctx
+                    .type_list(args)
+                    .iter()
+                    .map(|t| subst_identity_copy_rec(ctx, t, mode, seen, row_more_markers))
+                    .collect();
+                let args = ctx.new_type_list(&args);
+                ctx.set_desc(placeholder, TypeDesc::Tconstr { path, args, abbrev });
+                return placeholder;
+            }
 
             let desc = ctx.borrow_desc(ty);
             let new_desc = match &*desc {
@@ -14688,7 +14714,7 @@ fn subst_identity_copy_rec(
                     let body = *body;
                     let vars = *vars;
                     if !vars.is_empty() {
-                        ctx.note_bound_universal();
+                        ctx.note_unit_may_not_include_itself();
                     }
                     // btype.ml:537-539: the binders are copied before the body
                     // (see the `Poly` arm of `copy_type_cached`).
@@ -15165,7 +15191,7 @@ pub(crate) fn copy_type_cached(
                 CopyAction::Nil => TypeDesc::Tnil,
                 CopyAction::Poly { body, vars } => {
                     if !vars.is_empty() {
-                        ctx.note_bound_universal();
+                        ctx.note_unit_may_not_include_itself();
                     }
                     // btype.ml:537-539 copies the binders before the body: a
                     // binder that is also the tail of a variant row in the
@@ -15554,6 +15580,39 @@ pub fn normalize_all_types(ctx: &TypeContext) {
     }
 }
 
+/// The type `m.t` that a row ending in `m.t#row` is the expansion of
+/// (PR#7348; `Subst.typexp`, compiler/ml/subst.ml:155-166, and
+/// `Ctype.normalize_type_rec`, compiler/ml/ctype.ml:4058-4065). `None` for
+/// every other type. The arguments are those of the row, not copies. Constant
+/// for a variant, linear in the fields of an object.
+pub(crate) fn private_row_constructor(ctx: &TypeContext, ty: TypeExprRef) -> Option<TypeDesc> {
+    if btype::is_tconstr(ctx, ty) {
+        return None;
+    }
+    let end = btype::row_of_type(ctx, ty);
+    if !btype::is_constr_row(ctx, end, false) {
+        return None;
+    }
+    match &*ctx.get_desc(end) {
+        TypeDesc::Tconstr { path, args, .. } => {
+            let PathView::Pdot(module, name, pos) = path.view() else {
+                unreachable!("is_constr_row implies a dotted Tconstr")
+            };
+            let name = name.as_str();
+            Some(TypeDesc::Tconstr {
+                path: Path::pdot_pos(
+                    *module,
+                    crate::name::Name::new(&name[..name.len() - "#row".len()]),
+                    *pos,
+                ),
+                args: *args,
+                abbrev: ctx.alloc_abbrev_nil(),
+            })
+        }
+        _ => unreachable!("is_constr_row implies a dotted Tconstr"),
+    }
+}
+
 /// `Ctype.normalize_type_rec` (ctype.ml:4053-4110).
 fn normalize_type_rec(
     ctx: &TypeContext,
@@ -15566,29 +15625,7 @@ fn normalize_type_rec(
         return;
     }
 
-    let tm = btype::row_of_type(ctx, ty);
-    if !btype::is_tconstr(ctx, ty) && btype::is_constr_row(ctx, tm, false) {
-        // ctype.ml:4058-4065 (PR#7348): name the private row type by its
-        // declaration instead of the `#row` type.
-        let renamed = match &*ctx.get_desc(tm) {
-            TypeDesc::Tconstr { path, args, .. } => {
-                let PathView::Pdot(m, i, pos) = path.view() else {
-                    unreachable!("is_constr_row implies a dotted Tconstr")
-                };
-                let i = i.as_str();
-                let i_prime = &i[..i.len() - 4];
-                // `String.sub` allocates a fresh suffix string (ctype.ml:4061);
-                // keep the original prefix allocation, never a tracked carrier
-                // reused for another suffix.
-                let prefix = m;
-                TypeDesc::Tconstr {
-                    path: Path::pdot_pos(*prefix, crate::name::Name::new(i_prime), *pos),
-                    args: *args,
-                    abbrev: ctx.alloc_abbrev_nil(),
-                }
-            }
-            _ => unreachable!("is_constr_row implies a dotted Tconstr"),
-        };
+    if let Some(renamed) = private_row_constructor(ctx, ty) {
         ctx.set_desc(ty, renamed);
     } else {
         let desc = ctx.get_desc(ty);
@@ -15672,6 +15709,15 @@ fn normalize_type_rec(
 // the argument module under the functor-parameter ident).
 // ---------------------------------------------------------------------------
 
+/// What one session of [`nondep_type`] has copied (ctype.ml `nondep_hash` and
+/// `nondep_variants`).
+#[derive(Default)]
+struct NondepCopies {
+    types: HashMap<TypeExprRef, TypeExprRef>,
+    /// The copy of a row that is not static, by the end of the row.
+    rows: HashMap<TypeExprRef, TypeExprRef>,
+}
+
 /// Copy a type while eliminating dependencies on module ident `mid`.
 /// Any `Tconstr(p, tl, _)` where `p.is_free(mid)` is expanded via `env`.
 /// Returns `None` if the dependency cannot be removed.
@@ -15686,7 +15732,7 @@ pub fn nondep_type(
             nondep_type(ctx, env, mid, ty)
         });
     }
-    let mut cache: HashMap<TypeExprRef, TypeExprRef> = HashMap::new();
+    let mut cache = NondepCopies::default();
     // ctype.ml `with_nondep_copy_session`.
     ctx.with_copy_session(|| nondep_type_rec(ctx, env, mid, ty, &mut cache))
 }
@@ -15696,7 +15742,7 @@ fn nondep_type_rec(
     env: &Env,
     mid: &Ident,
     ty: TypeExprRef,
-    cache: &mut HashMap<TypeExprRef, TypeExprRef>,
+    cache: &mut NondepCopies,
 ) -> Option<TypeExprRef> {
     let ty = ctx.repr(ty);
 
@@ -15709,14 +15755,14 @@ fn nondep_type_rec(
         }
     }
 
-    if let Some(&cached) = cache.get(&ty) {
+    if let Some(&cached) = cache.types.get(&ty) {
         return Some(cached);
     }
 
     // Create a stub for recursion (OCaml: newgenvar ())
     let stub = ctx.new_generic_type(TypeDesc::Tvar(
         None));
-    cache.insert(ty, stub);
+    cache.types.insert(ty, stub);
 
     let desc = ctx.get_desc(ty).into_desc();
     let new_desc = match &desc {
@@ -15731,7 +15777,7 @@ fn nondep_type_rec(
                 let expanded = try_expand_head(ctx, env, copy)?;
                 let result = nondep_type_rec(ctx, env, mid, expanded, cache)?;
                 ctx.set_desc(stub, TypeDesc::Tlink(result));
-                cache.insert(ty, result);
+                cache.types.insert(ty, result);
                 return Some(result);
             } else {
                 let new_args: Option<Vec<_>> = ctx
@@ -15775,7 +15821,7 @@ fn nondep_type_rec(
         }
         TypeDesc::Tpoly { body, vars } => {
             if !vars.is_empty() {
-                ctx.note_bound_universal();
+                ctx.note_unit_may_not_include_itself();
             }
             let new_vars: Option<Vec<_>> = ctx
                 .type_list(vars)
@@ -15792,7 +15838,28 @@ fn nondep_type_rec(
             let row_desc = ctx.row_desc(row);
             let row = row_repr_ref(ctx, &row_desc);
             let row = row.as_ref();
-            let new_more = nondep_type_rec(ctx, env, mid, row.row_more, cache)?;
+            // ctype.ml:4445-4457: the end of the row says which copy it
+            // shares, and stays itself unless the row is static. For
+            // `type t = private [> #a]` it is the abstract type `M.t#row`,
+            // which has nothing to expand to. OCaml asks for a copy before it
+            // asks whether the row is static, so it would share the copy of two
+            // static rows with one end; ours keeps the two apart.
+            let more = ctx.repr(row.row_more);
+            let new_more = if super::btype::static_row(ctx, row) {
+                ctx.new_generic_type(TypeDesc::Tnil)
+            } else if let Some(&copied) = cache.rows.get(&more) {
+                ctx.set_desc(stub, TypeDesc::Tlink(copied));
+                return Some(copied);
+            } else {
+                cache.rows.insert(more, stub);
+                // The arguments of the end stay as well, and may name `mid`.
+                if matches!(&*ctx.get_desc(more), TypeDesc::Tconstr { path, args, .. }
+                    if path.is_free(mid) || !ctx.type_list(*args).is_empty())
+                {
+                    ctx.note_row_of_removed_parameter(*mid);
+                }
+                more
+            };
             let new_fields: Option<Vec<_>> = row
                 .row_fields
                 .iter()
@@ -15908,7 +15975,10 @@ fn nondep_type_rec(
         TypeDesc::Tlink(inner) => {
             return nondep_type_rec(ctx, env, mid, *inner, cache);
         }
-        TypeDesc::Tsubst(_) | TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => {
+        // btype.ml `copy_type_desc`: the end of an object is copied like any
+        // other node.
+        TypeDesc::Tnil => TypeDesc::Tnil,
+        TypeDesc::Tsubst(_) | TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) => {
             return Some(ty);
         }
     };
@@ -16024,7 +16094,7 @@ pub(crate) fn nondep_extension_constructor(
             nondep_extension_constructor(ctx, env, mid, ext)
         });
     }
-    let mut cache: HashMap<TypeExprRef, TypeExprRef> = HashMap::new();
+    let mut cache = NondepCopies::default();
     ctx.with_copy_session(|| {
         let mut nondep = |ty: TypeExprRef| nondep_type_rec(ctx, env, mid, ty, &mut cache);
         let (ext_type_path, ext_type_params) = if ext.ext_type_path.is_free(mid) {
@@ -16179,6 +16249,67 @@ mod tests {
         };
         assert_ne!(ctx.repr(result.ext_type_params[0]), ctx.repr(shared));
         assert_eq!(ctx.repr(result.ext_type_params[0]), ctx.repr(args[0]));
+    }
+
+    /// The end of an open row stays itself, the rows that share one share
+    /// their copy, and a static row gets an end of its own
+    /// (compiler/ml/ctype.ml:4445-4459). The end here is `t#row` of the
+    /// removed module, which has nothing to expand to.
+    #[test]
+    fn nondep_type_keeps_the_end_of_an_open_row() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let env = Env::empty();
+        let mid = ctx.create_ident("X");
+        let row = |more: TypeExprRef, closed: bool| {
+            ctx.new_type(TypeDesc::Tvariant(ctx.new_row_desc(RowDesc {
+                row_fields: vec![("a".into(), RowField::Rpresent(None))].into(),
+                row_more: more,
+                row_closed: closed,
+                row_fixed: false,
+                row_name: None,
+            })))
+        };
+        let more_of = |ty: TypeExprRef| match &*ctx.get_desc(ctx.repr(ty)) {
+            TypeDesc::Tvariant(row) => ctx.repr(ctx.row_desc(row).row_more),
+            other => panic!("a row expected, not {other:?}"),
+        };
+        let end = ctx.new_type(TypeDesc::Tconstr {
+            path: Path::pdot(Path::pident(mid), "t#row"),
+            args: ctx.new_type_list(&[]),
+            abbrev: ctx.alloc_abbrev_nil(),
+        });
+        let nil = ctx.new_type(TypeDesc::Tnil);
+        let both = ctx.new_tuple(vec![row(end, false), row(end, false), row(nil, true)]);
+        let copy = nondep_type(&ctx, &env, &mid, both).unwrap();
+        let TypeDesc::Ttuple(copies) = ctx.get_desc(copy).into_desc() else {
+            panic!("a tuple expected");
+        };
+        let copies = ctx.type_list(copies).to_vec();
+        assert_eq!(more_of(copies[0]), end);
+        assert_eq!(ctx.repr(copies[0]), ctx.repr(copies[1]));
+        assert_ne!(more_of(copies[2]), nil);
+    }
+
+    /// The end two objects share is copied to an end both times: a copy is
+    /// remembered as the type it is, not as the variable it starts as.
+    #[test]
+    fn nondep_type_copies_a_shared_end() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let env = Env::empty();
+        let mid = ctx.create_ident("X");
+        let nil = ctx.new_type(TypeDesc::Tnil);
+        let object = || ctx.new_type(TypeDesc::Tobject { fields: nil });
+        let both = ctx.new_tuple(vec![object(), object()]);
+        let copy = nondep_type(&ctx, &env, &mid, both).unwrap();
+        let TypeDesc::Ttuple(copies) = ctx.get_desc(copy).into_desc() else {
+            panic!("a tuple expected");
+        };
+        for copy in ctx.type_list(copies).to_vec() {
+            let TypeDesc::Tobject { fields } = ctx.get_desc(ctx.repr(copy)).into_desc() else {
+                panic!("an object expected");
+            };
+            assert!(matches!(&*ctx.get_desc(ctx.repr(fields)), TypeDesc::Tnil));
+        }
     }
 
     /// Pairs of types `subtype_list` compares.

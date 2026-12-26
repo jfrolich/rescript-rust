@@ -895,10 +895,12 @@ pub struct TypeContext {
     /// an environment copies a `u32` and never a set.
     gadt_instance_scopes: RefCell<Vec<GadtInstanceScope>>,
 
-    /// Whether this unit created or copied a polymorphic type with at least
-    /// one bound variable (see [`Self::note_bound_universal`]). Only then
-    /// can the inclusion of the unit in its own inferred signature fail.
-    bound_universals: Cell<bool>,
+    /// Whether the inclusion of this unit in its own inferred signature can
+    /// fail (see [`Self::note_unit_may_not_include_itself`]).
+    may_not_include_itself: Cell<bool>,
+    /// The functor parameters that the end of a row may still name (see
+    /// [`Self::note_row_of_removed_parameter`]).
+    removed_parameters: RefCell<Vec<Ident>>,
     /// How many value, type and extension constructor pairs inclusion
     /// checks compared in this unit (see [`Self::note_inclusion_item`]).
     inclusion_items: Cell<u32>,
@@ -1461,7 +1463,8 @@ impl TypeContext {
             saved_levels: RefCell::new(Vec::new()),
             gadt_state: Cell::new(0),
             gadt_instance_scopes: RefCell::new(Vec::new()),
-            bound_universals: Cell::new(false),
+            may_not_include_itself: Cell::new(false),
+            removed_parameters: RefCell::new(Vec::new()),
             inclusion_items: Cell::new(0),
             passive_variants: Cell::new(false),
             rigid_variants: Cell::new(false),
@@ -3060,23 +3063,42 @@ impl TypeContext {
         self.new_type(TypeDesc::Tlink(target))
     }
 
-    /// Record that this unit created or copied a polymorphic type with at
-    /// least one bound variable: the translation of a `'a. t` annotation
-    /// that universalizes a variable, or the `Tpoly` arm of a type copy whose
-    /// binder list is not empty. One store; called only on those branches.
+    /// Record that this unit made a type that may not be more general than
+    /// its own copy, so that its inclusion in its inferred signature can fail:
     ///
-    /// A type without universal variables is always more general than its
-    /// own copy, so the inclusion of a unit in its inferred signature can
-    /// fail only when this was recorded (`moregen` fails at a pair of
-    /// universal variables, compiler/ml/ctype.ml:3048).
-    pub fn note_bound_universal(&self) {
-        self.bound_universals.set(true);
+    /// - a polymorphic type with at least one bound variable: the translation
+    ///   of a `'a. t` annotation that universalizes a variable, or the `Tpoly`
+    ///   arm of a type copy whose binder list is not empty (`moregen` fails at a
+    ///   pair of universal variables, compiler/ml/ctype.ml:3048);
+    /// - an open row whose end may name a functor's parameter that is gone
+    ///   ([`Self::note_row_of_removed_parameter`]).
+    ///
+    /// One store; called only on those branches.
+    pub fn note_unit_may_not_include_itself(&self) {
+        self.may_not_include_itself.set(true);
     }
 
-    /// Whether [`Self::note_bound_universal`] was called for this unit. One
+    /// Record that the end of an open row, or an argument of that end, may still
+    /// name `parameter`, a functor's parameter that is gone from the result
+    /// (`nondep_type_rec`, compiler/ml/ctype.ml:4445-4457). The unit may publish
+    /// that name although nothing binds it, as the OCaml compiler does. One push
+    /// a row.
+    pub(crate) fn note_row_of_removed_parameter(&self, parameter: Ident) {
+        self.note_unit_may_not_include_itself();
+        self.removed_parameters.borrow_mut().push(parameter);
+    }
+
+    /// The parameters [`Self::note_row_of_removed_parameter`] was called with,
+    /// for the check of published names.
+    #[cfg(debug_assertions)]
+    pub(crate) fn removed_parameters(&self) -> Vec<Ident> {
+        self.removed_parameters.borrow().clone()
+    }
+
+    /// Whether [`Self::note_unit_may_not_include_itself`] was called for this unit. One
     /// load.
-    pub fn has_bound_universals(&self) -> bool {
-        self.bound_universals.get()
+    pub fn unit_may_not_include_itself(&self) -> bool {
+        self.may_not_include_itself.get()
     }
 
     /// Record that an inclusion check compared a value, type or extension

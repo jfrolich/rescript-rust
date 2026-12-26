@@ -3558,7 +3558,7 @@ fn transl_type_aux(
                         );
                         ty_list.push(v);
                         tctx.universalized = true;
-                        ctx.note_bound_universal();
+                        ctx.note_unit_may_not_include_itself();
                     } else {
                         return Err(TypeCoreError::CannotQuantify {
                             loc,
@@ -21420,6 +21420,23 @@ fn copy_lookup_type_expr_with_paths<TP>(
 where
     TP: Fn(&Path, PathNames) -> Path,
 {
+    copy_lookup_type_node(ctx, ty, cache, type_path, false)
+}
+
+/// [`copy_lookup_type_expr_with_paths`]; with `own_row`, `ty` is the row of the
+/// declaration that is copied and stays a row. OCaml's ends in the identifier
+/// `t#row` in a signature; ours can have its path there, and would become its own
+/// manifest.
+fn copy_lookup_type_node<TP>(
+    ctx: &TypeContext,
+    ty: TypeExprRef,
+    cache: &mut TypeExprRefMap<TypeExprRef>,
+    type_path: &TP,
+    own_row: bool,
+) -> TypeExprRef
+where
+    TP: Fn(&Path, PathNames) -> Path,
+{
     use crate::types::type_expr::{MutabilityRef, RowDesc, RowField};
 
     enum CopyRowFieldPlan {
@@ -21499,6 +21516,24 @@ where
     let placeholder = ctx.new_type(TypeDesc::Tvar(None));
     ctx.set_level(placeholder, level);
     cache.insert(ty, placeholder);
+
+    // subst.ml:155-166 (PR#7348): a row that ends in `m.t#row` is `m.t` again.
+    // OCaml leaves the arguments uncopied. Ours are copied: a caller renames
+    // the copy in place, and must not reach the source.
+    if !own_row
+        && matches!(&*ctx.borrow_desc(ty), TypeDesc::Tvariant(_) | TypeDesc::Tobject { .. })
+        && let Some(TypeDesc::Tconstr { path, args, abbrev }) =
+            crate::types::ctype::private_row_constructor(ctx, ty)
+    {
+        let path = type_path(&path, PathNames::Type);
+        let args = ctx.new_type_list_from(
+            ctx.type_list(args)
+                .iter()
+                .map(|arg| copy_lookup_type_expr_with_paths(ctx, arg, cache, type_path)),
+        );
+        ctx.set_desc(placeholder, TypeDesc::Tconstr { path, args, abbrev });
+        return placeholder;
+    }
 
     let plan = {
         let desc = ctx.borrow_desc(ty);
@@ -21715,7 +21750,7 @@ where
             CopyTypeExprPlan::Tunivar(name) => TypeDesc::Tunivar(name),
             CopyTypeExprPlan::Tpoly { body, vars } => {
                 if !vars.is_empty() {
-                    ctx.note_bound_universal();
+                    ctx.note_unit_may_not_include_itself();
                 }
                 // btype.ml:538-539: the binders before the body.
                 let copied_vars = ctx.new_type_list_from(
@@ -21913,15 +21948,22 @@ fn copy_lookup_type_inlined(
     copy_lookup_type_inlined_with_paths(inlined, ctx, cache, &clone_copy_lookup_path)
 }
 
+/// The copy of a declaration; `own_row` as [`crate::types::decl::OwnRows`]
+/// says of it.
 fn copy_lookup_type_decl_with_paths<TP>(
     decl: &crate::types::decl::TypeDeclaration,
     ctx: &TypeContext,
     cache: &mut TypeExprRefMap<TypeExprRef>,
     type_path: &TP,
+    own_row: bool,
 ) -> crate::types::decl::TypeDeclaration
 where
     TP: Fn(&Path, PathNames) -> Path,
 {
+    // First, since a parameter can be this same node.
+    let type_manifest = own_row.then_some(decl.type_manifest).flatten();
+    let type_manifest =
+        type_manifest.map(|t| copy_lookup_type_node(ctx, t, cache, type_path, true));
     crate::types::decl::TypeDeclaration {
         type_params: decl
             .type_params
@@ -21931,9 +21973,10 @@ where
         type_arity: decl.type_arity,
         type_kind: copy_lookup_type_kind_with_paths(&decl.type_kind, ctx, cache, type_path),
         type_private: decl.type_private,
-        type_manifest: decl
-            .type_manifest
-            .map(|t| copy_lookup_type_expr_with_paths(ctx, t, cache, type_path)),
+        type_manifest: type_manifest.or_else(|| {
+            let manifest = decl.type_manifest?;
+            Some(copy_lookup_type_expr_with_paths(ctx, manifest, cache, type_path))
+        }),
         type_variance: decl.type_variance.clone(),
         type_newtype_level: decl.type_newtype_level,
         type_loc: decl.type_loc,
@@ -21951,27 +21994,6 @@ where
             .as_ref()
             .map(|path| type_path(path, PathNames::Type)),
     }
-}
-
-fn copy_lookup_type_decl(
-    decl: &crate::types::decl::TypeDeclaration,
-    ctx: &TypeContext,
-    cache: &mut TypeExprRefMap<TypeExprRef>,
-) -> crate::types::decl::TypeDeclaration {
-    copy_lookup_type_decl_with_paths(decl, ctx, cache, &clone_copy_lookup_path)
-}
-
-pub(crate) fn copy_lookup_type_decl_for_subst(
-    decl: &crate::types::decl::TypeDeclaration,
-    ctx: &TypeContext,
-) -> crate::types::decl::TypeDeclaration {
-    if ctx.counts_this_call() {
-        return ctx.counted_copy(crate::perf_counters::CopyCause::Lookup, || {
-            copy_lookup_type_decl_for_subst(decl, ctx)
-        });
-    }
-    let mut cache = TypeExprRefMap::new();
-    ctx.with_copy_session(|| copy_lookup_type_decl(decl, ctx, &mut cache))
 }
 
 fn copy_lookup_value_description_with_paths<TP>(
@@ -22149,6 +22171,7 @@ where
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
     I: Iterator<Item = Option<Ident>>,
 {
+    let mut own_rows = crate::types::decl::OwnRows::default();
     sig_items
         .iter()
         .map(|item| {
@@ -22167,7 +22190,11 @@ where
                     crate::types::decl::SignatureItem::SigType(
                         new_id.unwrap_or(*id),
                         std::sync::Arc::new(copy_lookup_type_decl_with_paths(
-                            decl, ctx, cache, type_path,
+                            decl,
+                            ctx,
+                            cache,
+                            type_path,
+                            own_rows.declares(item),
                         )),
                         *rec_status,
                     )

@@ -13669,6 +13669,33 @@ let f = (x: {head}<int>) => switch x {{ | Mine => 1 | _ => 2 }} }}"
         }
     }
 
+    /// CHECKER_DEPARTURES W: an application of `F` names the argument of its
+    /// row for itself, and leaves the types of `F` alone. OCaml names it `X.e`
+    /// each time and refuses `M.get(A1.x)` too, so no fixture can hold these.
+    #[test]
+    fn an_application_leaves_the_argument_of_a_private_row_to_the_functor() {
+        let program = |n: &str| {
+            format!(
+                "module M: {{type t<'a> = private [> #a('a)]; let mk: 'a => t<'a>; let get: t<'a> => 'a}} = {{\n\
+                 type t<'a> = [#a('a)]; let mk = x => #a(x); let get = (#a(x)) => x}}\n\
+                 module F = (X: {{type e; let e: e}}) => {{let x = (M.mk(X.e) :> [> #a(X.e)])}}\n\
+                 module Int = {{type e = int; let e = 1}}\n\
+                 module String = {{type e = string; let e = \"s\"}}\n\
+                 module A1 = F(Int)\n\
+                 module A2 = F(String)\n\
+                 let one = A1.x\n\
+                 let n: int = M.get({n}.x)\n"
+            )
+        };
+        super::compile_source_to_js(&program("A1"), "Private_row_applied.res").unwrap();
+        let (place, message) = refusal(&program("A2"));
+        assert_eq!(place, "9:14-24");
+        assert!(
+            message.contains("String.e (defined as string)"),
+            "{message}"
+        );
+    }
+
     /// The variant that `M.c` constrains its parameter to is named
     /// `M.c<itself>`, and OCaml prints the missing argument without its loops
     /// marked (typecore.ml:897-907): its compiler does not end, so the text is

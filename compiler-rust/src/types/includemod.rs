@@ -1847,6 +1847,9 @@ struct ComponentEntry<'a> {
 struct PairedSignatureItem<'a> {
     impl_item: &'a SignatureItem,
     sig_item: &'a SignatureItem,
+    /// Whether `sig_item` is a type that declares its own row
+    /// ([`crate::types::decl::OwnRows`]).
+    own_row: bool,
     runtime_pos: usize,
 }
 
@@ -2001,13 +2004,16 @@ fn pair_signature_items<'a>(
     let mut paired = Vec::with_capacity(sig_sig.len());
     let mut errors = Vec::new();
 
+    let mut own_rows = crate::types::decl::OwnRows::default();
     for sig_item in sig_sig {
         let (sig_id, sig_loc, _) = item_ident_name(sig_item);
+        let own_row = own_rows.declares(sig_item);
         let (field_desc, report_missing) = adjusted_item_field_desc(sig_item);
         if let Some(entry) = component_table.get(&field_desc).copied() {
             let pair = PairedSignatureItem {
                 impl_item: entry.item,
                 sig_item,
+                own_row,
                 runtime_pos: entry.runtime_pos,
             };
             register_paired_signature_substitution(pair, sig_access_path, subst);
@@ -2066,7 +2072,7 @@ fn check_paired_signature_items(
                 // the package path and type arguments; it does not freshen the
                 // typedtree-only pack_type from typetexp.ml:547-568.
                 let expected_type_decl =
-                    substitute_type_declaration_paths(type_ctx, sig_type_decl, subst);
+                    substitute_type_declaration_paths(type_ctx, sig_type_decl, pair.own_row, subst);
                 type_declarations(
                     type_ctx,
                     env,
@@ -2200,11 +2206,12 @@ pub fn simplify_signature(sig: &Signature) -> Signature {
 /// The inferred signature `simple_sig` is `impl_sig` without its shadowed
 /// values, so the full check pairs each of its items with that same item of
 /// the unit. Every comparison succeeds unless the unit holds a polymorphic
-/// type with a bound variable: a value type is then not always more general
-/// than its own copy (two variants sharing one row variable keep one shared
-/// variant in the copy), and OCaml's check, which always runs, can fail
+/// type with a bound variable or a row that ends in a type of a removed functor
+/// parameter: a value type is then not always more general than its own copy
+/// (two variants sharing one row variable keep one shared variant in the copy),
+/// and OCaml's check, which always runs, can fail
 /// (compiler/ml/typemod.ml:1812-1815). Such a unit, recorded by
-/// `TypeContext::note_bound_universal` while it was checked, goes to the
+/// `TypeContext::note_unit_may_not_include_itself` while it was checked, goes to the
 /// full check; for the others this costs one load. What the check leaves behind is
 /// the coercion and the items it marked as used. Each paired item is exported
 /// as it is (see `includes_itself_plainly`), so the coercion only selects
@@ -2215,7 +2222,7 @@ pub fn inferred_signature_coercion(
     impl_sig: &Signature,
     simple_sig: &Signature,
 ) -> Option<ModuleCoercion> {
-    if type_ctx.has_bound_universals() || !includes_itself_plainly(simple_sig) {
+    if type_ctx.unit_may_not_include_itself() || !includes_itself_plainly(simple_sig) {
         return None;
     }
     mark_self_included_items_used(type_ctx, env, simple_sig);
@@ -2931,9 +2938,11 @@ fn substitute_type_inlined_with_copied_types(
     }
 }
 
+/// `own_row` is what [`crate::types::decl::OwnRows`] says of `decl`.
 fn substitute_type_declaration_paths(
     type_ctx: &TypeContext,
     decl: &TypeDeclaration,
+    own_row: bool,
     subst: &InclusionSubst,
 ) -> TypeDeclaration {
     // OCaml compiler/ml/includemod.ml:66-70 applies
@@ -2951,7 +2960,11 @@ fn substitute_type_declaration_paths(
         collect_type_inlined_types(inlined, &mut slots);
     }
 
-    let copied = ctype::subst_identity_copy_many(type_ctx, &slots);
+    let copied = ctype::subst_identity_copy_many(
+        type_ctx,
+        &slots,
+        decl.type_manifest.filter(|_| own_row).map(|ty| type_ctx.repr(ty)),
+    );
     if !subst.is_empty() {
         let mut seen = super::type_marks::visit_set();
         for ty in &copied {
@@ -2984,7 +2997,8 @@ pub(crate) fn substitute_type_declaration_self_path(
 ) -> TypeDeclaration {
     let mut subst = InclusionSubst::default();
     subst.type_paths.insert(*from, *to);
-    substitute_type_declaration_paths(type_ctx, decl, &subst)
+    // The manifest is a constructor here, never a row.
+    substitute_type_declaration_paths(type_ctx, decl, false, &subst)
 }
 
 fn substitute_extension_constructor_paths(
@@ -3113,38 +3127,44 @@ fn substitute_module_type_paths_no_freshen(
                 type_ctx, result, subst,
             )),
         },
-        ModuleType::MtySignature(sig) => ModuleType::MtySignature(std::sync::Arc::new(
-            sig.iter()
-                .map(|item| match item {
-                    SignatureItem::SigValue(id, desc) => SignatureItem::SigValue(
-                        *id,
-                        substitute_value_description_paths(type_ctx, desc, subst),
-                    ),
-                    SignatureItem::SigType(id, decl, rec_status) => SignatureItem::SigType(
-                        *id,
-                        std::sync::Arc::new(substitute_type_declaration_paths(
-                            type_ctx, decl, subst,
-                        )),
-                        *rec_status,
-                    ),
-                    SignatureItem::SigTypext(id, ext, ext_status) => SignatureItem::SigTypext(
-                        *id,
-                        substitute_extension_constructor_paths(type_ctx, ext, subst),
-                        *ext_status,
-                    ),
-                    SignatureItem::SigModule(id, md, rec_status) => SignatureItem::SigModule(
-                        *id,
-                        substitute_module_declaration_paths_no_freshen(type_ctx, md, subst),
-                        *rec_status,
-                    ),
-                    SignatureItem::SigModtype(id, mtd) => SignatureItem::SigModtype(
-                        *id,
-                        substitute_modtype_declaration_paths_no_freshen(type_ctx, mtd, subst),
-                    ),
-                    _ => item.clone(),
-                })
-                .collect(),
-        )),
+        ModuleType::MtySignature(sig) => {
+            let mut own_rows = crate::types::decl::OwnRows::default();
+            ModuleType::MtySignature(std::sync::Arc::new(
+                sig.iter()
+                    .map(|item| match item {
+                        SignatureItem::SigValue(id, desc) => SignatureItem::SigValue(
+                            *id,
+                            substitute_value_description_paths(type_ctx, desc, subst),
+                        ),
+                        SignatureItem::SigType(id, decl, rec_status) => SignatureItem::SigType(
+                            *id,
+                            std::sync::Arc::new(substitute_type_declaration_paths(
+                                type_ctx,
+                                decl,
+                                own_rows.declares(item),
+                                subst,
+                            )),
+                            *rec_status,
+                        ),
+                        SignatureItem::SigTypext(id, ext, ext_status) => SignatureItem::SigTypext(
+                            *id,
+                            substitute_extension_constructor_paths(type_ctx, ext, subst),
+                            *ext_status,
+                        ),
+                        SignatureItem::SigModule(id, md, rec_status) => SignatureItem::SigModule(
+                            *id,
+                            substitute_module_declaration_paths_no_freshen(type_ctx, md, subst),
+                            *rec_status,
+                        ),
+                        SignatureItem::SigModtype(id, mtd) => SignatureItem::SigModtype(
+                            *id,
+                            substitute_modtype_declaration_paths_no_freshen(type_ctx, mtd, subst),
+                        ),
+                        _ => item.clone(),
+                    })
+                    .collect(),
+            ))
+        }
     }
 }
 
@@ -4569,6 +4589,26 @@ mod tests {
             type_inlined_types: vec![],
             type_path,
         }
+    }
+
+    /// The rows of a recursive group stand before all its types
+    /// (compiler/ml/typedecl.ml:1488-1506): a type owns the row of its name,
+    /// wherever it stands before it, and no other type owns that row.
+    #[test]
+    fn a_type_owns_the_row_of_its_name() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let mut own_rows = crate::types::decl::OwnRows::default();
+        let owns: Vec<_> = ["t", "u#row", "t#row", "u", "w", "t"]
+            .into_iter()
+            .filter(|name| {
+                own_rows.declares(&SignatureItem::SigType(
+                    ctx.create_ident(*name),
+                    std::sync::Arc::new(abstract_type_decl(None)),
+                    RecStatus::TrecFirst,
+                ))
+            })
+            .collect();
+        assert_eq!(owns, ["u", "t"]);
     }
 
     fn value_desc(val_type: TypeExprRef) -> ValueDescription {
