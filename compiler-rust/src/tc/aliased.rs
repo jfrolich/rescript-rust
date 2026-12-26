@@ -323,6 +323,7 @@ impl ForeignTypes {
         params.extend_from_slice(&c.g.lists[first..after]);
         if !plain {
             declared.add(row.type_index, &params);
+            // Read where GADTs are matched only (`Checker::mcomp`, R6c).
             if let (_, Some(bits)) = shape_of_params(c, &params) {
                 c.types.set_constrained(row.type_index, bits);
             }

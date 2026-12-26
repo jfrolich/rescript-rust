@@ -1783,6 +1783,8 @@ fn what_a_type_below_an_alias_stands_for() {
             "let v = (x: N.t) => switch x {| #a => #a | y => y}",
             "let v = (x: N.o) => x[\"x\"]",
             "let v = N.t()",
+            "let v = (N.t() :> [> #a | #b])",
+            "let v = (N.o() :> {..\"x\": int})",
             "let v = N.end_",
             "let v = (x: N.t) => (x :> [> #a | #b])",
             "let v = [N.t(), M.t()]",
@@ -1793,6 +1795,49 @@ fn what_a_type_below_an_alias_stands_for() {
             "let v = N.D(1)",
             "let v = (x: N.d<int>) => x",
             "let v = (x: N.t): N.h => x",
+        ],
+    );
+}
+
+/// A value whose type ends in the row of a private type.
+#[test]
+fn a_value_below_an_alias_that_ends_in_a_private_row() {
+    let module = "module P = {module M = {type t = private [> #a | #b]\nexternal t: t = \"%t\"\ntype o = private {.. \"x\": int}\nexternal o: o = \"%o\"}\nlet w = (M.t :> [> #a | #b])\nlet z = (M.o :> {.. \"x\": int})}\nmodule Q = P\n";
+    below_an_alias(
+        module,
+        &[
+            "let v = Q.w\nlet y = Q.z",
+            "let l = [Q.w, (Q.M.t :> [> #a | #b])]",
+            "let l = (x: Q.M.t) => [Q.w, x]",
+        ],
+    );
+}
+
+/// An abbreviation below an alias in a module that has an alias itself.
+#[test]
+fn an_abbreviation_below_an_alias_of_an_alias() {
+    let module = "module M = {type o = O\ntype k = array<o>\nexternal v: unit => k = \"v\"\nmodule I = {type k = array<o>}}\nmodule N = M\n";
+    below_an_alias(
+        module,
+        &[
+            "module Q = {type t = {x: N.k, y: N.I.k}\nlet f = r => (r.x, r.y)}\nmodule R = Q\nlet f = (r: R.t) => (r.x, r.y)\nlet g = R.f",
+            "module Q = {module N2 = N\ntype t = N2.k\nexternal w: unit => N2.k = \"w\"}\nmodule R = Q\nlet v = R.w()\nlet f = (x: R.t) => x",
+        ],
+    );
+}
+
+/// An external below an alias has the rule of its primitive (`Walker::scheme_through`):
+/// what a `%raise` gives stays general, what another external gives does not.
+#[test]
+fn an_external_below_an_alias_has_its_rule() {
+    let module = "type cell<'a> = {mutable contents: 'a}\nmodule M = {type t = A\nexternal r: t => cell<'a> = \"%raise\"\nexternal c: (t => cell<'a>) => t => cell<'a> = \"%component_identity\"\nexternal ig: (t => 'a) => unit = \"%ignore\"\nexternal o: t => cell<'a> = \"other\"}\nmodule N = M\n";
+    below_an_alias(
+        module,
+        &[
+            "let v = N.r(N.A)\nlet a: cell<int> = v\nlet b: cell<string> = v",
+            "let v = N.o(N.A)\nlet a: cell<int> = v\nlet b: cell<string> = v",
+            "let g = (x: N.t): cell<'a> => N.r(x)\nlet v = N.c(g)\nlet a: cell<int> = v(N.A)\nlet b: cell<string> = v(N.A)",
+            "let g = (x: N.t) => 1\nN.ig(g)",
         ],
     );
 }
