@@ -9,7 +9,7 @@ use super::expand::{ABBREV, NEWTYPE, TypeInfo};
 use super::rows::Equation;
 use super::unify::{CaseMark, Checker, GADT_LOCAL};
 
-/// A row of [`Arms::rows`]. 0 is the unit, which has no equation.
+/// One arm of the unit. 0 is the unit, which has no equation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArmId(pub u32);
 
