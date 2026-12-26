@@ -812,8 +812,14 @@ impl ForeignTypes {
         super::steps::tick();
         let at = self.rows.len();
         let first_row = c.types.rows.len();
-        let Scopes { names, units, .. } = &mut *scopes;
-        let segment = &*units[exception.unit as usize].segment;
+        let Scopes {
+            names,
+            units,
+            segment_names,
+            ..
+        } = &mut *scopes;
+        let slot = &units[exception.unit as usize];
+        let segment = &*slot.segment;
         let pools = &segment.signature;
         let row = pools.extensions[exception.extension as usize];
         let ConstructorArgumentsRow::Tuple(roots) =
@@ -833,7 +839,7 @@ impl ForeignTypes {
         if flags & MEMBER_WARNS != 0 && !has_reason(segment, row.attributes) {
             flags &= !MEMBER_WARNS;
         }
-        let name = names.intern(segment.text(name));
+        let name = segment_names.name(names, slot, name);
         self.begin();
         let first = types.len() as u32;
         if roots.len != 0 {
