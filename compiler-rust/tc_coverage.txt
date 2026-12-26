@@ -11,12 +11,12 @@ tests/tests AliasedLocalType 4
 tests/tests Coercion 3
 tests/tests ExtensibleType 11
 tests/tests FunctorApplication 1
+tests/tests GadtMatch 10
 tests/tests Include 41
 tests/tests InlineRecord 37
 tests/tests Interface 35
-tests/tests Module 92
-tests/tests ModuleType 95
-tests/tests Newtype 14
+tests/tests Module 94
+tests/tests ModuleType 97
 tests/tests ObjectType 1
 tests/tests PackageType 1
 tests/tests PolyType 1

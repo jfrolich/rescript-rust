@@ -263,7 +263,7 @@ tests/tests Checked tests/tests/src/bal_set_mini.res
 tests/tests Checked tests/tests/src/bb.res
 tests/tests Checked tests/tests/src/bdd.res
 tests/tests Compiled tests/tests/src/belt_internal_test.res
-tests/tests Newtype tests/tests/src/bench.res
+tests/tests Checked tests/tests/src/bench.res
 tests/tests Compiled tests/tests/src/big_enum.res
 tests/tests Checked tests/tests/src/bigint_test.res
 tests/tests Checked tests/tests/src/bigint_throw_kept.res
@@ -274,7 +274,7 @@ tests/tests Checked tests/tests/src/braced_pipe_and_inline.res
 tests/tests Checked tests/tests/src/bs_auto_uncurry.res
 tests/tests Checked tests/tests/src/bs_auto_uncurry_test.res
 tests/tests Checked tests/tests/src/bs_ignore_effect_test.res
-tests/tests Newtype tests/tests/src/bs_ignore_test.res
+tests/tests GadtMatch tests/tests/src/bs_ignore_test.res
 tests/tests Checked tests/tests/src/bs_min_max_test.res
 tests/tests Checked tests/tests/src/bs_qualified.res
 tests/tests Include tests/tests/src/bs_rest_test.res
@@ -349,7 +349,7 @@ tests/tests Checked tests/tests/src/div_by_zero_test.res
 tests/tests Checked tests/tests/src/dollar_escape_test.res
 tests/tests Checked tests/tests/src/dollar_ident_js_test.res
 tests/tests ModuleType tests/tests/src/dynamic_import_local_alias_test.res
-tests/tests Newtype tests/tests/src/earger_curry_test.res
+tests/tests Checked tests/tests/src/earger_curry_test.res
 tests/tests Compiled tests/tests/src/effect.res
 tests/tests Checked tests/tests/src/effect_analysis_test.res
 tests/tests InlineRecord tests/tests/src/empty_inline_record_match_test.res
@@ -390,7 +390,7 @@ tests/tests InlineRecord tests/tests/src/exn_rebind_unknown_test.res
 tests/tests Compiled tests/tests/src/exotic_labels_test.res
 tests/tests Compiled tests/tests/src/expected_type_met_again_lib.res
 tests/tests Checked tests/tests/src/expected_type_met_again_test.res
-tests/tests Newtype tests/tests/src/expected_type_of_abbreviation_test.res
+tests/tests GadtMatch tests/tests/src/expected_type_of_abbreviation_test.res
 tests/tests Checked tests/tests/src/exponentiation_test.res
 tests/tests Checked tests/tests/src/export_chain_assigned.res
 tests/tests Checked tests/tests/src/export_chain_function.res
@@ -486,12 +486,12 @@ tests/tests ModuleType tests/tests/src/functor_type_by_name_test.res
 tests/tests Module tests/tests/src/functor_unnamed_argument.res
 tests/tests ModuleType tests/tests/src/functors.res
 tests/tests Module tests/tests/src/functors_one_arg_at_a_time.res
-tests/tests Newtype tests/tests/src/gadt_case_closes_row.res
-tests/tests Newtype tests/tests/src/gadt_instance_ambiguous_accepted.res
-tests/tests Newtype tests/tests/src/gadt_instance_application_accepted.res
-tests/tests Newtype tests/tests/src/gadt_instance_row_accepted.res
+tests/tests GadtMatch tests/tests/src/gadt_case_closes_row.res
+tests/tests GadtMatch tests/tests/src/gadt_instance_ambiguous_accepted.res
+tests/tests GadtMatch tests/tests/src/gadt_instance_application_accepted.res
+tests/tests GadtMatch tests/tests/src/gadt_instance_row_accepted.res
 tests/tests WarningAttribute tests/tests/src/gadt_partial_match_failure_test.res
-tests/tests Newtype tests/tests/src/gadt_refined_option_pattern_test.res
+tests/tests GadtMatch tests/tests/src/gadt_refined_option_pattern_test.res
 tests/tests InlineRecord tests/tests/src/gadt_test.res
 tests/tests Checked tests/tests/src/gbk.res
 tests/tests Module tests/tests/src/generative_in_functor.res
@@ -699,6 +699,8 @@ tests/tests Checked tests/tests/src/lib_js_test.res
 tests/tests Checked tests/tests/src/limits_test.res
 tests/tests InlineRecord tests/tests/src/local_exception_rebind_cases.res
 tests/tests Checked tests/tests/src/local_exception_test.res
+tests/tests ModuleType tests/tests/src/local_module_type_alias.res
+tests/tests Module tests/tests/src/local_module_type_alias_test.res
 tests/tests Checked tests/tests/src/loop_control_test.res
 tests/tests Checked tests/tests/src/loop_head_function_indentation_test.res
 tests/tests Checked tests/tests/src/loop_regression_test.res
@@ -730,6 +732,8 @@ tests/tests Module tests/tests/src/module_lookup_order_items.res
 tests/tests Checked tests/tests/src/module_lookup_order_target.res
 tests/tests AbstractModule tests/tests/src/module_lookup_order_test.res
 tests/tests ModuleType tests/tests/src/module_missing_conversion.res
+tests/tests Checked tests/tests/src/module_named_as_its_file.res
+tests/tests Checked tests/tests/src/module_named_as_its_file_test.res
 tests/tests ModuleType tests/tests/src/module_parameter_test.res
 tests/tests ModuleType tests/tests/src/module_shared_signature.res
 tests/tests Checked tests/tests/src/module_sibling_alias.res
@@ -744,6 +748,9 @@ tests/tests ModuleType tests/tests/src/module_type_of_constrained.res
 tests/tests Checked tests/tests/src/module_type_of_constrained_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_nested_test.res
 tests/tests Checked tests/tests/src/module_type_of_nested_types.res
+tests/tests Checked tests/tests/src/module_type_of_numbering.res
+tests/tests ModuleType tests/tests/src/module_type_of_numbering_copy.res
+tests/tests Module tests/tests/src/module_type_of_numbering_test.res
 tests/tests Checked tests/tests/src/more_poly_variant_test.res
 tests/tests Compiled tests/tests/src/more_uncurry.res
 tests/tests Checked tests/tests/src/move_ref_assignment.res
@@ -885,7 +892,7 @@ tests/tests Reexport tests/tests/src/record_name_test.res
 tests/tests Reexport tests/tests/src/record_reexport_alias_test.res
 tests/tests InlineRecord tests/tests/src/record_regression.res
 tests/tests Checked tests/tests/src/record_rest_abbreviation_test.res
-tests/tests Newtype tests/tests/src/record_rest_gadt_test.res
+tests/tests GadtMatch tests/tests/src/record_rest_gadt_test.res
 tests/tests InlineRecord tests/tests/src/record_rest_test.res
 tests/tests RecordSpread tests/tests/src/record_spread_cmi_labels_test.res
 tests/tests RecordSpread tests/tests/src/record_spread_cmi_labels_test.resi
@@ -899,7 +906,7 @@ tests/tests Checked tests/tests/src/recursive_react_component.res
 tests/tests InlineRecord tests/tests/src/recursive_records_test.res
 tests/tests ModuleType tests/tests/src/recursive_unbound_module_test.res
 tests/tests Checked tests/tests/src/recursive_unboxed_constructor_test.res
-tests/tests Newtype tests/tests/src/refutable_param_test.res
+tests/tests Checked tests/tests/src/refutable_param_test.res
 tests/tests Checked tests/tests/src/regexp_literal_test.res
 tests/tests Include tests/tests/src/regression_print.res
 tests/tests Module tests/tests/src/relative_path.res
@@ -1084,10 +1091,10 @@ tests/tests Checked tests/tests/src/tramp_fib_test.res
 tests/tests Checked tests/tests/src/try_finally_test.res
 tests/tests Checked tests/tests/src/tuple_alloc.res
 tests/tests Checked tests/tests/src/tuple_match_exception_test.res
-tests/tests Newtype tests/tests/src/type_abbreviation_chain.res
+tests/tests GadtMatch tests/tests/src/type_abbreviation_chain.res
 tests/tests PrivateType tests/tests/src/type_coercion_free_vars.res
 tests/tests Checked tests/tests/src/type_disambiguate.res
-tests/tests Newtype tests/tests/src/typeof_test.res
+tests/tests Checked tests/tests/src/typeof_test.res
 tests/tests Compiled tests/tests/src/unboxed_attribute.res
 tests/tests InlineRecord tests/tests/src/unboxed_attribute_test.res
 tests/tests Compiled tests/tests/src/unboxed_crash.res
@@ -1141,7 +1148,7 @@ tests/tests InlineRecord tests/tests/src/untagged_template_annotations.res
 tests/tests InlineRecord tests/tests/src/untagged_variants_heuristic.res
 tests/tests InlineRecord tests/tests/src/untagged_variants_spec_test.res
 tests/tests Checked tests/tests/src/update_record_test.res
-tests/tests Newtype tests/tests/src/value_binding_constraint.res
+tests/tests GadtMatch tests/tests/src/value_binding_constraint.res
 tests/tests Compiled tests/tests/src/variance_constrained_parameter.res
 tests/tests Checked tests/tests/src/variance_fixpoint_chain.res
 tests/tests ModuleType tests/tests/src/variance_mark_mid_chain.res
