@@ -30589,3 +30589,26 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   that of its bodies ("up to 1000 existentials", compiler/ml/typecore.ml:4821-4824). Here an
   arm takes three stamps, so from the 334th on an existential would look younger than the
   level it is used at.
+
+## W — an object in a record that is spread with an argument
+
+- **W-1, the new checker accepts, kept.** A record with a parameter is spread with a type
+  put in for it, and one of its fields is an object:
+
+  ```rescript
+  type a<'t> = {o: {"m": 't}}
+  type b = {...a<int>}
+  let v: b = {o: {"m": 1}}
+  let f = (v: b): {"m": int} => v.o
+  let g = (v: b): int => v.o["m"]
+  ```
+
+  OCaml refuses `v` and `f`, `{"m": int}` against itself, and stops with an assertion at
+  `g` (compiler/ml/typecore.ml:2559). Its substitution takes the empty binder off the
+  type of the object's field (compiler/ml/record_type_spread.ml:43), which every other
+  object has. Written out, `type b = {o: {"m": int}}`, it accepts all three.
+
+  Today's checker takes the binder off too, accepts `v` and `f`, and panics at `g`
+  (`types/typecore.rs`, `object_field_use_type`): **open there**. The new checker keeps the
+  binder, so a spread type is the type written out. It accepts more and refuses nothing
+  that OCaml accepts.
