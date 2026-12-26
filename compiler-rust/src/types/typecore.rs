@@ -1515,9 +1515,10 @@ pub struct TypeCheckContext<'a> {
     pub(crate) deprecated_function_call: bool,
     /// Mirrors OCaml's Clflags.transparent_modules from `-no-alias-deps`.
     pub transparent_modules: bool,
-    /// Depth inside applicative functor bodies.
-    /// Mirrors typemod.ml's `funct_body` flag for rejecting fresh module types.
-    pub(crate) applicative_functor_body_depth: usize,
+    /// Whether the module being typed is in the body of an applicative
+    /// functor, which may make no types of its own: `funct_body` of
+    /// `type_module` (typemod.ml:1256).
+    pub(crate) in_applicative_functor_body: bool,
 }
 
 /// A diagnostic from type checking.
@@ -1681,7 +1682,7 @@ impl<'a> TypeCheckContext<'a> {
             experimental_let_unwrap: false,
             deprecated_function_call: false,
             transparent_modules: false,
-            applicative_functor_body_depth: 0,
+            in_applicative_functor_body: false,
         }
     }
 
@@ -3336,6 +3337,16 @@ fn transl_type_aux(
             // typetexp.ml:373 `instance_list decl.type_params`, typetexp's
             // `Ctype.instance_list Env.empty` (typetexp.ml:61): no instance set.
             let params = crate::types::ctype::instance_list(ctx, &decl.type_params);
+            if let Some(manifest) = decl.type_manifest
+                && let manifest = ctx.repr(manifest)
+                && matches!(&*ctx.borrow_desc(manifest), TypeDesc::Tvariant(_))
+                && let Some(at) = decl
+                    .type_params
+                    .iter()
+                    .position(|&param| ctx.repr(param) == manifest)
+            {
+                crate::types::ctype::name_constrained_variant(ctx, &path, params[at], &params);
+            }
             for ((param_ty, arg_ty), arg) in
                 params.iter().zip(arg_refs.iter()).zip(parsed_args.iter())
             {
@@ -15265,6 +15276,8 @@ fn type_record(
     let expected_record_info =
         extract_concrete_record_type_info(expected_ty, env, &mut tctx.persistent_env, ctx);
     let mut record_opath_ty = expected_record_info.as_ref().map(|_| expected_ty);
+    // The type a report names: `p0` of `opath` (3114), as it was written.
+    let mut written_record_ty = expected_ty;
     // OCaml Pexp_record(None) (typecore.ml:2740-2746): `ty_record` is the
     // expected type only when it is a concrete record, else `newvar ()`; it is
     // unified with `instance env ty_expected` after the labels are typed.
@@ -15302,6 +15315,7 @@ fn type_record(
                 crate::types::generalize_structure(ctx, ctx.current_level(), ty);
                 record_ty = ty;
                 record_opath_ty = Some(record_ty);
+                written_record_ty = base_expr.exp_type;
             } else {
                 record_ty = ctx.new_var(None);
             }
@@ -15424,7 +15438,7 @@ fn type_record(
         // `Label.disambiguate` with the expected record path: a qualified
         // label of another type raises `Name_type_mismatch`
         // (typecore.ml:919-939).
-        if let Some(record_opath_ty) = record_opath_ty
+        if record_opath_ty.is_some()
             && let Some(err) = qualified_label_name_type_mismatch(
                 field.lid.loc,
                 resolved_lid,
@@ -15432,7 +15446,7 @@ fn type_record(
                 env,
                 &mut tctx.persistent_env,
                 ctx,
-                record_opath_ty,
+                written_record_ty,
             )
         {
             return Err(err);
@@ -17733,52 +17747,13 @@ fn letmodule_replace_module_root_path(path: &Path, module_id: &Ident, alias_root
     }
 }
 
-fn resolve_alias_root_from_module_type(
-    env: &Env,
-    mty: &crate::types::decl::ModuleType,
-    visited: &mut HashSet<String>,
-) -> Option<Path> {
-    use crate::types::decl::ModuleType as DeclMty;
-
-    match mty {
-        DeclMty::MtyAlias(_, alias_path) => Some(**alias_path),
-        DeclMty::MtyIdent(path) => match path.view() {
-            PathView::Pident(id) => {
-                let name = id.name();
-                if !visited.insert(name.to_string()) {
-                    return None;
-                }
-
-                if let Ok(mtd) = env.find_modtype(name) {
-                    if let Some(inner_mty) = &mtd.mtd_type {
-                        if let Some(alias_root) =
-                            resolve_alias_root_from_module_type(env, inner_mty, visited)
-                        {
-                            return Some(alias_root);
-                        }
-                    }
-                }
-
-                if let Ok(md) = env.find_module(name) {
-                    if let Some(alias_root) =
-                        resolve_alias_root_from_module_type(env, &md.md_type, visited)
-                    {
-                        return Some(alias_root);
-                    }
-                }
-
-                None
-            }
-            _ => Some(*path),
-        },
+/// What the local module `module_id` is an alias of. A module declared with a
+/// module type by name is none: that name is no path of a module.
+fn resolve_letmodule_alias_root(env: &Env, module_id: &Ident) -> Option<Path> {
+    match &env.find_module_same(module_id).ok()?.md_type {
+        crate::types::decl::ModuleType::MtyAlias(_, target) => Some(**target),
         _ => None,
     }
-}
-
-fn resolve_letmodule_alias_root(env: &Env, module_id: &Ident) -> Option<Path> {
-    let md = env.find_module(module_id.name_atom()).ok()?;
-    let mut visited = HashSet::new();
-    resolve_alias_root_from_module_type(env, &md.md_type, &mut visited)
 }
 
 fn replace_letmodule_local_paths(
@@ -18365,7 +18340,7 @@ fn type_letmodule(
         {
             if let Some(sig) = crate::types::typemod::resolve_mod_type_to_sig(
                 &mod_sig,
-                Some(env),
+                env,
                 &mut tctx.persistent_env,
                 ctx,
             ) {
@@ -22841,13 +22816,14 @@ impl Env {
         cache_mode: ComponentLookupApi,
     ) -> Option<(crate::types::decl::Signature, Option<String>)> {
         use HashSet;
+        use crate::types::typemod::Followed;
 
         fn resolve_module_type_inner(
             env: &Env,
             mty: &crate::types::decl::ModuleType,
             pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
             ctx: &crate::types::context::TypeContext,
-            visiting: &mut HashSet<Path>,
+            visiting: &mut HashSet<Followed>,
             cache_mode: ComponentLookupApi,
         ) -> Option<(crate::types::decl::Signature, Option<String>)> {
             match mty {
@@ -22855,84 +22831,27 @@ impl Env {
                 crate::types::decl::ModuleType::MtyAlias(_, path) => {
                     resolve_path(env, path, pers_env, ctx, visiting, cache_mode)
                 }
+                // `Mty_ident p` scrapes `find_modtype_expansion p env`
+                // (compiler/ml/env.ml `scrape_alias`): the module type bound
+                // to `p` itself, not the nearest one of its spelling. An
+                // abstract one has no signature, whatever module bears its
+                // name.
                 crate::types::decl::ModuleType::MtyIdent(path) => {
-                    // Match OCaml Env.scrape_alias: resolve Mty_ident via module-type
-                    // expansion first, then fall back to module-path resolution.
-                    resolve_modtype_path(env, path, pers_env, ctx, visiting, cache_mode)
-                        .or_else(|| resolve_path(env, path, pers_env, ctx, visiting, cache_mode))
+                    if !visiting.insert(Followed::ModuleType(*path)) {
+                        return None;
+                    }
+                    let result =
+                        crate::types::typemod::find_modtype_expansion(path, env, pers_env, ctx)
+                            .and_then(|mty| {
+                                resolve_module_type_inner(
+                                    env, &mty, pers_env, ctx, visiting, cache_mode,
+                                )
+                            });
+                    visiting.remove(&Followed::ModuleType(*path));
+                    result
                 }
                 _ => None,
             }
-        }
-
-        fn resolve_modtype_path(
-            env: &Env,
-            path: &Path,
-            pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-            ctx: &crate::types::context::TypeContext,
-            visiting: &mut HashSet<Path>,
-            cache_mode: ComponentLookupApi,
-        ) -> Option<(crate::types::decl::Signature, Option<String>)> {
-            use crate::types::decl::SignatureItem;
-
-            if !visiting.insert(*path) {
-                return None;
-            }
-
-            if let PathView::Pdot(parent, modtype_name, _) = path.view() {
-                if let Some((_, mtd)) = lookup_modtype_in_resolved_path(
-                    parent,
-                    modtype_name.as_str(),
-                    env,
-                    pers_env,
-                    ctx,
-                ) {
-                    let result = mtd.mtd_type.as_ref().and_then(|mty| {
-                        resolve_module_type_inner(env, mty, pers_env, ctx, visiting, cache_mode)
-                    });
-                    visiting.remove(path);
-                    return result;
-                }
-            }
-
-            let result = match path.view() {
-                PathView::Pident(id) => {
-                    let modtype_name = id.name();
-                    match env.find_modtype(modtype_name) {
-                        Ok(mtd) => mtd.mtd_type.as_ref().and_then(|mty| {
-                            resolve_module_type_inner(env, mty, pers_env, ctx, visiting, cache_mode)
-                        }),
-                        Err(_) => None,
-                    }
-                }
-                PathView::Pdot(parent, modtype_name, _) => {
-                    let (_, parent_sig) = match resolve_module_signature_for_path_shared(
-                        parent, env, pers_env, ctx,
-                    ) {
-                        Some(x) => x,
-                        None => {
-                            visiting.remove(path);
-                            return None;
-                        }
-                    };
-                    parent_sig.iter().find_map(|sig_item| {
-                        if let SignatureItem::SigModtype(id, mtd) = sig_item {
-                            if id.name() == modtype_name.as_str() {
-                                return mtd.mtd_type.as_ref().and_then(|mty| {
-                                    resolve_module_type_inner(
-                                        env, mty, pers_env, ctx, visiting, cache_mode,
-                                    )
-                                });
-                            }
-                        }
-                        None
-                    })
-                }
-                PathView::Papply(_, _) => None,
-            };
-
-            visiting.remove(path);
-            result
         }
 
         /// Resolve the module type of the selected child `parent.submod_name`
@@ -22946,7 +22865,7 @@ impl Env {
             access_path: &Path,
             pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
             ctx: &crate::types::context::TypeContext,
-            visiting: &mut HashSet<Path>,
+            visiting: &mut HashSet<Followed>,
             cache_mode: ComponentLookupApi,
         ) -> Option<(crate::types::decl::Signature, Option<String>)> {
             use crate::types::decl::{ModuleType, SignatureItem};
@@ -23035,11 +22954,11 @@ impl Env {
             path: &Path,
             pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
             ctx: &crate::types::context::TypeContext,
-            visiting: &mut HashSet<Path>,
+            visiting: &mut HashSet<Followed>,
             cache_mode: ComponentLookupApi,
         ) -> Option<(crate::types::decl::Signature, Option<String>)> {
             use crate::types::decl::SignatureItem;
-            if !visiting.insert(*path) {
+            if !visiting.insert(Followed::Module(*path)) {
                 return None;
             }
 
@@ -23066,7 +22985,7 @@ impl Env {
                         visiting,
                         cache_mode,
                     );
-                    visiting.remove(path);
+                    visiting.remove(&Followed::Module(*path));
                     return result;
                 }
             }
@@ -23083,7 +23002,7 @@ impl Env {
                             visiting,
                             cache_mode,
                         );
-                        visiting.remove(path);
+                        visiting.remove(&Followed::Module(*path));
                         return result;
                     }
                     if let Some(pers) = pers_env.as_mut() {
@@ -23096,10 +23015,10 @@ impl Env {
                         let renamed_sig = pers.get_renamed_sig_shared(mod_name, ctx)?;
                         let sig = copy_lookup_signature_for_subst(renamed_sig.as_ref(), ctx);
                         let result = Some((sig, Some(mod_name.to_string())));
-                        visiting.remove(path);
+                        visiting.remove(&Followed::Module(*path));
                         return result;
                     }
-                    visiting.remove(path);
+                    visiting.remove(&Followed::Module(*path));
                     None
                 }
                 PathView::Pdot(parent, submod_name, _) => {
@@ -23108,7 +23027,7 @@ impl Env {
                     ) {
                         Some(x) => x,
                         None => {
-                            visiting.remove(path);
+                            visiting.remove(&Followed::Module(*path));
                             return None;
                         }
                     };
@@ -23126,16 +23045,16 @@ impl Env {
                                     visiting,
                                     cache_mode,
                                 );
-                                visiting.remove(path);
+                                visiting.remove(&Followed::Module(*path));
                                 return result;
                             }
                         }
                     }
-                    visiting.remove(path);
+                    visiting.remove(&Followed::Module(*path));
                     None
                 }
                 PathView::Papply(_, _) => {
-                    visiting.remove(path);
+                    visiting.remove(&Followed::Module(*path));
                     None
                 }
             }
@@ -24573,7 +24492,7 @@ fn qualified_label_name_type_mismatch(
         return None;
     }
 
-    let mut alternatives = Vec::new();
+    let mut candidate_paths = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
         let Some(candidate_path) = label_result_path(ctx, candidate) else {
             continue;
@@ -24587,18 +24506,31 @@ fn qualified_label_name_type_mismatch(
         ) {
             return None;
         }
-        alternatives.push((candidate_path, candidate_path));
+        candidate_paths.push(candidate_path);
     }
 
-    if alternatives.is_empty() {
+    if candidate_paths.is_empty() {
         return None;
     }
+    // `NameChoice.disambiguate` (typecore.ml:1040-1057) expands each path for
+    // the report only.
+    let mut expand = |path: &Path| {
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
+    };
+    let written = match &*ctx.get_desc(ctx.repr(expected_record_ty)) {
+        TypeDesc::Tconstr { path, .. } => *path,
+        _ => expected_path,
+    };
+    let expected = (written, expand(&expected_path));
+    let alternatives = (candidate_paths.iter())
+        .map(|path| (*path, expand(path)))
+        .collect();
 
     Some(TypeCoreError::NameTypeMismatch {
         loc,
         kind: "record".to_string(),
         lid: lid.clone(),
-        expected: (expected_path, expected_path),
+        expected,
         alternatives,
     })
 }
@@ -26672,7 +26604,7 @@ pub(crate) fn open_module_lid_components_into_env(
             );
             Some(path)
         };
-    with_resolved_module_components_for_lid_inner(
+    let opened = with_resolved_module_components_for_lid_inner(
         lid,
         arena,
         lookup_env,
@@ -26683,6 +26615,29 @@ pub(crate) fn open_module_lid_components_into_env(
             with_path: true,
         },
         &mut wrapper,
+    );
+    if opened.is_some() {
+        return opened;
+    }
+    // A module whose module type is abstract has empty components
+    // (`get_components`, compiler/ml/env.ml), so its open is valid and adds
+    // nothing. A functor has none that can be opened.
+    let path = crate::types::typemod::lookup_module_path_by_lid(
+        lid, arena, lookup_env, pers_env, ctx,
+    )?;
+    let module = crate::types::decl::ModuleType::MtyAlias(
+        crate::types::decl::AliasPresence::MtaPresent,
+        Arc::new(path),
+    );
+    let scraped =
+        crate::types::typemod::scrape_alias_module_type(&module, lookup_env, pers_env, ctx)?;
+    if !matches!(scraped, crate::types::decl::ModuleType::MtyIdent(_)) {
+        return None;
+    }
+    let empty = crate::types::env_lazy::QualifiedModuleComponents::new(path, Vec::new(), ctx);
+    wrapper(
+        Some(&path),
+        crate::types::env_lazy::Components::Local(&empty),
     )
 }
 

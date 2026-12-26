@@ -236,9 +236,9 @@ revisited, at the close of the scope that owns them.
 
 ## 2. Q2: names
 
-- **Code.** The legacy rule is `NameScope`, `add_ident`, `ident_name`,
+- **Code.** The legacy rule is `NameScope`, `add_name`, `add_unstamped_name`, `ident_name`,
   `with_reserved_ident_scope`, `function_reserved_idents`,
-  `reserve_idents_in_current_scope`, `reserve_js_names`, `fresh_scoped_name`
+  `reserve_idents_in_current_scope`, `reserve_js_names`
   (`js_ir/printer.rs`). `emit/naming.rs` (`Names`, `Scope`, `Group`) is the
   same rule as a pass over the JS IR; its header states the rule in full and
   is the reference for what follows.
