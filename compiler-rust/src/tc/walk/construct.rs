@@ -2,14 +2,16 @@
 //! (CHECKER_REWRITE.md 10.22, decisions 82, 94 and 135). What each asks of its type is shared with the patterns
 //! (`super::super::pattern`). (R5b-2)
 
+use super::super::Stop;
 use super::super::decl::{MEMBER_ARGS_SHIFT, predefined_index};
 use super::super::graph::{GENERIC, NONE, Node, TUPLE, Ty};
 use super::super::pattern::constructor;
 use super::super::scope::POSITIVE;
-use super::super::Stop;
+use super::super::unify::{Clash, GADT_LOCAL};
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{DictEntry, ExpressionDesc, SpreadElement, SpreadKind};
+use smallvec::SmallVec;
 
 const ARRAY: u32 = predefined_index("array");
 const DICT: u32 = predefined_index("dict");
@@ -177,13 +179,17 @@ impl<'a> Walker<'a> {
         self.w
             .values
             .extend_from_slice(&[NONEXPANSIVE, member, NONE, NONE]);
-        let expected = match walk.expected.0 {
-            NONE => walk.expected,
-            _ => self.instance_of(walk.expected),
+        let typed = match walk.expected.0 {
+            NONE => self.construct_types(member, walk.expected),
+            _ if self.annot.c.gadt & GADT_LOCAL != 0 => {
+                self.separate_construct_types(member, walk.expected)
+            }
+            _ => {
+                let expected = self.instance_of(walk.expected);
+                self.construct_types(member, expected)
+            }
         };
-        let ty = self
-            .construct_types(member, expected)
-            .map_err(|_clash| self.clash(node))?;
+        let ty = typed.map_err(|_clash| self.clash(node))?;
         self.w.values[slot + 2] = ty.0;
         if tuple {
             let ty = self.w.values.pop().expect("one argument");
@@ -192,6 +198,74 @@ impl<'a> Walker<'a> {
                 .map_err(|_clash| self.refuse(ErrorKind::ExprTypeClash, arguments.loc.0, NONE))?;
         }
         self.next_expression()
+    }
+
+    /// [`Walker::construct_types`] under the equations of a match (`separate`,
+    /// 4706-4748): what `expected` says of the arguments and of the result is copied, so
+    /// that an argument whose type an equation changes does not change the result. The
+    /// types pushed are generic: an argument meets a copy of its own, and then the one that
+    /// shares its variables with the result (`type_argument`, 4360-4363), which the last
+    /// slot of the frame holds in a tuple. Two copies of the member's types, one of
+    /// `expected` and one unification. (R6c)
+    fn separate_construct_types(&mut self, member: u32, expected: Ty) -> Result<Ty, Clash> {
+        let row = self.decls.members[member as usize];
+        let mut copies = std::mem::take(&mut self.decls.uses.copies);
+        copies.clear();
+        let c = &mut *self.annot.c;
+        c.g.begin_def();
+        c.g.begin_def();
+        let result =
+            c.instance_constructor(&self.decls.types[row.types()], row.result, &mut copies);
+        c.g.end_def();
+        c.generalize_structure(result, c.g.level);
+        let own = c.copy(result);
+        let expected = c.copy_in(expected);
+        let unified = self.unify(own, expected);
+        let c = &mut *self.annot.c;
+        c.g.end_def();
+        for &argument in &copies {
+            c.generalize_structure(argument, c.g.level);
+        }
+        c.generalize_structure(result, c.g.level);
+        let arguments = SmallVec::<[Ty; 4]>::from_slice(&copies);
+        self.w.values.extend(arguments.iter().map(|ty| ty.0));
+        copies.clear();
+        let result = c.instance_constructor(&arguments, result, &mut copies);
+        c.join_copies();
+        if !copies.is_empty() {
+            let level = c.g.level;
+            let b = c.g.lists.len() as u32;
+            c.g.lists.extend_from_slice(&copies);
+            let head = TUPLE | (copies.len() as u32) << 8;
+            let last = c.g.push(Node {
+                head,
+                level,
+                a: NONE,
+                b,
+            });
+            let slot = self.w.values.len() - copies.len() - 1;
+            self.w.values[slot] = last.0;
+        }
+        self.decls.uses.copies = copies;
+        unified.map(|()| result)
+    }
+
+    /// Argument `at` of `node`, a constructor of [`Walker::separate_construct_types`], is
+    /// typed, and meets the type that `last` holds for it. One unification.
+    #[cold]
+    fn separate_part(&mut self, node: ExprIdx, at: u32, last: Ty, ty: Ty) -> Result<(), Stop> {
+        let arena = self.annot.arena;
+        let ExpressionDesc::Pexp_construct(_, parts) = &arena.get_expanded_expr(node).pexp_desc
+        else {
+            return Ok(());
+        };
+        let written = arena.expr_list(parts.txt);
+        let types = self.node_of(last);
+        if types.tag() != TUPLE || types.arity() as usize != written.len() {
+            return Ok(());
+        }
+        let expected = self.annot.c.g.lists[(types.b + at) as usize];
+        self.unify_exp(written[at as usize], ty, expected)
     }
 
     /// The next part of the innermost frame, or its answer when there is none
@@ -261,13 +335,22 @@ impl<'a> Walker<'a> {
         let head = TUPLE | (parts.len() as u32) << 8;
         g.lists.extend(parts.iter().map(|&part| Ty(part)));
         let level = g.level;
-        g.push(Node { head, level, a: NONE, b })
+        g.push(Node {
+            head,
+            level,
+            a: NONE,
+            b,
+        })
     }
 
     /// A part is typed. O(1).
     pub(super) fn resume_parts(&mut self, frame: usize, part: Typed) -> Result<Flow, Stop> {
         let open = self.w.frames[frame];
         let base = open.base as usize;
+        let last = self.w.values[base + PARTS - 1];
+        if last != NONE && self.annot.c.gadt & GADT_LOCAL != 0 {
+            self.separate_part(open.node, open.state, Ty(last), part.ty)?;
+        }
         self.w.values[base] &= part.flags;
         self.w.values[base + PARTS + open.state as usize] = part.ty.0;
         self.w.frames[frame].state += 1;

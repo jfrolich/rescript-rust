@@ -1151,11 +1151,11 @@ impl<'a> Walker<'a> {
         name: Name,
         expected: Ty,
         usage: u8,
-        loc: u32,
+        places: [u32; 2],
     ) -> Result<u32, Stop> {
         let known = self.known_variant(expected)?;
         self.annot.st.modules.clear();
-        self.choose_constructor(name, None, known, usage, [loc, loc])
+        self.choose_constructor(name, None, known, usage, places)
     }
 
     /// `extract_concrete_variant` (424-428) of the type expected, which can be

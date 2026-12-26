@@ -19,7 +19,7 @@ use super::pattern::{
 use super::rows::{
     FieldRef, FieldRepr, Opened, RES_ABSENT, RES_PRESENT, RowSlot, cell_repr, either_flags, field_repr, ref_node,
 };
-use super::scope::{Key, Namespace, WarningKind, PATTERN};
+use super::scope::{BinderKind, Key, Namespace, WarningKind, PATTERN};
 use super::segment::{
     EXTENDED, ExtraDescriptor, Range as Slots, RowFieldKind, RowFieldRow, VariantRow,
 };
@@ -220,6 +220,9 @@ pub enum Taken {
 struct Spread {
     name: Name,
     constant: bool,
+    /// Where its pattern is.
+    place: u32,
+    binds: BinderKind,
 }
 
 /// What can be done to the row a tag is in.
@@ -981,7 +984,9 @@ impl<'a> Walker<'a> {
     pub(super) fn spread_pattern(
         &mut self,
         lid: &Loc<LidentIdx>,
+        place: u32,
         expected: Ty,
+        binds: BinderKind,
     ) -> Result<(u32, Ty), Stop> {
         let loc = lid.loc.0;
         let path = self.annot.arena.get_longident(lid.txt);
@@ -1007,6 +1012,9 @@ impl<'a> Walker<'a> {
             let spread = Spread {
                 name: self.member_name(owner, position),
                 constant: self.arity(owner, position) == 0,
+                // The root is where the spread is, the rest at its name (763-769).
+                place: if run.len == 1 { place } else { loc },
+                binds,
             };
             let part = self.spread_constructor(spread, expected, loc)?;
             whole = match whole {
@@ -1025,28 +1033,47 @@ impl<'a> Walker<'a> {
     /// One constructor of `...t`: `C`, or `C(_)` when it has arguments. One
     /// [`Walker::construct_types`].
     fn spread_constructor(&mut self, spread: Spread, expected: Ty, loc: u32) -> Result<u32, Stop> {
-        let member = self.constructor_named(spread.name, expected, PATTERN, loc)?;
+        let member = self.constructor_named(spread.name, expected, PATTERN, [loc, spread.place])?;
         let flags = self.decls.members[member as usize].flags;
+        // `...t` alone does not make a match one on a GADT (`contains_gadt`, 2372). `t`
+        // has no parameters, so the result a constructor states is `t` and brings no
+        // equation; and what one holds is not named, so its existentials are variables here.
         if flags & MEMBER_RESULT != 0 {
-            return Err(Stop::Declined(Declined::GadtMatch));
+            if !self.w.stated_matches {
+                return Err(Stop::Declined(Declined::GadtMatch));
+            }
+            if spread.binds == BinderKind::Let
+                && !self.annot.c.in_arm()
+                && self.has_existentials(member)
+            {
+                return Err(self.refuse(ErrorKind::UnexpectedExistential, spread.place, NONE));
+            }
         }
         let arity = (flags >> MEMBER_ARGS_SHIFT) as usize;
         if spread.constant && arity != 0 {
-            return Err(self.refuse(ErrorKind::ConstructorArityMismatch, loc, 0));
+            return Err(self.refuse(ErrorKind::ConstructorArityMismatch, spread.place, 0));
         }
         if !spread.constant && arity == 0 {
             self.warn(WarningKind::WildcardOfConstant, loc, NONE);
         }
         let slots = self.w.values.len();
         self.construct_types(member, expected)
-            .map_err(|_clash| self.pattern_clash(loc))?;
+            .map_err(|_clash| self.pattern_clash(spread.place))?;
         for at in slots..self.w.values.len() {
             let ty = Ty(self.w.values[at]);
             self.w.values[at] = self.row(PatKind::Any, 0, NONE, NONE, 0, ty, loc);
         }
         let first = self.children(slots);
         self.w.values.truncate(slots);
-        Ok(self.row(PatKind::Construct, FROM_SPREAD, member, first, arity, expected, loc))
+        Ok(self.row(
+            PatKind::Construct,
+            FROM_SPREAD,
+            member,
+            first,
+            arity,
+            expected,
+            spread.place,
+        ))
     }
 
     // ----- The end of the patterns of a match -----

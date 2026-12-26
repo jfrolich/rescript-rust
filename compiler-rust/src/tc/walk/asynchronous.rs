@@ -61,6 +61,7 @@ impl<'a> Walker<'a> {
         }
         let body = variable(&mut self.annot.c.g);
         let promise = self.promise(body);
+        let result = self.instance_of(result);
         match self.unify(promise, result) {
             Ok(()) => Ok(body),
             Err(_clash) => Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE)),

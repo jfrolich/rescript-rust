@@ -1191,7 +1191,7 @@ impl<'a> Walker<'a> {
         if self.annot.c.g.nodes[ty.0 as usize].level != GENERIC {
             return ty;
         }
-        self.annot.c.copy(ty)
+        self.annot.c.copy_in(ty)
     }
 
     /// `instance env desc.val_type` of a use of a value of the unit
@@ -1210,7 +1210,7 @@ impl<'a> Walker<'a> {
             return ty;
         }
         let template = match template {
-            _ if c.gadt & GADT_MEMBER != 0 => return c.copy(ty),
+            _ if c.gadt & GADT_MEMBER != 0 => return c.copy_in(ty),
             ROWS => return c.copy(ty),
             UNUSED => {
                 self.w.schemes[index as usize].template = COPIED;

@@ -1714,16 +1714,380 @@ const ROWS: &[(&str, Option<&str>)] = &[
     ),
 ];
 
+/// `async` functions with a parameter of a GADT.
+const ASYNC: &[(&str, Option<&str>)] = &[
+    ("let f = async (type a, I(n): g<a>): a => n", None),
+    (
+        "let f = async (type a, I(n): g<a>): promise<a> => n",
+        Some("1:51"),
+    ),
+    (
+        "let f = async (type a, I(n): g<a>): promise<a> => { let y = n; y }",
+        Some("1:64"),
+    ),
+    ("let f = async (type a, I(_): g<a>, x: a) => x", None),
+    (
+        "let f = async (type a, I(_): g<a>, x: a): promise<int> => x",
+        Some("1:59"),
+    ),
+    (
+        "let f = async (type a, I(_): g<a>, x: a): promise<int> => \"\"",
+        Some("1:59"),
+    ),
+    ("let f = async (K(v, h)) => h(v)", None),
+    ("let f = async (K(v, _)) => v", Some("1:28")),
+    (
+        "let f = async (type a b, Refl: eq<a, b>, x: a): promise<b> => x",
+        Some("1:63"),
+    ),
+    (
+        "let f = async (type a b, Refl: eq<a, promise<b>>, x: b): a => x",
+        Some("1:63"),
+    ),
+    (
+        "let f = async (type a, Refl: eq<a, promise<int>>): a => 1",
+        Some("1:57"),
+    ),
+    (
+        "let f = async (type a, Refl: eq<a, promise<int>>): a => \"\"",
+        Some("1:57"),
+    ),
+    (
+        "let f = async (type a, Refl: eq<a, promise<int>>, x: a): promise<a> => await x",
+        Some("1:78"),
+    ),
+    ("let f = async (type a, Refl: eq<a, int>): a => 1", None),
+    ("let f: g<int> => promise<int> = async (I(n)) => n", None),
+    ("let f: g<int> => int = async (I(n)) => n", Some("1:31")),
+    (
+        "let f: g<int> => promise<string> = async (I(n)) => n",
+        Some("1:52"),
+    ),
+    ("let f = async (~d=1, I(n)) => add(d, n)", None),
+    (
+        "let f = async (type a, I(n): g<a>) => async (x: a) => add(x, n)",
+        None,
+    ),
+    (
+        "let f = async (type a, x: g<a>): promise<a> => switch x { | I(n) => n | S(s) => s }",
+        Some("1:69"),
+    ),
+    (
+        "let y = { let f = async (type a, I(n): g<a>, x: a): promise<a> => x; let z: promise<string> = f(I(1), 2); z }",
+        Some("1:67"),
+    ),
+];
+
+/// The types of [`COPIES`].
+const PAIRS: &str = "type two<'x, 'y> = {l: 'x, r: 'y}\n\
+    type pair<'x> = {p: 'x, q: 'x}\n\
+    type u<'x> = U('x, 'x) | N\n\
+    let app = (h, x) => h(x)\n\
+    ";
+
+/// Values whose expected type has one variable twice, under an equation (`separate`,
+/// compiler/ml/typecore.ml:3987, 4305, 4706): each part meets a copy of its own.
+const COPIES: &[(&str, Option<&str>)] = &[
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t = (U(z, 1): u<a>); 1 } }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t = Some((U(z, 1): u<a>)); 1 } }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, z) => switch e { | Refl => { let t: u<a> = U(z, 1); (t: u<a>) } }",
+        Some("1:81"),
+    ),
+    (
+        "let f = (type a b, e: eq<b, a>, x: a, y: a, z) => switch e { | Refl => { (U(z, x): u<b>) } }",
+        Some("1:80"),
+    ),
+    (
+        "let f = (type a b, e: eq<b, a>, x: a, y: a, z) => switch e { | Refl => { ({c: U(x, z)}: box<u<b>>) } }",
+        Some("1:84"),
+    ),
+    (
+        "let f = (type a b, e: eq<int, a>, x: a, y: int, z) => switch e { | Refl => { app(w => (U(1, z): u<a>), z) } }",
+        Some("1:93"),
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a, y: a, z): u<u<b>> => switch e { | Refl => { U(U(z, x), (U(1, (y: b)): u<b>)) } }",
+        Some("1:90"),
+    ),
+    (
+        "let f = (type a b, e: eq<int, a>, x: a, y: b, z) => switch e { | Refl => { (U(U(1, z), U((x: a), (x: a))): u<u<a>>) } }",
+        Some("1:84"),
+    ),
+    (
+        "let f = async (type a b, Refl: eq<(a, b), (int, int)>, x: a, y: int, z) => { app(w => (U(U((1: a), x), U(z, 1)): u<u<a>>), y) }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<int, a>, x: a, y: b, z): u<u<a>> => switch e { | Refl => { (U((U(z, 1): u<a>), U((1: a), x)): u<u<a>>) } }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<(a, b), (int, int)>, x: a, y: a, z) => switch e { | Refl => { (U([y, z], ([(y: int), (x: int)]: array<int>)): u<array<int>>) } }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<a, int>, x: a, y: b, z) => switch e { | Refl => { let t1 = [(1: a), (1: a)]; app(w => (U(U(z, x), U((z: a), 1)): u<u<a>>), y) } }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<u<a>, u<int>>, x: a, y: int, z): u<a> => switch e { | Refl => { let t1 = U((1: a), 1); if eq(y, x) { t1 } else { U(z, (x: a)) } } }",
+        Some("1:139"),
+    ),
+    (
+        "let f = (type a b, e: eq<a, int>, x: a, y: a, z) => switch e { | Refl => { let t1 = (U(z, 1): u<a>); if eq(1, y) { app(w => U(1, (x: a)), 1) } else { U((x: a), 1) } } }",
+        Some("1:116"),
+    ),
+    (
+        "let f = (type a b, e: eq<u<a>, u<int>>, x: a, y: a, z): (int => a) => switch e { | Refl => { let t1 = (U(U((x: a), (z: a)), (U(z, 1): u<a>)): u<u<a>>); (p2 => (x: a)) } }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<(a, b), (int, int)>, x: a, y: b, z) => switch e { | Refl => { let t1 = U(U(x, (y: int)), (U(x, x): u<int>)); (U(U(1, z), U(1, x)): u<u<int>>) } }",
+        Some("1:147"),
+    ),
+    (
+        "let f = (type a b, Refl: eq<u<a>, u<int>>, x: a, y: a, z): u<u<int>> => { if eq(1, 1) { U(if eq(1, 1) { U(z, (1: int)) } else { U(x, (y: int)) }, U((1: int), x)) } else { U((U((z: int), z): u<int>), (U(1, (1: int)): u<int>)) } }",
+        Some("1:129"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): (int => array<a>) => switch e { | Refl => p => [z, 1] }",
+        Some("1:94"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: int => array<a> = p => [z, 1]; 1 } }",
+        Some("1:102"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): (int => a) => switch e { | Refl => p => if eq(1, 1) { z } else { 1 } }",
+        Some("1:108"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: int => a = p => if eq(1, 1) { z } else { 1 }; 1 } }",
+        Some("1:116"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): (int => (a, a)) => switch e { | Refl => p => (z, 1) }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: int => (a, a) = p => (z, 1); 1 } }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): (a => int) => switch e { | Refl => p => { let _ = [z, p]; let _ = [p, 1]; 1 } }",
+        Some("1:113"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: a => int = p => { let _ = [z, p]; let _ = [p, 1]; 1 }; 1 } }",
+        Some("1:121"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): (a => a) => switch e { | Refl => p => { let _ = [z, p]; p } }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: a => a = p => { let _ = [z, p]; p }; 1 } }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): (a => a) => switch e { | Refl => p => { let _ = [z, p]; let _ = add(p, 1); p } }",
+        Some("1:111"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: a => a = p => { let _ = [z, p]; let _ = add(p, 1); p }; 1 } }",
+        Some("1:119"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): ((~p: a=?, int) => array<a>) => switch e { | Refl => (~p=?, q) => switch p { | Some(v) => [v, z, 1] | None => [] } }",
+        Some("1:140"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: (~p: a=?, int) => array<a> = (~p=?, q) => switch p { | Some(v) => [v, z, 1] | None => [] }; 1 } }",
+        Some("1:148"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): ((~p: a=?, int) => array<a>) => switch e { | Refl => (~p=1, q) => [p, z, 1] }",
+        Some("1:113"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: (~p: a=?, int) => array<a> = (~p=1, q) => [p, z, 1]; 1 } }",
+        Some("1:121"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): ((~p: a=?, int) => array<a>) => switch e { | Refl => (~p=z, q) => [p, 1] }",
+        Some("1:113"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: (~p: a=?, int) => array<a> = (~p=z, q) => [p, 1]; 1 } }",
+        Some("1:121"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): (((a, a), int) => array<a>) => switch e { | Refl => ((p, r), q) => [p, r, z, 1] }",
+        Some("1:120"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: ((a, a), int) => array<a> = ((p, r), q) => [p, r, z, 1]; 1 } }",
+        Some("1:128"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): ((a, a) => int) => switch e { | Refl => (p, r) => { let _ = [z, p]; add(r, 1) } }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z) => switch e { | Refl => { let t: (a, a) => int = (p, r) => { let _ = [z, p]; add(r, 1) }; 1 } }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a, z): promise<array<a>> => switch e { | Refl => { let g = async (w): array<a> => [z, 1]; g(1) } }",
+        None,
+    ),
+    (
+        "let f = async (type a, Refl: eq<a, int>, x: a, z): promise<array<a>> => [z, 1]",
+        Some("1:73"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int>, x: a, z): array<a> => [z, 1]",
+        None,
+    ),
+    (
+        "let f = async (type a, Refl: eq<a, int>, x: a, z): promise<a> => if eq(1, 1) { z } else { 1 }",
+        Some("1:91"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, z) => switch e { | Refl => { let g: int => promise<array<a>> = async w => [z, 1]; 1 } }",
+        Some("1:111"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, z) => switch e { | Refl => { let g: g<int> => promise<array<a>> = async (I(n)) => [z, 1]; 1 } }",
+        Some("1:119"),
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, z) => switch e { | Refl => { let g: g<int> => array<a> = (I(n)) => [z, 1]; 1 } }",
+        None,
+    ),
+    (
+        "let f = (type a b, Refl: eq<(a, b), (int, int)>, x: a, y: int, z) => { let t1 = (p2 => { let _ = add(p2, 1); (U((1: a), (x: a)): u<a>) }); let t3 = ({l: if eq(1, 1) { 1 } else { if eq(1, 1) { x } else { z } }, r: (y: b)}: two<a, b>); app(w => t3, x) }",
+        Some("1:179"),
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a, y: b, z) => switch e { | Refl => { let t1 = ({p: [y, if eq(1, 1) { z } else { x }], q: ([(x: a), (1: a)]: array<a>)}: pair<array<a>>); ({p: if eq(1, 1) { [1, (if eq(1, 1) { x } else { 1 }: a)] } else { [x, (1: a)] }, q: [x, (x: a)]}: pair<array<a>>) } }",
+        Some("1:137"),
+    ),
+    (
+        "let f = (type a b, e: eq<(a, b), (int, int)>, x: a, y: int, z): u<(int => int)> => switch e { | Refl => { let t1 = ({l: (x: b), r: if eq(1, 1) { 1 } else { if eq(1, 1) { z } else { if eq(1, 1) { x } else { 1 } } }}: two<b, int>); let t2 = U((p3: a => z), (p4 => (1: int))); U((p5 => { let _ = add(p5, 1); z }), if eq(1, 1) { (p6 => { let _ = add(p6, 1); (y: int) }) } else { (p7 => (1: int)) }) } }",
+        Some("1:182"),
+    ),
+];
+
+/// The types of [`SPREADS`].
+const PLAIN: &str = "type rec m = M('v, 'v => int): m | Q(int): m\n\
+    type rec one = One('v, 'v => int): one\n\
+    type rec n = Z: n | W(int): n\n\
+    type rec i<_> = J(int): i<int> | L(int): i<int>\n\
+    ";
+
+/// `...t` for a type whose constructors state their results. It does not make a match one on
+/// a GADT: with several bindings an existential is refused, and in a match it is not.
+const SPREADS: &[(&str, Option<&str>)] = &[
+    ("let f = (x: m) => switch x { | ...m => 1 }", None),
+    ("let f = (x: m) => switch x { | ...m as y => y }", None),
+    ("let f = x => switch x { | ...m => 1 }", None),
+    (
+        "let f = (x: m) => switch x { | Q(n) => n | ...m => 1 }",
+        None,
+    ),
+    (
+        "let f = (x: m) => switch x { | M(v, h) => h(v) | ...m => 1 }",
+        None,
+    ),
+    (
+        "let f = (x: m) => switch x { | M(v, h) => v | ...m => 1 }",
+        Some("1:43"),
+    ),
+    ("let f = (x: n) => switch x { | ...n => 1 }", None),
+    ("let f = (x: n) => switch x { | ...n as y => y }", None),
+    ("let f = (x: n) => switch x { | Z => 1 | ...n => 2 }", None),
+    ("let f = (x: one) => switch x { | ...one => 1 }", None),
+    ("let f = (x: one) => switch x { | ...one as y => y }", None),
+    (
+        "let f = (type a, x: (g<a>, m), y: a): int => switch x { | (I(n), ...m) => add(n, y) | (S(_), _) => 1 }",
+        None,
+    ),
+    (
+        "let f = (type a, x: (m, g<a>), y: a): int => switch x { | (...m, I(n)) => add(n, y) | (_, S(_)) => 1 }",
+        None,
+    ),
+    (
+        "let f = (type a, x: (m, g<a>), y: a): int => switch x { | (...m, I(n)) => y | (_, S(_)) => y }",
+        Some("1:92"),
+    ),
+    (
+        "let f = (type a, x: (one, g<a>), y: a) => switch x { | (...one as z, I(n)) => z | (z, S(_)) => z }",
+        None,
+    ),
+    (
+        "let f = (x: g<int>) => switch x { | ...g => 1 }",
+        Some("1:40"),
+    ),
+    (
+        "let f = (x: i<int>) => switch x { | ...i => 1 }",
+        Some("1:40"),
+    ),
+    ("let f = (x: m) => { let ...m as y = x; y }", Some("1:28")),
+    ("let f = (x: n) => { let ...n as y = x; y }", None),
+    (
+        "let f = (x: m) => { let ...m as y = x and z = 1; y }",
+        Some("1:28"),
+    ),
+    ("let f = (x: n) => { let ...n as y = x and z = 1; y }", None),
+    (
+        "let f = (x: one) => { let ...one as y = x and z = 1; y }",
+        Some("1:27"),
+    ),
+    ("let f = (...m as x) => x", None),
+    ("let f = (...n as x) => x", None),
+    ("let f = (...n as x: n) => x", None),
+    (
+        "let f = (type a b, e: eq<a, m>, x: a) => switch e { | Refl => switch x { | ...m => 1 } }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<a, m>, x: a) => switch e { | Refl => switch x { | ...m as y => y } }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<a, m>, x: a): a => switch e { | Refl => switch x { | ...m as y => y } }",
+        None,
+    ),
+    ("let f = (x: m) => switch x { | Q(1) | ...m => 1 }", None),
+    (
+        "let f = (x: (one, one)) => switch x { | (One(v, h), ...one) => h(v) }",
+        None,
+    ),
+    (
+        "let f = (x: (one, one)) => switch x { | (One(v, _), ...one) => v }",
+        Some("1:64"),
+    ),
+];
+
 /// Each program after [`MATCHED`] has OCaml's verdict, the place of its error and, when it
 /// is accepted, today's types ([`match_says`]).
-fn programs_have_ocamls_places(programs: &[(&str, Option<&str>)]) -> NewSide {
-    let library = Library::new(&[]);
+fn programs_have_ocamls_places(types: &str, programs: &[(&str, Option<&str>)]) -> NewSide {
+    let library = Library::new(&[("Primitive_promise", PROMISES)]);
     let mut side = library.worker();
     side.worker.w.stated_matches = true;
     let mut wrong = Vec::new();
-    let before = MATCHED.matches('\n').count() as i32;
+    let types = format!("{MATCHED}{types}");
+    let before = types.matches('\n').count() as i32;
     for &(text, ocaml) in programs {
-        let says = match_says(&library, &mut side, &format!("{MATCHED}{text}\n"));
+        let says = match_says(&library, &mut side, &format!("{types}{text}\n"));
         let says = says.map(|error| {
             error.map(|place| {
                 let (line, column) = place.split_once(':').expect("a line and a column");
@@ -1740,16 +2104,56 @@ fn programs_have_ocamls_places(programs: &[(&str, Option<&str>)]) -> NewSide {
 
 #[test]
 fn rows_and_objects_have_ocamls_verdict() {
-    programs_have_ocamls_places(ROWS);
+    programs_have_ocamls_places("", ROWS);
+}
+
+#[test]
+fn async_functions_have_ocamls_verdict() {
+    programs_have_ocamls_places("", ASYNC);
+}
+
+#[test]
+fn values_under_an_equation_have_ocamls_verdict() {
+    programs_have_ocamls_places(PAIRS, COPIES);
+}
+
+#[test]
+fn spreads_of_gadts_have_ocamls_verdict() {
+    programs_have_ocamls_places(PLAIN, SPREADS);
 }
 
 /// A `let` of one binding is a match, any other refuses an existential; the parameters of
 /// a function share a scope, and each sees the equations of those before it.
 #[test]
 fn bindings_and_parameters_have_ocamls_verdict() {
-    let mut side = programs_have_ocamls_places(BINDINGS);
+    let mut side = programs_have_ocamls_places("", BINDINGS);
     // OCaml accepts it, and today's checker stops with an internal error (`lower_args`).
     let text = "let f = (~d=1, K(v, h)) => add(h(v), d)";
     let checked = side.check(&format!("{MATCHED}{text}\n"));
     assert!(checked.is_ok(), "{text}: {checked:?}");
+}
+
+/// The root of what `...t` stands for is where the spread is written, the constructors
+/// below it at the name (compiler/ml/typecore.ml:763-769): of a type with one
+/// constructor, that is the root.
+#[test]
+fn a_spread_of_one_constructor_is_where_it_is_written() {
+    let types = "type one = | @deprecated(\"no\") One\ntype two = | @deprecated(\"no\") A | B\n";
+    let mut side = NewSide::new();
+    for (text, column) in [
+        ("let f = (x: one) => switch x { | ...one => 1 }", 34),
+        ("let f = (x: one) => switch x { | ...one as y => y }", 34),
+        ("let f = (x: two) => switch x { | ...two => 1 }", 37),
+    ] {
+        let (checked, arena) = side.check_with_arena(&format!("{types}{text}"));
+        checked.expect(text);
+        let scopes = &side.worker.scopes;
+        let found = scopes.warnings.iter().map(|warning| {
+            let start = arena.to_location(LocIdx(warning.loc)).loc_start;
+            let number = scopes.warning_number(warning.kind, warning.a, warning.b);
+            (number, start.line, start.cnum - start.bol + 1)
+        });
+        assert_eq!(found.collect::<Vec<_>>(), [(3, 3, column)], "{text}");
+        side.reset();
+    }
 }

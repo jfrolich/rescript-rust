@@ -446,7 +446,8 @@ impl<'a> Walker<'a> {
             PatternDesc::Ppat_alias(inner, name) => {
                 // 1436-1442: `...t as x` gives `x` the type `t`.
                 if let PatternDesc::Ppat_variant_spread(lid) = &arena.get_pat(*inner).ppat_desc {
-                    let (part, ty) = self.spread_pattern(lid, expected)?;
+                    let place = arena.get_pat(*inner).ppat_loc.0;
+                    let (part, ty) = self.spread_pattern(lid, place, expected, binds)?;
                     self.written(*inner, part, expected, NONE);
                     return self.alias(node, name, part, ty, binds);
                 }
@@ -504,7 +505,7 @@ impl<'a> Walker<'a> {
                 return Ok(self.written(node, pat, expected, resolved));
             }
             PatternDesc::Ppat_variant_spread(lid) => {
-                let (pat, _) = self.spread_pattern(lid, expected)?;
+                let (pat, _) = self.spread_pattern(lid, loc, expected, binds)?;
                 return Ok(self.written(node, pat, expected, NONE));
             }
             PatternDesc::Ppat_dict(entries) => {

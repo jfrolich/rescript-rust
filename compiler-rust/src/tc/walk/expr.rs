@@ -9,6 +9,7 @@ use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
 use super::super::pattern::{constructor, is_var, literal};
 use super::super::scope::{Binder, BinderKind, Key, Namespace, RECURSIVE, Resolved, ResolvedKind};
+use super::super::unify::GADT_LOCAL;
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{
@@ -384,11 +385,11 @@ impl<'a> Walker<'a> {
             self.parameter_types(&params);
         } else {
             self.commit_function(node, walk.expected, &params)?;
+            if self.annot.c.gadt & GADT_LOCAL != 0 {
+                self.separate_function(node, &params)?;
+            }
         }
         if self.w.stated_matches && self.parameters_contain_gadt(&params)? {
-            if fun.is_async {
-                return Err(Stop::Declined(Declined::GadtMatch));
-            }
             let slot = self.w.values.len() - params.len() - 1;
             if self.w.values[slot] == NONE {
                 self.w.values[slot] = variable(&mut self.annot.c.g).0;
@@ -423,7 +424,10 @@ impl<'a> Walker<'a> {
         let open = self.w.frames[frame];
         let base = open.base as usize;
         for (at, param) in params.iter().enumerate().skip(first) {
-            let ty = Ty(self.w.values[base + PARAMETERS + at]);
+            let mut ty = Ty(self.w.values[base + PARAMETERS + at]);
+            if param.p_lbl.is_optional() {
+                ty = self.instance_of(ty);
+            }
             if let Some(default) = param.p_default {
                 self.w.frames[frame].state = at as u32 + 1;
                 let ty = self.open_default(param.p_pat, default, ty)?;
@@ -566,6 +570,33 @@ impl<'a> Walker<'a> {
         self.unify_exp(owner, arrow, expected)
     }
 
+    /// The committed function under the equations of a match (`separate`, 3987-4010):
+    /// the types of its slots become copies, generic but for their variables, so that a
+    /// use of a parameter does not change the type of the function. The walk over its
+    /// type. (R6c)
+    fn separate_function(&mut self, owner: ExprIdx, params: &[FunParam]) -> Result<(), Stop> {
+        let slot = self.w.values.len() - params.len() - PARAMETERS;
+        let arrow = Ty(self.w.values[slot]);
+        let c = &mut *self.annot.c;
+        c.g.begin_def();
+        let arrow = c.copy_in(arrow);
+        let node = c.g.nodes[arrow.0 as usize];
+        debug_assert_eq!(node.tag(), ARROW);
+        self.w.values[slot] = arrow.0;
+        self.w.values[slot + 1] = node.a;
+        for (at, param) in params.iter().enumerate() {
+            let ty = self.annot.c.g.params[node.b as usize + at].ty;
+            if param.p_lbl.is_optional() {
+                self.make_option(owner, ty)?;
+            }
+            self.w.values[slot + PARAMETERS + at] = ty.0;
+        }
+        let c = &mut *self.annot.c;
+        c.g.end_def();
+        c.generalize_structure(arrow, c.g.level);
+        Ok(())
+    }
+
     /// The type of an optional parameter is an `option`: one that a call
     /// `f(~a=?x)` of an unknown function made is still a variable. O(1), or one
     /// unification.
@@ -655,7 +686,8 @@ impl<'a> Walker<'a> {
             return self.parameters(fun, &params, frame.state as usize);
         }
         self.leave_scope();
-        let (partial, body) = if self.is_stated_function(self.w.frames.len() - 1) {
+        let stated = self.is_stated_function(self.w.frames.len() - 1);
+        let (partial, body) = if stated {
             let body = arena.nary_fun_body(fun);
             (NONE, self.leave_stated_function(frame.node, body)?)
         } else {
@@ -663,13 +695,14 @@ impl<'a> Walker<'a> {
         };
         let ty = match self.w.values[base] {
             NONE => {
-                let result = match fun.is_async {
+                // That of a function of `enter_stated_function` is the promise already.
+                let result = match fun.is_async && !stated {
                     true => self.promise(body),
                     false => body,
                 };
                 self.arrow(&params, types, result)
             }
-            arrow => Ty(arrow),
+            arrow => self.instance_of(Ty(arrow)),
         };
         self.pop_frame();
         let flags = NONEXPANSIVE;

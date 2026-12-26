@@ -10,6 +10,7 @@ use super::super::scope::{
     ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, WarningKind,
 };
 use super::super::segment::EXTENDED;
+use super::super::unify::{Clash, GADT_LOCAL};
 use super::super::{Declined, Stop};
 use super::{
     ErrorKind, Flow, FrameKind, NONEXPANSIVE, RECORD_ALLOWED, RECORD_REQUIRED, Typed, Walk, Walker,
@@ -293,11 +294,16 @@ impl<'a> Walker<'a> {
         let frame = *self.w.frames.last().expect("a frame is open");
         let base = frame.base as usize;
         let vars = self.w.values.len();
-        let record = self.instance_of(Ty(self.w.values[base + RECORD_TYPE]));
+        let record = Ty(self.w.values[base + RECORD_TYPE]);
         let name = self.decls.members[member as usize].name;
-        let ty = self
-            .label_types(true, member, record)
-            .map_err(|_clash| self.refuse(ErrorKind::LabelMismatch, lid.loc.0, name.0))?;
+        let typed = if self.annot.c.gadt & GADT_LOCAL != 0 {
+            self.separate_label_types(member, record)
+        } else {
+            let record = self.instance_of(record);
+            self.label_types(true, member, record)
+        };
+        let ty =
+            typed.map_err(|_clash| self.refuse(ErrorKind::LabelMismatch, lid.loc.0, name.0))?;
         let (owner, _) = self.owner(member);
         if create && self.members_of(owner).private {
             let loc = self.location(frame.node);
@@ -306,6 +312,7 @@ impl<'a> Walker<'a> {
         let expected = match some {
             true => {
                 let loc = self.location(value);
+                let ty = self.instance_of(ty);
                 self.option_payload(ty, ErrorKind::ExprTypeClash, loc)?
             }
             false => ty,
@@ -332,6 +339,37 @@ impl<'a> Walker<'a> {
             });
         }
         Ok(self.child(value, frame.walk.expect(expected)))
+    }
+
+    /// [`Walker::label_types`] for a value under the equations of a match (`separate`,
+    /// 4305-4323): the label's type is generic but for its variables, so that the value
+    /// meets a copy. As `Walker::separate_construct_types`. (R6c)
+    fn separate_label_types(&mut self, member: u32, record: Ty) -> Result<Ty, Clash> {
+        let row = self.decls.members[member as usize];
+        let argument = self.decls.types[row.types as usize];
+        let mut vars = std::mem::take(&mut self.decls.uses.copies);
+        vars.clear();
+        let c = &mut *self.annot.c;
+        for _ in 0..3 {
+            c.g.begin_def();
+        }
+        let (argument, result) = c.instance_label(true, argument, row.result, &mut vars);
+        c.g.end_def();
+        c.generalize_structure(argument, c.g.level);
+        c.generalize_structure(result, c.g.level);
+        let own = c.copy(result);
+        let record = c.copy_in(record);
+        let unified = self.unify(own, record);
+        let c = &mut *self.annot.c;
+        let argument = c.copy(argument);
+        c.g.end_def();
+        c.generalize_structure(argument, c.g.level);
+        if vars.is_empty() {
+            c.g.end_def();
+        }
+        self.w.values.extend(vars.iter().map(|ty| ty.0));
+        self.decls.uses.copies = vars;
+        unified.map(|()| argument)
     }
 
     /// A use of `binder`, whose type is `ty`, in a first attempt inside another
@@ -486,7 +524,7 @@ impl<'a> Walker<'a> {
             self.annot.c.generalize_expansive(typed.ty);
         }
         if attempt == Attempt::Second {
-            let ty = Ty(self.w.values[base + FIELD]);
+            let ty = self.instance_of(Ty(self.w.values[base + FIELD]));
             // A clash is reported as the first attempt's error, which has the
             // place and the kind of this one.
             if self.unify(typed.ty, ty).is_err() || !self.stay_general(vars) {

@@ -369,7 +369,7 @@ impl Checker {
     /// otherwise), the copy of a member joins the innermost set that holds the member
     /// (`Some lv -> Env.add_gadt_instances env lv [t]`). 1 step a node copied. (R3s,
     /// R6c)
-    pub(super) fn join_copies(&mut self) {
+    pub fn join_copies(&mut self) {
         if self.gadt & (GADT_MEMBER | GADT_LOCAL) != GADT_MEMBER | GADT_LOCAL {
             return;
         }
