@@ -3829,17 +3829,14 @@ mod tests {
         assert!(coverage.deep_traces >= 200, "{coverage:?}");
     }
 
-    /// 10,000 cases with late types, in `Mode::Success`. Three seeds differ
-    /// (section 8.6, decision 13): 16000145 is the old checker's nullary
-    /// shortcut lowering without the environment, where OCaml's expands a
-    /// type below its scope (`update_level !env t1.level t2`,
-    /// compiler/ml/ctype.ml:2255); 49000200 and 49000205 are the retry of
+    /// 10,000 cases with late types, in `Mode::Success`. Two seeds differ
+    /// (section 8.6, decision 13): 49000200 and 49000205 are the retry of
     /// `update_level` forgetting the memos (`backtrack snap`,
     /// ctype.ml:638-639 and btype.ml:773-781) so that unify2's second
     /// expansion is a new node.
     #[test]
     fn scoped_plan_agrees_on_generated_cases() {
-        let known = [16_000_145, 49_000_200, 49_000_205];
+        let known = [49_000_200, 49_000_205];
         let coverage = run_cases_except(Plan::new(Tier::Full, SCOPED), &known);
         assert!(coverage.failures >= 2_000, "{coverage:?}");
         let known = [49_000_183];

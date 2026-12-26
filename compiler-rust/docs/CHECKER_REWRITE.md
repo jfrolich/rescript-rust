@@ -4472,15 +4472,9 @@ additions are `differential::Plan` bits; every number below is one run of
     types whose scopes are one, two and three levels above the level the
     case starts at; the old side binds them to local identifiers with the
     next three stamps, the new side sets `TypeInfo::scope`. In
-    `Mode::Success` 9,996 of 10,000 cases agree (2,291 failing cases), and
+    `Mode::Success` 9,997 of 10,000 cases agree (2,291 failing cases), and
     removing the scopes from the new side is seen by generated cases
-    (`Fault::NoScopes`). The four seeds that differ:
-    - 16000145: two nullary constructors of one late abbreviation. The old
-      checker's shortcut lowers without the environment
-      (types/ctype.rs, `update_level(ctx, ..)` in the nullary case), so
-      the node keeps its name below its scope; OCaml's lowers with it
-      (`update_level !env t1.level t2`, ctype.ml:2255) and the node becomes
-      its expansion, as on the new side. A fault of the old checker.
+    (`Fault::NoScopes`). The three seeds that differ:
     - 49000200, 49000205 (and 49000183 with `BUILD`): the retry of
       `update_level` runs `backtrack snap` (ctype.ml:638-639), which
       forgets every memo (btype.ml:773-781), so the second pass expands to
@@ -4488,8 +4482,11 @@ additions are `differential::Plan` bits; every number below is one run of
       and links the left expansion. The new side does that; the old side
       links the other way. Derived from the source, not run on OCaml.
     - 81000306: not classified.
-    These are reported, not fixed: the old checker is not changed in this
-    turn. `run_cases_except` pins the list so that a change on either side
+    A fourth, 16000145, agrees since the old checker lowers two nullary
+    constructors of one path with the environment (`update_level !env
+    t1.level t2`, ctype.ml:2255): the node becomes its expansion below its
+    scope, as on the new side. The others are reported, not fixed.
+    `run_cases_except` pins the list so that a change on either side
     is seen.
 14. **The recorded difference of R3d is observable: slice R3k corrects
     it.** When the retry of a lowering clashes too, OCaml keeps the levels
@@ -4636,11 +4633,12 @@ They bind the builders and the third skeleton turn.
     the key of the dense table, the memory per unit as a formula, and the
     step relation of decision 16 as a test. A manifest whose body has no
     constructor with arguments pays nothing.
-20. **The three places where the old checker departs from `ctype.ml` are a
-    task of their own**, not part of a slice: the nullary shortcut lowers
-    without the environment (decision 13, seed 16000145); a binding lowers
-    before its occurrence check fails (decision 12, the seven `BUILD`
-    seeds); the retry of a lowering does not forget the memos (decision 13,
+20. **The places where the old checker departs from `ctype.ml` are a task
+    of their own**, not part of a slice. Of the three found, the nullary
+    shortcut is repaired: it lowers with the environment now (decision 13,
+    seed 16000145), without a source program that shows it. Two are left: a
+    binding lowers before its occurrence check fails (decision 12, the seven
+    `BUILD` seeds); the retry of a lowering does not forget the memos (decision 13,
     seeds 49000200, 49000205, 49000183). The old checker is changed for one
     of them only after a source program is found on which the OCaml
     compiler and this one differ in a diagnostic or in acceptance; a
