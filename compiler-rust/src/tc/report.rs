@@ -87,6 +87,13 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
             WarningKind::PrivateMutation => Warning::BsPrivateRecordMutation {
                 field_name: name(Name(row.a)),
             },
+            WarningKind::RestOverlap => {
+                let overlaps = &worker.w.pats.overlaps[row.a as usize..];
+                let names = &overlaps[1..=overlaps[0] as usize];
+                Warning::BsRecordRestOptionalOverlap {
+                    fields: names.iter().map(|&at| name(Name(at))).collect(),
+                }
+            }
             WarningKind::DuplicateMember => {
                 let twice = worker.decls.warnings[row.a as usize];
                 let owner = |index: u32| name(worker.decls.row_of(index).name);

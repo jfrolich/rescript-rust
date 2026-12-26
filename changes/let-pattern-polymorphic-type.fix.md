@@ -1,0 +1,1 @@
+- Refuse a `let` pattern other than a variable or `_` that has a polymorphic type that does not use its variable (`let (x, _): 'a. (int, int) = ..`), and check the annotation of `let {x}: type a. t = ..`, as the OCaml compiler does. A tag in such a pattern no longer ends in a fatal error.

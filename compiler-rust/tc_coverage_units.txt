@@ -249,7 +249,7 @@ tests/tests Checked tests/tests/src/array_safe_get.res
 tests/tests Checked tests/tests/src/array_subtle_test.res
 tests/tests Module tests/tests/src/as_constructor_name_test.res
 tests/tests InlineRecord tests/tests/src/as_inline_record_test.res
-tests/tests RecordRest tests/tests/src/assigned_variable_read_test.res
+tests/tests Checked tests/tests/src/assigned_variable_read_test.res
 tests/tests ModuleType tests/tests/src/async_await.res
 tests/tests Checked tests/tests/src/async_directive_wrapper_test.res
 tests/tests ModuleType tests/tests/src/async_in_functor_test.res
@@ -884,7 +884,7 @@ tests/tests Reexport tests/tests/src/record_label_of_a_52_alias_chain.res
 tests/tests Reexport tests/tests/src/record_name_test.res
 tests/tests Reexport tests/tests/src/record_reexport_alias_test.res
 tests/tests InlineRecord tests/tests/src/record_regression.res
-tests/tests RecordRest tests/tests/src/record_rest_abbreviation_test.res
+tests/tests Checked tests/tests/src/record_rest_abbreviation_test.res
 tests/tests Newtype tests/tests/src/record_rest_gadt_test.res
 tests/tests InlineRecord tests/tests/src/record_rest_test.res
 tests/tests RecordSpread tests/tests/src/record_spread_cmi_labels_test.res

@@ -426,7 +426,7 @@ impl Scopes {
     /// step), then the root identifier is read. An identifier whose
     /// `IdentRow::scope` is an item index names that item of the same
     /// unit: its declaration, no name lookup. A persistent identifier
-    /// (scope `NONE`, stamp 0) names a unit: one intern of its name and one
+    /// (scope `NONE`, stamp 0) names a unit: one [`Scopes::segment_name`] and one
     /// [`Scopes::unit_by_name`]; the unit's own name (`UNIT_SCOPE`) is the
     /// unit. `module_type` says that the path's last
     /// component names a module type. A functor application is
@@ -489,31 +489,28 @@ impl Scopes {
         if ident.scope != NONE || ident.stamp != 0 || module_type {
             return Err(UNSUPPORTED);
         }
-        let Scopes { names, units, .. } = self;
-        let name = names.intern(units[unit as usize].segment.text(ident.name));
+        let name = self.segment_name(unit, ident.name);
         match self.unit_by_name(name, source) {
             Some(unit) => Ok(At::Resolved(Resolved::unit(unit))),
             None => Err(MISSING),
         }
     }
 
-    /// One [`Scopes::search`] and one probe of the name table, no
-    /// allocation: the member `component` names in the module whose shape
-    /// is `shape`. A name the worker never interned is in no table it
-    /// imported. A functor, or a name the table does not have, is
+    /// One [`Scopes::search`] and one [`Scopes::segment_name`]:
+    /// the member `component` names in the module whose shape
+    /// is `shape`. A functor, or a name the table does not have, is
     /// [`PathErrorKind::MissingAlias`]: a published path names a member of
     /// the interface its unit was compiled against, and that interface has
     /// changed since (`scrape_alias`'s `Not_found`,
     /// compiler/ml/env.ml:1492-1497).
-    fn read_component(&self, shape: ModuleShape, component: Pending) -> Result<At, PathError> {
+    fn read_component(&mut self, shape: ModuleShape, component: Pending) -> Result<At, PathError> {
         let table = match shape {
             ModuleShape::Structure(table) | ModuleShape::Abstract(table) => table,
             ModuleShape::Functor => return Err(MISSING),
         };
         let module_type = component.unit & PENDING_MODULE_TYPE != 0;
         let unit = component.unit & !PENDING_MODULE_TYPE;
-        let text = self.units[unit as usize].segment.text(component.name);
-        let name = self.names.find(text).ok_or(MISSING)?;
+        let name = self.segment_name(unit, component.name);
         let ns = if module_type {
             Namespace::ModuleType
         } else {
@@ -671,9 +668,7 @@ impl Scopes {
     /// that is not there is [`PathErrorKind::MissingAlias`].
     ///
     /// Cost: 1 step, and a component 1 step, one [`Scopes::module_shape`],
-    /// one search and one probe of the name table: no index joins a
-    /// segment's strings and a worker's names (CHECKER_REWRITE 10.2,
-    /// decision 9). Never called by an expansion. (R5a-2b)
+    /// one search and one [`Scopes::segment_name`]. Never called by an expansion. (R5a-2b)
     pub fn published_type(
         &mut self,
         unit: u32,
@@ -686,8 +681,7 @@ impl Scopes {
         super::steps::tick();
         walk.names.clear();
         walk.steps.clear();
-        let segment = &*self.units[unit as usize].segment;
-        let pools = &segment.signature;
+        let pools = &self.units[unit as usize].segment.signature;
         let mut row = path;
         let ident = loop {
             match pools.paths[row as usize] {
@@ -716,8 +710,7 @@ impl Scopes {
                     declaration: item.declaration,
                 },
                 None if ident.scope == NONE => {
-                    let name = self.names.find(segment.text(ident.name));
-                    TypeTarget::Predefined(name.ok_or(MISSING)?)
+                    TypeTarget::Predefined(self.segment_name(unit, ident.name))
                 }
                 _ => return Err(UNSUPPORTED),
             };
@@ -770,8 +763,7 @@ impl Scopes {
             } else {
                 Namespace::Module
             };
-            let text = self.units[unit as usize].segment.text(name);
-            let name = self.names.find(text).ok_or(MISSING)?;
+            let name = self.segment_name(unit, name);
             let row = self.search(table, Key::new(name, ns)).ok_or(MISSING)?;
             let item = self.resolved(table, row);
             let ResolvedKind::Import(row) = item.kind() else {
@@ -1384,6 +1376,87 @@ mod tests {
             attributes: Range::default(),
             loc: 0,
             path: 0,
+        }
+    }
+
+    /// A segment with `texts` as its strings and nothing else.
+    fn segment_of_texts(texts: &[String]) -> Arc<Segment> {
+        let (bytes, strings) = strings(texts);
+        Arc::new(Segment {
+            signature: SignaturePools {
+                bytes,
+                strings,
+                ..SignaturePools::default()
+            },
+            ..Segment::default()
+        })
+    }
+
+    /// The names of the first `n` strings of `unit`, as texts.
+    fn texts_of(s: &mut Scopes, unit: u32, n: u32) -> Vec<String> {
+        (0..n)
+            .map(|string| {
+                let name = s.segment_name(unit, string);
+                s.names.text(name).to_string()
+            })
+            .collect()
+    }
+
+    /// Each string of a segment is hashed once, however often it is asked and
+    /// however many units the worker checks: 1 step then, and none after.
+    #[test]
+    fn a_string_of_a_segment_is_hashed_once_a_worker() {
+        for n in [1_000, 10_000] {
+            let texts: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+            let mut s = Scopes::new();
+            s.enter();
+            s.freeze();
+            let name = s.names.intern("Dep");
+            let unit = s.add_unit(name, segment_of_texts(&texts));
+            for round in 0..3 {
+                let mut names = Vec::new();
+                let count = super::super::steps::scope(|| names = texts_of(&mut s, unit, n));
+                assert_eq!(names, texts);
+                assert_eq!(count, if round == 0 { u64::from(n) } else { 0 });
+                s.reset();
+            }
+        }
+    }
+
+    /// A unit compiled again has other strings at the same indices, more or fewer,
+    /// and the old segment keeps its own; another worker has other numbers for
+    /// the same texts.
+    #[test]
+    fn the_names_of_a_segment_are_its_own() {
+        let texts =
+            |texts: &[&str]| -> Vec<String> { texts.iter().map(|t| t.to_string()).collect() };
+        let versions = [
+            texts(&["a", "b"]),
+            texts(&["b", "a", "c"]),
+            texts(&["c"]),
+            texts(&["d", "c", "b", "a"]),
+        ];
+        let segments: Vec<_> = versions
+            .iter()
+            .map(|texts| segment_of_texts(texts))
+            .collect();
+        for others in [&["Dep"][..], &["d", "x", "a", "Dep"]] {
+            let mut s = Scopes::new();
+            for other in others {
+                s.names.intern(other);
+            }
+            let dep = s.names.find("Dep").unwrap();
+            let mut units = Vec::new();
+            for _ in 0..2 {
+                for (at, segment) in segments.iter().enumerate() {
+                    let unit = s.add_unit(dep, Arc::clone(segment));
+                    units.push((unit, at));
+                    for &(unit, at) in &units {
+                        let n = versions[at].len() as u32;
+                        assert_eq!(texts_of(&mut s, unit, n), versions[at]);
+                    }
+                }
+            }
         }
     }
 
