@@ -17,7 +17,7 @@
 //! - Sharing: CODE_SHARED8/16/32 (back-references to already-read objects)
 
 use std::io::{self, Cursor, Read};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Magic number for small Marshal format
 const MAGIC_NUMBER_SMALL: u32 = 0x8495A6BE;
@@ -55,6 +55,8 @@ pub enum OcamlValue {
     Block(u8, Arc<[OcamlValue]>),
     /// A 64-bit float
     Float(f64),
+    /// A block met again below itself ([`OcamlValue::target`]).
+    Cycle(Arc<OnceLock<(u8, Weak<[OcamlValue]>)>>),
 }
 
 /// Owned string contents.
@@ -112,6 +114,17 @@ impl OcamlValue {
             OcamlValue::Block(tag, fields) => (*tag, fields.as_ref()),
             _ => panic!("expected Block, got {:?}", self.short_debug()),
         }
+    }
+
+    /// The block a [`OcamlValue::Cycle`] stands for; `None` for any other
+    /// value. The block is alive as long as the value that was read is.
+    pub fn target(&self) -> Option<OcamlValue> {
+        let OcamlValue::Cycle(cell) = self else {
+            return None;
+        };
+        let (tag, fields) = cell.get().expect("a block that was read to its end");
+        let fields = fields.upgrade().expect("a part of the value that was read");
+        Some(OcamlValue::Block(*tag, fields))
     }
 
     /// Try to get as block, returning None if not a block.
@@ -217,6 +230,7 @@ impl OcamlValue {
                 format!("Block(tag={}, {} fields)", tag, fields.len())
             }
             OcamlValue::Float(f) => format!("Float({})", f),
+            OcamlValue::Cycle(_) => "Cycle".to_string(),
         }
     }
 }
@@ -263,6 +277,9 @@ pub struct MarshalReader {
     /// Each object is assigned an index as it's read; shared references
     /// refer back to earlier objects by distance.
     obj_table: Vec<OcamlValue>,
+    /// The blocks not read to their end that were met again, outermost first:
+    /// their indices in `obj_table`, and what their references share.
+    cycles: Vec<(usize, Arc<OnceLock<(u8, Weak<[OcamlValue]>)>>)>,
 }
 
 impl MarshalReader {
@@ -298,6 +315,7 @@ impl MarshalReader {
         let _size_64 = read_u32_be(reader)?;
 
         self.obj_table.clear();
+        self.cycles.clear();
         // Every object takes at least one byte of payload, so `data_len`
         // bounds a corrupt `obj_count`.
         self.obj_table.reserve(obj_count.min(data_len) as usize);
@@ -327,8 +345,15 @@ impl MarshalReader {
                             fields.push(val);
                             if fields.len() == *total {
                                 // Block is complete
-                                let completed =
-                                    OcamlValue::Block(*tag, Arc::from(std::mem::take(fields)));
+                                let fields: Arc<[OcamlValue]> = Arc::from(std::mem::take(fields));
+                                // The innermost open block is the last one here.
+                                if let Some((_, cell)) =
+                                    self.cycles.pop_if(|(index, _)| *index == *obj_idx)
+                                {
+                                    cell.set((*tag, Arc::downgrade(&fields)))
+                                        .expect("a block is read to its end once");
+                                }
+                                let completed = OcamlValue::Block(*tag, fields);
                                 self.obj_table[*obj_idx] = completed.clone();
                                 val = completed;
                                 stack.pop();
@@ -405,15 +430,15 @@ impl MarshalReader {
             }
             CODE_SHARED8 => {
                 let distance = read_u8(reader)? as u32;
-                Ok(Some(self.resolve_shared(distance)?))
+                Ok(Some(self.resolve_shared(distance, stack)?))
             }
             CODE_SHARED16 => {
                 let distance = read_u16_be(reader)? as u32;
-                Ok(Some(self.resolve_shared(distance)?))
+                Ok(Some(self.resolve_shared(distance, stack)?))
             }
             CODE_SHARED32 => {
                 let distance = read_u32_be(reader)?;
-                Ok(Some(self.resolve_shared(distance)?))
+                Ok(Some(self.resolve_shared(distance, stack)?))
             }
             CODE_BLOCK32 => {
                 let header = read_u32_be(reader)?;
@@ -476,8 +501,12 @@ impl MarshalReader {
         }
     }
 
-    /// Resolve a shared reference by distance.
-    fn resolve_shared(&self, distance: u32) -> Result<OcamlValue, MarshalError> {
+    /// Resolve a shared reference by distance. One search in the open blocks.
+    fn resolve_shared(
+        &mut self,
+        distance: u32,
+        open: &[(u8, usize, usize, Vec<OcamlValue>)],
+    ) -> Result<OcamlValue, MarshalError> {
         let current_idx = self.obj_table.len() as u32;
         if distance > current_idx {
             return Err(MarshalError::BadSharedRef(distance));
@@ -485,6 +514,22 @@ impl MarshalReader {
         let target_idx = (current_idx - distance) as usize;
         if target_idx >= self.obj_table.len() {
             return Err(MarshalError::BadSharedRef(distance));
+        }
+        if open
+            .binary_search_by_key(&target_idx, |(_, index, _, _)| *index)
+            .is_ok()
+        {
+            let at = self
+                .cycles
+                .partition_point(|(index, _)| *index < target_idx);
+            if self
+                .cycles
+                .get(at)
+                .is_none_or(|(index, _)| *index != target_idx)
+            {
+                self.cycles.insert(at, (target_idx, Arc::default()));
+            }
+            return Ok(OcamlValue::Cycle(self.cycles[at].1.clone()));
         }
         Ok(self.obj_table[target_idx].clone())
     }
