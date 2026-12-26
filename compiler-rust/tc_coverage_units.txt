@@ -166,7 +166,7 @@ tests/tests Compiled tests/dependencies/rescript-react/src/RescriptReactErrorBou
 tests/tests Checked tests/dependencies/rescript-react/src/RescriptReactRouter.res
 tests/tests Compiled tests/dependencies/rescript-react/src/RescriptReactRouter.resi
 tests/tests Compiled tests/tests/src/AsInUncurriedExternals.res
-tests/tests Coercion tests/tests/src/Coercion.res
+tests/tests Checked tests/tests/src/Coercion.res
 tests/tests Include tests/tests/src/DerivingAccessorsCurried.res
 tests/tests Compiled tests/tests/src/DictInference.res
 tests/tests Checked tests/tests/src/DictInternalRepresentation.res
@@ -198,8 +198,8 @@ tests/tests Module tests/tests/src/UncurriedExternals.res
 tests/tests Compiled tests/tests/src/UncurriedPervasives.res
 tests/tests Checked tests/tests/src/UntaggedVariants.res
 tests/tests Module tests/tests/src/VariantCoercion.res
-tests/tests Coercion tests/tests/src/VariantPatternMatchingSpreads.res
-tests/tests Coercion tests/tests/src/VariantPatternMatchingSpreadsWithPayloads.res
+tests/tests Checked tests/tests/src/VariantPatternMatchingSpreads.res
+tests/tests Checked tests/tests/src/VariantPatternMatchingSpreadsWithPayloads.res
 tests/tests Checked tests/tests/src/VariantSpreads.res
 tests/tests ModuleType tests/tests/src/a.res
 tests/tests Compiled tests/tests/src/a_recursive_type.res
@@ -669,7 +669,7 @@ tests/tests AbstractModule tests/tests/src/inner_call.res
 tests/tests ModuleType tests/tests/src/inner_define.res
 tests/tests Module tests/tests/src/inner_define.resi
 tests/tests WarningAttribute tests/tests/src/int_overflow_test.res
-tests/tests Coercion tests/tests/src/int_poly_var_test.res
+tests/tests Checked tests/tests/src/int_poly_var_test.res
 tests/tests Checked tests/tests/src/int_range_boundary_test.res
 tests/tests Checked tests/tests/src/int_range_test.res
 tests/tests Checked tests/tests/src/int_switch_test.res
@@ -848,7 +848,7 @@ tests/tests Checked tests/tests/src/pipe_send_readline.res
 tests/tests Include tests/tests/src/pipe_syntax.res
 tests/tests Checked tests/tests/src/pm_opt_fields_mixed_test.res
 tests/tests Checked tests/tests/src/pm_opt_fields_regression.res
-tests/tests Coercion tests/tests/src/poly_variant_test.res
+tests/tests Checked tests/tests/src/poly_variant_test.res
 tests/tests Compiled tests/tests/src/poly_variant_test.resi
 tests/tests Compiled tests/tests/src/polymorphic_field_generality_record_parameter.res
 tests/tests Compiled tests/tests/src/polymorphic_field_generality_retry.res
@@ -883,7 +883,7 @@ tests/tests RecursiveModule tests/tests/src/rec_module_test.res
 tests/tests ModuleType tests/tests/src/recmodule.res
 tests/tests ModuleType tests/tests/src/recmodule_inner_alias.res
 tests/tests Checked tests/tests/src/recmodule_inner_alias_test.res
-tests/tests Coercion tests/tests/src/record_coercion_mutable_test.res
+tests/tests Checked tests/tests/src/record_coercion_mutable_test.res
 tests/tests Checked tests/tests/src/record_copy_purity.res
 tests/tests ExtensibleType tests/tests/src/record_debug_test.res
 tests/tests ExtensibleType tests/tests/src/record_extension_test.res

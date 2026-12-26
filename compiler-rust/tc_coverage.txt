@@ -4,7 +4,6 @@ runtime Newtype 4
 runtime WarningAttribute 1
 tests/tests AbstractModule 5
 tests/tests AliasedLocalType 4
-tests/tests Coercion 6
 tests/tests ExtensibleType 18
 tests/tests FunctorApplication 1
 tests/tests GadtMatch 1
