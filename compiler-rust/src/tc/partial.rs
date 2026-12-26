@@ -82,10 +82,10 @@ impl Checker {
             self.end_cell_session();
         }
         #[cfg(test)]
-        let members = self.instance_members.len();
+        let members = self.g.members.pool.len();
         self.join_copies();
         #[cfg(test)]
-        (members..self.instance_members.len()).for_each(|_| arms::count(arms::Arm::Joined));
+        (members..self.g.members.pool.len()).for_each(|_| arms::count(arms::Arm::Joined));
         copied
     }
 

@@ -260,32 +260,6 @@ pub const GADT_MEMBER: u8 = 4;
 /// [`Checker::unify_pattern`], the one writer of `umode`.
 pub const GADT_PATTERN: u8 = 8;
 
-/// One scope of GADT instances (`Env.add_gadt_instance_level`,
-/// compiler/ml/env.ml:1307-1308: `(lv, ref Type_set.empty) ::
-/// env.gadt_instances`). 12 bytes; one per scope entered in the unit.
-/// (R3s; CHECKER_REWRITE 8.11, decision 98)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct InstanceScope {
-    pub level: u32,
-    /// The scope around this one, or `NONE`.
-    pub parent: u32,
-    /// A variable node of the graph whose `b` is the index of the
-    /// scope's newest [`InstanceMember`], or `NONE`: written with
-    /// `Graph::write`, so that a restore undoes an addition.
-    pub head: Ty,
-}
-
-/// One member of a set of instances. 8 bytes; one per addition, also
-/// one a restore undid (its row is not reached again).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct InstanceMember {
-    pub ty: Ty,
-    /// The member added before this one, or `NONE`.
-    pub next: u32,
-}
-
 /// What [`Checker::leave_case`] puts back: the environment of a case as
 /// it was. 12 bytes, held by the walk on its own stack, one a case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,17 +332,6 @@ pub struct Checker {
     /// it equals `mark_generation`.
     pub marks: Vec<u32>,
     pub mark_generation: u32,
-    /// Membership marks of an instance set, indexed by node; a mark is
-    /// set when it equals `instance_mark_generation`. Read and written
-    /// by `Checker::add_instance_chain` and [`Checker::copy_in`] only.
-    /// Not `marks`: `non_recursive_abbrev`, `occur_expanding`,
-    /// `occur_pattern` and `lower_args_walk` hold a generation of
-    /// `marks` across an expansion that can add a chain to a set, and
-    /// OCaml's walks keep theirs apart from its `Type_set`s
-    /// (compiler/ml/ctype.ml:1393-1394, 1505, 1511; typecore.ml:2505).
-    /// Empty until a unit adds a chain or copies with a member. (R3s)
-    pub instance_marks: Vec<u32>,
-    pub instance_mark_generation: u32,
     pub pairs: PairSet,
     /// `univar_pairs` (compiler/ml/ctype.ml:1681): the open scopes of
     /// universal variables, innermost last. Empty between top-level
@@ -417,14 +380,6 @@ pub struct Checker {
     /// The pairs `mcomp` assumes compatible, ordered (left, right) in
     /// one `u64` each; empty outside a call of it. (R3r)
     pub compatible: PairSet,
-    /// The scopes of GADT instances entered in this unit
-    /// (`env.gadt_instances`, innermost first through `parent`). (R3s)
-    pub instance_scopes: Vec<InstanceScope>,
-    /// The innermost scope of the environment the caller is in: an index
-    /// of `instance_scopes`, or `NONE`. (R3s)
-    pub instance_scope: u32,
-    /// The pool of members; a scope's list starts at its head node. (R3s)
-    pub instance_members: Vec<InstanceMember>,
     /// The pairs a relation of `relate.rs` has visited (`type_pairs` of
     /// `moregen`, `eqtype` and `subtype_rec`, compiler/ml/ctype.ml:2921,
     /// 3196, 3643): ordered pairs, the left node in the high half of the
@@ -526,8 +481,6 @@ impl Checker {
             trace: Vec::new(),
             marks: Vec::new(),
             mark_generation: 0,
-            instance_marks: Vec::new(),
-            instance_mark_generation: 0,
             pairs: PairSet::default(),
             scopes: Vec::new(),
             scope_floor: 0,
@@ -538,9 +491,6 @@ impl Checker {
             locals: None,
             tries: Vec::new(),
             compatible: PairSet::default(),
-            instance_scopes: Vec::new(),
-            instance_scope: NONE,
-            instance_members: Vec::new(),
             related: PairSet::default(),
             relating: 0,
             related_shelf: Vec::new(),
@@ -589,7 +539,7 @@ impl Checker {
     /// that a field added later is decided here. What it does not put back
     /// to its first value is what only grows and is compared for equality:
     /// the generations and `path_clock`, with the tables they date (`marks`,
-    /// `instance_marks`, `renaming`, `path_entries`: a row of an older
+    /// `renaming`, `path_entries`: a row of an older
     /// generation is no row). `Graph::mode` stays the caller's. No
     /// speculation may be open ([`Graph::reset`] asserts it).
     /// O(1) a pool, plus the entries of the pair sets the unit left (none
@@ -613,8 +563,6 @@ impl Checker {
             trace,
             marks: _,
             mark_generation: _,
-            instance_marks: _,
-            instance_mark_generation: _,
             pairs,
             scopes,
             scope_floor,
@@ -625,9 +573,6 @@ impl Checker {
             locals,
             tries,
             compatible,
-            instance_scopes,
-            instance_scope,
-            instance_members,
             related,
             relating,
             related_shelf,
@@ -671,9 +616,6 @@ impl Checker {
         *locals = None;
         tries.clear();
         compatible.keys.clear();
-        instance_scopes.clear();
-        *instance_scope = NONE;
-        instance_members.clear();
         related.keys.clear();
         *relating = 0;
         related_shelf.clear();
@@ -1963,11 +1905,12 @@ impl Checker {
     /// (compiler/ml/btype.ml:773-781). O(writes since the mark) plus
     /// [`Checker::cleanup_abbrev`]. (R3b)
     pub fn restore(&mut self, token: Speculation) {
-        let written = self.g.trail.len();
+        let logged = |c: &Checker| (c.g.trail.len(), c.g.members.mark());
+        let written = logged(self);
         self.g.restore(token);
         // `backtrack` cleans the memos only when something was logged since
         // the snapshot (`Change _`, compiler/ml/btype.ml:776-779).
-        if self.g.trail.len() != written {
+        if logged(self) != written {
             self.cleanup_abbrev();
         }
     }
@@ -2023,30 +1966,6 @@ impl Checker {
         }
     }
 
-    /// `Env.add_gadt_instance_level lv env` (compiler/ml/env.ml:
-    /// 1307-1308) where the walk calls `init_env` (CHECKER_REWRITE 8.11,
-    /// the contract of R5b): a new scope at `level` inside the current
-    /// one becomes the current one; the mark is what the environment was
-    /// ([`Checker::case_mark`]). Amortized O(1): one node (the head, a
-    /// variable at level 0 with `b = NONE`) and one 12-byte row. (R3s)
-    pub fn enter_instance_scope(&mut self, level: u32) -> CaseMark {
-        let mark = self.case_mark();
-        let head = self.g.push(Node {
-            head: VAR,
-            level: 0,
-            a: NONE,
-            b: NONE,
-        });
-        let parent = self.instance_scope;
-        self.instance_scope = self.instance_scopes.len() as u32;
-        self.instance_scopes.push(InstanceScope {
-            level,
-            parent,
-            head,
-        });
-        mark
-    }
-
     /// O(1): the environment as it is: the number of equations, the
     /// current scope and whether a local constraint exists. What a
     /// caller keeps before a pattern is typed (`save_state`,
@@ -2055,7 +1974,7 @@ impl Checker {
     pub fn case_mark(&self) -> CaseMark {
         CaseMark {
             equations: self.equations.len() as u32,
-            scope: self.instance_scope,
+            scope: self.g.members.scope(),
             local: self.gadt & GADT_LOCAL,
         }
     }
@@ -2069,7 +1988,7 @@ impl Checker {
     /// decision 101)
     pub fn leave_case(&mut self, mark: CaseMark) {
         self.cut_equations(mark.equations as usize);
-        self.instance_scope = mark.scope;
+        self.stand_in_scope(mark.scope);
         self.gadt = self.gadt & !GADT_LOCAL | mark.local;
     }
 
@@ -2082,219 +2001,6 @@ impl Checker {
     #[inline]
     pub fn add_local_type(&mut self) {
         self.gadt |= GADT_LOCAL;
-    }
-
-    /// `Env.gadt_instance_level env t` (compiler/ml/env.ml:1314-1323)
-    /// for a representative: the level of the innermost scope, from
-    /// [`Checker::instance_scope`] outwards, one of whose members has
-    /// `ty` as its representative; 0 when none has (a scope's level is
-    /// at least 1). One step a scope visited and one step and one `repr`
-    /// a member read: linear in the additions of the scopes visited, as
-    /// OCaml's is in their members (`Type_set.exists is_Tlink` a scope).
-    /// A caller reads [`GADT_MEMBER`] first. (R3s; decision 106)
-    pub fn instance_level(&mut self, ty: Ty) -> u32 {
-        let mut scope = self.instance_scope;
-        while scope != NONE {
-            #[cfg(test)]
-            super::steps::tick();
-            let row = self.instance_scopes[scope as usize];
-            let mut member = self.g.nodes[row.head.0 as usize].b;
-            while member != NONE {
-                #[cfg(test)]
-                super::steps::tick();
-                let entry = self.instance_members[member as usize];
-                if self.g.repr(entry.ty) == ty {
-                    return row.level;
-                }
-                member = entry.next;
-            }
-            scope = row.parent;
-        }
-        0
-    }
-
-    /// O(scopes visited): the first scope of level `level` from the
-    /// current one outwards (`List.assoc lv env.gadt_instances`,
-    /// compiler/ml/env.ml:1326-1328), or `NONE`: OCaml asserts that it
-    /// exists; an equation whose level has no scope adds nothing
-    /// (CHECKER_REWRITE 8.11, (v)). One step a scope.
-    fn instance_scope_at(&self, level: u32) -> u32 {
-        let mut scope = self.instance_scope;
-        while scope != NONE {
-            #[cfg(test)]
-            super::steps::tick();
-            let row = self.instance_scopes[scope as usize];
-            if row.level == level {
-                return scope;
-            }
-            scope = row.parent;
-        }
-        NONE
-    }
-
-    /// O(1) amortized: `ty` joins the set of scope `scope` (an index of
-    /// `instance_scopes`): one 8-byte row, and one `Graph::write` of the
-    /// scope's head node, which a restore undoes (`set_typeset`,
-    /// compiler/ml/btype.ml:749-751, logs `Ctypeset`). The first
-    /// addition of a unit sets [`GADT_MEMBER`] and counts one scoped
-    /// type (`TypeTable::scoped`), so that every lowering of the unit is
-    /// the scoped one from here on. No test that `ty` is already a
-    /// member. (R3s; decision 98)
-    fn push_instance(&mut self, scope: u32, ty: Ty) {
-        if self.gadt & GADT_MEMBER == 0 {
-            self.gadt |= GADT_MEMBER;
-            self.types.scoped += 1;
-        }
-        let head = self.instance_scopes[scope as usize].head;
-        let node = self.g.nodes[head.0 as usize];
-        let member = self.instance_members.len() as u32;
-        self.instance_members
-            .push(InstanceMember { ty, next: node.b });
-        self.g.write(head, Node { b: member, ..node });
-    }
-
-    /// `Env.add_gadt_instances env lv tl` (compiler/ml/env.ml:1325-1329)
-    /// for the representatives `tys`: each joins the set of the first
-    /// scope of level `level`; nothing when no scope has that level.
-    /// O(scopes visited + tys). (R3s)
-    pub fn add_instances(&mut self, level: u32, tys: &[Ty]) {
-        let scope = self.instance_scope_at(level);
-        if scope == NONE {
-            return;
-        }
-        for &ty in tys {
-            let ty = self.g.repr(ty);
-            self.push_instance(scope, ty);
-        }
-    }
-
-    /// `Env.add_gadt_instance_chain env lv t` (compiler/ml/env.ml:
-    /// 1332-1345): `t` joins the set of the first scope of level `level`
-    /// unless it is a member of THAT set, and then, when it is a
-    /// constructor whose own memo holds an expansion of either kind
-    /// (`find_expans Private p !memo`: slot 0 and the entries it inherits
-    /// for one with arguments, the row of `Memo::own` for one without;
-    /// never the memo all nullary constructors of a type share), the
-    /// same for that expansion. Nothing when no scope has the level.
-    /// Membership in the set is one generation of
-    /// `Checker::instance_marks`: the set's members
-    /// are marked once (one step each), then each node of the chain is
-    /// one step, one mark and one memo lookup. O(members of the set +
-    /// chain), not their product. (R3s; decision 106)
-    pub fn add_instance_chain(&mut self, level: u32, ty: Ty) {
-        let scope = self.instance_scope_at(level);
-        if scope == NONE {
-            return;
-        }
-        // The set's members, marked once.
-        let generation = self.fresh_instance_marks();
-        let mut member = self.g.nodes[self.instance_scopes[scope as usize].head.0 as usize].b;
-        while member != NONE {
-            #[cfg(test)]
-            super::steps::tick();
-            let entry = self.instance_members[member as usize];
-            let node = self.g.repr(entry.ty);
-            self.instance_marks[node.0 as usize] = generation;
-            member = entry.next;
-        }
-        // `add_instance`, a loop: each node of the chain once.
-        let mut ty = self.g.repr(ty);
-        loop {
-            #[cfg(test)]
-            super::steps::tick();
-            if self.instance_marks[ty.0 as usize] == generation {
-                return;
-            }
-            self.instance_marks[ty.0 as usize] = generation;
-            self.push_instance(scope, ty);
-            let node = self.g.nodes[ty.0 as usize];
-            if node.tag() != CONSTR {
-                return;
-            }
-            // `find_expans Private p !memo` on the node's own memo.
-            let expansion = if node.arity() == 0 {
-                self.own_expansion(ty)
-            } else {
-                let slot = self.g.lists[node.b as usize];
-                if slot.0 != NONE || self.types.info(node.a).flags & INHERITS == 0 {
-                    slot
-                } else {
-                    self.inherited_expansion(node, true)
-                }
-            };
-            if expansion.0 == NONE {
-                return;
-            }
-            ty = self.g.repr(expansion);
-        }
-    }
-
-    /// The copy WITH an environment (`copy ?env`, compiler/ml/ctype.ml:
-    /// 770-774; `instance env`, 846-851): [`Checker::copy`], and when a
-    /// member exists and the environment has a local constraint
-    /// ([`GADT_MEMBER`] and [`GADT_LOCAL`]: `Some env when
-    /// Env.has_local_constraints env`, ctype.ml:771; one load and one
-    /// branch otherwise) the copy of every member that was copied joins
-    /// the member's set
-    /// (`Some lv -> Env.add_gadt_instances env lv [t]`). The members of
-    /// the scopes from the current one outwards are read once, innermost
-    /// scope first; a member whose representative has a forwarding row
-    /// of this copy (`Graph::forward`, the copy's generation) gets its
-    /// copy added to the innermost scope that holds it. Cost: the copy,
-    /// then one step a scope and one a member read, instead of one
-    /// lookup a copied node. (R3s; decisions 101 and 107)
-    pub fn copy_in(&mut self, root: Ty) -> Ty {
-        let copied = self.copy(root);
-        self.join_copies();
-        copied
-    }
-
-    /// The second half of [`Checker::copy_in`], after a copy session of
-    /// either kind ([`Checker::copy`], [`Checker::instance_partial`]): the
-    /// copies of members join their sets. The forwarding row of the end of a
-    /// row `instance_partial` copied has
-    /// [`ROW_COPIED`](super::partial::ROW_COPIED).
-    pub(super) fn join_copies(&mut self) {
-        // `Some env when Env.has_local_constraints env` (ctype.ml:771).
-        if self.gadt & (GADT_MEMBER | GADT_LOCAL) != GADT_MEMBER | GADT_LOCAL {
-            return;
-        }
-        // A source whose copy was added is marked: an outer scope that
-        // holds it too adds nothing (`gadt_instance_level` answers the
-        // innermost scope).
-        let generation = self.fresh_instance_marks();
-        let mut scope = self.instance_scope;
-        while scope != NONE {
-            #[cfg(test)]
-            super::steps::tick();
-            let row = self.instance_scopes[scope as usize];
-            let mut member = self.g.nodes[row.head.0 as usize].b;
-            while member != NONE {
-                #[cfg(test)]
-                super::steps::tick();
-                let entry = self.instance_members[member as usize];
-                member = entry.next;
-                let source = self.g.repr(entry.ty);
-                let Some(&forward) = self.g.forward.get(source.0 as usize) else {
-                    continue;
-                };
-                if forward.generation != self.g.copy_generation
-                    || self.instance_marks[source.0 as usize] == generation
-                {
-                    continue;
-                }
-                self.instance_marks[source.0 as usize] = generation;
-                let target = if forward.target & super::partial::ROW_COPIED == 0 {
-                    self.g.repr(Ty(forward.target))
-                } else if let Some(constructor) = self.copied_row_constructor(forward.target) {
-                    constructor
-                } else {
-                    continue;
-                };
-                self.push_instance(scope, target);
-            }
-            scope = row.parent;
-        }
     }
 
     /// `unify_var` (compiler/ml/ctype.ml:2748-2767): unify a variable that
@@ -3151,23 +2857,6 @@ impl Checker {
         }
     }
 
-    /// Amortized O(1): a fresh generation of `instance_marks`, which
-    /// grows to the graph's length; a wrap of the counter clears the
-    /// marks once. The array is grown the first time a unit adds a chain
-    /// or copies with a member: four bytes a node in a unit that has a
-    /// member, nothing in any other. (R3s)
-    pub(super) fn fresh_instance_marks(&mut self) -> u32 {
-        if self.instance_marks.len() < self.g.nodes.len() {
-            self.instance_marks.resize(self.g.nodes.len(), 0);
-        }
-        if self.instance_mark_generation == u32::MAX {
-            self.instance_marks.fill(0);
-            self.instance_mark_generation = 0;
-        }
-        self.instance_mark_generation += 1;
-        self.instance_mark_generation
-    }
-
     /// Amortized O(1): a fresh generation of `marks`, which grows to the
     /// graph's length; a wrap of the counter clears the marks once.
     pub(super) fn fresh_marks(&mut self) -> u32 {
@@ -3310,10 +2999,7 @@ mod tests {
         // One per started attempt of pattern mode (CHECKER_REWRITE 8.9,
         // decision 68).
         assert_eq!(std::mem::size_of::<Try>(), 40);
-        // One per scope entered, per addition to a set and per case
-        // (CHECKER_REWRITE 8.11; 8.6, decision 98).
-        assert_eq!(std::mem::size_of::<InstanceScope>(), 12);
-        assert_eq!(std::mem::size_of::<InstanceMember>(), 8);
+        // One per case.
         assert_eq!(std::mem::size_of::<CaseMark>(), 12);
     }
 }

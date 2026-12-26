@@ -28,8 +28,7 @@ pub struct Arm {
     /// Its own equations, a run of [`Checker::equations`].
     pub first: u32,
     pub len: u32,
-    /// The innermost scope of instances, an index of `Checker::instance_scopes` or
-    /// `NONE`.
+    /// The innermost scope of instances, an index of `Members::scopes` or `NONE`.
     pub scope: u32,
     /// `Checker::gadt & GADT_LOCAL` in it.
     pub local: u8,
@@ -106,7 +105,7 @@ impl Checker {
             depth: self.arms.row(parent).depth + 1,
             first: self.equations.len() as u32,
             len: 0,
-            scope: self.instance_scope,
+            scope: self.g.members.scope(),
             local: self.gadt & GADT_LOCAL,
         });
         self.arms.current = ArmId(self.arms.rows.len() as u32);
@@ -119,7 +118,7 @@ impl Checker {
         self.arms.open = false;
         let arm = self.arms.rows.last_mut().expect("the open arm");
         arm.len = self.equations.len() as u32 - arm.first;
-        arm.scope = self.instance_scope;
+        arm.scope = self.g.members.scope();
         arm.local = self.gadt & GADT_LOCAL;
         self.arms.current
     }
@@ -185,7 +184,7 @@ impl Checker {
         self.arms.way = way;
         self.arms.current = arm;
         let row = self.arms.row(arm);
-        self.instance_scope = row.scope;
+        self.stand_in_scope(row.scope);
         self.gadt = self.gadt & !GADT_LOCAL | row.local;
         if moved != 0 {
             self.cleanup_abbrev();

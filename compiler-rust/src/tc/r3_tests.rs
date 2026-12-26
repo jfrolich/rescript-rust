@@ -6996,9 +6996,9 @@ fn expanding_a_head_into_a_set_adds_the_chain_whatever_the_flag() {
     // `pa<n0>` expands to `(n0, int)`: a head in no set, nothing added.
     let inner = constr(&mut c, N0, &[]);
     let pa = constr(&mut c, PA, &[inner]);
-    let members = c.instance_members.len();
+    let members = c.g.members.pool.len();
     c.expand_head(pa, ExpandMode::Safe).unwrap();
-    assert_eq!(c.instance_members.len(), members);
+    assert_eq!(c.g.members.pool.len(), members);
     // A second `n0` node expanded under `traced`: it and its expansion
     // join through the expansion's arm. Forgetting its memo and
     // expanding it again WITHOUT tracing memorizes in the shared memo;
@@ -7112,7 +7112,7 @@ fn leaving_a_case_puts_its_environment_back() {
     c.add_local_type();
     assert_ne!(c.gadt & GADT_LOCAL, 0);
     c.leave_case(outer);
-    assert_eq!((c.instance_scope, c.gadt & GADT_LOCAL), (NONE, 0));
+    assert_eq!((c.g.members.scope(), c.gadt & GADT_LOCAL), (NONE, 0));
     assert_eq!(c.instance_level(shared), 0);
 }
 
@@ -7428,7 +7428,7 @@ fn instance_sets_at_ten_thousand() {
 /// and adds the other node, and `copy_in` marks a member it copies: both
 /// marks are the walk's afterwards.
 ///
-/// Bodies: `add_instance_chain`, `copy_in`, `fresh_instance_marks`.
+/// Bodies: `add_instance_chain`, `copy_in`.
 ///
 /// Reaches: R3h, R3s.
 #[test]
@@ -11079,13 +11079,12 @@ fn copy_in_adds_ten_thousand_copies() {
     assert!(small >= 1_000, "vacuous: {small}");
 }
 
-/// PINS A QUADRATIC: `lower` of a tuple of n nodes that are no members,
-/// in a unit whose one scope has n members, asks `instance_level` of
-/// every node it lowers, and that reads every member (`Type_set.exists
-/// is_Tlink` in `Env.gadt_instance_level`, compiler/ml/env.ml:1451-1460,
-/// from `update_level`, compiler/ml/ctype.ml:584-589).
+/// `lower` of a tuple of n nodes that are no members, in a unit whose one scope has n
+/// members, asks `instance_level` of every node it lowers. OCaml reads every member for
+/// each (`Type_set.exists is_Tlink` in `Env.gadt_instance_level`,
+/// compiler/ml/env.ml:1314-1323, from `update_level`, compiler/ml/ctype.ml:584-589).
 #[test]
-fn lowering_beside_ten_thousand_members_is_quadratic() {
+fn lowering_beside_ten_thousand_members_is_linear() {
     let run = |n: u32| -> u64 {
         let mut c = checker(Mode::Success);
         c.g.level = CASE;
@@ -11099,5 +11098,5 @@ fn lowering_beside_ten_thousand_members_is_quadratic() {
         count
     };
     let (small, large) = (run(1_000), run(10_000));
-    assert!(large >= 50 * small, "{small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000 && large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
 }

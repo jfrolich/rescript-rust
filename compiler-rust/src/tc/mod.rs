@@ -171,6 +171,7 @@ pub mod unify;
 // Entered by the walk with the matches on GADTs (R6c, slice 3b).
 #[allow(dead_code)]
 pub mod arms;
+pub mod instances;
 
 // R4 skeleton: bodies are `todo!`. Each build slice removes the allowance
 // from the module it completes (CHECKER_REWRITE.md, "R4 as designed").
@@ -262,6 +263,8 @@ mod r5c_fork_tests;
 mod partial_tests;
 #[cfg(test)]
 mod arms_tests;
+#[cfg(test)]
+mod instances_tests;
 #[cfg(test)]
 mod r3_tests;
 // The R4 tests read the old environment's trace, which exists with debug

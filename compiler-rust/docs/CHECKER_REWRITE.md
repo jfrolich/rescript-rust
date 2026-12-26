@@ -8937,6 +8937,8 @@ builds an equation without one, the tests of `src/tc` do. The kernel
 adds nothing there, as today's checker does since pull request 350.
 
 **Where the sets live and how an addition is undone** (decision 98).
+*Replaced by 10.29, decision 357: a node has the list of its scopes, and the
+question no longer reads the members. What follows is how it was.*
 A scope is a row of `Checker::instance_scopes` (`level: u32`, `parent:
 u32`, `head: Ty`; 12 bytes); `Checker::instance_scope: u32` is the
 innermost scope of the environment the caller is in, `NONE` outside.
@@ -17390,6 +17392,8 @@ and a cheap `instance_level`.
     - `add_instance_chain` asks for the entry of its scope and stops at the first node that has it, without marking the set.
     - `join_copies` walks the copied part once more, from the root along the forwarding rows of the session, instead of all members: O(copied nodes), only when a member exists.
     - `instance_marks` and `InstanceScope::head` go; the undo is the trail's length in the token.
+    - *As built* (`instances.rs`): the lists live in the graph, which has the links. `Graph::link` tests one word (`link_watch`: the open speculations and the bit) where it tested `speculation_depth`. A scope knows how many scopes there were when it was
+      left, so "is it open" is two compares. The queue of a copy still has every node copied, so `join_copies` reads that and needs no walk and no marks. A scope that was left stays closed when its arm is entered again (358).
 358. **A scope is one match** (4817-4826), not one arm, and it closes when the match is left. The delayed check of unused cases uses OCaml's old scope once more; here it opens a new one at the same level. Reason: it asks with copies
     made by `Subst.for_saving` (4908-4913) and with instances of equations, so no node it reads can be an old member.
     **Levels.** `lev` is one level and what is below it the next. OCaml raises the clock by 1,000 between them so that stamps of existentials fit (4821-4824), but the level of an existential is `newtype_level`, not its stamp

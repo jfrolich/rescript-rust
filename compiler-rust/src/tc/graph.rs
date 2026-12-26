@@ -56,6 +56,7 @@ pub enum Mode {
 #[derive(Debug)]
 pub struct Speculation {
     pub(crate) mark: usize,
+    pub(crate) members: usize,
     pub(crate) depth: usize,
 }
 
@@ -74,6 +75,11 @@ pub struct Graph {
     pub mode: Mode,
     pub trail: Vec<Change>,
     pub(crate) speculation_depth: usize,
+    /// Not 0 when [`Graph::link`] has more to do than to write: how many speculations
+    /// are open, and the bit [`MEMBERS`](super::instances::MEMBERS).
+    pub(crate) link_watch: u32,
+    /// The sets of instances of the open matches with GADTs. (R6c)
+    pub members: super::instances::Members,
     pub(crate) work: Vec<Ty>,
     pub(crate) forward: Vec<super::template::Forward>,
     pub(crate) copy_generation: u32,
@@ -98,6 +104,8 @@ impl Default for Graph {
             mode: Mode::Success,
             trail: Vec::new(),
             speculation_depth: 0,
+            link_watch: 0,
+            members: super::instances::Members::default(),
             work: Vec::new(),
             forward: Vec::new(),
             copy_generation: 0,
@@ -123,6 +131,8 @@ impl Graph {
         self.forward.clear();
         self.work.clear();
         self.instance_externals.clear();
+        self.members.reset();
+        self.link_watch = 0;
     }
 
     /// Forget the unit: the level and the trail as a new graph has them,
@@ -143,6 +153,8 @@ impl Graph {
             mode: _,
             trail,
             speculation_depth: _,
+            link_watch,
+            members,
             work,
             forward,
             copy_generation: _,
@@ -160,6 +172,8 @@ impl Graph {
         work.clear();
         instance_externals.clear();
         *level = 1;
+        *link_watch = 0;
+        members.reset();
         trail.clear();
         template_nodes.truncate(prefix.template_nodes as usize);
         template_lists.truncate(prefix.template_lists as usize);
@@ -190,9 +204,9 @@ impl Graph {
     /// O(1). Link representatives in the caller's direction. The lower-level
     /// variable's supplied name wins (compiler/ml/btype.ml:713-731). One
     /// bounds check, one node load, one node store and one untaken branch:
-    /// only inside a speculation or for a named variable source does
-    /// [`Graph::link_logged`] run, which logs the write and applies the name
-    /// rule.
+    /// only inside a speculation, for a named variable source or in a unit with a
+    /// member of an instance set does [`Graph::link_logged`] run, which logs the
+    /// write, applies the name rule and moves the member.
     pub fn link(&mut self, from: Ty, to: Ty) {
         if from == to {
             return;
@@ -205,7 +219,7 @@ impl Graph {
             b: 0,
             ..source
         };
-        if self.speculation_depth != 0 || (source.tag() == VAR && source.a != NONE) {
+        if self.link_watch != 0 || (source.tag() == VAR && source.a != NONE) {
             self.link_logged(from, source, to);
         }
     }
@@ -222,6 +236,9 @@ impl Graph {
                 ty: from,
                 before: source,
             });
+        }
+        if self.link_watch & super::instances::MEMBERS != 0 {
+            self.members_linked(from, to);
         }
         if source.tag() != VAR || source.a == NONE {
             return;
@@ -241,8 +258,10 @@ impl Graph {
     /// O(1), no allocation. Nested keeps remain undoable by their parent.
     pub fn speculate(&mut self) -> Speculation {
         self.speculation_depth += 1;
+        self.link_watch += 1;
         Speculation {
             mark: self.trail.len(),
+            members: self.members.mark(),
             depth: self.speculation_depth,
         }
     }
@@ -251,8 +270,10 @@ impl Graph {
     pub fn keep(&mut self, token: Speculation) {
         assert_eq!(token.depth, self.speculation_depth, "non-LIFO speculation");
         self.speculation_depth -= 1;
+        self.link_watch -= 1;
         if self.speculation_depth == 0 {
             self.trail.clear();
+            self.members.forget_log();
         }
     }
 
@@ -265,7 +286,9 @@ impl Graph {
             let change = self.trail.pop().unwrap();
             self.nodes[change.ty.0 as usize] = change.before;
         }
+        self.members.undo(token.members);
         self.speculation_depth -= 1;
+        self.link_watch -= 1;
     }
 
     /// O(links), O(1) stack. Find the representative, then fully compress

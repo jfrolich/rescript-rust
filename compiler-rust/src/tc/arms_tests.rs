@@ -121,11 +121,11 @@ fn a_bit_written_late_holds_in_every_arm() {
 #[test]
 fn an_arm_has_its_scope_and_its_local_types() {
     let (mut c, _) = pattern_checker(Mode::Success);
-    let stands = |c: &Checker| (c.instance_scope, c.gadt & GADT_LOCAL);
+    let stands = |c: &Checker| (c.g.members.scope(), c.gadt & GADT_LOCAL);
     c.begin_arm();
     c.enter_instance_scope(CASE);
     let of_match = c.end_arm();
-    let scope = c.instance_scope;
+    let scope = c.g.members.scope();
     c.begin_arm();
     c.add_local_type();
     let existential = c.end_arm();
