@@ -1882,7 +1882,7 @@ impl Checker {
         // `ty.desc == d` test of btype.ml:800 (a link a failure later
         // overwrote with a restored descriptor stays as it is).
         let nested = self.g.speculation_depth > 1;
-        for index in (token.mark..self.g.trail.len()).rev() {
+        for index in (token.mark as usize..self.g.trail.len()).rev() {
             let change = self.g.trail[index];
             let now = self.g.nodes[change.ty.0 as usize];
             if change.before.tag() == LINK && now.tag() == LINK {

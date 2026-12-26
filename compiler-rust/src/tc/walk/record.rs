@@ -320,7 +320,7 @@ impl<'a> Walker<'a> {
             let token = self.annot.c.g.speculate();
             if self.w.speculations.is_empty() {
                 self.w.repeats.outermost += 1;
-                self.w.repeats.read = token.mark;
+                self.w.repeats.read = token.mark as usize;
             }
             let scopes = &*self.annot.scopes;
             self.w.speculations.push(FirstAttempt {

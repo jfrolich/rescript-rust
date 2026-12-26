@@ -17,14 +17,14 @@ fn level_of(c: &mut Checker, sets: &Sets, ty: Ty) -> u32 {
 }
 
 /// Random additions, links, scopes and speculations, against [`Sets`]: every node is
-/// asked after each. Wrong bodies: a link moves nothing, or only when the target is in
+/// asked now and then. Wrong bodies: a link moves nothing, or only when the target is in
 /// no set; a scope that was left still counts; a restore leaves the additions, or the
 /// moves; an addition to an outer scope hides the inner one; a member that is found in
 /// a closed scope answers 0 though an open one holds it.
 #[test]
 fn the_lists_of_the_nodes_agree_with_a_set_a_scope() {
     let (mut inside, mut undone, mut moved) = (0, 0, 0);
-    for seed in 0..400 {
+    for seed in 0..1_000 {
         let mut rng = Rng(seed);
         let mut c = checker(Mode::Success);
         c.g.level = CASE;
@@ -75,7 +75,10 @@ fn the_lists_of_the_nodes_agree_with_a_set_a_scope() {
                 }
                 _ => {}
             }
-            for &node in &nodes {
+            // Not after each step: a question takes closed scopes off, so one asked
+            // while no other scope is open yet hides what is still there later.
+            let asked = if rng.below(3) == 0 { &nodes[..] } else { &[] };
+            for &node in asked {
                 let node = c.g.repr(node);
                 let level = level_of(&mut c, &sets, node);
                 inside += u32::from(level > CASE);

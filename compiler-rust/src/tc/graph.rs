@@ -55,8 +55,9 @@ pub enum Mode {
 /// the trail back to `mark` (compiler/ml/btype.ml:792).
 #[derive(Debug)]
 pub struct Speculation {
-    pub(crate) mark: usize,
-    pub(crate) members: usize,
+    pub(crate) mark: u32,
+    /// The same of the log of `Graph::members`.
+    pub(crate) members: u32,
     pub(crate) depth: usize,
 }
 
@@ -260,7 +261,7 @@ impl Graph {
         self.speculation_depth += 1;
         self.link_watch += 1;
         Speculation {
-            mark: self.trail.len(),
+            mark: self.trail.len() as u32,
             members: self.members.mark(),
             depth: self.speculation_depth,
         }
@@ -280,7 +281,7 @@ impl Graph {
     /// O(writes since open), exactly one step per restored node write.
     pub fn restore(&mut self, token: Speculation) {
         assert_eq!(token.depth, self.speculation_depth, "non-LIFO speculation");
-        while self.trail.len() > token.mark {
+        while self.trail.len() > token.mark as usize {
             #[cfg(test)]
             super::steps::tick();
             let change = self.trail.pop().unwrap();

@@ -9,7 +9,6 @@
 
 use super::expand::INHERITS;
 use super::graph::{CONSTR, Graph, LINK, NONE, Ty};
-use super::segment::{EXTENDED, ExtraDescriptor};
 use super::unify::{CaseMark, Checker, GADT_LOCAL, GADT_MEMBER};
 
 /// One scope of instances (`Env.add_gadt_instance_level`, compiler/ml/env.ml:1307).
@@ -84,8 +83,8 @@ impl Members {
     }
 
     /// O(1): how long the log is, for a speculation that opens.
-    pub(super) fn mark(&self) -> usize {
-        self.trail.len()
+    pub(super) fn mark(&self) -> u32 {
+        self.trail.len() as u32
     }
 
     /// O(1): the outermost speculation was kept.
@@ -94,8 +93,8 @@ impl Members {
     }
 
     /// The heads as they were when the log was `mark` long. 1 step an entry.
-    pub(super) fn undo(&mut self, mark: usize) {
-        while self.trail.len() > mark {
+    pub(super) fn undo(&mut self, mark: u32) {
+        while self.trail.len() > mark as usize {
             #[cfg(test)]
             super::steps::tick();
             let (ty, before) = self.trail.pop().expect("an entry above the mark");
@@ -379,31 +378,19 @@ impl Checker {
             super::steps::tick();
             let source = self.g.work[at];
             self.join_copy(source);
-            let node = self.g.nodes[source.0 as usize];
-            if node.head & EXTENDED != 0
-                && matches!(
-                    self.extras.descriptors[node.a as usize],
-                    ExtraDescriptor::Variant(_)
-                )
-            {
-                // `instance_partial` copies the end of a row with its row.
-                let end = self.end_of_row(node).2;
-                self.join_copy(end);
-            }
         }
     }
 
-    /// One node of [`Checker::join_copies`], or one that was not copied.
+    /// One node of [`Checker::join_copies`]. The constructor a row ends in is one of them:
+    /// `instance_partial` queues it before it gives it the row's forwarding row.
     fn join_copy(&mut self, source: Ty) {
         let member = self.g.open_member(source);
         if member == NONE {
             return;
         }
         let scope = self.g.members.pool[member as usize].scope;
-        let forward = match self.g.forward.get(source.0 as usize) {
-            Some(&forward) if forward.generation == self.g.copy_generation => forward,
-            _ => return,
-        };
+        let forward = self.g.forward[source.0 as usize];
+        debug_assert_eq!(forward.generation, self.g.copy_generation);
         let target = if forward.target & super::partial::ROW_COPIED == 0 {
             Some(self.g.repr(Ty(forward.target)))
         } else {
