@@ -790,7 +790,7 @@ impl<'a> Walker<'a> {
     #[inline]
     pub fn done(&mut self, node: ExprIdx, typed: Typed, resolved: u32) -> Flow {
         let scope = self.annot.scopes.current;
-        self.w.rows.set_expr(
+        let before = self.w.rows.set_expr(
             node,
             ExprRow {
                 ty: typed.ty,
@@ -798,7 +798,15 @@ impl<'a> Walker<'a> {
                 resolved,
             },
         );
+        self.met_before(before);
         Flow::Done(typed)
+    }
+
+    /// A node was typed, `before` when it had a row: it stands in two places, unless
+    /// it is in a value that is typed again. O(1).
+    #[inline]
+    pub(super) fn met_before(&mut self, before: bool) {
+        self.w.rows.shared_node |= before && self.w.again_at == NONE;
     }
 
     /// Enter `node` (1 step): a leaf is typed, any other construct pushes its
