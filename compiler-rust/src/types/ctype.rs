@@ -2852,6 +2852,23 @@ fn update_level_with_gadt_instances(
     Ok(())
 }
 
+/// OCaml `update_level !env`: [`update_level_checked`], or the plain update for
+/// a caller that has no environment and so no declaration to look up.
+fn update_level_in(
+    ctx: &TypeContext,
+    env: Option<&Env>,
+    level: i32,
+    ty: TypeExprRef,
+) -> Result<(), TypeError> {
+    match env {
+        Some(env) => update_level_checked(ctx, env, level, ty),
+        None => {
+            update_level(ctx, level, ty);
+            Ok(())
+        }
+    }
+}
+
 /// OCaml `update_level` (ctype.ml:615-622): first lower levels without
 /// expanding parameterized constructors; if a constructor would escape its
 /// scope, backtrack and retry expanding them. The error is OCaml's
@@ -3052,7 +3069,8 @@ fn lower_plain_levels(ctx: &TypeContext, env: &Env, level: i32, ty: TypeExprRef)
 }
 
 /// Whether `update_level_pass(ctx, env, level, false, ty)` would only write
-/// levels: it meets no constructor and no row name bound above `level`.
+/// levels: it meets no constructor, no row name and no package bound above
+/// `level`.
 /// Reads what that pass reads, writes nothing. For the debug cross-check of
 /// [`lower_plain_levels`].
 fn level_update_is_plain(
@@ -3065,6 +3083,11 @@ fn level_update_is_plain(
     let ty = ctx.repr(ty);
     if ctx.get_level(ty) <= level || !visited.insert(ty) {
         return true;
+    }
+    if let TypeDesc::Tpackage { path, .. } = &*ctx.borrow_desc(ty)
+        && level < path.binding_time()
+    {
+        return false;
     }
     let scoped_path = match &*ctx.borrow_desc(ty) {
         TypeDesc::Tconstr { path, .. } => Some(*path),
@@ -3196,6 +3219,24 @@ fn update_level_pass(
                 }
                 ctx.set_level(ty, level);
                 return update_level_children(ctx, env, level, expand, ty);
+            }
+            // ctype.ml:609-614: a module type bound above the level would
+            // escape its scope, unless it is the name of one that is not.
+            TypeDesc::Tpackage { path, lids, args } if level < path.binding_time() => {
+                let outer = normalize_package_path(ctx, env, path);
+                if outer.same(path) {
+                    return Err(ty);
+                }
+                let (lids, args) = (*lids, *args);
+                ctx.set_desc(
+                    ty,
+                    TypeDesc::Tpackage {
+                        path: outer,
+                        lids,
+                        args,
+                    },
+                );
+                return update_level_pass(ctx, env, level, expand, ty);
             }
             _ => {
                 ctx.set_level(ty, level);
@@ -9990,7 +10031,7 @@ fn unify_rows<'a>(
         })));
         // OCaml compiler/ml/ctype.ml:2618 `update_level !env`, before the
         // link.
-        update_level_with_gadt_instances(ctx, state.env(), ctx.get_level(rm), ty)?;
+        update_level_in(ctx, state.env(), ctx.get_level(rm), ty)?;
         link_type(ctx, rm, ty);
         Ok(())
     };
@@ -10198,7 +10239,7 @@ fn unify_row_field(
 
             let more_level = ctx.get_level(ctx.repr(more));
             for ty in tl1_prime.iter().chain(tl2_prime.iter()) {
-                update_level(ctx, more_level, *ty);
+                update_level_in(ctx, state.env(), more_level, *ty)?;
             }
 
             let shared_link = ctx.alloc_row_field(None);
@@ -10253,9 +10294,9 @@ fn unify_row_field(
         ) if !fixed1 => {
             ctx.set_row_field(*e1, f2.clone());
             let more_level = ctx.get_level(ctx.repr(more));
-            // OCaml compiler/ml/ctype.ml:2714 `update_level !env`: a refused
-            // instance leaves the field linked, as there.
-            update_level_with_gadt_instances(ctx, state.env(), more_level, *t2)?;
+            // OCaml compiler/ml/ctype.ml:2710 `update_level !env`: a refused
+            // type leaves the field linked, as there.
+            update_level_in(ctx, state.env(), more_level, *t2)?;
             for t1 in types {
                 if let Err(err) = unify(ctx, state, *t1, *t2) {
                     ctx.clear_row_field(*e1);
@@ -10275,8 +10316,8 @@ fn unify_row_field(
         ) if !fixed2 => {
             ctx.set_row_field(*e2, f1.clone());
             let more_level = ctx.get_level(ctx.repr(more));
-            // OCaml compiler/ml/ctype.ml:2721, as above.
-            update_level_with_gadt_instances(ctx, state.env(), more_level, *t1)?;
+            // OCaml compiler/ml/ctype.ml:2717, as above.
+            update_level_in(ctx, state.env(), more_level, *t1)?;
             for t2 in types {
                 if let Err(err) = unify(ctx, state, *t1, *t2) {
                     ctx.clear_row_field(*e2);
