@@ -1175,7 +1175,7 @@ fn with_local_pident_module_type<R>(
         let PathView::Pident(id) = current.view() else {
             return None;
         };
-        if id.is_persistent() || id.stamp() == 0 || !visiting.insert((current, namespace)) {
+        if id.is_persistent() || !visiting.insert((current, namespace)) {
             return None;
         }
         let mty = match namespace {
@@ -1367,7 +1367,7 @@ fn modtypes_inner(
         // view of the path itself prefixes them. A module type is not a module
         // of its name, which is what that view would give.
         if let PathView::Pident(id) = path.view()
-            && (id.is_persistent() || id.stamp() == 0)
+            && id.is_persistent()
             && let Some(resolved) =
                 crate::types::ctype::resolve_module_type_through_env(type_ctx, env, path)
         {

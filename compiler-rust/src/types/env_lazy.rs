@@ -236,7 +236,7 @@ fn path_non_apply_root_is_persistent_or_global(path: &Path) -> bool {
         }
     }
 
-    root_ident(path).is_some_and(|id| id.is_persistent() || id.stamp() == 0)
+    root_ident(path).is_some_and(|id| id.is_persistent())
 }
 
 /// OCaml builds `comp_constrs` from the declarations after `prefix_idents`

@@ -2614,7 +2614,7 @@ fn is_incomplete_type_constructor_path(env: &Env, path: &Path) -> bool {
     let PathView::Pident(id) = path.view() else {
         return false;
     };
-    if id.stamp() == 0 || id.is_persistent() {
+    if id.is_persistent() {
         return false;
     }
     let Ok(env_decl) = env.find_type_by_ident(id) else {
@@ -22934,7 +22934,7 @@ impl Env {
             );
             if self_alias
                 && let PathView::Pident(parent_id) = parent.view()
-                && (parent_id.is_persistent() || parent_id.stamp() == 0)
+                && parent_id.is_persistent()
                 && let Some(pers) = pers_env.as_mut()
                 && let Some(parent_ps) = pers.find_pers_struct(parent_id.name(), ctx)
             {
@@ -26075,7 +26075,7 @@ fn path_cache_key(path: &Path) -> Option<String> {
     let head = dotted_head(path)?;
     let mut key = String::with_capacity(48);
     path.write_name_with_paren(&mut key, |_| false);
-    if !(head.is_persistent() || head.stamp() == 0) {
+    if !head.is_persistent() {
         use std::fmt::Write as _;
         let _ = write!(key, "#{}", head.stamp());
     }
