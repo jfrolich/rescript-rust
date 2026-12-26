@@ -16184,7 +16184,8 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     answer is needed before the first pattern is typed. A yes to both: `correct_levels`, `instance_partial` a case, and the last unification
     with a full instance also when nothing is propagated (4869).
      **An instance a case** (4850). One instance serves all cases only when two could not differ: the type has no generic variable, or only its open rows
-     are generic and no tag pattern has an argument (`Walker::take_once`). Sharing more is a wrong ACCEPT, not only another place of the error: a constructor
+     are generic and no tag pattern has an argument; and no pattern has an annotation or a `...t`, which would name the parts that later cases take:
+     in `switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }` the `x` is an `int`, not a `char` (`Walker::take_once`). Sharing more is a wrong ACCEPT, not only another place of the error: a constructor
      or a field in a pattern is looked up in the type expected there, and in a shared instance the cases before have said what that is. With
      `type u = A | B`, `type w = A | C`, `type t<'a> = [#p('a) | #q('a)]` and a generic `v: t<'a>`, the cases `#p(B)` and `#q(A)` are refused by OCaml: alone, the `A` of the
      second is the last one declared, of `w`. Shared, it is of `u` and the match is accepted. (When `'a` is not generic, as below a field of a parameter,

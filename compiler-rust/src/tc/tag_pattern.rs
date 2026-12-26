@@ -1111,6 +1111,11 @@ impl<'a> Walker<'a> {
     /// has an argument. They are made one after the patterns are typed (4860-4869).
     /// `None`: one each.
     ///
+    /// Also one each when a pattern has an annotation or a `...t`: it links the
+    /// instance to a name, and with it what later cases take from it. In
+    /// `switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }` the `x`
+    /// is an `int`; of the instance that is `couple`'s, `'a'` would make it a `char`.
+    ///
     /// Else a pattern would see what the cases before it say of its type. With
     /// `type u = A | B`, `type w = A | C` and `t<'a> = [#p('a) | #q('a)]` the cases
     /// `#p(B)` and `#q(A)` on a generic `t<'a>` are refused: nothing says what the
@@ -1120,24 +1125,21 @@ impl<'a> Walker<'a> {
     /// With it, whether OCaml's unification of two of them looks at the environment:
     /// `Walker::match_patterns` does that where it leaves the unification out.
     ///
-    /// `Checker::varies`, and 1 step a pattern when rows are open.
+    /// `Checker::varies`, and 1 step a pattern when the type has no variable.
     pub fn take_once(
         &mut self,
         patterns: impl Iterator<Item = PatIdx>,
         matched: Ty,
         taken: Taken,
     ) -> Option<(Ty, bool)> {
-        let argument = |pattern: &PatternDesc| match pattern {
-            PatternDesc::Ppat_variant(tag) => !tag.1.txt.is_empty(),
-            PatternDesc::Ppat_type(_) => true,
+        let (varies, looks) = self.annot.c.varies(matched);
+        let differs = |pattern: &PatternDesc| match pattern {
+            PatternDesc::Ppat_constraint(_) | PatternDesc::Ppat_type(_) => true,
+            PatternDesc::Ppat_variant(tag) => varies == Varies::Rows && !tag.1.txt.is_empty(),
             _ => false,
         };
-        let (varies, looks) = self.annot.c.varies(matched);
-        let one = match varies {
-            Varies::Nothing => true,
-            Varies::Rows => !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, argument),
-            Varies::Types => false,
-        };
+        let one = varies != Varies::Types
+            && !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, differs);
         one.then(|| (self.take(matched, taken), looks))
     }
 

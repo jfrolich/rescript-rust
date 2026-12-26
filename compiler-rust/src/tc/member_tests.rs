@@ -431,6 +431,44 @@ fn exceptions_of_another_unit() {
     }
 }
 
+/// Each case of a match has an instance of its own of what is matched
+/// (compiler/ml/typecore.ml:4850), so an annotation in one names nothing in the types
+/// of another. The answers are OCaml's. Wrong body: `Walker::take_once` that does not
+/// ask for annotations.
+#[test]
+fn an_annotated_case_names_nothing_in_the_others() {
+    let mut both = Both::new();
+    let types = "type couple = (int, string)\ntype num = int\ntype text = string\n\
+                 type other = string\ntype row = {n: int, s: string}\ntype il = list<int>";
+    for (text, answer) in [
+        (r#"switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }"#, "int"),
+        (r#"switch (1, "b") { | (_: couple) => 7 | (x, _) => x | ('a', _) => 1 }"#, "int"),
+        (r#"switch (1, "b") { | (x, _) => x | (_: couple) => 7 | ('a', _) => 1 }"#, "char"),
+        (r#"switch (1, "b") { | (x, _) => x | ('a', _) => 1 | (_: couple) => 7 }"#, "char"),
+        (r#"switch (1, "b") { | ('a', _) => 1 | (_: couple) => 7 | (x, _) => x }"#, "int"),
+        (r#"switch (1, "b") { | ('a', _) => 1 | (x, _) => x | (_: couple) => 7 }"#, "char"),
+        (r#"switch list{"b"} { | (_: list<other>) => "" | list{x, ...list{(_: text)}} => x | _ => "" }"#, "text"),
+        (r#"switch list{"b"} { | list{x, ...list{(_: text)}} => x | (_: list<other>) => "" | _ => "" }"#, "text"),
+        (r#"switch ["b"] { | (_: array<other>) => "" | [x, (_: text)] => x | _ => "" }"#, "text"),
+        (r#"switch ("b", 1) { | ((_: other), _) => "" | ((_: text), 1) => "" | (x, _) => x }"#, "other"),
+        (r#"switch ("b", 1) { | ((_: other), _) => "" | (x, _) if true => x | ((y: text), _) => y }"#, "other"),
+        (r#"switch ((1, ""), 1) { | ((_: couple), _) => 1 | (('a', _), _) => 1 | ((x, _), _) => x }"#, "int"),
+        (r#"switch Some((1, "")) { | (_: option<couple>) => 1 | Some('a', _) => 1 | Some(x, _) => x | None => 2 }"#, "int"),
+        (r#"() => switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }"#, "(&1(unit)) => &2(int)"),
+        (r#"switch {n: 1, s: ""} { | {n: 'a'} => 1 | {n: x} => x }"#, "int"),
+        (r#"switch {n: 1, s: ""} { | (_: row) => 1 | {n: 'a'} => 1 | {n: x} => x }"#, "int"),
+        (r#"switch (list{1}, list{1}) { | (_: (il, il)) => list{} | (list{_, ...(l: list<num>)}, x) => x | (_, y) => y }"#, "il"),
+        (r#"switch 1 { | (_: num) => 1 | 'a' => 1 | x => x }"#, "num"),
+        (r#"switch 1 { | 'a' => 1 | (_: num) => 1 | x => x }"#, "char"),
+        (r#"(c: couple) => switch c { | ('a', _) => 1 | (x, _) => x }"#, "(&1(couple)) => &2(char)"),
+    ] {
+        let text = format!("{types}\nlet v = {text}");
+        let expected = Answer::Values(format!("value v: &0({answer})"));
+        assert_eq!(both.today(&text, &[]), expected, "{text}");
+        assert_eq!(both.new_answer(&text, &[], Ways::default()), expected, "{text}");
+    }
+}
+
 /// The path by which the type of a record is printed: that of the record spread
 /// when every field is written, for each field meets a copy of the type
 /// (compiler/ml/typecore.ml:3123-3129), else that of a field.
