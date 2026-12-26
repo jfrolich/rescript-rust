@@ -16604,9 +16604,10 @@ offer_unit_to_checker
     The compiler does not see a new meaning of a node that has a tree already. Four of those
     are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a `let`
     that has one, a mark of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not,
-    has no tree), and a new field of `PexpFun`. Two the walk tells `rows::missing`
-    (`Rows::unbridged`): a `switch` with a case `exception _` or `exception e`, whose pattern has no
-    mark, and an exception that is built, `Not_found`, a constructor by its syntax.
+    has no tree), and a new field of `PexpFun`. A case `exception _` has no mark on its pattern and
+    needs none: the builder reads from the syntax which cases are those of exceptions. An exception
+    of another unit is a constructor by its syntax, built, matched or bound again; `rows::missing`
+    sees it in `ForeignTypes::exceptions`, and the unit takes the old road (`Missing::Exception`).
     `Primitive_promise.unsafe_async(e)` written by hand is a call as any other and has a tree.
     Whoever teaches the checker a GADT constructor or an inline record asks for it there. A member
     or a declaration with a new representation is not seen either: for that the JavaScript is
