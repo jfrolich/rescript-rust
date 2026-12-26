@@ -16531,6 +16531,11 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 165. **The units asked.** `loaded_units` decides what an incremental build
     rebuilds. The units the checker resolved (`Scopes::units`, in order) are loaded in the
     environment of `finish` as well, and nothing else is.
+    The checker resolves a type when a declaration it uses names it, where today's loads its
+    unit only to expand it, so the list can be longer: for `external f: int => Up.O.s<'a>` with
+    `constraint 'a = Third.t` it has `Third`. The build's record is the same. It has the items
+    read, closed over what their declarations name, and takes a loaded unit whole only when no
+    item of it is read. The fork's tests compare those units.
     `unit_reads`, which every `rescript` build collects, needs no old type: it is a set of
     paths in other units, those of values, members and constructors in `Rows` and those of
     the types that the types of the rows reach. The bridge makes it from the unit's

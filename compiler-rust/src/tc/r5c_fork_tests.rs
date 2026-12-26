@@ -42,7 +42,10 @@ struct Outcome {
     fingerprint: u64,
     javascript: String,
     warnings: String,
-    loaded: Vec<String>,
+    /// The units loaded of which no item is read: a build records those as read whole, and
+    /// asks of the others only the items (`written_interface`, rewatch/src/build/incremental.rs).
+    /// A road may load a unit the other does not when both read an item of it.
+    whole: Vec<String>,
     reads: BTreeSet<String>,
 }
 
@@ -147,12 +150,15 @@ fn outcome(
     let segment = published_segment(&unit, &ctx)?;
     let published = unit.with_published_graph(&ctx, |published| published.portable())?;
     let followed = followed_fingerprint(published, unit.fingerprint);
+    let read = registry.resolve_signature_reads(reads.clone());
     let outcome = Outcome {
         signature: exact_signature(&segment),
         fingerprint: unit.fingerprint,
         javascript,
         warnings,
-        loaded,
+        whole: (loaded.into_iter())
+            .filter(|unit| !read.contains_key(&crate::name::Name::new(unit)))
+            .collect(),
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
     };
     Ok((outcome, followed))
