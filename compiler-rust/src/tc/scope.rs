@@ -473,11 +473,13 @@ pub struct SegmentNames {
 }
 
 impl SegmentNames {
-    /// The name of string `string` of `unit`'s segment. No step and two loads
-    /// when it was asked before, else [`SegmentNames::intern`].
+    /// The name of string `string` of `unit`'s segment. No step, a compare and
+    /// two loads when it was asked before, else [`SegmentNames::intern`]. The
+    /// compare is for a release build too: the slot after a unit's last is
+    /// another unit's name.
     #[inline]
     pub fn name(&mut self, names: &mut NameTable, unit: &UnitSlot, string: u32) -> Name {
-        debug_assert!((string as usize) < unit.segment.signature.strings.len());
+        assert!((string as usize) < unit.segment.signature.strings.len());
         match self.by_string[(unit.strings + string) as usize] {
             NONE => self.intern(names, unit, string),
             name => Name(name),
