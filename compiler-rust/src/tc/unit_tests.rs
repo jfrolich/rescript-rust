@@ -133,8 +133,11 @@ const IMPLEMENTATION: &[(&str, Says)] = &[
 const INTERFACE: &[(&str, Says)] = &[
     ("let xNN: int", Value),
     ("let twice: int", Value),
-    ("module MNN: {}", Scan(Declined::Module)),
-    ("module MNN = N", Scan(Declined::Module)),
+    ("module MNN: {}", Nothing),
+    ("module MNN: {let x: nothing}", Walk(Stop::Error)),
+    ("module MNN: S", Scan(Declined::ModuleType)),
+    ("module MNN: (X: {}) => {}", Scan(Declined::ModuleType)),
+    ("module MNN = N", Walk(Stop::Error)),
     ("module rec MNN: S", Scan(Declined::RecursiveModule)),
     ("include S", Scan(Declined::Include)),
 ];

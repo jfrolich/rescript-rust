@@ -1,8 +1,8 @@
 //! The inclusion of one signature in another (`Includemod`, `Includecore`;
 //! CHECKER_REWRITE.md 10.27): whether a structure has what a published
 //! signature asks for, and where each runtime item of that signature is found
-//! in it. Built so far: values, externals, types and exceptions (`same_declaration`). An item of any other
-//! kind declines.
+//! in it. Built so far: values, externals, types and exceptions (`same_declaration`), and
+//! modules that are structures on both sides. An item of any other kind declines.
 //!
 //! The types of the wanted signature stand for those of the structure: before
 //! anything is compared, the entry of each in `ForeignTypes::slots` gets the type
@@ -15,14 +15,15 @@ use super::decl::Decls;
 use super::foreign::{Origin, is_deprecated};
 use super::graph::{NONE, Ty};
 use super::module::Structure;
+use super::name_table::Name;
 use super::same_declaration::{Declarations, says_deprecated};
 use super::scope::{
-    Binder, BinderKind, HIDDEN, Key, Namespace, POSITIVE, Scopes, UnitSource, WarningKind,
+    Binder, BinderKind, HIDDEN, Key, Namespace, POSITIVE, Scopes, TableId, UnitSource, WarningKind,
 };
-use super::segment::{Range, Segment, SignatureKind};
+use super::segment::{ModuleTypeRow, Range, Segment, SignatureKind};
 use super::unify::Checker;
 use super::unit::{Item, Items};
-use super::walk::Scheme;
+use super::walk::WalkState;
 use super::walk::typetexp::AnnotState;
 use super::walk::value::arity;
 use super::{Declined, Stop};
@@ -40,13 +41,12 @@ pub struct Tables<'a> {
     pub scopes: &'a mut Scopes,
     pub decls: &'a mut Decls,
     pub st: &'a mut AnnotState,
-    /// `WalkState::schemes`.
-    pub schemes: &'a [Scheme],
+    /// The schemes of its values, and what its modules left.
+    pub w: &'a WalkState,
     pub units: &'a mut dyn UnitSource,
-    /// The syntax of the unit and `WalkState::arities`, for its externals.
+    /// The syntax of the unit, for its externals.
     pub arena: &'a ParseArena,
     pub items: Items<'a>,
-    pub arities: &'a [u32],
 }
 
 /// The interface of the unit being checked, as it was published, in the unit's own
@@ -61,6 +61,76 @@ pub struct Wanted {
     pub unit: u32,
     /// A row of its `SignaturePools::signatures`.
     pub signature: u32,
+}
+
+/// Two signatures that are compared, those of the unit first: 24 bytes. A module of the
+/// wanted one that is a signature itself is a row too, before anything is compared,
+/// since an item after it can name its types.
+#[derive(Clone, Copy)]
+struct Level {
+    /// The members of the module that is compared; [`NONE`]: the unit, whose scope is
+    /// open.
+    table: u32,
+    /// A row of `SignaturePools::signatures`.
+    signature: u32,
+    /// Its [`Includes::pairs`].
+    pairs: Range,
+    /// The wanted items that are missing: how many, and the first.
+    missing: u32,
+    first_missing: u32,
+}
+
+impl Level {
+    fn new(table: u32, signature: u32) -> Level {
+        Level {
+            table,
+            signature,
+            pairs: Range::default(),
+            missing: 0,
+            first_missing: NONE,
+        }
+    }
+}
+
+/// The member `name` of `table`, or of the unit for [`NONE`]. What is `%%private` is in a
+/// module whose name nobody can write. 1 step, or `Scopes::search`.
+fn member_of(
+    scopes: &Scopes,
+    have: Structure,
+    table: u32,
+    name: Name,
+    namespace: Namespace,
+) -> Option<Binder> {
+    let key = Key::new(name, namespace);
+    if table == NONE {
+        return scopes.declared_in(have, key);
+    }
+    let table = TableId(table);
+    let row = scopes.search(table, key)?;
+    Some(Binder(scopes.member(table, row).target))
+}
+
+/// A [`Level`] whose items are being compared.
+#[derive(Clone, Copy)]
+struct Open {
+    level: u32,
+    /// The pair to do next.
+    next: u32,
+    /// How many runtime items the module has.
+    runtime: u32,
+    /// Where its rows begin in [`Includes::rows`].
+    first_row: u32,
+}
+
+/// An external of the unit or of a module of it: 16 bytes.
+#[derive(Clone, Copy)]
+struct OwnExternal {
+    binder: u32,
+    /// The structure it is an item of (`Items::inside`), and which.
+    node: u32,
+    item: u32,
+    /// Its row of `WalkState::arities`.
+    arity: u32,
 }
 
 /// A wanted item and the binder that gives it.
@@ -92,6 +162,9 @@ pub enum How {
     /// An external that is wanted as a value, with the wanted type
     /// (`Tcoerce_primitive`).
     External(Ty),
+    /// A module of which not every item stays in its place: the row of
+    /// [`Includes::modules`] with those of the wanted one.
+    Module(u32),
 }
 
 /// A runtime item of the wanted signature: 20 bytes, in the order of that
@@ -103,7 +176,7 @@ pub struct Included {
     pub item: u32,
     /// The binder of the structure that gives it.
     pub have: Binder,
-    /// The place of that binder among the runtime items of the structure;
+    /// The place of that binder among the runtime items of its structure;
     /// [`NONE`] for an external, which has none.
     pub position: u32,
     pub how: How,
@@ -126,21 +199,32 @@ pub enum Mismatch {
 /// What the inclusions of a unit found, and their scratch.
 #[derive(Default)]
 pub struct Includes {
-    /// The coercion.
+    /// The coercion. While items are compared, the rows of each open level.
     pub rows: Vec<Included>,
+    /// The rows of the modules that change ([`How::Module`]), and the run of each.
+    pub inner: Vec<Included>,
+    pub modules: Vec<Range>,
     /// Whether it changes nothing (`simplify_structure_coercion`,
     /// compiler/ml/includemod.ml:172-180).
     pub identity: bool,
     /// Written with the `Stop::Error` of an inclusion.
     pub mismatch: Option<Mismatch>,
-    /// Each wanted item with its binder, in order.
-    pairs: Vec<(u32, Binder)>,
-    /// By binder, from the structure's first on: its place among the runtime
-    /// items, or [`NONE`].
+    /// It is below a module: one item of a signature inside.
+    pub in_module: bool,
+    levels: Vec<Level>,
+    open: Vec<Open>,
+    /// Each wanted item with its binder, in order, and the level of a module.
+    pairs: Vec<(u32, Binder, u32)>,
+    /// The unit's first binder.
+    first: u32,
+    /// By binder, from the unit's first on: its place among the runtime items of its
+    /// structure, or [`NONE`].
     positions: Vec<u32>,
-    /// The externals of the unit, made for the first that the signature has as one too:
-    /// the binder, the item, and the row of `WalkState::arities`.
-    externals: Vec<[u32; 3]>,
+    /// Scratch: the runtime items of a module.
+    places: Vec<u32>,
+    /// The externals of the unit and its modules by binder, listed for the first that the
+    /// signature has as one too.
+    externals: Vec<OwnExternal>,
     /// The comparison of the last two declarations.
     pub declarations: Declarations,
 }
@@ -150,18 +234,32 @@ impl Includes {
     pub fn reset(&mut self) {
         let Includes {
             rows,
+            inner,
+            modules,
             identity,
             mismatch,
+            in_module,
+            levels,
+            open,
             pairs,
+            first,
             positions,
+            places,
             externals,
             declarations,
         } = self;
         rows.clear();
+        inner.clear();
+        modules.clear();
         *identity = false;
         *mismatch = None;
+        *in_module = false;
+        levels.clear();
+        open.clear();
         pairs.clear();
+        *first = 0;
         positions.clear();
+        places.clear();
         externals.clear();
         declarations.reset();
     }
@@ -173,10 +271,11 @@ impl Includes {
     /// missing are one error; then the items are compared in the order of the
     /// WANTED signature, and the first that differs is the error. The order
     /// decides verdicts, because a comparison gives a weak variable of the
-    /// structure the type that is wanted.
+    /// structure the type that is wanted. A module is one item: what it misses is told
+    /// when it is reached.
     ///
-    /// Cost: 1 step a binding of the structure, 2 an item of the signature and
-    /// one name interned; for a type `Declarations::include`, for a value `ForeignTypes::value` and
+    /// Cost: 1 step a binding of the structure and a member of a module compared, which are
+    /// sorted, 2 an item of the signature and one name interned; for a type `Declarations::include`, for a value `ForeignTypes::value` and
     /// `Checker::moregeneral`.
     pub fn include(
         &mut self,
@@ -185,12 +284,20 @@ impl Includes {
         want: Wanted,
     ) -> Result<(), Stop> {
         self.reset();
-        let runtime = self.place(tables, have);
         self.pair(tables, have, want)?;
+        self.positions
+            .resize((tables.scopes.binders.len() - have.first) as usize, NONE);
         let segment = tables.scopes.units[want.unit as usize].segment.clone();
         let published = OnceCell::new();
-        for at in 0..self.pairs.len() {
-            let (item, binder) = self.pairs[at];
+        self.enter(tables, have, 0)?;
+        while let Some(open) = self.open.last_mut() {
+            let level = self.levels[open.level as usize];
+            if open.next == level.pairs.start + level.pairs.len {
+                self.finish();
+                continue;
+            }
+            let (item, binder, inner) = self.pairs[open.next as usize];
+            open.next += 1;
             let pair = Pair {
                 segment: &segment,
                 published: &published,
@@ -198,29 +305,100 @@ impl Includes {
                 item,
                 binder,
             };
-            self.compare(tables, have, pair)?;
+            if inner == NONE {
+                self.compare(tables, have, pair)?;
+                continue;
+            }
+            // `module_declarations` (compiler/ml/includemod.ml:412-420).
+            #[cfg(test)]
+            super::steps::tick();
+            let row = segment.signature.ordered_items[item as usize];
+            let module = segment.signature.modules[row.declaration as usize];
+            deprecated(tables.scopes, binder, &segment, module.attributes);
+            tables.scopes.mark_used(binder);
+            self.enter(tables, have, inner)?;
         }
-        let in_place =
-            |(at, row): (usize, &Included)| row.how == How::AsIs && row.position == at as u32;
-        self.identity =
-            runtime as usize == self.rows.len() && self.rows.iter().enumerate().all(in_place);
         Ok(())
     }
 
-    /// The place of each runtime item of `have` (`is_runtime_component`), and how
-    /// many there are. A value a later one hides has a place; an external, a type
-    /// and what is `%%private` have none. The order of the bindings is that of
-    /// OCaml's signature. 1 step a binding.
-    fn place(&mut self, tables: &Tables<'_>, have: Structure) -> u32 {
+    /// Start to compare level `at`: all its missing items are one error.
+    fn enter(&mut self, tables: &Tables<'_>, have: Structure, at: u32) -> Result<(), Stop> {
+        let level = self.levels[at as usize];
+        if level.missing != 0 {
+            let stop = self.refuse(Mismatch::Missing {
+                count: level.missing,
+                first: level.first_missing,
+            });
+            self.in_module = at != 0;
+            return Err(stop);
+        }
+        let runtime = self.place(tables, have, level.table);
+        self.open.push(Open {
+            level: at,
+            next: level.pairs.start,
+            runtime,
+            first_row: self.rows.len() as u32,
+        });
+        Ok(())
+    }
+
+    /// The items of the innermost level are included. What each row of a module says is
+    /// moved once.
+    fn finish(&mut self) {
+        let open = self.open.pop().expect("it is open");
+        let first = open.first_row as usize;
+        let rows = &self.rows[first..];
+        let in_place =
+            |(at, row): (usize, &Included)| row.how == How::AsIs && row.position == at as u32;
+        let identity = open.runtime as usize == rows.len() && rows.iter().enumerate().all(in_place);
+        let Some(outer) = self.open.last() else {
+            self.identity = identity;
+            return;
+        };
+        let how = match identity {
+            true => {
+                self.rows.truncate(first);
+                How::AsIs
+            }
+            false => {
+                let start = self.inner.len() as u32;
+                self.inner.extend(self.rows.drain(first..));
+                let len = self.inner.len() as u32 - start;
+                self.modules.push(Range { start, len });
+                How::Module(self.modules.len() as u32 - 1)
+            }
+        };
+        let (item, binder, _) = self.pairs[outer.next as usize - 1];
+        let position = self.positions[(binder.0 - self.first) as usize];
+        self.rows.push(Included {
+            item,
+            have: binder,
+            position,
+            how,
+        });
+    }
+
+    /// The error of the innermost level. O(1).
+    #[cold]
+    fn refuse(&mut self, mismatch: Mismatch) -> Stop {
+        self.mismatch = Some(mismatch);
+        self.in_module = self.open.len() > 1;
+        Stop::Error
+    }
+
+    /// The place of each runtime item of `table`, or of the unit for [`NONE`]
+    /// (`is_runtime_component`), and how many there are. A value of the unit that a later
+    /// one hides has a place, one of a module has none, since its signature was simplified
+    /// (compiler/ml/typemod.ml:1309); an external, a type and what is `%%private` have
+    /// none. The order of the bindings is that of OCaml's signature. 1 step a binding, or
+    /// 1 a member and a sort.
+    fn place(&mut self, tables: &Tables<'_>, have: Structure, table: u32) -> u32 {
         let scopes = &*tables.scopes;
-        self.positions
-            .resize((scopes.binders.len() - have.first) as usize, NONE);
-        let mut runtime = 0;
-        for &binder in &scopes.log[have.log as usize..] {
+        let has_a_place = |binder: u32| {
             #[cfg(test)]
             super::steps::tick();
             let at = binder as usize;
-            let has_a_place = match scopes.binders.kind[at] {
+            match scopes.binders.kind[at] {
                 BinderKind::Let
                 | BinderKind::RelativeExternal
                 | BinderKind::Extension
@@ -238,23 +416,55 @@ impl Includes {
                 | BinderKind::FunctorParameter => {
                     unreachable!("no item of a structure")
                 }
-            };
-            if has_a_place {
-                self.positions[(binder - have.first) as usize] = runtime;
-                runtime += 1;
             }
+        };
+        let places = &mut self.places;
+        places.clear();
+        if table == NONE {
+            let bound = scopes.log[have.log as usize..].iter().copied();
+            places.extend(bound.filter(|&binder| has_a_place(binder)));
+        } else {
+            let row = scopes.tables[table as usize];
+            let members = &scopes.members[row.first as usize..][..row.len as usize];
+            let members = members.iter().map(|member| member.target);
+            places.extend(members.filter(|&binder| has_a_place(binder)));
+            places.sort_unstable();
         }
-        runtime
+        for (&binder, position) in self.places.iter().zip(0..) {
+            self.positions[(binder - have.first) as usize] = position;
+        }
+        self.places.len() as u32
     }
 
-    /// `pair_components` (compiler/ml/includemod.ml:327-375): the binder of each
-    /// wanted item, and for a type its entry in `ForeignTypes::slots`. 1 step an
+    /// `pair_components` (compiler/ml/includemod.ml:327-375) of every level: the binder of
+    /// each wanted item, and for a type its entry in `ForeignTypes::slots`. 1 step an
     /// item and one name interned.
     fn pair(&mut self, tables: &mut Tables<'_>, have: Structure, want: Wanted) -> Result<(), Stop> {
         let segment = tables.scopes.units[want.unit as usize].segment.clone();
+        self.first = have.first;
+        self.levels.push(Level::new(NONE, want.signature));
+        let mut at = 0;
+        while at < self.levels.len() {
+            self.pair_level(tables, have, want.unit, &segment, at)?;
+            at += 1;
+        }
+        Ok(())
+    }
+
+    /// [`Includes::pair`] of level `at`. A module that is a structure on both sides makes a
+    /// level after it.
+    fn pair_level(
+        &mut self,
+        tables: &mut Tables<'_>,
+        have: Structure,
+        unit: u32,
+        segment: &Segment,
+        at: usize,
+    ) -> Result<(), Stop> {
+        let mut level = self.levels[at];
+        level.pairs.start = self.pairs.len() as u32;
         let pools = &segment.signature;
-        let items = pools.signatures[want.signature as usize];
-        let (mut missing, mut first) = (0, NONE);
+        let items = pools.signatures[level.signature as usize];
         for item in items.start..items.start + items.len {
             #[cfg(test)]
             super::steps::tick();
@@ -263,7 +473,7 @@ impl Includes {
                 SignatureKind::Value => Namespace::Value,
                 SignatureKind::Type => Namespace::Type,
                 SignatureKind::Extension => Namespace::Extension,
-                SignatureKind::Module => return Err(Stop::Declined(Declined::Module)),
+                SignatureKind::Module => Namespace::Module,
                 SignatureKind::ModuleType => return Err(Stop::Declined(Declined::ModuleType)),
                 SignatureKind::Class | SignatureKind::ClassType => {
                     unreachable!("ReScript has no classes")
@@ -280,35 +490,44 @@ impl Includes {
             };
             let name = row_of.unwrap_or(name);
             let name = tables.scopes.names.intern(name);
-            let key = Key::new(name, namespace);
-            let Some(binder) = tables.scopes.declared_in(have, key) else {
+            let Some(binder) = member_of(tables.scopes, have, level.table, name, namespace) else {
                 if row_of.is_none() {
-                    missing += 1;
-                    first = first.min(item);
+                    level.missing += 1;
+                    level.first_missing = level.first_missing.min(item);
                 }
                 continue;
             };
-            if namespace == Namespace::Type {
-                let own = tables.scopes.binders.payload[binder.0 as usize];
-                let declarations = segment.type_declarations.len();
-                let foreign = &mut tables.st.foreign;
-                foreign.stand_for(want.unit, declarations, row.declaration, own);
-            }
+            let payload = tables.scopes.binders.payload[binder.0 as usize];
+            let mut inner = NONE;
             // The binder that is marked and has a place.
-            let binder = match namespace == Namespace::Extension {
-                true => Binder(tables.scopes.binders.payload[binder.0 as usize]),
-                false => binder,
-            };
-            self.pairs.push((item, binder));
+            let mut marked = binder;
+            match namespace {
+                Namespace::Type => {
+                    let declarations = segment.type_declarations.len();
+                    let foreign = &mut tables.st.foreign;
+                    foreign.stand_for(unit, declarations, row.declaration, payload);
+                }
+                Namespace::Extension => marked = Binder(payload),
+                Namespace::Module => {
+                    let module = pools.modules[row.declaration as usize];
+                    let wanted = pools.module_types[module.module_type as usize];
+                    let kind = tables.scopes.binders.kind[binder.0 as usize];
+                    let ModuleTypeRow::Signature(signature) = wanted else {
+                        return Err(Stop::Declined(Declined::Module));
+                    };
+                    if kind != BinderKind::Module {
+                        return Err(Stop::Declined(Declined::Module));
+                    }
+                    inner = self.levels.len() as u32;
+                    self.levels.push(Level::new(payload, signature));
+                }
+                _ => {}
+            }
+            self.pairs.push((item, marked, inner));
         }
-        if missing == 0 {
-            return Ok(());
-        }
-        self.mismatch = Some(Mismatch::Missing {
-            count: missing,
-            first,
-        });
-        Err(Stop::Error)
+        level.pairs.len = self.pairs.len() as u32 - level.pairs.start;
+        self.levels[at] = level;
+        Ok(())
     }
 
     /// `signature_components` (compiler/ml/includemod.ml:387-411) of one pair.
@@ -341,8 +560,7 @@ impl Includes {
                 .declarations
                 .include(tables, own, origin, row.declaration)?;
             if !same {
-                self.mismatch = Some(Mismatch::Type { have: binder, item });
-                return Err(Stop::Error);
+                return Err(self.refuse(Mismatch::Type { have: binder, item }));
             }
             return Ok(());
         }
@@ -366,7 +584,7 @@ impl Includes {
             )
             .map_err(Stop::Declined)?;
         let scheme = tables.scopes.binders.payload[at];
-        let own = tables.schemes[scheme as usize].ty;
+        let own = tables.w.schemes[scheme as usize].ty;
         // The links this gives the weak variables of the structure stay
         // (includecore.ml:47).
         let general = tables.c.moregeneral(true, own, wanted);
@@ -374,11 +592,10 @@ impl Includes {
         let same = general
             && match value.primitive {
                 NONE => true,
-                primitive => both && self.same_external(tables, have, pair, primitive, wanted)?,
+                primitive => both && self.same_external(tables, pair, primitive, wanted)?,
             };
         if !same {
-            self.mismatch = Some(Mismatch::Value { have: binder, item });
-            return Err(Stop::Error);
+            return Err(self.refuse(Mismatch::Value { have: binder, item }));
         }
         // One on both sides is no runtime item of either.
         if both {
@@ -415,8 +632,7 @@ impl Includes {
             .declarations
             .exception(tables, member, origin, pair.segment, wanted)?;
         if !same {
-            self.mismatch = Some(Mismatch::Exception { have: binder, item });
-            return Err(Stop::Error);
+            return Err(self.refuse(Mismatch::Exception { have: binder, item }));
         }
         self.rows.push(Included {
             item,
@@ -436,19 +652,18 @@ impl Includes {
     fn same_external(
         &mut self,
         tables: &mut Tables<'_>,
-        have: Structure,
         pair: Pair<'_, '_>,
         primitive: u32,
         wanted: Ty,
     ) -> Result<bool, Stop> {
         if self.externals.is_empty() {
-            self.list_externals(tables, have);
+            self.list_externals(tables);
         }
-        let at = self
-            .externals
-            .binary_search_by_key(&pair.binder.0, |row| row[0]);
-        let [_, item, arities] = self.externals[at.expect("an external of the unit")];
-        let Item::Declared(tree, _) = tables.items.item(tables.arena, item as usize) else {
+        let externals = &self.externals;
+        let at = externals.binary_search_by_key(&pair.binder.0, |row| row.binder);
+        let own = externals[at.expect("an external of the unit")];
+        let items = tables.items.inside(tables.arena, own.node);
+        let Item::Declared(tree, _) = items.item(tables.arena, own.item as usize) else {
             unreachable!("an external is declared")
         };
         let tree = tree.pval_prim.as_ref().expect("an external");
@@ -458,7 +673,7 @@ impl Includes {
             Some(arity) => (arity >> 1) as i32,
             None => want.prim_arity,
         };
-        let same_arity = (tables.arities[arities as usize] >> 1) as i32 == want_arity;
+        let same_arity = (own.arity >> 1) as i32 == want_arity;
         Ok(match (tree, &want.prim_kind) {
             (PrimitiveRepr::PrimName(name), PrimKind::KindIntrinsic) => {
                 same_arity && tables.arena.get_string(*name) == want.prim_name
@@ -473,29 +688,42 @@ impl Includes {
         })
     }
 
-    /// The items that declare the externals of the unit. Both the items and the bindings
-    /// are in the order of the source. 1 step an item and a binding.
-    fn list_externals(&mut self, tables: &Tables<'_>, have: Structure) {
-        let binders = &tables.scopes.binders;
-        let declared = tables.scopes.log[have.log as usize..]
-            .iter()
-            .filter(|&&at| {
+    /// The items that declare the externals of the unit and of its modules. In each
+    /// structure the items and the bindings are in the order of the source. 1 step an item
+    /// and a binding, and a sort.
+    fn list_externals(&mut self, tables: &Tables<'_>) {
+        let kinds = &tables.scopes.binders.kind;
+        let ended = &tables.w.ended.structures;
+        let nodes = ended.iter().map(|row| row.node);
+        for (at, node) in (0..).zip(nodes).chain([(NONE, NONE)]) {
+            let bound = tables.w.bound(at);
+            let end = bound.item_ends.last().copied();
+            let end = end.unwrap_or(bound.first_export) as usize;
+            let exports = &bound.exports[bound.first_export as usize..end];
+            let declared = exports.iter().filter(|binder| {
                 #[cfg(test)]
                 super::steps::tick();
-                let kind = binders.kind[at as usize];
+                let kind = kinds[binder.0 as usize];
                 matches!(kind, BinderKind::External | BinderKind::RelativeExternal)
             });
-        let items = (0..tables.items.len()).filter(|&at| {
-            #[cfg(test)]
-            super::steps::tick();
-            matches!(tables.items.item(tables.arena, at), Item::Declared(..))
-        });
-        let mut arities = 0;
-        for (&binder, item) in declared.zip(items) {
-            if binders.kind[binder as usize] == BinderKind::External {
-                self.externals.push([binder, item as u32, arities]);
-                arities += 1;
+            let tree = tables.items.inside(tables.arena, node);
+            let items = (0..tree.len()).filter(|&at| {
+                #[cfg(test)]
+                super::steps::tick();
+                matches!(tree.item(tables.arena, at), Item::Declared(..))
+            });
+            let mut arities = bound.arities.iter();
+            for (&Binder(binder), item) in declared.zip(items) {
+                if kinds[binder as usize] == BinderKind::External {
+                    self.externals.push(OwnExternal {
+                        binder,
+                        node,
+                        item: item as u32,
+                        arity: *arities.next().expect("a row an external"),
+                    });
+                }
             }
         }
+        self.externals.sort_unstable_by_key(|row| row.binder);
     }
 }

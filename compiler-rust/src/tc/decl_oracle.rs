@@ -30,7 +30,9 @@ use crate::cmi::persistent_env::{
 };
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
-use crate::driver::{CompilerOptions, compile_source_in_process};
+use crate::driver::{
+    CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
+};
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::StructureItem;
 use crate::parser::{Parser, module};
@@ -2282,7 +2284,27 @@ impl Library {
         let compiled =
             compile_source_in_process(text, &file, name, options, registry, false, None)
                 .map_err(|error| error.to_string())?;
-        let unit = compiled.pers_struct.expect("a published unit");
+        self.register(name, file, compiled.pers_struct.expect("a published unit"));
+        Ok(())
+    }
+
+    /// The interface of a unit: what the others see of it, and its implementation is
+    /// compared with.
+    pub fn add_interface(
+        &mut self,
+        name: &str,
+        text: &str,
+        options: &CompilerOptions,
+    ) -> Result<(), String> {
+        let file = format!("{name}.resi");
+        let registry = &self.registry;
+        let checked = typecheck_interface_source_in_process(text, &file, name, options, registry)
+            .map_err(|error| error.to_string())?;
+        self.register(name, file, checked.pers_struct.expect("a published unit"));
+        Ok(())
+    }
+
+    fn register(&mut self, name: &str, file: String, unit: Arc<PortablePersStruct>) {
         self.segments.retain(|(other, _)| other != name);
         self.segments.push((name.to_string(), segment_of(name, &unit)));
         self.registry.register_module_arc(
@@ -2290,7 +2312,6 @@ impl Library {
             unit,
             in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
         );
-        Ok(())
     }
 
     /// A worker of the new checker whose units can name these.

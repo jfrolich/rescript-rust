@@ -12,7 +12,7 @@ use super::super::module::{ModuleItem, Structure};
 use super::super::names::{ModuleShape, PathError, PathErrorKind};
 use super::super::report::read_module_deprecation;
 use super::super::scope::{Binder, Key, Namespace, WarningKind};
-use super::super::unit::{Built, Group, Item, Items, built_module, scan_group};
+use super::super::unit::{Built, Group, Item, Items, ModuleForm, built_module, scan_group};
 use super::super::{Declined, Stop, foreign};
 use super::expr::UNIT;
 use super::typetexp::AnnotState;
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, ModExprIdx};
 use crate::parser::ast::{
-    Attributes, ExpressionDesc, ExtensionConstructor, ExtensionConstructorKind, Loc, ModuleBinding,
+    Attributes, ExpressionDesc, ExtensionConstructor, ExtensionConstructorKind, Loc,
     OpenDescription, OverrideFlag, StringLoc, TypeDeclaration, TypeKind,
 };
 
@@ -31,7 +31,7 @@ use crate::parser::ast::{
 enum Waiting {
     /// An expression that is an item.
     Expression,
-    /// The structure of a `module X = {..}`.
+    /// The structure of a `module X = {..}`, the signature of a `module X: {..}`.
     Module,
 }
 
@@ -39,7 +39,7 @@ enum Waiting {
 /// [`super::WalkState::structures`], the innermost last.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenStructure {
-    /// The `ModExprIdx` of the module expression; [`NONE`]: the unit.
+    /// The module expression or module type (`Items::inside`); [`NONE`]: the unit.
     pub node: u32,
     /// The item to do next.
     next: u32,
@@ -165,14 +165,9 @@ impl<'a> Walker<'a> {
             }
             Waiting::Module => {
                 open.flags &= child.flags;
-                let Item::Module(binding) = self.item else {
-                    unreachable!("a module was asked for");
-                };
-                let binder = self.bind_structure(
-                    &binding.pmb_name,
-                    binding.pmb_loc.0,
-                    &binding.pmb_attributes,
-                )?;
+                let form = self.item.module(self.annot.arena);
+                let form = form.expect("a module was asked for");
+                let binder = self.bind_structure(form.name, form.loc, form.attributes)?;
                 self.w.modules.push(binder);
             }
         }
@@ -208,9 +203,9 @@ impl<'a> Walker<'a> {
                 }
                 Item::Declared(value, loc) => self.declared_value(value, loc)?,
                 Item::Derived(idx) => self.derived_item(idx)?,
-                Item::Module(binding) => {
+                item @ (Item::Module(_) | Item::ModuleOf(_)) => {
                     open.waiting = Waiting::Module;
-                    self.module_item(binding)?;
+                    self.module_item(item.module(arena).expect("a module"))?;
                 }
                 Item::Open(open) => self.open_item(open)?,
                 Item::Exception(declared) => self.exception_of_structure(declared)?,
@@ -403,11 +398,10 @@ impl<'a> Walker<'a> {
             scopes: &mut *self.annot.scopes,
             decls: &mut *self.decls,
             st: &mut *self.annot.st,
-            schemes: &self.w.schemes,
+            w: &*self.w,
             units: &mut *self.annot.units,
             arena: self.annot.arena,
             items: self.unit,
-            arities: &self.w.arities,
         };
         let same = repeated.reexport(&mut tables, type_index);
         self.w.repeated = repeated;
@@ -443,18 +437,17 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    /// `Pstr_module` (compiler/ml/typemod.ml:1546): a name once a structure, asked
-    /// before the module is read. A structure is entered, a path is done.
-    fn module_item(&mut self, binding: &'a ModuleBinding) -> Result<(), Stop> {
-        let key = Key::new(self.name(binding.pmb_name.txt), Namespace::Module);
+    /// `Pstr_module` and `Psig_module` (compiler/ml/typemod.ml:1546, 831): a name once a
+    /// structure, asked before the module is read. A structure is entered, a path is done.
+    fn module_item(&mut self, form: ModuleForm<'a>) -> Result<(), Stop> {
+        let key = Key::new(self.name(form.name.txt), Namespace::Module);
         let names = self.w.structures.last().expect("an item is checked").names;
         if self.annot.scopes.declared_in(names, key).is_some() {
-            let loc = binding.pmb_name.loc.0;
+            let loc = form.name.loc.0;
             return Err(self.refuse(ErrorKind::RepeatedName, loc, key.0));
         }
-        match built_module(self.annot.arena, binding.pmb_expr).map_err(Stop::Declined)? {
+        match form.built {
             Built::Path(lid) => {
-                let (name, loc) = (&binding.pmb_name, binding.pmb_loc.0);
                 // As the types of `type_item`.
                 if self.w.weak {
                     self.annot.c.g.begin_def();
@@ -464,13 +457,12 @@ impl<'a> Walker<'a> {
                     true => self.annot.c.types.add_scope(self.annot.c.g.level),
                     false => open.scope,
                 };
-                let binder = self.bind_alias(name, loc, &binding.pmb_attributes, lid, scope)?;
+                let binder = self.bind_alias(form.name, form.loc, form.attributes, lid, scope)?;
                 self.w.modules.push(binder);
             }
-            Built::Structure => {
+            Built::Structure(node) => {
                 let walk = self.w.frames.last().expect("the structure's").walk;
-                let walk = walk.infer();
-                self.enter_structure(binding.pmb_expr.0, walk, false);
+                self.enter_structure(node, walk.infer(), false);
             }
         }
         Ok(())
@@ -663,8 +655,8 @@ impl<'a> Walker<'a> {
         let slots = [self.annot.c.g.level, vars.global_level, vars.narrow()];
         self.w.values.extend_from_slice(&slots);
         match built {
-            Built::Structure => {
-                self.enter_structure(parts.1.0, walk.infer(), true);
+            Built::Structure(node) => {
+                self.enter_structure(node, walk.infer(), true);
                 self.next_item()
             }
             Built::Path(lid) => {

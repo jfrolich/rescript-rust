@@ -110,9 +110,20 @@ pub(super) fn todays_reports_with(
     options: &CompilerOptions,
     text: &str,
 ) -> Vec<String> {
+    todays_reports_of(library, options, text, false)
+}
+
+/// [`todays_reports_with`] of a unit that has an interface in `library`, or not.
+pub(super) fn todays_reports_of(
+    library: &Library,
+    options: &CompilerOptions,
+    text: &str,
+    has_interface: bool,
+) -> Vec<String> {
     let registry = &library.registry;
+    let (file, name) = ("Case.res", "Case");
     let compiled =
-        compile_source_in_process(text, "Case.res", "Case", options, registry, false, None)
+        compile_source_in_process(text, file, name, options, registry, has_interface, None)
             .unwrap_or_else(|error| panic!("{text}: {error}"));
     let mut plain = String::new();
     let mut parts = compiled.warnings.split('\u{1b}');

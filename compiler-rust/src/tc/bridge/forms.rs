@@ -303,7 +303,7 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
         Item::Nothing => return Ok(ItemForm::Nothing),
         Item::Derived(_) => Missing::Derived,
-        Item::Module(_) => Missing::Module,
+        Item::Module(_) | Item::ModuleOf(_) => Missing::Module,
         Item::Open(_) => Missing::Open,
         Item::Exception(_) => Missing::Exception,
         Item::Declined(_) => Missing::Item,

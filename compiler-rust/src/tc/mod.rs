@@ -307,6 +307,8 @@ mod report_tests;
 #[cfg(test)]
 mod include_tests;
 #[cfg(test)]
+mod module_include_tests;
+#[cfg(test)]
 mod r6e_annotation_tests;
 #[cfg(test)]
 mod structure_tests;

@@ -26,7 +26,7 @@ use super::scope::{
 use super::segment::{self, *};
 use super::segment_writer::{Writer, push, tail};
 use super::unify::Checker;
-use super::unit::{Group, Item, Unit, Worker, exported};
+use super::unit::{Built, Group, Item, Unit, Worker, exported};
 use super::walk::WalkState;
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
@@ -1254,7 +1254,8 @@ fn write_signature(
         let (recursive, declarations) = match items.item(unit.arena, at) {
             Item::Types(recursive, declarations) => (recursive, declarations),
             Item::Nothing | Item::Evaluated(..) | Item::Open(_) => continue,
-            Item::Module(binding) => {
+            item @ (Item::Module(_) | Item::ModuleOf(_)) => {
+                let form = item.module(unit.arena).expect("a module");
                 let &Binder(binder) = modules.next().expect("a binder a module");
                 let binders = &source.scopes.binders;
                 if binders.used[binder as usize] & HIDDEN != 0 {
@@ -1269,23 +1270,22 @@ fn write_signature(
                 let path = push(&mut out.w.rows.paths, PathRow::Ident(ident));
                 let own = publisher.own_module(binder);
                 publisher.modules[own].ident = path;
-                let module_type = match binders.kind[binder as usize] {
-                    BinderKind::Module => {
-                        let node = binding.pmb_expr.0;
+                let module_type = match form.built {
+                    Built::Structure(node) => {
                         let at = publisher.nodes.partition_point(|&(known, _)| known < node);
                         let (known, own) = publisher.nodes[at];
                         debug_assert_eq!(known, node);
                         ModuleTypeRow::Signature(publisher.signed[own as usize].slot)
                     }
-                    _ => ModuleTypeRow::Alias {
+                    Built::Path(_) => ModuleTypeRow::Alias {
                         path: publisher.alias_path(source, out, &w.alias_names, binder),
                         present: false,
                     },
                 };
                 let row = ModuleRow {
                     module_type: push(&mut out.w.rows.module_types, module_type),
-                    attributes: out.attributes(&binding.pmb_attributes),
-                    loc: out.loc(binding.pmb_loc.0),
+                    attributes: out.attributes(form.attributes),
+                    loc: out.loc(form.loc),
                     path,
                 };
                 let declaration = push(&mut out.w.rows.modules, row);
