@@ -6016,6 +6016,21 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// OCaml raises at the first package type in error and meets no second; a
+    /// check it runs under `try .. with _` leaves none (ctype.ml:3900, 3934).
+    #[test]
+    fn the_first_error_of_a_package_type_is_kept() {
+        use super::super::typemod::PackageTypeError;
+        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+        let unbound = PackageTypeError::Unbound(super::super::predef::path_int());
+        ctx.catching_package_type_errors(|| ctx.raise_package_type_error(unbound));
+        assert_eq!(ctx.package_type_error(), None);
+        ctx.raise_package_type_error(PackageTypeError::NotASignature);
+        ctx.raise_package_type_error(unbound);
+        ctx.catching_package_type_errors(|| ctx.raise_package_type_error(unbound));
+        assert_eq!(ctx.package_type_error(), Some(PackageTypeError::NotASignature));
+    }
+
     #[test]
     fn check_mode_snapshot_cost_at_ten_thousand_unifications() {
         use super::super::ctype::{unify, UnifyState};
