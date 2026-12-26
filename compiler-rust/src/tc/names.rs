@@ -747,7 +747,6 @@ impl Scopes {
                 source,
             )?,
         };
-        let mut aliased = walk.steps.iter().any(|step| step.alias);
         while let Some(name) = walk.names.pop() {
             #[cfg(test)]
             super::steps::tick();
@@ -757,12 +756,14 @@ impl Scopes {
                 ModuleShape::Functor => return Err(MISSING),
             };
             // The unit's own name is before the paths of its items: the walk
-            // is then at the signature `route` when it reads from its table
-            // and no alias has led elsewhere.
+            // is then at the signature `route` when it reads from its table.
+            // No alias leads back to it: a manifest in a signature can name
+            // an alias of that signature only in a recursive group, where an
+            // alias to a member is refused (`Recmodule`,
+            // compiler/ml/env.ml:1123, typetexp.ml:71, 95).
             if self.signature_of(table) == route
                 && route != NONE
                 && self.imported_tables[(table.0 & !IMPORTED) as usize].unit == unit
-                && !aliased
             {
                 found.from_route = true;
                 walk.steps.clear();
@@ -785,7 +786,6 @@ impl Scopes {
                 found.signature = self.signature_of(table);
             } else {
                 let step = self.module_step(item);
-                aliased |= step.is_some_and(|step| step.alias);
                 walk.steps.extend(step);
                 at = At::Resolved(item);
             }
