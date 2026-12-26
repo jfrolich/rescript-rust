@@ -33,7 +33,7 @@ use crate::types::context::TypeContext;
 use crate::types::decl::{ModuleType, Signature, SignatureItem, ValueKind, signature_mut};
 use crate::types::path::{NOPOS, Path, PathView};
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
-use crate::types::typemod::{PathNames, TypePathRewriteSites, rewrite_type_paths_in_place};
+use crate::types::typemod::{PathNames, rewrite_type_paths_in_place};
 
 /// Give every name in `sig`, the signature of the module `path`, that a
 /// signature around the name binds its path. A signature is around the names
@@ -346,13 +346,8 @@ fn qualify_types(
     visited: &mut AHashSet<TypeExprRef>,
     place: &mut impl FnMut(&Ident) -> Option<Path>,
 ) {
-    let sites = TypePathRewriteSites {
-        row_name: true,
-    };
     for_each_item_type(item, &mut |ty| {
-        rewrite_type_paths_in_place(ctx, ty, sites, visited, &mut |path, _| {
-            qualify(path, place)
-        });
+        rewrite_type_paths_in_place(ctx, ty, visited, &mut |path, _| qualify(path, place));
     });
 }
 
@@ -507,7 +502,6 @@ fn name_own_types(
     visited: &mut AHashSet<TypeExprRef>,
     ctx: &TypeContext,
 ) {
-    let sites = TypePathRewriteSites { row_name: true };
     let mut place = |path: &Path, names: PathNames| own.place(path, names);
     match item {
         SignatureItem::SigValue(_, value) => value.val_path = None,
@@ -521,7 +515,7 @@ fn name_own_types(
                 && visited.insert(manifest)
             {
                 for argument in ctx.type_list(args) {
-                    rewrite_type_paths_in_place(ctx, argument, sites, visited, &mut place);
+                    rewrite_type_paths_in_place(ctx, argument, visited, &mut place);
                 }
             }
         }
@@ -533,7 +527,7 @@ fn name_own_types(
         _ => {}
     }
     for_each_item_type(item, &mut |ty| {
-        rewrite_type_paths_in_place(ctx, ty, sites, visited, &mut place);
+        rewrite_type_paths_in_place(ctx, ty, visited, &mut place);
     });
 }
 
