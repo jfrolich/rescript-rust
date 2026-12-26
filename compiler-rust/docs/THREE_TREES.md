@@ -9828,9 +9828,9 @@ but for the three cases at the end of 8
     handler it takes gives the same value. The scope of a handler cannot tell
     these apart, and nothing imitates them. Of 434 generated modules whose text
     was OCaml's before this rule and is not now, OCaml's program returned a wrong
-    value or threw in 367 and was right in 67; here all 434 are right. The 67 by
-    cause: 45 mixed copies, 12 mixed copies and a handler that sees its own
-    chain, 1 only the latter, 9 two copies of one label in one chain. In the
+    value or threw in 381 and was right in 53; here all 434 are right. The 53 by
+    cause: 39 mixed copies, 8 mixed copies and a handler that sees its own
+    chain, 1 only the latter, 5 two copies of one label in one chain. In the
     generated program K10915 OCaml prints a conditional in place where the text
     here is `exit = 1` and the same conditional as the handler below.
 
