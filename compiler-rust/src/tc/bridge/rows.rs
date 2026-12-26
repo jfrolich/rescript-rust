@@ -168,7 +168,7 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
     }
     for at in 0..unit.items.len() {
         tick();
-        if let Err(missing) = forms::item(unit.items.item(unit.arena, at)) {
+        if let Err(missing) = forms::item(unit.arena, unit.items.item(unit.arena, at)) {
             return Some(missing);
         }
     }
@@ -249,7 +249,7 @@ pub(crate) fn tree<T: Tree>(
         #[cfg(test)]
         crate::tc::steps::tick();
         let loc = item_loc(unit.items, at);
-        let desc = match asked(forms::item(unit.items.item(unit.arena, at))) {
+        let desc = match asked(forms::item(unit.arena, unit.items.item(unit.arena, at))) {
             ItemForm::Types(recursive, trees) => {
                 let mut declarations = Vec::with_capacity(trees.len());
                 for tree in trees {
