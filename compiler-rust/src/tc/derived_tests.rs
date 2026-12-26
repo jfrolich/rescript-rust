@@ -623,6 +623,99 @@ fn every_condition_of_an_obligation_is_asked() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// The labels of a planned record are asked to be all of one record, in order. The derive
+/// plans no group that shares a label, so here another record is put between the
+/// declaration and its item.
+#[test]
+fn the_labels_of_a_planned_record_are_all_of_one() {
+    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    for (own, other, expected) in [
+        ("{x: int}", "{x: int}", None),
+        ("{x: int, y: int}", "{x: int, y: int}", None),
+        ("{x: int}", "{z: int}", None),
+        ("{x: int}", "{x: int, y: int}", Some("label x")),
+        ("{x: int}", "{y: int, x: int}", Some("label x")),
+        ("{y: int}", "{x: int, y: int, z: int}", Some("label y")),
+        ("{x: int, y: int}", "{y: int, x: int}", Some("label x")),
+        ("{x: int, y: int}", "{x: int}", Some("label y")),
+    ] {
+        let text = format!("@spice.decode type a = {own}\ntype b = {other}");
+        let (arena, mut structure) = front(&text, true);
+        assert_eq!((structure.len(), arena.plans().item_count()), (3, 1));
+        structure.swap(1, 2);
+        let unit = Unit {
+            opens: Opens {
+                nopervasives: true,
+                modules: &around.opens,
+            },
+            ..unit_of(&arena, &structure)
+        };
+        let mut side = around.library.worker();
+        let answer = side.worker.check_unit(&unit, &mut side.units).map(|_| ());
+        match expected {
+            None => assert_eq!(answer, Ok(()), "{text}"),
+            Some(expected) => {
+                assert_eq!(answer, Err(Stop::General), "{text}");
+                let last = side.worker.w.derived.last.unwrap();
+                assert_eq!(named(&arena, last), expected, "{text}");
+            }
+        }
+    }
+}
+
+/// In a group without `rec` the codecs take a label or a constructor from the first
+/// declaration that has it. Such a group has no plan, so today's checker gives the same
+/// answer whether plans are on or off, and the new checker the same.
+#[test]
+fn a_group_that_shares_a_name_is_checked_from_its_general_form() {
+    let library = tagged_library();
+    let around = Around::new(&[("Lib", &library)]);
+    let mut side = around.library.worker();
+    // The owner of the codec's type, or none for a unit that is refused.
+    for (text, owner) in [
+        ("type b = {x: int}\nMARK and a = {x: int}", Some("b")),
+        ("MARK type a = {x: int}\nand b = {x: int}", Some("a")),
+        (
+            "type b = {x: int}\nand c = {x: int}\nMARK and a = {x: int}",
+            Some("b"),
+        ),
+        (
+            "type b = {x: int}\nMARK and a = {x: int}\nand c = {x: int}",
+            Some("b"),
+        ),
+        (
+            "type b = {x: int}\nand k = {z: int}\nMARK and a = {x: int}",
+            Some("b"),
+        ),
+        (
+            "type b = {x: int, y: int}\nMARK and a = {x: int}",
+            Some("a"),
+        ),
+        ("type b = {x?: int}\nMARK and a = {x: option<int>}", None),
+        ("type b = {x: option<int>}\nMARK and a = {x?: int}", None),
+    ] {
+        let text = text.replace("MARK", "@spice.decode");
+        let today = around.today(&text);
+        let with_plans = todays_answer_with(
+            &around.library.registry,
+            &options(&around.opens, true),
+            &text,
+        );
+        let with_plans = with_plans.map(|signature| values_of(&without_positions(&signature)));
+        assert_eq!(with_plans, today, "{text}");
+        let (new, items) = around.new_checker(&mut side, &text, true);
+        assert_eq!(items, 0, "{text}");
+        match (owner, &today) {
+            (Some(owner), Ok(values)) => {
+                assert!(values.contains(&format!("({owner})")), "{text}\n{values}");
+                assert_eq!(new.as_ref(), Ok(values), "{text}");
+            }
+            (None, Err(_)) => assert_eq!(new, Err(Stop::Error), "{text}"),
+            _ => panic!("{text}: {today:?}"),
+        }
+    }
+}
+
 /// A private type of the unit is matched on by its encoder and built by its decoder, so
 /// today's checker accepts the first and refuses the second. The new checker knows no
 /// private type yet; when it does, the first is accepted here too and the second falls
@@ -849,18 +942,22 @@ impl Generator {
                 1 => (false, true),
                 _ => (true, true),
             };
-            text.push_str(match (this.encoder, this.decoder) {
+            let mark = match (this.encoder, this.decoder) {
                 (true, false) => "@spice.encode ",
                 (false, true) => "@spice.decode ",
                 _ => "@spice ",
-            });
+            };
+            let shape = this.random.below(18);
+            // The first declaration of the group of these two derives nothing.
+            if shape < 16 {
+                text.push_str(mark);
+            }
             let coded = |name: String, parameter: bool, this: &Generator| Coded {
                 name,
                 encoder: this.encoder,
                 decoder: this.decoder,
                 parameter,
             };
-            let shape = this.random.below(16);
             let parameter = shape == 0;
             match shape {
                 0 => {
@@ -878,11 +975,6 @@ impl Generator {
                 2 => {
                     let rest = this.ty(1);
                     let body = format!("type rec t{at} = Leaf{at} | Node{at}(u{at}, {rest})");
-                    let mark = match (this.encoder, this.decoder) {
-                        (true, false) => "@spice.encode ",
-                        (false, true) => "@spice.decode ",
-                        _ => "@spice ",
-                    };
                     text.push_str(&format!(
                         "{body}\n{mark}and u{at} = {{all: array<t{at}>}}\n"
                     ));
@@ -903,6 +995,29 @@ impl Generator {
                 8..=11 => {
                     let fields = this.fields(false);
                     text.push_str(&format!("type t{at} = {fields}\n"));
+                }
+                // No `rec`: a label both have is the first one's, which can have more.
+                16..=17 => {
+                    let mut fields = this.fields(false);
+                    let own = fields.trim_matches(['{', '}']).to_string();
+                    let before = match this.random.below(6) {
+                        // Both are of type `option<int>`, and only one is optional.
+                        4 => {
+                            fields = format!("{{same?: int, {own}}}");
+                            format!("{{same: option<int>, {own}}}")
+                        }
+                        5 => {
+                            fields = format!("{{same: option<int>, {own}}}");
+                            format!("{{same?: int, {own}}}")
+                        }
+                        0 => format!("{{{own}, more: int}}"),
+                        1 => format!("{{more: int, {own}}}"),
+                        2 => fields.clone(),
+                        _ => this.fields(false),
+                    };
+                    text.push_str(&format!(
+                        "type g{at} = {before}\n{mark}and t{at} = {fields}\n"
+                    ));
                 }
                 _ => {
                     let constructors = this.constructors(&format!("C{at}"));

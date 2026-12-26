@@ -13915,7 +13915,7 @@ OCaml does not check the signs of a type whose name starts with `#`
 | `generate_signs`: signs, mutable fields, arrows, phantom parameters | 2,500 | 1,294 | 1,088 | 58 | 60 |
 | `generate_rounds`: groups of 2 to 12 that need up to a round a member | 2,500 | 1,917 | 583 | 0 | 0 |
 | both, made private | 1,170 | 916 | 254 | 0 | 0 |
-| the units over a library of 10.18 | 2,600 | 1,551 | 1,049 | 0 | 0 |
+| the units over a library of 10.18 | 2,600 | 1,594 | 1,006 | 0 | 0 |
 
 The groups of the real sources (10.18) are compared on the whole text too,
 no difference: 369 of the runtime library and 565 of `tests/tests` judged
@@ -14032,6 +14032,14 @@ nobody names costs nothing.
 An open keeps the spelling of the path it opened (`scope::Open::root`): a
 name found through `open Mid.B` is `Mid.B.t`.
 
+The chain of a spelling that starts at an alias of THIS unit starts at the
+alias's binder. With `module In = {module Y = Lib.M}`, `In.Y.t` is the chain
+of `Y`, and no row says that `Y` is in `In`: the type is the right one, the
+path to print is not complete. The modules around a binder are the reader's
+to add. Publication does not need them yet, since a unit with an alias of its
+own is not published (`WalkState::unpublished`); the slice that publishes one
+has to supply them, and so has a report that prints such a path.
+
 **F5. What is read of the published declaration, and when.** All when the
 row is made: the arity, `kind` (`DATATYPE`), `type_private` with the kind
 (`PRIVATE` or `ABBREV`, `find_type_expansion`, compiler/ml/env.ml:
@@ -14106,7 +14114,7 @@ declaration.
 read of an earlier abbreviation which parameters its full expansion keeps and
 whether it is one of them (`Checks::kept`, `Checks::heads`). An abbreviation
 of another unit gets both, once a unit, when the next group is checked
-(`Decls::facts_of_other_units`): from its translated manifest, and after
+(`Decls::check_recursion`): from its translated manifest, and after
 those of the abbreviations that manifest goes through, which can have later
 rows. A private one counts, as in OCaml (`expand_abbrev_opt`), and so does a
 spelling of a private one, which is an ALIAS row: the facts read are the
@@ -14144,32 +14152,36 @@ annotation with one has. `Declined::TypePath` is gone.
 
 **Evidence.** Generated units over five library units, compared in verdict,
 written path and sharing, with no rewriting of alias paths: 2,600 units,
-1,551 accepted and 1,049 refused by both, and 450 with a wrong path or
-arity, refused by both. No difference. OCaml gives the same 3,050 verdicts
-and prints the same 1,133 tuple bodies.
+1,594 accepted and 1,006 refused by both, and 450 with a wrong path or
+arity, refused by both. No difference. OCaml was asked about the units the
+seeds gave before `Base.closed`, `Base.flag` and `Base.shut` were in the
+library (1,551 and 1,049): the same 3,050 verdicts and the same 1,133 tuple
+bodies.
 
 The groups of the real sources, each in its place in the file
 (`corpus_tests.rs`), against today's checker, no difference:
 
 | | runtime library | `tests/tests` |
 |---|---:|---:|
-| Groups of type declarations | 688 | 1,374 |
-| Judged before this slice | 343 | 542 |
-| Judged now | 369 | 562 |
-| Declined: polymorphic variant | 62 | 27 |
-| Declined: a field or declaration with attributes | 127 | 99 |
-| Declined: `@unboxed` | 30 | 169 |
-| Declined: a variant's runtime form | 6 | 36 |
-| Declined: a GADT constructor | 0 | 81 |
-| Declined: an object | 0 | 48 |
-| Declined: an inline record | 0 | 28 |
+| Groups of type declarations | 688 | 1,588 |
+| Judged without what this slice added | 458 | 815 |
+| Judged | 513 | 838 |
+| Declined: a field or declaration with attributes | 64 | 50 |
+| Declined: `@unboxed` | 30 | 171 |
+| Declined: a variant's runtime form | 10 | 40 |
+| Declined: a GADT constructor | 0 | 83 |
+| Declined: an inline record | 0 | 34 |
 | Declined: an extensible type | 0 | 24 |
-| Declined: spreads, re-exports, private, package, constraint, attribute | 5 | 43 |
-| Names something the test does not build (an `include`, a functor's result, a generated type, a group that declined) | 51 | 161 |
-| In a functor or a constrained module: not published as written | 38 | 96 |
+| Declined: spreads, re-exports, private, package, object, abstract module | 16 | 55 |
+| Names something the test does not build (an `include`, a functor's result, a generated type, a group that declined) | 17 | 122 |
+| In a functor or a constrained module: not published as written | 38 | 171 |
 
-"Before" is the same run less the groups with a path of more than one
-component or a type of another unit.
+"Without what this slice added" is the same run less the groups with a path of
+more than one component or a type of another unit: 55 and 23. The figures are
+those of the corpora after the slices up to R6b. The table of the slice itself
+(343 and 369 judged, 542 and 562) counted too few of these groups: its walk
+read the first parameter of an arrow only, so `(int, Lib.t) => int` counted as
+judged before.
 
 **Cost.** Linear, in steps at 1,000 and 10,000:
 
@@ -14177,15 +14189,23 @@ component or a type of another unit.
 |---|---:|---:|
 | a path of n modules | 3,007 | 30,007 |
 | the same below an alias | 4,009 | 40,009 |
-| n uses of `Base.t` | 21,015 | 210,015 |
-| n uses of `Mid.B.t` | 32,020 | 320,020 |
-| n uses of `Top.M.B.Sub.Deep.d<int>` | 65,018 | 650,018 |
-| n types of one unit, each used once | 35,991 | 393,631 |
-| the same through an alias | 44,995 | 483,635 |
-| a chain of n abbreviations over two units | 29,037 | 323,677 |
+| n uses of `Base.t` | 27,035 | 270,035 |
+| n uses of `Mid.B.t` | 38,041 | 380,041 |
+| n uses of `Top.M.B.Sub.Deep.d<int>` | 78,038 | 780,038 |
+| one use of an abbreviation of n parameters | 28,059 | 280,059 |
+| n types of one unit, each used once | 48,009 | 513,649 |
+| the same through an alias | 57,012 | 603,652 |
+| a chain of n abbreviations over two units | 36,067 | 393,707 |
 
-The last three grow by 10.7 to 11.2: each name is found in its unit by a
+The last three grow by 10.6 to 10.9: each name is found in its unit by a
 binary search.
+
+A chain of n different abbreviations that each pass an argument on is
+translated in linear steps too, but its expansion is quadratic: 1,051,090 at
+1,000 and 100,543,730 at 10,000. Each walks the memo list of those above it
+(`Checker::inherit`, `Checker::inherited_expansion`; 8.6, R3m), as OCaml's
+`find_repr` and `find_expans` do (compiler/ml/ctype.ml:720, btype.ml:612).
+`a_chain_that_passes_an_argument` pins both.
 
 **Wrong bodies tried**, each of which fails a test: a declaration entered
 twice through two paths; a spelling with the declaration's own index; one
@@ -14723,6 +14743,11 @@ its families to those above it. Whole units, and their share of the lines:
     by node: the order of the arguments of a call, the omitted ones, `Partial` of a
     match, the unused parameters of a default. A node typed twice (decision 85)
     writes its row twice. The rows of a refused or declined unit are read by nobody.
+    A node that stands in two places of the unit has one row all the same, which would say what holds in
+    the last place only: such a unit declines as `SharedNode`. The parser makes none; a rewrite of the
+    frontend can, when it clones an expression whose children both copies then have, as the generator of
+    `@spice` codecs did. It is seen at the store, which finds a row there, so it costs no table and no step.
+    The value typed again of decision 85 is no second place, nor is the `_` of `C(_)`, typed for each argument.
 81. **Scopes.** One where OCaml makes an environment that what follows must not
     see: the body of a `let` block; each parameter in turn, so that a default
     sees those to its left; each case, with its guard; the body of `for`; a
@@ -15866,7 +15891,9 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     A `let module` declines (`RepeatedField`) where the value of a polymorphic field may be typed twice, and (`Module`) in a `let rec` when its module evaluates something: `Rec_check` asks for the use of the whole of `M` at `M.x`.
 111. **What a structure leaves.** Its bindings live in one scope. At its end, in this order: `check_js_names` over its values,
     extensions and modules, in one list and in source order (1310; at the top `default` keeps its name, below it does not), `Scopes::seal`
-    from the mark, `Scopes::leave`. Then the enclosing item pushes a `Module` binder with the table, arms warning 60, binds it. Binders and type
+    from the mark, `Scopes::leave`. Of the unit itself they are compared only when it exports a value whose name is more than letters, digits and `_`
+    (`WalkState::odd_names`), or has bound something that is no value but has a name in JavaScript, a module or an exception (`Binders::js_others`, set by
+    `Binders::push` from `BinderKind::js_field`, so that a new kind has to say what it is): two values with plain names are never one. Then the enclosing item pushes a `Module` binder with the table, arms warning 60, binds it. Binders and type
     indices of the inside stay valid, so a use through `M.x` is the binder itself. The module of a declaration is one word of
     `DeclRow`, a row of (parent, binder): the path printed and published (10.23) follows it. Nothing is copied: `prefix_idents` (env.ml:1506) has no counterpart.
 112. **A name once a structure** (612-645) needs no table: a type or module of the name is a repetition when `Scopes::head` of its key is
@@ -16487,14 +16514,16 @@ offer_unit_to_checker
     the driver logs the answer as `tc-kept`. So whoever teaches the checker a form does nothing here,
     and whoever builds its tree moves one line from `Missing` to a form.
 
-    The compiler does not see a new meaning of a node that has a tree already. Three of those
-    are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a mark
-    of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not, has no tree), and a
-    new field of `PexpFun`. Two the walk tells `rows::missing` (`Rows::unbridged`): a `switch` with a
-    case `exception _` or `exception e`, whose pattern has no mark, and an exception that is built,
-    `Not_found`, a constructor by its syntax. `Primitive_promise.unsafe_async(e)` written by hand is a
-    call as any other and has a tree. A member or a declaration with a new representation is not: for that
-    the JavaScript is compared with the OCaml compiler's (`scripts/tc_coverage.py`).
+    The compiler does not see a new meaning of a node that has a tree already. Four of those
+    are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a `let`
+    that has one, a mark of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not,
+    has no tree), and a new field of `PexpFun`. Two the walk tells `rows::missing`
+    (`Rows::unbridged`): a `switch` with a case `exception _` or `exception e`, whose pattern has no
+    mark, and an exception that is built, `Not_found`, a constructor by its syntax.
+    `Primitive_promise.unsafe_async(e)` written by hand is a call as any other and has a tree.
+    Whoever teaches the checker a GADT constructor or an inline record asks for it there. A member
+    or a declaration with a new representation is not seen either: for that the JavaScript is
+    compared with the OCaml compiler's (`scripts/tc_coverage.py`).
 
     Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
     (R6b), and derived items (231). `t#row` needs a path through the unit, as in the publication.
@@ -16506,9 +16535,11 @@ offer_unit_to_checker
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
 
-    One difference is known. Today's road publishes the parameters of a type in an interface
-    as links (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
-    such an interface has another fingerprint on each road; the declarations are the same.
+    One difference is known. Today's road publishes an interface's type variables as links
+    (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
+    every interface with a type variable, `let f: 'a => 'a` too, has another fingerprint on
+    each road; the declarations are the same. When a unit changes its road, at the switch or
+    by an edit, the readers of such an interface compile once more.
     With its links followed, today's graph has the nodes, the sharing and the order of the
     segment's: the fork test compares that fingerprint for these, the exact one for all others.
 
@@ -16522,16 +16553,16 @@ offer_unit_to_checker
     the order of work, the units the worker had before, or the number of threads. Where it
     does not, the checker is wrong, and the hash does not hide it.
 
-    *The road is a seed of the hash.* An edited unit can change its road between two builds,
-    and so can every unit when the choice of the checker changes, which the recorded identity
-    of the compiler does not have. The old fingerprint is then compared with the new one, and
-    has to differ. Today's road keeps its hash without a seed. The version of the store
-    stays: the identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`),
-    so a build by another compiler starts clean.
+    *The road is not in the hash.* Equal content has an equal fingerprint on both roads, so
+    a unit that changes its road between two builds rebuilds no reader but those above. The
+    recorded identity of the compiler does not say `old` or `new` either. It does say `both`,
+    which has to compile every unit to compare it. The version of the store stays: the
+    identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`), so a build
+    by another compiler starts clean.
 
     Tests, step E: the two forms of `f` give two digests, one variable and two give two; a
     unit checked first in a worker and again after 100 others gives one; a row on a cycle
-    ends, in steps linear in its nodes; one interface has different digests on the two roads.
+    ends, in steps linear in its nodes.
 
 **What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
 Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and may be a real node: it says nothing.
@@ -16546,7 +16577,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the units of the build's plan (`plan_gentype`): the annotated ones and those they reach |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the annotated units of the build's plan (`plan_gentype`), and of those they reach for the written declarations (177) |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.
@@ -16558,6 +16589,11 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 165. **The units asked.** `loaded_units` decides what an incremental build
     rebuilds. The units the checker resolved (`Scopes::units`, in order) are loaded in the
     environment of `finish` as well, and nothing else is.
+    The checker resolves a type when a declaration it uses names it, where today's loads its
+    unit only to expand it, so the list can be longer: for `external f: int => Up.O.s<'a>` with
+    `constraint 'a = Third.t` it has `Third`. The build's record is the same. It has the items
+    read, closed over what their declarations name, and takes a loaded unit whole only when no
+    item of it is read. The fork's tests compare those units.
     `unit_reads`, which every `rescript` build collects, needs no old type: it is a set of
     paths in other units, those of values, members and constructors in `Rows` and those of
     the types that the types of the rows reach. The bridge makes it from the unit's
@@ -16633,6 +16669,15 @@ source map. The output is today's.
     tables that lives from unit to unit (`thread_store::current`); a context has it while it lives, and one made
     meanwhile gets an empty store. The bridge's own context lived until the tree was built, so every unit opened
     `Pervasives` and `Stdlib` from nothing. `check_unit` drops it before it calls `read`; a test counts the stores.
+
+177. **GenType reads the declarations of a unit that is only reached as they are written.** An
+    annotated unit takes the old road; of one without an annotation GenType reads the type declarations alone
+    (`main::register_type_declarations`), and `rows::tree` gives them (`TreeReader::Declarations`). Fields,
+    constructors and attributes come from the publication and the parse tree. The names of the parameters and
+    the manifest are built from the syntax (`rows/written.rs`), the path of a constructor from the row of its annotation node, where
+    `Annot::find_type` left the type index (`CoreTypeRow::type_index`): no second lookup, so a name that an
+    open or a later declaration has too is the one it was there. 1 step a node, only when GenType asks; the
+    lowering keeps a placeholder. A form without a tree (`forms::written`) has kept the unit on the old road before.
 
 **Order of building.** A: the fork, units with types and externals and interfaces
 first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
@@ -16819,8 +16864,8 @@ need no node are taken out of `enter_ident`; the others exist.
 | `Value` | the lookup and uses of `enter_ident`, `use_scheme`, skeleton, `unify` with the instance on the left | the skeleton applies it and it is no arrow of that many parameters after `expand_head`; an external whose primitive reads its syntax, or with an optional parameter |
 | `Type` | `Annot::find_type`; with a variable, one unification | it has parameters: a plan names no such type |
 | `Label`, read or updated | `Walker::label`, `plain_label`, two unifications | |
-| `Label`, built | `Scopes::find`, the owner of the first candidate | that record is private. That the labels are all of one record, in order, is the plan's: it writes those of the declaration before it, with one variable for the record |
-| `Label` of an inline record | `Walker::label` with the type of the record | |
+| `Label`, built | `Scopes::find`, the owner of the first candidate | it is not the label at the field's position of the one record; that record is private; a label is left over. The plan writes the labels of its declaration, and the derive plans no group whose declarations share a name, so this is a second guard |
+| `Label` of an inline record | `Walker::label` with the type of the record | it is not at the field's position; a label is left over |
 | `Constructor` | `Scopes::find` for a plain name, `Walker::constructor` for a path; `construct_types` | not of the owner stated; another arity; a result of its own; private where it is built |
 | `Literal` | `pattern::literal`, one unification | |
 | `Equal` | two skeletons, one unification | |
@@ -16831,11 +16876,6 @@ need no node are taken out of `enter_ident`; the others exist.
 
      - *A parameter of a `Type` is constrained.* Every `Type` is written with arity 0, which is still asked (and is a
        debug assertion), so there is no parameter.
-     - *A label belongs to another record than the one before it.* The labels of a record share one variable for the
-       record (`record.rs`, `variant.rs`), so the unification with it fails.
-     - *A label is not at the field's position, or one is left over.* The plan writes one obligation for each label of
-       the declaration, in its order, and the item follows that declaration directly: no other record of these labels
-       can come between, and a recursive group has no plan. The names then give the positions.
      - *The function left after the applied arguments has not one parameter more* (a debug assertion). The obligation
        of that value has asked for its number of parameters.
 

@@ -653,12 +653,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             },
             Primitive::PjsObjectCreate(specs) => self.compile_js_object_create(cx, specs, &mut values),
             Primitive::PjsFnMethod => {
-                let value = self.first_value(&mut values);
+                let mut value = self.first_value(&mut values);
                 for unused in values.by_ref() {
                     self.js.release(&mut self.arena, unused);
                 }
-                if let Some(header) = self.js.function_of(&self.arena, B::of(&value)) {
-                    self.arena.vars.funcs[header.index()].flags |= crate::bir::FuncHeader::METHOD;
+                if self.js.function_of(&self.arena, B::of(&value)).is_some() {
+                    self.js.make_method(&mut self.arena, &mut value);
                 }
                 value
             }

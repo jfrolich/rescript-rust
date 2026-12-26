@@ -106,6 +106,7 @@ fi
 ./compile/32-identity-of-a-failed-build.sh &&
 ./compile/15-no-new-files.sh &&
 ./compile/16-snapshots-unchanged.sh &&
+./compile/33-warning-place-in-another-file.sh &&
 
 # GenType tests
 ./gentype/01-gentype-project-root.sh &&

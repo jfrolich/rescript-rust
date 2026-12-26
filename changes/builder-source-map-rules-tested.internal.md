@@ -1,0 +1,1 @@
+- Rust compiler: test that every rule of the new JavaScript builder's source maps, and every check of their comparison, is needed.

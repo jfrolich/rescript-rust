@@ -113,9 +113,16 @@ fn structures_aliases_and_opens() {
                 false,
             ),
             ("let default = 1\nlet \\\"$$default\" = 2", true),
+            // Of a unit that has no module.
+            ("let delete = 1\nlet \\\"$$delete\" = 2", false),
+            ("let \\\"a-b\" = 1\nlet \\\"a$b\" = 2", false),
+            ("let \\\"a-b\" = 1\nlet \\\"a-b\" = 2", true),
+            ("let (\\\"a-b\", y) = (1, 2)\nlet \\\"a$b\" = y", false),
             // An exception and a value of one name, in a unit without a module.
             ("exception E\nlet \\\"E\" = 1", false),
             ("let \\\"E\" = 1\nexception E", false),
+            ("exception F\nexception E = F\nlet \\\"E\" = 1", false),
+            ("exception E\nlet e = 1", true),
             // Aliases.
             ("module N = Dep\nlet x: int = N.v", true),
             (
