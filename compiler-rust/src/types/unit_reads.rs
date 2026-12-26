@@ -181,7 +181,9 @@ impl<'a> TastIterator<'a> for Collector<'a> {
         for (extra, _, _) in self.ta.exp_extra(e).iter() {
             match extra {
                 ExpExtra::Texp_open(_, path, _, _) => self.opened(path),
-                ExpExtra::Texp_constraint(_) | ExpExtra::Texp_coerce { .. } | ExpExtra::Texp_newtype(_) => {}
+                ExpExtra::Texp_constraint(_)
+                | ExpExtra::Texp_coerce { .. }
+                | ExpExtra::Texp_newtype(_) => {}
             }
         }
         match &e.exp_desc {
@@ -252,14 +254,15 @@ impl<'a> TastIterator<'a> for Collector<'a> {
             ModuleTypeDesc::Tmty_with(_, constraints) => {
                 for (_, _, constraint) in constraints {
                     match constraint {
-                        WithConstraint::Twith_module(path, _) | WithConstraint::Twith_modsubst(path, _) => {
-                            self.path(path, Kind::Module)
-                        }
+                        WithConstraint::Twith_module(path, _)
+                        | WithConstraint::Twith_modsubst(path, _) => self.path(path, Kind::Module),
                         WithConstraint::Twith_type(_) | WithConstraint::Twith_typesubst(_) => {}
                     }
                 }
             }
-            ModuleTypeDesc::Tmty_signature(_) | ModuleTypeDesc::Tmty_functor(..) | ModuleTypeDesc::Tmty_typeof(_) => {}
+            ModuleTypeDesc::Tmty_signature(_)
+            | ModuleTypeDesc::Tmty_functor(..)
+            | ModuleTypeDesc::Tmty_typeof(_) => {}
         }
         ti::walk_module_type(self, m);
     }

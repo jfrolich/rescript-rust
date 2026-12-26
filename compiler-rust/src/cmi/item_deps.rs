@@ -196,7 +196,13 @@ pub fn read_of_path(
     let Some(root) = flatten_names(*path, &mut segs) else {
         // A dotted path under a functor application.
         for head in path.heads() {
-            read_of_path(&Path::pident(*head), Kind::Module, ModuleUse::Taken, own_unit, out);
+            read_of_path(
+                &Path::pident(*head),
+                Kind::Module,
+                ModuleUse::Taken,
+                own_unit,
+                out,
+            );
         }
         return;
     };
@@ -209,7 +215,12 @@ pub fn read_of_path(
         });
     } else if let Some(unit) = own_unit {
         segs.insert(0, root.name_atom());
-        out.push(UnitRead { unit, segs, kind, module_use });
+        out.push(UnitRead {
+            unit,
+            segs,
+            kind,
+            module_use,
+        });
     }
 }
 
@@ -548,7 +559,9 @@ pub fn item_declaration_hashes<G: super::graph_hash::TypeGraph>(
 }
 
 fn sort_refs(refs: &mut Vec<UnitRead>) {
-    refs.sort_by(|a, b| (a.unit, &a.segs, a.kind, a.module_use).cmp(&(b.unit, &b.segs, b.kind, b.module_use)));
+    refs.sort_by(|a, b| {
+        (a.unit, &a.segs, a.kind, a.module_use).cmp(&(b.unit, &b.segs, b.kind, b.module_use))
+    });
     refs.dedup();
 }
 
@@ -585,7 +598,13 @@ fn signature_refs_graph<G: super::graph_hash::TypeGraph>(unit: Name, graph: &G, 
             && let ModuleType::MtyAlias(_, target) = &md.md_type
         {
             let mut targets = Vec::new();
-            read_of_path(target, Kind::Module, ModuleUse::Taken, Some(unit), &mut targets);
+            read_of_path(
+                target,
+                Kind::Module,
+                ModuleUse::Taken,
+                Some(unit),
+                &mut targets,
+            );
             aliases.entry(key).or_default().extend(targets);
         } else {
             walker.item(item);
@@ -761,7 +780,10 @@ mod tests {
     }
 
     fn opened(unit: &str, segs: &[&str]) -> UnitRead {
-        UnitRead { module_use: ModuleUse::Opened, ..read(unit, segs, Kind::Module) }
+        UnitRead {
+            module_use: ModuleUse::Opened,
+            ..read(unit, segs, Kind::Module)
+        }
     }
 
     fn unit(
@@ -873,20 +895,40 @@ mod tests {
             SignatureItem::SigModule(Ident::create_local(name), declaration, RecStatus::TrecNot)
         };
         let low = Path::pident(Ident::create_persistent("Low"));
-        let alias = module("K", ModuleType::MtyAlias(AliasPresence::MtaPresent, Arc::new(low)));
+        let alias = module(
+            "K",
+            ModuleType::MtyAlias(AliasPresence::MtaPresent, Arc::new(low)),
+        );
         let sub = module("Sub", ModuleType::MtySignature(Arc::new(vec![alias])));
         let published = publish(vec![sub], &ctx);
 
         let mut source = Units::default();
-        source.units.insert(Name::new("Unit"), published.summary().refs.clone());
+        source
+            .units
+            .insert(Name::new("Unit"), published.summary().refs.clone());
         source.units.insert(
             Name::new("Low"),
-            unit(&[(Kind::Module, "Z", vec![])], &[("Z", read("Deep", &["M"], Kind::Module))]),
+            unit(
+                &[(Kind::Module, "Z", vec![])],
+                &[("Z", read("Deep", &["M"], Kind::Module))],
+            ),
         );
-        source.units.insert(Name::new("Deep"), unit(&[(Kind::Module, "M", vec![])], &[]));
+        source
+            .units
+            .insert(Name::new("Deep"), unit(&[(Kind::Module, "M", vec![])], &[]));
         assert_eq!(
-            resolved(vec![read("Unit", &["Sub", "K", "Z", "two"], Kind::Value)], &source),
-            ["Deep.@", "Deep.m:M", "Low.*", "Low.@", "Unit.@", "Unit.m:Sub"]
+            resolved(
+                vec![read("Unit", &["Sub", "K", "Z", "two"], Kind::Value)],
+                &source
+            ),
+            [
+                "Deep.@",
+                "Deep.m:M",
+                "Low.*",
+                "Low.@",
+                "Unit.@",
+                "Unit.m:Sub"
+            ]
         );
     }
 
@@ -1105,15 +1147,35 @@ mod tests {
         let module = |name| (Kind::Module, name, vec![]);
         let mut source = Units::default();
         for (name, items, aliases) in [
-            ("Low", vec![module("M"), module("R"), (Kind::Value, "v", vec![])], vec![("R", read("Deep", &["D"], Kind::Module))]),
+            (
+                "Low",
+                vec![module("M"), module("R"), (Kind::Value, "v", vec![])],
+                vec![("R", read("Deep", &["D"], Kind::Module))],
+            ),
             ("Deep", vec![module("D")], vec![]),
-            ("Mid", vec![module("K"), module("J")], vec![("K", read("Low", &["M"], Kind::Module)), ("J", read("Low", &[], Kind::Module))]),
-            ("Top", vec![module("Q")], vec![("Q", read("Mid", &[], Kind::Module))]),
+            (
+                "Mid",
+                vec![module("K"), module("J")],
+                vec![
+                    ("K", read("Low", &["M"], Kind::Module)),
+                    ("J", read("Low", &[], Kind::Module)),
+                ],
+            ),
+            (
+                "Top",
+                vec![module("Q")],
+                vec![("Q", read("Mid", &[], Kind::Module))],
+            ),
         ] {
             source.units.insert(Name::new(name), unit(&items, &aliases));
         }
-        let everything = ["Deep.@", "Deep.m:D", "Low.*", "Low.@", "Low.m:M", "Mid.*", "Mid.@"];
-        assert_eq!(resolved(vec![read("Mid", &[], Kind::Module)], &source), everything);
+        let everything = [
+            "Deep.@", "Deep.m:D", "Low.*", "Low.@", "Low.m:M", "Mid.*", "Mid.@",
+        ];
+        assert_eq!(
+            resolved(vec![read("Mid", &[], Kind::Module)], &source),
+            everything
+        );
         // Through one more unit, and through a path that ends in an alias.
         assert_eq!(
             resolved(vec![read("Top", &["Q"], Kind::Module)], &source),
@@ -1121,9 +1183,18 @@ mod tests {
         );
         // An open reads the items of the module it names and no more, also
         // where an alias leads to it. A use beside it is not made smaller.
-        assert_eq!(resolved(vec![opened("Mid", &[])], &source), ["Mid.*", "Mid.@"]);
-        assert_eq!(resolved(vec![opened("Top", &["Q"])], &source), ["Mid.*", "Mid.@", "Top.@", "Top.m:Q"]);
-        for reads in [[opened("Mid", &[]), read("Mid", &[], Kind::Module)], [read("Mid", &[], Kind::Module), opened("Mid", &[])]] {
+        assert_eq!(
+            resolved(vec![opened("Mid", &[])], &source),
+            ["Mid.*", "Mid.@"]
+        );
+        assert_eq!(
+            resolved(vec![opened("Top", &["Q"])], &source),
+            ["Mid.*", "Mid.@", "Top.@", "Top.m:Q"]
+        );
+        for reads in [
+            [opened("Mid", &[]), read("Mid", &[], Kind::Module)],
+            [read("Mid", &[], Kind::Module), opened("Mid", &[])],
+        ] {
             assert_eq!(resolved(reads.to_vec(), &source), everything);
         }
     }
@@ -1135,12 +1206,21 @@ mod tests {
         for (name, target) in [("A", "B"), ("B", "A")] {
             source.units.insert(
                 Name::new(name),
-                unit(&[(Kind::Module, "K", vec![])], &[("K", read(target, &["K"], Kind::Module))]),
+                unit(
+                    &[(Kind::Module, "K", vec![])],
+                    &[("K", read(target, &["K"], Kind::Module))],
+                ),
             );
         }
-        for start in [read("A", &[], Kind::Module), read("A", &["K", "x"], Kind::Value)] {
+        for start in [
+            read("A", &[], Kind::Module),
+            read("A", &["K", "x"], Kind::Value),
+        ] {
             let all = resolved(vec![start], &source);
-            assert!(all.contains(&"A.m:K".to_string()) && all.contains(&"B.m:K".to_string()), "{all:?}");
+            assert!(
+                all.contains(&"A.m:K".to_string()) && all.contains(&"B.m:K".to_string()),
+                "{all:?}"
+            );
         }
     }
 }
