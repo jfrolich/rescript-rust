@@ -518,13 +518,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let value = self.js.var(&mut self.arena, target);
             return Probed::Out(self.output(parts.start, Some(value), Finished::False));
         }
-        // `S.if_` takes the branch of a constant test before it looks at the
-        // declaration (compiler/core/js_stmt_make.ml:255).
-        let merged = if matches!(cont, Cont::Declare(..)) && self.is_constant_test(&test) {
-            Err((test, yes, no))
-        } else {
-            self.merge_assignments(test, target, yes, no)
-        };
+        let merged = self.merge_assignments(test, target, yes, no);
         match (cont, merged) {
             // R2, C:5049 compile_declared_if_block.
             (Cont::Declare(kind, _), Ok(value)) => {
@@ -556,7 +550,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// Rows R2 and R3 before their result: the swap of C:6741
     /// normalize_if_assignment_merge_order, then the conditional expression
     /// when each run is the one statement `target = x` (the runs are
-    /// consumed), else the operands after the swap. O(1) on trimmed runs.
+    /// consumed), else the operands after the swap. A constant test merges
+    /// nothing: `S.if_` takes its branch as it is, with the location of the
+    /// statement, before it looks at the declaration
+    /// (compiler/core/js_stmt_make.ml:255). O(1) on trimmed runs.
     pub(super) fn merge_assignments(
         &mut self,
         mut test: B::E,
@@ -564,6 +561,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         mut yes: Span,
         mut no: Span,
     ) -> Result<B::E, (B::E, Span, Span)> {
+        if self.is_constant_test(&test) {
+            return Err((test, yes, no));
+        }
         if self.statements.first(no).is_some() {
             test = match self.positive(test) {
                 Ok(value) => {

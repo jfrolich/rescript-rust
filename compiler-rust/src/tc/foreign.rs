@@ -53,7 +53,8 @@ use crate::fast_hash::AHashMap;
 use bases::Bases;
 
 /// A module as a path through an alias spells it: 16 bytes. A chain through
-/// `parent`, from which the path can be printed.
+/// `parent`, from which the path can be printed; the modules of this unit
+/// around a first alias of its own are not in it (CHECKER_REWRITE 10.18, F4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Spelling {

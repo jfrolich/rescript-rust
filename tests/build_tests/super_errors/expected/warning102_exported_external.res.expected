@@ -1,0 +1,47 @@
+
+  [1;33mWarning number 102[0m
+  [36m/.../fixtures/warning102_exported_external.res[0m:[2m37:3-48[0m
+
+  35 [2m│[0m module Applied = Functor({
+  36 [2m│[0m   type t = array<int>
+  [1;33m37[0m [2m│[0m   [1;33mexternal compare: ('a, 'a) => int = "%compare"[0m
+  38 [2m│[0m })
+  39 [2m│[0m 
+
+  Polymorphic comparison introduced (maybe unsafe)
+
+
+  [1;33mWarning number 102[0m
+  [36m/.../fixtures/warning102_exported_external.res[0m:[2m23:3-47[0m
+
+  21 [2m│[0m   let less: ('a, 'a) => bool
+  22 [2m│[0m } = {
+  [1;33m23[0m [2m│[0m   [1;33mexternal less: ('a, 'a) => bool = "%lessthan"[0m
+  24 [2m│[0m }
+  25 [2m│[0m 
+
+  Polymorphic comparison introduced (maybe unsafe)
+
+
+  [1;33mWarning number 102[0m
+  [36m/.../fixtures/warning102_exported_external.res[0m:[2m9:3-46[0m
+
+   7 [2m│[0m } = {
+   8 [2m│[0m   external equal: ('a, 'a) => bool = "%equal"
+   [1;33m9[0m [2m│[0m   [1;33mexternal order: ('a, 'a) => int = "%compare"[0m
+  10 [2m│[0m }
+  11 [2m│[0m 
+
+  Polymorphic comparison introduced (maybe unsafe)
+
+
+  [1;33mWarning number 102[0m
+  [36m/.../fixtures/warning102_exported_external.res[0m:[2m8:3-45[0m
+
+   6 [2m│[0m   let order: ('a, 'a) => int
+   7 [2m│[0m } = {
+   [1;33m8[0m [2m│[0m   [1;33mexternal equal: ('a, 'a) => bool = "%equal"[0m
+   9 [2m│[0m   external order: ('a, 'a) => int = "%compare"
+  10 [2m│[0m }
+
+  Polymorphic comparison introduced (maybe unsafe)

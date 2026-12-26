@@ -211,6 +211,44 @@ pub struct Binders {
     /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`],
     /// [`LOCAL_VALUE`], [`HIDDEN`], [`RECURSIVE`].
     pub used: Vec<u8>,
+    /// The unit has bound a [`JsField::Other`], in an expression too.
+    pub js_others: bool,
+}
+
+/// What a binder of a structure is in the JavaScript of the structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsField {
+    /// Nothing.
+    No,
+    /// A value: a later one of the same name takes its place.
+    Value,
+    /// Something else, which can have the name of a value as it is written:
+    /// `exception E` and `let \"E" = 1`.
+    Other,
+}
+
+impl BinderKind {
+    /// `check_js_names` (compiler/ml/typemod.ml:656-664). A new kind says here whether
+    /// it has a name in JavaScript, and [`Binders::push`] then has the names of its unit
+    /// compared. O(1).
+    #[inline]
+    pub const fn js_field(self) -> JsField {
+        match self {
+            BinderKind::Let
+            | BinderKind::Variable
+            | BinderKind::Alias
+            | BinderKind::RelativeExternal => JsField::Value,
+            BinderKind::Module | BinderKind::ModuleAlias | BinderKind::Extension => JsField::Other,
+            BinderKind::External
+            | BinderKind::Type
+            | BinderKind::Constructor
+            | BinderKind::ExtensionName
+            | BinderKind::Index
+            | BinderKind::Label
+            | BinderKind::FunctorParameter
+            | BinderKind::ModuleType => JsField::No,
+        }
+    }
 }
 
 impl Binders {
@@ -228,6 +266,7 @@ impl Binders {
         self.previous.push(NONE);
         self.kind.push(kind);
         self.used.push(0);
+        self.js_others |= matches!(kind.js_field(), JsField::Other);
         Binder(binder)
     }
 
@@ -925,6 +964,8 @@ impl Scopes {
     /// per worker, with scope 0 current.
     pub fn freeze(&mut self) {
         debug_assert_eq!(self.entered.len(), 1, "freeze outside scope 0");
+        // The predefined exceptions are no items of a unit.
+        self.binders.js_others = false;
         self.frozen = Frozen {
             binders: self.binders.len(),
             scopes: self.scopes.len() as u32,
@@ -969,6 +1010,7 @@ impl Scopes {
             open.flags &= !OPEN_USED;
         }
         self.binders.truncate(frozen.binders);
+        self.binders.js_others = false;
         self.scopes.truncate(frozen.scopes as usize);
         self.layers.truncate(frozen.layers as usize);
         self.opens.truncate(frozen.opens as usize);

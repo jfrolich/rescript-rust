@@ -51,6 +51,9 @@ pub struct NameTable {
     pub(crate) spans: Vec<(u32, u32)>,
     /// The names by content. Hashes come from `hasher`, with fixed seeds.
     pub(crate) table: hashbrown::HashTable<u32>,
+    /// By name: whether it is more than ASCII letters, digits and `_`, so that
+    /// JavaScript could have it under another name ([`NameTable::is_plain`]).
+    odd: Vec<bool>,
 }
 
 impl NameTable {
@@ -76,15 +79,24 @@ impl NameTable {
             .expect("name bytes beyond 4 GiB");
         self.bytes.push_str(text);
         self.spans.push(span);
+        let plain = |&byte: &u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        self.odd.push(!wanted.iter().all(plain));
         let Self {
             bytes,
             spans,
             table,
+            ..
         } = self;
         table.insert_unique(hash, name, |&name| {
             self::hash(span_text(bytes, spans[name as usize]).as_bytes())
         });
         Name(name)
+    }
+
+    /// Whether `name` is letters, digits and `_` only. No two such names are one in
+    /// JavaScript (`Ext_ident.convert`: a reserved word gets `$$`). One load.
+    pub fn is_plain(&self, name: Name) -> bool {
+        !self.odd[name.0 as usize]
     }
 
     /// One hash of `text` and one probe; nothing is written. `None` means no
