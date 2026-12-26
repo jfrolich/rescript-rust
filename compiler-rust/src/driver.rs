@@ -10397,7 +10397,7 @@ struct AttemptOutput {
     checked: Option<std::sync::Arc<crate::tc::segment::Segment>>,
     /// To the unit's interface, for a unit with one that is compiled from what the new
     /// checker made of it: that checker has compared the two.
-    coercion: Option<crate::types::typedtree::ModuleCoercion>,
+    coercion: Option<Box<crate::types::typedtree::ModuleCoercion>>,
     #[cfg(feature = "test-hooks")]
     force_unexplained_failure: bool,
 }
@@ -10546,7 +10546,7 @@ where
     let filename = unit.filename;
     let mut reports = AttemptOutput::new(unit.mode);
     reports.checked = Some(std::sync::Arc::new(segment));
-    reports.coercion = coercion;
+    reports.coercion = coercion.map(Box::new);
     let output = {
         let type_ctx = made.get().expect("the context of the tree");
         let output = finish(type_ctx, tctx, Ok((typed, env)), syntax, &mut reports);
@@ -11165,7 +11165,7 @@ fn compile_until_js(
             load_interface_unit(units, filename, &name, type_ctx);
         }
         // A unit with a warning is today's checker's.
-        interface_inclusion = Some(CompunitInclusion { coercion, warnings: Vec::new() });
+        interface_inclusion = Some(CompunitInclusion { coercion: *coercion, warnings: Vec::new() });
     } else if has_interface {
         match check_compunit_inclusion_for_errors(
             &mut tctx,
@@ -12381,7 +12381,7 @@ mod tests {
     #[test]
     fn two_mode_attempts_keep_only_the_final_check() {
         assert_eq!(std::mem::size_of::<super::CheckAttempt>(), 2);
-        assert_eq!(std::mem::size_of::<super::AttemptOutput>(), 6 * std::mem::size_of::<usize>());
+        assert_eq!(std::mem::size_of::<super::AttemptOutput>(), 7 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<super::CheckUnit<'_>>(), 10 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<super::UnitSyntax<'_, super::Structure>>(), 3 * std::mem::size_of::<usize>());
         for (source, attempts) in [("let x = 1", 1), ("let x: bool = 1", 2)] {
