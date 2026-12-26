@@ -726,15 +726,32 @@ fn what_leaves_a_scope_through_an_alias_is_not_accepted() {
         assert_eq!(new(&mut side, text), declined, "{text}");
         assert!(today(&library, text), "{text}");
     }
-    for program in [
-        "let f = () => {module M = {type t = A}\nmodule L = M\nL.A}",
-        "let f = () => {module M = {type t = A\ntype p = (t, t)}\nmodule L = M\nlet x: L.p = (L.A, L.A)\nx}",
-        "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x: N.t = N.X}\nlet () = M.r.contents = S(M.x)",
-        "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x = N.X}\nlet () = M.r.contents = S(M.x)",
-        "module M = {module A = {type t = X\ntype p = (t, t)}\nmodule N = A\nlet r = ref(N)\nlet x: N.p = (N.X, N.X)}\nlet () = M.r.contents = S(M.x)",
+    // A constructor is not asked for its alias, and the scope of its type refuses it.
+    let aliased = Stop::Declined(Declined::AliasedLocalType);
+    for (program, reason) in [
+        (
+            "let f = () => {module M = {type t = A}\nmodule L = M\nL.A}",
+            Stop::Error,
+        ),
+        (
+            "let f = () => {module M = {type t = A\ntype p = (t, t)}\nmodule L = M\nlet x: L.p = (L.A, L.A)\nx}",
+            aliased,
+        ),
+        (
+            "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x: N.t = N.X}\nlet () = M.r.contents = S(M.x)",
+            aliased,
+        ),
+        (
+            "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x = N.X}\nlet () = M.r.contents = S(M.x)",
+            Stop::Error,
+        ),
+        (
+            "module M = {module A = {type t = X\ntype p = (t, t)}\nmodule N = A\nlet r = ref(N)\nlet x: N.p = (N.X, N.X)}\nlet () = M.r.contents = S(M.x)",
+            aliased,
+        ),
     ] {
         let text = format!("{CELL}{program}");
-        assert!(new(&mut side, &text).is_err(), "{program}");
+        assert_eq!(new(&mut side, &text), Err(reason), "{program}");
         assert!(!today(&library, &text), "{program}");
     }
 }

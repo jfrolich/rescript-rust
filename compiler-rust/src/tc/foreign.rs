@@ -1008,7 +1008,7 @@ impl ForeignTypes {
         origin: Origin,
         path: u32,
     ) -> Result<u32, Declined> {
-        let route = self.instances.signature(origin.instance);
+        let route = self.instances.signature_in(origin.instance, origin.unit);
         let found = scopes
             .published_type(origin.unit, path, route, &mut self.walk, source)
             .map_err(|error| declined(error.kind))?;

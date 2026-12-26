@@ -14047,12 +14047,12 @@ an alias.
 | Question | Table | Key | Cost |
 |---|---|---|---|
 | the row of a declaration | `slots` | `bases[unit] + declaration` | two loads |
-| the row of a spelled type | `spelled` | (spelling, declaration) | one probe |
-| the spelling after one more module | `spelled` | (spelling, module row); at the root the unit and row, or the binder | one probe a component, from the first alias on |
+| the row of a type through an alias | `Instances::given` | (instance, declaration) | one probe |
+| the instance after one more module | `Instances::found` | (instance, module row); at the root the unit and row, or the binder | one probe a component, from the first alias on, and one more the first time |
 
-`spelled` is a hash map of pairs of integers, because no dense index of such
+`given` and `found` are hash maps of pairs of integers, because no dense index of such
 pairs exists. No name is compared, no expansion asks it, and a path without
-an alias never does. All three are emptied by the lists of what was entered,
+an alias never does. All are emptied by the lists of what was entered,
 so a reset is O(types entered). `slots` gets an entry for each declaration
 of a unit the first time a WORKER names one of its types; a unit whose types
 nobody names costs nothing.
@@ -17099,7 +17099,7 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     #[repr(C)] pub struct Prototype { unit: u32, signature: u32, outer: u32 }               // 12; outer: the prototype it stands in
     #[repr(C)] pub struct Instance { prototype: u32, outer: u32, module: u32, how: How }    // 16; outer: the instance of Prototype::outer
     pub enum How { New, Same, Read }                                                        // what a type without an entry becomes: 292
-    /// What a type of a prototype is in an instance: by (instance, type index), in one hash map, as `ForeignTypes::spelled`.
+    /// What a type of a prototype is in an instance: by (instance, type index), in the hash map `Instances::given`; modules and schemes are in a second, `found`.
     pub enum Given { Type(u32), Inline(u32) }                                               // 8; Inline: its manifest takes its place (296)
     impl Instances {
         pub fn type_of(&mut self, at: u32, prototype_type: u32) -> Result<u32, Declined>;    // the one rule for a name in a copied type
@@ -17115,8 +17115,8 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - *Measured* (instructions a line, the same line without an alias taken off): a value through an alias costs 61 at a use, 68 before; at its FIRST use in the unit 438, 384 before.
       For the tuning pass of the core: where the 54 come from is not known. A guess: `given` and `found` each have a list of keys, emptied at the end of the unit, where one list was enough.
 291. **Two sources of nodes, one rule.** A type of a prototype of this unit is copied from the graph, one of another unit is translated from its segment by `ForeignTypes::fill`, which has the context already
-    (`named_in`). Both ask `type_of` which row a name gets. `Spelling` becomes `Instance` with `How::Same`, `spelled` and its key go to `instance.rs`: an alias is then one more instance, for this unit as for another, and
-    `AliasedLocalType` is gone: `N.pair` for `module M = {type t; type pair = (t, t)}` is `(N.t, N.t)`.
+    (`named_in`). Both ask `type_of` which row a name gets. `Spelling` became `Instance` with `How::Same`, and `spelled` and its key went to `instance.rs` (part 1, for aliases of another unit). Part 2 does it for this unit, and
+    `AliasedLocalType` then goes: `N.pair` for `module M = {type t; type pair = (t, t)}` is `(N.t, N.t)`.
     *A type of this unit under an instance*, as part 2 builds it. Keys are (instance, type index); an instance has one signature, so they do not meet those of another unit's declarations.
     - *Which types move.* `Decls::owner` says by type index in which table a type is declared, and a table knows its module's binder and the table that one is in. The path of a type or module named in an item of `M` moves to `N` from the first component on that is declared
       directly in `M`: `t` to `N.t`, `I.t` to `N.I.t`, and `K.t` for an alias `K` inside `M` to `N.K.t`. A path with no such component stays: what an item of `M.I` says of `M.o` is still `M.o` below `N.I`. The same rule as `named_in`'s route.

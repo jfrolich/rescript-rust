@@ -131,8 +131,9 @@ impl Instances {
     }
 
     /// The instance of a module on a path, `outer` that of the module before it:
-    /// `outer` itself ([`NONE`]) while no module on the way was an alias. 1 step
-    /// and one probe from the first alias on, nothing before it.
+    /// `outer` itself ([`NONE`]) while no module on the way was an alias. From the
+    /// first alias on 1 step and one probe, and a second probe the first time a module
+    /// is used; nothing before it.
     pub fn enter(&mut self, outer: u32, step: ModuleStep) -> u32 {
         if outer == NONE && !step.alias {
             return NONE;
@@ -183,6 +184,17 @@ impl Instances {
         let prototype = row.map_or(NONE, |row| row.prototype);
         let prototype = self.prototypes.get(prototype as usize);
         prototype.map_or(NONE, |prototype| prototype.signature)
+    }
+
+    /// O(1): [`Instances::signature`] when it is a `signatures` row of `unit`, else
+    /// [`NONE`]: that of a module of this unit is a `TableId`.
+    pub fn signature_in(&self, instance: u32, unit: u32) -> u32 {
+        let row = self.instances.get(instance as usize);
+        let prototype = row.and_then(|row| self.prototypes.get(row.prototype as usize));
+        match prototype {
+            Some(prototype) if unit != NONE && prototype.unit == unit => prototype.signature,
+            _ => NONE,
+        }
     }
 
     /// O(1), one probe: the scheme [`Instances::set_scheme`] kept, or [`NONE`].
