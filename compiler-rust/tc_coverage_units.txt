@@ -699,6 +699,8 @@ tests/tests Checked tests/tests/src/lib_js_test.res
 tests/tests Checked tests/tests/src/limits_test.res
 tests/tests InlineRecord tests/tests/src/local_exception_rebind_cases.res
 tests/tests Checked tests/tests/src/local_exception_test.res
+tests/tests ModuleType tests/tests/src/local_module_type_alias.res
+tests/tests Module tests/tests/src/local_module_type_alias_test.res
 tests/tests Checked tests/tests/src/loop_control_test.res
 tests/tests Checked tests/tests/src/loop_head_function_indentation_test.res
 tests/tests Checked tests/tests/src/loop_regression_test.res
@@ -730,6 +732,8 @@ tests/tests Module tests/tests/src/module_lookup_order_items.res
 tests/tests Checked tests/tests/src/module_lookup_order_target.res
 tests/tests AbstractModule tests/tests/src/module_lookup_order_test.res
 tests/tests ModuleType tests/tests/src/module_missing_conversion.res
+tests/tests Checked tests/tests/src/module_named_as_its_file.res
+tests/tests Checked tests/tests/src/module_named_as_its_file_test.res
 tests/tests ModuleType tests/tests/src/module_parameter_test.res
 tests/tests ModuleType tests/tests/src/module_shared_signature.res
 tests/tests Checked tests/tests/src/module_sibling_alias.res
@@ -744,6 +748,9 @@ tests/tests ModuleType tests/tests/src/module_type_of_constrained.res
 tests/tests Checked tests/tests/src/module_type_of_constrained_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_nested_test.res
 tests/tests Checked tests/tests/src/module_type_of_nested_types.res
+tests/tests Checked tests/tests/src/module_type_of_numbering.res
+tests/tests ModuleType tests/tests/src/module_type_of_numbering_copy.res
+tests/tests Module tests/tests/src/module_type_of_numbering_test.res
 tests/tests Checked tests/tests/src/more_poly_variant_test.res
 tests/tests Compiled tests/tests/src/more_uncurry.res
 tests/tests Checked tests/tests/src/move_ref_assignment.res
