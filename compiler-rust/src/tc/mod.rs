@@ -80,8 +80,9 @@ pub enum Declined {
     /// unit: its spelling needs the manifest of a declaration that is still a
     /// graph here. (R6d, which builds the modules of a unit)
     AliasedLocalType,
-    /// `type c<'a> = 'a constraint 'a = [#b]` in a module of this unit: outside the
-    /// module its variant is named `M.c`, inside it has no name. (R6d)
+    /// `type c<'a> = 'a constraint 'a = [#b]` or `type tag<'a> = [#b]` in a module of
+    /// this unit (`foreign::named_variant`): outside the module its variant is named
+    /// `M.c`, inside it has no name. (R6d)
     NamedVariant,
     /// The manifest of a type of another unit names a type that is not there.
     MissingType,

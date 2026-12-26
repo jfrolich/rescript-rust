@@ -60,9 +60,12 @@ struct LetThrough {
 
 /// Whether two texts of values are the same but for the type `t2` of [`LIBRARY`] read
 /// through its `module M2 = M1`: OCaml names it by the alias (`M2.t2`), as the new checker
-/// does, and today's by the module (`Dep.M1.t2`). To be removed when today's does too.
+/// does, and today's by the module (`Dep.M1.t2`). The new name is `Dep.M2.t2`, or starts
+/// with a module the program binds once, at its top and as an alias: one bound further in
+/// has ended, and its name would be a fault. Nor is a name let through in a program with
+/// a cell, which can be older than the alias. To be removed when today's names it so too.
 /// O(the texts).
-fn todays_name_of_an_alias(old: &Verdict, new: &Verdict) -> bool {
+fn todays_name_of_an_alias(program: &str, old: &Verdict, new: &Verdict) -> bool {
     let (Verdict::Accepted(old), Verdict::Accepted(new)) = (old, new) else {
         return false;
     };
@@ -80,12 +83,57 @@ fn todays_name_of_an_alias(old: &Verdict, new: &Verdict) -> bool {
         }
         kept
     };
+    let alias_at_the_top = |name: &str| {
+        let bound = format!("module {name} = ");
+        let mut places = program.match_indices(&bound).map(|(at, _)| at);
+        let (Some(at), None) = (places.next(), places.next()) else {
+            return false;
+        };
+        let before = &program[..at];
+        before.matches('{').count() == before.matches('}').count()
+            && !program[at + bound.len()..].starts_with('{')
+            && !program.contains("ref(")
+    };
+    let allowed = |name: &str| {
+        name == "Dep.M2.t2"
+            || name == "M2.t2" && alias_at_the_top("M2")
+            || name
+                .strip_suffix(".M2.t2")
+                .is_some_and(|first| !first.contains('.') && alias_at_the_top(first))
+    };
     let (olds, news) = (words(old), words(new));
     without(old) == without(new)
         && olds.len() == news.len()
-        && olds.iter().zip(news).all(|(&old, new)| {
-            old == new || old == "Dep.M1.t2" && (new == "M2.t2" || new.ends_with(".M2.t2"))
-        })
+        && olds
+            .iter()
+            .zip(news)
+            .all(|(&old, new)| old == new || old == "Dep.M1.t2" && allowed(new))
+}
+
+#[test]
+fn only_the_name_of_an_alias_that_is_there_is_let_through() {
+    let value = |name: &str| Verdict::Accepted(format!("value v: &0({name})"));
+    for (program, name, allowed) in [
+        ("let v = Dep.M2.v2", "Dep.M2.t2", true),
+        ("module M2 = Dep.M2\nlet v = M2.v2", "M2.t2", true),
+        ("module L = Dep\nlet v = L.M2.v2", "L.M2.t2", true),
+        ("let v = {module L = Dep\nL.M2.v2}", "L.M2.t2", false),
+        ("let v = {module M2 = Dep.M2\nM2.v2}", "M2.t2", false),
+        (
+            "module L = Dep\nlet v = {module L = Dep\nL.M2.v2}",
+            "L.M2.t2",
+            false,
+        ),
+        ("module M2 = {type t2 = D}\nlet v = M2.D", "M2.t2", false),
+        ("module L = Dep\nlet v = L.M1.v2", "L.M1.t2", false),
+        ("let v = ref(N)\nmodule L = Dep", "L.M2.t2", false),
+        ("let v = Dep.v0", "Dep.t0", false),
+    ] {
+        let found = todays_name_of_an_alias(program, &value("Dep.M1.t2"), &value(name));
+        assert_eq!(found, allowed, "{program}: {name}");
+    }
+    let (old, new) = (value("Dep.M1.t2, int"), value("Dep.M2.t2, string"));
+    assert!(!todays_name_of_an_alias("", &old, &new));
 }
 
 /// What differs between the checkers in a unit both accept: the types of the values,
@@ -98,7 +146,7 @@ fn difference(
 ) -> Option<String> {
     let old = old_values_in(&library.registry, &[], text);
     let new = new_values(side, text, Ways::default());
-    if todays_name_of_an_alias(&old, &new) && old != new {
+    if old != new && todays_name_of_an_alias(text, &old, &new) {
         let_through.names += 1;
     } else if old != new {
         return Some(format!("{text}\n  today {old:?}\n  new   {new:?}"));
@@ -115,9 +163,18 @@ fn difference(
 }
 
 /// Generated units ([`generate`]), `TC_SEEDS` from `TC_FIRST_SEED` on, or those of the file `TC_TEXT`, which `////`
-/// separates: the verdict, and [`difference`] where both accept.
+/// separates: the verdict, and [`difference`] where both accept. Today's checker recurses
+/// with the depth of a unit: a debug build of it needs more than a test's stack for some.
 #[test]
 fn generated_units_of_modules_agree() {
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    let run = thread.spawn(compare_generated_units).unwrap().join();
+    if let Err(panic) = run {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn compare_generated_units() {
     let texts: Vec<String> = match std::env::var("TC_TEXT") {
         Ok(file) => {
             let file = std::fs::read_to_string(file).expect("the file of TC_TEXT");
@@ -1099,6 +1156,41 @@ fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
         );
         assert_eq!(new(&mut side, program), Ok(()), "{program}");
     }
+}
+
+/// The name of a variant holds the arguments its type drops, so `type tag<'a> = [#T(int)]`
+/// of another unit leaves a weak variable (`iter_row`, compiler/ml/btype.ml:229-241), and
+/// at the top of the unit itself, where it has no name, it does not. Each run with OCaml;
+/// today's checker accepts `tag`, `two` and `wrap` too. Wrong bodies: only a variant that is a
+/// parameter; no look at a parameter with a constraint; a name at the top of the unit.
+#[test]
+fn a_variant_that_drops_a_parameter_keeps_its_argument() {
+    const DROPS: &str = "type tag<'a> = [#T(int)]\ntype two<'a, 'b> = [#T('b)]\ntype wrap<'a> = tag<'a>\ntype pair<'a> = [#T('b)] constraint 'a = ('b, 'c)\ntype part<'a> = [#T(int)] constraint 'a = array<'b>\ntype used<'a> = [#T('a)]\nlet rec any = () => any()\nlet tag = (): array<tag<'a>> => any()\nlet two = (): array<two<'a, int>> => any()\nlet wrap = (): array<wrap<'a>> => any()\nlet pair = (): array<pair<(int, 'c)>> => any()\nlet part = (): array<part<array<'c>>> => any()\nlet used = (): array<used<'a>> => any()";
+    let library = Library::new(&[("Dep", DROPS)]);
+    let mut side = library.worker();
+    for name in ["tag", "two", "wrap", "pair", "part", "used"] {
+        for path in ["Dep", "L"] {
+            let program = format!("module L = Dep\nlet v = {path}.{name}()");
+            assert_eq!(new(&mut side, &program), Err(Stop::Error), "{program}");
+        }
+        // The one that keeps its argument is refused here too.
+        let own = match name {
+            "used" => Err(Stop::Error),
+            _ => Ok(()),
+        };
+        let program = format!("{DROPS}\nlet v = {name}()");
+        assert_eq!(new(&mut side, &program), own, "{program}");
+    }
+    let program = format!("module M = {{{DROPS}}}\nlet v = M.tag()");
+    let declined = Err(Stop::Declined(Declined::NamedVariant));
+    assert_eq!(new(&mut side, &program), declined);
+    // Nothing is dropped: no reason to decline.
+    let program = "module M = {type t = [#a | #b]\ntype u<'a> = [#T('a)]}\nlet a: M.t = #a\nlet b: M.u<int> = #T(1)";
+    assert_eq!(new(&mut side, program), Ok(()));
+    assert_eq!(
+        difference(&library, &mut side, program, &mut LetThrough::default()),
+        None
+    );
 }
 
 /// An open is used with the first name of a path only: what it hides of a later one it

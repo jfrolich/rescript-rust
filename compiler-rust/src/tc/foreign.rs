@@ -37,7 +37,9 @@ use super::decl::{
     MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
     MEMBER_WARNS, MemberRow, capture_manifest, own_type, shape_of_params,
 };
-use super::expand::{ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVATE, TypeInfo};
+use super::expand::{
+    ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS, PRIVATE, TypeInfo,
+};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::instance::{Given, Instances};
 use super::name_table::Name;
@@ -983,10 +985,10 @@ impl ForeignTypes {
             instance: row.instance,
         };
         self.drain(c, scopes, source, origin, template)?;
+        if let Some(variant) = named_variant(c, row.type_index, &self.params, body) {
+            name_variant(c, variant, row.type_index, &self.params);
+        }
         if !plain {
-            if let Some(variant) = parameter_variant(c, &self.params, body) {
-                name_variant(c, variant, row.type_index, &self.params);
-            }
             declared.add(row.type_index, &self.params);
             if let (_, Some(bits)) = shape_of_params(c, &self.params) {
                 c.types.set_constrained(row.type_index, bits);
@@ -1391,26 +1393,43 @@ fn has_reason(segment: &Segment, attributes: super::segment::Range) -> bool {
     )
 }
 
-/// The parameter an abbreviation stands for when it is a static variant, as in
-/// `type c<'a> = 'a constraint 'a = [#b]`; `body` may be `NONE`. Of the variants
-/// `Datarepr.set_row_name` names (compiler/ml/datarepr.ml:299-309) this is the one whose
-/// name shows: an argument unified with the parameter takes it. 1 step a parameter up to
-/// it and 1 a tag.
-pub(super) fn parameter_variant(c: &mut Checker, params: &[Ty], body: Ty) -> Option<Ty> {
-    if body.0 == NONE {
+/// The variant the type `type_index` stands for, when `Datarepr.set_row_name` names it
+/// (compiler/ml/datarepr.ml:299-309: a static one) and the name can be told. It can when
+///
+/// - the variant is a parameter (`type c<'a> = 'a constraint 'a = [#b]`): an argument
+///   unified with it takes the name;
+/// - the variant drops a parameter (`type tag<'a> = [#T(int)]`), or one is no variable, of
+///   which it can drop a part: the arguments of a name are children of the variant
+///   (`iter_row`, compiler/ml/btype.ml:229-241), so an expansion keeps a weak variable.
+///
+/// Any other prints as the abbreviation and holds its arguments itself. `body` may be
+/// `NONE`. The type has its variances. 1 step a parameter and 1 a tag.
+pub(super) fn named_variant(
+    c: &mut Checker,
+    type_index: u32,
+    params: &[Ty],
+    body: Ty,
+) -> Option<Ty> {
+    if body.0 == NONE || params.is_empty() {
         return None;
     }
     let body = c.g.repr(body);
-    let found = params.iter().any(|&param| {
+    let node = c.g.nodes[body.0 as usize];
+    if node.head & EXTENDED == 0 {
+        return None;
+    }
+    let variances = c.types.variances[type_index as usize] as usize;
+    let told = params.iter().enumerate().any(|(at, &param)| {
         #[cfg(test)]
         super::steps::tick();
-        c.g.repr(param) == body
+        let param = c.g.repr(param);
+        c.g.nodes[param.0 as usize].tag() != VAR
+            || c.types.occurs[variances + at] & (MAY_POS | MAY_NEG) == 0
     });
-    if !found {
+    if !told {
         return None;
     }
     let mut open = false;
-    let node = c.g.nodes[body.0 as usize];
     let (closed, _) = c.read_row(node, |_, field| {
         open |= matches!(field.kind, RowFieldKind::Either { .. });
     })?;
@@ -1419,7 +1438,7 @@ pub(super) fn parameter_variant(c: &mut Checker, params: &[Ty], body: Ty) -> Opt
 
 /// `Datarepr.set_row_name` of a declaration a module has as a component
 /// (compiler/ml/env.ml:1670): `variant`, a static one just translated, is named
-/// `type_index<params>`. The variant is one of `params`, so it is below itself. 1 step a
+/// `type_index<params>`. When it is one of `params` it is below itself. 1 step a
 /// parameter; the slots of the node are copied, as the arguments stand after them.
 fn name_variant(c: &mut Checker, variant: Ty, type_index: u32, params: &[Ty]) {
     let node = c.g.nodes[variant.0 as usize];

@@ -12014,7 +12014,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
-| `NamedVariant` | `type c<'a> = 'a constraint 'a = [#b]` in a module of this unit: outside it the variant is named `M.c`, inside it has no name (`Datarepr.set_row_name`, env.ml:1670). One of another unit has the name from its translation | R6d |
+| `NamedVariant` | `type c<'a> = 'a constraint 'a = [#b]`, or `type tag<'a> = [#b]`, which drops a parameter, in a module of this unit: outside it the variant is named `M.c`, inside it has no name (`Datarepr.set_row_name`, env.ml:1670). One of another unit has the name from its translation | R6d |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
@@ -15992,7 +15992,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
 113. **The path of `module N = M`** is looked up like any (`lookup_module`), so it uses and deprecates `M`; `N` is a `ModuleAlias` binder and
     nothing of `M` is read, but a missing unit or member is an error at the alias. Every module of the path is marked. `N` and `M` name the same
     declarations: `let f = (a: N.t): M.t => a` is accepted; `t` is printed `N.t`. A type of THIS unit through an alias gets an
-    `expand::ALIAS` row under its `Spelling`, as one of another unit has, when it has no manifest or its manifest names no type of the aliased module. Any other keeps
+    `expand::ALIAS` row under its `Instance` (10.28), as one of another unit has, when it has no manifest or its manifest names no type of the aliased module. Any other keeps
     `AliasedLocalType` (R6d step 1 builds it). Corrected: that is every VALUE and every written type through an alias of a module of this unit, `N.x` with `x: int` too; constructors and labels through it too, since OCaml names their type by the alias (`f: M3.t` for `let f = M3.A`) and ours by the module. It was meant to cover only `module M = {type t; type u = t}`, `N.u`. An alias of an alias is followed by `Scopes::module_shape`.
     A type spelled through an alias is as young as the first alias of the path (`Path.binding_time`, compiler/ml/ctype.ml:562-569): `{module L = Dep; L.A}` has type `Dep.t`, and
     `let r = ref(None); module L = Dep; r := Some(L.A)` makes `r` a `ref<option<Dep.t>>`, but `let v = L.A` stays `L.t`. So its row gets a scope where a type declared at the place of the alias would (119, 120):
