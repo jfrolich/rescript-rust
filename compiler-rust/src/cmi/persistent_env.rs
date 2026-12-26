@@ -1868,6 +1868,14 @@ impl PersistentEnv {
         self.jsx_module = jsx_module;
     }
 
+    /// The configured JSX module (`Error_message_utils.configured_jsx_module`).
+    pub fn jsx_module(&self) -> &str {
+        match self.jsx_module.as_deref() {
+            None | Some("react") => "React",
+            Some(name) => name,
+        }
+    }
+
     /// Set the default JSX version from CLI flags.
     pub fn set_jsx_version(&mut self, jsx_version: Option<i32>) {
         self.jsx_version = jsx_version;
@@ -2647,7 +2655,7 @@ impl PersistentEnv {
                 mty_type: crate::types::decl::ModuleType::MtySignature(std::sync::Arc::new(
                     decl_signature,
                 )),
-                mty_env: crate::types::typedtree::EnvRef(0),
+                mty_env: crate::types::typedtree::EnvRef::NONE,
                 mty_loc: crate::parse_arena::LocIdx(0),
                 mty_attributes: crate::parser::ast::Attributes::new(),
             };

@@ -124,7 +124,7 @@ impl<'a> Walker<'a> {
         read_deprecation(arena, scopes, binder, &value.pval_attributes)?;
         bind_declaration(arena, scopes, binder);
         if self.in_unit() {
-            self.w.exports.push(binder);
+            self.export(binder);
             self.w.item_ends.push(self.w.exports.len() as u32);
         }
         self.set_environment();

@@ -21,6 +21,10 @@ pub enum Declined {
     /// The value of a polymorphic field that would be typed again too often
     /// (`walk::record::Repeats`).
     RepeatedField,
+    /// An expression or a pattern stands in two places of the unit, which a
+    /// rewrite of the frontend can make: there is one row a node.
+    /// (`walk::rows::Rows::shared_node`)
+    SharedNode,
     /// JSX, and a component. (R5b-3)
     Jsx,
     /// `(e :> t)`. (R6b)

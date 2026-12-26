@@ -90,7 +90,7 @@ impl Tree for (Structure, Env) {
                         let item = StructureItem {
                             str_desc: StructureItemDesc::Tstr_primitive(external),
                             str_loc: item.loc,
-                            str_env: EnvRef(0),
+                            str_env: EnvRef::NONE,
                         };
                         let include =
                             include_external_as_value(check, &env, item, vec![inner], value);
@@ -106,13 +106,13 @@ impl Tree for (Structure, Env) {
                     ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
                 },
                 str_loc: item.loc,
-                str_env: EnvRef(0),
+                str_env: EnvRef::NONE,
             });
         }
         let structure = Structure {
             str_items: check.typed.push_structure_items(typed),
             str_type: signature,
-            str_final_env: EnvRef(0),
+            str_final_env: EnvRef::NONE,
         };
         (structure, env)
     }
@@ -143,7 +143,7 @@ impl Tree for TypedSignature {
                         unreachable!("an interface has no expression and no `include`")
                     }
                 },
-                sig_env: EnvRef(0),
+                sig_env: EnvRef::NONE,
                 sig_loc: item.loc,
             });
         }
@@ -247,7 +247,7 @@ pub(crate) fn tree<T: Tree>(
     let (mut ends, mut arities) = (held.w.item_ends.iter(), held.w.arities.iter());
     // The values of the items before, in `WalkState::exports`.
     let mut bound = 0;
-    // The externals, by binder, and their place in `signature`.
+    // The externals, by binder, with their place in `signature` and in the source.
     let mut externals = Vec::new();
     for at in 0..unit.items.len() {
         #[cfg(test)]
@@ -300,7 +300,7 @@ pub(crate) fn tree<T: Tree>(
                     builder.declare(binder, value);
                 }
                 if arity.is_some() {
-                    externals.push((binder, signature.len()));
+                    externals.push((binder, signature.len(), loc));
                 }
                 let included = matches!(unit.items, Items::Implementation(_))
                     && binders.kind[at] == BinderKind::RelativeExternal;
@@ -374,6 +374,7 @@ pub(crate) fn tree<T: Tree>(
     let coercion = unit.has_interface.then(|| {
         coercion(
             ctx,
+            unit.arena,
             &mut builder.types,
             held.includes,
             &signature,
@@ -387,15 +388,17 @@ pub(crate) fn tree<T: Tree>(
 
 /// The coercion of the unit to its interface from what the inclusion found (decision
 /// 264), as `compunit` of today's checker gives it. `signature` is the unit's own, and
-/// `externals` its externals by binder with their place in it. The unit has no module of
+/// `externals` its externals by binder with their place in it and in the source, which
+/// the publication may have left out. The unit has no module of
 /// its own ([`missing`]), so no name of one is given its place. 1 step a runtime item of
 /// the interface, and the type of an external it shows as a value.
 fn coercion(
     ctx: &TypeContext,
+    arena: &ParseArena,
     types: &mut Types<'_>,
     includes: &Includes,
     signature: &[SignatureItem],
-    externals: &[(Binder, usize)],
+    externals: &[(Binder, usize, LocIdx)],
     env: &Env,
 ) -> ModuleCoercion {
     if includes.identity {
@@ -412,7 +415,7 @@ fn coercion(
             How::AsIs => (row.position as usize, ModuleCoercion::Tcoerce_none),
             How::External(wanted) => {
                 let at = externals.binary_search_by_key(&row.have, |external| external.0);
-                let (_, at) = externals[at.expect("an external of the unit")];
+                let (_, at, loc) = externals[at.expect("an external of the unit")];
                 let SignatureItem::SigValue(_, declared) = &signature[at] else {
                     unreachable!("an external is a value")
                 };
@@ -424,7 +427,7 @@ fn coercion(
                     pc_desc: (**primitive).clone(),
                     pc_type: types.convert(wanted),
                     pc_env: ctx.store_typed_env(env),
-                    pc_loc: declared.val_loc,
+                    pc_loc: ctx.intern_ast_loc(arena, loc),
                     pc_id: id,
                 };
                 (0, ModuleCoercion::Tcoerce_primitive(primitive))
@@ -501,7 +504,7 @@ fn core_type(arena: &mut TypedArena, ty: TypeExprRef) -> TCoreTypeIdx {
     arena.push_core_type(TypedCoreType {
         ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
         ctyp_type: ty,
-        ctyp_env: EnvRef(0),
+        ctyp_env: EnvRef::NONE,
         ctyp_loc: LocIdx(0),
         ctyp_attributes: ast::Attributes::EMPTY,
     })

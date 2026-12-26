@@ -25,7 +25,7 @@ use super::relate::Coercion;
 use super::scope::{Binder, TableId};
 use super::template::Template;
 use super::unify::GADT_MEMBER;
-use super::unit::{Group, Items, changes_warnings};
+use super::unit::{Group, Item, Items, changes_warnings};
 use super::{Declined, Stop};
 use crate::binary_ast::ppx::PpxWarning;
 use crate::intern::StrIdx;
@@ -473,6 +473,11 @@ pub struct WalkState {
     /// The unit has something no publication is built for: a module, or a type
     /// spelled through one.
     pub unpublished: bool,
+    /// The unit exports a value whose name is not [`NameTable::is_plain`], which can be
+    /// that of another in JavaScript.
+    ///
+    /// [`NameTable::is_plain`]: super::name_table::NameTable::is_plain
+    pub odd_names: bool,
     /// The values the items of the unit itself bound, in order.
     pub exports: Vec<Binder>,
     /// The bindings of items that are `@deprecated`, in order.
@@ -568,6 +573,7 @@ impl WalkState {
             fixed_rows,
             leaving: _,
             unpublished,
+            odd_names,
             // `Checker::subtype` empties it.
             coercion: _,
             exports,
@@ -611,6 +617,7 @@ impl WalkState {
         extensions.clear();
         fixed_rows.clear();
         *unpublished = false;
+        *odd_names = false;
         exports.clear();
         deprecated.clear();
         arities.clear();
@@ -641,6 +648,8 @@ pub struct Walker<'a> {
     pub w: &'a mut WalkState,
     /// The items of the unit.
     pub unit: Items<'a>,
+    /// The item of the innermost structure that is being checked.
+    pub item: Item<'a>,
 }
 
 impl<'a> Walker<'a> {
@@ -784,7 +793,7 @@ impl<'a> Walker<'a> {
     #[inline]
     pub fn done(&mut self, node: ExprIdx, typed: Typed, resolved: u32) -> Flow {
         let scope = self.annot.scopes.current;
-        self.w.rows.set_expr(
+        let before = self.w.rows.set_expr(
             node,
             ExprRow {
                 ty: typed.ty,
@@ -792,7 +801,15 @@ impl<'a> Walker<'a> {
                 resolved,
             },
         );
+        self.met_before(before);
         Flow::Done(typed)
+    }
+
+    /// A node was typed, `before` when it had a row: it stands in two places, unless
+    /// it is in a value that is typed again. O(1).
+    #[inline]
+    pub(super) fn met_before(&mut self, before: bool) {
+        self.w.rows.shared_node |= before && self.w.again_at == NONE;
     }
 
     /// Enter `node` (1 step): a leaf is typed, any other construct pushes its

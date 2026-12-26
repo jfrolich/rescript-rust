@@ -27,6 +27,7 @@ use crate::driver::{
     typecheck_interface_source_in_process,
 };
 use crate::js_ir::ModuleFormat;
+use crate::js_ir::source_map::SourceMapMode;
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
 use crate::types::thread_store::stores_made;
@@ -756,6 +757,9 @@ fn interfaced(
     let mut library = Library::new(&[("Far", "type f = F(int)\nlet far = F(1)")]);
     let options = |checker| CompilerOptions {
         output_module_format: Some(format),
+        // The JavaScript has its map in it, and no location comes from a publication.
+        source_map: SourceMapMode::Inline,
+        keep_locs: false,
         ..options(checker, &[], warnings)
     };
     let on = options(roads[0]);
@@ -918,6 +922,25 @@ fn an_implementation_and_its_interface_compile_as_todays() {
         }
     }
     none_differs(&wrong);
+}
+
+/// A warning of the lowering, at the external that the interface shows as a value: the unit
+/// has gone by the new road by then.
+#[test]
+fn a_warning_of_the_lowering_is_told_as_todays() {
+    use CheckerChoice::{New, Old};
+    let texts = [
+        "let one: int\nlet eq: ('a, 'a) => bool",
+        "let one = 1\n\nexternal eq: ('a, 'a) => bool = \"%equal\"",
+        "let y = Case.eq(1, 2)",
+    ];
+    let format = ModuleFormat::EsModule;
+    let (old, _) = interfaced([Old, Old], format, "+102", texts);
+    let (new, by_new) = interfaced([New, New], format, "+102", texts);
+    assert!(by_new);
+    assert_eq!(new, old);
+    let warnings = new.unwrap().warnings;
+    assert!(warnings.contains("Case.res:3:1"), "{warnings}");
 }
 
 /// What the interface hides and nothing uses is told once, by today's checker.
