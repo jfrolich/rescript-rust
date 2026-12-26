@@ -141,10 +141,13 @@ fn label_facts(labels: &[LabelDeclaration], arena: &ParseArena, facts: &mut Type
 }
 
 /// Whether two declarations of a group share a label or a constructor name:
-/// the body resolves both by name, so the last declaration would win.
+/// the body resolves both by name, so the first declaration that has it wins,
+/// whether it derives or not. What inference then says of the body no obligation
+/// asks for: the cases the other type has more (warning 8), or an optional label
+/// where the declaration has an `option`.
 /// Cost: O(n log n) for the n labels and constructors of the group, one
-/// buffer of n entries; called once per group that has two derived
-/// declarations.
+/// buffer of n entries; called once per group of two declarations or more
+/// that derives.
 pub(in crate::binary_ast) fn group_shares_names(group: &[TypeDeclaration], arena: &ParseArena) -> bool {
     // (name, is a constructor, declaration)
     let mut names: Vec<(&str, bool, usize)> = Vec::new();
@@ -962,6 +965,23 @@ mod tests {
             }
         }
         assert!(shared.is_empty(), "{}", shared.join("\n"));
+    }
+
+    /// Through the derive itself, which decides when a group is looked at.
+    #[test]
+    fn a_group_that_shares_a_name_has_no_plan() {
+        for (source, plans) in [
+            ("type a = {x: int, y: int} @spice.decode and b = {x: int}", 0),
+            ("type a = {x?: int} @spice.decode and b = {x: option<int>}", 0),
+            ("@spice type a = {x: int} and b = {x: int}", 0),
+            ("type a = A(int) | B @spice.encode and b = A(int)", 0),
+            ("type a = {x: int} and c = {z: int} @spice and b = {x: int}", 0),
+            ("type a = {y: int} @spice and b = {x: int}", 1),
+            ("type a = B @spice and b = A(int)", 1),
+            ("type a = {x: int} @spice type b = {x: int}", 1),
+        ] {
+            assert_eq!(expand(source).1.plans().item_count(), plans, "{source}");
+        }
     }
 
     #[test]
