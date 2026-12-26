@@ -1989,35 +1989,6 @@ fn aliased_module_path(
     at.filter(Path::has_persistent_head)
 }
 
-/// The unit `mty` stands for, by its own name or through aliases bound under an
-/// identifier: `List` for the last one of `module A = List`, `module B = A`.
-/// `find_module` ends at the unit from each of them (compiler/ml/env.ml:865-882).
-///
-/// The components of `mty` are asked for once it is bound, so its aliases end.
-///
-/// Cost: one lookup an alias of the chain.
-fn aliased_unit(mty: &ModuleType, env: &super::env::Env) -> Option<Ident> {
-    let mut target = match mty {
-        ModuleType::MtyIdent(path) => match path.view() {
-            PathView::Pident(id) if id.is_persistent() => return Some(*id),
-            _ => return None,
-        },
-        ModuleType::MtyAlias(_, target) => **target,
-        _ => return None,
-    };
-    loop {
-        match target.view() {
-            PathView::Pident(id) if id.is_persistent() => return Some(*id),
-            PathView::Pident(_) => {}
-            _ => return None,
-        }
-        target = match &env.lookup_module(&target).ok()?.md_type {
-            ModuleType::MtyAlias(_, next) => **next,
-            _ => return None,
-        };
-    }
-}
-
 fn build_local_module_components(
     stored: &StoredModuleComponents,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
@@ -2033,11 +2004,19 @@ fn build_local_module_components(
         .as_ref()
         .map(|parent| (parent.path(), parent.signature().as_slice()));
     let source_prefix = stored.source_prefix.get();
+    // The unit or the module of a unit that `scrape_alias` ends at. An alias of
+    // a unit shares the unit's signature however it is written: `Stdlib_List`,
+    // `List` (an alias in `Stdlib`), or an alias of either in this unit.
+    let aliased = match &md.md_type {
+        ModuleType::MtyIdent(path) => Some(*path),
+        _ => aliased_module_path(md, env, pers_env, ctx),
+    };
     if ctx.persistent_env_is_in_process()
-        && let Some(alias_id) = aliased_unit(&md.md_type, env)
+        && let Some(PathView::Pident(alias_id)) = aliased.map(Path::view)
+        && alias_id.is_persistent()
+        && let Some(pers) = pers_env.as_mut()
     {
         let ps = {
-            let pers = pers_env.as_mut()?;
             let ps = pers.find_pers_struct(alias_id.name(), ctx);
             // env.ml:872-875 forces `ps_sig = Subst.signature identity sign`
             // here, freshening the unit's bound identifiers. Reserve those
@@ -2176,8 +2155,10 @@ fn build_local_module_components(
                 _ => None,
             })?
         };
-    let raw_sig = match aliased_module_path(md, env, pers_env, ctx) {
-        Some(declared_at) if !declared_at.same(access_path) => {
+    let raw_sig = match aliased {
+        Some(declared_at)
+            if matches!(md.md_type, ModuleType::MtyAlias(..)) && !declared_at.same(access_path) =>
+        {
             let declared = ModuleType::MtySignature(Arc::new(raw_sig));
             match super::typemod::own_module_signature(ctx, env, pers_env, &declared_at, declared) {
                 ModuleType::MtySignature(own) => Arc::unwrap_or_clone(own),
