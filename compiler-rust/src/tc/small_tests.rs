@@ -286,6 +286,7 @@ fn warnings_in(side: &mut NewSide, text: &str) -> Vec<(u32, String)> {
     let number = |warning: &Warning| match warning.kind {
         WarningKind::DeprecatedMember => Some(3),
         WarningKind::NonreturningStatement => Some(21),
+        WarningKind::AmbiguousName => Some(41),
         WarningKind::FragileLiteral => Some(52),
         WarningKind::Unused => match scopes.binders.kind[warning.a as usize] {
             BinderKind::Index => Some(35),
@@ -601,7 +602,7 @@ fn the_errors_of_exceptions_have_ocamls_place() {
     }
 }
 
-/// Warnings 3 and 52 where OCaml raises them, then 38 of the exceptions that no
+/// Warnings 3, 41 and 52 where OCaml raises them, then 38 of the exceptions that no
 /// `exception` item of the unit declares. A rebinding builds the exception it names
 /// and is not told that it is deprecated.
 #[test]
@@ -618,6 +619,11 @@ fn exceptions_warn_where_ocaml_does() {
         (
             "exception E(int)\nexception F = E\nlet a = F(1)\nlet f = x => switch x { | F(i) => i | E(i) => i | _ => 0 }\nlet b = E(1)",
             &[][..],
+        ),
+        (
+            // One name of two types, which is ambiguous but for a rebinding.
+            "type t = E(int)\nexception E(int)\nexception F = E\nlet a = E(1)",
+            &[(41, "E")][..],
         ),
         (
             "let f = x => { exception E(int, string); switch x { | E(i, _) => i | _ => 0 } }\nlet a = f(Not_found)",
@@ -1959,7 +1965,10 @@ fn bindings_that_expand_the_same_abbreviations_are_linear() {
             for link in 1..depth {
                 text += &format!("type t{at}_{link}{formal} = t{at}_{}{formal}\n", link - 1);
             }
-            text += &format!("external p{at}: t{at}_{}{actual} = \"p\"\n", depth - 1);
+            text += &format!(
+                "external p{at}: t{at}_{}{actual} = \"#undefined\"\n",
+                depth - 1
+            );
         }
         let uses: String = (0..10).map(|at| format!("(p{at}: {}), ", end.1)).collect();
         for at in 0..n {
