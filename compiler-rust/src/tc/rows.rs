@@ -422,16 +422,32 @@ pub trait PackageDecls {
     fn subtype(&self, c: &mut Checker, left: Node, right: Node) -> bool;
 }
 
-/// One equation of pattern mode in force (`Env.add_local_constraint`,
-/// compiler/ml/ctype.ml:2093-2100): the type that got a manifest and the
-/// `TypeInfo` row it had before, so that cutting the log back puts the
-/// row back ([`Checker::cut_equations`]). 20 bytes; one per equation
-/// added and not yet cut. (R3h; CHECKER_REWRITE 8.9)
+/// One equation of pattern mode (`Env.add_local_constraint`,
+/// compiler/ml/ctype.ml:2093-2100): the type that gets a manifest and what an
+/// equation changes in its `TypeInfo` row, as it is on the side that is NOT in the
+/// table: before the equation while that is in force, else under it. Every other bit
+/// stays on the row, so that one written late holds in every arm. 16 bytes; one per
+/// equation of the unit that was not cut. (R3h, R6c; CHECKER_REWRITE 8.9, 10.29)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Equation {
     pub type_index: u32,
-    pub previous: super::expand::TypeInfo,
+    pub manifest: u32,
+    pub newtype: u32,
+    /// Of the bits [`ABBREV`] and [`NEWTYPE`].
+    pub flags: u32,
+}
+
+impl Equation {
+    /// What the row of `type_index` has of it. O(1).
+    pub fn of(type_index: u32, row: TypeInfo) -> Equation {
+        Equation {
+            type_index,
+            manifest: row.manifest,
+            newtype: row.newtype,
+            flags: u32::from(row.flags & (ABBREV | NEWTYPE)),
+        }
+    }
 }
 
 /// What two declarations answer when `mcomp` compares them
@@ -4757,8 +4773,7 @@ impl Checker {
     /// 4. a `Manifest` row `{ template: an empty template, params: the
     ///    length of `roots`, body }`, never instantiated: `subst` takes
     ///    the equation arm for a row with [`NEWTYPE`] and copies `body`;
-    /// 5. the entry `Equation { type_index: source, previous: the row }`
-    ///    goes on [`Checker::equations`]; then the row gets [`ABBREV`],
+    /// 5. [`Equation::of`] the row goes on [`Checker::equations`]; then the row gets [`ABBREV`],
     ///    [`NEWTYPE`], the manifest, and a NEW `Newtype` row `(level,
     ///    newtype_level)`: `level` is the first of
     ///    [`Checker::find_newtype_level`] of the source as it was
@@ -4769,12 +4784,13 @@ impl Checker {
     ///    change.
     ///
     /// Cost: the walk of step 1, the cleanup, the three passes of step 3
-    /// over `destination`, and 28 + 8 + 20 bytes of rows. (R3h;
+    /// over `destination`, and 28 + 8 + 16 bytes of rows. (R3h;
     /// CHECKER_REWRITE 8.9, decision 67)
     pub fn add_gadt_equation(&mut self, source: u32, destination: Ty) -> Result<(), Clash> {
         if !self.non_recursive_abbrev(source, destination)? {
             return Ok(());
         }
+        debug_assert!(self.arms.takes(), "an equation outside every open arm");
         self.cleanup_abbrev();
         let body = self.duplicate(destination);
         let previous = self.types.rows[source as usize];
@@ -4788,7 +4804,8 @@ impl Checker {
         let newtype = self.types.newtypes.len() as u32;
         let expansion_level = self.newtype_level;
         self.types.newtypes.push(Newtype { level, expansion_level });
-        self.equations.push(Equation { type_index: source, previous });
+        self.equations.push(Equation::of(source, previous));
+        self.arms.in_force += 1;
         // `Env.add_local_constraint` (compiler/ml/ctype.ml:2099). (R3s)
         self.gadt |= super::unify::GADT_LOCAL;
         let flags = previous.flags | ABBREV | NEWTYPE;
@@ -6295,7 +6312,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Holder>(), 8);
         assert_eq!(std::mem::size_of::<FieldRepr>(), 16);
         // One per equation in force (CHECKER_REWRITE 8.9, decision 67).
-        assert_eq!(std::mem::size_of::<Equation>(), 20);
+        assert_eq!(std::mem::size_of::<Equation>(), 16);
     }
 
     #[test]

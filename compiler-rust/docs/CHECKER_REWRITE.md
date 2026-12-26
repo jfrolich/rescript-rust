@@ -17364,12 +17364,14 @@ and a cheap `instance_level`.
 
     `go_to` swaps `other` with the table's row, equations in order going down and in reverse going up. Its cost is the equations and arms on the way, not those of the unit. A match with `n` arms moves at most
     four times between siblings, so 1,000 arms with one equation each cost about 8,000 swaps, 10,000 arms ten times that.
-    `equations` is a pool of the unit from now on. `CaseMark`, `case_mark`, `leave_case` and `cut_equations` go.
-355. **Memos.** Each arm with an equation has an environment number of its own, from `Scopes::last_environment`, and `go_to` calls `set_env`: a type means something else there, so what was memorized is dropped
-    (`check_abbrev_env`, ctype.ml:1163). A scope opened inside the arm numbers from there on as today.
+    `equations` is a pool of the unit from now on. *As built* (`arms.rs`): `Equation` is 16 bytes and keeps only what an equation changes, so a bit written late on a row holds in every arm. The unit has no row.
+    No arm is begun while one is open, since its equations are one run: a function has a child of the last parameter's arm for each parameter (365), and a match an arm of its own, without equations, that has its scope,
+    so that `go_to` puts scope and `LOCAL` back as well. `CaseMark`, `leave_case` and `cut_equations` stay for what is undone inside the open arm (367). "Is a local constraint in force" is a count (`Arms::in_force`), not the length of the pool.
+355. **Memos.** A type means something else in another arm, so what was memorized is dropped (`check_abbrev_env`, ctype.ml:1163). *As built:* `go_to` forgets the memos itself when an equation moved, as `cut_equations` does; an arm has no
+    environment number, `Arm::environment` is not there, and no caller can forget to set one. Each memo is dropped once, so this is paid by the expansions. A scope opened inside the arm has numbers as today.
 356. **Where the walk stands.** `go_to` is called only by `match_patterns`, `enter_case`, the leaving of a case, `leave_switch`, `parameter`, `possible` and the delayed list. `leave_switch` ends where it began: a debug assertion. An error
     ends the unit, and `Checker::reset` sets the arm to 0 after putting the table back.
-    A speculation keeps the arm it began in (`Speculation` gets one word); `restore` goes there first, then undoes the graph. Three can hold a match inside: a polymorphic field typed again (decision 85), `for..of`, and the attempts of `possible`.
+    A speculation keeps the arm it began in (its owner does, in 3b: the graph knows no arms); its undoing goes there first, then undoes the graph. Three can hold a match inside: a polymorphic field typed again (decision 85), `for..of`, and the attempts of `possible`.
 
 **Instance sets without a scan**
 
@@ -17496,7 +17498,7 @@ kept as a test oracle, on random links, additions, scopes and restores. (4) In c
 | Wrong | Caught by |
 |---|---|
 | `go_to` puts equations back in the order written | two equations on one type through a second newtype, then a sibling arm |
-| no new environment number for an arm | `y: a` expanded in arm 1, read in arm 2 |
+| the memos kept when an equation moves | `y: a` expanded in arm 1, read in arm 2 |
 | a restore that leaves the arm | a match in a polymorphic field typed again, then `y` after it |
 | a link that forgets entries | `if true {y} else {1}` with the type linked before the test: must be ambiguous |
 | a closed scope still counts | the same `int` node used after the match |

@@ -400,11 +400,14 @@ pub struct Checker {
     /// of the pattern being typed, or 0 outside
     /// [`Checker::unify_pattern`] (`None`; no node is at level 0). (R3h)
     pub newtype_level: u32,
-    /// The equations in force, oldest first (the local constraints of
-    /// `Env`, compiler/ml/ctype.ml:2093-2100). Empty for a unit that
+    /// The equations of every arm (the local constraints of `Env`,
+    /// compiler/ml/ctype.ml:2093-2100), a run each in the order made;
+    /// [`Checker::arms`] says which are in force. Empty for a unit that
     /// never typed a pattern with an equation; `equations.len()` is what
-    /// a caller keeps to cut back to ([`Checker::cut_equations`]). (R3h)
+    /// a caller keeps to cut the open arm back to
+    /// ([`Checker::cut_equations`]). (R3h, R6c)
     pub equations: Vec<super::rows::Equation>,
+    pub arms: super::arms::Arms,
     /// What `reify` and `mcomp` ask about declarations; `None` until a
     /// caller that has declarations sets it (R5a). (R3h)
     pub locals: Option<Box<dyn super::rows::LocalDecls>>,
@@ -531,6 +534,7 @@ impl Checker {
             packages: None,
             newtype_level: 0,
             equations: Vec::new(),
+            arms: super::arms::Arms::default(),
             locals: None,
             tries: Vec::new(),
             compatible: PairSet::default(),
@@ -617,6 +621,7 @@ impl Checker {
             packages,
             newtype_level,
             equations,
+            arms,
             locals,
             tries,
             compatible,
@@ -662,6 +667,7 @@ impl Checker {
         *packages = None;
         *newtype_level = 0;
         equations.clear();
+        arms.reset();
         *locals = None;
         tries.clear();
         compatible.keys.clear();
@@ -932,7 +938,7 @@ impl Checker {
             // 2258-2269; 8.9, decision 65): for two nullary constructors of
             // different types, one load; nothing for any other pair.
             if l.a != r.a
-                && !self.equations.is_empty()
+                && self.arms.in_force != 0
                 && let Some(result) = self.unify_newtypes([left, right], l, r)
             {
                 return result;
@@ -2414,9 +2420,9 @@ impl Checker {
     }
 
     /// Cut the equations back to the first `len` (a length of
-    /// [`Checker::equations`] the caller kept), last first: the
-    /// `TypeTable` row of each popped entry is its `previous` again;
-    /// then [`Checker::cleanup_abbrev`] when one was popped. What a
+    /// [`Checker::equations`] the caller kept while the current arm was
+    /// open), last first: the `TypeTable` row of each popped entry is what
+    /// it was; then [`Checker::cleanup_abbrev`] when one was popped. What a
     /// caller does where OCaml drops the environment of a case
     /// (`set_state`, compiler/ml/typecore.ml:1303-1305). The `Manifest`
     /// and `Newtype` rows an equation made are not reclaimed. O(entries
@@ -2427,10 +2433,9 @@ impl Checker {
             return;
         }
         while self.equations.len() > len {
-            #[cfg(test)]
-            super::steps::tick();
-            let equation = self.equations.pop().expect("an equation above the length");
-            self.types.rows[equation.type_index as usize] = equation.previous;
+            self.swap_equation(self.equations.len() - 1);
+            self.equations.pop();
+            self.arms.in_force -= 1;
         }
         self.cleanup_abbrev();
     }
@@ -2439,7 +2444,7 @@ impl Checker {
     /// constraints (compiler/ml/ctype.ml:2258-2269): `left` and `right`
     /// are distinct representatives, constructors WITHOUT arguments of
     /// two types, with descriptors `l` and `r`; the caller has seen that
-    /// [`Checker::equations`] is not empty (`Env.has_local_constraints`).
+    /// an equation is in force (`Env.has_local_constraints`).
     /// `None` when one of the two types is not a locally abstract type
     /// (`is_newtype`, ctype.ml:1862-1868: `flags & (NEWTYPE | DATATYPE |
     /// PRIVATE) == NEWTYPE`) or when the one to expand does not expand

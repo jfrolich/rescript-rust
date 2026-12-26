@@ -99,7 +99,7 @@ fn var(c: &mut Checker) -> Ty {
     let level = c.g.level;
     var_at(c, level)
 }
-fn constr(c: &mut Checker, ty: u32, args: &[Ty]) -> Ty {
+pub(super) fn constr(c: &mut Checker, ty: u32, args: &[Ty]) -> Ty {
     let level = c.g.level;
     constr_at(c, level, ty, args)
 }
@@ -4316,8 +4316,8 @@ use super::rows::{DeclMatch, LocalDecls};
 use super::unify::UnifyMode;
 
 /// `(type n0)` at level 1 and `(type n1)` at level 2: locally abstract.
-const N0: u32 = 14;
-const N1: u32 = 15;
+pub(super) const N0: u32 = 14;
+pub(super) const N1: u32 = 15;
 /// `type k<'a>` of another unit: abstract, not injective.
 const K: u32 = 16;
 /// `type d<'a> = D('a)` and `type e<'a> = E('a)` of another unit.
@@ -4364,7 +4364,7 @@ impl LocalDecls for Fresh {
 /// `n1` locally abstract types of the newtype levels 1 and 2, `k`, `d`,
 /// `e`, `t2`, `k2` and `wrap` types of another unit, and a supplier
 /// whose record of asked names is returned.
-fn pattern_checker(mode: Mode) -> (Checker, std::rc::Rc<std::cell::RefCell<Vec<u32>>>) {
+pub(super) fn pattern_checker(mode: Mode) -> (Checker, std::rc::Rc<std::cell::RefCell<Vec<u32>>>) {
     let mut c = checker(mode);
     for ty in [INT, STRING, UNIT] {
         c.types.set_local(ty);
@@ -4458,8 +4458,8 @@ fn an_equation_goes_to_the_locally_abstract_type_and_links_nothing() {
         assert_pattern_left(&c);
         assert_eq!(c.equations.len(), 1);
         assert_eq!(
-            (c.equations[0].type_index, c.equations[0].previous),
-            (N0, before)
+            c.equations[0],
+            super::rows::Equation::of(N0, before)
         );
         let row = c.types.rows[N0 as usize];
         assert_eq!(row.flags & (ABBREV | NEWTYPE), ABBREV | NEWTYPE);
