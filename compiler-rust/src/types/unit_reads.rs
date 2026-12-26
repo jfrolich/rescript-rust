@@ -9,7 +9,7 @@ use super::decl::{ConstructorDescription, ConstructorKind, LabelDescription};
 use super::tast_iterator::{self as ti, TastIterator};
 use super::type_expr::{SHARED_REF_BITS, SHARED_REF_TAG, STORE_REF_TAG, TypeDesc, TypeExprRef};
 use super::typedtree::*;
-use crate::cmi::item_deps::{Kind, ModuleUse, Segs, UnitRead, read_of_path};
+use crate::cmi::item_deps::{Kind, ModuleUse, UnitRead, read_of_path};
 use crate::name::Name;
 use crate::types::path::Path;
 
@@ -310,27 +310,14 @@ impl<'a> TastIterator<'a> for Collector<'a> {
     }
 }
 
-/// The modules `opens` names, each a unit or a path into one.
-/// Cost: one step per segment.
-fn opened(opens: &[String]) -> impl Iterator<Item = UnitRead> + '_ {
-    opens.iter().map(|path| {
-        let mut segs = path.split('.').map(Name::new);
-        UnitRead {
-            unit: segs.next().expect("a string splits into one part at least"),
-            segs: segs.collect::<Segs>(),
-            kind: Kind::Module,
-            module_use: ModuleUse::Opened,
-        }
-    })
-}
-
 /// The reads of an implementation; `opens` are the modules opened by the
-/// command line and by the file's own `@@config`.
+/// command line and by the file's own `@@config`, as the checker resolved them
+/// (`TypeCheckContext::command_line_opens`).
 pub fn structure_reads(
     ctx: &TypeContext,
     ta: &TypedArena,
     structure: &Structure,
-    opens: &[String],
+    opens: &[Path],
 ) -> Vec<UnitRead> {
     let mut collector = Collector {
         ctx,
@@ -338,10 +325,13 @@ pub fn structure_reads(
         seen: SeenTypes::default(),
         stack: Vec::new(),
         paths: ahash::AHashSet::new(),
-        out: opened(opens).collect(),
+        out: Vec::new(),
         #[cfg(test)]
         trace: Vec::new(),
     };
+    for path in opens {
+        collector.opened(path);
+    }
     collector.structure(structure);
     collector.out
 }
@@ -351,7 +341,7 @@ pub fn signature_reads(
     ctx: &TypeContext,
     ta: &TypedArena,
     signature: &TypedSignature,
-    opens: &[String],
+    opens: &[Path],
 ) -> Vec<UnitRead> {
     let mut collector = Collector {
         ctx,
@@ -359,10 +349,13 @@ pub fn signature_reads(
         seen: SeenTypes::default(),
         stack: Vec::new(),
         paths: ahash::AHashSet::new(),
-        out: opened(opens).collect(),
+        out: Vec::new(),
         #[cfg(test)]
         trace: Vec::new(),
     };
+    for path in opens {
+        collector.opened(path);
+    }
     collector.signature(signature);
     collector.out
 }
@@ -402,20 +395,6 @@ mod tests {
             .map(|(path, kind)| (path, format!("{kind:?}")))
             .collect();
         (paths, planned)
-    }
-
-    /// `-open Mid.K` opens a module of the unit `Mid`.
-    #[test]
-    fn an_opened_path_reads_the_unit_it_starts_at() {
-        let opens = ["Low", "Mid.K.N"].map(String::from);
-        let reads: Vec<UnitRead> = opened(&opens).collect();
-        let expected = [("Low", vec![]), ("Mid", vec!["K", "N"])].map(|(unit, segs)| UnitRead {
-            unit: Name::new(unit),
-            segs: segs.into_iter().map(Name::new).collect(),
-            kind: Kind::Module,
-            module_use: ModuleUse::Opened,
-        });
-        assert_eq!(reads, expected);
     }
 
     /// A discharged item reads the paths its general form reads.

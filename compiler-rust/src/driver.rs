@@ -8372,7 +8372,8 @@ pub fn initial_type_env(
         if compiling_module == Some(module_name.as_str()) {
             continue;
         }
-        crate::types::typemod::type_command_line_open(tctx, &mut env, module_name)?;
+        let opened = crate::types::typemod::type_command_line_open(tctx, &mut env, module_name)?;
+        tctx.command_line_opens.push(opened);
     }
     Ok(env)
 }
@@ -11274,7 +11275,7 @@ fn compile_until_js(
             type_ctx,
             &tctx.typed,
             &typed_structure,
-            &file_config.open_modules(options),
+            &tctx.command_line_opens,
         )
     } else {
         Vec::new()
@@ -12190,7 +12191,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             type_ctx,
             &tctx.typed,
             &typed_signature,
-            &file_config.open_modules(options),
+            &tctx.command_line_opens,
         )
     } else {
         Vec::new()

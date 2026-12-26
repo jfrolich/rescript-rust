@@ -57,6 +57,17 @@ try {
   const shadowed = await execBuild();
   assert.notEqual(shadowed.status, 0, "`ignore` is no function");
   assert.match(shadowed.stdout + shadowed.stderr, /OwnOpen\.res/);
+
+  // So does one in a module that a second open finds through the first.
+  await fs.writeFile(low, swapped);
+  await execBuildOrThrow();
+  await fs.writeFile(
+    low,
+    swapped.replace("module M = {", "module M = {\n  let ignore = 5"),
+  );
+  const nested = await execBuild();
+  assert.notEqual(nested.status, 0, "`ignore` is no function");
+  assert.match(nested.stdout + nested.stderr, /OwnOpens\.res/);
 } finally {
   await fs.writeFile(low, before);
   await fs.writeFile(coerced, coercedText);

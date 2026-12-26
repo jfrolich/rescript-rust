@@ -136,6 +136,44 @@ fn a_unit_of_two_verdicts_does_not_compile() {
     assert_eq!(build.compile("Case", "type t = int", false).1, None);
 }
 
+/// `-open Mid -open K` with `module K` in `Mid` opens `Mid.K`, also when there
+/// is a unit `K`: the reads name what was opened, not what was written.
+#[test]
+fn an_open_reads_the_module_it_resolved_to() {
+    use crate::cmi::item_deps::ModuleUse;
+    let mut build = Build::new();
+    build.options.checker = CheckerChoice::Old;
+    build.options.collect_unit_reads = true;
+    build.add("K", "let other = 1");
+    build.add("Mid", "module K = {let one = 1; module N = {let two = 2}}");
+    for (opens, expected) in [
+        (&["Mid", "K"][..], &["Mid", "Mid.K"][..]),
+        (&["Mid", "K", "N"], &["Mid", "Mid.K", "Mid.K.N"]),
+        (&["Mid", "K.N"], &["Mid", "Mid.K.N"]),
+        (&["K", "Mid.K"], &["K", "Mid.K"]),
+    ] {
+        build.open(opens);
+        let compiled = compile_source_in_process(
+            "let x = 1",
+            "User.res",
+            "User",
+            &build.options,
+            &build.registry,
+            false,
+            None,
+        )
+        .unwrap();
+        let read: Vec<String> = (compiled.unit_reads.iter())
+            .filter(|read| read.module_use == ModuleUse::Opened)
+            .map(|read| {
+                let path = std::iter::once(&read.unit).chain(read.segs.iter());
+                path.map(|name| name.as_str()).collect::<Vec<_>>().join(".")
+            })
+            .collect();
+        assert_eq!(read, expected, "{opens:?}");
+    }
+}
+
 /// A unit that cannot be converted is a fault, not a missing unit.
 #[test]
 fn a_unit_that_is_not_converted_fails_the_one_that_names_it() {
