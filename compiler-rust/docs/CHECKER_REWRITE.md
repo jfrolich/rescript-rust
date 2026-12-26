@@ -17040,6 +17040,36 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - *Two module types of one normal path are equal*; two others when each includes the other without a coercion: `S` and `S2` with the same items in the same order are one type.
     - `module(M)` needs an expected package (`Cannot_infer_signature`, `Not_a_packed_module`): `type_package`, typemod.ml:1768. `unpack(e)`: `e` first, then a new instance with the constraints as manifests; a constraint with a variable is `Incomplete_packed_module`.
       A type of it that leaves the `let module` is 120's error.
+    - *A package leaves a scope as a type does* (ctype.ml:609-614), which 119 and 120 did not say. A path bound above the level becomes the one it stands for (`normalize_package_path`, 571: a name for a name, and the
+      aliases of modules before it), and one that stands for itself is refused, in both passes of `update_level`. Without it the first program below gives a number typed as a string.
+      As decided:
+      1. A row a module type path, by `PackageRow::path`: {the row it stands for, or itself; its scope}. It is written when the module type is read, which is before a node names it, so the lowering asks no `Outside` and looks no name up.
+         The scope is that of the first module of the path (`Path.binding_time`; of an application the later of the two), or of the module type itself.
+      2. `lower_scoped_loop` gets the arm beside the one for a row's name: above its scope the node gets a copy of its `PackageRow` with the path it stands for, a logged write, and is looked at again; the same path is the clash at the node.
+         The write stays where OCaml's stays (decision 14): `module K = L`, `module(M: K.S)` is reported as `module(L.S)`.
+      3. `TypeTable::scoped` counts each such row with a scope. Otherwise `bind`, `binds_leaf` (a package without a constraint has no child), `binding_scan` and `lower` take the road that asks nothing, and the arm is never reached.
+         So `type_item`'s rule holds for a `module type` (`weak` or `scoped`), and `close_weak` gives the module types of a module their scope as it does its types.
+      4. The error is `escape_pair`'s, with the package in place of the constructor: "This instance of module(L.S) is ambiguous: it would escape the scope of its equation".
+      The rows of a variant lower with `Checker::lower` already, in all four places (2614, 2699, 2710, 2717).
+
+      | Put to OCaml; `S` is `{let v: a}`, `L` a module of the function | Accepted | Refused, at |
+      |---|---|---|
+      | over `module type S` of `L` itself | used inside `L`'s block only, also in a `ref` there | returned alone, in a tuple, record, `option`, `Ok(..)`, function, branch of an `if` or `switch`, callback's argument, partial application, nested block or function: the value |
+      | a variable from outside | | `r := Some(p)`, `b.c = p`, `[> #b(module(L.S))]` for a row from before `L`, the payload of an exception of `L`: the value |
+      | the package as a part | | `module(Box with type t = module(L.S))`; `L.t` for `type t = module(S)` in `L`, `S` of `L` (of the outside it leaves); `module(N: L.H)` for `H = {let s: module(S)}` |
+      | `L.S` is a name | `module type S = O.S`; `L = O`; a name for a name; `X.T` of a functor's parameter, which leaves as `module(X.T)` | `K = L` in the same block: as `module(L.S)` |
+      | `L.S` is its own | | `L: HS = O`; `include O`; `module type of M`; `L = F(A)` |
+      | a constraint names a type of `L` | `with type t = L.u`, `u = int`: leaves as `int` | `with type t = L.t` for a new `t` |
+      | a weak variable of the unit | `r` after `L` | `module type S` after `r`; `L.r := Some(module(M: L.S))`, `r` of `L` |
+      | expected `module(S)` with the same items | | `module(M: L.S)`: the escape is the reason given, not the two module types |
+
+      Wrong bodies: no arm; the arm without the count in `scoped`; the count without `close_weak`; the path not followed; the same path taken as accepted.
+    - *The same hole for the types of an alias* (decision 290), found by asking the same question: a type of an instance has the scope of the module its path starts with, not the one of the type it was made from. OCaml refuses each of these at the value:
+      `module M = {type t = A; type p = (t, t)}; module L = M` in a function that returns `L.A` or an `L.p`; `module M = {module A = {type t = X; type p = (t, t)}; module N = A; let r = ref(None); let x = N.X}`, then `M.r := Some(M.x)`, and with an `N.p`.
+      `alias_row` copies the scope the declaration has at that moment, and `close_weak` gives `A.t` its scope later, by the binders of the module: the row of `N.t` would keep 0 and the last two be accepted.
+      So the row gets the scope of its instance, and `close_weak` visits the types of the instances of its modules too. Owed with the aliases of this unit's own modules, with these four as tests.
+      In what is built no program is accepted by it: an alias is of another unit only, whose types have no scope, and every package declines (`Ptyp_package` in `typetexp.rs`, a published one in `ForeignTypes::fill`) before a node is made. Only a name can differ: a type through a local alias is `L.t` in a
+      later error where OCaml says `O.t`, since the lowering does not replace it (`let f = () => {module L = O; (x: L.t) => x}`, `f` used as an `int`). The scope of the instance repairs that as well.
 300. **`type t = ..` and `type t += A`** (`ExtensibleType`; the first is a declaration without members) on the rows of 129: the path, "not extensible", private, the arity, each constructor with result `t<..>`, rebinding as for exceptions.
 301. **`MissingType`**: an abstract row whose name is the path as published, one a path and unit. It is equal to itself only, as in 10.18 (F9). With it the reason goes.
 302. **Publication** (124, without an owner until now): the rows of modules, module types, functors and extensions, from the tables. A module of this unit is a signature row, an alias stays an alias, an instance `New` of a NAMED module type is its name, as in OCaml, and any other instance is
