@@ -173,8 +173,16 @@ fn a_plan_that_does_not_hold_is_not_tried_by_todays_checker() {
     for (checker, expected) in [(CheckerChoice::Old, 2), (CheckerChoice::New, 1)] {
         let options = deriving(checker);
         attempts();
-        compile_source_in_process(text, "Case.res", "Case", &options, &library.registry, false, None)
-            .unwrap();
+        compile_source_in_process(
+            text,
+            "Case.res",
+            "Case",
+            &options,
+            &library.registry,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!compiled());
         assert_eq!(attempts(), expected, "{checker:?}");
     }
@@ -197,14 +205,29 @@ fn a_type_that_only_a_plan_names_is_read() {
     };
     let text = "@spice.decode type t = {x: int}";
     match both(&library.registry, options.clone(), false, text) {
-        Ok(Same { road, error, answer }) => assert_eq!((road, error), (Road::New, None), "{answer:?}"),
+        Ok(Same {
+            road,
+            error,
+            answer,
+        }) => assert_eq!((road, error), (Road::New, None), "{answer:?}"),
         Err(difference) => panic!("{difference}"),
     }
     // `both` compared the reads; here is that this one is among them.
-    compile_source_in_process(text, "Case.res", "Case", &options, &library.registry, false, None)
-        .unwrap();
+    compile_source_in_process(
+        text,
+        "Case.res",
+        "Case",
+        &options,
+        &library.registry,
+        false,
+        None,
+    )
+    .unwrap();
     let reads = format!("{:?}", read().1);
-    assert!(reads.contains("Last") && reads.contains("decodeError"), "{reads}");
+    assert!(
+        reads.contains("Last") && reads.contains("decodeError"),
+        "{reads}"
+    );
 }
 
 /// The steps of a whole compile are linear in the obligations, of a plan that holds and of
