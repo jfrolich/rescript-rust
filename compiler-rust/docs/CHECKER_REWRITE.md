@@ -2050,6 +2050,25 @@ included) and slice R7 (24,000 with the bridge still there). R9 removes
 the bridge: about 3% of a build, 3,000 a line, which is why R7's gate is
 24,000 and R9's is 20,000.
 
+**Two measures that are not to be compared.** 10.22 and the gate of R5c both give today's checker against
+the new one, for different work:
+
+| | Work | Today, a line | New, a line | |
+|---|---|---:|---:|---:|
+| the check alone | the check of a unit, its end and its warnings, on a worker that has read the units it names. Today's builds the typed tree in it | 48,581 | 11,486 | 24% |
+| the whole road | that, publication, the bridge's reading of units, and the contexts and typed tree the bridge makes for the lowering | 24,933 | 22,762 | 91% |
+
+The first is over 985 units of the application, 25,981 lines, as the check stood with table 1 of 10.22. The second is over the
+38 units, 791 lines, that were compiled to JavaScript from the new checker on 26 December; with the bridge as it was
+first built it was 110%. The units differ too, so not even today's columns agree.
+
+The gate of R5c is on the whole road: at most 60% of today's. The *first use*, what the first check of a unit costs beyond
+a later one, has its own bound: not above today's. It is never added to the others, because on a real build it can
+only be bounded from above (10.22). Without the kernel's part, in user instructions under cachegrind, the new one is
+below today's for each of the 19 sources of `tc_units` (run 51869671779): by 1.2 to 2.2 million a unit, and by 14 to 16 million where
+the unit has 10,000 lines or reads a unit of 1,000 values that today's converts then. The making of the new
+worker, once a thread, is not in it.
+
 ### 7.2 What stands between the design and the budget
 
 Nothing in the contract. Three things in the engineering:
@@ -15043,9 +15062,19 @@ unit; *new* is check, end of the unit, and warnings.
 53,904 a line, new 20,920 (0.388): check 12,112, publication 1,559, first use 2,391, units read and
 environment 4,450, typed tree 409. The tree is made for 38 units of 791 lines only. Over those it costs
 13,447 a line, with the new check at 3,972 and today's at 19,684: there the new road is about as dear.
-Two corrections from a later build of the same commit. The check is 11,988: the other 124 were the counters
-for the next paragraph. *First use* is not a stable figure: it came out at 562 there, against 2,391. The total
-of the new checker is therefore between 18,512 and 20,920, 0.35 to 0.39 of today's.
+Two corrections. The check is 11,988: the other 124 were the counters for the next paragraph. And the *first use*
+of one run says nothing: the same binary gave 18 to 313 million instructions a build, on one thread and with the
+units in the same order. The counter includes what the kernel does to give the process memory. On this machine,
+which is short of it, that changes from run to run; a page fault alone is about 9,000 instructions. Keeping freed
+memory in the process did not steady it. It only adds, so the figure of a unit is its least over ten runs:
+
+| Instructions a line, commit 23aa8ad2e1 | today | new | new, with table 1 below |
+|---|---:|---:|---:|
+| check, end of the unit, warnings | 48,581 | 11,980 | 11,486 |
+| first use | 2,383 | 1,079 | 866 |
+
+The least still falls with more runs (new: 1,352 with five), so it is an upper limit. The check repeats within 0.1%. The two
+are stated apart.
 
 *What a derived unit costs.* 345 units, 468 plans, 1,242 fields, 264 constructors. A least squares fit of
 the check (R2 0.92, median residual 11%; weighted by 1/cost 0.89 and 7%) gives
@@ -15127,6 +15156,10 @@ and the notes of an open do not change. 5 changes how `use_open` learns that not
 The units a path reads are logged by its first walk in the unit, and a second log of them adds nothing. A key of 4
 includes the head binder because a new value gives no new environment. The payload of a recursive module's binder
 changes after its environment is made: the module slice has to give a new environment there, or 3 may not keep it.
+
+*Table 1 as measured* (`Scopes::segment_names`): the check goes from 11,980 to 11,486 a line, 494 less, 88% of the limit above
+less the 16% for the counters (560). By size: 6.3% in units of 1 to 9 lines, 4.2% to 49, 3.1% to 99, 1.6% to 299, 0.8% in longer ones. All 1,043 units keep
+their verdict and signature. It stays.
 
 *Repeated obligations.* Of 17,141 value obligations 12,135 repeat a value (by its declaration) and a skeleton of their
 unit; by the written name it is 11,773. None is without a type variable on both sides: every skeleton has a variable of its
