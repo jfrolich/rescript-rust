@@ -190,8 +190,12 @@ const UNKNOWN: u32 = 0;
 const OPEN: u32 = 1;
 
 /// [`Checks::heads`] of a type not evaluated yet, and of one that is no part
-/// once expanded; else that part plus two.
+/// once expanded; else that part plus two, with [`THROUGH_PRIVATE`].
 const NO_PART: u32 = 1;
+
+/// Bit of an entry of [`Checks::heads`]: a private abbreviation was expanded on
+/// the way to the part.
+const THROUGH_PRIVATE: u32 = 1 << 31;
 
 /// What the checks of a group read of earlier declarations, and their
 /// scratch, which is emptied where it is used.
@@ -246,6 +250,9 @@ pub struct Checks {
     /// The types an evaluation went through where it started, whose head is
     /// its own.
     passed: Vec<u32>,
+    /// How many of [`Checks::passed`] there were when the evaluation expanded a
+    /// private abbreviation last, or `NONE`: those are parts through it.
+    private: u32,
     stack: Vec<Walk>,
     items: Vec<Item>,
     /// Types of a parameter that wait for others of it.
@@ -290,6 +297,13 @@ pub struct Checks {
     /// By such a part, from that declaration's first: the declaration that
     /// has a part with it, and that part.
     owners: Vec<[u32; 2]>,
+    /// Scratch of [`Decls::private_parameters`]: by declaration of the group
+    /// the last of its uses in `backs`; a use as the declaration it stands in,
+    /// itself, and the one before it; and the variables to go on from, with
+    /// their declarations.
+    backs_of: Vec<u32>,
+    backs: Vec<[u32; 3]>,
+    asked: Vec<[u32; 2]>,
 }
 
 /// Bit of an entry of [`Checks::work`]; a node's index has 30.
@@ -353,6 +367,7 @@ impl Checks {
             entered,
             demands,
             passed,
+            private: _,
             stack,
             items,
             later,
@@ -373,6 +388,9 @@ impl Checks {
             path,
             labels,
             owners,
+            backs_of,
+            backs,
+            asked,
         } = self;
         parts.clear();
         kept.clear();
@@ -413,6 +431,9 @@ impl Checks {
         path.clear();
         labels.clear();
         owners.clear();
+        backs_of.clear();
+        backs.clear();
+        asked.clear();
     }
 
     /// Three marks no walk has used, the first of them. O(1).
@@ -628,8 +649,12 @@ impl Decls {
     /// expansion, a parameter and a level of a demand. Where the head of a
     /// type was asked for in its own declaration it is kept
     /// ([`Checks::heads`]), so a chain is passed once.
+    ///
+    /// A private abbreviation is expanded like another; [`Checks::private`]
+    /// says whether one was on the way to the answer.
     fn evaluate(&mut self, c: &Checker, at: At, base: usize, reach: bool, part: bool) -> Head {
         self.checks.passed.clear();
+        self.checks.private = NONE;
         let head = self.evaluate_from(c, at, base, reach, part);
         self.checks.demands.truncate(base);
         let known = match head {
@@ -637,8 +662,16 @@ impl Decls {
             Head::Structure(_) => NO_PART,
             _ => return head,
         };
+        let private = match self.checks.private {
+            count if count == NONE || known == NO_PART => 0,
+            count => count as usize,
+        };
         while let Some(node) = self.checks.passed.pop() {
-            self.checks.heads[node as usize] = known;
+            let through = match self.checks.passed.len() < private {
+                true => THROUGH_PRIVATE,
+                false => 0,
+            };
+            self.checks.heads[node as usize] = known | through;
         }
         head
     }
@@ -667,7 +700,10 @@ impl Decls {
                     UNKNOWN => self.checks.passed.push(at.node),
                     NO_PART if part => return Head::Structure(at),
                     NO_PART => {}
-                    known => return Head::Part(known - 2),
+                    known => {
+                        self.expanded_private(known & THROUGH_PRIVATE != 0);
+                        return Head::Part((known & !THROUGH_PRIVATE) - 2);
+                    }
                 }
             }
             let node = node_of(c, at.node);
@@ -691,12 +727,14 @@ impl Decls {
             } else if let Some(index) = abbreviation(c, node) {
                 let info = c.types.info(index);
                 let root = root_of(c, info.manifest);
+                let private = info.flags & ABBREV == 0;
                 match self.checks.heads.get(root as usize).copied() {
                     None | Some(UNKNOWN) => {}
                     Some(NO_PART) if part && !demanded => return Head::Structure(at),
                     Some(NO_PART) => {}
                     Some(known) => {
-                        at = self.argument(c, at, known - 2);
+                        self.expanded_private(private || known & THROUGH_PRIVATE != 0);
+                        at = self.argument(c, at, (known & !THROUGH_PRIVATE) - 2);
                         demanded = self.checks.demands.len() > base;
                         continue;
                     }
@@ -707,6 +745,7 @@ impl Decls {
                 if uses.met(at, depth) || is_closed(c, at) && closed.met(this, depth) {
                     return Head::Cyclic;
                 }
+                self.expanded_private(private);
                 at = At {
                     node: root,
                     manifest: info.manifest,
@@ -732,6 +771,15 @@ impl Decls {
             demanded = self.checks.demands.len() > base;
         }
         Head::Endless
+    }
+
+    /// The evaluation under way expands a private abbreviation, if `private`.
+    /// O(1).
+    #[inline]
+    fn expanded_private(&mut self, private: bool) {
+        if private {
+            self.checks.private = self.checks.passed.len() as u32;
+        }
     }
 
     /// The type that stands for `part` at `site`, as it is written there: no
@@ -2232,6 +2280,11 @@ impl Decls {
     /// together (the strongly connected sets of the uses, by Tarjan's walk)
     /// and each set is given to [`Decls::same_labels`]. 1 step a use and 2 a
     /// declaration, and that function's.
+    ///
+    /// OCaml does not look behind a private one (`find_type_expansion`,
+    /// compiler/ml/env.ml:1032-1044): a way can start at it, but none leads
+    /// through it. So those are in no set, and each is asked on its own
+    /// ([`Decls::private_parameters`]).
     pub(super) fn same_parameters(&mut self, c: &Checker) -> Result<(), Stop> {
         if !self.checks.any_dropped {
             return Ok(());
@@ -2268,10 +2321,117 @@ impl Decls {
                 }
                 self.checks.path[top][1] += 1;
                 let to = self.target(c, at);
+                if self.is_private(c, to) {
+                    continue;
+                }
                 match self.checks.states[to as usize] {
                     0 => self.meet(to, &mut met),
                     SET => {}
                     number => self.checks.path[top][2] = first.min(number),
+                }
+            }
+        }
+        for at in 0..self.group_len {
+            #[cfg(test)]
+            super::steps::tick();
+            let has_parameters = c.types.info(self.group + at).arity != 0;
+            if has_parameters && self.is_private(c, at) {
+                self.private_parameters(c, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// O(1): declaration `at` of the group is an abbreviation that only a
+    /// coercion expands.
+    fn is_private(&self, c: &Checker, at: u32) -> bool {
+        c.types.info(self.group + at).flags & (ABBREV | PRIVATE) == PRIVATE
+    }
+
+    /// [`Decls::same_parameters`] of the private abbreviation `own`: each way
+    /// from it through public ones back to it gives its own parameters. The sets of
+    /// the public ones are done, so a way that comes back to one of them changes
+    /// nothing.
+    ///
+    /// A public one on the way can be used with several arguments, and have
+    /// variables no way back needs: `type rec d<'a> = private g<(p<'a, int>, p<'a,
+    /// string>)> and p<'a, 'b> = g<d<'a>>` is accepted. So it is asked from
+    /// the end: a variable of a type on the way that has to be a parameter of
+    /// `own` where it leads back to it has to be that one at each use of the type.
+    ///
+    /// 1 step a declaration and a use that `own` reaches, and
+    /// [`Decls::position`] of each variable that is asked at each use of its type.
+    /// For n private ones that reach the same m types that is n * m, as in
+    /// OCaml.
+    fn private_parameters(&mut self, c: &Checker, own: u32) -> Result<(), Stop> {
+        // In `states`, where all are `SET`.
+        const REACHED: u32 = SET - 1;
+        self.checks.backs.clear();
+        self.checks.backs_of.clear();
+        self.checks.backs_of.resize(self.group_len as usize, NONE);
+        self.checks.order.clear();
+        self.checks.order.push(own);
+        let mut next = 0;
+        while let Some(&from) = self.checks.order.get(next) {
+            next += 1;
+            #[cfg(test)]
+            super::steps::tick();
+            for at in self.uses_of(from) {
+                #[cfg(test)]
+                super::steps::tick();
+                let to = self.target(c, at);
+                if to != own && self.is_private(c, to) {
+                    continue;
+                }
+                let last = self.checks.backs.len() as u32;
+                let before = std::mem::replace(&mut self.checks.backs_of[to as usize], last);
+                self.checks.backs.push([from, at, before]);
+                if to != own && self.checks.states[to as usize] != REACHED {
+                    self.checks.states[to as usize] = REACHED;
+                    self.checks.order.push(to);
+                }
+            }
+        }
+        while let Some(at) = self.checks.order.pop() {
+            self.checks.states[at as usize] = SET;
+            if self.checks.backs_of[own as usize] != NONE {
+                for part in self.parts_of(self.group + at) {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    self.checks.labels[part as usize] = NONE;
+                }
+            }
+        }
+        if self.checks.backs_of[own as usize] == NONE {
+            return Ok(());
+        }
+        self.checks.asked.clear();
+        for part in self.parts_of(self.group + own) {
+            #[cfg(test)]
+            super::steps::tick();
+            if self.checks.parts[part as usize].shape == VARIABLE {
+                self.checks.labels[part as usize] = part;
+                self.checks.asked.push([own, part]);
+            }
+        }
+        while let Some([to, part]) = self.checks.asked.pop() {
+            let label = self.checks.labels[part as usize];
+            let mut back = self.checks.backs_of[to as usize];
+            while back != NONE {
+                #[cfg(test)]
+                super::steps::tick();
+                let [from, at, before] = self.checks.backs[back as usize];
+                back = before;
+                let site = self.checks.uses[at as usize];
+                let Some(found) = self.position(c, site, part)? else {
+                    return Err(Stop::Error);
+                };
+                let known = &mut self.checks.labels[found as usize];
+                if *known == NONE && from != own {
+                    *known = label;
+                    self.checks.asked.push([from, found]);
+                } else if *known != label {
+                    return Err(Stop::Error);
                 }
             }
         }
@@ -2338,8 +2498,8 @@ impl Decls {
                 #[cfg(test)]
                 super::steps::tick();
                 let to = self.target(c, at);
-                // A set done before this one.
-                if self.checks.states[to as usize] == SET {
+                // A set done before this one, or none.
+                if self.checks.states[to as usize] == SET || self.is_private(c, to) {
                     continue;
                 }
                 let new = self.checks.states[to as usize] != LABELLED;
@@ -2376,7 +2536,8 @@ impl Decls {
     }
 
     /// The part of its declaration that what stands for `part` at `site` is
-    /// once expanded, if it is one. [`Decls::argument`] and
+    /// once expanded, if it is one; not through a private abbreviation, which
+    /// `Ctype.equal` does not expand. [`Decls::argument`] and
     /// [`Decls::evaluate`]; O(1) for an argument that was asked before.
     fn position(&mut self, c: &Checker, site: At, part: u32) -> Result<Option<u32>, Stop> {
         let (base, entered) = (self.checks.demands.len(), self.checks.entered.len());
@@ -2385,7 +2546,7 @@ impl Decls {
         let head = self.evaluate(c, at, base, false, true);
         self.checks.entered.truncate(entered);
         match head {
-            Head::Part(part) => Ok(Some(part)),
+            Head::Part(part) if self.checks.private == NONE => Ok(Some(part)),
             Head::Endless => Err(TOO_LONG),
             _ => Ok(None),
         }
