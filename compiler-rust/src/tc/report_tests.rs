@@ -43,11 +43,15 @@ fn said<'a>(lines: impl Iterator<Item = &'a str>) -> String {
 
 pub(super) fn new_reports(side: &mut NewSide, opens: &[String], text: &str) -> Vec<String> {
     let (arena, structure) = parsed(text);
+    // As `todays_reports`: 109 for one has no text yet.
+    let mut warnings = WarningConfig::new();
+    warnings.parse(RAISED).expect("a list");
     let unit = Unit {
         opens: Opens {
             nopervasives: true,
             modules: opens,
         },
+        warnings: &warnings,
         ..unit_of(&arena, &structure)
     };
     reports_of(side, &unit, text)

@@ -579,6 +579,10 @@ fn the_warnings_of_modules_and_opens() {
         "module M = {let f = (x: Dep.t) => switch x {| A => 1}}",
         "module M = {let f = (x: Dep.t) => {let y = 1\nswitch x {| _ => 1 | A => 2}}\nlet g = x => 1}",
         "module M = {let rec f = x => x}",
+        // A type of a local module, at the end of the unit: every case is reachable.
+        "let a = {module M = {type t = P | Q\nlet v = x => switch x {| Q => 1 | _ => 2}}\n1}",
+        "let a = {module M = {type t = P | Q(int)\nlet v = x => switch x {| (P, Q(_)) => 1 | (_, _) => 2}}\n1}",
+        "let a = {module M = {module N = {type t = P | Q}\nlet v = x => switch x {| N.Q => 1 | N.P => 2 | _ => 3}}\n1}",
     ] {
         let old = todays_reports(&library, &[], text);
         let new = new_reports(&mut side, &[], text);
