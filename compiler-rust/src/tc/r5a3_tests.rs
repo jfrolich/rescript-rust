@@ -188,6 +188,16 @@ const CYCLES: &[(&str, u32, &str)] = &[
     ),
     // Nothing is above what is below a row.
     (
+        "type rec g0 = {\"x\": g0}\nand g1 = int => g1",
+        25,
+        "The type abbreviation g1 is cyclic",
+    ),
+    (
+        "type rec g0 = [#A(g0)]\nand g1 = int => g1",
+        24,
+        "The type abbreviation g1 is cyclic",
+    ),
+    (
         "type rec t = [#A(u)] and u = array<u>",
         22,
         "The type abbreviation u is cyclic",
