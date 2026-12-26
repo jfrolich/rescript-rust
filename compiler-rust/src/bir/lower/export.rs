@@ -52,7 +52,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// `JsStmt::effect`): each statement is pushed as the rule gives it.
     /// Cost: the rule's, one visit per comma operand of `value`; no
     /// allocation once the stack has its capacity.
-    fn push_effect(&mut self, value: B::E) {
+    fn push_effect(&mut self, mut value: B::E) {
+        self.js.effect_value(&mut self.arena, &mut value);
         let statements = &mut self.statements;
         self.js.effect(&mut self.arena, value, |s| statements.push(s));
     }

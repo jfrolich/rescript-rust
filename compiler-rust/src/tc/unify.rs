@@ -1578,6 +1578,9 @@ impl Checker {
         if pattern && self.assumed_equal(left_head, right) {
             return Ok(());
         }
+        // `never_expands` answers without `expand_once`, and `expand_on_frames`
+        // looks in the memo before it.
+        self.check_env_of(left, right);
         if (self.types.unifies_params || self.types.open_group) && !pattern && self.gadt == 0 {
             let frame = Frame {
                 left,

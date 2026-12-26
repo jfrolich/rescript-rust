@@ -1,0 +1,1 @@
+- Rust compiler: report a polymorphic comparison (warning 102) that is exported through a signature, at the external, also when the external is in another file.

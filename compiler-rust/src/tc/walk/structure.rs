@@ -9,24 +9,22 @@ use super::super::graph::{CONSTR, NONE, Ty, VAR};
 use super::super::module::{ModuleItem, Structure};
 use super::super::names::{ModuleShape, PathError, PathErrorKind};
 use super::super::report::read_module_deprecation;
-use super::super::scope::{BinderKind, Key, Namespace, WarningKind};
-use super::super::unit::{Built, Group, Item, built_module, scan_group};
+use super::super::scope::{Binder, BinderKind, Key, Namespace, WarningKind};
+use super::super::unit::{Built, Group, Item, Items, built_module, scan_group};
 use super::super::{Declined, Stop, foreign};
 use super::expr::UNIT;
 use super::typetexp::AnnotState;
 use super::{ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, ModExprIdx};
 use crate::parser::ast::{
-    Attributes, ExpressionDesc, Loc, ModuleBinding, OpenDescription, OverrideFlag, StringLoc,
-    TypeDeclaration,
+    Attributes, ExpressionDesc, ExtensionConstructor, ExtensionConstructorKind, Loc, ModuleBinding,
+    OpenDescription, OverrideFlag, StringLoc, TypeDeclaration,
 };
 
 /// What the frame of a structure asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Waiting {
-    /// The bindings of a `let`, whose frame does all.
-    Values,
     /// An expression that is an item.
     Expression,
     /// The structure of a `module X = {..}`.
@@ -80,11 +78,31 @@ impl<'a> Walker<'a> {
         self.w.structures.len() == 1
     }
 
-    /// The innermost structure and the item of it that is being checked.
-    pub(super) fn current_item(&self) -> Item<'a> {
-        let open = self.w.structures.last().expect("an item is checked");
+    /// The item that is being checked is one of the structure around the one that ended.
+    /// O(1).
+    fn outer_item(&mut self) {
+        // A test can check an expression by itself.
+        let Some(open) = self.w.structures.last() else {
+            return;
+        };
         let items = self.unit.inside(self.annot.arena, open.node);
-        items.item(self.annot.arena, open.next as usize - 1)
+        self.item = items.item(self.annot.arena, open.next as usize - 1);
+    }
+
+    /// `binder` is a value of the unit, in the order of its exports. O(1).
+    pub(in crate::tc) fn export(&mut self, binder: Binder) {
+        let scopes = &self.annot.scopes;
+        let name = Key(scopes.binders.key[binder.0 as usize]).name();
+        self.w.odd_names |= !scopes.names.is_plain(name);
+        self.w.exports.push(binder);
+    }
+
+    /// The bindings of the item are done, with `flags`: the next item, at once and not
+    /// through [`Walker::resume_structure`], since the structure's frame is the one below.
+    pub(super) fn end_bindings(&mut self, flags: u32) -> Result<Flow, Stop> {
+        let open = self.w.structures.last_mut().expect("an item is checked");
+        open.flags &= flags;
+        self.next_item()
     }
 
     /// `type_structure` (compiler/ml/typemod.ml:1425). A module's items are one
@@ -106,7 +124,7 @@ impl<'a> Walker<'a> {
             names,
             floor,
             flags: NONEXPANSIVE,
-            waiting: Waiting::Values,
+            waiting: Waiting::Expression,
             local,
             scoped: local || weak || outer,
             weak,
@@ -117,16 +135,15 @@ impl<'a> Walker<'a> {
     pub(super) fn resume_structure(&mut self, child: Typed) -> Result<Flow, Stop> {
         let open = self.w.structures.last_mut().expect("its frame is open");
         match open.waiting {
-            Waiting::Values => open.flags &= child.flags,
             Waiting::Expression => {
-                let Item::Evaluated(node, _) = self.current_item() else {
+                let Item::Evaluated(node, _) = self.item else {
                     unreachable!("an expression was asked for");
                 };
                 self.end_expression_item(node, child)?;
             }
             Waiting::Module => {
                 open.flags &= child.flags;
-                let Item::Module(binding) = self.current_item() else {
+                let Item::Module(binding) = self.item else {
                     unreachable!("a module was asked for");
                 };
                 self.bind_structure(
@@ -156,10 +173,10 @@ impl<'a> Walker<'a> {
                 return self.end_structure();
             }
             open.next += 1;
-            match items.item(arena, at) {
+            self.item = items.item(arena, at);
+            match self.item {
                 Item::Types(recursive, group) => self.type_item(at as u32, recursive, group)?,
                 Item::Values(recursive, bindings) => {
-                    open.waiting = Waiting::Values;
                     return self.enter_bindings(recursive, bindings);
                 }
                 Item::Evaluated(node, attributes) => {
@@ -173,6 +190,7 @@ impl<'a> Walker<'a> {
                     self.module_item(binding)?;
                 }
                 Item::Open(open) => self.open_item(open)?,
+                Item::Exception(declared) => self.exception_of_structure(declared)?,
                 Item::Nothing => {}
                 Item::Declined(reason) => return Err(Stop::Declined(reason)),
             }
@@ -214,6 +232,7 @@ impl<'a> Walker<'a> {
         }
         self.w.table = self.annot.scopes.leave_structure(open.names);
         self.w.structures.pop();
+        self.outer_item();
         if self.w.weak {
             self.close_weak(&open);
         } else if !open.scoped {
@@ -322,6 +341,30 @@ impl<'a> Walker<'a> {
             first,
             structure: open.node,
         });
+        Ok(())
+    }
+
+    /// `Pstr_exception` (compiler/ml/typemod.ml:1541): a name once a structure among its
+    /// exceptions, asked before the arguments are read, then
+    /// [`Walker::exception_item`]. A structure that declares one is expansive, one that
+    /// binds it again is not (compiler/ml/typecore.ml:2153). (R5b-6)
+    fn exception_of_structure(&mut self, declared: &ExtensionConstructor) -> Result<(), Stop> {
+        let open = *self.w.structures.last().expect("an item is checked");
+        let name = self.name(declared.pext_name.txt);
+        let key = Key::new(name, Namespace::Extension);
+        if self.annot.scopes.declared_in(open.names, key).is_some() {
+            let loc = declared.pext_name.loc.0;
+            return Err(self.refuse(ErrorKind::RepeatedExtension, loc, name.0));
+        }
+        let items = self.unit.inside(self.annot.arena, open.node);
+        let binder = self.exception_item(declared, matches!(items, Items::Implementation(_)))?;
+        if self.in_unit() {
+            self.w.extensions.push(binder);
+        }
+        if let ExtensionConstructorKind::Pext_decl(..) = declared.pext_kind {
+            let open = self.w.structures.last_mut().expect("an item is checked");
+            open.flags = 0;
+        }
         Ok(())
     }
 
