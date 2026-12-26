@@ -14485,7 +14485,8 @@ fn type_structure_item<'a>(
                     crate::parser::ast::TypeKind::Ptype_variant(_)
                 )
                 .then(|| ctx.pending_variant_layout());
-                let (internal_type_kind, typed_tree_kind, constructors) = match &decl.ptype_kind {
+                let (internal_type_kind, typed_tree_kind, mut constructors) = match &decl.ptype_kind
+                {
                     crate::parser::ast::TypeKind::Ptype_abstract => (
                         crate::types::TypeKind::TypeAbstract,
                         TypedTypeKind::Ttype_abstract,
@@ -15358,6 +15359,29 @@ fn type_structure_item<'a>(
                 // constraints before end_def/generalization, so constrained
                 // parameters are linked in the stored declaration.
                 unify_type_declaration_constraints(tctx, &temp_env, &typ_cstrs)?;
+                if !typ_cstrs.is_empty() {
+                    // `Datarepr.constructor_args` describes the declaration when it is
+                    // done: a variable that a constraint binds is no parameter of the
+                    // type of an inline record (compiler/ml/datarepr.ml:74-75).
+                    for (_, constructor) in &mut constructors {
+                        let Some(record) = &mut constructor.cstr_inlined else {
+                            continue;
+                        };
+                        let crate::types::TypeKind::TypeRecord(labels, _) = &record.type_kind
+                        else {
+                            continue;
+                        };
+                        let params = inline_record_type_params(ctx, labels);
+                        let path = Path::pdot(type_path, constructor.cstr_name.clone());
+                        let argument = ctx.new_generic_constr(path, params.clone());
+                        env_desc_types_for_generalize.push(argument);
+                        constructor.cstr_args = vec![argument];
+                        record.type_arity = params.len() as i32;
+                        record.type_variance =
+                            params.iter().map(|_| TypesVariance::full()).collect();
+                        record.type_params = params;
+                    }
+                }
                 // OCaml typedecl.ml:724-730: `Ctype.cyclic_abbrev env id ty`.
                 if let Some(manifest) = manifest_type_ref
                     && crate::types::ctype::cyclic_abbrev(ctx, &temp_env, &type_id, manifest)

@@ -1,0 +1,1 @@
+- `let v = A({x: 1})` and a match on `A({x})` are now accepted for `type t<'a> = A({x: 'a}) constraint 'a = int`: a parameter that a constraint gives a type is no longer one of the inline record's type.
