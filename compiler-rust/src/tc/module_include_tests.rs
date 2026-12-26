@@ -376,6 +376,41 @@ fn an_alias_in_an_inclusion_declines() {
     }
 }
 
+/// What is declared inside of two modules of one named module type are two types with one
+/// row, also below an alias, an `open`, and an alias of another unit. OCaml refuses each.
+#[test]
+fn types_inside_of_modules_of_one_module_type_are_not_one() {
+    let dep = "module type S = {module Y: {type t = A | B\ntype r = {a: int, b: int}}}\nmodule X: S = {module Y = {type t = A | B\ntype r = {a: int, b: int}}}\nmodule Z: S = {module Y = {type t = A | B\ntype r = {a: int, b: int}}}";
+    let library = Library::new(&[
+        ("Dep", dep),
+        ("Far", "module N = Dep.X.Y\nmodule P = Dep.Z.Y"),
+    ]);
+    let mut wrong = Vec::new();
+    for program in [
+        "module N = Dep.X.Y\nmodule P = Dep.Z.Y\nlet f = (x: N.t): P.t => x",
+        "module A = {open Dep.X.Y\ntype a = t}\nmodule B = {open Dep.Z.Y\ntype a = t}\nlet f = (x: A.a): B.a => x",
+        "let f = (x: Far.N.t): Far.P.t => x",
+        "let f = (x: Dep.X.Y.t): Dep.Z.Y.t => x",
+        "module Q = Dep.X\nmodule N = Q.Y\nmodule P = Dep.Z.Y\nlet f = (x: N.t): P.t => x",
+        "let f = x => switch x {| Dep.X.Y.A => 1 | Dep.Z.Y.B => 2}",
+        "let f = [{Dep.X.Y.a: 1, b: 2}, {Dep.Z.Y.a: 1, b: 2}]",
+        "let f = [Dep.X.Y.A, Dep.Z.Y.A]",
+        "let f = (x, y) => (x.Dep.X.Y.a, y.Dep.Z.Y.a)\nlet g = z => f(z, z)",
+    ] {
+        let _ = last();
+        let registry = &library.registry;
+        let (file, name) = ("Case.res", "Case");
+        let compiled =
+            compile_source_in_process(program, file, name, &both(), registry, false, None);
+        let answer = last();
+        let declined = Some(Ok(Err(Stop::Declined(Declined::AbstractModule))));
+        if compiled.is_ok() || answer != declined {
+            wrong.push(format!("{program}\n  {answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `@warning` changes the warnings inside of a module, on it and on its type.
 #[test]
 fn a_module_of_an_interface_that_changes_warnings_declines() {

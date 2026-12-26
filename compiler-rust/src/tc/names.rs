@@ -111,6 +111,18 @@ pub enum TypeTarget {
     Declared { unit: u32, declaration: u32 },
 }
 
+/// The module a path leads to once every alias is followed (`Env.normalize_path`,
+/// compiler/ml/env.ml:991-1019): 12 bytes. Two paths are one module when these are equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModulePlace {
+    /// A module of this unit that is no alias.
+    Own(Binder),
+    /// A whole unit.
+    Unit(u32),
+    /// A `signature.modules` row of `unit` that is no alias.
+    Declared { unit: u32, row: u32 },
+}
+
 /// The answer for a module R4 cannot list, about component 0: the caller
 /// that knows the component rewrites it.
 const UNSUPPORTED: PathError = module_error(PathErrorKind::Unsupported);
@@ -294,27 +306,63 @@ impl Scopes {
         module: Resolved,
         source: &mut dyn UnitSource,
     ) -> Result<ModuleShape, PathError> {
-        self.follow(At::Resolved(module), source)
+        let (shape, _) = self.follow(At::Resolved(module), source)?;
+        Ok(shape)
+    }
+
+    /// The module that `module` is, its aliases followed. The errors and the cost of
+    /// [`Scopes::module_shape`]; one inside of a module of a named module type is
+    /// [`PathErrorKind::Abstract`], since every module of that type shares its row.
+    pub fn module_place(
+        &mut self,
+        module: Resolved,
+        source: &mut dyn UnitSource,
+    ) -> Result<ModulePlace, PathError> {
+        let (_, place) = self.follow(At::Resolved(module), source)?;
+        place.ok_or(module_error(PathErrorKind::Abstract))
+    }
+
+    /// [`Scopes::module_place`] of row `path` of `signature.paths` of `unit`.
+    pub fn published_place(
+        &mut self,
+        unit: u32,
+        path: u32,
+        source: &mut dyn UnitSource,
+    ) -> Result<ModulePlace, PathError> {
+        let at = At::Path {
+            unit,
+            path,
+            module_type: false,
+        };
+        let (_, place) = self.follow(at, source)?;
+        place.ok_or(module_error(PathErrorKind::Abstract))
     }
 
     /// [`Scopes::module_shape`] from any place a path can be at, with its
-    /// cost.
+    /// cost, and which module it is: `None` when the way went through a named module type.
     fn follow(
         &mut self,
         mut at: At,
         source: &mut dyn UnitSource,
-    ) -> Result<ModuleShape, PathError> {
+    ) -> Result<(ModuleShape, Option<ModulePlace>), PathError> {
         // The components of the dependencies' paths still to be read, the
         // innermost path's root-most component on top: an alias `A.B.C`
         // pushes `C` then `B` and continues with `A`.
         let mut pending = [Pending { unit: 0, name: 0 }; PENDING];
         let mut depth = 0;
         let mut cycle = AliasCycle::new();
+        let mut place = None;
+        // The way went on to a named module type: it says what the module has, and not
+        // which it is.
+        let mut settled = false;
         loop {
             let shape = match at {
                 At::Resolved(resolved) => match resolved.kind() {
                     ResolvedKind::Binder(binder) => {
                         let payload = self.binders.payload[binder.0 as usize];
+                        if !settled {
+                            place = Some(ModulePlace::Own(binder));
+                        }
                         match self.binders.kind[binder.0 as usize] {
                             // A functor's binder has no table (`Functor_comps`,
                             // compiler/ml/env.ml:966).
@@ -336,7 +384,12 @@ impl Scopes {
                             _ => return Err(UNSUPPORTED),
                         }
                     }
-                    ResolvedKind::Unit(unit) => ModuleShape::Structure(self.import_table(unit, 0)),
+                    ResolvedKind::Unit(unit) => {
+                        if !settled {
+                            place = Some(ModulePlace::Unit(unit));
+                        }
+                        ModuleShape::Structure(self.import_table(unit, 0))
+                    }
                     ResolvedKind::Import(row) => {
                         let member = self.imported_members[row as usize];
                         if Key(member.key).namespace() != Namespace::Module as u32 {
@@ -357,6 +410,9 @@ impl Scopes {
                     row,
                     module_type,
                 } => {
+                    if !settled {
+                        place = Some(ModulePlace::Declared { unit, row });
+                    }
                     let pools = &self.units[unit as usize].segment.signature;
                     let declared = pools.modules[row as usize].module_type;
                     if declared == NONE {
@@ -388,6 +444,11 @@ impl Scopes {
                         ModuleTypeRow::Ident(path) => {
                             #[cfg(test)]
                             super::steps::tick();
+                            // A module in it is one row for every module of that type.
+                            if !settled && depth > 0 {
+                                place = None;
+                            }
+                            settled = true;
                             at = At::Path {
                                 unit,
                                 path,
@@ -412,7 +473,12 @@ impl Scopes {
                 }
             };
             if depth == 0 {
-                return Ok(shape);
+                // What such a module declares is one row for them all too.
+                let shape = match (place, shape) {
+                    (None, ModuleShape::Structure(table)) => ModuleShape::Abstract(table),
+                    (_, shape) => shape,
+                };
+                return Ok((shape, place));
             }
             // The next component of a dependency's path, read from the
             // module just found: one search.
@@ -563,7 +629,7 @@ impl Scopes {
         Ok(found)
     }
 
-    /// [`Scopes::lookup_path`] of a type or a value, for a caller that needs
+    /// [`Scopes::lookup_path`] of a type, a value or a module, for a caller that needs
     /// the type's identity, or those in the type of the value: a path that goes through a module of a named module
     /// type or a functor's parameter ([`ModuleShape::Abstract`]) is
     /// [`PathErrorKind::Abstract`] at the first such component when the type
@@ -739,7 +805,7 @@ impl Scopes {
         while let Some(name) = walk.names.pop() {
             #[cfg(test)]
             super::steps::tick();
-            let table = match self.follow(at, source)? {
+            let table = match self.follow(at, source)?.0 {
                 ModuleShape::Structure(table) => table,
                 ModuleShape::Abstract(_) => return Err(module_error(PathErrorKind::Abstract)),
                 ModuleShape::Functor => return Err(MISSING),

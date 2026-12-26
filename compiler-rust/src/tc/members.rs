@@ -863,7 +863,7 @@ impl<'a> Walker<'a> {
         path.reverse();
         let shape = annot
             .scopes
-            .lookup_path(Namespace::Module, path, modules, annot.units)
+            .type_path(Namespace::Module, path, modules, annot.units)
             .and_then(|found| {
                 modules.push(found);
                 annot.scopes.module_shape(found.item, annot.units)
