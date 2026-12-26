@@ -2529,19 +2529,6 @@ fn variants_inline_record_payload_pattern(
     }
 }
 
-/// `Array.getUnsafe(json_arr, 0)`: the name of the constructor in JSON.
-fn json_arr_head(arena: &mut ParseArena) -> Expression {
-    let array = expr_ident_path(arena, &["json_arr"]);
-    let first = expr_constant(Constant::Integer(arena.intern_string("0"), None), arena);
-    expr_apply(
-        expr_ident_path(arena, &["Array", "getUnsafe"]),
-        vec![(ArgLabel::Nolabel, array), (ArgLabel::Nolabel, first)],
-        false,
-        arena.dummy_loc(),
-        arena,
-    )
-}
-
 fn variants_generate_encoder_case(
     settings: GeneratorSettings,
     unboxed: bool,
@@ -3226,8 +3213,8 @@ fn variants_generate_codecs(
             for decl in &parsed {
                 cases.push(variants_generate_decoder_case(settings, decl, arena)?);
             }
-            let head_expr = json_arr_head(arena);
-            let unknown = json_arr_head(arena);
+            let head_expr = serde::json_arr_head(arena);
+            let unknown = serde::json_arr_head(arena);
             let default_case = case(
                 pat_any(arena),
                 {
@@ -3900,8 +3887,8 @@ fn polyvars_generate_codecs(
             for row in row_fields {
                 cases.push(polyvars_generate_decoder_case(settings, row, arena)?);
             }
-            let head_expr = json_arr_head(arena);
-            let unknown = json_arr_head(arena);
+            let head_expr = serde::json_arr_head(arena);
+            let unknown = serde::json_arr_head(arena);
             let default_case = case(
                 pat_any(arena),
                 {

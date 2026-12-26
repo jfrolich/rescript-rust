@@ -935,6 +935,16 @@ mod tests {
                 "@spice @spice.serde{tag} type t = @spice.alias(\"z\") A | @spice.alias(\"y\") B(int) | C({{a: int}})"
             ));
         }
+        for shape in [
+            "@spice.alias(\"z\") A | B(int, string) | @spice.other C | @spice.untagged D(string)",
+            "A | @spice.alias(\"y\") @spice.alias(\"z\") B({@spice.key(k(\"a\")) a: int}) | @spice.untagged D({x: int, y: int})",
+            "[@spice.alias(\"z\") #A | #B(int) | @spice.other #C]",
+            "[@spice.alias(\"z\") #A | @spice.alias(\"y\") #B(int, string) | @spice.untagged #D(string)]",
+        ] {
+            for legacy in ["", "({legacy: true})", "({legacyWrite: true})"] {
+                sources.push(format!("@spice @spice.serde{legacy} type t = {shape}"));
+            }
+        }
         sources.push("@spice type t<'a> = {v: 'a, w: array<'a>}".to_string());
         sources.push("@spice type rec t = {v: int, next: option<t>}".to_string());
         let mut shared = Vec::new();
