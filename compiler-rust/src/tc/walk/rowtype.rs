@@ -15,7 +15,7 @@ use super::super::name_table::{Name, NameTable};
 use super::super::rows::{RES_EITHER, RES_KIND, RES_MATCHED, cell_mutable, cell_node, cell_repr};
 use super::super::segment::{EXTENDED, ExtraDescriptor, Range, RowFieldKind, RowFieldRow, VariantRow};
 use super::attributes::Messages;
-use super::super::{Declined, Stop};
+use super::super::Stop;
 use super::typetexp::Annot;
 use crate::ocaml_hash::ocaml_hashtbl_hash_string;
 use crate::parse_arena::CoreTypeIdx;

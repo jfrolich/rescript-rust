@@ -26,8 +26,6 @@ use crate::parser::ast::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Waiting {
-    /// The bindings of a `let`, whose frame does all.
-    Values,
     /// An expression that is an item.
     Expression,
     /// The structure of a `module X = {..}`.
@@ -92,6 +90,22 @@ impl<'a> Walker<'a> {
         self.item = items.item(self.annot.arena, open.next as usize - 1);
     }
 
+    /// `binder` is a value of the unit, in the order of its exports. O(1).
+    pub(in crate::tc) fn export(&mut self, binder: Binder) {
+        let scopes = &self.annot.scopes;
+        let name = Key(scopes.binders.key[binder.0 as usize]).name();
+        self.w.odd_names |= !scopes.names.is_plain(name);
+        self.w.exports.push(binder);
+    }
+
+    /// The bindings of the item are done, with `flags`: the next item, at once and not
+    /// through [`Walker::resume_structure`], since the structure's frame is the one below.
+    pub(super) fn end_bindings(&mut self, flags: u32) -> Result<Flow, Stop> {
+        let open = self.w.structures.last_mut().expect("an item is checked");
+        open.flags &= flags;
+        self.next_item()
+    }
+
     /// `type_structure` (compiler/ml/typemod.ml:1425). A module's items are one
     /// level up: what it leaves with a variable in it is lowered below the types it
     /// declares ([`Walker::close_weak`]), and a node of it says that it may name one.
@@ -114,7 +128,7 @@ impl<'a> Walker<'a> {
             names,
             floor,
             flags: NONEXPANSIVE,
-            waiting: Waiting::Values,
+            waiting: Waiting::Expression,
             local,
             scoped: local || weak || outer,
             weak,
@@ -125,7 +139,6 @@ impl<'a> Walker<'a> {
     pub(super) fn resume_structure(&mut self, child: Typed) -> Result<Flow, Stop> {
         let open = self.w.structures.last_mut().expect("its frame is open");
         match open.waiting {
-            Waiting::Values => open.flags &= child.flags,
             Waiting::Expression => {
                 let Item::Evaluated(node, attributes) = self.item else {
                     unreachable!("an expression was asked for");
@@ -171,7 +184,6 @@ impl<'a> Walker<'a> {
             match self.item {
                 Item::Types(recursive, group) => self.type_item(at as u32, recursive, group)?,
                 Item::Values(recursive, bindings) => {
-                    open.waiting = Waiting::Values;
                     return self.enter_bindings(recursive, bindings);
                 }
                 Item::Evaluated(node, attributes) => {
