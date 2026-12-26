@@ -2440,6 +2440,7 @@ impl NewSide {
             roots.push(row.manifest);
         }
         for member in &members {
+            roots.extend(member.stated().map(|at| self.decls.types[at]));
             roots.extend_from_slice(&self.decls.types[member.types()]);
         }
         let mut printed = self.print(&roots, Nodes::Declaration).into_iter();
@@ -2559,7 +2560,11 @@ impl NewSide {
                 let _ = writeln!(out, "  variant {layout}");
                 for (at, (member, (name, _))) in members.iter().zip(named).enumerate() {
                     let tag = represented.and_then(|row| row.tags[at].as_ref());
-                    let _ = writeln!(out, "    constructor {name} tag={tag:?}");
+                    let result = match member.stated() {
+                        Some(_) => format!(": {}", printed.next().unwrap()),
+                        None => String::new(),
+                    };
+                    let _ = writeln!(out, "    constructor {name} tag={tag:?}{result}");
                     let args: Vec<String> = printed.by_ref().take(member.types().len()).collect();
                     if !args.is_empty() {
                         let _ = writeln!(out, "      args ({})", args.join(", "));
@@ -2585,6 +2590,12 @@ impl NewSide {
         let base = self.c.g.nodes.len() as u32;
         let types = self.decls.types[member.types()].to_vec();
         let types = &types[..];
+        // The result it states has arguments of its own.
+        let params = match member.stated() {
+            Some(_) => self.c.g.lists[result.b as usize + 1..][..params.len()].to_vec(),
+            None => params.to_vec(),
+        };
+        let params = &params[..];
         let mut own = params.to_vec();
         let mut bound = 0;
         let mut copies = Vec::new();

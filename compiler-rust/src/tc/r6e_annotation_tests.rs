@@ -979,9 +979,81 @@ const AROUND_ANOTHER: &[(&str, Ocaml)] = &[
     ("@unboxed type t = A(Dep.x) | B(Dep.alias)", At("1:28-41")),
 ];
 
+/// Where constructors state their results. (R6c, R6e)
+const STATED_RESULTS: &[(&str, Ocaml)] = &[
+    ("@unboxed type rec t<_> = R(int): t<int>", Takes),
+    (
+        "@unboxed type rec t<_> = R(int): t<int>\nlet a = R(1)\nlet b: t<int> = a",
+        Takes,
+    ),
+    (
+        "@unboxed @immediate type rec t<_> = R(int): t<string>",
+        Takes,
+    ),
+    (
+        "@unboxed @immediate type rec t<_> = R(string): t<int>",
+        Refuses,
+    ),
+    (
+        "@unboxed type rec t<'a> = R('a): t<'a>\n@immediate type u = t<int>",
+        Refuses,
+    ),
+    (
+        "@unboxed type rec t<'a> = R('a)\n@immediate type u = t<int>",
+        Refuses,
+    ),
+    ("@unboxed type rec e = R('a): e", Takes),
+    ("@unboxed type rec e = R('a, 'b): e", At("1:23-34")),
+    ("@unboxed type rec e = R: e", Takes),
+    (
+        "@unboxed type rec t<_> = I(int): t<int> | S(string): t<string>\nlet a = I(1)\nlet b = S(\"\")",
+        Takes,
+    ),
+    (
+        "@unboxed type rec t<_> = I(int): t<int> | J(float): t<float>",
+        At("1:41-60"),
+    ),
+    ("@unboxed type rec t<'a> = I('a): t<'a> | N: t<int>", Takes),
+    (
+        "@unboxed type rec t<_> = I(int): t<int> | @as(null) N: t<string>\nlet a = N",
+        Takes,
+    ),
+    (
+        "@tag(\"k\") type rec t<_> = I(int): t<int> | S(string): t<string>\nlet a = I(1)\nlet b = S(\"\")",
+        Takes,
+    ),
+    (
+        "type rec t<_> = | @as(1) A: t<int> | @as(\"b\") B(int): t<string>\nlet a = A\nlet b = B(2)",
+        Takes,
+    ),
+    (
+        "type rec t<_> = | @as(1) A: t<int> | @as(1) B: t<string>",
+        At("1:36-56"),
+    ),
+    ("@tag(\"k\") type t<_> = I(int): t<int>", Refuses),
+    ("@unboxed type rec t<_> = R(int): array<int>", Refuses),
+    (
+        "@notUndefined type rec t<_> = I(int): t<int> | S(string): t<string>",
+        At("1:15-67"),
+    ),
+    (
+        "@unboxed @notUndefined type rec t<_> = R(int): t<string>",
+        At("1:24-56"),
+    ),
+    (
+        "@unboxed type rec t<_> = R(option<int>): t<string>\n@notUndefined type u = t<string>",
+        At("2:15-32"),
+    ),
+    (
+        "@unboxed type rec t<_> = R(int): t<string>\n@notUndefined type u = t<string>\n@immediate type v = t<int>",
+        Takes,
+    ),
+];
+
 #[test]
 fn representations_have_ocamls_answers() {
     ocamls_answers(REPRESENTED, &ModuleRegistry::new(), &mut NewSide::new());
+    ocamls_answers(STATED_RESULTS, &ModuleRegistry::new(), &mut NewSide::new());
     let registry = with_dep();
     for (text, ocaml) in AROUND_ANOTHER {
         let today = taken(&registry, text);

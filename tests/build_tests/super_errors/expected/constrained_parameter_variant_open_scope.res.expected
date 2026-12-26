@@ -1,0 +1,15 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_parameter_variant_open_scope.res[0m:[2m3:33[0m
+
+  1 [2m│[0m // A type of the scope, no module's: its variant has no name.
+  2 [2m│[0m type c<'a> = 'a constraint 'a = [#a]
+  [1;31m3[0m [2m│[0m let f = (p: c<[#a]>): string => [1;31mp[0m
+  4 [2m│[0m 
+
+  This has type: [1;31mc<[#a]>[0m
+  But it's expected to have type: [1;33mstring[0m
+  
+  Possible solutions: 
+  - These types are compatible at runtime. You can use the coercion operator to convert to the expected type: [1;33m(p :> string)
+[0m

@@ -93,14 +93,17 @@ pub const STATED: u8 = 128;
 /// nothing of a record that is [`STATED`], which is unboxed.
 /// (R5a-4)
 pub const RECORD_ARRAY: u8 = 32;
+/// Of a variant, with the bit of [`RECORD_ARRAY`], which only a record has: a
+/// constructor of it states its result ([`MEMBER_RESULT`]). Read by
+/// [`DeclRow::states_results`]. (R6c)
+const RESULTS: u8 = RECORD_ARRAY;
 
 /// [`MemberRow::flags`]: a mutable label.
 pub const MEMBER_MUTABLE: u32 = 1;
 /// The constructor states its result (`cd_res`, a GADT's):
 /// [`MemberRow::result`] is that type and not the declaration's over its parameters,
-/// and a variable of its arguments can be an existential. The predefined
-/// `Unknown` only: one of the unit declines, `Declined::GadtConstructor`.
-/// (R5a-5)
+/// and a variable of its arguments that the type has not is an existential.
+/// (R5a-5, R6c)
 pub const MEMBER_RESULT: u32 = 4;
 /// A label written with `?` (`lbl_optional`): its type is `option<t>` of the
 /// `option` in scope (`Annot::transl_optional`). (R5b-2)
@@ -141,6 +144,14 @@ pub struct DeclRow {
     pub loc: u32,
 }
 
+impl DeclRow {
+    /// O(1): whether it is a variant with a constructor that states its result.
+    /// (R6c)
+    pub fn states_results(self) -> bool {
+        self.kind == VARIANT && self.flags & RESULTS != 0
+    }
+}
+
 /// The row of a type index that is not a declaration of the unit.
 pub const NO_DECL: DeclRow = DeclRow {
     kind: NOT_LOCAL,
@@ -171,6 +182,7 @@ pub struct MemberRow {
     /// them in one session (CHECKER_REWRITE 10.14, decision 32).
     pub result: Ty,
     /// The first of its types in [`Decls::types`]; `flags` has their number.
+    /// A stated result follows them ([`MemberRow::stated`]).
     pub types: u32,
     pub flags: u32,
 }
@@ -180,6 +192,16 @@ impl MemberRow {
     pub fn types(self) -> std::ops::Range<usize> {
         let first = self.types as usize;
         first..first + (self.flags >> MEMBER_ARGS_SHIFT) as usize
+    }
+
+    /// O(1): the place of the result it states in [`Decls::types`]. (R6c)
+    pub fn stated(self) -> Option<usize> {
+        (self.flags & MEMBER_RESULT != 0).then(|| self.types().end)
+    }
+
+    /// O(1): where the types of the next member start.
+    fn end(self) -> usize {
+        self.types().end + usize::from(self.flags & MEMBER_RESULT != 0)
     }
 }
 
@@ -450,6 +472,12 @@ pub enum DeclErrorKind {
     /// A runtime annotation that is ill-formed or disagrees with the type it
     /// abbreviates, at the declaration: [`Decls::annotation_error`]. (R6e)
     Annotation,
+    /// `Nonrec_gadt` (73-77): a constructor that states its result in a group
+    /// that is not recursive, at the constructor. (R6c)
+    NonrecGadt,
+    /// `Varying_anonymous` (1304-1305), at the declaration
+    /// ([`Decls::check_anonymous`]). (R6c)
+    VaryingAnonymous,
 }
 
 /// What the reporter (R8c) is told of an error of a group.
@@ -595,6 +623,9 @@ impl Decls {
                     }
                 });
             }
+            if flags & MEMBER_RESULT != 0 {
+                self.types.push(itself);
+            }
             self.members.push(MemberRow {
                 name: scopes.names.intern(name),
                 result: itself,
@@ -726,7 +757,14 @@ impl Decls {
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
         let level = annot.c.g.level;
-        let result = self.group_steps(annot, recursive, group);
+        let mut result = self.group_steps(annot, recursive, group);
+        // `enter_type` refuses it before anything is translated.
+        if result == Err(Stop::Error)
+            && !recursive
+            && let Some(loc) = first_stated(group)
+        {
+            result = Err(self.refuse(DeclErrorKind::NonrecGadt, loc, Ty(NONE), Ty(NONE)));
+        }
         if result.is_err() {
             annot.c.g.level = level;
             annot.c.types.open_group = false;
@@ -1138,7 +1176,15 @@ impl Decls {
             }
             TypeKind::Ptype_variant(constructors) => {
                 let stated = unboxed || has_tag_name(annot.arena, &declaration.ptype_attributes);
-                self.constructors(annot, type_index, constructors, unboxed, stated)?;
+                if let Some((_, _, loc)) = declaration.ptype_cstrs.first()
+                    && constructors.iter().any(|row| row.pcd_res.is_some())
+                {
+                    // 470-474.
+                    annot
+                        .scopes
+                        .warn(WarningKind::ConstraintOnGadt, loc.0, NONE, 0);
+                }
+                self.constructors(annot, recursive, type_index, constructors, unboxed, stated)?;
             }
             TypeKind::Ptype_abstract | TypeKind::Ptype_open => {}
         }
@@ -1261,8 +1307,8 @@ impl Decls {
     /// [`MemberRow`] a constructor on the way; then the arguments of each
     /// in order under the fixed policy (`make_constructor` without a
     /// result, 309-311, and `transl_constructor_arguments env true`,
-    /// 239-242). No type of an argument is polymorphic: the grammar has no
-    /// binder there.
+    /// 239-242), or [`Decls::stated_constructor`]. No type of an argument is
+    /// polymorphic: the grammar has no binder there.
     ///
     /// The plain layout (step 16 of CHECKER_REWRITE 10.3) needs nothing
     /// more: `check_invariant` tells constructors apart by their names, and
@@ -1276,6 +1322,7 @@ impl Decls {
     fn constructors(
         &mut self,
         annot: &mut Annot<'_>,
+        recursive: bool,
         type_index: u32,
         constructors: &[ConstructorDeclaration],
         unboxed: bool,
@@ -1295,8 +1342,17 @@ impl Decls {
             if flags & MEMBER_WARNS != 0 && !reads_a_reason(annot.arena, constructor)? {
                 flags &= !MEMBER_WARNS;
             }
-            self.member(annot, constructor.pcd_name.txt, types, flags)?;
             types += len;
+            if constructor.pcd_res.is_some() {
+                if !recursive {
+                    return Err(Stop::Error);
+                }
+                self.rows[type_index as usize].flags |= RESULTS;
+                flags |= MEMBER_RESULT;
+                types += 1;
+            }
+            let first = types - len - u32::from(flags & MEMBER_RESULT != 0);
+            self.member(annot, constructor.pcd_name.txt, first, flags)?;
         }
         self.rows[type_index as usize].member_len = constructors.len() as u32;
         if stated {
@@ -1306,6 +1362,10 @@ impl Decls {
             if stated {
                 self.constructor_tag(annot.arena, constructor)?;
             }
+            if let Some(result) = constructor.pcd_res {
+                self.stated_constructor(annot, type_index, constructor, result)?;
+                continue;
+            }
             for &argument in tuple_arguments(constructor)? {
                 #[cfg(test)]
                 super::steps::tick();
@@ -1313,6 +1373,45 @@ impl Decls {
                 self.types.push(ty);
             }
         }
+        Ok(())
+    }
+
+    /// The arguments of a constructor and the result it states
+    /// (`make_constructor`, compiler/ml/typedecl.ml:312-333): one set of type
+    /// variables of its own for both, whatever the declaration has of these names.
+    /// `Constraint_failed` for a result that is another type, as it is written:
+    /// no abbreviation is expanded.
+    ///
+    /// Cost: 1 step an argument, its annotation's, the result's, and
+    /// `TypeVars::narrow` and `TypeVars::widen`. (R6c)
+    fn stated_constructor(
+        &mut self,
+        annot: &mut Annot<'_>,
+        type_index: u32,
+        constructor: &ConstructorDeclaration,
+        result: CoreTypeIdx,
+    ) -> Result<(), Stop> {
+        let global_level = annot.st.vars.global_level;
+        let aside = annot.st.vars.narrow();
+        annot.st.vars.reset(annot.c.g.level);
+        for &argument in tuple_arguments(constructor)? {
+            #[cfg(test)]
+            super::steps::tick();
+            let ty = annot.transl_simple_type(argument, false)?;
+            self.types.push(ty);
+        }
+        let ty = annot.transl_simple_type(result, false)?;
+        let head = annot.c.g.repr(ty);
+        let node = annot.c.g.nodes[head.0 as usize];
+        if node.tag() != CONSTR || node.a != type_index {
+            let row = self.rows[type_index as usize];
+            let params = row.params as usize..row.params as usize + usize::from(row.arity);
+            let own = own_type(&mut annot.c.g, type_index, &self.params[params]);
+            let loc = annot.arena.get_core_type(result).ptyp_loc.0;
+            return Err(self.refuse(DeclErrorKind::ConstraintFailed, loc, ty, own));
+        }
+        self.types.push(ty);
+        annot.st.vars.widen(global_level, aside);
         Ok(())
     }
 
@@ -1625,7 +1724,10 @@ impl Decls {
                 for member in &mut self.members[members] {
                     #[cfg(test)]
                     super::steps::tick();
-                    member.result = result;
+                    member.result = match member.stated() {
+                        Some(at) => c.g.repr(self.types[at]),
+                        None => result,
+                    };
                 }
             }
             if row.manifest.0 != NONE {
@@ -1641,14 +1743,15 @@ impl Decls {
     }
 
     /// O(1): the range of the types of every member of a declaration in
-    /// [`Decls::types`]: they are translated one after the other.
+    /// [`Decls::types`], stated results too: they are translated one after the
+    /// other.
     pub(super) fn types_of(&self, row: DeclRow) -> std::ops::Range<usize> {
         if row.member_len == 0 {
             return 0..0;
         }
         let first = self.members[row.members as usize];
         let last = self.members[(row.members + row.member_len) as usize - 1];
-        first.types as usize..last.types().end
+        first.types as usize..last.end()
     }
 
     /// `expand::INHERITS` and `expand::OPEN_ROW` on the rows of the
@@ -1736,6 +1839,21 @@ fn tuple_arguments(constructor: &ConstructorDeclaration) -> Result<&[CoreTypeIdx
         ConstructorArguments::Pcstr_tuple(arguments) => Ok(arguments),
         ConstructorArguments::Pcstr_record(_) => Err(Stop::Declined(Declined::InlineRecord)),
     }
+}
+
+/// The first constructor of a group that states its result (`enter_type`,
+/// compiler/ml/typedecl.ml:67-77). O(constructors): asked when a group is refused.
+#[cold]
+fn first_stated(group: &[TypeDeclaration]) -> Option<u32> {
+    group
+        .iter()
+        .find_map(|declaration| match &declaration.ptype_kind {
+            TypeKind::Ptype_variant(constructors) => constructors
+                .iter()
+                .find(|constructor| constructor.pcd_res.is_some())
+                .map(|constructor| constructor.pcd_loc.0),
+            _ => None,
+        })
 }
 
 /// O(1), no allocation beyond the pool: a generic node of the tuple whose

@@ -7,7 +7,7 @@
 //! the seven bits of a row or a parameter is set once.
 
 use super::decl::{
-    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
+    ABSTRACT, Decls, DeclErrorKind, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
 };
 use super::decl_runtime::Content;
 use super::expand::{ABBREV, ExpandMode, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS};
@@ -85,7 +85,9 @@ const UPPER: u32 = NONE - 2;
 /// object is (compiler/ml/typedecl.ml:1127-1133).
 const BOTH: u32 = NONE - 3;
 
-/// A parameter of the group.
+/// A parameter of the group, or an argument of a result that a constructor
+/// states, which stands for one in that constructor (`compute_variance_gadt`,
+/// compiler/ml/typedecl.ml:1284-1312).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Param {
@@ -94,17 +96,28 @@ pub struct Param {
     /// The parameter of the same declaration that is the same node, or
     /// `NONE`.
     same: u32,
-    /// The first of the parts read through it, or `NONE`.
+    /// The first of the parts read through it, or `NONE`; of a parameter only.
     readers: u32,
+    /// The row of the parameter: of a parameter its own, so always when no
+    /// constructor states its result; of an argument of a result the one it
+    /// stands for.
+    of: u32,
     stated: Stated,
 }
 
 /// A declaration with a variable that is in a parameter and is none
-/// ([`Decls::held_variables`]). (R5a-8)
+/// ([`Decls::held_variables`]), or a constructor that states its result and has
+/// one there. (R5a-8, R6c)
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Held {
     type_index: u32,
+    /// The constructor's row of `Decls::members`; `NONE` for the declaration
+    /// itself, so always when no constructor states its result.
+    member: u32,
+    /// The first of its rows of [`Properties::params`], one a parameter: for the
+    /// declaration itself those of its own parameters.
+    params: u32,
     /// Its rows of [`Properties::flows`].
     flows: [u32; 2],
 }
@@ -304,20 +317,27 @@ impl Properties {
         }
     }
 
-    /// Parameter `at` of the group from what its node has now; when it got a
-    /// bit it had not, its readers read it again. `first` is the byte of the
-    /// group's first parameter. 1 step, and 1 a reader then.
+    /// Row `at` of [`Properties::params`] from what its node has now; when its
+    /// parameter got a bit it had not, the readers read it again. `first` is the
+    /// byte of the group's first parameter. A parameter of
+    /// [`Definition::Constructors`] has the union of what the constructors give it,
+    /// and all when that is both ways (compiler/ml/typedecl.ml:1347-1351). 1 step,
+    /// and 1 a reader then.
     fn grow(&mut self, occurs: &mut [u8], first: u32, at: u32) {
         #[cfg(test)]
         super::steps::tick();
-        let param = self.params[at as usize];
+        let param = &self.params[at as usize];
         let variance = of_parameter(self.flows[param.flow as usize].variance, param.stated);
-        let byte = &mut occurs[(first + at) as usize];
+        let byte = &mut occurs[(first + param.of) as usize];
         if variance & !*byte == 0 {
             return;
         }
         *byte |= variance;
-        let mut reader = param.readers;
+        let constructors = param.stated.definition == Definition::Constructors;
+        if constructors && *byte & POS != 0 && *byte & NEG != 0 {
+            *byte = FULL;
+        }
+        let mut reader = self.params[param.of as usize].readers;
         while reader != NONE {
             self.read(occurs, reader);
             reader = self.parts[reader as usize].next;
@@ -368,6 +388,9 @@ pub enum Definition {
     Manifest,
     /// A record or a variant (`concr`).
     Datatype,
+    /// A variant with a constructor that states its result: each constructor is
+    /// read as one of a private type (compiler/ml/typedecl.ml:1289, 1310).
+    Constructors,
 }
 
 /// What a parameter's declaration says about it, besides its occurrences.
@@ -416,9 +439,11 @@ pub fn of_parameter(v: u8, stated: Stated) -> u8 {
     if stated.definition == Definition::None {
         return made;
     }
-    let concrete = stated.definition == Definition::Datatype;
+    let constructors = stated.definition == Definition::Constructors;
+    let concrete = constructors || stated.definition == Definition::Datatype;
+    let private = constructors || stated.private;
     let mut v = v;
-    if stated.private || !stated.variable {
+    if private || !stated.variable {
         v |= made;
     }
     if concrete {
@@ -433,7 +458,7 @@ pub fn of_parameter(v: u8, stated: Stated) -> u8 {
             };
         }
     }
-    if concrete || stated.private {
+    if concrete || private {
         v = v & !MAY_WEAK | if v & MAY_NEG != 0 { MAY_WEAK } else { 0 };
     }
     v
@@ -477,9 +502,9 @@ impl Decls {
     /// the rows. `Stop::Error` for `Bad_immediate_attribute`, and for
     /// `Bad_variance` of a parameter that is a variable, and of a variable
     /// that is in a parameter and is none ([`Decls::held_variables`]).
-    /// `Varying_anonymous` needs a stated result (R6c). Neither is asked of
-    /// a type whose name starts with `#` (`is_hash`, 1360-1362 and
-    /// 1427-1431); `@immediate` is.
+    /// Neither is asked of a type whose name starts with `#` (`is_hash`,
+    /// 1360-1362 and 1427-1431); `@immediate` is. `Varying_anonymous`:
+    /// [`Decls::check_anonymous`].
     ///
     /// OCaml's rounds only add bits, and every rule keeps the order of the
     /// variances, so they end in the least solution, which does not depend on
@@ -512,8 +537,9 @@ impl Decls {
         for (at, declaration) in group.iter().enumerate() {
             self.params_of(c, self.group + at as u32, declaration);
         }
+        let own = self.properties.params.len();
         for at in self.group..self.group + self.group_len {
-            self.flows_of(c, at, first);
+            self.flows_of(c, at, first)?;
         }
         let properties = &mut self.properties;
         properties.end_flows();
@@ -539,6 +565,13 @@ impl Decls {
                 }
             }
             c.types.injective_bits[at as usize] = injective;
+        }
+        // The arguments of stated results. No variant is a `#` type.
+        let Properties { params, flows, .. } = &self.properties;
+        for param in &params[own..] {
+            if param.stated.refuses(flows[param.flow as usize].variance) {
+                return Err(Stop::Error);
+            }
         }
         let first = self.group;
         let held = &mut self.properties.held;
@@ -584,24 +617,24 @@ impl Decls {
     /// product is OCaml's cost for every declaration with such a variable.
     #[cold]
     fn held_variables(&mut self, c: &mut Checker) -> Result<(), Stop> {
-        let base = self.rows[self.group as usize].params;
         for at in 0..self.properties.held.len() {
-            let Held {
-                type_index,
-                flows: [start, end],
-            } = self.properties.held[at];
-            let row = self.rows[type_index as usize];
+            let held = &self.properties.held[at];
+            let (type_index, member, params) = (held.type_index, held.member, held.params);
+            let [start, end] = held.flows;
+            let arity = self.rows[type_index as usize].arity;
             // The types of the parameters, with the variance written (1196-1205).
             let marks = self.marks(c.g.nodes.len() as u32);
             let seeds = self.properties.flows.len() as u32;
-            for at in row.params..row.params + u32::from(row.arity) {
+            for at in params..params + u32::from(arity) {
                 #[cfg(test)]
                 super::steps::tick();
-                let stated = self.properties.params[(at - base) as usize].stated;
+                let param = &self.properties.params[at as usize];
+                let (flow, stated) = (param.flow, param.stated);
                 if stated.variable {
                     continue;
                 }
-                let flow = self.flow(c, marks, seeds, self.params[at as usize]);
+                let ty = self.properties.flows[flow as usize].ty;
+                let flow = self.flow(c, marks, seeds, ty);
                 let variance = match stated.signs() {
                     (true, true) => FULL,
                     (true, false) => COVARIANT,
@@ -629,9 +662,12 @@ impl Decls {
                 if let Some(met) = self.mark(c, ty).checked_sub(nodes) {
                     let variance = self.properties.flows[(seeds + met) as usize].variance;
                     self.properties.deduced[(at - start) as usize] = variance;
+                } else if member != NONE {
+                    // An existential: it is in no parameter (`fvl`).
+                    self.properties.flows[at as usize].free = false;
                 }
             }
-            self.body_rows(c, type_index, start, end);
+            self.body_rows(c, type_index, member, start, end);
             if self.deduce_body(start, end).is_ok() {
                 self.properties.deduced.clear();
                 continue;
@@ -697,9 +733,11 @@ impl Decls {
         Ok(())
     }
 
-    /// [`Properties::roots`]: the rows of the manifest and of the members of a
-    /// declaration whose rows are those from `start` to `end`. 1 step a type.
-    fn body_rows(&mut self, c: &mut Checker, type_index: u32, start: u32, end: u32) {
+    /// [`Properties::roots`]: the rows of the arguments of constructor `member`,
+    /// or, without one, of the manifest and of the members of a declaration that
+    /// state no result; its rows are those from `start` to `end`. 1 step a type,
+    /// O(members).
+    fn body_rows(&mut self, c: &mut Checker, type_index: u32, member: u32, start: u32, end: u32) {
         let row = self.rows[type_index as usize];
         let marks = self.marks(end - start);
         for at in start..end {
@@ -710,10 +748,20 @@ impl Decls {
         }
         let mut roots = std::mem::take(&mut self.properties.roots);
         roots.clear();
-        if row.manifest.0 != NONE {
-            roots.push(row.manifest);
+        if member != NONE {
+            roots.extend_from_slice(&self.types[self.members[member as usize].types()]);
+        } else {
+            if row.manifest.0 != NONE {
+                roots.push(row.manifest);
+            }
+            for member in
+                &self.members[row.members as usize..(row.members + row.member_len) as usize]
+            {
+                if member.stated().is_none() {
+                    roots.extend_from_slice(&self.types[member.types()]);
+                }
+            }
         }
-        roots.extend_from_slice(&self.types[self.types_of(row)]);
         for ty in &mut roots {
             let node = c.g.repr(*ty);
             ty.0 = start + (*self.mark(c, node) - marks);
@@ -879,7 +927,8 @@ impl Decls {
     /// `type t = |` is no syntax, so no variant without constructors gets here;
     /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration,
     /// 1 a tag of a manifest that is a variant, and a binary search of the
-    /// declarations that say what they are at run time.
+    /// declarations that say what they are at run time; O(members) for a variant
+    /// with stated results.
     fn immediacies(&mut self, c: &mut Checker) -> Result<(), Stop> {
         let group = self.group..self.group + self.group_len;
         for type_index in group.clone() {
@@ -887,6 +936,10 @@ impl Decls {
             super::steps::tick();
             let row = self.rows[type_index as usize];
             let immediate = match row.kind {
+                VARIANT if row.states_results() => self.members
+                    [row.members as usize..(row.members + row.member_len) as usize]
+                    .iter()
+                    .all(|member| member.types().is_empty()),
                 VARIANT => row.member_len != 0 && self.types_of(row).is_empty(),
                 ABSTRACT => row.manifest.0 == NONE && row.flags & MARKED_IMMEDIATE != 0,
                 _ => false,
@@ -952,6 +1005,7 @@ impl Decls {
         let definition = match row.kind {
             ABSTRACT if row.manifest.0 == NONE => Definition::None,
             ABSTRACT => Definition::Manifest,
+            _ if row.states_results() => Definition::Constructors,
             _ => Definition::Datatype,
         };
         for (position, &(_, written)) in declaration.ptype_params.iter().enumerate() {
@@ -962,6 +1016,7 @@ impl Decls {
                 flow: NONE,
                 same: NONE,
                 readers: NONE,
+                of: self.properties.params.len() as u32,
                 stated: Stated {
                     written,
                     definition,
@@ -978,9 +1033,10 @@ impl Decls {
     /// 1280-1286, 1354-1359). `first` is the byte of the group's first
     /// parameter. A declaration with a variable that is no parameter is
     /// [`Held`]: every variable is below a parameter (step 15), so it is one
-    /// of `fvl` (1190-1194). 1 step a member's type, and
+    /// of `fvl` (1190-1194). A constructor that states its result has rows of its
+    /// own ([`Decls::stated_flows`]). 1 step a member's type, and
     /// [`Decls::parts_of_flows`].
-    fn flows_of(&mut self, c: &mut Checker, type_index: u32, first: u32) {
+    fn flows_of(&mut self, c: &mut Checker, type_index: u32, first: u32) -> Result<(), Stop> {
         let row = self.rows[type_index as usize];
         let base = self.rows[self.group as usize].params;
         // A node's mark is this one and the number of its row in the
@@ -1000,6 +1056,9 @@ impl Decls {
         }
         for at in row.members..row.members + row.member_len {
             let member = self.members[at as usize];
+            if member.stated().is_some() {
+                continue;
+            }
             let mutable = member.flags & MEMBER_MUTABLE != 0;
             for at in member.types() {
                 let flow = self.flow(c, marks, start, self.types[at]);
@@ -1011,9 +1070,146 @@ impl Decls {
             let end = self.properties.flows.len() as u32;
             self.properties.held.push(Held {
                 type_index,
+                member: NONE,
+                params: row.params - base,
                 flows: [start, end],
             });
         }
+        if row.states_results() {
+            for at in row.members..row.members + row.member_len {
+                self.stated_flows(c, type_index, at, first)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The types of a constructor that states its result
+    /// (`compute_variance_gadt`, compiler/ml/typedecl.ml:1291-1311): the arguments
+    /// of the result are its parameters. 1 step a parameter and an argument,
+    /// [`Decls::check_anonymous`] and [`Decls::parts_of_flows`]. (R6c)
+    fn stated_flows(
+        &mut self,
+        c: &mut Checker,
+        type_index: u32,
+        member: u32,
+        first: u32,
+    ) -> Result<(), Stop> {
+        let row = self.members[member as usize];
+        let Some(result) = row.stated() else {
+            return Ok(());
+        };
+        let own = self.rows[type_index as usize].params - self.rows[self.group as usize].params;
+        let result = c.g.repr(self.types[result]);
+        let result = c.g.nodes[result.0 as usize];
+        self.check_anonymous(c, type_index, own, result)?;
+        let marks = self.marks(c.g.nodes.len() as u32);
+        let start = self.properties.flows.len() as u32;
+        let params = self.properties.params.len() as u32;
+        let mut variables = true;
+        for at in 0..result.arity() {
+            #[cfg(test)]
+            super::steps::tick();
+            let ty = c.g.repr(c.g.lists[(result.b + 1 + at) as usize]);
+            let variable = c.g.nodes[ty.0 as usize].tag() == VAR;
+            variables &= variable;
+            let flow = self.flow(c, marks, start, ty);
+            let same =
+                std::mem::replace(&mut self.properties.flows[flow as usize].param, params + at);
+            let stated = self.properties.params[(own + at) as usize].stated;
+            self.properties.params.push(Param {
+                flow,
+                same,
+                readers: NONE,
+                of: own + at,
+                stated: Stated { variable, ..stated },
+            });
+        }
+        for at in row.types() {
+            let flow = self.flow(c, marks, start, self.types[at]);
+            self.properties.raise(flow, COVARIANT);
+        }
+        // Without a type among the arguments of the result there is no variable
+        // to deduce (1190-1194), only existentials.
+        if self.parts_of_flows(c, marks, start, first) && !variables {
+            let end = self.properties.flows.len() as u32;
+            self.properties.held.push(Held {
+                type_index,
+                member,
+                params,
+                flows: [start, end],
+            });
+        }
+        Ok(())
+    }
+
+    /// `Varying_anonymous` (compiler/ml/typedecl.ml:1270-1275, 1294-1308): where the
+    /// declaration writes `+` or `-`, the result has a variable that no other
+    /// argument of it has. `own` is the first of the declaration's rows of
+    /// [`Properties::params`], `result` the node of the result.
+    ///
+    /// O(parameters) without a sign; else 1 step a node of the result. OCaml
+    /// looks through the variables of all the others for each. (R6c)
+    fn check_anonymous(
+        &mut self,
+        c: &mut Checker,
+        type_index: u32,
+        own: u32,
+        result: Node,
+    ) -> Result<(), Stop> {
+        let arity = result.arity();
+        let signed = |decls: &Decls, at: u32| {
+            decls.properties.params[(own + at) as usize].stated.written != Variance::Invariant
+        };
+        if !(0..arity).any(|at| signed(self, at)) {
+            return Ok(());
+        }
+        let marks = self.marks(2);
+        let (signs, met) = (marks, marks + 1);
+        let mut work = std::mem::take(&mut self.properties.work);
+        let mut varying = false;
+        for at in 0..arity {
+            let ty = c.g.repr(c.g.lists[(result.b + 1 + at) as usize]);
+            if !signed(self, at) {
+                work.push(ty);
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            varying |= c.g.nodes[ty.0 as usize].tag() != VAR;
+            varying |= std::mem::replace(self.mark(c, ty), signs) == signs;
+        }
+        while !varying && let Some(ty) = work.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            let ty = c.g.repr(ty);
+            let before = std::mem::replace(self.mark(c, ty), met);
+            varying = before == signs;
+            if before == met {
+                continue;
+            }
+            let node = c.g.nodes[ty.0 as usize];
+            if node.head & EXTENDED != 0
+                && matches!(
+                    c.extras.descriptors[node.a as usize],
+                    ExtraDescriptor::Variant(_)
+                )
+            {
+                c.each_row_type(node, |ty, _| work.push(ty));
+                continue;
+            }
+            let mut at = 0;
+            while let Some(child) = c.child(node, at) {
+                work.push(child);
+                at += 1;
+            }
+        }
+        work.clear();
+        self.properties.work = work;
+        if varying {
+            let loc = self.rows[type_index as usize].loc;
+            return Err(self.refuse(DeclErrorKind::VaryingAnonymous, loc, Ty(NONE), Ty(NONE)));
+        }
+        Ok(())
     }
 
     /// The parts of the types from row `start` on, whose marks start at

@@ -73,7 +73,8 @@ const BOTH: &[(&str, Says)] = &[
     ("type tNN = {f: {g: int}}", Scan(Declined::InlineRecord)),
     ("type tNN = A({x: int})", Scan(Declined::InlineRecord)),
     ("type tNN = A | ...int", Scan(Declined::VariantSpread)),
-    ("type tNN = | A: tNN", Scan(Declined::GadtConstructor)),
+    ("type tNN = | A: tNN", Walk(Stop::Error)),
+    ("type rec tNN = | A: tNN", Checked),
     ("@unboxed type tNN = A(int)", Checked),
     ("@tag(\"k\") type tNN = A(int)", Checked),
     ("type tNN = | @as(1) A", Checked),
@@ -236,8 +237,8 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::InlineRecord,
         ),
         (
-            "type t = | @as(1) A | B: t".into(),
-            Declined::GadtConstructor,
+            "type t = | @as(1) A | B: t | C({x: int})".into(),
+            Declined::InlineRecord,
         ),
         (
             "type t<'a> = A | ...int constraint 'a = int".into(),
