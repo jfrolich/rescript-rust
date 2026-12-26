@@ -1043,14 +1043,12 @@ fn decl_attr_to_parser_attr(
     arena: &ParseArena,
     attr: &crate::types::decl::Attribute,
 ) -> ParsedAttribute {
+    // An attribute of a label or a constructor of another file, which this one spreads,
+    // can have a name that this file has not.
+    let name = &attr.attr_name.txt;
     let name_idx = arena
-        .find_string_idx(&attr.attr_name.txt)
-        .unwrap_or_else(|| {
-            panic!(
-                "decl attribute name must already be interned in ParseArena: {}",
-                attr.attr_name.txt
-            )
-        });
+        .find_string_idx(name)
+        .unwrap_or_else(|| arena.push_typecheck_string(name.to_string()));
     (
         Located::mknoloc(name_idx),
         ParsedPayload::PStr(Box::default()),

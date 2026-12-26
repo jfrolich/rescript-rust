@@ -1,0 +1,1 @@
+- Spreading a record or a variant of another file no longer stops the compiler when one of its fields or constructors has a doc comment or another attribute whose name the spreading file does not use.
