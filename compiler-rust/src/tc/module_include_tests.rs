@@ -5,7 +5,7 @@
 use super::decl_oracle::{Library, old_options, parsed, unit_of};
 use super::graph::NONE;
 use super::report_tests::{reports_of, todays_reports_of};
-use super::scope::{Key, WarningKind};
+use super::scope::{Key, Resolved, ResolvedKind, UNIT_MASK, WarningKind};
 use super::unit::Unit;
 use super::{Declined, Stop, steps};
 use crate::diagnostics::WarningConfig;
@@ -600,43 +600,37 @@ fn aliases_are_included_as_ocaml_includes_them() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The same of a module of another unit; what is wanted of one item by item is not compared
-/// yet, and declines.
+/// The same of a module of another unit.
 #[test]
 fn an_alias_of_another_unit_is_included() {
     let mut wrong = Vec::new();
-    for (interface, implementation, expected, declines) in [
-        ("module N: {let x: int}", "module N = Dep", Accepted, true),
-        ("module N = Dep", "module N = Dep", Accepted, false),
-        ("module N = Dep", "module N = Far", Refused, false),
+    for (interface, implementation, expected) in [
+        ("module N: {let x: int}", "module N = Dep", Accepted),
+        ("module N = Dep", "module N = Dep", Accepted),
+        ("module N = Dep", "module N = Far", Refused),
         (
             "module N: {type t<'a>}\nlet z: N.t<int>",
             "module N = Dep\nlet z = Dep.make(1)",
             Accepted,
-            true,
         ),
         (
             "module N = Dep\nlet y: int",
             "module N = Dep\nlet y = \"a\"",
             Refused,
-            false,
         ),
-        ("module N = Dep", "module N = {}", Refused, false),
+        ("module N = Dep", "module N = {}", Refused),
         (
             "module N = Dep",
             "module O = Dep\nmodule N = O",
             Accepted,
-            false,
         ),
         (
             "module N = Dep\nlet y: N.t<int>",
             "module N = Dep\nlet y = Dep.make(1)",
             Accepted,
-            false,
         ),
     ] {
         let answer = match expected {
-            _ if declines => Err(Stop::Declined(Declined::Module)),
             Accepted => Ok(()),
             Refused | NoInterface => Err(Stop::Error),
         };
@@ -652,6 +646,322 @@ fn an_alias_of_another_unit_is_included() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Another unit whose module a unit has under a name.
+const DEP: &str = r#"type t = A | B(int)
+type r = {a: int, mutable b: string}
+type abs
+type p<'a> = array<'a>
+type pv = private int
+let x = 1
+let mk = (): t => A
+let id = x => x
+external f: int => int = "f"
+exception E(int)
+@deprecated("old") let old = 1
+module I = {type i = J
+let j = J
+let k = 2}
+module L = I
+external mkabs: unit => abs = "mkabs"
+let last = "z"
+type rw = private [> #a]
+type ro = private {.."a": int}
+type im = int
+module F = {exception G(im)
+let x = "f"
+type t = K}
+exception Two(int, string)
+type dc = @deprecated("no") DA | DB
+@unboxed type ub = U(string)
+type imm = private {im: int}"#;
+
+/// An alias of another unit's module is wanted item by item: what is compared is what that
+/// unit has, whose types are its own (`Mtype.strengthen`).
+#[test]
+fn a_module_of_another_unit_is_included_item_by_item() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        ("module N: {let x: int}", "module N = Dep", Accepted),
+        ("module N: {let x: string}", "module N = Dep", Refused),
+        ("module N: {let q: int}", "module N = Dep", Refused),
+        (
+            "module N: {let last: string\nlet x: int}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {let id: 'a => 'a}", "module N = Dep", Accepted),
+        ("module N: {let id: int => int}", "module N = Dep", Accepted),
+        (
+            "module N: {type t = A | B(int)\nlet mk: unit => t}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type t = A | B(string)}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {type t = Dep.t = A | B(int)}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type t\nlet mk: unit => t}\nlet z: N.t",
+            "module N = Dep\nlet z = Dep.A",
+            Accepted,
+        ),
+        (
+            "module N: {type t = Dep.t}\nlet z: Dep.t",
+            "module N = Dep\nlet z = N.A",
+            Accepted,
+        ),
+        ("module N: {type t = Dep.r}", "module N = Dep", Refused),
+        (
+            "module N: {type r = {a: int, mutable b: string}}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type r = {a: int, b: string}}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {type abs\nlet mkabs: unit => abs}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type p<'a> = array<'a>}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {type p<+'a>}", "module N = Dep", Refused),
+        (
+            "module N: {type p<'a> = option<'a>}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {type pv = private int}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {type pv = int}", "module N = Dep", Refused),
+        ("module N: {type pv}", "module N = Dep", Accepted),
+        (
+            "module N: {external f: int => int = \"f\"}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {external f: int => int = \"g\"}",
+            "module N = Dep",
+            Refused,
+        ),
+        ("module N: {let f: int => int}", "module N = Dep", Accepted),
+        (
+            "module N: {external x: int = \"x\"}",
+            "module N = Dep",
+            Refused,
+        ),
+        ("module N: {exception E(int)}", "module N = Dep", Accepted),
+        ("module N: {exception E(string)}", "module N = Dep", Refused),
+        (
+            "module N: {module I: {type i\nlet k: int}}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {module I: {let k: string}}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {module L: {let k: int}}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {module I: {let k: int}\nmodule L = I}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {module I = Dep.I}", "module N = Dep", Accepted),
+        ("module N: {module L = Dep.I}", "module N = Dep", Accepted),
+        ("module N: {let k: int}", "module N = Dep.I", Accepted),
+        (
+            "module N: {let k: int}",
+            "module O = Dep\nmodule N = O.L",
+            Accepted,
+        ),
+        (
+            "module M: {module N: {let x: int}}",
+            "module M = {module N = Dep}",
+            Accepted,
+        ),
+        (
+            "module N: {module I: {type i\nlet j: i}\ntype t}\nlet z: N.I.i",
+            "module N = Dep\nlet z = Dep.I.J",
+            Accepted,
+        ),
+        (
+            "module N: {type t}\nmodule P: {type t}\nlet z: P.t",
+            "module N = Dep\nmodule P = Dep\nlet z = N.A",
+            Accepted,
+        ),
+        (
+            "type cell<'a> = {mutable c: 'a}\nmodule N: {type t}\nlet r: cell<option<N.t>>",
+            "type cell<'a> = {mutable c: 'a}\nlet r = {c: None}\nmodule N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type rw = private [> #a]}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {type rw = Dep.rw}", "module N = Dep", Accepted),
+        (
+            "module N: {type rw = private [> #a | #b]}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {type rw = private [> ]}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {type rw}", "module N = Dep", Accepted),
+        (
+            "module N: {type ro = private {..\"a\": int}}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type ro = private {..\"a\": string}}",
+            "module N = Dep",
+            Refused,
+        ),
+        ("module N: {type pv = Dep.pv}", "module N = Dep", Accepted),
+        (
+            "module N: {type imm = private {im: int}}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type imm = {im: int}}",
+            "module N = Dep",
+            Refused,
+        ),
+        ("module N: {@immediate type im}", "module N = Dep", Accepted),
+        ("module N: {@immediate type r}", "module N = Dep", Refused),
+        (
+            "module N: {@unboxed type ub = U(string)}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {type ub = U(string)}", "module N = Dep", Refused),
+        ("module N: {type t = B(int) | A}", "module N = Dep", Refused),
+        ("module N: {type t = A}", "module N = Dep", Refused),
+        ("module N: {type t = {a: int}}", "module N = Dep", Refused),
+        ("module N: {type t<'a>}", "module N = Dep", Refused),
+        (
+            "module N: {module F: {exception G(int)}}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {exception Two(int, string)}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {exception Two(int)}", "module N = Dep", Refused),
+        ("module N: {exception Zwei}", "module N = Dep", Refused),
+        (
+            "module N: {type t\nmodule F: {type t = K\nlet x: string}\nlet x: int\nlet y: t}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {type t\nmodule F: {type t = K\nlet x: string}\nlet x: int\nlet mk: unit => t}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {module Q: {}}", "module N = Dep", Refused),
+        ("module N: {type dc = DA | DB}", "module N = Dep", Accepted),
+        (
+            "module N: {external mkabs: unit => Dep.abs = \"mkabs\"\nexternal f: int => int = \"f\"}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {external f: (int, int) => int = \"f\"}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {module I: {let j: Dep.L.i\nlet k: int}\nexception E(int)\nlet last: string}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {let x: int}\nlet y: int",
+            "module N = Dep\nlet y = N.x",
+            Accepted,
+        ),
+        (
+            "module N: {let x: int}\nlet y: string",
+            "module N = Dep\nlet y = N.x",
+            Refused,
+        ),
+        (
+            "module N: {type t}\nmodule P = N",
+            "module N = Dep\nmodule P = N",
+            Accepted,
+        ),
+        (
+            "module N: {type t\nlet mk: unit => t}\nmodule P = N\nlet z: P.t",
+            "module N = Dep\nmodule P = N\nlet z = Dep.mk()",
+            Accepted,
+        ),
+        (
+            "module N: {type t\nlet mk: unit => Dep.t}\nlet z: Dep.t",
+            "module N = Dep\nlet z = N.A",
+            Accepted,
+        ),
+        ("module N: {let x: Dep.t}", "module N = Dep", Refused),
+    ] {
+        let answer = match expected {
+            Accepted => Ok(()),
+            Refused | NoInterface => Err(Stop::Error),
+        };
+        let found = verdict_in(Library::new(&[("Dep", DEP)]), interface, implementation);
+        if found != (expected, Some(Ok(answer))) {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {found:?}, not {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Of two values of one name in the interface of another unit, a module of it has the later.
+#[test]
+fn the_later_of_two_values_of_another_unit_is_included() {
+    for (interface, expected, answer) in [
+        ("module N: {let x: string}", Accepted, Ok(())),
+        ("module N: {let x: int}", Refused, Err(Stop::Error)),
+    ] {
+        let mut library = Library::new(&[]);
+        library
+            .add_interface("Dep", "let x: int\nlet x: string", &old_options())
+            .expect("accepted");
+        let found = verdict_in(library, interface, "module N = Dep");
+        assert_eq!(found, (expected, Some(Ok(answer))), "{interface}");
+    }
 }
 
 /// The interface a worker compared a unit with is any other unit to the next one it checks.
@@ -1046,9 +1356,38 @@ fn an_inclusion_warns_of_the_items_of_modules() {
             "module M = {type t = A}\nmodule N = M",
             &["1:13-22 unused constructor A."],
         ),
-    ] as [(&str, &str, &[&str]); 27]
+        // Of another unit, whose constructors are not told as unused.
+        (
+            "module N: {type t\nmodule M: {}\nlet old: int}",
+            "module N = Dep",
+            &[" deprecated: t", " deprecated: M", " deprecated: old"],
+        ),
+        (
+            "module N: {type dc = DA | DB}",
+            "module N = Dep",
+            &[" deprecated: DA", " deprecated: DB"],
+        ),
+        ("module N: {type dc}", "module N = Dep", &[]),
+        (
+            "module N: {external e: int => int = \"e\"}",
+            "module N = Dep",
+            &[" deprecated: e"],
+        ),
+        ("module N: {exception X}", "module N = Dep", &[]),
+        (
+            "module N: {@deprecated let old: int\n@deprecated type t}",
+            "module N = Dep",
+            &[],
+        ),
+    ] as [(&str, &str, &[&str]); 33]
     {
-        let mut library = Library::new(&[]);
+        const DEP: &str = r#"@deprecated("old") let old = 1
+@deprecated type t = int
+@deprecated("m") module M = {}
+type dc = @deprecated("no") DA | @deprecated DB
+@deprecated external e: int => int = "e"
+@deprecated("x") exception X"#;
+        let mut library = Library::new(&[("Dep", DEP)]);
         library
             .add_interface("Case", interface, &old_options())
             .expect(interface);
@@ -1074,8 +1413,21 @@ fn an_inclusion_warns_of_the_items_of_modules() {
                 .filter(|row| row.kind == WarningKind::DeprecatedInclusion);
             let told = told.map(|row| {
                 assert_eq!(row.loc, NONE, "at the file");
-                let key = Key(scopes.binders.key[row.a as usize]);
-                format!(" deprecated: {}", scopes.names.text(key.name()))
+                let ResolvedKind::Import(item) = Resolved(row.a).kind() else {
+                    let key = Key(scopes.binders.key[row.a as usize]);
+                    return format!(" deprecated: {}", scopes.names.text(key.name()));
+                };
+                let member = scopes.imported_members[item as usize];
+                let segment = &scopes.units[(member.origin & UNIT_MASK) as usize].segment;
+                let item = segment.items[member.target as usize];
+                let name = match row.b {
+                    0 => item.name,
+                    constructor => {
+                        let row = segment.type_declarations[item.payload as usize];
+                        segment.members[(row.members + constructor - 1) as usize].name
+                    }
+                };
+                format!(" deprecated: {}", segment.text(name))
             });
             assert_eq!(told.collect::<Vec<_>>(), expected, "{implementation}");
             side.worker.reset();

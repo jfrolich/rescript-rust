@@ -2,8 +2,8 @@
 //! CHECKER_REWRITE.md 10.27): whether a structure has what a published
 //! signature asks for, and where each runtime item of that signature is found
 //! in it. Built so far: values, externals, types and exceptions (`same_declaration`), and
-//! modules, also an alias of one of the unit. An alias of another unit's that is wanted
-//! item by item, and an item of any other kind, decline.
+//! modules, also an alias of one of the unit or of another. An item of any other kind
+//! declines.
 //!
 //! The types of the wanted signature stand for those of the structure: before
 //! anything is compared, the entry of each in `ForeignTypes::slots` gets the type
@@ -13,17 +13,17 @@
 
 use super::bridge::to_old::Externals;
 use super::decl::Decls;
-use super::foreign::{Origin, declined, is_deprecated};
+use super::foreign::{Named, Origin, declined, is_deprecated};
 use super::graph::{NONE, Ty};
 use super::module::Structure;
 use super::name_table::Name;
-use super::names::ModulePlace;
-use super::same_declaration::{Declarations, says_deprecated};
+use super::names::{ModulePlace, TypeTarget};
+use super::same_declaration::{Declarations, Have, HaveException, says_deprecated};
 use super::scope::{
-    Binder, BinderKind, HIDDEN, Key, Namespace, POSITIVE, Resolved, Scopes, TableId, UnitSource,
-    WarningKind,
+    Binder, BinderKind, HIDDEN, Key, Namespace, POSITIVE, Resolved, ResolvedKind, Scopes, TableId,
+    UNIT_MASK, UnitSource, WarningKind,
 };
-use super::segment::{ModuleTypeRow, Range, Segment, SignatureKind};
+use super::segment::{EXTENSION_PAYLOAD, ModuleTypeRow, Range, Segment, SignatureKind};
 use super::unify::Checker;
 use super::unit::{Item, Items};
 use super::walk::WalkState;
@@ -32,9 +32,10 @@ use super::walk::value::arity;
 use super::{Declined, Stop};
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::PrimitiveRepr;
-use crate::types::decl::PrimKind;
+use crate::types::decl::{PrimKind, PrimitiveDescription};
 use crate::types::external_ffi_types::inclusion_compatible;
 use std::cell::OnceCell;
+use std::sync::Arc;
 
 /// What an inclusion reads and writes: the kernel asks for one too, between two
 /// packages, where no walk is on the way. Marks go to `scopes`, links to `c`, types
@@ -66,7 +67,7 @@ pub struct Wanted {
     pub signature: u32,
 }
 
-/// Two signatures that are compared, those of the unit first: 24 bytes. A module of the
+/// Two signatures that are compared, those of the unit first: 32 bytes. A module of the
 /// wanted one that is a signature itself is a row too, before anything is compared,
 /// since an item after it can name its types.
 #[derive(Clone, Copy)]
@@ -74,6 +75,10 @@ struct Level {
     /// The members of the module that is compared; [`NONE`]: the unit, whose scope is
     /// open.
     table: u32,
+    /// That module when it is one of another unit: an index of [`Includes::units`], or
+    /// [`NONE`], and its row of `SignaturePools::signatures`.
+    unit: u32,
+    given: u32,
     /// A row of `SignaturePools::signatures`.
     signature: u32,
     /// Its [`Includes::pairs`].
@@ -87,6 +92,8 @@ impl Level {
     fn new(table: u32, signature: u32) -> Level {
         Level {
             table,
+            unit: NONE,
+            given: NONE,
             signature,
             pairs: Range::default(),
             missing: 0,
@@ -95,7 +102,7 @@ impl Level {
     }
 }
 
-/// The member `name` of `table`, or of the unit for [`NONE`]. What is `%%private` is in a
+/// The item `name` of `table`, or of the unit for [`NONE`]. What is `%%private` is in a
 /// module whose name nobody can write. 1 step, or `Scopes::search`.
 fn member_of(
     scopes: &Scopes,
@@ -103,14 +110,14 @@ fn member_of(
     table: u32,
     name: Name,
     namespace: Namespace,
-) -> Option<Binder> {
+) -> Option<Resolved> {
     let key = Key::new(name, namespace);
     if table == NONE {
-        return scopes.declared_in(have, key);
+        return scopes.declared_in(have, key).map(Resolved::binder);
     }
     let table = TableId(table);
     let row = scopes.search(table, key)?;
-    Some(Binder(scopes.member(table, row).target))
+    Some(scopes.resolved(table, row))
 }
 
 /// In [`Includes::pairs`]: the wanted module is an alias.
@@ -124,6 +131,8 @@ struct Open {
     next: u32,
     /// How many runtime items the module has.
     runtime: u32,
+    /// The places of those of another unit's, in [`Includes::given_places`].
+    places: Range,
     /// Where its rows begin in [`Includes::rows`].
     first_row: u32,
 }
@@ -139,7 +148,14 @@ struct OwnExternal {
     arity: u32,
 }
 
-/// A wanted item and the binder that gives it.
+/// Another unit whose modules are compared.
+struct Given {
+    /// Its index of `Scopes::units`.
+    unit: u32,
+    segment: Arc<Segment>,
+}
+
+/// A wanted item and the one that gives it.
 #[derive(Clone, Copy)]
 struct Pair<'a, 's> {
     segment: &'s Segment,
@@ -148,7 +164,59 @@ struct Pair<'a, 's> {
     unit: u32,
     /// A row of `ordered_items`.
     item: u32,
-    binder: Binder,
+    have: Side<'a, 's>,
+}
+
+/// What gives a wanted item.
+#[derive(Clone, Copy)]
+enum Side<'a, 's> {
+    Own(Binder),
+    /// An item of another unit.
+    Import(Import<'a, 's>),
+}
+
+#[derive(Clone, Copy)]
+struct Import<'a, 's> {
+    item: Resolved,
+    unit: u32,
+    segment: &'s Segment,
+    externals: &'a OnceCell<Externals<'s>>,
+    /// The declaration, in the pool of its kind.
+    row: u32,
+}
+
+impl Side<'_, '_> {
+    fn item(self) -> Resolved {
+        match self {
+            Side::Own(binder) => Resolved::binder(binder),
+            Side::Import(import) => import.item,
+        }
+    }
+}
+
+impl Import<'_, '_> {
+    /// Its types are those of its unit, however the module is reached.
+    fn origin(&self) -> Origin {
+        Origin {
+            unit: self.unit,
+            instance: NONE,
+        }
+    }
+
+    /// [`deprecated`] of it. O(attributes).
+    fn deprecated(&self, scopes: &mut Scopes, own: Range, segment: &Segment, wanted: Range) {
+        if is_deprecated(self.segment, own) && !is_deprecated(segment, wanted) {
+            scopes.warn(WarningKind::DeprecatedInclusion, NONE, self.item.0, 0);
+        }
+    }
+}
+
+/// The member row of `item` and what it names: its unit and the payload. O(1).
+fn import_of(scopes: &Scopes, row: u32) -> (u32, u32) {
+    let member = scopes.imported_members[row as usize];
+    let unit = member.origin & UNIT_MASK;
+    let item = scopes.units[unit as usize].segment.items[member.target as usize];
+    (unit, item.payload & !EXTENSION_PAYLOAD)
 }
 
 /// Warning 3 at the file when `binder` is deprecated and the wanted item, which has
@@ -159,6 +227,76 @@ fn deprecated(scopes: &mut Scopes, binder: Binder, segment: &Segment, attributes
     if says_deprecated(scopes, binder) && !is_deprecated(segment, attributes) {
         scopes.warn(WarningKind::DeprecatedInclusion, NONE, binder.0, 0);
     }
+}
+
+/// Whether module `have` is declared as an alias. O(1).
+fn is_alias(scopes: &Scopes, have: Resolved) -> bool {
+    match have.kind() {
+        ResolvedKind::Binder(binder) => {
+            scopes.binders.kind[binder.0 as usize] == BinderKind::ModuleAlias
+        }
+        ResolvedKind::Import(row) => {
+            let (unit, row) = import_of(scopes, row);
+            let pools = &scopes.units[unit as usize].segment.signature;
+            let module_type = pools.modules[row as usize].module_type;
+            matches!(
+                pools.module_types[module_type as usize],
+                ModuleTypeRow::Alias { .. }
+            )
+        }
+        ResolvedKind::Unit(_) => unreachable!("an item of a module"),
+    }
+}
+
+/// The type index of type `have`; one of another unit is entered. O(1), or
+/// `ForeignTypes::enter`.
+fn type_of(tables: &mut Tables<'_>, have: Resolved) -> Result<u32, Stop> {
+    let row = match have.kind() {
+        ResolvedKind::Binder(binder) => {
+            return Ok(tables.scopes.binders.payload[binder.0 as usize]);
+        }
+        ResolvedKind::Import(row) => row,
+        ResolvedKind::Unit(_) => unreachable!("an item of a module"),
+    };
+    let (unit, declaration) = import_of(tables.scopes, row);
+    let named = Named {
+        target: TypeTarget::Declared { unit, declaration },
+        instance: NONE,
+    };
+    let foreign = &mut tables.st.foreign;
+    foreign
+        .enter(
+            tables.c,
+            &mut tables.st.declared,
+            tables.scopes,
+            tables.units,
+            named,
+        )
+        .map_err(Stop::Declined)
+}
+
+/// `ForeignTypes::value`.
+fn published_value(tables: &mut Tables<'_>, origin: Origin, value: u32) -> Result<Ty, Stop> {
+    tables
+        .st
+        .foreign
+        .value(
+            tables.c,
+            &mut tables.st.declared,
+            tables.scopes,
+            tables.units,
+            origin,
+            value,
+        )
+        .map_err(Stop::Declined)
+}
+
+/// The arity of a published external as its type `ty` has it (`normalize_primitive`).
+fn arity_of(tables: &mut Tables<'_>, ty: Ty, own: &PrimitiveDescription) -> Result<i32, Stop> {
+    Ok(match arity(tables.c, ty)? {
+        Some(arity) => (arity >> 1) as i32,
+        None => own.prim_arity,
+    })
 }
 
 /// What becomes of an item on the way to the wanted signature (`module_coercion`).
@@ -183,9 +321,9 @@ pub enum How {
 pub struct Included {
     /// Its row of `SignaturePools::ordered_items`.
     pub item: u32,
-    /// The binder of the structure that gives it.
-    pub have: Binder,
-    /// The place of that binder among the runtime items of its structure;
+    /// The item of the structure that gives it.
+    pub have: Resolved,
+    /// The place of that item among the runtime items of its structure;
     /// [`NONE`] for an external, which has none.
     pub position: u32,
     pub how: How,
@@ -197,15 +335,15 @@ pub enum Mismatch {
     /// `Missing_field`: how many items are missing, and the first of them, a row of
     /// `ordered_items`. All are one error, before any comparison.
     Missing { count: u32, first: u32 },
-    /// `Value_descriptions`: the binder and the row of `ordered_items`.
-    Value { have: Binder, item: u32 },
+    /// `Value_descriptions`: the item and the row of `ordered_items`.
+    Value { have: Resolved, item: u32 },
     /// `Type_declarations`: the same; `Includes::declarations` has the differences.
-    Type { have: Binder, item: u32 },
+    Type { have: Resolved, item: u32 },
     /// `Extension_constructors`: the same. Its place is the file.
-    Exception { have: Binder, item: u32 },
+    Exception { have: Resolved, item: u32 },
     /// `Module_types`: an alias is wanted, and the module is no alias or one of another
     /// module. Its place is the file.
-    Module { have: Binder, item: u32 },
+    Module { have: Resolved, item: u32 },
 }
 
 /// What the inclusions of a unit found, and their scratch.
@@ -225,11 +363,17 @@ pub struct Includes {
     pub in_module: bool,
     levels: Vec<Level>,
     open: Vec<Open>,
-    /// Each wanted item with its binder, in order, and the level of a module, or
+    /// Each wanted item with what gives it, in order, and the level of a module, or
     /// [`WANTED_ALIAS`].
-    pairs: Vec<(u32, Binder, u32)>,
-    /// By row of `SignaturePools::modules` of the wanted unit: the binder it is paired with.
+    pairs: Vec<(u32, Resolved, u32)>,
+    /// By row of `SignaturePools::modules` of the wanted unit: the [`Resolved`] it is
+    /// paired with.
     paired_modules: Vec<u32>,
+    /// The units of the levels of other units' modules.
+    units: Vec<Given>,
+    /// Of each level that is such a module, once it was open: its runtime items by kind
+    /// and declaration, and the place of each.
+    given_places: Vec<[u32; 3]>,
     /// The unit's first binder.
     first: u32,
     /// By binder, from the unit's first on: its place among the runtime items of its
@@ -258,6 +402,8 @@ impl Includes {
             open,
             pairs,
             paired_modules,
+            units,
+            given_places,
             first,
             positions,
             places,
@@ -274,6 +420,8 @@ impl Includes {
         open.clear();
         pairs.clear();
         paired_modules.clear();
+        units.clear();
+        given_places.clear();
         *first = 0;
         positions.clear();
         places.clear();
@@ -306,24 +454,40 @@ impl Includes {
             .resize((tables.scopes.binders.len() - have.first) as usize, NONE);
         let segment = tables.scopes.units[want.unit as usize].segment.clone();
         let published = OnceCell::new();
-        self.enter(tables, have, 0)?;
+        let units = std::mem::take(&mut self.units);
+        let externals: Vec<_> = units.iter().map(|_| OnceCell::new()).collect();
+        self.enter(tables, have, &units, 0)?;
         while let Some(open) = self.open.last_mut() {
             let level = self.levels[open.level as usize];
             if open.next == level.pairs.start + level.pairs.len {
                 self.finish(tables.scopes);
                 continue;
             }
-            let (item, binder, inner) = self.pairs[open.next as usize];
+            let (item, resolved, inner) = self.pairs[open.next as usize];
             open.next += 1;
+            let side = match resolved.kind() {
+                ResolvedKind::Binder(binder) => Side::Own(binder),
+                ResolvedKind::Import(row) => {
+                    let (unit, row) = import_of(tables.scopes, row);
+                    Side::Import(Import {
+                        item: resolved,
+                        unit,
+                        segment: &units[level.unit as usize].segment,
+                        externals: &externals[level.unit as usize],
+                        row,
+                    })
+                }
+                ResolvedKind::Unit(_) => unreachable!("an item of a module"),
+            };
             let pair = Pair {
                 segment: &segment,
                 published: &published,
                 unit: want.unit,
                 item,
-                binder,
+                have: side,
             };
             if inner == NONE {
-                self.compare(tables, have, pair)?;
+                self.compare(tables, pair)?;
                 continue;
             }
             // `module_declarations` (compiler/ml/includemod.ml:412-420).
@@ -331,19 +495,27 @@ impl Includes {
             super::steps::tick();
             let row = segment.signature.ordered_items[item as usize];
             let module = segment.signature.modules[row.declaration as usize];
-            deprecated(tables.scopes, binder, &segment, module.attributes);
-            tables.scopes.mark_used(binder);
+            match side {
+                Side::Own(binder) => {
+                    deprecated(tables.scopes, binder, &segment, module.attributes);
+                    tables.scopes.mark_used(binder);
+                }
+                Side::Import(import) => {
+                    let own = import.segment.signature.modules[import.row as usize].attributes;
+                    import.deprecated(tables.scopes, own, &segment, module.attributes);
+                }
+            }
             if inner == WANTED_ALIAS {
                 self.same_module(tables, pair, module.module_type)?;
                 self.rows.push(Included {
                     item,
-                    have: binder,
-                    position: self.positions[(binder.0 - have.first) as usize],
+                    have: resolved,
+                    position: self.position(tables.scopes, resolved),
                     how: How::AsIs,
                 });
                 continue;
             }
-            self.enter(tables, have, inner)?;
+            self.enter(tables, have, &units, inner)?;
         }
         Ok(())
     }
@@ -358,26 +530,23 @@ impl Includes {
         pair: Pair<'_, '_>,
         wanted: u32,
     ) -> Result<(), Stop> {
-        let Pair { item, binder, .. } = pair;
+        let item = pair.item;
+        let own = pair.have.item();
         let row = pair.segment.signature.module_types[wanted as usize];
         let ModuleTypeRow::Alias { path, .. } = row else {
             unreachable!("`WANTED_ALIAS`")
         };
-        let kind = tables.scopes.binders.kind[binder.0 as usize];
-        let is_alias = kind == BinderKind::ModuleAlias || self.open.len() > 1;
+        let is_alias = self.open.len() > 1 || is_alias(tables.scopes, own);
         let same = is_alias && {
             let Tables { scopes, units, .. } = tables;
-            let place_of = |scopes: &mut Scopes, units: &mut dyn UnitSource, binder| {
-                scopes.module_place(Resolved::binder(binder), units)
-            };
-            let have = place_of(scopes, &mut **units, binder);
+            let have = scopes.module_place(own, &mut **units);
             let want = scopes.published_place(pair.unit, path, &mut **units);
             let want = match want {
                 // A module of the wanted signature is the one the unit has for it.
                 Ok(ModulePlace::Declared { unit, row }) if unit == pair.unit => {
                     let own = self.paired_modules[row as usize];
                     debug_assert_ne!(own, NONE, "the alias comes after its module");
-                    place_of(scopes, &mut **units, Binder(own))
+                    scopes.module_place(Resolved(own), &mut **units)
                 }
                 want => want,
             };
@@ -388,12 +557,18 @@ impl Includes {
         };
         match same {
             true => Ok(()),
-            false => Err(self.refuse(Mismatch::Module { have: binder, item })),
+            false => Err(self.refuse(Mismatch::Module { have: own, item })),
         }
     }
 
     /// Start to compare level `at`: all its missing items are one error.
-    fn enter(&mut self, tables: &Tables<'_>, have: Structure, at: u32) -> Result<(), Stop> {
+    fn enter(
+        &mut self,
+        tables: &Tables<'_>,
+        have: Structure,
+        units: &[Given],
+        at: u32,
+    ) -> Result<(), Stop> {
         let level = self.levels[at as usize];
         if level.missing != 0 {
             let stop = self.refuse(Mismatch::Missing {
@@ -403,11 +578,17 @@ impl Includes {
             self.in_module = at != 0;
             return Err(stop);
         }
-        let runtime = self.place(tables, have, level.table);
+        let start = self.given_places.len() as u32;
+        let runtime = match units.get(level.unit as usize) {
+            None => self.place(tables, have, level.table),
+            Some(given) => self.place_given(&given.segment, level.given),
+        };
+        let len = self.given_places.len() as u32 - start;
         self.open.push(Open {
             level: at,
             next: level.pairs.start,
             runtime,
+            places: Range { start, len },
             first_row: self.rows.len() as u32,
         });
         Ok(())
@@ -426,7 +607,7 @@ impl Includes {
             self.identity = identity;
             return;
         };
-        let (item, binder, _) = self.pairs[outer.next as usize - 1];
+        let (item, have, _) = self.pairs[outer.next as usize - 1];
         let changed = match identity {
             true => {
                 self.rows.truncate(first);
@@ -440,18 +621,71 @@ impl Includes {
                 self.modules.len() as u32 - 1
             }
         };
-        let how = match (scopes.binders.kind[binder.0 as usize], changed) {
-            (BinderKind::ModuleAlias, changed) => How::Alias(changed),
+        let how = match (is_alias(scopes, have), changed) {
+            (true, changed) => How::Alias(changed),
             (_, NONE) => How::AsIs,
             (_, changed) => How::Module(changed),
         };
-        let position = self.positions[(binder.0 - self.first) as usize];
+        let position = self.position(scopes, have);
         self.rows.push(Included {
             item,
-            have: binder,
+            have,
             position,
             how,
         });
+    }
+
+    /// The place of an item of the innermost level, or [`NONE`]. O(1), or a binary search
+    /// in a module of another unit.
+    fn position(&self, scopes: &Scopes, have: Resolved) -> u32 {
+        let row = match have.kind() {
+            ResolvedKind::Binder(binder) => {
+                return self.positions[(binder.0 - self.first) as usize];
+            }
+            ResolvedKind::Import(row) => row,
+            ResolvedKind::Unit(_) => unreachable!("an item of a module"),
+        };
+        let kind = match Key(scopes.imported_members[row as usize].key).namespace() {
+            kind if kind == Namespace::Value as u32 => SignatureKind::Value,
+            kind if kind == Namespace::Extension as u32 => SignatureKind::Extension,
+            _ => SignatureKind::Module,
+        };
+        let (_, declaration) = import_of(scopes, row);
+        let places = self.open.last().expect("it is open").places;
+        let places = &self.given_places[places.start as usize..][..places.len as usize];
+        let wanted = [kind as u32, declaration];
+        match places.binary_search_by(|row| row[..2].cmp(&wanted)) {
+            Ok(at) => places[at][2],
+            Err(_) => NONE,
+        }
+    }
+
+    /// [`Includes::place`] of signature `signature` of another unit. 1 step an item, and a
+    /// sort.
+    fn place_given(&mut self, segment: &Segment, signature: u32) -> u32 {
+        let pools = &segment.signature;
+        let items = pools.signatures[signature as usize];
+        let first = self.given_places.len();
+        let mut runtime = 0;
+        for row in &pools.ordered_items[items.start as usize..][..items.len as usize] {
+            #[cfg(test)]
+            super::steps::tick();
+            let has_a_place = match row.kind {
+                SignatureKind::Value => pools.values[row.declaration as usize].primitive == NONE,
+                SignatureKind::Extension | SignatureKind::Module => true,
+                SignatureKind::Type | SignatureKind::ModuleType => false,
+                SignatureKind::Class | SignatureKind::ClassType => {
+                    unreachable!("ReScript has no classes")
+                }
+            };
+            if has_a_place {
+                self.given_places
+                    .push([row.kind as u32, row.declaration, runtime]);
+                runtime += 1;
+            }
+        }
+        self.given_places[first..].sort_unstable();
+        runtime
     }
 
     /// The error of the innermost level. O(1).
@@ -567,43 +801,40 @@ impl Includes {
             };
             let name = row_of.unwrap_or(name);
             let name = tables.scopes.names.intern(name);
-            let Some(binder) = member_of(tables.scopes, have, level.table, name, namespace) else {
+            let Some(resolved) = member_of(tables.scopes, have, level.table, name, namespace)
+            else {
                 if row_of.is_none() {
                     level.missing += 1;
                     level.first_missing = level.first_missing.min(item);
                 }
                 continue;
             };
-            let payload = tables.scopes.binders.payload[binder.0 as usize];
             let mut inner = NONE;
-            // The binder that is marked and has a place.
-            let mut marked = binder;
+            // The item that is marked and has a place.
+            let mut marked = resolved;
             match namespace {
                 Namespace::Type => {
                     let declarations = segment.type_declarations.len();
+                    let own = type_of(tables, resolved)?;
                     let foreign = &mut tables.st.foreign;
-                    foreign.stand_for(unit, declarations, row.declaration, payload);
+                    foreign.stand_for(unit, declarations, row.declaration, own);
                 }
-                Namespace::Extension => marked = Binder(payload),
+                Namespace::Extension => {
+                    if let ResolvedKind::Binder(name) = resolved.kind() {
+                        marked = Resolved(tables.scopes.binders.payload[name.0 as usize]);
+                    }
+                }
                 Namespace::Module => {
                     let module = pools.modules[row.declaration as usize];
                     if self.paired_modules.is_empty() {
                         self.paired_modules.resize(pools.modules.len(), NONE);
                     }
-                    self.paired_modules[row.declaration as usize] = binder.0;
+                    self.paired_modules[row.declaration as usize] = resolved.0;
                     match pools.module_types[module.module_type as usize] {
                         ModuleTypeRow::Signature(signature) => {
-                            let place = tables
-                                .scopes
-                                .module_place(Resolved::binder(binder), tables.units);
-                            let place =
-                                place.map_err(|error| Stop::Declined(declined(error.kind)))?;
-                            let ModulePlace::Own(module) = place else {
-                                return Err(Stop::Declined(Declined::Module));
-                            };
                             inner = self.levels.len() as u32;
-                            let table = tables.scopes.binders.payload[module.0 as usize];
-                            self.levels.push(Level::new(table, signature));
+                            let level = self.level(tables, resolved, signature)?;
+                            self.levels.push(level);
                         }
                         ModuleTypeRow::Alias { .. } => inner = WANTED_ALIAS,
                         ModuleTypeRow::Ident(_) | ModuleTypeRow::Functor { .. } => {
@@ -620,65 +851,138 @@ impl Includes {
         Ok(())
     }
 
+    /// The level of module `have`, its aliases followed, and the wanted `signature`. The
+    /// cost of `Scopes::module_place`, and 1 step a unit whose modules are compared.
+    fn level(
+        &mut self,
+        tables: &mut Tables<'_>,
+        have: Resolved,
+        signature: u32,
+    ) -> Result<Level, Stop> {
+        let Tables { scopes, units, .. } = tables;
+        let place = scopes.module_place(have, &mut **units);
+        let place = place.map_err(|error| Stop::Declined(declined(error.kind)))?;
+        let (unit, module) = match place {
+            ModulePlace::Own(module) => {
+                let table = scopes.binders.payload[module.0 as usize];
+                return Ok(Level::new(table, signature));
+            }
+            ModulePlace::Unit(unit) => (unit, None),
+            ModulePlace::Declared { unit, row } => (unit, Some(row)),
+        };
+        let segment = &scopes.units[unit as usize].segment;
+        let pools = &segment.signature;
+        let given = match module {
+            None => pools.unit.expect("a unit").signature,
+            Some(row) => {
+                let module_type = pools.modules[row as usize].module_type;
+                match pools.module_types[module_type as usize] {
+                    ModuleTypeRow::Signature(given) => given,
+                    ModuleTypeRow::Ident(_) => {
+                        return Err(Stop::Declined(Declined::AbstractModule));
+                    }
+                    ModuleTypeRow::Functor { .. } => {
+                        return Err(Stop::Declined(Declined::Module));
+                    }
+                    ModuleTypeRow::Alias { .. } => unreachable!("it was followed"),
+                }
+            }
+        };
+        let known = self.units.iter().position(|given| {
+            #[cfg(test)]
+            super::steps::tick();
+            given.unit == unit
+        });
+        let at = known.unwrap_or_else(|| {
+            let segment = segment.clone();
+            self.units.push(Given { unit, segment });
+            self.units.len() - 1
+        });
+        let table = match module {
+            None => scopes.import_table(unit, 0),
+            Some(_) => scopes.import_table(unit, given),
+        };
+        Ok(Level {
+            unit: at as u32,
+            given,
+            ..Level::new(table.0, signature)
+        })
+    }
+
     /// `signature_components` (compiler/ml/includemod.ml:387-411) of one pair.
     fn compare(
         &mut self,
         tables: &mut Tables<'_>,
-        have: Structure,
         pair: Pair<'_, '_>,
     ) -> Result<(), Stop> {
         #[cfg(test)]
         super::steps::tick();
-        let Pair {
-            segment,
-            item,
-            binder,
-            ..
-        } = pair;
+        let Pair { segment, item, .. } = pair;
+        let resolved = pair.have.item();
         let row = segment.signature.ordered_items[item as usize];
-        let at = binder.0 as usize;
         let origin = Origin {
             unit: pair.unit,
             instance: NONE,
         };
         if row.kind == SignatureKind::Type {
-            tables.scopes.mark_type(binder);
             let details = segment.signature.type_details[row.declaration as usize];
-            deprecated(tables.scopes, binder, segment, details.attributes);
-            let own = tables.scopes.binders.payload[at];
-            let same = self.declarations.include(
-                tables,
-                own,
-                self.open.len() > 1,
-                origin,
-                row.declaration,
-            )?;
+            let type_index = type_of(tables, resolved)?;
+            let own = match pair.have {
+                Side::Own(binder) => {
+                    tables.scopes.mark_type(binder);
+                    deprecated(tables.scopes, binder, segment, details.attributes);
+                    Have::Own {
+                        type_index,
+                        in_module: self.open.len() > 1,
+                    }
+                }
+                Side::Import(import) => {
+                    let own = import.segment.signature.type_details[import.row as usize];
+                    let own = own.attributes;
+                    import.deprecated(tables.scopes, own, segment, details.attributes);
+                    Have::Import {
+                        type_index,
+                        origin: import.origin(),
+                        declaration: import.row,
+                        item: resolved,
+                    }
+                }
+            };
+            let same = self
+                .declarations
+                .include(tables, own, origin, row.declaration)?;
             if !same {
-                return Err(self.refuse(Mismatch::Type { have: binder, item }));
+                return Err(self.refuse(Mismatch::Type {
+                    have: resolved,
+                    item,
+                }));
             }
             return Ok(());
         }
         if row.kind == SignatureKind::Extension {
-            return self.exception(tables, have, pair, origin, row.declaration);
+            return self.exception(tables, pair, origin, row.declaration);
         }
-        tables.scopes.mark_used(binder);
         let value = segment.signature.values[row.declaration as usize];
-        let external = tables.scopes.binders.kind[at] == BinderKind::External;
-        deprecated(tables.scopes, binder, segment, value.attributes);
-        let wanted = tables
-            .st
-            .foreign
-            .value(
-                tables.c,
-                &mut tables.st.declared,
-                tables.scopes,
-                tables.units,
-                origin,
-                row.declaration,
-            )
-            .map_err(Stop::Declined)?;
-        let scheme = tables.scopes.binders.payload[at];
-        let own = tables.w.schemes[scheme as usize].ty;
+        let external = match pair.have {
+            Side::Own(binder) => {
+                tables.scopes.mark_used(binder);
+                deprecated(tables.scopes, binder, segment, value.attributes);
+                tables.scopes.binders.kind[binder.0 as usize] == BinderKind::External
+            }
+            Side::Import(import) => {
+                let own = import.segment.signature.values[import.row as usize];
+                import.deprecated(tables.scopes, own.attributes, segment, value.attributes);
+                own.primitive != NONE
+            }
+        };
+        let wanted = published_value(tables, origin, row.declaration)?;
+        let own = match pair.have {
+            Side::Own(binder) => {
+                let scheme = tables.scopes.binders.payload[binder.0 as usize];
+                tables.w.schemes[scheme as usize].ty
+            }
+            Side::Import(import) => published_value(tables, import.origin(), import.row)?,
+        };
         // The links this gives the weak variables of the structure stay
         // (includecore.ml:47).
         let general = tables.c.moregeneral(true, own, wanted);
@@ -686,10 +990,13 @@ impl Includes {
         let same = general
             && match value.primitive {
                 NONE => true,
-                primitive => both && self.same_external(tables, pair, primitive, wanted)?,
+                primitive => both && self.same_external(tables, pair, primitive, own, wanted)?,
             };
         if !same {
-            return Err(self.refuse(Mismatch::Value { have: binder, item }));
+            return Err(self.refuse(Mismatch::Value {
+                have: resolved,
+                item,
+            }));
         }
         // One on both sides is no runtime item of either.
         if both {
@@ -697,8 +1004,8 @@ impl Includes {
         }
         self.rows.push(Included {
             item,
-            have: binder,
-            position: self.positions[(binder.0 - have.first) as usize],
+            have: resolved,
+            position: self.position(tables.scopes, resolved),
             how: match external {
                 true => How::External(wanted),
                 false => How::AsIs,
@@ -714,24 +1021,33 @@ impl Includes {
     fn exception(
         &mut self,
         tables: &mut Tables<'_>,
-        have: Structure,
         pair: Pair<'_, '_>,
         origin: Origin,
         wanted: u32,
     ) -> Result<(), Stop> {
-        let Pair { item, binder, .. } = pair;
-        tables.scopes.mark(binder, POSITIVE);
-        let member = tables.scopes.binders.payload[binder.0 as usize];
+        let item = pair.item;
+        let have = pair.have.item();
+        let own = match pair.have {
+            Side::Own(binder) => {
+                tables.scopes.mark(binder, POSITIVE);
+                HaveException::Own(tables.scopes.binders.payload[binder.0 as usize])
+            }
+            Side::Import(import) => HaveException::Import {
+                origin: import.origin(),
+                segment: import.segment,
+                extension: import.row,
+            },
+        };
         let same = self
             .declarations
-            .exception(tables, member, origin, pair.segment, wanted)?;
+            .exception(tables, own, origin, pair.segment, wanted)?;
         if !same {
-            return Err(self.refuse(Mismatch::Exception { have: binder, item }));
+            return Err(self.refuse(Mismatch::Exception { have, item }));
         }
         self.rows.push(Included {
             item,
-            have: binder,
-            position: self.positions[(binder.0 - have.first) as usize],
+            have,
+            position: self.position(tables.scopes, have),
             how: How::AsIs,
         });
         Ok(())
@@ -748,25 +1064,42 @@ impl Includes {
         tables: &mut Tables<'_>,
         pair: Pair<'_, '_>,
         primitive: u32,
+        own: Ty,
         wanted: Ty,
     ) -> Result<bool, Stop> {
+        let published = pair.published.get_or_init(|| Externals::new(pair.segment));
+        let want = published.get(primitive);
+        let want_arity = arity_of(tables, wanted, &want)?;
+        let binder = match pair.have {
+            Side::Own(binder) => binder,
+            Side::Import(import) => {
+                let externals = import
+                    .externals
+                    .get_or_init(|| Externals::new(import.segment));
+                let row = import.segment.signature.values[import.row as usize];
+                let have = externals.get(row.primitive);
+                let same_arity = arity_of(tables, own, &have)? == want_arity;
+                return Ok(match (&have.prim_kind, &want.prim_kind) {
+                    (PrimKind::KindExternal(have), PrimKind::KindExternal(want)) => {
+                        inclusion_compatible(have, want)
+                    }
+                    (kind, wanted) => {
+                        same_arity && have.prim_name == want.prim_name && kind == wanted
+                    }
+                });
+            }
+        };
         if self.externals.is_empty() {
             self.list_externals(tables);
         }
         let externals = &self.externals;
-        let at = externals.binary_search_by_key(&pair.binder.0, |row| row.binder);
+        let at = externals.binary_search_by_key(&binder.0, |row| row.binder);
         let own = externals[at.expect("an external of the unit")];
         let items = tables.items.inside(tables.arena, own.node);
         let Item::Declared(tree, _) = items.item(tables.arena, own.item as usize) else {
             unreachable!("an external is declared")
         };
         let tree = tree.pval_prim.as_ref().expect("an external");
-        let published = pair.published.get_or_init(|| Externals::new(pair.segment));
-        let want = published.get(primitive);
-        let want_arity = match arity(tables.c, wanted)? {
-            Some(arity) => (arity >> 1) as i32,
-            None => want.prim_arity,
-        };
         let same_arity = (own.arity >> 1) as i32 == want_arity;
         Ok(match (tree, &want.prim_kind) {
             (PrimitiveRepr::PrimName(name), PrimKind::KindIntrinsic) => {

@@ -11,7 +11,7 @@ use self::builder::Builder;
 use super::super::graph::NONE;
 use super::super::include::{How, Includes};
 use super::super::names::READ;
-use super::super::scope::{Binder, BinderKind, Scopes};
+use super::super::scope::{Binder, BinderKind, ResolvedKind, Scopes};
 use super::super::segment::Segment;
 use super::super::unit::{Checked, Items, Unit, exported};
 use super::forms::{self, ItemForm, Missing, asked};
@@ -425,13 +425,16 @@ fn coercion(
     for row in &includes.rows {
         #[cfg(test)]
         crate::tc::steps::tick();
-        let id = types.ident(row.have);
+        let ResolvedKind::Binder(have) = row.have.kind() else {
+            unreachable!("an item of the unit")
+        };
+        let id = types.ident(have);
         names.push(id.name().to_string());
         fields.push(match row.how {
             How::AsIs => (row.position as usize, ModuleCoercion::Tcoerce_none),
             How::Module(_) | How::Alias(_) => unreachable!("a unit with a module is not converted"),
             How::External(wanted) => {
-                let at = externals.binary_search_by_key(&row.have, |external| external.0);
+                let at = externals.binary_search_by_key(&have, |external| external.0);
                 let (_, at, loc) = externals[at.expect("an external of the unit")];
                 let SignatureItem::SigValue(_, declared) = &signature[at] else {
                     unreachable!("an external is a value")

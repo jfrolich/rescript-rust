@@ -13,7 +13,6 @@
 
 use std::collections::HashMap;
 
-use super::Stop;
 use super::decl::{
     ABSTRACT, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
     MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, OPEN, PRIVATE, RECORD, RECORD_ARRAY,
@@ -26,7 +25,7 @@ use super::graph::{CONSTR, NONE, Node, Ty, VAR};
 use super::include::Tables;
 use super::name_table::Name;
 use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
-use super::scope::{Binder, DEPRECATED, POSITIVE, PRIVATIZE, Scopes, WarningKind};
+use super::scope::{Binder, DEPRECATED, POSITIVE, PRIVATIZE, Resolved, Scopes, WarningKind};
 use super::segment::{
     ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENDED,
     ExtraDescriptor, LiteralRow, RecordRepresentationRow, RowFieldKind, RuntimeConstructorRow,
@@ -34,6 +33,7 @@ use super::segment::{
 };
 use super::unify::Checker;
 use super::walk::typetexp::Annot;
+use super::{Declined, Stop};
 use crate::types::variant_runtime::{Block, BlockType, ConstructorCase, LiteralTag, ValueShape};
 
 /// One way in which two declarations differ (`type_mismatch`), in the order OCaml
@@ -104,10 +104,49 @@ const INLINE: u32 = 1 << 7;
 /// what values that has.
 type Case = (LiteralTag, Option<BlockType>);
 
+/// Where the constructors and labels of a [`Shape`] are declared.
+#[derive(Clone, Copy)]
+enum Members {
+    /// In another unit, and nothing here names it.
+    Unnamed,
+    /// In this unit: the first of their binders.
+    Own(u32),
+    /// In another unit whose module the unit has under a name: the item of the type.
+    Import(Resolved),
+}
+
+/// The side of an inclusion that has the types.
+#[derive(Clone, Copy)]
+pub enum Have {
+    /// A type of the unit, declared in a module or not ([`Shape::strengthen`]).
+    Own { type_index: u32, in_module: bool },
+    /// A declaration of another unit that a module of this one shows.
+    Import {
+        type_index: u32,
+        origin: Origin,
+        declaration: u32,
+        item: Resolved,
+    },
+}
+
+/// The side of an inclusion that has the exceptions: a row of `Decls::members`, or one of
+/// another unit's `extensions`.
+#[derive(Clone, Copy)]
+pub enum HaveException<'s> {
+    Own(u32),
+    Import {
+        origin: Origin,
+        segment: &'s Segment,
+        extension: u32,
+    },
+}
+
 /// A declaration while it is compared, of the unit or of another.
 struct Shape {
-    /// Its type index when it is one of the unit, or [`NONE`].
+    /// The type index this unit has for it, or [`NONE`]: the wanted one, and one that a
+    /// re-export repeats.
     own: u32,
+    source: Members,
     kind: u8,
     /// [`PRIVATE`], [`IMMEDIATE`] and [`RECORD_ARRAY`].
     flags: u8,
@@ -148,6 +187,7 @@ impl Default for Shape {
     fn default() -> Self {
         Self {
             own: NONE,
+            source: Members::Unnamed,
             kind: ABSTRACT,
             flags: 0,
             arity: 0,
@@ -169,6 +209,7 @@ impl Shape {
     fn clear(&mut self) {
         let Shape {
             own,
+            source,
             kind,
             flags,
             arity,
@@ -183,6 +224,7 @@ impl Shape {
             variances,
         } = self;
         *own = NONE;
+        *source = Members::Unnamed;
         *kind = ABSTRACT;
         *flags = 0;
         *arity = 0;
@@ -224,6 +266,8 @@ impl Shape {
         self.clear();
         let row = tables.decls.rows[type_index as usize];
         self.own = type_index;
+        let [_, first] = tables.decls.uses.binders[type_index as usize];
+        self.source = Members::Own(first);
         self.kind = row.kind;
         self.flags = row.flags & (PRIVATE | IMMEDIATE);
         if row.kind == RECORD && row.flags & STATED == 0 {
@@ -520,10 +564,9 @@ pub(super) fn says_deprecated(scopes: &Scopes, binder: Binder) -> bool {
 /// Each constructor of the type is used (`Env.mark_constructor_used`); nothing asks for
 /// those of another unit. 1 step each.
 fn mark(tables: &mut Tables<'_>, shape: &Shape, usage: u8) {
-    if shape.own == NONE {
+    let Members::Own(first) = shape.source else {
         return;
-    }
-    let [_, first] = tables.decls.uses.binders[shape.own as usize];
+    };
     for at in 0..shape.members.len() as u32 {
         #[cfg(test)]
         super::steps::tick();
@@ -552,11 +595,10 @@ impl Declarations {
         right.clear();
     }
 
-    /// Whether type `have` of the unit is what declaration `declaration` of another
+    /// Whether type `have` is what declaration `declaration` of another
     /// unit asks for; `differences` says why not. OCaml's order: each test only when
     /// those before it hold, the members with all their differences. The constructors
-    /// of `have` are marked once both are variants (616-630). `in_module`: `have` is
-    /// declared in a module ([`Shape::strengthen`]).
+    /// of `have` are marked once both are variants (616-630).
     ///
     /// Cost: [`Shape::read`] and [`Shape::translate`], one `Checker::equal` for the fields together and one a
     /// constructor, each with the parameters. When the fields differ in a type, one
@@ -564,17 +606,37 @@ impl Declarations {
     pub fn include(
         &mut self,
         tables: &mut Tables<'_>,
-        have: u32,
-        in_module: bool,
+        have: Have,
         origin: Origin,
         declaration: u32,
     ) -> Result<bool, Stop> {
         self.reset();
-        let segment = tables.scopes.units[origin.unit as usize].segment.clone();
-        self.have.read(tables, have);
+        let in_module = match have {
+            Have::Own {
+                type_index,
+                in_module,
+            } => {
+                self.have.read(tables, type_index);
+                in_module
+            }
+            Have::Import {
+                type_index,
+                origin,
+                declaration,
+                item,
+            } => {
+                let segment = tables.scopes.units[origin.unit as usize].segment.clone();
+                self.have
+                    .translate(tables, &mut self.roots, origin, &segment, declaration)?;
+                self.have.own = type_index;
+                self.have.source = Members::Import(item);
+                true
+            }
+        };
         if in_module {
             self.have.strengthen(tables.c);
         }
+        let segment = tables.scopes.units[origin.unit as usize].segment.clone();
         self.want
             .translate(tables, &mut self.roots, origin, &segment, declaration)?;
         self.compare(tables, NONE, false)
@@ -643,13 +705,14 @@ impl Declarations {
         self.compare(tables, loc, true)
     }
 
-    /// Whether the exception `have`, a row of `Decls::members`, has the arguments of row
-    /// `extension` of `segment`, a unit's. The unit has none with an inline record or a
-    /// stated result. 1 step, the translation of the arguments and one `Checker::equal`.
+    /// Whether the exception `have` has the arguments of row `extension` of `segment`, a
+    /// unit's. The unit has none with an inline record or a stated result; two of other
+    /// units that both have one decline. 1 step, the translation of the arguments and one
+    /// `Checker::equal`.
     pub fn exception(
         &mut self,
         tables: &mut Tables<'_>,
-        have: u32,
+        have: HaveException<'_>,
         origin: Origin,
         segment: &Segment,
         extension: u32,
@@ -659,19 +722,49 @@ impl Declarations {
         self.reset();
         let pools = &segment.signature;
         let wanted = pools.extensions[extension as usize];
-        let member = tables.decls.members[have as usize];
-        let ConstructorArgumentsRow::Tuple(roots) =
-            pools.constructor_arguments[wanted.arguments as usize]
-        else {
+        let roots = pools.constructor_arguments[wanted.arguments as usize];
+        match have {
+            HaveException::Own(have) => {
+                let member = tables.decls.members[have as usize];
+                self.left
+                    .extend_from_slice(&tables.decls.types[member.types()]);
+                if wanted.result != NONE {
+                    return Ok(false);
+                }
+            }
+            HaveException::Import {
+                origin,
+                segment,
+                extension,
+            } => {
+                let pools = &segment.signature;
+                let own = pools.extensions[extension as usize];
+                if !own.exception {
+                    return Err(Stop::Declined(Declined::ExtensibleType));
+                }
+                match (own.result != NONE, wanted.result != NONE) {
+                    (false, false) => {}
+                    (true, true) => return Err(Stop::Declined(Declined::GadtMatch)),
+                    _ => return Ok(false),
+                }
+                let own = pools.constructor_arguments[own.arguments as usize];
+                let ConstructorArgumentsRow::Tuple(own) = own else {
+                    return match roots {
+                        ConstructorArgumentsRow::Tuple(_) => Ok(false),
+                        _ => Err(Stop::Declined(Declined::InlineRecord)),
+                    };
+                };
+                self.roots.extend(own.start..own.start + own.len);
+                self.have.roots(tables, origin, &self.roots)?;
+                self.left.extend_from_slice(&self.have.types);
+                self.roots.clear();
+            }
+        }
+        let ConstructorArgumentsRow::Tuple(roots) = roots else {
             return Ok(false);
         };
-        if wanted.result != NONE || roots.len != member.flags >> MEMBER_ARGS_SHIFT {
-            return Ok(false);
-        }
         self.roots.extend(roots.start..roots.start + roots.len);
         self.want.roots(tables, origin, &self.roots)?;
-        self.left
-            .extend_from_slice(&tables.decls.types[member.types()]);
         self.right.extend_from_slice(&self.want.types);
         Ok(self.equal(tables))
     }
@@ -856,7 +949,7 @@ impl Declarations {
         let right = c.expand_head(want, ExpandMode::Safe).ok()?;
         let more = c.row_rest(right)?;
         let end = c.g.nodes[more.0 as usize];
-        if end.tag() != CONSTR || tables.decls.row_of(end.a).kind == NOT_LOCAL {
+        if end.tag() != CONSTR {
             return None;
         }
         let row = c.expand_head(more, ExpandMode::Safe).ok()?;
@@ -973,14 +1066,15 @@ impl Declarations {
             let wanted = self.want.members[want as usize];
             let says = MEMBER_WARNS | MEMBER_WARNS_QUIETLY;
             if member.flags & says != 0 && wanted.flags & says == 0 {
-                // Both have the name; a type of another unit has no binder.
-                let (own, at) = match self.have.own {
-                    NONE => (self.want.own, want),
-                    own => (own, have),
+                // Both have the name; a type that a re-export repeats may have no binder.
+                let (a, b) = match (self.have.source, self.want.source) {
+                    (Members::Own(first), _) => (first + have, 0),
+                    (Members::Import(item), _) => (item.0, have + 1),
+                    (Members::Unnamed, Members::Own(first)) => (first + want, 0),
+                    (Members::Unnamed, _) => unreachable!("one of them has a name"),
                 };
-                let [_, first] = tables.decls.uses.binders[own as usize];
                 let kind = WarningKind::DeprecatedInclusion;
-                tables.scopes.warn(kind, loc, first + at, 0);
+                tables.scopes.warn(kind, loc, a, b);
             }
             let number = |member: MemberRow| member.flags >> MEMBER_ARGS_SHIFT;
             let difference = if !self.results(tables, member, wanted)

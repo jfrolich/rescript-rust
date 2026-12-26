@@ -7,7 +7,7 @@ use super::graph::NONE;
 use super::include::{How, Included, Includes, Mismatch, Tables, Wanted};
 use super::module::Structure;
 use super::name_table::Name;
-use super::scope::{POSITIVE, Scopes, USED};
+use super::scope::{POSITIVE, Resolved, ResolvedKind, Scopes, USED};
 use super::unit::Unit;
 use super::walk::ErrorKind;
 use super::{Stop, steps};
@@ -102,7 +102,13 @@ fn coercion(includes: &Includes, rows: &[Included], name: &dyn Fn(u32) -> String
 fn shown(side: &mut NewSide, have: &str) -> String {
     let (answer, shown) = included(side, have, |side, includes| {
         let scopes = &side.worker.scopes;
-        let name = |binder: u32| text(scopes, scopes.binders.key[binder as usize]);
+        let name = |item: u32| {
+            let key = match Resolved(item).kind() {
+                ResolvedKind::Import(row) => scopes.imported_members[row as usize].key,
+                _ => scopes.binders.key[item as usize],
+            };
+            text(scopes, key)
+        };
         match includes.mismatch {
             Some(Mismatch::Missing { count, .. }) => format!("missing {count}"),
             Some(
@@ -994,6 +1000,64 @@ fn a_refused_inclusion_has_the_place_of_the_item() {
         assert_eq!(found, place, "{text}");
         side.worker.reset();
     }
+}
+
+/// The items of another unit's module have the places they have in that unit, where an
+/// external has none.
+#[test]
+fn the_coercion_of_a_module_of_another_unit_has_its_places() {
+    let dep = "external f: int => int = \"f\"\nlet a = 1\nexception E\ntype t = A\nmodule I = {let p = 1\nlet q = 2}\nmodule L = I\nlet last = \"z\"";
+    let mut wrong = Vec::new();
+    for (want, have, expected) in [
+        (
+            "module N = {let last = \"\"\nexception E}",
+            "module N = Dep",
+            "N@0={last@4 E@1}",
+        ),
+        (
+            "module N = {module I = {let q = 1}\nlet a = 1\nmodule L = {let q = 1}}",
+            "let z = 1\nmodule N = Dep",
+            "N@1={I@2{q@1} a@0 L@3={q@1}}",
+        ),
+        (
+            "module N = {let f = (x: int) => x\nlet a = 1}",
+            "module N = Dep",
+            "N@0={f! a@0}",
+        ),
+        (
+            "module N = {let p = 1\nlet q = 1}",
+            "module N = Dep.L",
+            "N@0=",
+        ),
+        (
+            "module N = {let a = 1\nexception E\nmodule I = {let p = 1\nlet q = 2}\nmodule L = I\nlet last = \"\"}",
+            "module N = Dep",
+            "N@0=",
+        ),
+        (
+            "module N = {let a = 1\nmodule I = {let r = 1}}",
+            "module N = Dep",
+            "missing 1",
+        ),
+        (
+            "module N = {let last = 1}",
+            "module N = Dep",
+            "differs last",
+        ),
+        (
+            "module N = {let a = 1}\nmodule P = {let a = 1}",
+            "module N = Dep\nmodule P = Far",
+            "N@0={a@0} P@1={a@1}",
+        ),
+    ] {
+        let far = "let last = 1\nlet a = 1";
+        let mut side = Library::new(&[("Want", want), ("Dep", dep), ("Far", far)]).worker();
+        let found = shown(&mut side, have);
+        if found != expected {
+            wrong.push(format!("{want}\n / {have}\n  {found}, not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A module that keeps its items in their places changes nothing, however deep, and one

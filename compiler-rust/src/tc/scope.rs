@@ -701,7 +701,8 @@ pub enum WarningKind {
     External,
     /// Warning 3 of an inclusion: an item is deprecated and what is asked for does not say
     /// so. At the file for the interface of the unit, at the declaration for a re-export.
-    /// `a`: the binder of the item, or of what repeats it. (R6f)
+    /// `a`: the item, or what repeats it, as a [`Resolved`]; `b`: 0, or one more than the
+    /// number of the constructor, which is deprecated, of that type of another unit. (R6f)
     DeprecatedInclusion,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
