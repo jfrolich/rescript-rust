@@ -4,8 +4,11 @@
 //! `tc_units old|new ROUNDS LINES` or `tc_units old|new ROUNDS FILE..`: the units
 //! are parsed once and then checked `ROUNDS` times by one of the two. Nothing else
 //! depends on `ROUNDS`, so the difference of two runs is the check calls alone:
-//! no parsing, no start of the process, no first use of a table. A number is a
-//! generated unit of that many lines, `over:LINES` one whose calls are of a unit
+//! no parsing, no start of the process, no first use of a table. With `ROUNDS` 0 only
+//! what stands before the first check runs: the parsing, the units it names, and the
+//! new checker's worker.
+//!
+//! A number is a generated unit of that many lines, `over:LINES` one whose calls are of a unit
 //! `Dep`, compiled before the first round, and `calls:KIND:LINES` one call of a
 //! kind of [`CALLS`] a line: less the line of `calls:name:LINES`, which calls
 //! nothing, that is the call with its constants. A kind of [`MODULES`] is a value of
@@ -79,7 +82,10 @@ let optional = (~a as _: option<int>=?, _: int) => 1
 ";
 
 /// The kinds that name a value of another module: always the same one, or (`#` is the
-/// number of the line) one no line before it has named, whose type is then read.
+/// number of the line) one no line before it has named, whose type is then read. These
+/// `-first` kinds measure the first use of a value in a unit, each round again, by a
+/// worker that read `Many` in the first round; the first use of `Many` by a worker is
+/// `scripts/tc_meter.py --first`.
 /// The new checker still declines `local-alias` (`Declined::AliasedLocalType`), so
 /// the workflow leaves it out.
 const MODULES: [(&str, &str); 7] = [
@@ -275,12 +281,16 @@ fn main() {
         })
         .collect();
     let dep = Dep::new();
-    let mut worker = Worker::new();
+    // Not for `old`, so that two runs of 0 rounds differ by the making of it.
+    let mut worker = (checker == "new").then(Worker::new);
     for _ in 0..rounds {
         for (at, (arena, structure)) in units.iter().enumerate() {
             let accepted = match checker.as_str() {
                 "old" => old(&dep, arena, structure),
-                "new" => new(&mut worker, &dep, arena, structure),
+                "new" => {
+                    let worker = worker.as_mut().expect("made for `new`");
+                    new(worker, &dep, arena, structure)
+                }
                 other => panic!("no checker `{other}`"),
             };
             assert!(accepted, "{checker} does not accept unit {at}");
