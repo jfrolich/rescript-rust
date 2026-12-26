@@ -71,6 +71,17 @@ pub struct Spelling {
     pub signature: u32,
 }
 
+/// `module N = M` of this unit: 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct Alias {
+    binder: u32,
+    /// `TypeInfo::scope` of the types spelled through it: of `N.t` OCaml asks when `N`
+    /// was made (`Path.binding_time`, compiler/ml/ctype.ml:562-569), and one that would
+    /// leave is expanded to what `M` calls it. 0 while nothing can be older than `N`.
+    scope: u32,
+}
+
 /// The bit of a key's high half that says a unit and not a spelling.
 const ROOT_UNIT: u32 = 1 << 31;
 /// The bit of a key's low half that says a type and not a module.
@@ -326,6 +337,8 @@ pub struct ForeignTypes {
     params: Vec<Ty>,
     /// The modules this unit spelled through an alias.
     pub spellings: Vec<Spelling>,
+    /// The aliases of modules this unit declares, by binder.
+    aliases: Vec<Alias>,
     /// By [`module_key`] of a module: its spelling; by spelling and
     /// declaration, with [`TYPE_KEY`]: the type index; by spelling and member,
     /// with [`VALUE_KEY`]: the scheme. A hash
@@ -360,11 +373,13 @@ impl ForeignTypes {
             work,
             params,
             spellings,
+            aliases,
             spelled,
             exceptions,
             exception_rows,
             walk: _,
         } = self;
+        aliases.clear();
         for exception in exceptions.drain(..) {
             #[cfg(test)]
             super::steps::tick();
@@ -501,6 +516,71 @@ impl ForeignTypes {
                 let at = self.bases.entry(unit, declaration);
                 at.map_or(NONE, |at| self.slots[at as usize])
             }
+        }
+    }
+
+    /// `binder` is an alias of a module, younger than every other one. O(1).
+    pub fn set_alias(&mut self, binder: u32, scope: u32) {
+        debug_assert!(self.aliases.last().is_none_or(|last| last.binder < binder));
+        self.aliases.push(Alias { binder, scope });
+    }
+
+    /// The aliases from binder `first` on are of a module that ends, and have `scope` from
+    /// now on, with the types spelled through them, unless they had one: `Walker::close_weak`.
+    ///
+    /// Cost: 1 step an alias of the module, and when it has one 1 step a type of other
+    /// units the unit has and [`ForeignTypes::scope_of`] of its spelling.
+    pub fn scope_aliases(&mut self, c: &mut Checker, first: u32, scope: u32) {
+        let from = self.aliases.partition_point(|alias| alias.binder < first);
+        for alias in &mut self.aliases[from..] {
+            #[cfg(test)]
+            super::steps::tick();
+            if alias.scope == 0 {
+                alias.scope = scope;
+            }
+        }
+        if from == self.aliases.len() {
+            return;
+        }
+        for at in 0..self.rows.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = self.rows[at];
+            self.set_scope(c, row.type_index, row.spelling);
+        }
+    }
+
+    /// The scope of a type spelled `spelling`: that of the alias its path starts with, 0
+    /// for one of another unit. 1 step a module of the path from the alias on, and one
+    /// binary search of the aliases.
+    fn scope_of(&self, spelling: u32) -> u32 {
+        let mut first = self.spellings[spelling as usize];
+        while first.parent != NONE {
+            #[cfg(test)]
+            super::steps::tick();
+            first = self.spellings[first.parent as usize];
+        }
+        if first.unit != NONE {
+            return 0;
+        }
+        let at = self
+            .aliases
+            .partition_point(|alias| alias.binder < first.item);
+        debug_assert_eq!(self.aliases[at].binder, first.item);
+        self.aliases[at].scope
+    }
+
+    /// Give the type `type_index`, spelled `spelling`, its scope when it has none.
+    /// [`ForeignTypes::scope_of`], and nothing in a unit without an alias.
+    fn set_scope(&self, c: &mut Checker, type_index: u32, spelling: u32) {
+        if spelling == NONE || self.aliases.is_empty() {
+            return;
+        }
+        let scope = self.scope_of(spelling);
+        let row = &mut c.types.rows[type_index as usize];
+        if scope != 0 && row.scope == 0 {
+            row.scope = scope;
+            c.types.scoped += 1;
         }
     }
 
@@ -854,7 +934,7 @@ impl ForeignTypes {
     /// predefined name this compiler does not have.
     ///
     /// Cost: 1 step a new row, at most two of them (a spelling and its
-    /// declaration), and 1 a parameter.
+    /// declaration), and 1 a parameter; for a spelling [`ForeignTypes::set_scope`].
     fn row(&mut self, c: &mut Checker, scopes: &mut Scopes, named: Named) -> Result<u32, Declined> {
         let known = self.known(named);
         if known != NONE {
@@ -883,6 +963,7 @@ impl ForeignTypes {
             let key = key(named.spelling, declaration | TYPE_KEY);
             self.spelled.insert(key, type_index);
         }
+        self.set_scope(c, type_index, named.spelling);
         self.rows.push(ForeignType {
             unit,
             declaration,
@@ -1513,6 +1594,7 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<ForeignType>(), 16);
         assert_eq!(std::mem::size_of::<Spelling>(), 16);
+        assert_eq!(std::mem::size_of::<Alias>(), 8);
         assert_eq!(std::mem::size_of::<ForeignValue>(), 12);
         assert_eq!(std::mem::size_of::<Origin>(), 8);
         assert_eq!(std::mem::size_of::<Named>(), 16);

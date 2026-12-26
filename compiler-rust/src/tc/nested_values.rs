@@ -634,13 +634,17 @@ pub(super) fn foreign_path(
     while at != NONE {
         let spelling = st.foreign.spellings[at as usize];
         chain.push(spelling);
-        at = match spelling.unit {
-            NONE => NONE,
-            _ => spelling.parent,
-        };
+        at = spelling.parent;
     }
     for spelling in chain.into_iter().rev() {
         if spelling.unit == NONE {
+            // Below an alias its name, else the path it has in the unit.
+            if spelling.parent != NONE {
+                let key = Key(scopes.binders.key[spelling.item as usize]);
+                out.push('.');
+                out.push_str(scopes.names.text(key.name()));
+                continue;
+            }
             let known = modules.iter().find(|module| module.0 == spelling.item);
             match known {
                 Some((_, path)) => out.push_str(path),
