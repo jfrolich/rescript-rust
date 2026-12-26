@@ -648,47 +648,6 @@ fn restore_warnings(build_state: &mut BuildCommandState, up_to_date: &dyn Fn(&st
     }
 }
 
-/// Mark for this build the modules whose kept warnings give a place in a file that
-/// is parsed again: the place and the quoted source are out of date. For a build in
-/// a process that has the state of the last one; [`plan`] sees such a file as an
-/// input of the module. Cost: one test without such a warning, else O(modules).
-pub fn mark_outdated_warnings(build_state: &mut BuildCommandState) {
-    let warned_files = std::mem::take(build_state.warned_files.get_mut().unwrap());
-    if warned_files.is_empty() {
-        return;
-    }
-    let mut changed: AHashSet<PathBuf> = AHashSet::new();
-    for module in build_state.modules.values() {
-        let SourceType::SourceFile(source) = &module.source_type else {
-            continue;
-        };
-        let package = &build_state.packages[&module.package_name];
-        let interface = source.interface.as_ref();
-        let interface = interface.map(|interface| (interface.parse_dirty, &interface.path));
-        let implementation = (
-            source.implementation.parse_dirty,
-            &source.implementation.path,
-        );
-        for (parse_dirty, path) in [implementation].into_iter().chain(interface) {
-            if parse_dirty {
-                changed.insert(crate::helpers::ocaml_absname(&package.path.join(path)));
-            }
-        }
-    }
-    for (module_name, files) in &warned_files {
-        if files.iter().any(|file| changed.contains(file))
-            && let Some(module) = build_state.build_state.modules.get_mut(module_name)
-            && let SourceType::SourceFile(source) = &mut module.source_type
-        {
-            source.implementation.parse_dirty = true;
-            if let Some(interface) = source.interface.as_mut() {
-                interface.parse_dirty = true;
-            }
-        }
-    }
-    *build_state.warned_files.get_mut().unwrap() = warned_files;
-}
-
 /// The source files of a module, keyed `Module:impl` / `Module:intf`, with
 /// their paths relative to the package.
 fn source_keys<'a>(module_name: &str, module: &'a Module) -> Vec<(String, &'a Path)> {
