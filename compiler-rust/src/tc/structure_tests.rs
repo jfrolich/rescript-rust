@@ -1193,6 +1193,32 @@ fn a_variant_that_drops_a_parameter_keeps_its_argument() {
     );
 }
 
+/// An inferred row unified with the expansion of a type of another unit takes the name of
+/// its variant, with or without parameters, dropped or not. The names are OCaml's, run
+/// with each; today's checker has none of them (`array<[#b]>` for `array<Dep.h>`), so it
+/// is not asked. Wrong body: only a variant that drops a parameter is named.
+#[test]
+fn an_inferred_row_takes_the_name_of_a_variant() {
+    let library = Library::new(&[(
+        "Dep",
+        "type h = [#b]\ntype u<'a> = [#T('a)]\nmodule Sub = {type s = [#b]}",
+    )]);
+    let mut side = library.worker();
+    for (before, ty, tag, name) in [
+        ("", "Dep.h", "#b", "name=Dep.h<"),
+        ("", "Dep.u<int>", "#T(1)", "name=Dep.u<"),
+        ("", "Dep.Sub.s", "#b", "name=Dep.Sub.s<"),
+        ("module L = Dep\n", "L.h", "#b", "name=L.h<"),
+        ("module L = Dep\n", "L.Sub.s", "#b", "name=L.Sub.s<"),
+    ] {
+        let program =
+            format!("{before}let v = (x: {ty}) => {{let r = [{tag}]\nlet _ = [r, [x]]\nr}}");
+        assert!(today(&library, &program), "{program}");
+        let new = format!("{:?}", new_values(&mut side, &program, Ways::default()));
+        assert!(new.contains(name), "{program}\n  not {name}: {new}");
+    }
+}
+
 /// An open is used with the first name of a path only: what it hides of a later one it
 /// does not hide (`lookup_module`, compiler/ml/env.ml:985-1000). Each program has a name
 /// outside that a module of the path has too, and warns of nothing in OCaml.

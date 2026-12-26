@@ -985,7 +985,7 @@ impl ForeignTypes {
             instance: row.instance,
         };
         self.drain(c, scopes, source, origin, template)?;
-        if let Some(variant) = named_variant(c, row.type_index, &self.params, body) {
+        if let Some(variant) = static_variant(c, body) {
             name_variant(c, variant, row.type_index, &self.params);
         }
         if !plain {
@@ -1393,47 +1393,46 @@ fn has_reason(segment: &Segment, attributes: super::segment::Range) -> bool {
     )
 }
 
-/// The variant the type `type_index` stands for, when `Datarepr.set_row_name` names it
-/// (compiler/ml/datarepr.ml:299-309: a static one) and the name can be told. It can when
-///
-/// - the variant is a parameter (`type c<'a> = 'a constraint 'a = [#b]`): an argument
-///   unified with it takes the name;
-/// - the variant drops a parameter (`type tag<'a> = [#T(int)]`), or one is no variable, of
-///   which it can drop a part: the arguments of a name are children of the variant
-///   (`iter_row`, compiler/ml/btype.ml:229-241), so an expansion keeps a weak variable.
-///
-/// Any other prints as the abbreviation and holds its arguments itself. `body` may be
-/// `NONE`. The type has its variances. 1 step a parameter and 1 a tag.
-pub(super) fn named_variant(
-    c: &mut Checker,
-    type_index: u32,
-    params: &[Ty],
-    body: Ty,
-) -> Option<Ty> {
-    if body.0 == NONE || params.is_empty() {
+/// `body`, the manifest of a type or `NONE`, when it is a static variant: what
+/// `Datarepr.set_row_name` names (compiler/ml/datarepr.ml:299-309). 1 step a tag.
+fn static_variant(c: &mut Checker, body: Ty) -> Option<Ty> {
+    if body.0 == NONE {
         return None;
     }
     let body = c.g.repr(body);
     let node = c.g.nodes[body.0 as usize];
-    if node.head & EXTENDED == 0 {
-        return None;
-    }
-    let variances = c.types.variances[type_index as usize] as usize;
-    let told = params.iter().enumerate().any(|(at, &param)| {
-        #[cfg(test)]
-        super::steps::tick();
-        let param = c.g.repr(param);
-        c.g.nodes[param.0 as usize].tag() != VAR
-            || c.types.occurs[variances + at] & (MAY_POS | MAY_NEG) == 0
-    });
-    if !told {
-        return None;
-    }
     let mut open = false;
     let (closed, _) = c.read_row(node, |_, field| {
         open |= matches!(field.kind, RowFieldKind::Either { .. });
     })?;
     (closed && !open).then_some(body)
+}
+
+/// Whether a type of a module of this unit, which has its variances, declines because the
+/// variant it stands for has no name here. It does when more than a printed type depends
+/// on the name:
+///
+/// - the variant is a parameter (`type c<'a> = 'a constraint 'a = [#b]`): every argument
+///   takes the name;
+/// - the variant drops a parameter (`type tag<'a> = [#T(int)]`), or one is no variable, of
+///   which it can drop a part: the arguments of a name are children of the variant
+///   (`iter_row`, compiler/ml/btype.ml:229-241), so an expansion keeps a weak variable.
+///
+/// Owed for any other (R6d): the name an inferred row takes when it is unified with the
+/// expansion, `M.h => array<M.h>` for `x => {let r = [#b]; let _ = [r, [x]]; r}`. 1 step a
+/// parameter and 1 a tag.
+pub(super) fn needs_a_name(c: &mut Checker, type_index: u32, params: &[Ty], body: Ty) -> bool {
+    if params.is_empty() || static_variant(c, body).is_none() {
+        return false;
+    }
+    let variances = c.types.variances[type_index as usize] as usize;
+    params.iter().enumerate().any(|(at, &param)| {
+        #[cfg(test)]
+        super::steps::tick();
+        let param = c.g.repr(param);
+        c.g.nodes[param.0 as usize].tag() != VAR
+            || c.types.occurs[variances + at] & (MAY_POS | MAY_NEG) == 0
+    })
 }
 
 /// `Datarepr.set_row_name` of a declaration a module has as a component

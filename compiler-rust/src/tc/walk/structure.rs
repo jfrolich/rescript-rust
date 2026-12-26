@@ -333,8 +333,7 @@ impl<'a> Walker<'a> {
                 let row = self.decls.rows[type_index as usize];
                 let params = row.params as usize..row.params as usize + usize::from(row.arity);
                 let params = &self.decls.params[params];
-                if foreign::named_variant(self.annot.c, type_index, params, row.manifest).is_some()
-                {
+                if foreign::needs_a_name(self.annot.c, type_index, params, row.manifest) {
                     return Err(Stop::Declined(Declined::NamedVariant));
                 }
             }
