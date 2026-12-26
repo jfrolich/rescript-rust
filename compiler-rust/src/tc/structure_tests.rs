@@ -1352,7 +1352,6 @@ fn a_type_of_the_unit_through_an_alias_declines() {
         let answer = new(&mut side, &text);
         let reason = match program {
             _ if program.contains("include") => Declined::Include,
-            _ if program.starts_with("type z = M3.t =") => Declined::Reexport,
             _ => Declined::AliasedLocalType,
         };
         assert_eq!(answer, Err(Stop::Declined(reason)), "{program}");
