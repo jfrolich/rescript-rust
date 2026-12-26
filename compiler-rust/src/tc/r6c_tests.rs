@@ -184,6 +184,9 @@ fn a_name_of_another_unit_makes_a_let_a_match() {
 fn a_row_beside_an_abstract_type_is_generic() {
     let registry = ModuleRegistry::new();
     for text in [
+        "let f = (type a, x: a, y) => switch y { | #A => 1 | #B => 2 | _ => 3 }",
+        "let f = (type a, x: a, y) => switch y { | #A(_) => 1 | #B(z) => z }",
+        "let f = (type a, x: a, #A) => 1",
         "let f = (type a, x: a, y) => switch y { | #A => 1 | #B => 2 }",
         "let f = (type a, x: g<a>, y) => switch (x, y) { | (I(_), #A) => 1 | (S(_), #A) => 3 | (_, #B) => 2 }",
         "let f = (type a, x: g<a>, y) => switch (y, x) { | (#A, I(_)) => 1 | (#B, S(_)) => 3 }",
