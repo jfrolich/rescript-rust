@@ -124,7 +124,7 @@ fn generated_values_publish_todays_text() {
     for around in [Around::Nothing, Around::Library, Around::Opened] {
         let opens = around.opens();
         let mut agreed = 0;
-        for seed in 0..6_000 {
+        for seed in 0..8_000 {
             let text = walk_oracle::source(&walk_oracle::generate(seed, around));
             let Ok(new) = published_opening(&mut side, &opens, &text) else {
                 continue;
@@ -134,7 +134,7 @@ fn generated_values_publish_todays_text() {
             assert_same_text(&text, &old, &new);
             agreed += 1;
         }
-        println!("values, {around:?}: {agreed} of 6000 published");
+        println!("values, {around:?}: {agreed} of 8000 published");
         assert!(agreed >= 700, "{around:?}: {agreed}");
     }
 }
@@ -142,8 +142,7 @@ fn generated_values_publish_todays_text() {
 /// Units with records, constructors, patterns and `switch`, over a library.
 #[test]
 fn generated_members_publish_todays_text() {
-    let units = member_oracle::units();
-    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
+    let library = member_oracle::whole_library();
     let mut side = library.worker();
     // What a match lacks is a warning, and no part of what is published.
     let mut agreed = 0;
@@ -168,7 +167,7 @@ fn generated_members_publish_todays_text() {
 #[test]
 fn a_published_unit_exports_what_the_bridge_does() {
     let text = "type a = {x: int}\ntype b = {x: int, y?: int}\ntype c = P(int) | Q\n\
-                type d = P(string)\ntype e = P\nlet x = 1\nlet x = 2\nexternal q: int = \"%q\"";
+                type d = P(string)\ntype e = P\nlet x = 1\nlet x = 2\nexternal q: int = \"%q\"\nexception P(int)\nexception R";
     let library = Library::new(&[("Case", text)]);
     let (_, old) = &library.segments[0];
     let new = published(&mut NewSide::new(), text).unwrap();
@@ -188,7 +187,7 @@ fn a_published_unit_exports_what_the_bridge_does() {
             .filter(|(n, k, _)| n == name && *k == kind)
             .count()
     };
-    assert_eq!(named("P", ExportKind::Constructor), 3);
+    assert_eq!(named("P", ExportKind::Constructor), 4);
     assert_eq!(named("x", ExportKind::Label), 2);
     assert_eq!(named("x", ExportKind::Value), 1);
     let flags = |segment: &Segment| -> Vec<_> {
@@ -400,6 +399,13 @@ const PROGRAMS: &[&str] = &[
     // A type that names itself (CHECKER_REWRITE 10.12, A6).
     "type p<'a> = int\ntype t = (p<'b> as 'b)",
     "type p<'a> = int\ntype t<'c> = ((p<('b, 'c)> as 'b), 'c)\ntype r = {f: (p<'b> as 'b)}",
+    // Exceptions among types and values, rebound, and named like a constructor.
+    "type t = A(int)\nexception A(t, array<string>)\n@foo exception B\nlet x = 1\n@deprecated exception C(int)",
+    "exception E(int)\nexception F = E\nexception G = Failure\nexception H = Not_found\nlet f = x => F(x)",
+    "exception A(int)\ntype t = A\nlet x: t = A",
+    // The rows and objects of an exception keep the order of the annotation, as a
+    // declaration's do.
+    "exception E([#zebra | #a(int)], {\"z\": int, \"a\": string})\nexception F = E\nlet x = E(#a(1), {\"z\": 1, \"a\": \"\"})",
     // Rows and objects: a declaration keeps the order of its annotation, a value
     // has names in order (R6b).
     "type t = [#zebra | #a(int) | #\"b c\"(int, string) | #\"1\"]\nexternal v: [#zebra | #a(int) | #m] = \"%v\"",
@@ -617,6 +623,35 @@ fn a_published_unit_is_read_as_todays() {
     assert!(read >= 200, "{read}");
 }
 
+/// The exceptions of a published unit are built, matched, rebound and refused in
+/// another as today's are.
+#[test]
+fn published_exceptions_are_read_as_todays() {
+    let text = "type r = {x: int}\nexception E(r)\nexception F = E\nexception N";
+    let segment = published(&mut NewSide::new(), text).unwrap();
+    let library = Library::new(&[("Dep", text)]);
+    let mut new = NewSide::new();
+    new.units.list = vec![("Dep".to_string(), Arc::new(segment))];
+    for (reader, accepted) in [
+        ("let a = [Dep.E({x: 1}), Dep.F({x: 2}), Dep.N]", true),
+        (
+            "let f = g => try g() catch { | Dep.E(r) => r.x | Dep.N => 0 }",
+            true,
+        ),
+        ("exception E = Dep.E\nlet a = E({x: 1})", true),
+        ("let a = Dep.N(1)", false),
+        ("let a = Dep.E(1)", false),
+        ("let a = Dep.G", false),
+    ] {
+        let old = todays_answer(&library.registry, reader);
+        assert_eq!(old.is_ok(), accepted, "{reader}");
+        match published(&mut new, reader) {
+            Ok(segment) => assert_same_text(reader, &old.expect("accepted"), &segment),
+            Err(stop) => assert_eq!((stop, accepted), (Stop::Error, false), "{reader}"),
+        }
+    }
+}
+
 /// A type of the unit that has the name of a predefined one stays the unit's: in
 /// its text, and for a second unit, where it is not the predefined one. The
 /// frontend refuses a declaration of the other names (`is_builtin_rank0_type`,
@@ -745,6 +780,9 @@ fn a_publication_is_linear() {
     own("values", 16, &|n| lines(n, |at| format!("let v{at} = 1\n")));
     own("values of one name", 16, &|n| {
         lines(n, |_| "let x = 1\n".to_string())
+    });
+    own("exceptions", 24, &|n| {
+        lines(n, |at| format!("exception E{at}(int)\n"))
     });
     own("attributes", 4, &|n| {
         lines(n, |_| "@foo ".to_string()) + "type t = int"

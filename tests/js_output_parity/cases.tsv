@@ -138,6 +138,8 @@ tests/js_output_parity/fixtures/dropped_operand_labels.res
 tests/js_output_parity/fixtures/float_sums.res	
 tests/js_output_parity/fixtures/call_arity	
 tests/js_output_parity/fixtures/field_read_twice.res	
+tests/js_output_parity/fixtures/undefined_tag_with_payload.res	
+tests/js_output_parity/fixtures/compare_unboxed_content.res	
 tests/js_output_parity/fixtures/send_to_ignored_argument.res	
 tests/js_output_parity/fixtures/impure_module_not_ascii.res	
 tests/js_output_parity/fixtures/unused_values_in_callbacks.res	
@@ -146,6 +148,9 @@ tests/js_output_parity/fixtures/unused_value_calls.res
 tests/js_output_parity/fixtures/large_records_inlined	
 tests/js_output_parity/fixtures/unused_recursive_functions.res	
 tests/js_output_parity/fixtures/inline_record_equal_arms.res	
+tests/js_output_parity/fixtures/range_to_shadowed_global.res	
+tests/js_output_parity/fixtures/default_once_and_literal.res	
+tests/js_output_parity/fixtures/default_at_two_checks.res	
 tests/js_output_parity/fixtures/this_named_after_arguments.res	
 tests/js_output_parity/fixtures/undefined_tag_with_payload.res	
 tests/js_output_parity/fixtures/compare_unboxed_content.res	

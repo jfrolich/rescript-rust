@@ -16,10 +16,11 @@ use super::Declined;
 use super::Stop;
 use super::decl_checks::Checks;
 use super::decl_constraints::{Constraints, declared_instance};
+use super::decl_properties::Stated as Written;
 use super::decl_properties::{
-    CONTRAVARIANT, COVARIANT, Definition, FULL, INJECTIVE, Properties, Stated, is_immediate,
-    of_parameter,
+    CONTRAVARIANT, COVARIANT, Definition, FULL, INJECTIVE, Properties, is_immediate, of_parameter,
 };
+use super::decl_runtime::{Represented, Stated, has_tag_name};
 use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
 };
@@ -38,20 +39,37 @@ use crate::parser::ast::{
     ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, LabelDeclaration,
     MutableFlag, PrivateFlag, TypeDeclaration, TypeKind,
 };
+use crate::types::record_runtime::extra_as_attribute;
+use crate::types::typemod::TypeModError;
 
 /// The exceptions every unit starts with (`common_initial_env`,
 /// compiler/ml/predef.ml:442-458).
-const PREDEFINED_EXCEPTIONS: [&str; 9] = [
-    "Match_failure",
-    "Invalid_argument",
-    "Failure",
-    "JsExn",
-    "Not_found",
-    "End_of_file",
-    "Division_by_zero",
-    "Assert_failure",
-    "Undefined_recursive_module",
+const PREDEFINED_EXCEPTIONS: [(&str, ExceptionArgument); 9] = [
+    ("Match_failure", ExceptionArgument::Place),
+    ("Invalid_argument", ExceptionArgument::Text),
+    ("Failure", ExceptionArgument::Text),
+    ("JsExn", ExceptionArgument::Unknown),
+    ("Not_found", ExceptionArgument::Nothing),
+    ("End_of_file", ExceptionArgument::Nothing),
+    ("Division_by_zero", ExceptionArgument::Nothing),
+    ("Assert_failure", ExceptionArgument::Place),
+    ("Undefined_recursive_module", ExceptionArgument::Place),
 ];
+
+/// What a predefined exception carries.
+#[derive(Clone, Copy)]
+enum ExceptionArgument {
+    Nothing,
+    /// A `string`.
+    Text,
+    /// An `unknown`.
+    Unknown,
+    /// One argument, the tuple `(string, int, int)`.
+    Place,
+}
+
+/// The type of exceptions.
+pub const EXN: u32 = predefined_index("exn");
 
 /// [`DeclRow::kind`].
 pub const ABSTRACT: u8 = 0;
@@ -80,12 +98,20 @@ pub const STUB: u8 = 16;
 /// `@immediate` is written on it: with [`IMMEDIATE`] after the fixpoint, or
 /// the declaration is refused. (R5a-7)
 pub const MARKED_IMMEDIATE: u8 = 64;
+/// It states what its values are at run time: an abstract type or an
+/// abbreviation has a row of [`Decls::stated`]; a variant with `@unboxed`,
+/// `@tag` or `@as`, and a record with `@unboxed`, one of
+/// [`Decls::represented`]. (R6e)
+pub const STATED: u8 = 128;
 /// A record represented as a JavaScript array (`Record_array`,
-/// compiler/ml/record_runtime.ml:29-34); any other is `Record_regular`.
+/// compiler/ml/record_runtime.ml:29-34); any other is `Record_regular`. Says
+/// nothing of a record that is [`STATED`], which is unboxed.
 /// (R5a-4)
 pub const RECORD_ARRAY: u8 = 32;
-/// A constructor of it states its result ([`MEMBER_RESULT`]). (R6c)
-pub const STATED: u8 = 128;
+/// Of a variant, with the bit of [`RECORD_ARRAY`], which only a record has: a
+/// constructor of it states its result ([`MEMBER_RESULT`]). Read by
+/// [`DeclRow::states_results`]. (R6c)
+const RESULTS: u8 = RECORD_ARRAY;
 
 /// [`MemberRow::flags`]: a mutable label.
 pub const MEMBER_MUTABLE: u32 = 1;
@@ -103,6 +129,8 @@ pub const MEMBER_WARNS: u32 = 16;
 /// A constructor with `@warn_on_literal_pattern`: warning 52 for a constant as
 /// its argument in a pattern (1580-1584). (R5b-2)
 pub const MEMBER_LITERAL: u32 = 32;
+/// A label that `@as` renames: it has a row of [`Decls::renamed`]. (R6e)
+pub const MEMBER_RENAMED: u32 = 64;
 /// The number of types of the member starts at this bit: 1 for a label,
 /// the arity of a constructor. A constructor is a constant when it is 0,
 /// and that is all its plain layout says of it besides its name
@@ -129,6 +157,14 @@ pub struct DeclRow {
     pub name: Name,
     /// `ptype_loc`.
     pub loc: u32,
+}
+
+impl DeclRow {
+    /// O(1): whether it is a variant with a constructor that states its result.
+    /// (R6c)
+    pub fn states_results(self) -> bool {
+        self.kind == VARIANT && self.flags & RESULTS != 0
+    }
 }
 
 /// The row of a type index that is not a declaration of the unit.
@@ -201,12 +237,20 @@ pub struct DeclWarning {
     pub second: u32,
 }
 
+/// A row of [`Decls::deprecated_exceptions`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeprecatedException {
+    pub member: u32,
+    pub text: Box<str>,
+    /// It has a template to migrate a use with.
+    pub migrates: bool,
+}
+
 /// [`DeclWarning::second`] bit of a label.
 pub const LABEL_WARNING: u32 = 1 << 31;
 
 /// What `Predef` declares of one type (compiler/ml/predef.ml:215-445).
-/// Its shape (`type_shape`, `type_representation`) is not here: the slice
-/// that reads it adds it (R6e).
+/// Its `type_shape` is `decl_runtime::predefined_shape`.
 #[derive(Clone, Copy, Debug)]
 pub struct Predefined {
     pub name: &'static str,
@@ -358,6 +402,10 @@ pub struct Decls {
     /// [`Decls::row_of`] and no second table.
     pub rows: Vec<DeclRow>,
     pub members: Vec<MemberRow>,
+    /// The generic node of `exn`, which is the [`MemberRow::result`] of every
+    /// exception: their rows are its members, from row 0 on, at their own index.
+    /// Written once a worker. (R5b-6)
+    pub exn: u32,
     /// How a written name finds a member. (R5b-2)
     pub uses: Members,
     /// The nodes of the types of every member, in order. (R5a-4)
@@ -384,6 +432,9 @@ pub struct Decls {
     pub group_binder: u32,
     /// Warning 30 of the unit so far, in the order raised.
     pub warnings: Vec<DeclWarning>,
+    /// What `@deprecated` says of an exception of the unit, by member row,
+    /// ascending. (R5b-6)
+    pub deprecated_exceptions: Vec<DeprecatedException>,
     /// By [`Name`]: the row of the declaration of the group that first
     /// had a constructor of that name, or `NONE`; a name beyond the end
     /// has none. Empty of entries but inside [`Decls::duplicates`].
@@ -411,6 +462,22 @@ pub struct Decls {
     pub error: Option<DeclError>,
     /// The scratch of the variances and immediacies of a group. (R5a-7)
     pub properties: Properties,
+    /// What the declarations with [`STATED`] state, in the order of their type
+    /// indices. (R6e)
+    pub stated: Vec<Stated>,
+    /// How the values of the records and variants with [`STATED`] are
+    /// represented, in the order of their type indices. (R6e)
+    pub represented: Vec<Represented>,
+    /// By type index, whether the type is known not to hold `undefined`: the
+    /// answers of `Types::never_undefined`, so that a unit asks a type once.
+    /// (R6e)
+    pub defined: Vec<bool>,
+    /// Of the labels with [`MEMBER_RENAMED`], in their order: the row of
+    /// `members`, and the name at run time (`ld_runtime_name`). (R6e)
+    pub renamed: Vec<(u32, Name)>,
+    /// Written with the `Stop::Error` of [`DeclErrorKind::Annotation`]: the
+    /// error of an attribute that says what values are. (R6e)
+    pub annotation_error: Option<Box<TypeModError>>,
 }
 
 /// Which error of a group [`DeclError`] is.
@@ -433,6 +500,9 @@ pub enum DeclErrorKind {
     /// type, twice, at its declaration. The other cycles have no
     /// [`DeclError`] yet.
     RecursiveAbbrev,
+    /// A runtime annotation that is ill-formed or disagrees with the type it
+    /// abbreviates, at the declaration: [`Decls::annotation_error`]. (R6e)
+    Annotation,
     /// `Nonrec_gadt` (73-77): a constructor that states its result in a group
     /// that is not recursive, at the constructor. (R6c)
     NonrecGadt,
@@ -531,13 +601,9 @@ impl Decls {
                 st.option_name = name.0;
             }
         }
-        // A use declines until exceptions are built. (R5b-6)
-        for name in PREDEFINED_EXCEPTIONS {
-            let key = Key::new(scopes.names.intern(name), Namespace::Constructor);
-            let binder = scopes.binders.push(key, NONE, NONE, BinderKind::Extension);
-            scopes.bind(binder);
-        }
+        self.predefined_exceptions(c, scopes);
         st.underscore = scopes.names.intern("_").0;
+        st.promise_unit = scopes.names.intern("Primitive_promise").0;
         self.first = PREDEFINED.len() as u32;
         self.prefix = c.prefix();
         self.kept = KeptMembers {
@@ -545,6 +611,51 @@ impl Decls {
             types: self.types.len() as u32,
         };
         self.reset_checker(c);
+    }
+
+    /// The exceptions every unit starts with: `add_exception`
+    /// (compiler/ml/predef.ml:393-408, 422-433), each with
+    /// `@warn_on_literal_pattern`. O(9): 4 steps each. (R5b-6)
+    fn predefined_exceptions(&mut self, c: &mut Checker, scopes: &mut Scopes) {
+        let exn = &mut self.rows[EXN as usize];
+        exn.kind = OPEN;
+        exn.members = 0;
+        self.exn = own_type(&mut c.g, EXN, &[]).0;
+        let [string, int, unknown] = ["string", "int", "unknown"]
+            .map(|name| own_type(&mut c.g, predefined_index(name), &[]));
+        let b = c.g.lists.len() as u32;
+        c.g.lists.extend([string, int, int]);
+        let place = tuple_from(&mut c.g, b);
+        for (name, argument) in PREDEFINED_EXCEPTIONS {
+            let types = self.types.len() as u32;
+            let argument = match argument {
+                ExceptionArgument::Nothing => None,
+                ExceptionArgument::Text => Some(string),
+                ExceptionArgument::Unknown => Some(unknown),
+                ExceptionArgument::Place => Some(place),
+            };
+            self.types.extend(argument);
+            let flags = MEMBER_LITERAL | u32::from(argument.is_some()) << MEMBER_ARGS_SHIFT;
+            let name = scopes.names.intern(name);
+            let row = self.exception(name, types, flags);
+            scopes.bind_extension(name, row, NONE);
+        }
+    }
+
+    /// Amortized O(1), no step: the row of an exception. (R5b-6)
+    pub fn exception(&mut self, name: Name, types: u32, flags: u32) -> u32 {
+        self.members.push(MemberRow {
+            name,
+            result: Ty(self.exn),
+            types,
+            flags,
+        });
+        self.members.len() as u32 - 1
+    }
+
+    /// Whether a member is a constructor of an extensible type. One load. (R5b-6)
+    pub fn is_extension(&self, member: u32) -> bool {
+        self.members[member as usize].result.0 == self.exn
     }
 
     /// The row of a predefined type in [`Decls::rows`], and for a variant
@@ -570,14 +681,16 @@ impl Decls {
         row.arity = arity as u16;
         row.member_len = declared.constructors.len() as u32;
         let params: Vec<Ty> = (0..arity).map(|_| generic_variable(&mut c.g)).collect();
-        let itself = own_type(&mut c.g, type_index, &params);
+        let result = own_type(&mut c.g, type_index, &params);
         for &(name, args) in declared.constructors {
             let mut flags = (args.len() as u32) << MEMBER_ARGS_SHIFT;
             let types = self.types.len() as u32;
             for arg in args {
                 self.types.push(match *arg {
                     Param(at) => params[usize::from(at)],
-                    Itself => itself,
+                    // A node of its own (compiler/ml/predef.ml:313): what the tail is
+                    // called says nothing of the list.
+                    Itself => own_type(&mut c.g, type_index, &params),
                     Existential => {
                         flags |= MEMBER_RESULT;
                         generic_variable(&mut c.g)
@@ -585,11 +698,11 @@ impl Decls {
                 });
             }
             if flags & MEMBER_RESULT != 0 {
-                self.types.push(itself);
+                self.types.push(result);
             }
             self.members.push(MemberRow {
                 name: scopes.names.intern(name),
-                result: itself,
+                result,
                 types,
                 flags,
             });
@@ -636,6 +749,7 @@ impl Decls {
             members,
             uses,
             types,
+            exn: _,
             params,
             stubs,
             group,
@@ -645,6 +759,7 @@ impl Decls {
             row_name: _,
             group_binder,
             warnings,
+            deprecated_exceptions,
             first_constructor: _,
             first_label: _,
             member_marks: _,
@@ -656,6 +771,11 @@ impl Decls {
             constraints,
             error,
             properties,
+            stated,
+            represented,
+            defined,
+            renamed,
+            annotation_error,
         } = self;
         rows.truncate(*first as usize);
         members.truncate(kept.members as usize);
@@ -669,11 +789,17 @@ impl Decls {
         *row_types = 0;
         *group_binder = 0;
         warnings.clear();
+        deprecated_exceptions.clear();
         checks.reset();
         written.clear();
         constraints.reset();
         *error = None;
         properties.clear();
+        stated.clear();
+        represented.clear();
+        defined.clear();
+        renamed.clear();
+        *annotation_error = None;
     }
 
     /// `Stop::Error` with its [`DeclError`] written. O(1). (R5a-8)
@@ -757,13 +883,19 @@ impl Decls {
             let kind = DeclErrorKind::RecursiveAbbrev;
             return Err(self.refuse(kind, declaration.ptype_loc.0, ty, ty));
         }
-        // Steps 14, 15 and 18. Which of them refuses decides nothing but the
-        // error, so that is asked when one does.
+        // Steps 14 and 15, the annotations and step 18. Which of them refuses
+        // decides nothing but the error, so that is asked when one does.
         let regular = self.same_parameters(annot.c);
         self.stop_expansions(annot.c);
         let checked = match self.checks.unbound {
             true => Err(Stop::Error),
-            false => self.check_constraints(annot, group),
+            false => {
+                let annotations = match regular {
+                    Ok(()) => self.check_annotations(annot, group),
+                    Err(_) => Ok(()),
+                };
+                annotations.and_then(|()| self.check_constraints(annot, group))
+            }
         };
         if let Err(stop) = regular.and(checked) {
             self.irregular(annot, group);
@@ -927,7 +1059,7 @@ impl Decls {
                     super::steps::tick();
                     types.occurs.push(of_parameter(
                         0,
-                        Stated {
+                        Written {
                             written,
                             definition: Definition::None,
                             variable: true,
@@ -1088,6 +1220,7 @@ impl Decls {
         #[cfg(test)]
         super::steps::tick();
         let type_index = self.group + at;
+        self.state(annot.arena, type_index, declaration)?;
         if recursive {
             annot
                 .scopes
@@ -1110,9 +1243,16 @@ impl Decls {
             let right = annot.transl_simple_type(right, false)?;
             self.written.push((left, right, loc.0));
         }
+        let unboxed = self.says_unboxed(annot.arena, declaration)?;
         match &declaration.ptype_kind {
-            TypeKind::Ptype_record(labels) => self.labels(annot, type_index, labels)?,
+            TypeKind::Ptype_record(labels) => {
+                self.labels(annot, type_index, labels)?;
+                if unboxed {
+                    self.represent(type_index, true);
+                }
+            }
             TypeKind::Ptype_variant(constructors) => {
+                let stated = unboxed || has_tag_name(annot.arena, &declaration.ptype_attributes);
                 if let Some((_, _, loc)) = declaration.ptype_cstrs.first()
                     && constructors.iter().any(|row| row.pcd_res.is_some())
                 {
@@ -1121,7 +1261,7 @@ impl Decls {
                         .scopes
                         .warn(WarningKind::ConstraintOnGadt, loc.0, NONE, 0);
                 }
-                self.constructors(annot, recursive, type_index, constructors)?;
+                self.constructors(annot, recursive, type_index, constructors, unboxed, stated)?;
             }
             TypeKind::Ptype_abstract | TypeKind::Ptype_open => {}
         }
@@ -1159,16 +1299,17 @@ impl Decls {
     /// is wrapped, and what is left to take off is a binder none of whose
     /// variables occurs (`{m: 'a. int}`).
     ///
-    /// The record is [`RECORD_ARRAY`] when its names are `0`, `1`, .. in
-    /// order (`Record_runtime.is_array`), optional or not; a name `@as` gives
-    /// and a spread have declined (`unbuilt`).
+    /// The record is [`RECORD_ARRAY`] when its names at run time, those `@as`
+    /// gives, are `0`, `1`, .. in order (`Record_runtime.is_array`), optional or
+    /// not. A second `@as` with a name is an error (`extra_as_attribute`). A
+    /// spread has declined (`unbuilt`).
     ///
     /// The type of an optional field is under a constructor when an empty
     /// binder would be taken off: `{m?: 'a. int}` keeps it.
     ///
-    /// Cost: 2 steps a label and its annotation's; the text of a name is
-    /// compared with its position while every one before it was equal.
-    /// (R5a-4)
+    /// Cost: 2 steps a label and its annotation's, 1 more for a renamed one, one
+    /// comparison an attribute; the text of a name is compared with its position
+    /// while every one before it was equal. (R5a-4)
     fn labels(
         &mut self,
         annot: &mut Annot<'_>,
@@ -1189,8 +1330,31 @@ impl Decls {
                 0
             };
             let flags = mutable | optional | 1 << MEMBER_ARGS_SHIFT;
+            let arena = annot.arena;
+            let mut name = arena.get_string(label.pld_name.txt);
+            // Compared with the names before this label: `@as("x") x` keeps its
+            // name (record_runtime.ml:53-55).
+            let renamed = match &label.pld_runtime_name {
+                Some(runtime) => {
+                    name = runtime.txt.semantic(arena);
+                    let runtime = annot.scopes.names.intern(name);
+                    if self.is_marked(annot, runtime) {
+                        return Err(Stop::Error);
+                    }
+                    Some(runtime)
+                }
+                None => None,
+            };
             self.member(annot, label.pld_name.txt, types, flags)?;
-            array = array && is_position(annot.arena.get_string(label.pld_name.txt), at);
+            if let Some(runtime) = renamed {
+                #[cfg(test)]
+                super::steps::tick();
+                let member = self.members.len() - 1;
+                self.member_marks[runtime.0 as usize] = self.member_generation;
+                self.members[member].flags |= MEMBER_RENAMED;
+                self.renamed.push((member as u32, runtime));
+            }
+            array = array && is_position(name, at);
         }
         let row = &mut self.rows[type_index as usize];
         row.member_len = labels.len() as u32;
@@ -1200,6 +1364,9 @@ impl Decls {
         for label in labels {
             #[cfg(test)]
             super::steps::tick();
+            if !matches!(extra_as_attribute(annot.arena, label), Ok(None)) {
+                return Err(Stop::Error);
+            }
             let ty = if label.pld_optional {
                 annot.transl_optional(label.pld_type)?
             } else {
@@ -1222,9 +1389,12 @@ impl Decls {
     ///
     /// The plain layout (step 16 of CHECKER_REWRITE 10.3) needs nothing
     /// more: `check_invariant` tells constructors apart by their names, and
-    /// they differ.
+    /// they differ. With `stated`, or an attribute of a constructor that says what
+    /// it is at run time, there is a row of [`Decls::represented`]; `unboxed`:
+    /// the declaration has `@unboxed`.
     ///
-    /// Cost: 1 step a constructor, 1 an argument, and its annotation's.
+    /// Cost: 1 step a constructor, 1 an argument, and its annotation's; one
+    /// comparison an attribute.
     /// (R5a-5)
     fn constructors(
         &mut self,
@@ -1232,14 +1402,19 @@ impl Decls {
         recursive: bool,
         type_index: u32,
         constructors: &[ConstructorDeclaration],
+        unboxed: bool,
+        mut stated: bool,
     ) -> Result<(), Stop> {
         self.start_members(type_index, VARIANT);
         let mut types = self.types.len() as u32;
         for constructor in constructors {
             let len = tuple_arguments(constructor)?.len() as u32;
             let mut flags = len << MEMBER_ARGS_SHIFT;
+            stated |= constructor.pcd_runtime_tag.is_some();
             for (name, _) in &constructor.pcd_attributes {
-                flags |= super::foreign::attribute_flag(annot.arena.get_string(name.txt));
+                let name = annot.arena.get_string(name.txt);
+                stated |= matches!(name, "as" | "tag" | "unboxed");
+                flags |= super::foreign::attribute_flag(name);
             }
             if flags & MEMBER_WARNS != 0 && !reads_a_reason(annot.arena, constructor)? {
                 flags &= !MEMBER_WARNS;
@@ -1249,7 +1424,7 @@ impl Decls {
                 if !recursive {
                     return Err(Stop::Error);
                 }
-                self.rows[type_index as usize].flags |= STATED;
+                self.rows[type_index as usize].flags |= RESULTS;
                 flags |= MEMBER_RESULT;
                 types += 1;
             }
@@ -1257,7 +1432,13 @@ impl Decls {
             self.member(annot, constructor.pcd_name.txt, first, flags)?;
         }
         self.rows[type_index as usize].member_len = constructors.len() as u32;
+        if stated {
+            self.represent_variant(annot.arena, type_index, constructors, unboxed)?;
+        }
         for constructor in constructors {
+            if stated {
+                self.constructor_tag(annot.arena, constructor)?;
+            }
             if let Some(result) = constructor.pcd_res {
                 self.stated_constructor(annot, type_index, constructor, result)?;
                 continue;
@@ -1326,6 +1507,32 @@ impl Decls {
         };
     }
 
+    /// Whether a member of the declaration before this one has the name. O(1); the
+    /// table grows to every name.
+    fn is_marked(&mut self, annot: &Annot<'_>, name: Name) -> bool {
+        let at = name.0 as usize;
+        if at >= self.member_marks.len() {
+            self.member_marks
+                .resize(annot.scopes.names.len() as usize, 0);
+        }
+        self.member_marks[at] == self.member_generation
+    }
+
+    /// The name of the unit's label `member` at run time
+    /// (`Record_runtime.declaration_name`). O(1), and of a renamed one a binary
+    /// search of those.
+    pub fn runtime_name(&self, member: u32) -> Name {
+        let row = self.members[member as usize];
+        if row.flags & MEMBER_RENAMED == 0 {
+            return row.name;
+        }
+        let at = self
+            .renamed
+            .binary_search_by_key(&member, |row| row.0)
+            .expect("a row for each flag");
+        self.renamed[at].1
+    }
+
     /// One member more of the declaration of the last
     /// [`Decls::start_members`]; `Stop::Error` when it has one of that name
     /// (`Duplicate_label`, `Duplicate_constructor`). 1 step: one
@@ -1343,15 +1550,10 @@ impl Decls {
             .st
             .strs
             .name(annot.arena, &mut annot.scopes.names, name);
-        let at = name.0 as usize;
-        if at >= self.member_marks.len() {
-            self.member_marks
-                .resize(annot.scopes.names.len() as usize, 0);
-        }
-        if self.member_marks[at] == self.member_generation {
+        if self.is_marked(annot, name) {
             return Err(Stop::Error);
         }
-        self.member_marks[at] = self.member_generation;
+        self.member_marks[name.0 as usize] = self.member_generation;
         self.members.push(MemberRow {
             name,
             result: Ty(NONE),

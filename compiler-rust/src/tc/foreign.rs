@@ -53,7 +53,8 @@ use crate::fast_hash::AHashMap;
 use bases::Bases;
 
 /// A module as a path through an alias spells it: 16 bytes. A chain through
-/// `parent`, from which the path can be printed.
+/// `parent`, from which the path can be printed; the modules of this unit
+/// around a first alias of its own are not in it (CHECKER_REWRITE 10.18, F4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Spelling {
@@ -253,6 +254,20 @@ pub struct ForeignType {
     pub spelling: u32,
 }
 
+/// An exception of another unit that this unit names: 12 bytes. Two are the
+/// same when their paths are (`compiler/ml/types.ml:297`), so one has a row a
+/// spelling, as a type has. (R5b-6)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct ForeignException {
+    /// An index of `Scopes::units`.
+    pub unit: u32,
+    /// A row of its segment's `extensions`.
+    pub extension: u32,
+    /// The spelling of its module, [`NONE`] without an alias on the way.
+    pub spelling: u32,
+}
+
 /// Where a published type is read from: its unit, and the spelling of the
 /// module it is a member of. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +333,11 @@ pub struct ForeignTypes {
     /// component of a path that has an alias and never by an expansion. Its
     /// keys are those of `spellings`, `rows` and `values`, which empty it.
     spelled: AHashMap<u64, u32>,
+    /// The exceptions of other units this unit names, in the order met, and by
+    /// exception its row in `Decls::members`. A hash map for the reason of
+    /// `spelled`; asked once an exception written. (R5b-6)
+    pub exceptions: Vec<ForeignException>,
+    exception_rows: AHashMap<ForeignException, u32>,
     /// Scratch of `Scopes::published_type`.
     walk: PathWalk,
 }
@@ -341,8 +361,15 @@ impl ForeignTypes {
             params,
             spellings,
             spelled,
+            exceptions,
+            exception_rows,
             walk: _,
         } = self;
+        for exception in exceptions.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            exception_rows.remove(&exception);
+        }
         for row in rows.drain(..) {
             #[cfg(test)]
             super::steps::tick();
@@ -376,7 +403,10 @@ impl ForeignTypes {
     #[cfg(test)]
     pub fn live(&self) -> usize {
         let named = |slots: &[u32]| slots.iter().filter(|&&slot| slot != NONE).count();
-        named(&self.slots) + named(&self.value_slots) + self.spelled.len()
+        named(&self.slots)
+            + named(&self.value_slots)
+            + self.spelled.len()
+            + self.exception_rows.len()
     }
 
     /// What [`ForeignTypes::set_value`] kept for a value, or `NONE`. O(1): one
@@ -724,6 +754,8 @@ impl ForeignTypes {
             _ => stated,
         };
         if stated.0 != NONE {
+            // As for a constructor of this unit, which `MemberRow::stated` says; it is
+            // read from `result`.
             types.push(stated);
         }
         self.close(c, declared, scopes, source, at, first_row)?;
@@ -733,6 +765,90 @@ impl ForeignTypes {
             types: first,
             flags,
         })
+    }
+
+    /// The row in `Decls::members` of an exception of another unit, and whether
+    /// this unit names it for the first time: then `new` is the one it gets, and
+    /// its index in `ForeignTypes::exceptions` is the last. One hash. (R5b-6)
+    pub fn exception(&mut self, exception: ForeignException, new: u32) -> (u32, bool) {
+        let row = *self.exception_rows.entry(exception).or_insert(new);
+        if row == new {
+            self.exceptions.push(exception);
+        }
+        (row, row == new)
+    }
+
+    /// The exception of another unit whose row in `Decls::members` is `member`;
+    /// `None` for one of this unit. The rows ascend: a binary search with a hash a
+    /// step. (R5b-6)
+    pub fn exception_of(&self, member: u32) -> Option<ForeignException> {
+        let rows = &self.exceptions;
+        let found = rows.binary_search_by_key(&member, |exception| self.exception_rows[exception]);
+        Some(rows[found.ok()?])
+    }
+
+    /// An exception of another unit translated for this one, as
+    /// [`ForeignTypes::member`] does a constructor: its name, the first of its types
+    /// in `types` and its flags. An inline record declines (R6e), and a stated result
+    /// (R6c).
+    ///
+    /// Cost: 1 step, 1 a node of its types and the entry of the types they name.
+    /// (R5b-6)
+    #[allow(clippy::too_many_arguments)]
+    pub fn exception_member(
+        &mut self,
+        c: &mut Checker,
+        declared: &mut DeclaredParams,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        exception: ForeignException,
+        name: u32,
+        types: &mut Vec<Ty>,
+    ) -> Result<(Name, u32, u32), Declined> {
+        #[cfg(test)]
+        super::steps::tick();
+        let at = self.rows.len();
+        let first_row = c.types.rows.len();
+        let Scopes { names, units, .. } = &mut *scopes;
+        let segment = &*units[exception.unit as usize].segment;
+        let pools = &segment.signature;
+        let row = pools.extensions[exception.extension as usize];
+        let ConstructorArgumentsRow::Tuple(roots) =
+            pools.constructor_arguments[row.arguments as usize]
+        else {
+            return Err(Declined::InlineRecord);
+        };
+        // `exception E('a): exn`: what a pattern binds to the `'a` is an existential.
+        if row.result != NONE {
+            return Err(Declined::GadtMatch);
+        }
+        let mut flags = roots.len << MEMBER_ARGS_SHIFT;
+        let attributes = row.attributes.start as usize..;
+        for attribute in &pools.attributes[attributes][..row.attributes.len as usize] {
+            flags |= attribute_flag(segment.text(attribute.name));
+        }
+        if flags & MEMBER_WARNS != 0 && !has_reason(segment, row.attributes) {
+            flags &= !MEMBER_WARNS;
+        }
+        let name = names.intern(segment.text(name));
+        self.begin();
+        let first = types.len() as u32;
+        if roots.len != 0 {
+            // The roots of an exception are of one template.
+            let template = pools.roots[roots.start as usize].template;
+            let template = segment.templates[template as usize];
+            for root in roots.start..roots.start + roots.len {
+                let ty = self.reference(c, template, pools.roots[root as usize].ty);
+                types.push(ty);
+            }
+            let origin = Origin {
+                unit: exception.unit,
+                spelling: exception.spelling,
+            };
+            self.drain(c, scopes, source, origin, template)?;
+        }
+        self.close(c, declared, scopes, source, at, first_row)?;
+        Ok((name, first, flags))
     }
 
     /// The type index of a type, with a new row, still without its manifest,
@@ -818,24 +934,20 @@ impl ForeignTypes {
     ) -> Result<(), Declined> {
         let segment = &*scopes.units[row.unit as usize].segment;
         let decl = segment.type_declarations[row.declaration as usize];
-        // The row of a spelling is an alias unless it is an abbreviation.
         let info = c.types.info(row.type_index);
         let plain = info.reserved & PLAIN_PARAMS != 0;
-        if row.spelling != NONE && !keeps_its_manifest(decl) {
-            if !plain {
-                declared.start(row.type_index, declared.of[info.manifest as usize]);
-                let bits = c.types.constrained_bits.get(info.manifest as usize);
-                if let Some(&bits @ 1..) = bits {
-                    c.types.set_constrained(row.type_index, bits);
-                }
-            }
-            return Ok(());
-        }
-        if decl.manifest == NONE && plain {
+        // The row of a spelling is an alias unless it is an abbreviation: its manifest is
+        // made. Its parameters are its own, since what a constraint names has the spelling
+        // too (`Subst.type_declaration` of the components, compiler/ml/env.ml:1656-1669).
+        let written = match row.spelling == NONE || keeps_its_manifest(decl) {
+            true => decl.manifest,
+            false => NONE,
+        };
+        if written == NONE && plain {
             return Ok(());
         }
         // One template has the parameters and the manifest.
-        let root = segment.signature.roots[match decl.manifest {
+        let root = segment.signature.roots[match written {
             NONE => decl.params,
             manifest => manifest,
         } as usize];
@@ -847,7 +959,7 @@ impl ForeignTypes {
             let param = self.reference(c, template, param);
             self.params.push(param);
         }
-        let body = match decl.manifest {
+        let body = match written {
             NONE => Ty(NONE),
             _ => self.reference(c, template, root.ty),
         };
@@ -1069,7 +1181,9 @@ impl ForeignTypes {
                         }
                         ExtraDescriptor::Variant(published) => {
                             let published = segment.signature.variants[published as usize];
-                            ExtraDescriptor::Variant(self.variant(c, scopes, source, origin, published, node)?)
+                            ExtraDescriptor::Variant(
+                                self.variant(c, scopes, source, origin, published, node)?,
+                            )
                         }
                         extra @ (ExtraDescriptor::Object
                         | ExtraDescriptor::Nil
@@ -1153,7 +1267,10 @@ impl ForeignTypes {
             path => self.named_in(c, scopes, source, origin, path)?,
         };
         c.extras.variants.push(VariantRow {
-            fields: Range { start, len: fields.len },
+            fields: Range {
+                start,
+                len: fields.len,
+            },
             name,
             ..published
         });

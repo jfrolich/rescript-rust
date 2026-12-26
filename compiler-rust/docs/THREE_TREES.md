@@ -3469,6 +3469,10 @@ fixtures of the JavaScript parity test. The new lowering gives the same
 mappings as the lowering in use on the runtime, `tests/tests` and the fixtures
 (check mode with source maps on). The fixture `source_map_positions` has one
 form per kind of place that differed before; check mode compares it in CI.
+What is left of a function inlined from another module, such as a variable,
+has no position of the call (`lam_compile.ml:487`). The column is OCaml's also
+after a character outside ASCII, where it is not the true one: the scanner
+counts characters and `js_source_map.ml:151` bytes.
 
 *Decision: positions are computed from the tokens `oxc_codegen` maps.* A located
 node without a token of its own begins at a known number of bytes before the first
@@ -9308,8 +9312,7 @@ ends in.
 #### T6j: the rules of the primitives
 
 `emit/rules_m.rs`: J-M0 and J-M2 to J-M13, one function for each function of
-`Js` that had its rule on rows only. `project` (J-M11) is still owed: it goes in
-when fields are found by name. J-M1 is in `emit/rules_logic.rs`, J-M14 in
+`Js` that had its rule on rows only. J-M1 is in `emit/rules_logic.rs`, J-M14 in
 `emit/rules_s.rs`.
 
 | Rule | Reads | Gives |
@@ -9320,7 +9323,7 @@ when fields are found by name. J-M1 is in `emit/rules_logic.rs`, J-M14 in
 | J-M4 to J-M6 `int_add`, `int_mul`, `int_pow` | two literals; for `*` a zero beside a value without effect, a power of two | the literal wrapped to 32 bits, `<<`, or the operator and `\| 0` |
 | J-M7, J-M8 `int_lsl`, `int_lsr`, `int_xor`, `int_and` | two literals (not for `&`); a needless `>>> 0` or `\| 0` below | the literal, or the operator with less below it |
 | J-M9, J-M10 `typeof_`, `bnot` | the literal | its type, its complement |
-| J-M11 `poly_var` | a literal without effect | the name or the payload, else the read |
+| J-M11 `project`, `poly_var` | a literal without effect | the element `TagInfo::field_at` finds, `undefined` for a field that is not written, else the read |
 | J-M12 `template` | the strings and templates among the values | one template with their text in it |
 | J-M13 `int_div`, `int_mod` | the divisor; a length by 2 | the literal, `>> 1`, the call that throws for zero, or the operator |
 
@@ -9338,8 +9341,8 @@ when fields are found by name. J-M1 is in `emit/rules_logic.rs`, J-M14 in
    overflowed there in a debug build; they mask now, as a release build did.
 3. *A comma that keeps both parts stays the node it was*, with its location
    (`{x with expression_desc = Seq (u, v)}`); J-M1 is not asked.
-4. *`Ground` has five questions more*: the source of a template, a segment of the
-   one being made, its end, its segments, and the call of
+4. *`Ground` has six questions more*: the source of a template, a segment of the
+   one being made, its end, its segments, the tag of a block, and the call of
    `Primitive_int`, whose import and call information are the lowering's.
 
 #### T6: forms where OCaml's program does not run
@@ -9878,6 +9881,30 @@ but for the three cases at the end of 8
     It is not repaired, because no project that was compared has it. The runtime
     and Belt (43 modules) are built with the flag and equal OCaml's in every
     module; `tests/tests` is built without it.
+20. *A copy that assigns.* An inlined function gets fresh names for its
+    variables. OCaml renames the reads of a variable and not the target of an
+    assignment (`Lassign (v, l) -> Lambda.assign v (aux l)`,
+    `lam_bounded_vars.ml:176`), so the second copy writes the variable of the
+    first: `let s$1 = q; for (..) { s = s$1 + ext(i) | 0; }`. Here the target is
+    renamed too, in both backends. Only `-bs-cross-module-opt` reaches it: in
+    one module a `ref` is still a block when its function is inlined, in the
+    `.cmj` of another it is a variable already.
+
+    ```rescript
+    // B.res
+    @inline
+    let f = (a, m) => {
+      let s = ref(a)
+      for i in 0 to 2 { s := s.contents + ext(i) }
+      s.contents + m
+    }
+    // A.res
+    let n = (p, q) => B.f(p, 1) + B.f(q, 2)
+    ```
+
+    Of 600 generated pairs of modules with such functions OCaml's program is
+    right in 432, wrong in 93, and OCaml stops on 75; here all 600 are right.
+    No file of the runtime, Belt or `tests/tests` changes.
 
 #### T6d: statements, functions, JSX and the program
 

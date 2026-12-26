@@ -147,9 +147,10 @@ impl<'a> Walker<'a> {
         if frame.walk.expected.0 == NONE {
             self.lower(frame.node, ty)?;
         }
-        // The row of a function has its parameters, which the function wrote.
+        // The function wrote the row of this node, with its parameters. It is taken back,
+        // so that writing it again does not look like a node in two places.
         let resolved = match frame.state {
-            FUNCTION => self.w.rows.expr(frame.node).resolved,
+            FUNCTION => self.w.rows.take_expr(frame.node).resolved,
             _ => NONE,
         };
         self.result(frame.node, frame.walk, Typed { ty, ..child }, resolved)

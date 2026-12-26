@@ -1,0 +1,1 @@
+- Rust compiler: report an `await` in statements, `for .. of` loops and object accesses at the promise and with the hints for a call, and the statement that does not return in a `switch` on a boolean at its `true` case, as the OCaml compiler does.

@@ -490,7 +490,7 @@ static OMEGA: std::sync::LazyLock<Pattern> = std::sync::LazyLock::new(|| {
         PatternDesc::Tpat_any,
         LocIdx::none(),
         TypeExprRef(0),
-        EnvRef(0),
+        EnvRef::NONE,
     )
 });
 

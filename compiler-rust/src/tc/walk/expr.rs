@@ -20,7 +20,7 @@ use crate::parser::ast::{Constant, ExpressionDesc, FunParam, Loc, PexpFun};
 use crate::parser::longident::Longident;
 use crate::parser::parsetree_viewer::boolean_match_arms;
 
-const BOOL: u32 = predefined_index("bool");
+pub(super) const BOOL: u32 = predefined_index("bool");
 pub(super) const UNIT: u32 = predefined_index("unit");
 const OPTION: u32 = predefined_index("option");
 
@@ -187,17 +187,18 @@ impl<'a> Walker<'a> {
                 return Err(self.refuse(kind, loc, NONE));
             }
         };
-        self.predefined(node, type_index, walk)
+        self.predefined(node, type_index, NONEXPANSIVE, walk)
     }
 
     /// `rue` of an expression of a predefined type without parameters
-    /// (`instance_def (Predef.type_int ())`). When that very type is expected,
-    /// at a level that needs no lowering, it is the answer: no node is made and
-    /// nothing unified. O(1), else [`Walker::result`].
+    /// (`instance_def (Predef.type_int ())`), with the [`Typed::flags`] `flags`. When
+    /// that very type is expected, at a level that needs no lowering, it is the
+    /// answer: no node is made and nothing unified. O(1), else [`Walker::result`].
     pub(super) fn predefined(
         &mut self,
         node: ExprIdx,
         type_index: u32,
+        flags: u32,
         walk: Walk,
     ) -> Result<Flow, Stop> {
         let g = &mut self.annot.c.g;
@@ -205,12 +206,10 @@ impl<'a> Walker<'a> {
             let ty = g.repr(walk.expected);
             let known = g.nodes[ty.0 as usize];
             if known.head == CONSTR && known.a == type_index && known.level <= g.level {
-                let flags = NONEXPANSIVE;
                 return Ok(self.done(node, Typed { ty, flags }, NONE));
             }
         }
         let ty = self.nullary(type_index);
-        let flags = NONEXPANSIVE;
         self.result(node, walk, Typed { ty, flags }, NONE)
     }
 
@@ -364,7 +363,7 @@ impl<'a> Walker<'a> {
     ///
     /// Cost: [`Walker::commit_function`] or the types of the parameters; 3 steps a
     /// parameter (its pattern, its binder, bound), [`Walker::parameter`] or
-    /// [`Walker::open_default`].
+    /// [`Walker::open_default`]; for an `async` one [`Walker::async_body`].
     pub(super) fn enter_function(
         &mut self,
         node: ExprIdx,
@@ -372,9 +371,6 @@ impl<'a> Walker<'a> {
         walk: Walk,
     ) -> Result<Flow, Stop> {
         let arena = self.annot.arena;
-        if fun.is_async {
-            return Err(Stop::Declined(Declined::Async));
-        }
         let newtypes = arena.nary_fun_newtypes(fun);
         if walk.flags & NEWTYPES_ENTERED == 0 && !newtypes.is_empty() {
             return self.enter_function_newtypes(node, newtypes, walk);
@@ -410,7 +406,7 @@ impl<'a> Walker<'a> {
             if let Some(default) = param.p_default {
                 self.w.frames[frame].state = at as u32 + 1;
                 let ty = self.open_default(param.p_pat, default, ty)?;
-                return Ok(self.child(default, open.walk.expect(ty)));
+                return Ok(self.child(default, open.walk.in_function().expect(ty)));
             }
             // The pattern has an `option` of its own around the same part (4003), which
             // the published type of a function that returns it shows.
@@ -426,10 +422,14 @@ impl<'a> Walker<'a> {
             self.bind_variables(mark);
         }
         self.w.frames[frame].state = 0;
-        let result = Ty(self.w.values[base + 1]);
+        let mut result = Ty(self.w.values[base + 1]);
+        if fun.is_async {
+            let first = params.first().expect("a function has a parameter");
+            result = self.async_body(first.p_pat, result)?;
+        }
         Ok(self.child(
             self.annot.arena.nary_fun_body(fun),
-            open.walk.expect(result),
+            open.walk.in_function().expect(result),
         ))
     }
 
@@ -606,8 +606,9 @@ impl<'a> Walker<'a> {
 
     /// A default is typed: the end of its `let`, and its pattern is in scope for the
     /// parameters after it. Or the body is: the parameters go out of scope, and
-    /// the function's type is the arrow it was committed to, or a new one. A
-    /// function does nothing when it is made (compiler/ml/typecore.ml:2050).
+    /// the function's type is the arrow it was committed to, or a new one, to a promise
+    /// of the body's type when it is `async`. A function does nothing when it is made
+    /// (compiler/ml/typecore.ml:2050).
     pub(super) fn resume_function(&mut self, child: Typed) -> Result<Flow, Stop> {
         let frame = *self.w.frames.last().expect("the frame resumed");
         let arena = self.annot.arena;
@@ -628,7 +629,13 @@ impl<'a> Walker<'a> {
         self.leave_scope();
         let partial = self.check_parameters(frame.node, &params, types)?;
         let ty = match self.w.values[base] {
-            NONE => self.arrow(&params, types, child.ty),
+            NONE => {
+                let result = match fun.is_async {
+                    true => self.promise(child.ty),
+                    false => child.ty,
+                };
+                self.arrow(&params, types, result)
+            }
             arrow => Ty(arrow),
         };
         self.pop_frame();

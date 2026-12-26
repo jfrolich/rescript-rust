@@ -38,15 +38,17 @@ pub struct CoreTypeRow {
     /// one `_` that stands for every argument of a constructor
     /// (compiler/ml/typetexp.ml:360-365) it is the last of them.
     pub ty: Ty,
-    /// For a constructor: the `Resolved` of its path (`Ttyp_constr`'s
-    /// path). [`NONE`] for every other node.
-    pub resolved: u32,
+    /// For a constructor: the type its path names, as [`Annot::find_type`]
+    /// found it, whose path is that of `Ttyp_constr`. `ty` cannot say it: a
+    /// unification may have made it a link to a node of another type.
+    /// [`NONE`] for every other node.
+    pub type_index: u32,
 }
 
 /// The row of a node that was not translated.
 pub const NO_ROW: CoreTypeRow = CoreTypeRow {
     ty: Ty(NONE),
-    resolved: NONE,
+    type_index: NONE,
 };
 
 /// `policy` of `transl_type` (compiler/ml/typetexp.ml:279).
@@ -325,6 +327,9 @@ pub struct AnnotState {
     /// The [`Name`] of `option`, which the type of an optional field is found
     /// by ([`Annot::transl_optional`]). (R5b-2)
     pub option_name: u32,
+    /// The [`Name`] of `Primitive_promise`, which `async` and `await` look up.
+    /// (R5b-6)
+    pub promise_unit: u32,
     /// The declared parameters that are no distinct variables. Here and not
     /// in `decl::Decls`, whose functions hold it mutably while they call the
     /// annotation walk.
@@ -355,7 +360,7 @@ impl AnnotState {
     /// Forget the unit: the rows of its annotations, the two stacks, the
     /// declared parameters of its types (no predefined type has a row: all
     /// have `PLAIN_PARAMS`), its strings and the variables of its last item.
-    /// `option`, `option_name` and `underscore` are the worker's. The pattern names every
+    /// `option`, `option_name`, `promise_unit` and `underscore` are the worker's. The pattern names every
     /// field. O(1) a pool plus [`TypeVars::reset`] and
     /// [`ForeignTypes::reset`]. (R5a-3)
     pub fn reset(&mut self) {
@@ -369,6 +374,7 @@ impl AnnotState {
             option: _,
             underscore: _,
             option_name: _,
+            promise_unit: _,
             declared,
             foreign,
             path,
@@ -1100,7 +1106,7 @@ impl Annot<'_> {
             }
             _ => unreachable!("{NOT_A_FRAME}"),
         };
-        self.set_row(node, CoreTypeRow { ty, resolved: NONE });
+        self.set_row(node, CoreTypeRow { ty, type_index: NONE });
         Ok(ty)
     }
 
@@ -1176,7 +1182,7 @@ fn validate_name(text: &str, name: Name) -> u32 {
 /// grouped (one read of the arena's table of grouped arrows,
 /// `ParseArena::nary_arrow_args_slice`), or the one parameter. O(1)
 /// plus that read; no step.
-pub(super) fn arrow_params<'p>(arena: &'p ParseArena, first: &'p TypeArg) -> &'p [TypeArg] {
+pub(in crate::tc) fn arrow_params<'p>(arena: &'p ParseArena, first: &'p TypeArg) -> &'p [TypeArg] {
     arena
         .nary_arrow_args_slice(first)
         .unwrap_or(std::slice::from_ref(first))
@@ -1343,7 +1349,7 @@ impl Annot<'_> {
             // typetexp.ml:358-371: the type found first, then the count.
             CoreTypeDesc::Ptyp_constr((lid, list)) => {
                 let path = arena.get_longident(lid.txt);
-                let (resolved, type_index) = self.find_type(path, lid.loc.0)?;
+                let (_, type_index) = self.find_type(path, lid.loc.0)?;
                 let info = self.c.types.info(type_index);
                 let arity = u32::from(info.arity);
                 let args = arena.type_list(*list);
@@ -1353,7 +1359,7 @@ impl Annot<'_> {
                 if !repeated && args.len() != arity as usize {
                     return Err(self.st.fail(ErrorKind::TypeArityMismatch, core.ptyp_loc.0));
                 }
-                self.set_row(node, CoreTypeRow { ty: Ty(NONE), resolved });
+                self.set_row(node, CoreTypeRow { ty: Ty(NONE), type_index });
                 self.push_frame(node, type_index);
                 return Ok(());
             }
@@ -1439,7 +1445,7 @@ impl Annot<'_> {
             CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
             CoreTypeDesc::Ptyp_extension(_) => return Err(Stop::Declined(Declined::ExtensionType)),
         };
-        self.set_row(node, CoreTypeRow { ty: leaf, resolved: NONE });
+        self.set_row(node, CoreTypeRow { ty: leaf, type_index: NONE });
         self.st.values.push(leaf);
         Ok(())
     }

@@ -56,6 +56,10 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("type rec t<+'a, 'b> = V('a, 'b): t<'a, array<'a>>", Refuses),
     ("type rec t<+'a, 'b> = V('a, 'b): t<'a, array<'b>>", Accepts),
     ("type rec t<+'a> = V('a): t<'a>", Accepts),
+    // Also inside a polymorphic variant and an object.
+    ("type rec t<+'p, 'q> = C('a): t<'a, [#A('a)]>", Refuses),
+    ("type rec t<'p, 'q> = C('a): t<'a, [#A('a)]>", Accepts),
+    ("type rec t<+'p, 'q> = C('a): t<'a, {\"x\": 'a}>", Refuses),
     ("type rec t<-'a> = V('a): t<'a>", Refuses),
     ("type rec t<-'a> = V('a => int): t<'a>", Accepts),
     // A variable below an abstract type cannot be deduced (1187-1234), an
@@ -499,6 +503,42 @@ const NEWTYPES: &[(&str, Option<(ErrorKind, &str)>)] = &[
         None,
     ),
     ("let _ = (type a, x: a) => x", None),
+    // A function starts outside of every loop, with names too; a `let` with names is
+    // inside the loop it stands in.
+    (
+        "let f = () => while true { let g = (type a, x: a) => {break\nx}\nlet _ = g }",
+        Some((ErrorKind::BreakOutsideLoop, "1:55-59")),
+    ),
+    (
+        "let f = () => while true { let g = (type a, x: a) => {while true { break }\nx}\nlet _ = g }",
+        None,
+    ),
+    (
+        "let f = () => while true { let g: type a. unit = {break}\nlet _ = g }",
+        None,
+    ),
+    (
+        "let f = () => {let g: type a. unit = {break}\ng}",
+        Some((ErrorKind::BreakOutsideLoop, "1:39-43")),
+    ),
+    (
+        "let f = () => while true { let g: type a. a => a = x => {break\nx}\nlet _ = g }",
+        Some((ErrorKind::BreakOutsideLoop, "1:58-62")),
+    ),
+    (
+        "let f = async (type a, x: a): a => x\nlet y = (f(1), f(\"\"))",
+        None,
+    ),
+    (
+        "let f = async (type a, x: a): int => x",
+        Some((CLASH, "1:38")),
+    ),
+    ("let f = async (type a, x: promise<a>): a => await x", None),
+    ("let f: type a. a => promise<a> = async x => x", None),
+    (
+        "let f = async (type a, x: a): a => x\nlet y: string = f(1)",
+        Some((CLASH, "2:17-20")),
+    ),
 ];
 
 #[test]
