@@ -6,6 +6,7 @@
 use super::super::decl::Decls;
 use super::super::foreign::{ForeignTypes, ForeignValue};
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
+use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Publisher, stamp_of};
 use super::super::rows::Extras;
@@ -56,6 +57,7 @@ pub(crate) struct Held<'a> {
     pub(crate) scopes: &'a Scopes,
     pub(crate) decls: &'a Decls,
     pub(crate) w: &'a WalkState,
+    pub(crate) includes: &'a Includes,
     /// By `CoreTypeIdx`.
     pub(crate) annotations: &'a [CoreTypeRow],
     /// `ForeignTypes::values`.
@@ -85,12 +87,14 @@ impl<'a> Types<'a> {
             st,
             publisher,
             w,
+            includes,
         } = worker;
         let decls = &*decls;
         let held = Held {
             scopes,
             decls,
             w,
+            includes,
             annotations: &st.rows,
             values: &st.foreign.values,
         };

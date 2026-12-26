@@ -82,8 +82,6 @@ REASONS = [
     "InlineRecord",
     "RecordSpread",
     "VariantSpread",
-    "Reexport",
-    "PrivateType",
     "ObjectType",
     "PolyVariantType",
     "PolyType",
