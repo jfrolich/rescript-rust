@@ -354,7 +354,7 @@ fn gentype_reads_the_declarations_beside_derived_items() {
     unmark_general_forms();
     for (text, holds) in [
         (
-            "@spice type props = {name: string, ids?: array<Owner.n>, of: option<Owner.r>}",
+            "@spice type props = {name: string, ids?: array<Owner.n>, other: option<Owner.r>}",
             "ids",
         ),
         (
