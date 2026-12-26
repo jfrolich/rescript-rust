@@ -2,7 +2,7 @@
 //! CHECKER_REWRITE.md 10.22, decision 118): the rows of `Scopes::warnings`, with
 //! the text OCaml has. A unit without a warning costs nothing here.
 
-use super::decl::{LABEL_WARNING, NOT_LOCAL};
+use super::decl::{EXN, LABEL_WARNING, NOT_LOCAL};
 use super::exhaust::check::Found;
 use super::foreign::ForeignType;
 use super::name_table::Name;
@@ -71,6 +71,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
             },
             WarningKind::PartialApplication => Warning::PartialApplication,
             WarningKind::UnusedArgument => Warning::UnusedArgument,
+            WarningKind::NonreturningStatement => Warning::NonreturningStatement,
             WarningKind::UnusedRecFlag => Warning::UnusedRecFlag,
             WarningKind::NonoptionalLabel => Warning::NonoptionalLabel {
                 name: name(Name(row.a >> 1)),
@@ -148,6 +149,22 @@ pub(super) fn read_deprecation(
     Ok(())
 }
 
+/// What the `@deprecated` among `attributes` says, and whether it has a template:
+/// `None` for a record without a `reason`. O(attributes) and the payload.
+pub(super) fn reason_of(
+    arena: &ParseArena,
+    attributes: &[Attribute],
+) -> Result<Option<(Box<str>, bool)>, Stop> {
+    let attribute = attributes
+        .iter()
+        .find(|(name, _)| arena.get_string(name.txt) == "deprecated")
+        .expect("`MEMBER_WARNS`");
+    match crate::attribute_payload::read(arena, attribute, |loc| loc).deprecated_with_migrate() {
+        Ok(reason) => Ok(reason.map(|(text, migrates)| (text.into(), migrates))),
+        Err(_) => Err(Stop::Declined(Declined::WarningAttribute)),
+    }
+}
+
 /// The `@deprecated` of a module of this unit (`deprecated_of_attrs`,
 /// compiler/ml/builtin_attributes.ml:60): a record says nothing, and warns.
 pub(super) fn read_module_deprecation(
@@ -223,6 +240,7 @@ impl Scopes {
             BinderKind::Alias => Warning::UnusedVariable { name },
             BinderKind::Variable => Warning::UnusedVariableStrict { name },
             BinderKind::Type => Warning::UnusedTypeDeclaration { name },
+            BinderKind::Index => Warning::UnusedForIndex { name },
             BinderKind::Constructor => Warning::UnusedConstructor {
                 name,
                 used_in_pattern,
@@ -235,7 +253,10 @@ impl Scopes {
                 is_private,
             },
             BinderKind::Module | BinderKind::ModuleAlias => Warning::UnusedModule { name },
-            BinderKind::Label | BinderKind::FunctorParameter | BinderKind::ModuleType => {
+            BinderKind::Label
+            | BinderKind::ExtensionName
+            | BinderKind::FunctorParameter
+            | BinderKind::ModuleType => {
                 unreachable!("never armed")
             }
         }
@@ -299,7 +320,7 @@ impl Worker {
         })
     }
 
-    /// Warning 3 of a constructor, by its name alone.
+    /// Warning 3 of a constructor or an exception, by its name alone.
     fn deprecated_member(
         &self,
         unit: &Unit<'_>,
@@ -310,6 +331,20 @@ impl Worker {
             .scopes
             .names
             .text(self.decls.members[member as usize].name);
+        if owner == EXN {
+            if let Some(exception) = self.st.foreign.exception_of(member) {
+                let segment = &*self.scopes.units[exception.unit as usize].segment;
+                let row = segment.signature.extensions[exception.extension as usize];
+                return Ok(item_deprecated(
+                    name,
+                    published_reason(segment, row.attributes)?,
+                ));
+            }
+            let rows = &self.decls.deprecated_exceptions;
+            let found = rows.binary_search_by_key(&member, |row| row.member);
+            let row = &rows[found.expect("`MEMBER_WARNS`")];
+            return Ok(item_deprecated(name, (&row.text, row.migrates)));
+        }
         let (first, foreign) = self.members_run(owner);
         let position = (member - first) as usize;
         if let Some(row) = foreign {

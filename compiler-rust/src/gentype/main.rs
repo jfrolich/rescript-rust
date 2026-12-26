@@ -859,11 +859,7 @@ fn prepare(
         let output_file_relative =
             crate::gentype::paths::get_output_file_relative(config, &source_file);
         let local_resolver = shared_resolver.is_none().then(|| {
-            crate::gentype::module_resolver::create_lazy_resolver(
-                config,
-                &[".res".to_string(), ".shim.ts".to_string()],
-                |fname| fname == "React.res",
-            )
+            crate::gentype::module_resolver::package_resolver(config, Box::new(Vec::new))
         });
         Prepared {
             source_file,
@@ -1496,7 +1492,7 @@ mod tests {
         );
         let cmt_file = cmt_file_for_typed_artifact(&config, "src/EscDecls.res", false).unwrap();
         let resolver =
-            crate::gentype::module_resolver::create_lazy_resolver(&config, &[], |_| false);
+            crate::gentype::module_resolver::package_resolver(&config, Box::new(Vec::new));
         let mut config = config;
         let notes = crate::gentype::log_::Notes::default();
         assert_eq!(
@@ -1556,7 +1552,7 @@ mod tests {
         );
         let cmt_file = cmt_file_for_typed_artifact(&config, "src/EscDeclNotes.res", false).unwrap();
         let resolver =
-            crate::gentype::module_resolver::create_lazy_resolver(&config, &[], |_| false);
+            crate::gentype::module_resolver::package_resolver(&config, Box::new(Vec::new));
         let mut config = config;
         for _ in 0..2 {
             let notes = crate::gentype::log_::Notes::default();
