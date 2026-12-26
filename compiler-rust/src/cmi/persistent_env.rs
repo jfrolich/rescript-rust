@@ -1961,6 +1961,13 @@ impl PersistentEnv {
         (!self.view.overrides.hidden_modules.contains(&name)).then_some(published)
     }
 
+    /// The published form of the interface of the unit being compiled, `name`, which its
+    /// own code cannot name ([`Self::load_own_interface`]), without loading it.
+    pub(crate) fn published_interface(&self, name: &str) -> Option<Arc<PortablePersStruct>> {
+        let (name, published) = self.registry_entry(name)?;
+        (!self.view.overrides.hidden_modules.contains(&name)).then_some(published)
+    }
+
     /// Whether unit `name` can be found, without loading its signature.
     pub fn has_known_module_without_loading(&self, name: &str) -> bool {
         // OCaml compiler/ml/env.ml:1058-1062 checks a persistent unit without
