@@ -9851,6 +9851,34 @@ but for the three cases at the end of 8
     }
     ```
 
+19. *A call inlined from another module (open).* With `-bs-cross-module-opt`
+    OCaml compiles the inlined body in the continuation of the call
+    (`compile_lambda {lambda_cxt with meta} inlined`, `lam_compile.ml:487`).
+    Here `compile_external_field_apply` compiles it for its value and then
+    returns, assigns, declares or drops that value. The program is the same and
+    the text is longer: a `tmp` with `return tmp;` where OCaml returns in each
+    branch, and what follows from it, such as `let w = tmp;`, a conditional
+    expression for an `if`, or a callback that stays a call.
+
+    This is all of the difference. An OCaml compiler with only this change prints
+    the text here, exit numbers aside, on all 1,163 of 2,570 generated modules
+    where it occurs:
+
+    ```ocaml
+    match
+      compile_lambda
+        {lambda_cxt with meta; continuation = NeedValue Not_tail}
+        inlined
+    with
+    | {block; value = Some v; _} ->
+      Js_output.output_of_block_and_expression lambda_cxt.continuation block v
+    | {value = None; _} -> assert false
+    ```
+
+    It is not repaired, because no project that was compared has it. The runtime
+    and Belt (43 modules) are built with the flag and equal OCaml's in every
+    module; `tests/tests` is built without it.
+
 #### T6d: statements, functions, JSX and the program
 
 Status: built, and called by `emit/build.rs` (T6f):
