@@ -1255,6 +1255,73 @@ fn the_types_through_aliases_are_looked_at_once() {
     assert!(large <= 11 * small, "{small}, {large}");
 }
 
+/// A type of the unit repeats one of another unit that is read through an alias or an
+/// `open!`: verdicts and types, each run with OCaml.
+#[test]
+fn a_repeated_type_and_an_alias() {
+    let library = Library::new(&[("Dep", LIBRARY)]);
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for (program, types) in [
+        (
+            "module L = Dep\ntype z = L.t0 = A | B\nlet f: z = L.A\nlet g = (x: L.t0) => (x: z)\nlet a = A",
+            "value a: &0(z)",
+        ),
+        (
+            "type z = Dep.t0 = A | B\nmodule L = Dep\nlet f = L.A\nlet g: z = f\nlet a = [f, A]",
+            "value a: &0(array<&1(L.t0)>)",
+        ),
+        (
+            "open! Dep\ntype z = t0 = A | B\nlet a: Dep.t0 = A\nlet g = (x: Dep.t0) => switch x {| A => 1 | B => 2}",
+            "value a: &0(Dep.t0)",
+        ),
+        (
+            "type z = Dep.t0 = A | B\nopen! Dep\nlet a: z = A\nlet g = (x: z) => switch x {| A => 1 | B => 2}",
+            "value a: &0(z)",
+        ),
+        (
+            "module M = {module L = Dep\ntype z = L.t0 = A | B\nlet r = ref(N)\nlet x = A}\nlet () = M.r.contents = S(M.x)\nlet a = M.r",
+            "value a: &0(cell<&1(opt<&2(Dep.t0)>)>)",
+        ),
+        (
+            "let a = ref(N)\nmodule L = Dep\ntype z = L.t0 = A | B\nlet () = a.contents = S(L.A)",
+            "value a: &0(cell<&1(opt<&2(Dep.t0)>)>)",
+        ),
+        (
+            "let a = ref(N)\nmodule L = Dep\ntype z = L.t0 = A | B\nlet () = a.contents = S(A)",
+            "value a: &0(cell<&1(opt<&2(Dep.t0)>)>)",
+        ),
+        (
+            "let a = {module L = Dep\nL.A}\ntype z = Dep.t0 = A | B\nlet b: z = a",
+            "value a: &0(Dep.t0)",
+        ),
+        (
+            "module L = Dep.M2\ntype z = L.t2 = D | E\nlet a: z = L.D",
+            "value a: &0(z)",
+        ),
+        (
+            "module L = Dep.M2\ntype z = L.t2 = D | E\nlet a = L.v2",
+            "value a: &0(L.t2)",
+        ),
+        (
+            "module L = Dep\ntype z<'a> = L.d<'a> = L | K('a)\nlet a = K(1)\nlet g: L.d<int> = a",
+            "value a: &0(z<&1(int)>)",
+        ),
+        ("module L = Dep.M2\ntype z = L.t2 = D | F", ""),
+        ("module M = {type z = Dep.d<int> = L | K(int)}", ""),
+    ] {
+        let text = format!("{CELL}{program}");
+        assert_eq!(today(&library, &text), !types.is_empty(), "{program}");
+        let new = format!("{:?}", new_values(&mut side, &text, Ways::default()));
+        let fits = match types {
+            "" => new == "Rejected",
+            types => new.contains(types),
+        };
+        wrong.extend((!fits).then(|| format!("{program}\n  not {types:?}: {new}")));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 /// An open is used with the first name of a path only: what it hides of a later one it
 /// does not hide (`lookup_module`, compiler/ml/env.ml:985-1000). Each program has a name
 /// outside that a module of the path has too, and warns of nothing in OCaml.
