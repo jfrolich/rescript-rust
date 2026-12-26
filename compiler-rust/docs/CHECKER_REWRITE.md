@@ -6862,8 +6862,9 @@ seconds). They are section 8.13 in short; the tables are there.
        of it is an uncaught `Unify` in OCaml. Here the pair goes on to
        step 13 and is a constraint.
      - `generic_abbrev` tests `(repr body).level = generic_level`
-       (1356). The kernel reads the flag `ABBREV` (through the
-       spellings of a module alias, `Checker::expands`): every manifest
+       (1356). The kernel reads the flag `ABBREV`, or `ALIAS`: the
+       spelling of a type through a module alias is a public
+       abbreviation of it (mtype.ml:54-71, `Checker::expands`). Every manifest
        of the table is a template and the destination of an equation
        is a generic copy. A declaration whose body is not yet
        generalized (inside its own recursive group) cannot be coerced

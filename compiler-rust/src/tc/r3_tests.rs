@@ -8430,8 +8430,8 @@ fn the_arguments_of_a_constructor_follow_its_variance() {
 ///   refuses: a private abbreviation is not expanded on the right, nor
 ///   by unification.
 /// - `N.t` against `M.t` (`module N = M`, another spelling of an
-///   abstract type): the constraint of the two, which forcing accepts
-///   (unification expands the spelling).
+///   abstract type): no constraint. The spelling is a public abbreviation
+///   (compiler/ml/mtype.ml:54-71), whose expansion is the other node's type.
 /// - What R6e's arms would take, refused here by a constraint: `int`
 ///   against `string` (two constructors without arguments of two
 ///   types: 3707-4028, `int` to `float` among them), and a closed
@@ -8476,8 +8476,9 @@ fn abbreviations_expand_and_what_is_left_out_is_refused() {
 
         let (nt, t) = (constr(&mut c, NT, &[]), constr(&mut c, T, &[]));
         c.subtype(nt, t, &mut out).unwrap();
-        assert_eq!(pairs(&mut c, &out), [[nt, t]]);
-        c.force_subtype(&out).unwrap();
+        assert!(out.constraints.is_empty());
+        c.subtype(t, nt, &mut out).unwrap();
+        assert!(out.constraints.is_empty());
 
         let (int, string) = (constr(&mut c, INT, &[]), constr(&mut c, STRING, &[]));
         c.subtype(int, string, &mut out).unwrap();

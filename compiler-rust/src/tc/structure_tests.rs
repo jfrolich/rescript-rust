@@ -1704,6 +1704,130 @@ fn a_bare_name_is_not_read_from_the_alias_before_it() {
     }
 }
 
+/// Each program below `module N = M`: accepted or refused as by OCaml, which each was
+/// run with, and otherwise as by today's checker.
+fn below_an_alias(module: &str, programs: &[&str]) {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for program in programs {
+        let text = format!("{module}{program}");
+        let old = today(&library, &text);
+        let new = new(&mut side, &text);
+        match (old, &new) {
+            (true, Ok(())) => {
+                let through = &mut LetThrough::default();
+                wrong.extend(difference(&library, &mut side, &text, through));
+            }
+            (false, Err(Stop::Error)) => {}
+            _ => wrong.push(format!("{program}\n  today {old}, new {new:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// The spelling through an alias is an abbreviation of the type, whatever that is: a
+/// coercion compares their arguments by variance. Four are refused.
+#[test]
+fn a_coercion_goes_through_the_alias_of_a_module() {
+    let module = "module M = {type p<+'a> = P('a)\ntype n<-'a> = C('a => int)\ntype q<+'a>\ntype pi = private int\ntype r = private {x: int}\ntype i = I\nexternal pa: unit => p<[#a]> = \"pa\"\nexternal nab: unit => n<[#a | #b]> = \"nab\"\nexternal qa: unit => q<[#a]> = \"qa\"\nexternal piv: unit => pi = \"piv\"\nexternal o: unit => p<{\"a\": int, \"b\": int}> = \"o\"}\nmodule N = M\nmodule K = N\n";
+    below_an_alias(
+        module,
+        &[
+            "let v = (M.pa() :> N.p<[#a | #b]>)",
+            "let v = (N.pa() :> M.p<[#a | #b]>)",
+            "let v = (N.pa() :> K.p<[#a | #b]>)",
+            "let v = (N.pa() :> N.p<[#a | #b]>)",
+            "let v = (M.nab() :> N.n<[#a]>)",
+            "let v = (M.qa() :> N.q<[#a | #b]>)",
+            "let v = (N.qa() :> M.q<[#a | #b]>)",
+            "let v = (M.piv() :> N.pi)",
+            "let v = (N.piv() :> int)",
+            "let v = (N.piv() :> M.pi)",
+            "let v = (M.o() :> N.p<{\"a\": int}>)",
+            "let v = ((f: M.p<[#a]> => int) => f :> (N.p<[#a]> => int) => int)",
+            "let v = (N.P(1) :> M.p<int>)",
+            "let v = (M.P(1) :> N.p<int>)",
+            "let v = x => (x :> N.p<int>)",
+            "let v = (M.I :> N.i)",
+            "let v = (N.I :> M.i)",
+            "let v = (x: M.p<[#a]>) => (x :> N.p<[#a | #b]>)",
+            "let v = (x: array<M.pi>) => (x :> array<N.pi>)",
+            "let v = (x: N.p<[#a | #b]>) => (x :> M.p<[#a]>)",
+            "let v = (x: int) => (x :> N.pi)",
+            "let v = (x: M.n<[#a]>) => (x :> N.n<[#a | #b]>)",
+            "let v = (x: (M.p<[#a]> => int) => int) => (x :> (N.p<[#a | #b]> => int) => int)",
+        ],
+    );
+}
+
+/// Named and open variants, abbreviations, constrained parameters and private rows. Four
+/// are refused.
+#[test]
+fn what_a_type_below_an_alias_stands_for() {
+    let module = "module M = {type h = [#b | #c]\ntype ab = int\ntype pair<'a> = ('a, int)\ntype c<'a> = 'b constraint 'a = array<'b>\ntype d<'a> = D('a) constraint 'a = array<'b>\ntype t = private [> #a | #b]\ntype o = private {.. \"x\": int}\nlet open_h = (x: [> h]) => x\nlet some_h = (x: [< h]) => x\nlet n: ab = 1\nlet p: pair<ab> = (1, 1)\nexternal t: unit => t = \"t\"\nexternal o: unit => o = \"o\"\nlet end_ = (x: t) => switch x {| #a => #a | y => y}}\nmodule N = M\n";
+    below_an_alias(
+        module,
+        &[
+            "let v = N.open_h",
+            "let v = N.some_h",
+            "module P = {module K = M\nlet v: K.ab = 1\nlet w: K.pair<K.ab> = (1, 1)}\nmodule Q = P\nlet v = Q.v\nlet w = Q.w",
+            "let v = N.n",
+            "let v = N.p",
+            "let v = (x: N.c<array<int>>): int => x",
+            "let v = (x: N.c<array<string>>): M.c<array<string>> => x",
+            "let v = (x: N.d<array<int>>) => switch x {| N.D(y) => y}",
+            "let v = N.D([1])",
+            "let v = (x: N.t): M.t => x",
+            "let v = (x: M.o): N.o => x",
+            "let v = (x: N.t) => switch x {| #a => #a | y => y}",
+            "let v = (x: N.o) => x[\"x\"]",
+            "let v = N.t()",
+            "let v = N.end_",
+            "let v = (x: N.t) => (x :> [> #a | #b])",
+            "let v = [N.t(), M.t()]",
+            "let v = [N.o(), M.o()]",
+            "module K = N\nlet v = [K.t(), M.t()]",
+            "let v: N.t = #a",
+            "let v = (x: N.c<array<int>>): string => x",
+            "let v = N.D(1)",
+            "let v = (x: N.d<int>) => x",
+            "let v = (x: N.t): N.h => x",
+        ],
+    );
+}
+
+/// What a match below an alias says of values that are one at run time.
+#[test]
+fn a_match_below_an_alias_knows_the_values_at_run_time() {
+    let module = "module M = {@unboxed type b = | @as(true) T | Bool(bool)\n@unboxed type s = | @as(\"a\") Aa | Str(string)}\nmodule N = M\n";
+    below_an_alias(
+        module,
+        &[
+            "let f = x => switch x {| N.T => 1 | N.Bool(true) => 2 | N.Bool(false) => 3}",
+            "let f = x => switch x {| N.Str(\"a\") => 1 | N.Aa => 2 | _ => 3}",
+            "let f = x => switch x {| N.Str(\"a\") => 1 | N.Str(_) => 2}",
+            "let f = x => switch x {| N.Bool(true) => 1 | N.Bool(false) => 2}",
+        ],
+    );
+}
+
+/// A use through an alias is one of the type and the member that are declared.
+#[test]
+fn a_use_through_an_alias_is_one_of_the_declaration() {
+    let before = "external \\\"==\": ('a, 'a) => bool = \"%equal\"\nexternal throw: exn => 'a = \"%raise\"\n";
+    below_an_alias(
+        before,
+        &[
+            "let f = () => {module M = {type t = A | B}\nmodule N = M\nN.A == N.A}",
+            "let f = () => {module M = {type t = A | B\ntype u = U}\nmodule N = M\nlet g = (x: N.t) => x\nlet _ = g(B)\n1}",
+            "let f = () => {module M = {type t = A | B}\nmodule N = M\nlet g = x => switch x {| N.A => 1 | N.B => 2}\ng(M.A)}",
+            "let f = () => {module M = {type r = {a: int, b: int}}\nmodule N = M\nlet r = {N.a: 1, b: 2}\nr.a}",
+            "let f = () => {module M = {exception E(int)\nexception G}\nmodule N = M\nthrow(N.E(1))}",
+        ],
+    );
+}
+
 /// Warning 4 names the type with the modules the match does not stand in (each run with
 /// OCaml). Wrong bodies: the name alone; the whole path; the path at the end of the unit.
 #[test]
