@@ -52,8 +52,9 @@ impl<'a> From<&'a Vec<SignatureItem>> for Items<'a> {
     }
 }
 
-/// What an item is to the checker.
-pub(super) enum Item<'a> {
+/// What an item is to the checker. 24 bytes.
+#[derive(Clone, Copy)]
+pub enum Item<'a> {
     /// A group, and whether it is recursive.
     Types(bool, &'a [TypeDeclaration]),
     /// A `let`.
@@ -600,6 +601,7 @@ impl Worker {
             decls,
             w,
             unit: unit.items,
+            item: Item::Nothing,
         }
     }
 
@@ -619,7 +621,13 @@ impl Worker {
     /// `Checker::closed_schema` of all, each node once, and only for the error of the
     /// types one after another; for a fixed type a walk of each type.
     fn check_exports(&mut self, names: Structure) -> Result<(), Stop> {
-        let clash = self.w.js_names.clash(&mut self.scopes, names.log, true);
+        // Values of one name replace each other, and others are apart in JavaScript
+        // when their names are plain. An exception is asked for once it is built: it
+        // and a value can be `E`.
+        let clash = match self.w.modules || self.w.odd_names {
+            true => self.w.js_names.clash(&mut self.scopes, names.log, true),
+            false => None,
+        };
         if let Some(binder) = clash {
             return Err(self.refuse(ErrorKind::JsNameClash, binder.0 as usize));
         }
