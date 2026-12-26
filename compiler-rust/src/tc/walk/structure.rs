@@ -81,11 +81,15 @@ impl<'a> Walker<'a> {
         self.w.structures.len() == 1
     }
 
-    /// The innermost structure and the item of it that is being checked.
-    pub(super) fn current_item(&self) -> Item<'a> {
-        let open = self.w.structures.last().expect("an item is checked");
+    /// The item that is being checked is one of the structure around the one that ended.
+    /// O(1).
+    fn outer_item(&mut self) {
+        // A test can check an expression by itself.
+        let Some(open) = self.w.structures.last() else {
+            return;
+        };
         let items = self.unit.inside(self.annot.arena, open.node);
-        items.item(self.annot.arena, open.next as usize - 1)
+        self.item = items.item(self.annot.arena, open.next as usize - 1);
     }
 
     /// `type_structure` (compiler/ml/typemod.ml:1425). A module's items are one
@@ -123,7 +127,7 @@ impl<'a> Walker<'a> {
         match open.waiting {
             Waiting::Values => open.flags &= child.flags,
             Waiting::Expression => {
-                let Item::Evaluated(node, attributes) = self.current_item() else {
+                let Item::Evaluated(node, attributes) = self.item else {
                     unreachable!("an expression was asked for");
                 };
                 self.end_expression_item(node, child)?;
@@ -131,7 +135,7 @@ impl<'a> Walker<'a> {
             }
             Waiting::Module => {
                 open.flags &= child.flags;
-                let Item::Module(binding) = self.current_item() else {
+                let Item::Module(binding) = self.item else {
                     unreachable!("a module was asked for");
                 };
                 self.close_module(binding.pmb_expr);
@@ -163,7 +167,8 @@ impl<'a> Walker<'a> {
                 return self.end_structure();
             }
             open.next += 1;
-            match items.item(arena, at) {
+            self.item = items.item(arena, at);
+            match self.item {
                 Item::Types(recursive, group) => self.type_item(at as u32, recursive, group)?,
                 Item::Values(recursive, bindings) => {
                     open.waiting = Waiting::Values;
@@ -230,6 +235,7 @@ impl<'a> Walker<'a> {
         }
         self.w.table = self.annot.scopes.leave_structure(open.names);
         self.w.structures.pop();
+        self.outer_item();
         if self.w.weak {
             self.close_weak(&open);
         } else if !open.scoped {

@@ -25,7 +25,7 @@ use super::relate::Coercion;
 use super::scope::{Binder, TableId};
 use super::template::Template;
 use super::unify::GADT_MEMBER;
-use super::unit::{Group, Items};
+use super::unit::{Group, Item, Items};
 use super::{Declined, Stop};
 use crate::binary_ast::ppx::PpxWarning;
 use crate::intern::StrIdx;
@@ -565,6 +565,8 @@ pub struct Walker<'a> {
     pub w: &'a mut WalkState,
     /// The items of the unit.
     pub unit: Items<'a>,
+    /// The item of the innermost structure that is being checked.
+    pub item: Item<'a>,
 }
 
 impl<'a> Walker<'a> {

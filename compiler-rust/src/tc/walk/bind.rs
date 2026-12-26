@@ -137,7 +137,7 @@ impl<'a> Walker<'a> {
 
     /// The body of a binding of an item is typed.
     pub(super) fn resume_bindings(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
-        let Item::Values(recursive, bindings) = self.current_item() else {
+        let Item::Values(recursive, bindings) = self.item else {
             unreachable!("the frame of a let");
         };
         let recursive = recursive == RecFlag::Recursive;

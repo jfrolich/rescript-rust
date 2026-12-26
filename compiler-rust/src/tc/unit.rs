@@ -52,8 +52,9 @@ impl<'a> From<&'a Vec<SignatureItem>> for Items<'a> {
     }
 }
 
-/// What an item is to the checker.
-pub(super) enum Item<'a> {
+/// What an item is to the checker. 24 bytes.
+#[derive(Clone, Copy)]
+pub enum Item<'a> {
     /// A group, and whether it is recursive.
     Types(bool, &'a [TypeDeclaration]),
     /// A `let`.
@@ -572,6 +573,7 @@ impl Worker {
             decls,
             w,
             unit: unit.items,
+            item: Item::Nothing,
         }
     }
 
