@@ -13915,7 +13915,7 @@ OCaml does not check the signs of a type whose name starts with `#`
 | `generate_signs`: signs, mutable fields, arrows, phantom parameters | 2,500 | 1,294 | 1,088 | 58 | 60 |
 | `generate_rounds`: groups of 2 to 12 that need up to a round a member | 2,500 | 1,917 | 583 | 0 | 0 |
 | both, made private | 1,170 | 916 | 254 | 0 | 0 |
-| the units over a library of 10.18 | 2,600 | 1,551 | 1,049 | 0 | 0 |
+| the units over a library of 10.18 | 2,600 | 1,594 | 1,006 | 0 | 0 |
 
 The groups of the real sources (10.18) are compared on the whole text too,
 no difference: 369 of the runtime library and 565 of `tests/tests` judged
@@ -14032,6 +14032,14 @@ nobody names costs nothing.
 An open keeps the spelling of the path it opened (`scope::Open::root`): a
 name found through `open Mid.B` is `Mid.B.t`.
 
+The chain of a spelling that starts at an alias of THIS unit starts at the
+alias's binder. With `module In = {module Y = Lib.M}`, `In.Y.t` is the chain
+of `Y`, and no row says that `Y` is in `In`: the type is the right one, the
+path to print is not complete. The modules around a binder are the reader's
+to add. Publication does not need them yet, since a unit with an alias of its
+own is not published (`WalkState::unpublished`); the slice that publishes one
+has to supply them, and so has a report that prints such a path.
+
 **F5. What is read of the published declaration, and when.** All when the
 row is made: the arity, `kind` (`DATATYPE`), `type_private` with the kind
 (`PRIVATE` or `ABBREV`, `find_type_expansion`, compiler/ml/env.ml:
@@ -14106,7 +14114,7 @@ declaration.
 read of an earlier abbreviation which parameters its full expansion keeps and
 whether it is one of them (`Checks::kept`, `Checks::heads`). An abbreviation
 of another unit gets both, once a unit, when the next group is checked
-(`Decls::facts_of_other_units`): from its translated manifest, and after
+(`Decls::check_recursion`): from its translated manifest, and after
 those of the abbreviations that manifest goes through, which can have later
 rows. A private one counts, as in OCaml (`expand_abbrev_opt`), and so does a
 spelling of a private one, which is an ALIAS row: the facts read are the
@@ -14144,32 +14152,36 @@ annotation with one has. `Declined::TypePath` is gone.
 
 **Evidence.** Generated units over five library units, compared in verdict,
 written path and sharing, with no rewriting of alias paths: 2,600 units,
-1,551 accepted and 1,049 refused by both, and 450 with a wrong path or
-arity, refused by both. No difference. OCaml gives the same 3,050 verdicts
-and prints the same 1,133 tuple bodies.
+1,594 accepted and 1,006 refused by both, and 450 with a wrong path or
+arity, refused by both. No difference. OCaml was asked about the units the
+seeds gave before `Base.closed`, `Base.flag` and `Base.shut` were in the
+library (1,551 and 1,049): the same 3,050 verdicts and the same 1,133 tuple
+bodies.
 
 The groups of the real sources, each in its place in the file
 (`corpus_tests.rs`), against today's checker, no difference:
 
 | | runtime library | `tests/tests` |
 |---|---:|---:|
-| Groups of type declarations | 688 | 1,374 |
-| Judged before this slice | 343 | 542 |
-| Judged now | 369 | 562 |
-| Declined: polymorphic variant | 62 | 27 |
-| Declined: a field or declaration with attributes | 127 | 99 |
-| Declined: `@unboxed` | 30 | 169 |
-| Declined: a variant's runtime form | 6 | 36 |
-| Declined: a GADT constructor | 0 | 81 |
-| Declined: an object | 0 | 48 |
-| Declined: an inline record | 0 | 28 |
+| Groups of type declarations | 688 | 1,588 |
+| Judged without what this slice added | 458 | 815 |
+| Judged | 513 | 838 |
+| Declined: a field or declaration with attributes | 64 | 50 |
+| Declined: `@unboxed` | 30 | 171 |
+| Declined: a variant's runtime form | 10 | 40 |
+| Declined: a GADT constructor | 0 | 83 |
+| Declined: an inline record | 0 | 34 |
 | Declined: an extensible type | 0 | 24 |
-| Declined: spreads, re-exports, private, package, constraint, attribute | 5 | 43 |
-| Names something the test does not build (an `include`, a functor's result, a generated type, a group that declined) | 51 | 161 |
-| In a functor or a constrained module: not published as written | 38 | 96 |
+| Declined: spreads, re-exports, private, package, object, abstract module | 16 | 55 |
+| Names something the test does not build (an `include`, a functor's result, a generated type, a group that declined) | 17 | 122 |
+| In a functor or a constrained module: not published as written | 38 | 171 |
 
-"Before" is the same run less the groups with a path of more than one
-component or a type of another unit.
+"Without what this slice added" is the same run less the groups with a path of
+more than one component or a type of another unit: 55 and 23. The figures are
+those of the corpora after the slices up to R6b. The table of the slice itself
+(343 and 369 judged, 542 and 562) counted too few of these groups: its walk
+read the first parameter of an arrow only, so `(int, Lib.t) => int` counted as
+judged before.
 
 **Cost.** Linear, in steps at 1,000 and 10,000:
 
@@ -14177,15 +14189,23 @@ component or a type of another unit.
 |---|---:|---:|
 | a path of n modules | 3,007 | 30,007 |
 | the same below an alias | 4,009 | 40,009 |
-| n uses of `Base.t` | 21,015 | 210,015 |
-| n uses of `Mid.B.t` | 32,020 | 320,020 |
-| n uses of `Top.M.B.Sub.Deep.d<int>` | 65,018 | 650,018 |
-| n types of one unit, each used once | 35,991 | 393,631 |
-| the same through an alias | 44,995 | 483,635 |
-| a chain of n abbreviations over two units | 29,037 | 323,677 |
+| n uses of `Base.t` | 27,035 | 270,035 |
+| n uses of `Mid.B.t` | 38,041 | 380,041 |
+| n uses of `Top.M.B.Sub.Deep.d<int>` | 78,038 | 780,038 |
+| one use of an abbreviation of n parameters | 28,059 | 280,059 |
+| n types of one unit, each used once | 48,009 | 513,649 |
+| the same through an alias | 57,012 | 603,652 |
+| a chain of n abbreviations over two units | 36,067 | 393,707 |
 
-The last three grow by 10.7 to 11.2: each name is found in its unit by a
+The last three grow by 10.6 to 10.9: each name is found in its unit by a
 binary search.
+
+A chain of n different abbreviations that each pass an argument on is
+translated in linear steps too, but its expansion is quadratic: 1,051,090 at
+1,000 and 100,543,730 at 10,000. Each walks the memo list of those above it
+(`Checker::inherit`, `Checker::inherited_expansion`; 8.6, R3m), as OCaml's
+`find_repr` and `find_expans` do (compiler/ml/ctype.ml:720, btype.ml:612).
+`a_chain_that_passes_an_argument` pins both.
 
 **Wrong bodies tried**, each of which fails a test: a declaration entered
 twice through two paths; a spelling with the declaration's own index; one
