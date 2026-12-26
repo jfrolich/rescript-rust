@@ -18329,6 +18329,96 @@ let f = switch x {
         type_structure(&mut tctx, &env, arena, &structure).map(|_| ())
     }
 
+    /// `arms` constructors with an existential each, and `rest` over them.
+    fn existentials(arms: usize, rest: &str, arm: impl Fn(usize) -> String) -> String {
+        let mut source = String::from("type rec g<_> =\n");
+        for k in 0..arms {
+            source += &format!("  | C{k}('a, 'a => string): g<int>\n");
+        }
+        source += rest;
+        (0..arms).for_each(|k| source += &format!("  | C{k}(v, h) => {}\n", arm(k)));
+        source + "}\n"
+    }
+
+    /// An existential has the level of its match, however many identifiers the
+    /// patterns make (`get_level`, compiler/ml/ctype.ml:562): 3 an arm here, so the
+    /// arm at 334 is the first whose stamp is more than 1000 above that level.
+    /// The number of level lookups an arm does not grow with the arms.
+    #[test]
+    fn a_match_binds_more_than_a_thousand_existentials() {
+        let cost = |arms: usize| {
+            let source = existentials(arms, "let f = (x: g<int>) => switch x {\n", |_| "h(v)".into());
+            let steps = crate::tc::steps::scope(|| {
+                typecheck_result(&source).unwrap_or_else(|error| panic!("{arms} arms: {error:?}"));
+            });
+            assert!(steps > 0, "nothing is counted");
+            steps
+        };
+        for arms in [333, 334, 335, 336] {
+            cost(arms);
+        }
+        let (small, large) = (cost(1_000), cost(4_000));
+        assert!(large <= 4 * small + 100, "{small} steps, then {large}");
+    }
+
+    /// Past that arm an existential still cannot leave its arm, nor be another
+    /// arm's or a type of the program.
+    #[test]
+    fn an_existential_past_a_thousand_does_not_escape() {
+        for arms in [300, 334, 335, 400] {
+            for body in ["v", "h(1)", "{cell.contents = Some(v); \"\"}", "(v: string)"] {
+                let start = "type cell<'a> = {mutable contents: 'a}\nlet cell = {contents: None}\n\
+                    let f = (x: g<int>) => switch x {\n";
+                let source = existentials(arms, start, |k| {
+                    if k + 1 == arms { body.into() } else { "h(v)".into() }
+                });
+                assert!(typecheck_result(&source).is_err(), "{arms} arms, {body}");
+            }
+        }
+    }
+
+    /// One case is enough when other names of its pattern, or the default of a
+    /// parameter before it, come first.
+    #[test]
+    fn an_existential_after_a_thousand_names_keeps_its_level() {
+        let names = |sep: &str, name: fn(usize) -> String| (0..1_100).map(name).collect::<Vec<_>>().join(sep);
+        let array = names(", ", |k| format!("a{k}"));
+        let lets = names("\n", |k| format!("let z{k} = {k}"));
+        for (params, pattern) in [
+            ("p: (array<int>, k)", format!("switch p {{ | ([{array}], K(v, h)) => BODY | _ => \"\" }}")),
+            ("~a=() => {LETS\n1}, K(v, h): k", "{ignore(a)\nBODY}".to_string()),
+        ] {
+            let program = |body: &str| {
+                let source = format!(
+                    "type rec k = K('a, 'a => string): k\ntype cell<'a> = {{mutable contents: 'a}}\n\
+                     external ignore: 'a => unit = \"%ignore\"\nlet f = ({params}) => {pattern}\n"
+                );
+                typecheck_result(&source.replace("LETS", &lets).replace("BODY", body))
+            };
+            for body in ["h(v)", "{let q = [v]\nignore(q)\n\"\"}", "{let c = {contents: v}\nh(c.contents)}"] {
+                program(body).unwrap_or_else(|error| panic!("{params}, {body}: {error:?}"));
+            }
+            assert!(program("v").is_err(), "{params}: the existential left its case");
+        }
+    }
+
+    /// The same count over nested matches, parameters and equations.
+    #[test]
+    fn nested_matches_bind_more_than_a_thousand_existentials() {
+        for arms in [333, 335, 400] {
+            let inner = existentials(arms, "let f = (x: g<int>, y: g<int>) => switch x {\n", |k| {
+                if k + 1 < arms { return "h(v)".into() }
+                let cases: String = (0..arms).map(|k| format!("| C{k}(w, i) => h(v) ++ i(w)\n")).collect();
+                format!("switch y {{\n{cases}}}")
+            });
+            let inner = format!("external \\\"++\": (string, string) => string = \"%string_concat\"\n{inner}");
+            typecheck_result(&inner).unwrap_or_else(|error| panic!("nested, {arms}: {error:?}"));
+            let start = "let f = (type t, x: g<t>, y: t): string => switch x {\n";
+            let equations = existentials(arms, start, |_| "{let _: int = y\nh(v)}".into());
+            typecheck_result(&equations).unwrap_or_else(|error| panic!("equations, {arms}: {error:?}"));
+        }
+    }
+
     #[test]
     fn empty_literal_of_an_immutable_record_generalizes() {
         // `{}` with no mutable field is non-expansive (typecore.ml:2098-2105).

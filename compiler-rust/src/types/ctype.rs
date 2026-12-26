@@ -743,8 +743,10 @@ pub(crate) fn lookup_type_decl_for_path_pub(
 }
 
 /// OCaml `get_level env p` (ctype.ml:666-673): the newtype level of `p`'s
-/// declaration, or `Path.binding_time p`.
+/// declaration, or `Path.binding_time p`. O(1), 1 step.
 fn get_level_in_env(ctx: &TypeContext, env: &Env, path: &Path) -> i32 {
+    #[cfg(test)]
+    crate::tc::steps::tick();
     // A declaration reached through a persistent unit never carries a newtype
     // level (`Subst.type_declaration` clears it, compiler/ml/subst.ml:292),
     // so the answer for such a path does not depend on the declaration and
@@ -754,6 +756,13 @@ fn get_level_in_env(ctx: &TypeContext, env: &Env, path: &Path) -> i32 {
     // repeated level checks of the same path reuse the first lookup.
     if path_root_is_persistent(path) {
         return path.binding_time();
+    }
+    // `Env.find_type` finds the types of a GADT pattern too: an equation, and
+    // an existential, which has no other declaration. Its level is the one its
+    // match opened; the stamp grows with every binder of the patterns, past
+    // the 1000 levels above it.
+    if let Some(decl) = env.find_local_constraint(path) {
+        return decl.type_newtype_level.map_or_else(|| path.binding_time(), |(level, _)| level);
     }
     let scope_id = env.scope_id();
     if let Some(found_level) = ctx.find_type_newtype_level(scope_id, path) {
