@@ -16941,13 +16941,24 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - *Two readings* of the module types: the first against abstract rows, which refuses `[A.t | #b]` for `A.t = [#a]` of the same group; the second against what the first found. Marks and warnings are the second's only: a deprecated `Old.t` in a module type of a group warns once. That program goes into the oracle. Then the cycles (`check_recmod_typedecls`).
     - *The bodies*, each against its own module type; then the inclusions, after all bodies. The actual types name the declared ones, and ALIAS from declared to actual would run in a circle: `module rec A: {type t} = {type t = A.t}` is accepted. OCaml unrolls n times for n modules, and so does this:
       n instances of the actual signatures, each over the one before. n modules of m types cost at most n * n * m.
-      A round is a function of the one before it, so one that gives every type of the group what it had ends the loop (by reading; its test compares with n rounds). Fewer is wrong: with `A: {type t = int} = {type t = B.t}` and `B: {type t} = {type t = A.t}`
+      A round is a function of the one before it, so one that gives every type of the group what it had ends the loop (by reading; its test compares with n rounds, and the ring below with 2, 3 and 4 modules goes into the oracle). Fewer is wrong: with `A: {type t = int} = {type t = B.t}` and `B: {type t} = {type t = A.t}`
       each round exchanges the two, and OCaml refuses the group alone, accepts it with one more module beside it and refuses it with two more. Such a ring is the case that costs n rounds: to be measured at 100 modules.
 299. **Packages.** `module(S with type t = int)` is the kernel's `Package` node: a module type, its names in the order of `Longident.cmp`, its types. The annotation checks the constraints as a `with` would (typetexp.ml:572).
     - *The seam* is `PackageDecls`, whose methods have the checker and nothing else. So a module type that a package names is read WHOLE when the node is made, by an annotation or from another unit: the kernel can neither look a name up nor decline. Once a module type.
       This holds for both sides of a pair: the kernel makes no package node itself, it copies them.
-    - *Open, to be settled before step 4 is built* (found while building): `included` takes the scopes, the declarations and the schemes, and the methods of the seam are handed the checker alone, so the kernel cannot call it. No second comparison is written
-      for that. The candidate: the kernel notes a pair of packages of two paths and goes on, and the walk compares it when the unification returns, before the next one and before a speculation is kept. To be shown first: that no link made in between changes the answer.
+    - *How the kernel reaches `included`* (settled; it replaces the handle of 8.6's decision 129): the declarations are an ARGUMENT of a relation, `&mut dyn PackageDecls`, and what implements it holds the scopes, declarations,
+      annotations, schemes and units; the checker is handed to it. The comparison stands where OCaml's does. 40 calls outside the kernel and about 24 in it get the argument, and the compiler finds each: a forgotten one cannot refuse a pair in silence.
+      A call that no package can reach passes it too. The cost, a word a call and none a pair, is measured on the meter before step 4; above 0.02% of a build it is weighed again.
+    - *Rejected: noting the pair and comparing it after the unification.* OCaml's programs, `S`, `S2` equal and `N` another module type:
+
+      | Asked where | OCaml | Noted, it would |
+      |---|---|---|
+      | `(a: (module(S), int)): (module(N), string)` | names `module(S)` against `module(N)`; exchanged, `int` against `string` | name `int` against `string` in both |
+      | `A(p) \| B(p)` with `S`, `N` | the or-pattern's error; with `S2` accepted | say yes, then fail outside |
+      | `{f: (_, p: module(S)) => p}` for `'a. ('a, module(N)) => ..` | the error at the parameter's pattern | end the first attempt as a success |
+      | `let f: module(N) => int` in a signature | not included | include it |
+
+      No program was found where a link made by the inclusion itself is read later in the same unification: the constraints are unified before it.
     - *Two module types of one normal path are equal*; two others when each includes the other without a coercion: `S` and `S2` with the same items in the same order are one type.
     - `module(M)` needs an expected package (`Cannot_infer_signature`, `Not_a_packed_module`): `type_package`, typemod.ml:1768. `unpack(e)`: `e` first, then a new instance with the constraints as manifests; a constraint with a variable is `Incomplete_packed_module`.
       A type of it that leaves the `let module` is 120's error.
