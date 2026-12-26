@@ -5,6 +5,7 @@
 mod builder;
 mod expressions;
 mod patterns;
+mod written;
 
 use self::builder::Builder;
 use super::super::graph::NONE;
@@ -18,6 +19,7 @@ use super::to_old::own_signature;
 use super::types::Types;
 use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION_BASE};
 use crate::parser::ast::{self, RecFlag};
+use crate::types::Variance;
 use crate::types::asttypes;
 use crate::types::decl::{
     ConstructorArguments, Signature, SignatureItem, TypeDeclaration, TypeKind, ValueDescription,
@@ -166,7 +168,7 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
     }
     for at in 0..unit.items.len() {
         tick();
-        if let Err(missing) = forms::item(unit.items.item(unit.arena, at)) {
+        if let Err(missing) = forms::item(unit.arena, unit.items.item(unit.arena, at)) {
             return Some(missing);
         }
     }
@@ -217,6 +219,8 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
 /// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
 /// as well (decision 165).
 ///
+/// `written`: GenType reads how the declarations are written ([`Builder::written_types`]).
+///
 /// Cost: `own_signature`; 1 step an item, a declaration, a member and a type of one, and a
 /// value; [`Builder::expression`] of each body; a unit read is one lookup.
 pub(crate) fn tree<T: Tree>(
@@ -225,6 +229,7 @@ pub(crate) fn tree<T: Tree>(
     segment: &Segment,
     check: &mut TypeCheckContext<'_>,
     mut env: Env,
+    written: bool,
 ) -> T {
     let ctx = check.type_ctx;
     load_units(&checked.scopes, check);
@@ -248,7 +253,7 @@ pub(crate) fn tree<T: Tree>(
         #[cfg(test)]
         crate::tc::steps::tick();
         let loc = item_loc(unit.items, at);
-        let desc = match asked(forms::item(unit.items.item(unit.arena, at))) {
+        let desc = match asked(forms::item(unit.arena, unit.items.item(unit.arena, at))) {
             ItemForm::Types(recursive, trees) => {
                 let mut declarations = Vec::with_capacity(trees.len());
                 for tree in trees {
@@ -256,7 +261,18 @@ pub(crate) fn tree<T: Tree>(
                     let SignatureItem::SigType(ident, declared, _) = &item else {
                         unreachable!("the items of a publication are in their order")
                     };
-                    let typed = declaration(builder.typed, unit.arena, tree, *ident, declared);
+                    let (params, manifest) = if written {
+                        builder.written_types(tree)
+                    } else {
+                        let made = &mut *builder.typed;
+                        let params = declared.type_params.iter();
+                        let params = params.map(|&ty| core_type(made, ty)).collect();
+                        (params, declared.type_manifest.map(|ty| core_type(made, ty)))
+                    };
+                    let variances = declared.type_variance.iter().copied();
+                    let head = (params.into_iter().zip(variances).collect(), manifest);
+                    let typed =
+                        declaration(builder.typed, unit.arena, tree, (*ident, declared), head);
                     declarations.push(typed);
                     signature.push(item);
                 }
@@ -426,8 +442,9 @@ fn regular(ty: TypeExprRef) -> ValueDescription {
 }
 
 /// A written type as the rest of the compile reads it: its type, of which the item reads
-/// are made. How it is written is read by GenType and the printers of the typed tree only,
-/// and a unit one of them asks for takes the old road.
+/// are made. How it is written is read by the printers of the typed tree, whose units take
+/// the old road, and by GenType, for which [`Builder::written_types`] makes the two parts of a
+/// declaration it reads.
 fn core_type(arena: &mut TypedArena, ty: TypeExprRef) -> TCoreTypeIdx {
     #[cfg(test)]
     crate::tc::steps::tick();
@@ -440,13 +457,14 @@ fn core_type(arena: &mut TypedArena, ty: TypeExprRef) -> TCoreTypeIdx {
     })
 }
 
-/// A declaration with the types it is made of. 1 step a member and a type.
+/// A declaration with the types of its members; its parameters and its manifest are the
+/// caller's. 1 step a member and a type.
 fn declaration(
     arena: &mut TypedArena,
     parsed: &ParseArena,
     tree: &ast::TypeDeclaration,
-    ident: crate::ident::Ident,
-    declared: &TypeDeclaration,
+    (ident, declared): (crate::ident::Ident, &TypeDeclaration),
+    (params, manifest): (Vec<(TCoreTypeIdx, Variance)>, Option<TCoreTypeIdx>),
 ) -> TypedTypeDeclaration {
     let kind = match &declared.type_kind {
         TypeKind::TypeAbstract => TypedTypeKind::Ttype_abstract,
@@ -479,19 +497,16 @@ fn declaration(
             TypedTypeKind::Ttype_variant(typed)
         }
     };
-    let params = declared.type_params.iter().zip(&declared.type_variance);
     TypedTypeDeclaration {
         typ_id: ident,
         typ_name: text(parsed, tree.ptype_name),
-        typ_params: params
-            .map(|(&ty, &variance)| (core_type(arena, ty), variance))
-            .collect(),
+        typ_params: params,
         typ_type: declared.clone(),
         // The parameters hold what a constraint says of them.
         typ_cstrs: Vec::new(),
         typ_kind: kind,
         typ_private: tree.ptype_private,
-        typ_manifest: declared.type_manifest.map(|ty| core_type(arena, ty)),
+        typ_manifest: manifest,
         typ_loc: tree.ptype_loc,
         typ_attributes: tree.ptype_attributes.clone(),
     }

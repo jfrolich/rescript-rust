@@ -7,7 +7,7 @@
 //! arenas must then dump alike (`Bir::dump`: every node with its operation,
 //! `aux`, flags and operands, every variable with its uses). No expected
 //! row is written down.
-use super::{Js, Mark};
+use super::{Js, Mark, Pools};
 use crate::bir::j::rows::{E, Rows};
 use crate::bir::j::{norm, plain};
 use crate::bir::lower::scope::Scope;
@@ -16,6 +16,7 @@ use crate::emit::row::{Kind, flag};
 use crate::js_ir::BinOp;
 use crate::js_ir::arena::FieldPos;
 use crate::js_ir::op::LengthObject;
+use crate::lambda::LamLoc;
 use crate::name::Name;
 
 /// What both sides of a comparison start from: an arena that counts
@@ -98,6 +99,26 @@ fn a_handle_is_not_copy() {
     impl<T> NotCopy<()> for T {}
     impl<T: Copy> NotCopy<u8> for T {}
     <E as NotCopy<_>>::check();
+}
+
+/// `await value` and `...value` have the position of `value`
+/// (compiler/core/lam_compile_primitive.ml:615), on both implementations: an
+/// `await` without one takes that of the primitive.
+#[test]
+fn an_await_and_a_spread_have_the_position_of_their_value() {
+    fn positions<B: Js>(mut js: B, a: &mut Pools) -> [Option<LamLoc>; 2] {
+        [false, true].map(|spread| {
+            let mut value = js.null(a);
+            js.locate(a, &mut value, LamLoc::for_test(3));
+            let node = if spread { js.spread(a, value) } else { js.await_(a, value) };
+            js.location(a, B::of(&node))
+        })
+    }
+    let expected = [Some(LamLoc::for_test(3)); 2];
+    assert_eq!(positions(Rows::default(), &mut unit().b), expected, "rows");
+    let allocator = oxc_allocator::Allocator::default();
+    let oxc = crate::bir::lower::js_oxc::Oxc::new(&allocator, Default::default());
+    assert_eq!(positions(oxc, &mut unit().b), expected, "oxc");
 }
 
 #[test]
