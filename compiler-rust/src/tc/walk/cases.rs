@@ -248,7 +248,7 @@ impl<'a> Walker<'a> {
         self.w.values[base + MATCHED] = matched.0;
         self.w.values[base + FIRST] = first;
         self.w.values[base + POOLED] = first;
-        if self.w.stated_matches && self.run_contains_gadt(cases, run)? {
+        if self.run_contains_gadt(cases, run)? {
             self.w.frames.last_mut().expect("a frame is open").state |= STATED;
             self.match_stated(cases, run, matched, base)?;
         } else {

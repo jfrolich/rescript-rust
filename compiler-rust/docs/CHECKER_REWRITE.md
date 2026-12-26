@@ -17547,7 +17547,7 @@ and a cheap `instance_level`.
     6. At the base: every body's type with one instance of the result, in order, `unify_exp` at the body (4900-4902).
     7. The check of missing cases; the delayed one; then the result's instance with a variable of the outer level (4934-4936), which is what refuses an escaping existential at the whole match.
     `Case` stays 12 bytes: the arms of a match are consecutive, and the frame has the first.
-    *As built* (`walk/stated.rs`): only with `WalkState::stated_matches`, which tests set, as the checks of 368 are missing; else such a match declines as before. Step 1 copies the types of the values when the match is entered (`Walker::copy_values`): a guard can bind a variable before its first use in a body, so a copy
+    *As built* (`walk/stated.rs`): a unit is walked without asking whether a match is one on a GADT, so a unit without one pays nothing for it. When a pattern chooses a constructor of a name that states a result somewhere, or has an error, the unit is forgotten and walked again, asking (`Worker::walk`): twice the cost for these units. Step 1 copies the types of the values when the match is entered (`Walker::copy_values`): a guard can bind a variable before its first use in a body, so a copy
     at the first use is another type. The program that shows the copy is in its comment. Steps 366 and the copies of row variables (364) are open.
 361. **A constructor in a pattern** (1555-1600). For a generalized one, in this order:
     - its own candidates must not be reached through the type alone: `Unqualified_gadt_pattern`, "must be written with its module prefix" (1541-1550);

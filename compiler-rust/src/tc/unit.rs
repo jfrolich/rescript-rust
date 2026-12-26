@@ -558,12 +558,25 @@ impl Worker {
     /// [`Worker::check_unit`] without the reset. What the walk concluded, a warning, an
     /// error or that all is well, counts for nothing when a relation in it had no answer
     /// ([`Checker::declined`]).
+    ///
+    /// Whether a match is one on a GADT is a question about the names in all its patterns,
+    /// and few units have one. So a unit is walked without asking. When a pattern chooses
+    /// a constructor of a name that states a result somewhere, or has an error, as the
+    /// match may name one further on, the unit is forgotten and walked again, asking
+    /// (`Walker::contains_gadt`). Cost: twice `Worker::walk_unit` for these.
     pub(super) fn walk(
         &mut self,
         unit: &Unit<'_>,
         source: &mut dyn UnitSource,
     ) -> Result<(), Stop> {
-        let walked = self.walk_unit(unit, source);
+        let mut walked = self.walk_unit(unit, source);
+        if self.c.declined.is_none() && self.w.met_stated {
+            let let_unwrap = self.w.let_unwrap;
+            self.reset();
+            self.w.let_unwrap = let_unwrap;
+            self.w.asks_stated = true;
+            walked = self.walk_unit(unit, source);
+        }
         match self.c.declined {
             Some(declined) => Err(Stop::Declined(declined)),
             None => walked,

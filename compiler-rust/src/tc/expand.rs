@@ -2441,8 +2441,8 @@ impl Checker {
     /// object, a field, a polymorphic type, a variant, a package) one
     /// descriptor load; a variant what [`Checker::lower_row_name`] says,
     /// and its chain is walked in line (`Checker::push_row_children`:
-    /// an inner node of a chain is not lowered and not read for its
-    /// name, compiler/ml/btype.ml:229-241). Nodes are
+    /// an inner node of a chain is not read for its name,
+    /// compiler/ml/btype.ml:229-241). Nodes are
     /// visited in OCaml's order (children pushed last first). On a clash the
     /// stack is cut back to where it was and the error is the constructor
     /// that clashed; the caller undoes or keeps the writes.
@@ -2470,8 +2470,13 @@ impl Checker {
             if frame.extra == IN_LINE {
                 // A `more` that is a variant: `iter_row` goes on in it
                 // (`| Tvariant row -> iter_row f row`, btype.ml:238) and
-                // does not hand the node to `update_level`: no level
-                // test, no write, its children.
+                // does not hand the node to `update_level`: its level
+                // stays, and its children. OCaml never reads that level;
+                // `Graph::generalize` does and stops at a generic node, so
+                // one that a copy left generic is lowered.
+                if node.level == GENERIC {
+                    self.g.write(ty, Node { level, ..node });
+                }
                 self.push_row_children(node);
                 continue;
             }
@@ -2549,7 +2554,7 @@ impl Checker {
     /// [`Checker::push_lowering_children`] pushes the slots of an
     /// extended node, except that a `more` slot whose representative is
     /// a variant node is pushed [`IN_LINE`]: the walk goes on over that
-    /// node's children without lowering the node itself (`iter_row`,
+    /// node's children whatever its own level (`iter_row`,
     /// compiler/ml/btype.ml:229-241). One descriptor load and one
     /// `VariantRow` load; for the `more` slot one `repr`, one node load
     /// and, for an extended node, one descriptor load.

@@ -3,7 +3,7 @@
 //! decisions 88, 94 and 95). (R5b-2)
 
 use super::decl::{
-    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT, RECORD,
+    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT, MemberRow, RECORD,
     predefined_index, variable,
 };
 use super::decl_constraints::is_polymorphic;
@@ -338,7 +338,11 @@ impl<'a> Walker<'a> {
     pub fn pattern(&mut self, node: PatIdx, expected: Ty, binds: BinderKind) -> Result<u32, Stop> {
         match self.leaf(node, expected, binds)? {
             Some(pat) => Ok(pat),
-            None => self.composite(node, expected, binds),
+            None => {
+                let typed = self.composite(node, expected, binds);
+                self.w.met_stated |= !self.w.asks_stated && typed == Err(Stop::Error);
+                typed
+            }
         }
     }
 
@@ -1098,11 +1102,14 @@ impl<'a> Walker<'a> {
             unreachable!("a constructor");
         };
         let member = self.constructor(lid, expected, PATTERN, loc)?;
-        let flags = self.decls.members[member as usize].flags;
+        let MemberRow { flags, name, .. } = self.decls.members[member as usize];
+        if !self.w.asks_stated && self.annot.scopes.may_state_result(name) {
+            return Err(Stop::Error);
+        }
         let stated = flags & MEMBER_RESULT != 0;
         if stated {
             if !self.annot.c.in_arm() {
-                if !self.w.stated_matches || binds != BinderKind::Let {
+                if binds != BinderKind::Let {
                     return Err(Stop::Declined(Declined::GadtMatch));
                 }
                 if self.has_existentials(member) {

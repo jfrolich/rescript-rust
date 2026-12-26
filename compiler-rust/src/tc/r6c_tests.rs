@@ -132,51 +132,24 @@ fn stated_results_have_ocamls_answers() {
     }
 }
 
-/// A pattern that names one declines, and one that names another constructor of the
-/// same name does not; but a `let` with such a name is a match of its own.
+/// A match on one, a parameter and a `let` that is one, and on another constructor of
+/// the same name.
 #[test]
-fn a_match_on_one_declines() {
+fn a_match_on_one_has_todays_types() {
     let registry = ModuleRegistry::new();
-    for (text, declines) in [
-        (
-            "let f = (x: g<int>) => switch x { | I(_) => 1 | _ => 2 }",
-            true,
-        ),
-        (
-            "let f = (x, y) => switch (x, y) { | (_, 1) => 1 | _ => 2 }",
-            false,
-        ),
-        ("let f = (I(x)) => x", true),
-        (
-            "type n = I(int) | O\nlet f = x => switch x { | I(n) => n | O => 2 }",
-            false,
-        ),
-        (
-            "type n = Unknown(int) | O\nlet f = x => switch x { | Unknown(n) => n | O => 2 }",
-            false,
-        ),
-        (
-            "type n = Unknown(int)\nlet f = x => { let Unknown(n) = x\n n }",
-            true,
-        ),
-        ("type n = I(int)\nlet f = x => { let I(n) = x\n n }", true),
-        (
-            "type n = Other(int)\nlet f = x => { let Other(n) = x\n n }",
-            false,
-        ),
-        (
-            "let f = (x: unknown) => switch x { | Unknown(_) => 1 }",
-            true,
-        ),
+    for text in [
+        "let f = (x: g<int>) => switch x { | I(_) => 1 | _ => 2 }",
+        "let f = (x, y) => switch (x, y) { | (_, 1) => 1 | _ => 2 }",
+        "let f = (I(x)) => x",
+        "type n = I(int) | O\nlet f = x => switch x { | I(n) => n | O => 2 }",
+        "type n = Unknown(int) | O\nlet f = x => switch x { | Unknown(n) => n | O => 2 }",
+        "type n = Unknown(int)\nlet f = x => { let Unknown(n) = x\n n }",
+        "type n = I(int)\nlet f = x => { let I(n) = x\n n }",
+        "type n = Other(int)\nlet f = x => { let Other(n) = x\n n }",
+        "let f = (x: unknown) => switch x { | Unknown(_) => 1 }",
     ] {
         let says = compiled(&registry, &format!("{G}{text}\n"));
-        match declines {
-            true => assert!(
-                matches!(says, Says::Declined(Declined::GadtMatch)),
-                "{text}\n{says:?}"
-            ),
-            false => assert!(matches!(says, Says::Accepted(_)), "{text}\n{says:?}"),
-        }
+        assert!(matches!(says, Says::Accepted(_)), "{text}\n{says:?}");
     }
 }
 
@@ -191,23 +164,36 @@ fn a_name_of_another_unit_makes_a_let_a_match() {
     let one = |open: &str, name: &str| {
         format!("{open}type n = {name}(int)\nlet f = x => {{ let {name}(n) = x\n n }}")
     };
-    for (open, name, declines) in [
-        ("open Dep\n", "I", true),
-        ("open Dep.M\n", "H", true),
-        ("open Dep\n", "H", false),
-        ("open Dep\n", "P", false),
+    for (open, name) in [
+        ("open Dep\n", "I"),
+        ("open Dep.M\n", "H"),
+        ("open Dep\n", "H"),
+        ("open Dep\n", "P"),
         // The unit is read, and its names are not in scope.
-        ("type d = Dep.p\n", "I", false),
+        ("type d = Dep.p\n", "I"),
     ] {
         let text = one(open, name);
         let says = compiled(&library.registry, &text);
-        match declines {
-            true => assert!(
-                matches!(says, Says::Declined(Declined::GadtMatch)),
-                "{text}\n{says:?}"
-            ),
-            false => assert!(matches!(says, Says::Accepted(_)), "{text}\n{says:?}"),
-        }
+        assert!(matches!(says, Says::Accepted(_)), "{text}\n{says:?}");
+    }
+}
+
+/// The type a function with a locally abstract type is given has rows whose variables
+/// are generic, also where a match closed a row in two parts.
+#[test]
+fn a_row_beside_an_abstract_type_is_generic() {
+    let registry = ModuleRegistry::new();
+    for text in [
+        "let f = (type a, x: a, y) => switch y { | #A => 1 | #B => 2 }",
+        "let f = (type a, x: g<a>, y) => switch (x, y) { | (I(_), #A) => 1 | (S(_), #A) => 3 | (_, #B) => 2 }",
+        "let f = (type a, x: g<a>, y) => switch (y, x) { | (#A, I(_)) => 1 | (#B, S(_)) => 3 }",
+        "let f = (type a, x: g<a>, y) => switch (x, y) { | (I(_), #A) => 1 | (S(_), #B) => 3 | _ => 4 }",
+        "let f = (type a, x: g<a>, y) => switch (x, y) { | (I(_), #A(_)) => 1 | (S(_), #A(z)) => z }",
+        "let f = (type a, (I(_), #A): (g<a>, _)) => 1",
+        "let f = (type a, x: g<a>, y) => { let h = y => switch (x, y) { | (I(_), #A) => 1 | (S(_), #B) => 3 }; h(y) }",
+    ] {
+        let says = compiled(&registry, &format!("{G}{text}\n"));
+        assert!(matches!(says, Says::Accepted(_)), "{text}\n{says:?}");
     }
 }
 
@@ -1299,7 +1285,6 @@ fn match_says(library: &Library, side: &mut NewSide, text: &str) -> Result<Optio
 fn matches_have_ocamls_verdict_and_todays_types() {
     let library = Library::new(&[]);
     let mut side = library.worker();
-    side.worker.w.stated_matches = true;
     let mut wrong = Vec::new();
     for &(text, ocaml) in MATCHES {
         let says = match_says(&library, &mut side, &format!("{MATCHED}{text}\n"));
@@ -1322,7 +1307,6 @@ fn matches_through_a_path_have_ocamls_verdict() {
     for &(text, ocaml) in PATHS {
         // A new worker: `Dep` is read by this unit.
         let mut side = library.worker();
-        side.worker.w.stated_matches = true;
         let says = match_says(&library, &mut side, &format!("{text}\n"));
         if says.as_ref().map(|error| error.as_deref()) != Ok(ocaml) {
             wrong.push(format!("OCaml {ocaml:?}, here {says:?}: {text}"));
@@ -1331,7 +1315,6 @@ fn matches_through_a_path_have_ocamls_verdict() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     for (text, _) in ALIASED {
         let mut side = library.worker();
-        side.worker.w.stated_matches = true;
         let checked = side.check(text);
         let declines = Err(Stop::Declined(Declined::AliasedLocalType));
         assert_eq!(checked, declines, "{text}");
@@ -2083,7 +2066,6 @@ const SPREADS: &[(&str, Option<&str>)] = &[
 fn programs_have_ocamls_places(types: &str, programs: &[(&str, Option<&str>)]) -> NewSide {
     let library = Library::new(&[("Primitive_promise", PROMISES)]);
     let mut side = library.worker();
-    side.worker.w.stated_matches = true;
     let mut wrong = Vec::new();
     let types = format!("{MATCHED}{types}");
     let before = types.matches('\n').count() as i32;
@@ -2363,7 +2345,6 @@ fn match_warnings(side: &mut NewSide, text: &str) -> String {
 #[test]
 fn missing_and_unused_cases_are_ocamls() {
     let mut side = NewSide::new();
-    side.worker.w.stated_matches = true;
     let mut wrong = Vec::new();
     for &(program, ocaml) in WITNESSES {
         let here = match_warnings(&mut side, &format!("{MATCHED}{WITNESSED}{program}\n"));

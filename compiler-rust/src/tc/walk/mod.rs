@@ -548,11 +548,15 @@ pub struct WalkState {
     pub outside: u32,
     /// The open matches with GADTs, the innermost last. (R6c)
     pub stated: Vec<stated::StatedMatch>,
+    /// Whether a match asks if it is one on a GADT. Not at first: see [`Worker::walk`].
+    ///
+    /// [`Worker::walk`]: super::unit::Worker
+    pub asks_stated: bool,
+    /// It does not ask, and a pattern has an error or chose a constructor of a name that
+    /// some constructor states a result under. What was typed counts for nothing.
+    pub met_stated: bool,
     /// The rows of `schemes` that they copied, as they were. (R6c)
     pub stated_values: Vec<(u32, Scheme)>,
-    /// Type them, all but the checks for missing and unused cases, which slice 4 of R6c
-    /// adds: until then only a test sets it, and else such a match declines.
-    pub stated_matches: bool,
     /// Where the value stands that is typed a second time, the innermost of them;
     /// else [`NONE`]. An error there is reported as [`Walker::refuse`] says.
     pub again_at: u32,
@@ -632,7 +636,8 @@ impl WalkState {
             outside,
             stated,
             stated_values,
-            stated_matches: _,
+            asks_stated,
+            met_stated,
             again_at,
             repeats,
             possible,
@@ -676,6 +681,8 @@ impl WalkState {
         *outside = NONE;
         stated.clear();
         stated_values.clear();
+        *asks_stated = false;
+        *met_stated = false;
         *again_at = NONE;
         repeats.reset();
         possible.reset();
@@ -890,11 +897,9 @@ impl<'a> Walker<'a> {
                 if let ([only], RecFlag::Nonrecursive) = (bindings, *recursive)
                     && !is_var(arena, only.pvb_pat)
                 {
-                    if !self.w.stated_matches {
-                        if self.names_stated(only.pvb_pat) {
-                            return Err(Stop::Declined(Declined::GadtMatch));
-                        }
-                    } else if arena.value_constraint(only.pvb_pat).is_none() && self.contains_gadt(only.pvb_pat)? {
+                    if arena.value_constraint(only.pvb_pat).is_none()
+                        && self.contains_gadt(only.pvb_pat)?
+                    {
                         self.no_warning_scope(&only.pvb_attributes)?;
                         return Ok(self.enter_switch(node, only.pvb_expr, walk));
                     }

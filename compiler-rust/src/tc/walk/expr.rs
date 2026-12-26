@@ -389,7 +389,7 @@ impl<'a> Walker<'a> {
                 self.separate_function(node, &params)?;
             }
         }
-        if self.w.stated_matches && self.parameters_contain_gadt(&params)? {
+        if self.parameters_contain_gadt(&params)? {
             let slot = self.w.values.len() - params.len() - 1;
             if self.w.values[slot] == NONE {
                 self.w.values[slot] = variable(&mut self.annot.c.g).0;

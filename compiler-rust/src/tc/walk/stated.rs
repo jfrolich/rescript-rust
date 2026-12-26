@@ -3,7 +3,7 @@
 
 use super::super::Stop;
 use super::super::arms::ArmId;
-use super::super::decl::variable;
+use super::super::decl::{MEMBER_RESULT, variable};
 use super::super::declarations::Declarations;
 use super::super::exhaust::{self, Partial};
 use super::super::expand::PLAIN_PARAMS;
@@ -18,6 +18,7 @@ use super::super::unify::Clash;
 use super::cases::{FIRST, MATCHED, POOLED, RESULT, Run};
 use super::typetexp::AnnotState;
 use super::{Scheme, UNUSED, Walker};
+use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, LidentIdx, PatIdx};
 use crate::parser::ast::{Case, FunParam, PatternDesc};
 use crate::parser::longident::Longident;
@@ -52,26 +53,56 @@ impl StatedMatch {
 }
 
 impl Walker<'_> {
-    /// [`Walker::names_stated`], and the same of the names with a path. 1 step a pattern
-    /// more, and for each such name [`Walker::path_states`].
+    /// `contains_gadt` (2372-2388): some constructor in scope with a name written in
+    /// `pattern` states its result, also when another is chosen. A `let` with one is a
+    /// `switch` (2675-2699). `false` in a unit that does not ask ([`WalkState::asks_stated`]).
+    ///
+    /// O(1) in such a unit, else 1 step a pattern, and one a candidate of a name that
+    /// some constructor of the worker's units states a result under
+    /// ([`Scopes::may_state_result`]); for a name with a path [`Walker::path_states`].
     pub(super) fn contains_gadt(&mut self, pattern: PatIdx) -> Result<bool, Stop> {
+        if !self.w.asks_stated {
+            return Ok(false);
+        }
         let arena = self.annot.arena;
-        let paths = std::cell::RefCell::new(SmallVec::<[LidentIdx; 2]>::new());
+        let named = std::cell::RefCell::new(SmallVec::<[LidentIdx; 2]>::new());
         let work = &mut self.w.pats.work;
         any_pattern(arena, std::iter::once(pattern), work, |pattern| {
-            if let PatternDesc::Ppat_construct(lid, _) = pattern
-                && let Longident::Ldot(..) = arena.get_longident(lid.txt)
-            {
-                paths.borrow_mut().push(lid.txt);
+            if let PatternDesc::Ppat_construct(lid, _) = pattern {
+                named.borrow_mut().push(lid.txt);
             }
             false
         });
-        for path in paths.into_inner() {
-            if self.path_states(path)? {
+        for lid in named.into_inner() {
+            let states = match arena.get_longident(lid) {
+                Longident::Lident(name) => self.name_states(*name),
+                _ => self.path_states(lid)?,
+            };
+            if states {
                 return Ok(true);
             }
         }
-        Ok(self.names_stated(pattern))
+        Ok(false)
+    }
+
+    /// Whether a constructor `name` in scope states its result. An exception states
+    /// none, and one that cannot be read is met again where it is chosen.
+    fn name_states(&mut self, name: StrIdx) -> bool {
+        let name = self.name(name);
+        if !self.annot.scopes.may_state_result(name) {
+            return false;
+        }
+        let key = Key::new(name, Namespace::Constructor);
+        let mut candidates = self.annot.scopes.candidates_of(None, key);
+        while let Some(found) = self.annot.scopes.next_candidate(&mut candidates) {
+            let member = self
+                .resolve(found)
+                .and_then(|(owner, position)| self.member(owner, position));
+            if member.is_ok_and(|at| self.decls.members[at as usize].flags & MEMBER_RESULT != 0) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether a constructor of the name in the module that the path `lid` names states
