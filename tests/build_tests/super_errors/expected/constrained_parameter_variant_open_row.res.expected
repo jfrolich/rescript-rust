@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_parameter_variant_open_row.res[0m:[2m3:45[0m
+
+  1 [2m│[0m // The row can still take tags away, so it does not have the name of `c`
+    [2m│[0m .
+  2 [2m│[0m module M = {type c<'a> = 'a constraint 'a = [< #a | #b(int)]}
+  [1;31m3[0m [2m│[0m let f = (p: M.c<[#a | #b(int)]>): string => [1;31mp[0m
+  4 [2m│[0m 
+
+  This has type: [1;31mM.c<[#a | #b(int)]>[0m
+  But it's expected to have type: [1;33mstring[0m

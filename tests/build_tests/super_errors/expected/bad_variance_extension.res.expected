@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/bad_variance_extension.res[0m:[2m2:1-27[0m
+
+  1 [2m│[0m type e<+'a> = ..
+  [1;31m2[0m [2m│[0m [1;31mtype e<+'a> += A('a => int)[0m
+  3 [2m│[0m 
+
+  In this definition, expected parameter variances are not satisfied.
+  The 1st type parameter was expected to be covariant,
+  but it is injective contravariant.
