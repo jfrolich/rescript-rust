@@ -117,7 +117,7 @@ fn generated_units_of_modules_agree() {
     assert!(
         wrong.is_empty(),
         "{}",
-        wrong[..wrong.len().min(8)].join("\n\n")
+        wrong[..wrong.len().min(40)].join("\n\n")
     );
     assert!(accepted * 5 > texts.len(), "{accepted} accepted");
 }
