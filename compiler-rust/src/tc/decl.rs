@@ -1924,8 +1924,6 @@ impl Decls {
                 None => self.arguments(annot, member, constructor, true)?,
             }
         }
-        if braces {
-        }
         Ok(())
     }
 
