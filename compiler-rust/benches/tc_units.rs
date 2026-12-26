@@ -80,8 +80,6 @@ let optional = (~a as _: option<int>=?, _: int) => 1
 
 /// The kinds that name a value of another module: always the same one, or (`#` is the
 /// number of the line) one no line before it has named, whose type is then read.
-/// The new checker still declines `local-alias` (`Declined::AliasedLocalType`), so
-/// the workflow leaves it out.
 const MODULES: [(&str, &str); 7] = [
     ("module-name", "two"),
     ("local-alias", "In.two"),
