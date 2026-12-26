@@ -1,7 +1,7 @@
 //! `@warning`, `@warnerror` and `@ppwarning` (R5b-5, CHECKER_REWRITE.md 10.22,
 //! decisions 240 to 246), against what OCaml printed.
 
-use super::decl_oracle::{NewSide, Published, parsed, unit_of};
+use super::decl_oracle::{NewSide, Published, parsed, parsed_for_a_build, unit_of};
 use super::graph::NONE;
 use super::report_tests::{place, reports_of};
 use super::steps;
@@ -196,7 +196,7 @@ fn a_scope_holds_where_ocaml_has_it() {
             };
             let text = program.replace("§@", &floating).replace('§', attribute);
             let text = format!("{PRELUDE}{text}");
-            let (arena, structure) = parsed(&text);
+            let (arena, structure) = parsed_for_a_build(&text);
             let unit = Unit {
                 warnings: &warnings,
                 ..unit_of(&arena, &structure)
@@ -269,7 +269,7 @@ fn scopes_cost_what_they_say() {
             let (open, close) = ("@warning(\"-3\") {".repeat(n), "}".repeat(n));
             format!("let x = {open}1{close}")
         }),
-        ("annotations in annotations", 20, |n| {
+        ("annotations in annotations", 30, |n| {
             let (open, close) = ("(@warning(\"-3\") int, ".repeat(n), ")".repeat(n));
             format!("type t = {open}int{close}")
         }),
