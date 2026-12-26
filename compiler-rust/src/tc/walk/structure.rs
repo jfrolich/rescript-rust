@@ -34,7 +34,7 @@ enum Waiting {
     Module,
 }
 
-/// A structure whose items are being checked: 60 bytes, a row of
+/// A structure whose items are being checked: 64 bytes, a row of
 /// [`super::WalkState::structures`], the innermost last.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenStructure {
@@ -48,6 +48,8 @@ pub struct OpenStructure {
     /// That of the types it declares, but for a group with a level of its own; the first
     /// of those made in it. [`Scope::NONE`] for the unit, which nothing is outside of.
     scope: Scope,
+    /// Its number (`aliased::OwnTypes`).
+    number: u32,
     /// [`NONEXPANSIVE`] while every value and module of it is
     /// (`is_nonexpansive_mod`, compiler/ml/typecore.ml:2132).
     flags: u32,
@@ -127,6 +129,8 @@ impl<'a> Walker<'a> {
             self.annot.c.g.begin_def();
         }
         let names = self.annot.scopes.enter_structure();
+        let around = self.w.structures.last().map_or(NONE, |open| open.number);
+        let number = self.annot.st.foreign.own.enter(around);
         self.push_frame(ExprIdx(NONE), FrameKind::Structure, walk);
         self.w.structures.push(OpenStructure {
             node,
@@ -137,6 +141,7 @@ impl<'a> Walker<'a> {
                 NONE => Scope::NONE,
                 _ => self.annot.c.types.add_scope(0),
             },
+            number,
             flags: NONEXPANSIVE,
             waiting: Waiting::Expression,
             local,
@@ -248,6 +253,8 @@ impl<'a> Walker<'a> {
             row.end = row.end.min(end);
         }
         self.w.table = self.annot.scopes.leave_structure(open.names);
+        let own = &mut self.annot.st.foreign.own;
+        own.leave(open.number, self.w.table.0);
         self.w
             .end_bound(open.node, open.names.first, open.bound, !open.hidden);
         self.w.structures.pop();
@@ -358,6 +365,18 @@ impl<'a> Walker<'a> {
         for type_index in self.decls.group_rows..first {
             let binder = self.decls.uses.binders[type_index as usize][0];
             self.w.fixed_rows.push(FixedRow { binder, end: NONE });
+            let owner = self.decls.rows[type_index as usize].members;
+            self.annot.st.foreign.own.fixed(type_index, owner);
+        }
+        let own = &mut self.annot.st.foreign.own;
+        own.group(self.decls.group_rows, open.number);
+        if open.node != NONE {
+            for type_index in first..first + self.decls.group_len {
+                let row = self.decls.rows[type_index as usize];
+                let params = row.params as usize..row.params as usize + usize::from(row.arity);
+                let params = &self.decls.params[params];
+                own.body(self.annot.c, type_index, params, row.manifest);
+            }
         }
         self.w.groups.push(Group {
             item,
@@ -448,6 +467,7 @@ impl<'a> Walker<'a> {
     ) -> Result<Binder, Stop> {
         let item = self.module_row(name, loc, attributes);
         let binder = self.annot.scopes.bind_module(item, self.w.table);
+        self.annot.st.foreign.own.name(binder.0);
         read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
         Ok(binder)
     }
@@ -482,7 +502,8 @@ impl<'a> Walker<'a> {
                 if instance != NONE {
                     self.w.alias_names.push((binder.0, instance));
                 }
-                foreign.set_alias(binder.0, scope);
+                let open = self.w.structures.last().expect("an item is checked");
+                foreign.set_alias(binder.0, scope, open.number);
                 read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
                 Ok(binder)
             }
@@ -733,7 +754,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<OpenStructure>(), 60);
+        assert_eq!(std::mem::size_of::<OpenStructure>(), 64);
         assert_eq!(std::mem::size_of::<crate::tc::unit::Items<'_>>(), 24);
     }
 }

@@ -552,9 +552,8 @@ impl Annot<'_> {
     ///   waits for the declaration it stands in).
     /// - *Type index.* The payload of the binder, or
     ///   `ForeignTypes::enter` of another unit's declaration, with the
-    ///   spelling of its module when the path goes through an alias. A type
-    ///   of this unit read through an alias declines
-    ///   (`Declined::AliasedLocalType`).
+    ///   spelling of its module when the path goes through an alias, and
+    ///   `ForeignTypes::own_type` of one of this unit read through an alias.
     ///
     /// A path that names nothing is `Stop::Error`, with its kind, the failing
     /// component and `loc` in [`AnnotState::unbound`]
@@ -602,17 +601,12 @@ impl Annot<'_> {
                 if self.scopes.binders.kind[binder.0 as usize] == BinderKind::Type =>
             {
                 self.scopes.mark_type(binder);
+                let type_index = self.scopes.binders.payload[binder.0 as usize];
                 if found.layer != NONE || !self.st.modules.is_empty() {
-                    let AnnotState {
-                        foreign, modules, ..
-                    } = &mut *self.st;
-                    let instance =
-                        foreign.module_instance(self.scopes, self.units, modules, found.layer);
-                    if instance != NONE {
-                        return Err(Stop::Declined(Declined::AliasedLocalType));
-                    }
+                    let type_index = self.named_through(found.layer, type_index)?;
+                    return Ok((found.item.0, type_index));
                 }
-                Ok((found.item.0, self.scopes.binders.payload[binder.0 as usize]))
+                Ok((found.item.0, type_index))
             }
             ResolvedKind::Import(row) => {
                 let AnnotState {
@@ -634,6 +628,36 @@ impl Annot<'_> {
             }
             _ => unreachable!("{NOT_A_FRAME}"),
         }
+    }
+
+    /// The type `type_index` of this unit as the path just found names it, its modules in
+    /// [`AnnotState::modules`]: `ForeignTypes::own_type` of one below an alias, any other
+    /// itself. The cost of these and of `ForeignTypes::module_instance`.
+    pub(in crate::tc) fn named_through(
+        &mut self,
+        layer: u32,
+        type_index: u32,
+    ) -> Result<u32, Stop> {
+        let AnnotState {
+            declared,
+            foreign,
+            modules,
+            ..
+        } = &mut *self.st;
+        let instance = foreign.module_instance(self.scopes, self.units, modules, layer);
+        if instance == NONE {
+            return Ok(type_index);
+        }
+        foreign
+            .own_type(
+                self.c,
+                declared,
+                self.scopes,
+                self.units,
+                instance,
+                type_index,
+            )
+            .map_err(Stop::Declined)
     }
 
     /// The [`Name`] of the last component of a path; a functor application

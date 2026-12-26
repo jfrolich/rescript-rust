@@ -787,9 +787,15 @@ impl Publisher {
         path
     }
 
-    /// [`Publisher::path`] of a type of another unit. One binary search of the
+    /// [`Publisher::path`] of a type of another unit, or of this one under an alias. A binary search of the
     /// types entered, then 1 step a module that has no row yet.
     fn foreign_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, type_index: u32) -> u32 {
+        if let Some(own) = worker.foreign.own.row(type_index) {
+            let instance = worker.foreign.instances.instances[own.instance as usize];
+            let parent = self.spelling_path(worker, out, instance.module);
+            let name = worker.decls.rows[own.declared as usize].name;
+            return out.dot(parent, worker.scopes.names.text(name));
+        }
         let rows = &worker.foreign.rows;
         let at = rows.partition_point(|row| row.type_index < type_index);
         let row = rows[at];

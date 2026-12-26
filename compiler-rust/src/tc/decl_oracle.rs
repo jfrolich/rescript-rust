@@ -2665,8 +2665,10 @@ impl NewSide {
 
     /// The path of a type of another unit, as its row spells it.
     pub fn foreign_path(&self, type_index: u32) -> String {
-        let Worker { scopes, st, .. } = &self.worker;
-        nested_values::foreign_path(scopes, st, &[], type_index)
+        let Worker {
+            scopes, decls, st, ..
+        } = &self.worker;
+        nested_values::foreign_path(scopes, decls, st, &[], type_index)
     }
 
     /// The types of a declaration as text, nodes and variables numbered in

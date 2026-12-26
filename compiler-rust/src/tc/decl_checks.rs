@@ -189,6 +189,8 @@ pub struct Checks {
     /// `ForeignTypes` below that their walks.
     types: u32,
     others: u32,
+    /// The same of `OwnTypes::rows`.
+    aliased: u32,
     /// The template nodes from here on are the group's.
     own: u32,
     /// The steps the evaluation under way may still take.
@@ -271,7 +273,7 @@ impl Checks {
             self.sets,
             self.set,
             self.types,
-            self.others,
+            self.others + self.aliased,
             self.own,
             self.entered.len(),
             self.demands.len(),
@@ -303,6 +305,7 @@ impl Checks {
             next_mark: _,
             types,
             others,
+            aliased,
             own,
             fuel: _,
             direct,
@@ -341,6 +344,7 @@ impl Checks {
         set.clear();
         *types = 0;
         *others = 0;
+        *aliased = 0;
         *own = 0;
         *direct = false;
         *cyclic = NONE;
@@ -1261,13 +1265,17 @@ impl Decls {
         checks.unbound = false;
         let others = checks.others as usize..foreign.rows.len();
         checks.others = others.end as u32;
+        let aliased = checks.aliased as usize..foreign.own.rows.len();
+        checks.aliased = aliased.end as u32;
         self.new_parts(c)?;
-        for row in &foreign.rows[others] {
+        let others = foreign.rows[others].iter().map(|row| row.type_index);
+        let aliased = foreign.own.rows[aliased].iter().map(|row| row.type_index);
+        for type_index in others.chain(aliased) {
             #[cfg(test)]
             super::steps::tick();
-            self.walk_manifest(c, row.type_index)?;
-            // Its own unit checked its uses.
-            self.install_projection(c, row.type_index);
+            self.walk_manifest(c, type_index)?;
+            // Its own unit, or its own group, checked its uses.
+            self.install_projection(c, type_index);
         }
         for type_index in group.clone() {
             self.visit_declaration(c, type_index)?;

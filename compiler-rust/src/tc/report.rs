@@ -401,6 +401,7 @@ impl Worker {
                 published_reason(segment, attributes)?,
             ));
         }
+        let owner = self.st.foreign.own.declared(owner);
         // The last group that starts at or before the type.
         let group = self.w.groups.partition_point(|group| group.first <= owner) - 1;
         let group = self.w.groups[group];
@@ -479,7 +480,7 @@ impl Worker {
             .map(|word| self.decls.place_of(&self.c.g, word & !FIELD_OPTIONAL).1)
             .peekable();
         let len = match foreign {
-            None => self.decls.row_of(owner).member_len,
+            None => self.decls.known_members(owner).len,
             Some(row) => {
                 let segment = &*self.scopes.units[row.unit as usize].segment;
                 segment.type_declarations[row.declaration as usize].member_len
@@ -514,7 +515,8 @@ impl Worker {
             return (row.members, None);
         }
         let run = self.decls.uses.runs[owner as usize];
-        (run.first, Some(self.st.foreign.rows[run.row as usize]))
+        let row = (run.row != NONE).then(|| self.st.foreign.rows[run.row as usize]);
+        (run.first, row)
     }
 }
 

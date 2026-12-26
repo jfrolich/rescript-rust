@@ -91,7 +91,6 @@ REASONS = [
     "ExtensionType",
     "AbstractModule",
     "FunctorApplication",
-    "AliasedLocalType",
     "NamedVariant",
     "MissingType",
     "ModulePath",

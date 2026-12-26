@@ -3,9 +3,10 @@
 //! are one, the member a name stands for, and the members of the types of
 //! other units, translated one at a time. (R5b-2)
 
+use super::aliased::OwnType;
 use super::decl::{
-    Decls, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow,
-    NOT_LOCAL, OPEN, RECORD, STATED, VARIANT,
+    Decls, DeprecatedException, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL,
+    MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN, RECORD, STATED, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::{ForeignException, Named};
@@ -323,7 +324,10 @@ impl Decls {
         }
         let rows = &annot.st.foreign.rows;
         let Ok(row) = rows.binary_search_by_key(&owner, |row| row.type_index) else {
-            return NO_RUN;
+            return match annot.st.foreign.own.row(owner) {
+                Some(own) => self.run_through(own),
+                None => NO_RUN,
+            };
         };
         let named = rows[row];
         let segment = &*annot.scopes.units[named.unit as usize].segment;
@@ -344,12 +348,89 @@ impl Decls {
             private: declared.flags & DECL_PRIVATE != 0,
             unboxed: declared.flags & DECL_UNBOXED != 0,
         };
-        let runs = &mut self.uses.runs;
+        self.set_run(owner, run);
+        run
+    }
+
+    /// Amortized O(1).
+    fn set_run(&mut self, owner: u32, run: Run) {
+        let (runs, at) = (&mut self.uses.runs, owner as usize);
         if at >= runs.len() {
             runs.resize(at + 1, NO_RUN);
         }
         runs[at] = run;
+    }
+
+    /// The members of a type of this unit under an alias: a copy of the declared rows,
+    /// 16 bytes a member and no step, whose types wait for a use ([`Decls::member_at`]).
+    /// Their result says so: it is [`NONE`].
+    #[cold]
+    fn run_through(&mut self, own: OwnType) -> Run {
+        let of = self.known_members(own.declared);
+        let run = Run {
+            first: self.members.len() as u32,
+            ..of
+        };
+        let members = of.first as usize..(of.first + of.len) as usize;
+        self.members.extend_from_within(members);
+        for member in &mut self.members[run.first as usize..] {
+            member.result = Ty(NONE);
+        }
+        self.set_run(own.type_index, run);
         run
+    }
+
+    /// `new` is the row under an alias of the exception `member`: what is said of the use
+    /// of a deprecated one is said of it. One binary search when it is.
+    fn same_exception(&mut self, member: u32, new: u32) {
+        if self.members[member as usize].flags & MEMBER_WARNS == 0 {
+            return;
+        }
+        let rows = &mut self.deprecated_exceptions;
+        let at = rows.binary_search_by_key(&member, |row| row.member);
+        let row = rows[at.expect("`MEMBER_WARNS`")].clone();
+        rows.push(DeprecatedException { member: new, ..row });
+    }
+
+    /// The types of the member `at`, at `position` of a type under an alias, are written:
+    /// those of the declared one, renamed. 1 step a parameter and an argument, and
+    /// `ForeignTypes::own_member`.
+    fn fill_through(
+        &mut self,
+        annot: &mut Annot<'_>,
+        owner: u32,
+        position: u32,
+        at: u32,
+    ) -> Result<(), Stop> {
+        let AnnotState {
+            declared, foreign, ..
+        } = &mut *annot.st;
+        let own = foreign.own.row(owner).expect("a type under an alias");
+        let member = self.members[self.known_members(own.declared).at(position) as usize];
+        let end = member
+            .stated()
+            .map_or(member.types().end, |stated| stated + 1);
+        let mut roots = vec![member.result];
+        roots.extend_from_slice(&self.types[member.types().start..end]);
+        let mut types = Vec::with_capacity(roots.len());
+        foreign
+            .own_member(
+                annot.c,
+                declared,
+                annot.scopes,
+                annot.units,
+                own.instance,
+                &roots,
+                &mut types,
+            )
+            .map_err(Stop::Declined)?;
+        self.members[at as usize] = MemberRow {
+            result: types[0],
+            types: self.types.len() as u32,
+            ..member
+        };
+        self.types.extend_from_slice(&types[1..]);
+        Ok(())
     }
 
     /// [`Decls::members_of`] of a type that a member in use belongs to. O(1).
@@ -401,6 +482,8 @@ impl Decls {
                 )
                 .map_err(Stop::Declined)?;
             self.members[at as usize] = filled;
+        } else if self.members[at as usize].result.0 == NONE {
+            self.fill_through(annot, owner, position, at)?;
         }
         Ok(at)
     }
@@ -518,6 +601,11 @@ impl<'a> Walker<'a> {
         Some((&*unit.segment, row.declaration))
     }
 
+    /// `OwnTypes::declared`: what a type of the unit was declared as is asked of it.
+    pub fn declared_type(&self, owner: u32) -> u32 {
+        self.annot.st.foreign.own.declared(owner)
+    }
+
     /// Whether a type is a variant declared `@unboxed`, whose members are known.
     /// O(1); of this unit [`Decls::layout`].
     pub fn is_untagged(&self, owner: u32) -> bool {
@@ -530,7 +618,7 @@ impl<'a> Walker<'a> {
                     segment.signature.layouts[details.representation as usize].unboxed
                 }
                 None => {
-                    let layout = self.decls.layout(owner);
+                    let layout = self.decls.layout(self.declared_type(owner));
                     layout.is_some_and(|layout| layout.unboxed)
                 }
             }
@@ -813,11 +901,13 @@ impl<'a> Walker<'a> {
                 match annot.scopes.binders.kind[at] {
                     BinderKind::Constructor | BinderKind::Label => {
                         let member = annot.scopes.binders.payload[at];
-                        Ok(self.owner(member))
+                        let (owner, position) = self.owner(member);
+                        Ok((self.named_through(found.layer, owner)?, position))
                     }
                     BinderKind::Extension | BinderKind::ExtensionName => {
                         let binder = self.extension_binder(found.item);
-                        Ok((EXN, self.annot.scopes.binders.payload[binder as usize]))
+                        let row = self.annot.scopes.binders.payload[binder as usize];
+                        Ok((EXN, self.exception_through(found.layer, binder, row)?))
                     }
                     BinderKind::Let
                     | BinderKind::Variable
@@ -893,6 +983,63 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// `Annot::named_through`, O(1) for a name that is in scope by itself.
+    fn named_through(&mut self, layer: u32, owner: u32) -> Result<u32, Stop> {
+        if layer == NONE && self.annot.st.modules.is_empty() {
+            return Ok(owner);
+        }
+        self.annot.named_through(layer, owner)
+    }
+
+    /// The row in `Decls::members` of the exception `binder` of this unit, whose own is
+    /// `row`, as the path just found names it: below an alias its arguments are of the
+    /// types the alias names, so it has a row there, filled at once. One without an
+    /// argument names no type. Cost: `ForeignTypes::module_instance` and a probe, and the
+    /// first time `ForeignTypes::own_member`.
+    fn exception_through(&mut self, layer: u32, binder: u32, row: u32) -> Result<u32, Stop> {
+        let member = self.decls.members[row as usize];
+        let annot = &mut self.annot;
+        if member.types().is_empty() || layer == NONE && annot.st.modules.is_empty() {
+            return Ok(row);
+        }
+        let AnnotState {
+            declared,
+            foreign,
+            modules,
+            ..
+        } = &mut *annot.st;
+        let instance = foreign.module_instance(annot.scopes, annot.units, modules, layer);
+        if instance == NONE {
+            return Ok(row);
+        }
+        let known = foreign.instances.scheme(instance, binder);
+        if known != NONE {
+            return Ok(known);
+        }
+        let mut types = Vec::with_capacity(member.types().len());
+        foreign
+            .own_member(
+                annot.c,
+                declared,
+                annot.scopes,
+                annot.units,
+                instance,
+                &self.decls.types[member.types()],
+                &mut types,
+            )
+            .map_err(Stop::Declined)?;
+        let first = self.decls.types.len() as u32;
+        self.decls.types.extend_from_slice(&types);
+        let new = self.decls.members.len() as u32;
+        self.decls.members.push(MemberRow {
+            types: first,
+            ..member
+        });
+        self.decls.same_exception(row, new);
+        foreign.instances.set_scheme(instance, binder, new);
+        Ok(new)
+    }
+
     /// The binder of the extension constructor `item` is, or [`NONE`]. O(1).
     fn extension_binder(&self, item: Resolved) -> u32 {
         let ResolvedKind::Binder(binder) = item.kind() else {
@@ -910,30 +1057,7 @@ impl<'a> Walker<'a> {
     /// (`lookup_all_constructors`, compiler/ml/env.ml:1295-1303): the open it came
     /// through, with warning 45 when what the open hides belongs to another
     /// type (`check_shadowing`, 415-418).
-    ///
-    /// One of this unit read through an alias of its module declines, as a value and a
-    /// written type do: OCaml names its type by the alias (`M3.t`), and [`Walker::resolve`]
-    /// answers the type of the module itself. An exception without arguments names no
-    /// type but `exn`. To be removed when a type of the unit has a
-    /// row under an `Instance` (R6d step 1, part 2; decision 113).
     fn use_member(&mut self, found: Found, key: Key, owner: u32, loc: u32) -> Result<(), Stop> {
-        let exception = self.extension_binder(found.item);
-        let annot = &mut self.annot;
-        if let ResolvedKind::Binder(_) = found.item.kind()
-            && (exception == NONE || {
-                let member = annot.scopes.binders.payload[exception as usize];
-                self.decls.members[member as usize].flags >> MEMBER_ARGS_SHIFT != 0
-            })
-            && (found.layer != NONE || !annot.st.modules.is_empty())
-        {
-            let AnnotState {
-                foreign, modules, ..
-            } = &mut *annot.st;
-            let instance = foreign.module_instance(annot.scopes, annot.units, modules, found.layer);
-            if instance != NONE {
-                return Err(Stop::Declined(Declined::AliasedLocalType));
-            }
-        }
         if let Some(hidden) = self.annot.scopes.use_found(found, key, loc) {
             let (other, _) = self.resolve(hidden)?;
             if !self.same_type(owner, other) {
@@ -947,6 +1071,7 @@ impl<'a> Walker<'a> {
     /// `mark_type_used` of a type (compiler/ml/env.ml:1222): one of the unit is
     /// used. At most 1 step.
     fn use_type(&mut self, owner: u32) {
+        let owner = self.declared_type(owner);
         if let Some(&[binder, _]) = self.decls.uses.binders.get(owner as usize)
             && binder != NONE
         {
@@ -967,7 +1092,8 @@ impl<'a> Walker<'a> {
     fn opened(&mut self, key: Key, owner: u32, loc: u32) -> Result<Option<(u32, u32)>, Stop> {
         let scopes = &*self.annot.scopes;
         let mut layer = scopes.scopes[scopes.current as usize].opens;
-        let bound = self.decls.uses.binders.get(owner as usize);
+        let bound = self.declared_type(owner);
+        let bound = self.decls.uses.binders.get(bound as usize);
         let bound = bound.map_or(NONE, |binders| binders[1]);
         while layer != NONE {
             let row = self.annot.scopes.layers[layer as usize];
@@ -1212,7 +1338,8 @@ impl<'a> Walker<'a> {
         let binder = if owner == EXN {
             extension
         } else {
-            match self.decls.uses.binders.get(owner as usize) {
+            let declared = self.declared_type(owner);
+            match self.decls.uses.binders.get(declared as usize) {
                 Some(&[_, first]) if first != NONE => first + position,
                 Some(_) | None => NONE,
             }

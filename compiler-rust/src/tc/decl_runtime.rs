@@ -146,6 +146,11 @@ impl<'a, 'b> Types<'a, 'b> {
         }
     }
 
+    /// `OwnTypes::declared`.
+    fn declared_type(&self, type_index: u32) -> u32 {
+        self.annot.st.foreign.own.declared(type_index)
+    }
+
     /// O(1): the type index of a constructor, not expanded.
     fn constructor(&mut self, ty: Ty) -> Option<u32> {
         #[cfg(test)]
@@ -161,7 +166,7 @@ impl<'a, 'b> Types<'a, 'b> {
         if type_index < self.decls.first {
             return Declared::Predefined(type_index);
         }
-        let row = self.decls.row_of(type_index);
+        let row = self.decls.row_of(self.declared_type(type_index));
         if row.kind != NOT_LOCAL {
             return Declared::Own(row);
         }
@@ -211,7 +216,7 @@ impl<'a, 'b> Types<'a, 'b> {
             Declared::Predefined(_) => false,
             Declared::Own(_) => self
                 .decls
-                .representation(type_index)
+                .representation(self.declared_type(type_index))
                 .is_some_and(|row| row.unboxed),
             Declared::Foreign(segment, declaration) => {
                 let decl = segment.type_declarations[declaration as usize];
@@ -340,7 +345,7 @@ impl<'a, 'b> Types<'a, 'b> {
         if is_option_or_unit(names, |at| Some(members[at].types().len())) {
             return false;
         }
-        let Some(layout) = self.decls.layout(type_index) else {
+        let Some(layout) = self.decls.layout(self.declared_type(type_index)) else {
             return true;
         };
         for (at, case) in layout.constructors.iter().enumerate() {
@@ -426,7 +431,7 @@ impl RuntimeTypes for Types<'_, '_> {
         let type_index = self.constructor(ty)?;
         Some(match self.declared(type_index) {
             Declared::Predefined(at) => predefined_shape(at),
-            Declared::Own(_) => self.decls.shape(type_index).clone(),
+            Declared::Own(_) => self.decls.shape(self.declared_type(type_index)).clone(),
             Declared::Foreign(segment, declaration) => {
                 let details = segment.signature.type_details[declaration as usize];
                 segment.value_shape(details.shape)

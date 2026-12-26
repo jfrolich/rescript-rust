@@ -12013,7 +12013,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
-| `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `NamedVariant` | `type tag<'a> = [#b]`, which drops a parameter, in a module of this unit (and `type c<'a> = 'a constraint 'a = [#b]`, which `PolyVariantType` declines before it): outside it the variant is named `M.c`, inside it has no name (`Datarepr.set_row_name`, env.ml:1670). Another unit's static variant has its name from its translation. Owed too, without a decline: the name of any other static variant of a module of the unit, which only a printed type shows (`foreign::needs_a_name`) | R6d |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
@@ -14175,7 +14174,7 @@ argument of a recursive use, which OCaml compares expanded and today's
 checker does not (10.16); they have OCaml's verdict.
 
 **What declines** is in 10.5: `AbstractModule`, `FunctorApplication`,
-`ForeignConstraint`, `MissingType`, `ModulePath`, `AliasedLocalType`, and a
+`ForeignConstraint`, `MissingType`, `ModulePath`, and a
 manifest with an object, a polymorphic variant or a package under the name an
 annotation with one has. `Declined::TypePath` is gone.
 
@@ -14256,7 +14255,7 @@ from the previous unit.
 (F6), the text of the errors (F9). R6b and R6d: manifests with a polymorphic
 variant, an object or a package, the only ones the corpora have being
 polymorphic variants, 15 declarations; types through a module type or a
-functor. R6d: `AliasedLocalType`, and `MissingType` with the answers of F9.
+functor. R6d: `MissingType` with the answers of F9.
 
 ### 10.19 R5a-10 as built: whole units
 
@@ -14283,7 +14282,7 @@ call. The numbers follow 10.17's.
     | scan, in a declaration | `WarningAttribute`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
-    | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
+    | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `MissingType` | what a path names is known when it is looked up |
 
     One reason is found by both: `WarningAttribute`, a feature that can
     stand anywhere. `Constraint`, `TiedRecursion` and `ForeignConstraint` were
@@ -15325,7 +15324,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | built: `AnnotState::delayed`, forced last row first (`Annot::force`) |
 | used variables held across a generalization | 10.12, decision 14 | R5b-1: nothing to add, `Annot` copies a generic one |
 | `narrow`, `widen` | 10.10 | R5b-5 for a local module, R6d for a package |
-| a type inside a module of this unit | 10.12, 10.5 | R5b-5; through an alias `AliasedLocalType`, R6d |
+| a type inside a module of this unit | 10.12, 10.5 | R5b-5; through an alias R6d (10.28, 291) |
 | a type declared twice | 10.13 | built (10.19, decision 64); by structure, R5b-5 |
 | members of other units, by use | 10.14, 10.18 | built (decision 97) |
 | constructors in scope, warning 37, the attribute of an `option`-like variant | 10.15 | in scope and marked: built (decision 98); the warning itself is given at the end of the unit: R5b-5; the attribute: R9 |
@@ -15991,9 +15990,8 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     are asked for before the group too, when nothing of it is bound: `WalkState::named`, the marks of the variables of patterns, serves that too, a generation a group of two or more. `Worker::named` is gone. Exceptions share a namespace with constructors and are R5b-6's (130).
 113. **The path of `module N = M`** is looked up like any (`lookup_module`), so it uses and deprecates `M`; `N` is a `ModuleAlias` binder and
     nothing of `M` is read, but a missing unit or member is an error at the alias. Every module of the path is marked. `N` and `M` name the same
-    declarations: `let f = (a: N.t): M.t => a` is accepted; `t` is printed `N.t`. A type of THIS unit through an alias gets an
-    `expand::ALIAS` row under its `Instance` (10.28), as one of another unit has, when it has no manifest or its manifest names no type of the aliased module. Any other keeps
-    `AliasedLocalType` (R6d step 1 builds it). Corrected: that is every VALUE and every written type through an alias of a module of this unit, `N.x` with `x: int` too; constructors and labels through it too, since OCaml names their type by the alias (`f: M3.t` for `let f = M3.A`) and ours by the module. It was meant to cover only `module M = {type t; type u = t}`, `N.u`. An alias of an alias is followed by `Scopes::module_shape`.
+    declarations: `let f = (a: N.t): M.t => a` is accepted; `t` is printed `N.t`. A type of THIS unit through an alias has a
+    row of its own under its `Instance`, and so have the values, members and exceptions that name one (10.28, 291). An alias of an alias is followed by `Scopes::module_shape`.
     A type spelled through an alias is as young as the first alias of the path (`Path.binding_time`, compiler/ml/ctype.ml:562-569): `{module L = Dep; L.A}` has type `Dep.t`, and
     `let r = ref(None); module L = Dep; r := Some(L.A)` makes `r` a `ref<option<Dep.t>>`, but `let v = L.A` stays `L.t`. So its row gets a scope where a type declared at the place of the alias would (119, 120):
     `ForeignTypes::set_alias` keeps it by alias, the scope of its structure when nothing outside is weak yet, so `TypeTable::close_scopes` gives the types their level with the module's own when it is left weak.
@@ -16069,7 +16067,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     A module of a unit is asked for closed types only when it left a weak variable.
     Between the names and `check_nongen_schemes` comes the inclusion in the inferred signature: a value, in a module too, that shows the `t#row` of a fixed type of a structure around it is refused (`RowTypeInSignature`); one that names it through a module is not. `FixedRow::end` tells the two apart.
 123. **What declines and whose it is.** `Module` keeps a module expression that is no path and no structure (functor, application, constraint, `unpack`) and is R6d's; so are `ModuleType`, `RecursiveModule`,
-    `Include`, `AbstractModule`, `AliasedLocalType` as said in 113. Items of an interface: R6f. `Open` goes. `-no-alias-deps` (env.ml:1136) is used for the map of a namespace only, which is no source a checker gets.
+    `Include`, `AbstractModule`. Items of an interface: R6f. `Open` goes. `-no-alias-deps` (env.ml:1136) is used for the map of a namespace only, which is no source a checker gets.
 124. **What is told to others.** Publication (10.23): the module rows of a unit are written from the tables of its exported modules; until its writer has them, a unit with a module is
     checked and compared and not published. R5b-6: 126 and 129 meet the frames here. R5c: a row's `resolved` may be a member of a module of the unit; the import list follows `read_units`, where an alias that nobody reads through is `READ` too, as in OCaml.
 
@@ -17120,15 +17118,16 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - *Measured* (instructions a line, the same line without an alias taken off): a value through an alias costs 61 at a use, 68 before; at its FIRST use in the unit 438, 384 before.
       For the tuning pass of the core: where the 54 come from is not known. A guess: `given` and `found` each have a list of keys, emptied at the end of the unit, where one list was enough.
 291. **Two sources of nodes, one rule.** A type of a prototype of this unit is copied from the graph, one of another unit is translated from its segment by `ForeignTypes::fill`, which has the context already
-    (`named_in`). Both ask `type_of` which row a name gets. `Spelling` became `Instance` with `How::Same`, and `spelled` and its key went to `instance.rs` (part 1, for aliases of another unit). Part 2 does it for this unit, and
-    `AliasedLocalType` then goes: `N.pair` for `module M = {type t; type pair = (t, t)}` is `(N.t, N.t)`.
-    *A type of this unit under an instance*, as part 2 builds it. Keys are (instance, type index); an instance has one signature, so they do not meet those of another unit's declarations.
+    (`named_in`). Both ask `type_of` which row a name gets. `Spelling` became `Instance` with `How::Same`, and `spelled` and its key went to `instance.rs` (part 1, for aliases of another unit). Part 2 does it for this unit: `N.pair` for `module M = {type t; type pair = (t, t)}` is `(N.t, N.t)`.
+    *A type of this unit under an instance* (`src/tc/aliased.rs`). Keys are (instance, type index); an instance has one signature, so they do not meet those of another unit's declarations.
     - *Which types move.* `Decls::owner` says by type index in which table a type is declared, and a table knows its module's binder and the table that one is in. The path of a type or module named in an item of `M` moves to `N` from the first component on that is declared
       directly in `M`: `t` to `N.t`, `I.t` to `N.I.t`, and `K.t` for an alias `K` inside `M` to `N.K.t`. A path with no such component stays: what an item of `M.I` says of `M.o` is still `M.o` below `N.I`. The same rule as `named_in`'s route.
     - *A row* is `ALIAS` for a type without a manifest, or with a private one, and an abbreviation with its own manifest else (`keeps_its_manifest`). Constrained parameters are its own too, moved like a manifest.
       Its place is a list of its own, {type index, declared type index, instance}: `ForeignTypes::rows` is read by unit.
     - *A value* gets a scheme of its own when its type names something that moves; else it is the declared one. A variable that is not generic is shared. The pass is one step a node.
     - *Members* belong to the instance's type (`N.A` is an `N.t`), their types moved. The use is counted on the declared one: a type used through `N` only is a used type of `M` (34, 37, 69).
+    - *What it was declared as* (its layout, its runtime names, its binders) is asked of the declared type: `OwnTypes::declared`. An exception with arguments has a row in each instance.
+    - *Today's checker differs from OCaml* in the third rule: it renames `M.o` in an item of `M.I` to `N.o`. The new one follows OCaml. Owed: warning 4 of such a type declines, as that of a type of another unit does.
 292. **What a type is in an instance.** `module` is the path the types have (293).
 
     | `How` | Made by | a type without a manifest, a record, a variant | an abbreviation |

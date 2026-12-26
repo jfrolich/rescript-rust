@@ -1936,7 +1936,7 @@ fn first_stated(group: &[TypeDeclaration]) -> Option<u32> {
 /// O(1), no allocation beyond the pool: a generic node of the tuple whose
 /// components are the list slots from `b` to the end of the pool: the root
 /// a manifest's template is captured from.
-fn tuple_from(g: &mut Graph, b: u32) -> Ty {
+pub(super) fn tuple_from(g: &mut Graph, b: u32) -> Ty {
     let arity = g.lists.len() as u32 - b;
     g.push(Node {
         head: TUPLE | arity << 8,

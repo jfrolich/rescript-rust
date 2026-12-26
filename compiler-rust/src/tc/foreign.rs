@@ -33,6 +33,7 @@
 //! written.
 
 use super::Declined;
+use super::aliased::OwnTypes;
 use super::decl::{
     MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
     MEMBER_WARNS, MemberRow, capture_manifest, own_type, shape_of_params,
@@ -56,11 +57,13 @@ use super::unify::Checker;
 use crate::fast_hash::AHashMap;
 use bases::Bases;
 
-/// `module N = M` of this unit: 8 bytes.
+/// `module N = M` of this unit: 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 struct Alias {
     binder: u32,
+    /// The structure it is declared in, of `OwnTypes`.
+    structure: u32,
     /// `TypeInfo::scope` of the types spelled through it: of `N.t` OCaml asks when `N`
     /// was made (`Path.binding_time`, compiler/ml/ctype.ml:562-569), and one that would
     /// leave is expanded to what `M` calls it.
@@ -305,6 +308,8 @@ pub struct ForeignTypes {
     pub instances: Instances,
     /// The aliases of modules this unit declares, by binder.
     aliases: Vec<Alias>,
+    /// The types of this unit named through one, and where each is declared.
+    pub own: OwnTypes,
     /// The exceptions of other units this unit names, in the order met, and by
     /// exception its row in `Decls::members`. A hash map for the reason of
     /// `instances`; asked once an exception written. (R5b-6)
@@ -333,11 +338,13 @@ impl ForeignTypes {
             params,
             instances,
             aliases,
+            own,
             exceptions,
             exception_rows,
             walk: _,
         } = self;
         aliases.clear();
+        own.reset();
         for exception in exceptions.drain(..) {
             #[cfg(test)]
             super::steps::tick();
@@ -480,10 +487,15 @@ impl ForeignTypes {
         instance
     }
 
-    /// `binder` is an alias of a module, younger than every other one. O(1).
-    pub fn set_alias(&mut self, binder: u32, scope: Scope) {
+    /// `binder` is an alias of a module, declared in `structure`, younger than every other
+    /// one. O(1).
+    pub fn set_alias(&mut self, binder: u32, scope: Scope, structure: u32) {
         debug_assert!(self.aliases.last().is_none_or(|last| last.binder < binder));
-        self.aliases.push(Alias { binder, scope });
+        self.aliases.push(Alias {
+            binder,
+            structure,
+            scope,
+        });
     }
 
     /// The scope of a type read from `instance`: that of the alias its path starts with, none
@@ -501,16 +513,24 @@ impl ForeignTypes {
         if first.unit != NONE {
             return Scope::NONE;
         }
-        let at = self
-            .aliases
-            .partition_point(|alias| alias.binder < first.item);
-        debug_assert_eq!(self.aliases[at].binder, first.item);
-        self.aliases[at].scope
+        self.alias(first.item).scope
+    }
+
+    /// The alias `binder` of this unit. One binary search.
+    fn alias(&self, binder: u32) -> Alias {
+        let at = self.aliases.partition_point(|alias| alias.binder < binder);
+        debug_assert_eq!(self.aliases[at].binder, binder);
+        self.aliases[at]
+    }
+
+    /// The structure the alias `binder` is declared in. One binary search.
+    pub(super) fn structure_of_alias(&self, binder: u32) -> u32 {
+        self.alias(binder).structure
     }
 
     /// Give the new type `type_index`, read from `instance`, its scope.
     /// [`ForeignTypes::scope_of`], and nothing in a unit without an alias.
-    fn set_scope(&self, c: &mut Checker, type_index: u32, instance: u32) {
+    pub(super) fn set_scope(&self, c: &mut Checker, type_index: u32, instance: u32) {
         if instance != NONE && !self.aliases.is_empty() {
             c.types.rows[type_index as usize].scope = self.scope_of(instance);
         }
@@ -589,7 +609,7 @@ impl ForeignTypes {
     /// The manifests of the rows from `at` on, and of the rows those name: the
     /// closure of [`ForeignTypes::enter`], which states the cost. `first_row`
     /// is the length of `TypeTable::rows` before the first of them.
-    fn close(
+    pub(super) fn close(
         &mut self,
         c: &mut Checker,
         declared: &mut DeclaredParams,
@@ -851,7 +871,12 @@ impl ForeignTypes {
     ///
     /// Cost: 1 step a new row, at most two of them (a spelling and its
     /// declaration), and 1 a parameter; for an instance [`ForeignTypes::set_scope`].
-    fn row(&mut self, c: &mut Checker, scopes: &mut Scopes, named: Named) -> Result<u32, Declined> {
+    pub(super) fn row(
+        &mut self,
+        c: &mut Checker,
+        scopes: &mut Scopes,
+        named: Named,
+    ) -> Result<u32, Declined> {
         let known = self.known(named);
         if known != NONE {
             return Ok(known);
@@ -1373,7 +1398,7 @@ fn has_reason(segment: &Segment, attributes: super::segment::Range) -> bool {
 
 /// `body`, the manifest of a type or `NONE`, when it is a static variant: what
 /// `Datarepr.set_row_name` names (compiler/ml/datarepr.ml:299-309). 1 step a tag.
-fn static_variant(c: &mut Checker, body: Ty) -> Option<Ty> {
+pub(super) fn static_variant(c: &mut Checker, body: Ty) -> Option<Ty> {
     if body.0 == NONE {
         return None;
     }
@@ -1418,7 +1443,7 @@ pub(super) fn needs_a_name(c: &mut Checker, type_index: u32, params: &[Ty], body
 /// (compiler/ml/env.ml:1670): `variant`, a static one just translated, is named
 /// `type_index<params>`. When it is one of `params` it is below itself. 1 step a
 /// parameter; the slots of the node are copied, as the arguments stand after them.
-fn name_variant(c: &mut Checker, variant: Ty, type_index: u32, params: &[Ty]) {
+pub(super) fn name_variant(c: &mut Checker, variant: Ty, type_index: u32, params: &[Ty]) {
     let node = c.g.nodes[variant.0 as usize];
     let ExtraDescriptor::Variant(at) = c.extras.descriptors[node.a as usize] else {
         unreachable!("a variant");
@@ -1518,7 +1543,7 @@ fn declaration_row(c: &mut Checker, segment: &Segment, decl: TypeDecl) -> u32 {
 /// manifest is that type index. OCaml finds the declaration through the alias
 /// (`Env.find_type`), so what is asked of a type without expanding it, its
 /// kind, arity, variance and immediacy, is the declaration's. 1 step.
-fn alias_row(c: &mut Checker, target: u32) -> u32 {
+pub(super) fn alias_row(c: &mut Checker, target: u32) -> u32 {
     #[cfg(test)]
     super::steps::tick();
     let of = c.types.rows[target as usize];
@@ -1534,7 +1559,7 @@ fn alias_row(c: &mut Checker, target: u32) -> u32 {
 
 /// O(1) amortized: a row of `expand::TypeTable` with its variance; its type
 /// index. The declarations of the unit in between have no variance yet.
-fn push_row(c: &mut Checker, info: TypeInfo, occurs: u32, injective: u32) -> u32 {
+pub(super) fn push_row(c: &mut Checker, info: TypeInfo, occurs: u32, injective: u32) -> u32 {
     let type_index = c.types.rows.len();
     c.types.rows.push(info);
     c.types.variances.resize(type_index, NONE);
@@ -1593,7 +1618,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<ForeignType>(), 16);
-        assert_eq!(std::mem::size_of::<Alias>(), 8);
+        assert_eq!(std::mem::size_of::<Alias>(), 12);
         assert_eq!(std::mem::size_of::<Origin>(), 8);
         assert_eq!(std::mem::size_of::<Named>(), 16);
         assert_eq!(std::mem::size_of::<Pattern>(), 16);

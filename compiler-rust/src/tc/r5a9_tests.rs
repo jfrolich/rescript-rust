@@ -117,6 +117,12 @@ const MODULES: &[&str] = &[
     // A `let module` leaves nothing, before and after items of its unit and of a module.
     "module M = {let x = {module L = {type t = T\nlet y = 1\nexception E}\nL.y}\nlet z = \"a\"}\nlet w = {module K = {let v = 1}\nK.v}\nexception E",
     "%%private(let x = 1)\nmodule M = {%%private(let y = 1)\nlet z = (x, y)}\nlet v = M.z",
+    // What an alias renames.
+    "module M2 = {type t = A | B(int)\ntype r = {a: int}}\nmodule M3 = M2\nmodule M4 = M3\nlet a = M3.A\nlet b = x => switch x {| M3.A => 1 | _ => 2}\nlet c = x => x.M3.a\nlet d = M4.A\nmodule N = {module L = M2}\nlet e = N.L.A",
+    "module Q = {module R = {type t = A}}\nmodule S = Q\nlet a = S.R.A\nopen S\nlet b = R.A",
+    "module M = {type t<'a> = L('a)\ntype u = t<int>\ntype h = [#a | #b]\ntype o = {\"k\": u}\nlet mk = x => L(x)}\nmodule N = M\ntype v = (N.u, N.h, N.o)\nlet f = N.mk\nlet g = (x: N.o) => x\nlet h: N.h = #a",
+    "module M = {type t = private [> #a]\nlet f = (x: t) => x}\nmodule N = M\nlet g = N.f\ntype u = N.t",
+    "module M = {type t = T\nexception E(t)}\nmodule N = M\nlet f = x => switch x {| N.E(y) => y | _ => N.T}",
 ];
 
 #[test]

@@ -82,10 +82,6 @@ pub enum Declined {
     AbstractModule,
     /// A path of a type applies a functor. (R6d)
     FunctorApplication,
-    /// A type of this unit is named through an alias of a module of this
-    /// unit: its spelling needs the manifest of a declaration that is still a
-    /// graph here. (R6d, which builds the modules of a unit)
-    AliasedLocalType,
     /// `type c<'a> = 'a constraint 'a = [#b]` or `type tag<'a> = [#b]` in a module of
     /// this unit (`foreign::needs_a_name`): outside the module its variant is named
     /// `M.c`, inside it has no name. (R6d)
@@ -147,6 +143,7 @@ mod tests {
     }
 }
 
+mod aliased;
 pub mod graph;
 pub mod level;
 pub mod template;
