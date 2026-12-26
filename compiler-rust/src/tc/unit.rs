@@ -387,9 +387,6 @@ fn unbuilt_constructor(
         }
         ConstructorArguments::Pcstr_tuple(_) => {}
     }
-    if constructor.pcd_res.is_some() {
-        return Err(Declined::GadtConstructor);
-    }
     Ok(())
 }
 
