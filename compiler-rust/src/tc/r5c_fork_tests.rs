@@ -28,6 +28,7 @@ use crate::driver::{
 };
 use crate::js_ir::ModuleFormat;
 use crate::parser::ast::{ExpressionDesc, StructureItemDesc};
+use crate::parser::code_frame::without_styles;
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
 use crate::types::thread_store::stores_made;
@@ -244,7 +245,15 @@ fn both(
         old.fingerprint = *followed;
         road = Road::Unlinked;
     }
-    let (old, new) = (old.map(|old| old.0), new.map(|new| new.0));
+    let (mut old, mut new) = (old.map(|old| old.0), new.map(|new| new.0));
+    // Whether a message has styles is a setting of the process (`COLOR_SETUP`), which a
+    // test beside this one can change between the two.
+    if let (Err(old), Err(new)) = (&mut old, &mut new)
+        && old.contains('\x1b') != new.contains('\x1b')
+    {
+        *old = without_styles(old);
+        *new = without_styles(new);
+    }
     if old != new {
         return Err(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}"));
     }
@@ -1054,20 +1063,27 @@ fn declarations(
     text: &str,
 ) -> String {
     use crate::gentype::main::type_declarations_of_module;
-    compile_for_gentype(registry, road, opens, text);
+    compile_for_gentype(registry, GENTYPED, road, opens, text);
     let kept = type_declarations_of_module(GENTYPED);
     assert_eq!(kept.len(), 1, "{text}");
     format!("{:#?}", kept[0].1.decode())
 }
 
-/// The unit [`compile_for_gentype`] compiles.
+/// The unit [`declarations`] compiles. GenType keeps the declarations by unit for the whole
+/// process, so no test beside it may compile one of this name.
 const GENTYPED: &str = "GentypeOfTheFork";
 
 /// Compiles a unit GenType is to know the declarations of.
-fn compile_for_gentype(registry: &ModuleRegistry, road: CheckerChoice, opens: &[&str], text: &str) {
+fn compile_for_gentype(
+    registry: &ModuleRegistry,
+    unit: &str,
+    road: CheckerChoice,
+    opens: &[&str],
+    text: &str,
+) {
     // A directory that is not there: nothing is written.
     let root = std::env::temp_dir().join("gentype-of-the-fork");
-    let file = root.join("src/GentypeOfTheFork.res");
+    let file = root.join(format!("src/{unit}.res"));
     let file = file.to_str().expect("a name");
     let mut options = options(road, opens, "-a");
     let root = root.to_str().expect("a name").to_string();
@@ -1078,7 +1094,7 @@ fn compile_for_gentype(registry: &ModuleRegistry, road: CheckerChoice, opens: &[
     ];
     let config = crate::gentype::config::build_config_from_cli_args(None, &flags);
     options.gentype_config = Some(Arc::new(config));
-    let done = compile_source_in_process(text, file, GENTYPED, &options, registry, false, None);
+    let done = compile_source_in_process(text, file, unit, &options, registry, false, None);
     done.unwrap_or_else(|error| panic!("{text}: {error}"));
 }
 
@@ -1194,7 +1210,13 @@ fn written_types_are_linear() {
         [format!("type t = ({wide})"), format!("type t = {deep}")].map(|text| {
             steps::scope(|| {
                 let _ = compiled();
-                compile_for_gentype(&library.registry, CheckerChoice::New, &[], &text);
+                compile_for_gentype(
+                    &library.registry,
+                    "GentypeSteps",
+                    CheckerChoice::New,
+                    &[],
+                    &text,
+                );
                 assert!(compiled());
             })
         })

@@ -204,6 +204,11 @@ pub fn apply_message_styles(message: &str) -> std::borrow::Cow<'_, str> {
     if message_styles_enabled() || !message.contains('\x1b') {
         return std::borrow::Cow::Borrowed(message);
     }
+    std::borrow::Cow::Owned(without_styles(message))
+}
+
+/// A message without its SGR escape sequences.
+pub(crate) fn without_styles(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut chars = message.chars().peekable();
     while let Some(c) = chars.next() {
@@ -218,7 +223,7 @@ pub fn apply_message_styles(message: &str) -> std::borrow::Cow<'_, str> {
             out.push(c);
         }
     }
-    std::borrow::Cow::Owned(out)
+    out
 }
 
 /// Parse a `-color` argument (`auto`, `always` or `never`).
