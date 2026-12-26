@@ -13,7 +13,8 @@ pub(crate) mod steps;
 pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, a default, a sequence. (R5b-1)
+    /// An expression that stands alone, a default, an annotation in an expression.
+    /// (R5b-1)
     Expression,
     /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
     RecordRest,
@@ -26,18 +27,6 @@ pub enum Declined {
     SharedNode,
     /// JSX, and a component. (R5b-3)
     Jsx,
-    /// A template, plain or tagged. (R5b-6)
-    Template,
-    /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
-    Dict,
-    /// `async` and `await`. (R5b-6)
-    Async,
-    /// `while`, `for`, `break`, `continue`. (R5b-6)
-    Loop,
-    /// `%raw`, `%ffi`, `%todo`, a regular expression. (R5b-6)
-    Raw,
-    /// `try`, `assert`, an exception pattern. (R5b-6)
-    Try,
     /// `(e :> t)`. (R6b)
     Coercion,
     /// `(type t) => ..`. (R6c)
@@ -53,8 +42,6 @@ pub enum Declined {
     /// `open`. (R5b)
     /// `include`. (R6d)
     Include,
-    /// `exception`. (R6e)
-    Exception,
     /// `%%ext` that no ppx took: today's checker refuses it. (R8c)
     ExtensionItem,
     /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
@@ -244,6 +231,9 @@ mod unit_tests;
 mod walk_oracle;
 #[cfg(test)]
 mod walk_tests;
+// Loops, statements, templates and the other small constructs. (R5b-6)
+#[cfg(test)]
+mod small_tests;
 // The same for constructors, records, patterns and `switch`. (R5b-2)
 #[cfg(test)]
 mod member_oracle;

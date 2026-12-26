@@ -65,6 +65,11 @@ pub(crate) enum Missing {
     Module,
     /// `open M`, as an item.
     Open,
+    /// An exception: the item, and what no function here sees, `Rows::unbridged`. That is
+    /// a `switch` with a case `exception _` or `exception e`, whose pattern has no mark, so
+    /// that it would be a case of the value, and an exception that is built, `Not_found`
+    /// or `Failure("")`, which is a constructor by its syntax. (R5b-6)
+    Exception,
     /// The walk declined the item.
     Item,
 }
@@ -252,6 +257,7 @@ pub(super) fn item(item: Item<'_>) -> Result<ItemForm<'_>, Missing> {
         Item::Nothing => return Ok(ItemForm::Nothing),
         Item::Module(_) => Missing::Module,
         Item::Open(_) => Missing::Open,
+        Item::Exception(_) => Missing::Exception,
         Item::Declined(_) => Missing::Item,
     })
 }

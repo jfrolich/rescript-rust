@@ -219,11 +219,9 @@ struct LiteralEmission {
     value: LiteralValue,
 }
 
-/// Metadata-only import: no grouping, planning or simplification runs here.
-/// Cost: O(H + K + B log U + A log I + E) amortized: scans H switch headers and K case/fact
-/// entries, interns B spelling bytes among U texts and A ancestry entries among I instances,
-/// then creates E literal-emission rows. Reserves known unit domains; performs no dispatch
-/// planning.
+/// The storage of a unit, with its switches imported. Reserves the domains that
+/// are known from them; performs no dispatch planning. Cost: O(H + K) for H
+/// switch headers and K case/fact entries, and that of [`import_switches`].
 pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u32>) {
     let mut storage = Storage::default();
     let mut graph = dispatch::Plan::default();
@@ -264,12 +262,25 @@ pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u
         } else { None }
     });
     graph.metadata.reserve_literals(fact_literals.chain(arm_literals));
-    for i in 0..arena.pools.switches.len() {
+    import_switches(arena, &mut storage, &mut graph);
+    (storage, graph)
+}
+
+/// Metadata-only import: no grouping, planning or simplification runs here. A
+/// row for each switch header `storage` has none for. Called for the unit, and
+/// again after the body of another module's function was imported into it.
+/// Cost: O(H + K + B log U + A log I + E) amortized: scans H new switch headers and K case/fact
+/// entries, interns B spelling bytes among U texts and A ancestry entries among I instances,
+/// then creates E literal-emission rows.
+pub(super) fn import_switches<S, E>(arena: &mut Bir, storage: &mut Storage<S, E>, graph: &mut dispatch::Plan<u32>) {
+    let mut kinds = 0;
+    for i in storage.imported.len()..arena.pools.switches.len() {
         let h = arena.switch(crate::bir::SwitchId(i as u32));
         let SwitchDispatch::Variant(facts) = h.dispatch else {
             storage.imported.push(None);
             continue;
         };
+        kinds += facts.block_types.len();
         let facts = storage.facts.import(&mut graph.metadata, facts);
         let literal_start = storage.imported_literals.values.len();
         let payload_start = storage.imported_payloads.values.len();
@@ -298,8 +309,9 @@ pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u
     }
     // Reserve inherited output text storage from the imported spellings and
     // typeof kinds before interning emission keys. No per-literal table growth.
-    let (mut strings, mut bytes) = (kind_count, 8 * kind_count);
-    for i in 0..graph.metadata.literal_count() {
+    let new_literals = storage.literals.len()..graph.metadata.literal_count();
+    let (mut strings, mut bytes) = (kinds, 8 * kinds);
+    for i in new_literals.clone() {
         use dispatch::Literal as L;
         match graph.metadata.literal(dispatch::LiteralId(i as u32)) {
             L::String(s) | L::Float(s) => {
@@ -313,13 +325,13 @@ pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u
             L::Int(_) | L::Bool(_) | L::Null | L::Undefined => {}
         }
     }
-    arena.pools.strings.reserve_exact(strings);
-    arena.pools.text.reserve_exact(bytes);
+    arena.pools.strings.reserve(strings);
+    arena.pools.text.reserve(bytes);
     arena.pools.text_index.reserve(strings, |&(hash, _)| hash);
     // The completed immutable metadata pool gives the exact emission-row count.
-    storage.literals.reserve_exact(graph.metadata.literal_count());
+    storage.literals.reserve(new_literals.len());
     let mut bigint_spelling = String::new();
-    for i in 0..graph.metadata.literal_count() {
+    for i in new_literals {
         use dispatch::Literal as L;
         let (key, value) = match graph.metadata.literal(dispatch::LiteralId(i as u32)) {
             L::String(s) => {
@@ -364,7 +376,6 @@ pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u
         };
         storage.literals.push(LiteralEmission { key, value });
     }
-    (storage, graph)
 }
 
 pub(super) struct Plan<S, E> {
@@ -384,6 +395,17 @@ pub(super) struct Plan<S, E> {
 }
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
+    /// The switch headers that have a row in both tables of imported switches,
+    /// how many of the rows are of a variant, and the literals of the variants
+    /// without tags.
+    #[cfg(test)]
+    pub(super) fn switch_rows(&self) -> (usize, usize, usize) {
+        let storage = &self.untagged_storage;
+        let rows = self.named_metadata.rows();
+        assert_eq!(rows, storage.imported.len());
+        (rows, storage.imported.iter().flatten().count(), storage.literals.len())
+    }
+
     /// V: compile_untagged_switch. O(planner work + its emitted plan + new
     /// fingerprint nodes). Stable source groups provide dense equality aliases;
     /// planner comparisons read those aliases without borrowing mutable state.

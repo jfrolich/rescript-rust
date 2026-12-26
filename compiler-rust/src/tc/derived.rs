@@ -10,6 +10,7 @@ use super::Stop;
 use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_RESULT, predefined_index, variable};
 use super::expand::ExpandMode;
 use super::graph::{ARROW, CONSTR, Graph, NONE, Node, Param, TUPLE, Ty};
+use super::members::Chosen;
 use super::pattern::{constructor, literal};
 use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, POSITIVE, Resolved, ResolvedKind};
 use super::unify::Clash;
@@ -566,12 +567,11 @@ impl<'a> Walker<'a> {
             // The plan has every label of the declaration before the item, in order,
             // and one variable for their record.
             LabelUse::Construct => {
-                let (owner, position) =
-                    self.first_member(name, Namespace::Label, arena.none_loc())?;
-                if self.members_of(owner).private {
+                let chosen = self.first_member(name, Namespace::Label, arena.none_loc())?;
+                if self.members_of(chosen.owner).private {
                     return Err(Stop::General);
                 }
-                self.member(owner, position)?
+                self.member(chosen.owner, chosen.position)?
             }
         };
         let (own, result) = self.plain_label(member);
@@ -592,7 +592,7 @@ impl<'a> Walker<'a> {
         name: LidentIdx,
         namespace: Namespace,
         loc: LocIdx,
-    ) -> Result<(u32, u32), Stop> {
+    ) -> Result<Chosen, Stop> {
         let Longident::Lident(text) = self.annot.arena.get_longident(name) else {
             return Err(Stop::General);
         };
@@ -607,7 +607,7 @@ impl<'a> Walker<'a> {
             }
         }
         self.annot.st.modules.clear();
-        self.first(key, None, loc.0)
+        self.first(key, None, loc.0, false)
     }
 
     /// A constructor with `arity` arguments, whose types and result are on
@@ -626,17 +626,16 @@ impl<'a> Walker<'a> {
             // The skeletons of a declaration's constructors share their result, so
             // one of another type fails below.
             Owner::Option | Owner::Result | Owner::Declared => {
-                let (owner, position) =
-                    self.first_member(lid.txt, Namespace::Constructor, lid.loc)?;
+                let chosen = self.first_member(lid.txt, Namespace::Constructor, lid.loc)?;
                 let stated = match of {
                     Owner::Option => OPTION,
                     Owner::Result => RESULT,
-                    Owner::Declared | Owner::Type => owner,
+                    Owner::Declared | Owner::Type => chosen.owner,
                 };
-                if owner != stated {
+                if chosen.owner != stated {
                     return Err(Stop::General);
                 }
-                self.used_constructor(owner, position, usage, lid.loc.0)?
+                self.used_constructor(chosen, usage, lid.loc.0)?
             }
             Owner::Type => self.constructor(lid, result, usage, lid.loc.0)?,
         };

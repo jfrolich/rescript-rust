@@ -165,11 +165,8 @@ impl<'a> Walker<'a> {
         ]);
         match spread {
             Some(source) => {
-                let walk = Walk {
-                    flags: walk.flags & (RECORD_ALLOWED | RECORD_REQUIRED),
-                    ..walk.infer()
-                };
-                Ok(self.child(source, walk))
+                let record = walk.flags & (RECORD_ALLOWED | RECORD_REQUIRED);
+                Ok(self.child(source, walk.infer().with(record)))
             }
             None => self.choose_labels(node, true),
         }
@@ -665,7 +662,11 @@ impl<'a> Walker<'a> {
             super::super::steps::tick();
             let member = self.member(owner, position)?;
             let (argument, record) = self.plain_label(member);
-            self.unify_exp(source, from, record)?;
+            if self.annot.c.unify(from, record).is_err() {
+                // `exp.exp_loc` (3156): not that of an annotation around it.
+                let loc = self.typed_location(source);
+                return Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE));
+            }
             let written = self.w.values.get(slot).copied().unwrap_or(NONE);
             if written != NONE && self.label_position(written) == position {
                 slot += 2;
@@ -693,11 +694,7 @@ impl<'a> Walker<'a> {
         walk: Walk,
     ) -> Flow {
         self.push_frame(node, kind, walk);
-        let walk = Walk {
-            flags: RECORD_ALLOWED,
-            ..walk.infer()
-        };
-        self.child(record, walk)
+        self.child(record, walk.infer().with(RECORD_ALLOWED))
     }
 
     /// `type_label_access` (4246-4274) after the record. [`Walker::label`].
