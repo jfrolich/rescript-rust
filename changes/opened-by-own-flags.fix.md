@@ -1,1 +1,1 @@
-- Fix a build that could stop with "The module or file X can't be found", or leave a file unchecked after a change of `X`, when the file names `X` only in the `-open` of its own `@@config`.
+- Fix a build that could stop with "The module or file X can't be found", or leave a file unchecked after a change of `X`, when the file names `X` only in the `-open` of its own `@@config`. A module opened this way now counts as a dependency, so a file that opens one that uses it back is always reported as a circular dependency; before, such a project could build by luck.
