@@ -712,6 +712,8 @@ tests/tests ModuleType tests/tests/src/modtype_abbreviation_constraint_target.re
 tests/tests ModuleType tests/tests/src/modtype_abbreviation_submodule.res
 tests/tests ModuleType tests/tests/src/modtype_abbreviation_submodule_interface.res
 tests/tests ModuleType tests/tests/src/modtype_abbreviation_submodule_interface.resi
+tests/tests ModuleType tests/tests/src/modtype_name_bound_again.res
+tests/tests Module tests/tests/src/modtype_name_bound_again_test.res
 tests/tests ModuleType tests/tests/src/module_alias_test.res
 tests/tests Compiled tests/tests/src/module_as_class_ffi.res
 tests/tests Checked tests/tests/src/module_as_function.res

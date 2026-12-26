@@ -25,8 +25,8 @@ tests/tests Include 40
 tests/tests InlineRecord 16
 tests/tests Interface 32
 tests/tests Loop 12
-tests/tests Module 81
-tests/tests ModuleType 87
+tests/tests Module 82
+tests/tests ModuleType 88
 tests/tests Newtype 2
 tests/tests ObjectType 1
 tests/tests PolyType 1
