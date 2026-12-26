@@ -16,9 +16,6 @@ pub enum Declined {
     /// An expression that stands alone, a default, an annotation in an expression.
     /// (R5b-1)
     Expression,
-    /// Warning 112, a field both matched with `?` and in the rest of its record:
-    /// OCaml gives it again in a counterexample. (Decision 345, the second commit)
-    RestOverlap,
     /// The value of a polymorphic field that would be typed again too often
     /// (`walk::record::Repeats`).
     RepeatedField,
@@ -241,6 +238,8 @@ mod small_tests;
 mod member_oracle;
 #[cfg(test)]
 mod member_tests;
+#[cfg(test)]
+mod rest_match_tests;
 #[cfg(test)]
 mod rest_tests;
 #[cfg(test)]

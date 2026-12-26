@@ -57,7 +57,6 @@ GENERAL = "General"
 REASONS = [
     "Arity",
     "Expression",
-    "RestOverlap",
     "RepeatedField",
     "SharedNode",
     "Jsx",

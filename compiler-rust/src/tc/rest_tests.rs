@@ -5,7 +5,6 @@ use super::decl_oracle::{Library, Rng};
 use super::member_tests::{Answer, Both, every_warning, join, linear, parse, walk_warnings};
 use super::steps;
 use super::walk_oracle::WAYS;
-use super::{Declined, Stop};
 
 const TYPES: &str = "type t = {b: int, c: int}
 type n = {c: int}
@@ -258,8 +257,7 @@ type u<'a, 'b> = {a: option<'a>, c: 'b}";
     }
 }
 
-/// Warning 112 at the whole rest, with the fields in the order of the rest, after which
-/// the unit declines (decision 345); none of 9.
+/// Warning 112 at the whole rest, with the fields in the order of the rest; none of 9.
 #[test]
 fn warnings_are_ocamls() {
     let mut side = Library::new(&[]).worker();
@@ -277,9 +275,7 @@ fn warnings_are_ocamls() {
         let (arena, structure) = parse(&text).expect("a program");
         let worker = &mut side.worker;
         let result = worker.walk(&every_warning(&arena, &structure), &mut side.units);
-        let declines = Err(Stop::Declined(Declined::RestOverlap));
-        let ends = if names.is_empty() { Ok(()) } else { declines };
-        assert_eq!(result, ends, "{text}");
+        assert_eq!(result, Ok(()), "{text}");
         assert_eq!(
             walk_warnings(&arena, &worker.scopes.warnings),
             expected,
@@ -554,7 +550,7 @@ fn agree(
 ) {
     let count: u64 = std::env::var("TC_COUNT").map_or(count, |count| count.parse().unwrap());
     let from: u64 = std::env::var("TC_FROM").map_or(0, |seed| seed.parse().unwrap());
-    let (mut accepted, mut declined, mut differ) = (0, 0, 0);
+    let (mut accepted, mut differ) = (0, 0);
     let mut refused = std::collections::BTreeMap::new();
     for seed in from..from + count {
         let (texts, (today, other)) = of(seed);
@@ -564,11 +560,6 @@ fn agree(
             }
             let answer = place_of(&today, "a unit");
             std::fs::write(format!("{directory}/{name}{seed:05}.txt"), answer).unwrap();
-        }
-        // Warning 112 (decision 345).
-        if matches!(&other, Some(Answer::Declined(reason)) if reason == "RestOverlap") {
-            declined += 1;
-            continue;
         }
         if let Some(new) = other {
             differ += 1;
@@ -582,11 +573,8 @@ fn agree(
             other => panic!("seed {seed}: {other:?}\n{}", texts.join("\n")),
         }
     }
-    println!(
-        "{name}: {accepted} of {count} accepted, {declined} declined, {differ} differ, refused {refused:?}"
-    );
+    println!("{name}: {accepted} of {count} accepted, {differ} differ, refused {refused:?}");
     assert_eq!(differ, 0);
-    assert!(declined * 10 < count, "{declined}");
     assert!(
         accepted * 5 > count && accepted * 10 < count * 9,
         "{accepted}"
@@ -616,17 +604,20 @@ fn a_rest_is_linear() {
     linear("n fields and a rest of another unit", types, there, 75);
 }
 
-/// The steps of a record pattern without a rest, to which `rest.rs` adds none. A field
-/// costs its `_` and a search by name.
+/// The steps of a record pattern without a rest above those of `_`, to which `rest.rs`
+/// adds none. A field costs its `_` and a search by name.
 #[test]
 fn a_record_without_a_rest_costs_nothing_more() {
     let mut side = Library::new(&[]).worker();
     let mut steps_of = |fields: usize| {
         let names = ["a", "b", "c", "d", "e", "f"];
         let labels = names.map(|name| format!("{name}: int")).join(", ");
-        let written = names[..fields].iter().map(|name| format!("{name}: _"));
-        let written = written.collect::<Vec<_>>().join(", ");
-        let text = format!("type t = {{{labels}}}\nlet f = ({{{written}, _}}: t) => 1");
+        let written = names[..fields].iter().map(|name| format!("{name}: _, "));
+        let pattern = match fields {
+            0 => "_".to_string(),
+            _ => format!("{{{}_}}", written.collect::<String>()),
+        };
+        let text = format!("type t = {{{labels}}}\nlet f = ({pattern}: t) => 1");
         let (arena, structure) = parse(&text).expect("a program");
         let unit = super::decl_oracle::unit_of(&arena, &structure);
         let mut result = Ok(());
@@ -635,7 +626,8 @@ fn a_record_without_a_rest_costs_nothing_more() {
         side.worker.reset();
         steps
     };
-    let steps = [1, 2, 3, 4, 5].map(&mut steps_of);
+    let any = steps_of(0);
+    let steps = [1, 2, 3, 4, 5].map(|fields| steps_of(fields) - any);
     println!("{steps:?} steps with 1 to 5 fields");
-    assert_eq!(steps, [214, 241, 269, 298, 328]);
+    assert_eq!(steps, [53, 80, 108, 137, 167]);
 }

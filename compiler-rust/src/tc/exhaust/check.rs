@@ -844,10 +844,11 @@ impl Exhaust {
                 }
                 Kind::Record if node.flags & DICT != 0 => pat.kind = PatKind::Dict,
                 Kind::Record => {
-                    (pat.kind, pat.flags) = (
-                        PatKind::Record,
-                        source.expect("a record of the match").flags & REST,
-                    )
+                    let source = source.expect("a record of the match");
+                    pat.kind = PatKind::Record;
+                    if source.flags & REST != 0 && self.keeps_rest(host, node, source) {
+                        pat.flags = REST;
+                    }
                 }
             }
             if node.len > 0 {
@@ -881,13 +882,16 @@ impl Exhaust {
                     }
                     host.pats_mut().lists.push(child);
                 }
-                if let Some(source) = source
-                    && pat.flags & REST != 0
-                {
-                    let rest =
-                        host.pats().lists[(source.first + 2 * host.pats().count(source)) as usize];
-                    host.pats_mut().lists.push(rest);
+            }
+            if let Some(source) = source
+                && pat.flags & REST != 0
+            {
+                if node.len == 0 {
+                    pat.first = host.pats().lists.len() as u32;
                 }
+                let rest =
+                    host.pats().lists[(source.first + 2 * host.pats().count(source)) as usize];
+                host.pats_mut().lists.push(rest);
             }
             self.made.truncate(from);
             let loc = match source {
@@ -898,6 +902,40 @@ impl Exhaust {
             self.made.push(row);
         }
         self.made.pop().expect("the counterexample")
+    }
+
+    /// Whether the record `node` of a counterexample has the `...rest` of `source`, the
+    /// pattern it comes from. It has the fields of every case, so it can name one of the
+    /// rest: without `?` it would be no pattern, and the rest is left out; with `?` it is
+    /// one, which gives warning 112. The rule of today's `conv_counter_example`
+    /// (types/typecore.rs, `Tpat_record`). Both are in the order of the positions: 1 step a
+    /// field of the two.
+    fn keeps_rest(&self, host: &impl Host, node: Node, source: Pat) -> bool {
+        let labels = if node.flags & MADE != 0 {
+            &self.m.made
+        } else {
+            &self.m.lists
+        };
+        let pats = host.pats();
+        let (mut at, end) = (source.first, source.first + 2 * pats.count(source));
+        (0..node.len).all(|part| {
+            let label = labels[(node.first + 2 * part) as usize];
+            if label & OPTIONAL != 0 {
+                return true;
+            }
+            loop {
+                #[cfg(test)]
+                steps::tick();
+                if at == end {
+                    return false;
+                }
+                let position = host.label(pats.lists[at as usize] & !FIELD_OPTIONAL).0;
+                if position >= label {
+                    return position == label;
+                }
+                at += 2;
+            }
+        })
     }
 
     // ----- Partial -----

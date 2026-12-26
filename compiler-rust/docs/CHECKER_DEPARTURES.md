@@ -30169,7 +30169,8 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   unreachable". Here: warning 9 only. `m({a: 3, b: 1})` takes the second case.
   Without the rest in the first case OCaml does not report warning 56 either.
   The JavaScript is the same. It came with record rest patterns, and the
-  compiler here never had it.
+  compiler here never had it. Both checkers here do this
+  (`rest_match_tests.rs` for the new one).
 
   No fixture: the harnesses record OCaml's answer, which has the wrong warning.
 
@@ -30270,6 +30271,9 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   *Warning 112 is given once.* A field bound with `?` that is also in the rest
   is reported at the pattern. OCaml reports it at the same place once more for
   each example it types.
+
+  *Both checkers here do this*: today's in `conv_counter_example`, the new one in
+  `Exhaust::keeps_rest` (CHECKER_REWRITE.md 10.22, decision 345).
 
   No fixture for these: the harnesses record OCaml's answer
   (`a_rest_does_not_hide_a_missing_case`).

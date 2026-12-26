@@ -15296,7 +15296,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
 | an inline record that escapes | typecore.ml:2646 | R6e |
-| `{x, ...rest}` in a pattern | typecore.ml:1702-1771 | built, decisions 340-347; typed again in a counterexample: 345, not built |
+| `{x, ...rest}` in a pattern | typecore.ml:1702-1771 | built, decisions 340-347; not typed again in a counterexample: 345 |
 
 **What an undone attempt leaves.** `Checker::restore` puts back what was written to a
 node, and forgets the memorized expansions when something was. No pool is cut: a node
@@ -15899,10 +15899,15 @@ The bytes of a type of thousands of constructors of which few are used are measu
 344. **Fields go by position in the source**, found by name through the index of 97: a binary search a field where
      OCaml walks a list. Two spellings of a type have rows of their own, so rows are never compared. Two
      polymorphic fields are unified as such, without an instance.
-345. **Typed again in a counterexample: designed, not built.** OCaml types the rest again against `T<_, ..>`
-     (parmatch.ml:1960), which can make a case impossible, and says warning 112 again, at the name. Until then the
-     binder is kept and nothing else is asked, and a unit with a warning 112 declines (`RestOverlap`).
-     `T` will be the type itself; OCaml looks its name up again.
+345. **A rest is NOT typed again in a counterexample**, as in today's checker (K-1 and K-3 of CHECKER_DEPARTURES.md). It
+     keeps the binder and the type of its own case, and warning 112 is given once. OCaml types it again against `T<_, ..>`
+     (parmatch.ml:1960), and that fails as soon as another case names a field of the rest: it then takes the example for
+     impossible, is silent on an incomplete match whose JavaScript answers for the missing value, or calls a case
+     unreachable that is reached. An earlier form of this decision copied that; do not build it.
+     An example that names a field of the rest without `?` is written without the rest, which would be no pattern beside
+     it; with `?` the rest stays, as both together are a pattern, the one warning 112 is about (`Exhaust::keeps_rest`, by
+     the rule of today's `conv_counter_example`). The oracle is today's checker and a full enumeration of the values
+     (`rest_match_tests.rs`), not OCaml.
 346. **GADT rows.** A GADT constructor in a pattern declines, so no rest is typed under an equation yet. Nothing here is
      special to them. HANDED TO R6c: `record_rest_gadt_test.res` (accepted) and
      `super_errors/record_rest_gadt_escape.res` (refused) must give OCaml's answer once the constructor is taken. Without 342
@@ -17229,5 +17234,20 @@ one `mutable` (3b); names after an attempt that failed inside an or-pattern (4);
 **Unsure.** (1) Whether an equation's row is written by nobody else while it is out of force: `TypeInfo::flags` could be filled late for a type of another unit; the swap would lose it. *Answered:* `Equation` keeps only what the equation writes, `manifest`, `newtype` and the bits
 `ABBREV | NEWTYPE`, 16 bytes; `go_to` swaps those and every other bit stays on the row, so a late writer is right in every arm. The manifest itself is never late: the call that makes the row of a type of another unit fills it before the type is in a node. (2) Whether decision 358 holds for a delayed check whose matched type
 is a variable that was linked later: `for_saving` copies it, but no program was tried. (3) The cost of a match on a user's `Unknown`, which becomes one with GADTs.
+
+**Open: a `...rest` under an equation** (from decision 345; for the slice that types matches). Can an equation make a rest
+impossible, so that not typing it again gives a warning 8 that OCaml rightly does not? None is known:
+
+```rescript
+type rec g<_> = I: g<int> | S: g<string>
+type r<'a> = {t: g<'a>, u: bool, c: 'a}
+type ri = {c: int}
+let f = (type a, x: r<a>): int => switch x { | {t: I, u: _, ...ri as z} => z.c }
+```
+
+OCaml says nothing. Today's checker gives warning 8 with `{t: S, u: _, ...z}`, and is right: `f({t: S, u: true, c: "s"})`
+is a call that no case answers. OCaml types `ri` again under `a = string` and takes the clash for "cannot occur". Expected
+answer: no. A rest binds the fields nobody named and asks nothing of the value, so an example is possible when it is
+possible without the rest. To be confirmed with a generator over GADTs.
 
 **A fault of today's checker, seen on the way, not repaired here:** V-1 of CHECKER_DEPARTURES.md. The new checker has no such distance (358).

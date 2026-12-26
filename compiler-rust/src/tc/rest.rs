@@ -1,6 +1,7 @@
 //! `{a, ...R.t<..> as rest}` in a pattern (CHECKER_REWRITE.md 10.22, decisions 340 to
 //! 347). Line numbers without a file are compiler/ml/typecore_record_rest.ml's.
 
+use super::Stop;
 use super::decl::{NOT_LOCAL, RECORD, RECORD_ARRAY, own_type, variable};
 use super::expand::{PLAIN_PARAMS, PRIVATE};
 use super::graph::{CONSTR, NONE, Ty};
@@ -9,7 +10,6 @@ use super::pattern::{FIELD_OPTIONAL, constructor};
 use super::scope::{Binder, BinderKind, WarningKind};
 use super::segment::RecordRepresentationRow;
 use super::walk::{ErrorKind, Walker};
-use super::{Declined, Stop};
 use crate::parse_arena::PatIdx;
 use crate::parser::ast::{CoreTypeDesc, RecordPatRest};
 
@@ -209,9 +209,8 @@ impl<'a> Walker<'a> {
             self.w.pats.overlaps.truncate(first);
         } else {
             self.w.pats.overlaps[first] = count as u32;
+            // Once: a rest is not typed again (decision 345).
             self.warn(WarningKind::RestOverlap, whole, first as u32);
-            // OCaml says it again where a case is typed again (decision 345).
-            return Err(Stop::Declined(Declined::RestOverlap));
         }
         Ok(())
     }

@@ -17,7 +17,7 @@ pub(super) const RAISED: &str =
     "-a+3+8+9+11+12+20+21+23+26+27+28+30+32+33+34+35+37+38+39+43+44+45+52+56+57+60+111";
 
 /// `line:first-last` as both compilers print it; nothing for a place that is none.
-fn place(arena: &ParseArena, loc: u32) -> String {
+pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
     if loc == NONE {
         return String::new();
     }
@@ -35,7 +35,7 @@ fn place(arena: &ParseArena, loc: u32) -> String {
 
 /// The lines of a message that say something, without what is before and after
 /// them.
-fn said<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+pub(super) fn said<'a>(lines: impl Iterator<Item = &'a str>) -> String {
     let lines = lines.map(str::trim).filter(|line| !line.is_empty());
     lines.collect::<Vec<_>>().join("\n")
 }
@@ -89,27 +89,40 @@ pub(super) fn todays_reports_with(
     options: &CompilerOptions,
     text: &str,
 ) -> Vec<String> {
+    let reports = todays_answer(library, options, text);
+    let reports = reports.unwrap_or_else(|error| panic!("{text}: {error}"));
+    reports.into_iter().map(|(_, report)| report).collect()
+}
+
+/// The number and the text of each warning, or the error.
+pub(super) fn todays_answer(
+    library: &Library,
+    options: &CompilerOptions,
+    text: &str,
+) -> Result<Vec<(String, String)>, String> {
     let registry = &library.registry;
     let compiled =
         compile_source_in_process(text, "Case.res", "Case", options, registry, false, None)
-            .unwrap_or_else(|error| panic!("{text}: {error}"));
+            .map_err(|error| error.to_string())?;
     let mut plain = String::new();
     let mut parts = compiled.warnings.split('\u{1b}');
     plain.push_str(parts.next().unwrap());
     for part in parts {
         plain.push_str(part.split_once('m').unwrap().1);
     }
-    plain
+    let reports = plain
         .split("Warning number")
         .skip(1)
         .map(|report| {
-            let (_, report) = report.split_once("Case.res").unwrap();
+            let (number, report) = report.split_once("Case.res").unwrap();
             let (place, message) = report.split_once('\n').unwrap();
             let place = place.trim_start_matches(':');
             let message = message.lines().filter(|line| !line.contains(['│', '┆']));
-            format!("{place} {}", said(message))
+            let number = number.split_whitespace().next().unwrap();
+            (number.to_string(), format!("{place} {}", said(message)))
         })
-        .collect()
+        .collect();
+    Ok(reports)
 }
 
 pub(super) const OLD: &str = "\
