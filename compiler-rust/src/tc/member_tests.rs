@@ -2241,13 +2241,14 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| Big.A{at}(y) => y"), " ")
             )
         },
-        99,
+        // 1 of them its name, the first time a worker asks it.
+        99 + 1,
     );
     linear(
         "n constructors built of another unit's type",
         constructors,
         |n| format!("let f = [{}]", join(n, |at| format!("Big.A{at}(1)"), ", ")),
-        37,
+        37 + 1,
     );
     linear(
         "n fields built, matched and read, the last first",
@@ -2275,7 +2276,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        139,
+        139 + 1,
     );
     linear(
         "n types with one label, each used by its known type",
