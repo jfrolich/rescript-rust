@@ -133,11 +133,20 @@ impl<'a> Input<'a> {
 /// compatibility digest carries the old producer's existing 64-bit signature
 /// fingerprint and separate name/deprecation hashes; it is not cryptographic.
 fn published_digest(unit: &crate::cmi::portable_types::PortablePersStruct) -> [u8; 32] {
+    unit_digest(&unit.ps_name, unit.ps_deprecated.as_ref(), unit.fingerprint)
+}
+
+/// [`published_digest`] of a unit about to be published.
+pub(crate) fn unit_digest(
+    name: &String,
+    deprecated: Option<&String>,
+    fingerprint: u64,
+) -> [u8; 32] {
     use std::hash::BuildHasher;
-    let name = crate::fast_hash::FastState.hash_one(&unit.ps_name);
-    let deprecation = crate::fast_hash::FastState.hash_one(&unit.ps_deprecated);
+    let name = crate::fast_hash::FastState.hash_one(name);
+    let deprecation = crate::fast_hash::FastState.hash_one(deprecated);
     let mut digest = [0; 32];
-    digest[..8].copy_from_slice(&unit.fingerprint.to_le_bytes());
+    digest[..8].copy_from_slice(&fingerprint.to_le_bytes());
     digest[8..16].copy_from_slice(&name.to_le_bytes());
     digest[16..24].copy_from_slice(&deprecation.to_le_bytes());
     digest[24..].copy_from_slice(b"OLD-SIG1");
@@ -165,19 +174,6 @@ pub fn published_segment(
             ))
         })
     })
-}
-
-/// `segment`, which the new checker published of `unit`, is what [`published_segment`]
-/// gives from now on, without a conversion. It gets the digest a converted one has.
-/// O(unit name): one unit-table probe.
-pub(crate) fn hold_segment(
-    unit: &std::sync::Arc<crate::cmi::portable_types::PortablePersStruct>,
-    mut segment: std::sync::Arc<Segment>,
-    ctx: &crate::types::context::TypeContext,
-) {
-    let own = std::sync::Arc::get_mut(&mut segment).expect("only the unit's compile has it");
-    own.digest = published_digest(unit);
-    ctx.world().hold_segment(unit, segment);
 }
 
 /// O(conversion + both canonical printers). Check mode explicitly requests

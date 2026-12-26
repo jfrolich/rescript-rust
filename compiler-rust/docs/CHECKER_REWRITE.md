@@ -16753,6 +16753,15 @@ source map. The output is today's.
     meanwhile gets an empty store. The bridge's own context lived until the tree was built, so every unit opened
     `Pervasives` and `Stdlib` from nothing. `check_unit` drops it before it calls `read`; a test counts the stores.
 
+174. **The segment is the publication.** A unit the new checker made is published by one conversion of its segment
+    (`portable_types::publish_segment`, `to_old::publication`); today's signature is not built, serialized and
+    walked for it. The conversion names the types of the unit through the unit (`Current.t`), as
+    `finalize_loaded_signature` does, and the types of an interface carry that path. The fingerprint and the hashes
+    of the items are those of today's publication, and are still computed: a build reads them. The bytes
+    of the `.cmi` are not: nodes and locations are numbered in another order. The raw signature is made
+    when somebody reads or stores it (`RawSignature::Checked`), so its cost moves there. `both` still publishes
+    today's. Tests: `Outcome` of `r5c_fork_tests.rs` compares fingerprint, item hashes, raw signature and deprecation.
+
 177. **GenType reads the declarations of a unit that is only reached as they are written.** An
     annotated unit takes the old road; of one without an annotation GenType reads the type declarations alone
     (`main::register_type_declarations`), and `rows::tree` gives them (`TreeReader::Declarations`). Fields,

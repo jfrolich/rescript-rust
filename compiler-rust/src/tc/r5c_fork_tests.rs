@@ -13,6 +13,7 @@ use super::decl_oracle::{
 use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
+use crate::cmi::item_deps::item_declaration_hashes;
 use crate::cmi::persistent_env::{
     CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
 };
@@ -42,6 +43,11 @@ struct Outcome {
     /// `exact_signature` of what the unit publishes.
     signature: String,
     fingerprint: u64,
+    /// The hash of every item, by which a build knows what of the unit changed.
+    items: String,
+    /// The fingerprint of the raw signature, its links followed.
+    raw: Option<u64>,
+    deprecated: Option<String>,
     javascript: String,
     warnings: String,
     /// The units loaded of which no item is read: a build records those as read whole, and
@@ -83,10 +89,10 @@ impl SignatureRefMap for Followed {
     }
 }
 
-/// The fingerprint `published` has when every reference to a `Tlink` names what the link
-/// leads to, `None` without a link: the same nodes, shared as they were, in the order of
-/// their first visit.
-fn followed_fingerprint(mut published: PortableSignature, fingerprint: u64) -> Option<u64> {
+/// The fingerprint and the item hashes `published` has when every reference to a `Tlink`
+/// names what the link leads to, `None` without a link: the same nodes, shared as they
+/// were, in the order of their first visit.
+fn followed_hashes(mut published: PortableSignature, fingerprint: u64) -> Option<(u64, String)> {
     let graph = &mut published.type_graph;
     // What is computed here is the fingerprint of the unit.
     let whole = signature_fingerprint(&HashGraph::of(graph), &published.ps_sig);
@@ -108,20 +114,20 @@ fn followed_fingerprint(mut published: PortableSignature, fingerprint: u64) -> O
         }
     }
     remap_signature_refs(&mut published.ps_sig, &ends);
-    Some(signature_fingerprint(
-        &HashGraph::of(&published.type_graph),
-        &published.ps_sig,
-    ))
+    let graph = HashGraph::of(&published.type_graph);
+    let items = item_declaration_hashes(&graph, &published.ps_sig);
+    let fingerprint = signature_fingerprint(&graph, &published.ps_sig);
+    Some((fingerprint, format!("{items:?}")))
 }
 
 /// Compile a unit on one road; the error is the text a user sees. And
-/// [`followed_fingerprint`] of what it publishes.
+/// [`followed_hashes`] of what it publishes.
 fn outcome(
     registry: &ModuleRegistry,
     options: &CompilerOptions,
     interface: bool,
     text: &str,
-) -> Result<(Outcome, Option<u64>), String> {
+) -> Result<(Outcome, Option<(u64, String)>), String> {
     let (unit, javascript, warnings, loaded, reads) = if interface {
         let done =
             typecheck_interface_source_in_process(text, "Case.resi", "Case", options, registry);
@@ -151,11 +157,24 @@ fn outcome(
     let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
     let segment = published_segment(&unit, &ctx)?;
     let published = unit.with_published_graph(&ctx, |published| published.portable())?;
-    let followed = followed_fingerprint(published, unit.fingerprint);
+    let raw = unit.raw_signature().map(|raw| {
+        let raw = PortableSignature {
+            ps_sig: raw.raw_ps_sig,
+            cmi_longident_names: raw.cmi_longident_names,
+            type_graph: raw.raw_type_graph,
+            locations: raw.raw_locations,
+        };
+        let whole = signature_fingerprint(&HashGraph::of(&raw.type_graph), &raw.ps_sig);
+        followed_hashes(raw, whole).map_or(whole, |(whole, _)| whole)
+    });
+    let followed = followed_hashes(published, unit.fingerprint);
     let read = registry.resolve_signature_reads(reads.clone());
     let outcome = Outcome {
         signature: exact_signature(&segment),
         fingerprint: unit.fingerprint,
+        items: format!("{:?}", unit.summary().item_hashes),
+        raw,
+        deprecated: unit.ps_deprecated.clone(),
         javascript,
         warnings,
         whole: (loaded.into_iter())
@@ -224,7 +243,7 @@ fn compared(
 ///
 /// The parameters of a type in an interface are links on today's road, which its
 /// fingerprint counts as nodes; the new road publishes none (decision 163). The
-/// fingerprint of such a unit is compared with the links followed.
+/// hashes of such a unit are compared with the links followed.
 fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
@@ -242,7 +261,7 @@ fn both(
     };
     if let (Ok((old, Some(followed))), Ok((_, None))) = (&mut old, &new) {
         assert!(interface && road == Road::New, "{text}");
-        old.fingerprint = *followed;
+        (old.fingerprint, old.items) = followed.clone();
         road = Road::Unlinked;
     }
     let (old, new) = (old.map(|old| old.0), new.map(|new| new.0));
@@ -1040,7 +1059,9 @@ fn interfaced(
     let registry = &library.registry;
     let (mut first, followed) = outcome(registry, &on, true, interface).expect("an interface");
     // As in `both`.
-    first.fingerprint = followed.unwrap_or(first.fingerprint);
+    if let Some(followed) = followed {
+        (first.fingerprint, first.items) = followed;
+    }
     let done = typecheck_interface_source_in_process(interface, "Case.resi", "Case", &on, registry);
     let unit = done.unwrap().pers_struct.expect("published");
     let info = InMemoryModuleInfo::new("Case.res".into(), true, Default::default(), false);

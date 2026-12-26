@@ -106,6 +106,11 @@ pub struct Output {
 }
 
 impl Output {
+    /// O(graph + signature): a copy that needs no pool.
+    pub(crate) fn portable(&self) -> crate::cmi::portable_types::PortableSignature {
+        self.published.portable()
+    }
+
     /// O(1): the old signature.
     pub fn signature(&self) -> &Signature {
         &self.published.signature
@@ -235,7 +240,33 @@ impl Output {
 /// Panics on a segment `from_old` could not have made: a link node, a
 /// reference outside its pool or template, or a row of the wrong shape.
 pub fn to_old(segment: &Segment) -> Output {
-    run(segment, false).0
+    run(segment, For::Reader).0
+}
+
+/// [`to_old`] of what the new checker published, as today's checker publishes the unit
+/// (174): a type of the unit is named through the unit (`Current.t`,
+/// `finalize_loaded_signature`), and a type an interface declares has that path too.
+pub(crate) fn publication(segment: &Segment, interface: bool) -> Output {
+    run(segment, For::Registry { interface }).0
+}
+
+/// The raw signature of the same unit: its types under their own names (`t`), which is
+/// also the path a type of an interface carries.
+pub(crate) fn raw(segment: &Segment, interface: bool) -> Output {
+    run(segment, For::Raw { interface }).0
+}
+
+/// Who reads the old form, which says how the types of the unit are named.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    /// As the segment has them.
+    Reader,
+    /// The unit's own compile: identifiers in its range.
+    OwnCompile,
+    /// Other units and the store.
+    Registry { interface: bool },
+    /// The readers of a raw signature.
+    Raw { interface: bool },
 }
 
 /// The signature of the unit being compiled, for the rest of its own compile:
@@ -243,7 +274,7 @@ pub fn to_old(segment: &Segment) -> Output {
 /// ([`crate::ident::UNIT_STAMP_OFFSET`]) and nodes of its own in `ctx`. Cost: that
 /// of `to_old` and `import_private_publication`.
 pub(crate) fn own_signature(segment: &Segment, ctx: &crate::types::TypeContext) -> Signature {
-    let output = run(segment, true).0;
+    let output = run(segment, For::OwnCompile).0;
     crate::cmi::portable_types::import_private_publication(&output.published, ctx)
 }
 
@@ -259,13 +290,12 @@ struct Visits {
 /// metadata is rebuilt iteratively. Space is O(segment pools + old output);
 /// cell identities use one bulk atomic reservation, labels reuse cached names.
 /// Returns the test-only number of old nodes made alongside the publication.
-/// `own`: the identifiers the unit binds are those of the unit being compiled.
-fn run(segment: &Segment, own: bool) -> (Output, Visits) {
+fn run(segment: &Segment, reader: For) -> (Output, Visits) {
     let unit = segment
         .signature
         .unit
         .expect("a converted segment names its unit");
-    let mut rebuild = Rebuild::new(segment, own);
+    let mut rebuild = Rebuild::new(segment, reader);
     rebuild.locations();
     rebuild.paths();
     rebuild.layouts();
@@ -352,7 +382,7 @@ enum SigTask {
 
 struct Rebuild<'s> {
     seg: &'s Segment,
-    own: bool,
+    reader: For,
     pools: &'s SignaturePools,
     /// Every segment string, validated once.
     strs: Vec<&'s str>,
@@ -392,7 +422,7 @@ struct Rebuild<'s> {
 impl<'s> Rebuild<'s> {
     /// O(strings + bytes + unresolved components log unresolved components):
     /// validate strings once and reserve missing-name diagnostic indices.
-    fn new(seg: &'s Segment, own: bool) -> Self {
+    fn new(seg: &'s Segment, reader: For) -> Self {
         let pools = &seg.signature;
         let strs: Vec<&'s str> = pools
             .strings
@@ -417,7 +447,7 @@ impl<'s> Rebuild<'s> {
         let template_slots = seg.template_lists.len() + seg.lists.len();
         Self {
             seg,
-            own,
+            reader,
             pools,
             names: vec![None; strs.len()],
             strs,
@@ -492,7 +522,8 @@ impl<'s> Rebuild<'s> {
     fn ident(&mut self, row: u32) -> Ident {
         let row = self.pools.identifiers[row as usize];
         let flags = u8::try_from(row.flags).expect("identifier flags fit a byte");
-        let stamp = match self.own && row.stamp >= crate::tc::publication::FIRST_STAMP {
+        let own = self.reader == For::OwnCompile;
+        let stamp = match own && row.stamp >= crate::tc::publication::FIRST_STAMP {
             true => crate::ident::unit_stamp(row.stamp),
             false => row.stamp,
         };
@@ -561,6 +592,14 @@ impl<'s> Rebuild<'s> {
     /// path's parent rows before it, so every parent is already built.
     fn paths(&mut self) {
         let pools = self.pools;
+        let unit = match self.reader {
+            For::Registry { .. } => {
+                let unit = pools.unit.expect("a published segment names its unit");
+                let unit = Ident::create_persistent(self.text(unit.name));
+                Some(Path::pident(unit))
+            }
+            For::Reader | For::OwnCompile | For::Raw { .. } => None,
+        };
         for (index, row) in pools.paths.iter().enumerate() {
             #[cfg(test)]
             crate::tc::steps::tick();
@@ -569,7 +608,16 @@ impl<'s> Rebuild<'s> {
                 row as usize
             };
             let path = match *row {
-                PathRow::Ident(id) => Path::pident(self.ident(id)),
+                PathRow::Ident(id) => match unit {
+                    Some(unit)
+                        if pools.identifiers[id as usize].stamp
+                            >= crate::tc::publication::FIRST_STAMP =>
+                    {
+                        let name = self.name(pools.identifiers[id as usize].name);
+                        Path::pdot_pos(unit, name, crate::types::path::NOPOS)
+                    }
+                    _ => Path::pident(self.ident(id)),
+                },
                 PathRow::Dot {
                     parent,
                     name,
@@ -813,7 +861,7 @@ impl<'s> Rebuild<'s> {
             crate::tc::steps::tick();
             self.visits += 1;
         }
-        let level = match self.own {
+        let level = match self.reader == For::OwnCompile {
             true => i32::try_from(node.level).expect("a published level fits the old level"),
             false => GENERIC_LEVEL,
         };
@@ -1404,7 +1452,12 @@ impl<'s> Rebuild<'s> {
             },
             type_shape: self.seg.value_shape(cold.shape),
             type_inlined_types,
-            type_path: self.declared(hot.path, binder),
+            type_path: match self.reader {
+                For::Registry { interface: true } | For::Raw { interface: true } => {
+                    Some(self.paths[hot.path as usize])
+                }
+                _ => self.declared(hot.path, binder),
+            },
         }
     }
 
@@ -2218,7 +2271,7 @@ mod tests {
             f,
             unit,
         );
-        let (output, visits) = run(&segment, false);
+        let (output, visits) = run(&segment, For::Reader);
         // One shared node, three nodes of x's template, and t's parameter and
         // manifest: the synthetic tuple has no old node.
         assert_eq!(visits.count, 6);
@@ -2277,7 +2330,7 @@ mod tests {
                 assert_eq!(segment.template_nodes.len(), N as usize);
                 assert_eq!(segment.nodes.len(), N as usize);
                 let mut result = None;
-                let count = steps::scope(|| result = Some(run(&segment, false)));
+                let count = steps::scope(|| result = Some(run(&segment, For::Reader)));
                 let (output, visits) = result.unwrap();
                 assert_eq!(visits.count, 2 * u64::from(N));
                 // 2N nodes, 2(N - 1) list slots, two items, three paths and two
@@ -2337,7 +2390,7 @@ mod tests {
                 }
                 let segment = f.into_segment(unit);
                 let mut result = None;
-                let count = steps::scope(|| result = Some(run(&segment, false)));
+                let count = steps::scope(|| result = Some(run(&segment, For::Reader)));
                 // Per level one path, one location, one item and one module type.
                 assert_eq!(count, 4 * u64::from(N) + 1);
                 let (output, visits) = result.unwrap();
@@ -2395,7 +2448,7 @@ mod tests {
                 }
                 f.close(0, 0);
                 let segment = f.into_segment(unit);
-                let mut rebuild = Rebuild::new(&segment, false);
+                let mut rebuild = Rebuild::new(&segment, For::Reader);
                 assert_eq!(steps::scope(|| rebuild.paths()), u64::from(N) + 1);
                 let mut path = rebuild.paths[N as usize];
                 for i in (0..N).rev() {
@@ -3094,7 +3147,7 @@ mod tests {
         .map(|row| add(&mut f.record_representations, row));
         f.close(0, 0);
         let segment = f.into_segment(unit);
-        let mut rebuild = Rebuild::new(&segment, false);
+        let mut rebuild = Rebuild::new(&segment, For::Reader);
         rebuild.locations();
         rebuild.paths();
         rebuild.layouts();
@@ -3772,7 +3825,7 @@ mod tests {
             &[weak],
         ];
         let segment = finish(graph, &schemes, f, unit);
-        let (output, visits) = run(&segment, false);
+        let (output, visits) = run(&segment, For::Reader);
         assert_eq!(visits.count, 1, "only the shared node; no synthetic tuple");
         assert_eq!(output.unit(), "Test");
         assert_eq!(output.deprecated(), None);
@@ -3995,7 +4048,7 @@ mod tests {
                 f.close(0, 0);
                 let segment = finish(graph, &[&[root]], f, unit);
                 let mut result = None;
-                let steps = steps::scope(|| result = Some(run(&segment, false)));
+                let steps = steps::scope(|| result = Some(run(&segment, For::Reader)));
                 let (output, visits) = result.unwrap();
                 assert_eq!(visits.count, u64::from(N) + 3);
                 assert!(steps <= 4 * u64::from(N) + 20, "{steps}");
@@ -4034,7 +4087,7 @@ mod tests {
         add(&mut f.longidents, LongidentRow::Unresolved(0));
         let known = add(&mut f.longidents, LongidentRow::Ident(name));
         let segment = f.into_segment(unit);
-        let mut rebuild = Rebuild::new(&segment, false);
+        let mut rebuild = Rebuild::new(&segment, For::Reader);
         assert_eq!(rebuild.longident(0), Longident::Lident(StrIdx::from_raw(0)));
         assert_eq!(
             rebuild.longident(known),

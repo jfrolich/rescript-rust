@@ -296,7 +296,7 @@ fn place_location_free_warnings(
 /// signature check mode the publication is also compared with the frozen
 /// shared graph and reported; a difference fails the compilation. `checked` is
 /// what the new checker published of the unit: compared under `Both`, and under
-/// `New` what a reader of the unit on the new road gets.
+/// `New` the publication itself (174). `interface`: the unit is a `.resi`.
 #[allow(clippy::too_many_arguments)]
 fn publish_signature(
     env: &PersistentEnv,
@@ -307,7 +307,13 @@ fn publish_signature(
     arena: &ParseArena,
     publication: SignaturePublicationMode,
     checked: Option<std::sync::Arc<crate::tc::segment::Segment>>,
+    interface: bool,
 ) -> Result<(Option<std::sync::Arc<PortablePersStruct>>, Option<crate::cmi::signature_check::PreparedReport>)> {
+    if options.checker == CheckerChoice::New && let Some(segment) = checked {
+        // Signature check mode compares two forms of today's signature; this unit has none.
+        let unit = crate::cmi::portable_types::publish_segment(segment, interface, filename, type_ctx);
+        return Ok((Some(unit), None));
+    }
     let (unit, report) = if let Some(check) = &options.signature_check {
         match env.extract_module_update_checked(module_name, type_ctx, Some(arena), publication) {
             Some((unit, comparison)) => (Some(unit), Some(check.prepare(filename, &comparison)?)),
@@ -317,13 +323,8 @@ fn publish_signature(
         (env.extract_module_update(module_name, type_ctx, Some(arena), publication), None)
     };
     if let Some(unit) = &unit {
-        use crate::tc::bridge::from_old::{check_published, hold_segment};
-        match (options.checker, checked) {
-            (CheckerChoice::Both, checked) => {
-                check_published(unit, checked.as_deref()).map_err(anyhow::Error::msg)?;
-            }
-            (CheckerChoice::New, Some(segment)) => hold_segment(unit, segment, type_ctx),
-            _ => {}
+        if options.checker == CheckerChoice::Both {
+            crate::tc::bridge::from_old::check_published(unit, checked.as_deref()).map_err(anyhow::Error::msg)?;
         }
     }
     Ok((unit, report))
@@ -11421,7 +11422,7 @@ fn compile_until_js(
         // nodes, but keep the result private until all validation has passed.
         let pers_struct = if options.publish_in_process_signature {
             let _publication_guard = crate::perf_counters::SignaturePublication::begin();
-            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, attempt_output.checked.take())?;
+            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, attempt_output.checked.take(), false)?;
             attempt_output.signature_report(report)?;
             signature
         } else { None };
@@ -12449,6 +12450,7 @@ pub fn typecheck_preprocessed_signature_in_process(
         arena,
         SignaturePublicationMode::Eager,
         attempt_output.checked.take(),
+        true,
     )?;
     attempt_output.signature_report(signature_report)?;
 

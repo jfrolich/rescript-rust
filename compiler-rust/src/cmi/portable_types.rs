@@ -213,10 +213,22 @@ struct StoredPathRebase {
 /// Absence of a raw signature is different from storage having moved it to
 /// `encoded`. Readers can observe the latter after waiting for `decoded`, even
 /// if their earlier `encoded.get()` saw an empty slot.
-#[derive(Debug)]
 enum RawSignature {
     Decoded(Option<Box<PortableRawSignature>>),
+    /// What the new checker published: the raw signature is made of it when it is read or
+    /// stored, once a read.
+    Checked { segment: Arc<crate::tc::segment::Segment>, interface: bool },
     Encoded,
+}
+
+impl std::fmt::Debug for RawSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decoded(raw) => f.debug_tuple("Decoded").field(raw).finish(),
+            Self::Checked { .. } => f.write_str("Checked"),
+            Self::Encoded => f.write_str("Encoded"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -535,6 +547,9 @@ impl PortablePersStruct {
                 },
                 raw: match raw {
                     RawSignature::Decoded(raw) => raw.as_deref().map(crate::binser::Encoded::encode),
+                    RawSignature::Checked { segment, interface } => {
+                        Some(crate::binser::Encoded::encode(&checked_raw_signature(segment, *interface)))
+                    }
                     RawSignature::Encoded => {
                         unreachable!("raw signature encoded before its publication")
                     }
@@ -606,6 +621,13 @@ impl PortablePersStruct {
             #[cfg(test)]
             self.run_raw_read_storage(false);
             let decoded = self.decoded.lock().unwrap();
+            if let Some((_, RawSignature::Checked { segment, interface })) = decoded.as_ref() {
+                let (segment, interface) = (segment.clone(), *interface);
+                drop(decoded);
+                let mut raw = checked_raw_signature(&segment, interface);
+                self.rebase_names(&mut raw.cmi_longident_names);
+                return Some(raw);
+            }
             if let Some((_, RawSignature::Decoded(raw))) = decoded.as_ref() {
                 // GenType may read a dependency's raw signature while publishing
                 // the current unit. Do not encode either signature just to read
@@ -635,6 +657,7 @@ impl PortablePersStruct {
         let decoded = self.decoded.lock().unwrap();
         match decoded.as_ref() {
             Some((_, RawSignature::Decoded(raw))) => raw.is_some(),
+            Some((_, RawSignature::Checked { .. })) => true,
             Some((_, RawSignature::Encoded)) | None => {
                 drop(decoded);
                 self.encoded().raw.is_some()
@@ -2071,6 +2094,58 @@ fn publish_signature_attributed(
     });
     pps.record_access(false);
     (pps, comparison)
+}
+
+/// The raw signature of a unit the new checker published: its types as the unit names them
+/// (`t`, not `Current.t`). Cost: that of `to_old` and one portable copy of the graph.
+fn checked_raw_signature(segment: &crate::tc::segment::Segment, interface: bool) -> PortableRawSignature {
+    let raw = crate::tc::bridge::to_old::raw(segment, interface).portable();
+    PortableRawSignature {
+        raw_ps_sig: raw.ps_sig,
+        cmi_longident_names: raw.cmi_longident_names,
+        raw_type_graph: raw.type_graph,
+        raw_locations: raw.locations,
+    }
+}
+
+/// Publish what the new checker made of a unit: `segment` is converted once and is the
+/// publication, so today's signature is not walked. The segment gets the digest of a
+/// converted one. `interface`: it is that of a `.resi`.
+///
+/// Cost: that of `to_old`, then the fingerprint and item hash walks over its graph, as for
+/// a unit today's checker publishes. The raw signature is made when it is asked for.
+pub(crate) fn publish_segment(
+    mut segment: Arc<crate::tc::segment::Segment>, interface: bool, filename: &str,
+    ctx: &TypeContext,
+) -> Arc<PortablePersStruct> {
+    use crate::tc::bridge::{from_old::unit_digest, to_old};
+    let output = to_old::publication(&segment, interface);
+    let (ps_name, ps_deprecated) = (output.unit().to_owned(), output.deprecated().map(str::to_owned));
+    let graph = output.into_pool(ctx.thread_store().shared_pool());
+    #[cfg(debug_assertions)]
+    {
+        let portable = graph.portable();
+        let unbound = super::published_names::unbound_paths(&portable.ps_sig, &portable.type_graph);
+        assert!(unbound.is_empty(), "{ps_name} publishes names no item of it binds: {unbound:?}");
+    }
+    let reader = graph.reader();
+    let fingerprint = signature_fingerprint(&reader, &graph.signature);
+    let hashes = super::item_deps::item_declaration_hashes(&reader, &graph.signature);
+    let own = Arc::get_mut(&mut segment).expect("only the unit's compile has it");
+    own.digest = unit_digest(&ps_name, ps_deprecated.as_ref(), fingerprint);
+    let unit = Arc::new(PortablePersStruct {
+        ps_name, ps_filename: filename.to_owned(), ps_deprecated, ps_crcs: Vec::new(),
+        shareable: true, fingerprint, summary: Default::default(), shared_item_hashes: Some(hashes),
+        decoded: std::sync::Mutex::new(Some((
+            PublishedSignature::Shared(graph), RawSignature::Checked { segment: segment.clone(), interface },
+        ))),
+        encoded: Default::default(), published_generation: Some(crate::types::thread_store::build_generation()),
+        publication_counter_id: crate::perf_counters::signature_publication_id(),
+        path_rebase: None,
+    });
+    unit.record_access(false);
+    ctx.world().hold_segment(&unit, segment);
+    unit
 }
 
 /// Build the shared graph before publishing its address-keyed registry entry.
