@@ -525,7 +525,6 @@ impl<'a> Walker<'a> {
             foreign,
             ..
         } = &mut *self.annot.st;
-        modules.clear();
         let units = &mut *self.annot.units;
         let bound = self
             .annot

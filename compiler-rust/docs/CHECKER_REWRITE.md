@@ -17237,6 +17237,7 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - The kernel sees ordinary rows, and asks nothing of an instance: the types a manifest names are entered with it (decision 43).
     - *Measured* (instructions a line, the same line without an alias taken off): a value through an alias costs 61 at a use, 68 before; at its FIRST use in the unit 438, 384 before.
       For the tuning pass of the core: where the 54 come from is not known. A guess: `given` and `found` each have a list of keys, emptied at the end of the unit, where one list was enough.
+      Also for it: a chain of aliases of a module of this unit, each used beside the one before (`module M2 = M1`, `[M2.w, M1.w]`), is n x n, for each comparison follows the chain: 76,070, 272,170 and 1,024,370 steps at 200, 400 and 800.
 291. **Two sources of nodes, one rule.** A type of a prototype of this unit is copied from the graph, one of another unit is translated from its segment by `ForeignTypes::fill`, which has the context already
     (`named_in`). Both ask `type_of` which row a name gets. `Spelling` became `Instance` with `How::Same`, and `spelled` and its key went to `instance.rs` (part 1, for aliases of another unit). Part 2 does it for this unit: `N.pair` for `module M = {type t; type pair = (t, t)}` is `(N.t, N.t)`.
     *A type of this unit under an instance* (`src/tc/aliased.rs`). Keys are (instance, type index); an instance has one signature, so they do not meet those of another unit's declarations.

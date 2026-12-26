@@ -123,6 +123,8 @@ const MODULES: &[&str] = &[
     "module M = {type t<'a> = L('a)\ntype u = t<int>\ntype h = [#a | #b]\ntype o = {\"k\": u}\nlet mk = x => L(x)}\nmodule N = M\ntype v = (N.u, N.h, N.o)\nlet f = N.mk\nlet g = (x: N.o) => x\nlet h: N.h = #a",
     "module M = {type t = private [> #a]\nlet f = (x: t) => x}\nmodule N = M\nlet g = N.f\ntype u = N.t",
     "module M = {type t = T\nexception E(t)}\nmodule N = M\nlet f = x => switch x {| N.E(y) => y | _ => N.T}",
+    // A name in one module is written from there, and in the next from that.
+    "module M = {type o = O | O2\ntype t = A | B(o)\ntype r = {a: o, mutable b?: int, @as(\"z\") c: string}}\nmodule R2 = {module T2 = M\nlet tt = T2.O}\nmodule R3 = {let v3 = {R2.T2.a: M.O, c: \"x\"}\nmodule T3 = M\nlet tt = T3.O2}",
 ];
 
 #[test]

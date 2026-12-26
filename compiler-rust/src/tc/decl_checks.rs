@@ -1270,6 +1270,8 @@ impl Decls {
         self.new_parts(c)?;
         let others = foreign.rows[others].iter().map(|row| row.type_index);
         let aliased = foreign.own.rows[aliased].iter().map(|row| row.type_index);
+        // For a type of this unit below an alias no program was found that shows the walk
+        // of its manifest: a type that holds itself through one is met at its declaration.
         for type_index in others.chain(aliased) {
             #[cfg(test)]
             super::steps::tick();

@@ -1,0 +1,1 @@
+- New type checker: check modules of the unit and of other units through aliases, and publish the modules of a unit.
