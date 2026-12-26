@@ -16946,9 +16946,25 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
 299. **Packages.** `module(S with type t = int)` is the kernel's `Package` node: a module type, its names in the order of `Longident.cmp`, its types. The annotation checks the constraints as a `with` would (typetexp.ml:572).
     - *The seam* is `PackageDecls`, whose methods have the checker and nothing else. So a module type that a package names is read WHOLE when the node is made, by an annotation or from another unit: the kernel can neither look a name up nor decline. Once a module type.
       This holds for both sides of a pair: the kernel makes no package node itself, it copies them.
-    - *How the kernel reaches `included`* (settled; it replaces the handle of 8.6's decision 129): the declarations are an ARGUMENT of a relation, `&mut dyn PackageDecls`, and what implements it holds the scopes, declarations,
-      annotations, schemes and units; the checker is handed to it. The comparison stands where OCaml's does. 40 calls outside the kernel and about 24 in it get the argument, and the compiler finds each: a forgotten one cannot refuse a pair in silence.
-      A call that no package can reach passes it too. The cost, a word a call and none a pair, is measured on the meter before step 4; above 0.02% of a build it is weighed again.
+    - *How the kernel reaches `included`* (it replaces the handle of 8.6's decision 129): what a relation asks of the declarations is an ARGUMENT, `out: &mut dyn Outside`: the questions about packages, and R6c's `compare` and `fresh_abstract` (10.29, 363).
+      One implementer holds the scopes, declarations, annotations, schemes and units, and can be made from `decl.rs` too; the checker is handed to it. `NoOutside`, for tests, panics with the name of the method. `Checker::packages` and `Checker::locals` go.
+      The comparison stands where OCaml's does.
+    - *Which functions get it is open.* A first count, 40 calls outside the kernel and 24 in it, left out that an expansion unifies too, the parameters of an abbreviation without `PLAIN_PARAMS` with its arguments (ctype.ml:1130), and so does all that expands: by name 211 calls
+      in the kernel and 88 outside, `lower`, `occur` and `expand_head` among them. It is reached: `type t<'a> = array<'a> constraint 'a = module(S)`, `(x: t<module(S2)>): array<module(S)> => x` is accepted. The candidate: only the relations get the argument. In an expansion
+      a pair of packages is answered yes when the use is known to be an instance of its declaration (an annotation unified it, 10.21; a unification keeps it one), and declines in an open group, where that is not known yet. To be shown before it is built: that no other expansion is of an unchecked use.
+    - *A decline in a relation* is a word of `WalkState`, the first `Declined`, written by the implementer; the relation then ends as a clash. No undo log has it, so `restore` leaves it. `Worker::walk` reads it at its end, before the answer, `Ok` or any `Stop`, and publication at its own end.
+      So nobody who catches a clash has to know of it: whatever he concludes is dropped with the unit, warnings too.
+
+      | Who catches a clash | What he does with it | With a decline |
+      |---|---|---|
+      | `unify_exp`, `unify_pat`, `pattern.rs` (but the next row), `recursive.rs`, `typetexp.rs` `force`, `close_stubs`, `translate`, `rowtype.rs` | the error of the unit | the word is read before the error |
+      | `possible` (363, 615), `uses` of a match (`unify_uses`, `tag_of_use`), `globalize_rows` | goes on with "no" | goes on, dropped at the end |
+      | `leave_value` (a polymorphic field), `enlarges`, `is_subtype`, `force_subtype`, `subtype_package` | the other attempt, or an error | the same |
+      | `matches_params`, `escapes`, `irregular_use`, `join_tags`, `add`, `derived::same`, `matches` | a yes or no to a check | the same |
+      | `ExpandMode::Safe` | the type stays unexpanded | the same |
+      | `publication::variant` | keeps a type twice | read at the end of the publication, which then gives no segment |
+
+      Two tests: a unit OCaml accepts and one it refuses, whose only package pair declines inside an attempt; both must take the old road. The wrong body: the word not written in one attempt.
     - *Rejected: noting the pair and comparing it after the unification.* OCaml's programs, `S`, `S2` equal and `N` another module type:
 
       | Asked where | OCaml | Noted, it would |
