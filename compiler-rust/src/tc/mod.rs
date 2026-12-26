@@ -166,6 +166,8 @@ pub mod unify;
 #[allow(dead_code)]
 pub mod arms;
 pub mod instances;
+#[allow(dead_code)]
+pub mod abstract_names;
 
 // R4 skeleton: bodies are `todo!`. Each build slice removes the allowance
 // from the module it completes (CHECKER_REWRITE.md, "R4 as designed").
