@@ -4,12 +4,15 @@
 
 use super::bridge::rows::missing;
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
-use super::report_tests::{compare_reports, new_reports, todays_reports};
+use super::report_tests::{
+    compare_reports, new_reports, reports_of, todays_reports, todays_reports_with,
+};
 use super::structure_oracle::generate;
-use super::unit::Worker;
+use super::unit::{Unit, Worker};
 use super::walk::ErrorKind;
 use super::walk_oracle::{Ways, new_values, old_values, old_values_in};
 use super::{Declined, Stop, steps};
+use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 
 const DEP: &str = "\
@@ -278,7 +281,7 @@ fn exceptions_and_loops_around_structures() {
                 false,
             ),
             (
-                "module M = {exception E(int)}\nmodule N = M\nlet f = x => switch x {| N.E(i) => i | _ => 0}",
+                "module M = {exception E(int)}\nmodule N = M\nlet f = x => switch x {| M.E(i) => i | _ => 0}",
                 true,
             ),
             (
@@ -864,5 +867,180 @@ fn structures_cost_what_they_have() {
         println!("{shape}: {small} steps at 1,000, {large} at 10,000");
         assert!(large <= 11 * small, "{shape}: {small}, {large}");
         assert!(large <= bound * 10_000, "{shape}: {large}");
+    }
+}
+
+const ALIASED: &str = "module M2 = {type t = A | B(int)\ntype r = {a: int, b?: int, @as(\"cc\") c: int}\ntype o = {d?: int}\ntype p<'a> = P('a)\nexception E(int)\nexception F\nlet v = A\ntype u = t}\nmodule M3 = M2\nmodule M4 = M3\n";
+
+/// A type of the unit reached through an alias of its module is named by the alias in
+/// OCaml (each of these run with it), and by the module here: it declines, whatever the
+/// way. To be answered once a type of the unit has a row under a `Spelling` (R6d step 1,
+/// part 2).
+#[test]
+fn a_type_of_the_unit_through_an_alias_declines() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    for program in [
+        "let f = (x: M3.t) => x",
+        "let f: M3.t = M2.A",
+        "let f = M3.A",
+        "let f = M3.B(1)",
+        "let f = x => switch x {| M3.A => 1 | _ => 2}",
+        "let f = x => x.M3.a",
+        "let f = {M3.a: 1, c: 2}",
+        "let f = {M3.a: 1, b: 2, c: 2}",
+        "let f = {M3.d: 1}",
+        "let f = x => x.M3.c",
+        "let f = ({M3.a: a}) => a",
+        "let f = ({M3.a: _} as x) => x",
+        "let f = x => {...x, M3.a: 1}",
+        "let f = M3.P(1)",
+        "let f = M3.E(1)",
+        "let f = x => switch x {| M3.E(n) => n | _ => 0}",
+        "let f = M3.v",
+        "let f = (x: M3.u) => x",
+        "let f = M4.A",
+        "let f = (x: M4.t) => x",
+        "open M3\nlet f = A",
+        "open M3\nlet f = x => x.a",
+        "open M3\nlet f = (x: t) => x",
+        "open M3\nlet f = v",
+        "include M3\nlet f = A",
+        "module N = {include M3}\nlet f = N.A",
+        "let f = {module L = M2\nL.A}",
+        "let f = x => {module L = M2\nswitch x {| L.A => 1 | _ => 2}}",
+        "module N = {module L = M2\nlet g = L.A}",
+        "module N = {module L = M2}\nlet f = N.L.A",
+        "module Q = {module R = {type t = A}}\nmodule S = Q\nlet f = S.R.A",
+        "type z = M3.t\nlet f: z = A",
+        "type z = Z(M3.t)",
+        "type z = M3.t = A | B(int)",
+        "let f = (x: M3.r) => x.a",
+        "let f = x => (x :> M3.t)",
+    ] {
+        let text = format!("{ALIASED}{program}");
+        assert!(today(&library, &text), "{program}");
+        let answer = new(&mut side, &text);
+        assert!(
+            matches!(answer, Err(Stop::Declined(_))),
+            "{program}: {answer:?}"
+        );
+    }
+    // The module itself, and what names no type but `exn`.
+    for program in [
+        "let f = M2.A",
+        "let f = (x: M2.t) => x",
+        "let f = M3.F",
+        "open M3\nlet f = F",
+        "let f = {module L = M2\nL.F}",
+    ] {
+        let text = format!("{ALIASED}{program}");
+        assert_eq!(new(&mut side, &text), Ok(()), "{program}");
+        assert_eq!(difference(&library, &mut side, &text, &mut 0), None);
+    }
+}
+
+/// What waits for the end of the unit meets types whose scope was left: each check in
+/// each scope says what OCaml says of it, which is the same in all (run with it). Of what
+/// waits only a match (11, 12, 56 and 57) and an argument of `ignore` (5) look at a type;
+/// a missing case (8) is looked for at once, and an unused name or open has none.
+#[test]
+fn a_late_check_meets_a_type_whose_scope_was_left() {
+    let before =
+        "external ignore: 'a => unit = \"%ignore\"\nexternal magic: 'a => 'b = \"%identity\"\n";
+    let declared = "type t = P | Q\ntype r = {q: t}\ntype g = int => int\n";
+    let list = "-a+5+8+11+12+56+57";
+    let mut warnings = WarningConfig::new();
+    warnings.parse(list).expect("a list");
+    warnings.parse_as_error("-a").expect("a list");
+    let options = CompilerOptions {
+        check_only: true,
+        nopervasives: true,
+        warning_specs: vec![list.to_string()],
+        warning_error_specs: vec!["-a".to_string()],
+        ..Default::default()
+    };
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let mut check = |text: &str, numbers: &[i32]| -> Result<(), Declined> {
+        let (arena, structure) = parsed(text);
+        let unit = Unit {
+            warnings: &warnings,
+            ..unit_of(&arena, &structure)
+        };
+        let NewSide { worker, units, .. } = &mut side;
+        match worker.check_unit(&unit, units) {
+            Ok(checked) => {
+                let found = checked.report(&unit).expect(text);
+                let found: Vec<i32> = found.iter().map(|row| row.warning.number()).collect();
+                assert_eq!(found, numbers, "{text}");
+            }
+            Err(Stop::Declined(reason)) => return Err(reason),
+            Err(stop) => panic!("{text}: {stop:?}"),
+        }
+        let new = reports_of(&mut side, &unit, text);
+        assert_eq!(new, todays_reports_with(&library, &options, text), "{text}");
+        Ok(())
+    };
+    for (body, numbers) in [
+        ("x => switch x {| Q => 1}", &[8][..]),
+        ("x => switch x {| (P, Q) => 1}", &[8]),
+        ("(Q) => 1", &[8]),
+        ("x => switch x {| Q => 1 | P => 2 | _ => 3}", &[11]),
+        ("x => switch x {| (Q | P | Q, 1) => 1 | _ => 3}", &[12]),
+        ("x => switch x {| Q => 1 | _ => 2}", &[]),
+        ("x => switch x {| (P, Q) => 1 | (_, _) => 2}", &[]),
+        (
+            "(x, k) => switch x {| (Q, y) | (y, Q) if k(y) => y | _ => P}",
+            &[57],
+        ),
+        ("x => switch x {| {q: Q} => 1 | {q: _} => 2}", &[]),
+        ("x => switch x {| [Q] => 1 | _ => 2}", &[]),
+        (
+            "x => switch x {| #A(Q) => 1 | #A(_) => 2 | #B(_) => 3}",
+            &[],
+        ),
+        ("x => {ignore(x)\nlet _ = (x: t => t)\n1}", &[5]),
+        ("x => {ignore(x)\nlet _ = (x: g)\n1}", &[5]),
+    ] {
+        for around in [
+            "let a = {module M = {TYPES let v = BODY}\n1}",
+            "let a = {module M = {TYPES}\nlet _ = {open M\nBODY}\n1}",
+            "let a = {let b = {module M = {TYPES module N = {let v = BODY}}\nlet c = 1\nc}\nb}",
+            "let a = y => {let f = z => {module M = {TYPES let v = BODY}\nz}\nf(y)}",
+            "let a = {module M = {TYPES let v = BODY}\n1}\ntype z = P | Q\nlet b = (P: z)",
+        ] {
+            let text = around.replace("TYPES", declared).replace("BODY", body);
+            assert_eq!(check(&format!("{before}{text}"), numbers), Ok(()), "{text}");
+        }
+    }
+    // Declined today; whoever builds one finds OCaml's answer here.
+    for (text, numbers) in [
+        (
+            "let f = (type a, x: option<a>, d: a) => switch x {| Some(y) => y | _ => d}",
+            &[][..],
+        ),
+        (
+            "let f = (type a, x: option<a>) => switch x {| Some(_) => 1 | None => 2 | _ => 3}",
+            &[11],
+        ),
+        (
+            "module F = (X: {type t}) => {type t = P | Q\nlet v = x => switch x {| Q => 1 | _ => 2}}",
+            &[],
+        ),
+        (
+            "module F = (X: {type t = P | Q}) => {let v = x => switch x {| X.Q => 1 | _ => 2}}",
+            &[],
+        ),
+        (
+            "module type S = {type t = P | Q\nlet w: t}\nlet f = (m: module(S)) => {let module(M) = m\nswitch M.w {| M.Q => 1 | _ => 2}}",
+            &[],
+        ),
+        (
+            "module type S = {type t\nlet w: option<t>}\nlet f = (m: module(S)) => {let module(M) = m\nswitch M.w {| Some(_) => 1 | _ => 2}}",
+            &[],
+        ),
+    ] {
+        println!("{:?}: {text}", check(&format!("{before}{text}"), numbers));
     }
 }

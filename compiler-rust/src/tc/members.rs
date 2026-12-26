@@ -875,7 +875,30 @@ impl<'a> Walker<'a> {
     /// (`lookup_all_constructors`, compiler/ml/env.ml:1295-1303): the open it came
     /// through, with warning 45 when what the open hides belongs to another
     /// type (`check_shadowing`, 415-418).
+    ///
+    /// One of this unit read through an alias of its module declines, as a value and a
+    /// written type do: OCaml names its type by the alias (`M3.t`), and [`Walker::resolve`]
+    /// answers the type of the module itself. An exception without arguments names no
+    /// type but `exn`. To be removed when a type of the unit has a
+    /// row under a `Spelling` (R6d step 1, part 2; decision 113).
     fn use_member(&mut self, found: Found, key: Key, owner: u32, loc: u32) -> Result<(), Stop> {
+        let exception = self.extension_binder(found.item);
+        let annot = &mut self.annot;
+        if let ResolvedKind::Binder(_) = found.item.kind()
+            && (exception == NONE || {
+                let member = annot.scopes.binders.payload[exception as usize];
+                self.decls.members[member as usize].flags >> MEMBER_ARGS_SHIFT != 0
+            })
+            && (found.layer != NONE || !annot.st.modules.is_empty())
+        {
+            let AnnotState {
+                foreign, modules, ..
+            } = &mut *annot.st;
+            let spelling = foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
+            if spelling != NONE {
+                return Err(Stop::Declined(Declined::AliasedLocalType));
+            }
+        }
         if let Some(hidden) = self.annot.scopes.use_found(found, key, loc) {
             let (other, _) = self.resolve(hidden)?;
             if !self.same_type(owner, other) {
