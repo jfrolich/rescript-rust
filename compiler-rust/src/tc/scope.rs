@@ -473,6 +473,12 @@ pub trait UnitSource {
     /// The published segment of the unit `name`, or `None` when there is no
     /// such unit. Not on a per-lookup path.
     fn segment(&mut self, name: &str) -> Option<Arc<Segment>>;
+
+    /// The interface of the unit being checked, `name`, which its own code cannot name.
+    /// Once a unit that has one. (R6f)
+    fn interface(&mut self, name: &str) -> Option<Arc<Segment>> {
+        self.segment(name)
+    }
 }
 
 /// The lengths that [`Scopes::freeze`] records and [`Scopes::reset`]
@@ -568,6 +574,9 @@ pub enum WarningKind {
     /// attributes. `a`: its row in `WalkState::external`, `b`: its
     /// number. (R6e)
     External,
+    /// Warning 3 of the inclusion of the unit in its interface, at the file: an item is
+    /// deprecated and the interface does not say so. `a`: its binder. (R6f)
+    DeprecatedInclusion,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
     /// formed, 1 for a payload that is no string.
@@ -645,6 +654,11 @@ pub struct Scopes {
     pub paths: Vec<PathStep>,
     /// By binder, ascending. Per unit.
     pub deprecations: Vec<Deprecation>,
+    /// The binders whose `@deprecated` says nothing at a use, being a record without a
+    /// `reason`, but does in an inclusion (`deprecated_of_attrs`,
+    /// compiler/ml/builtin_attributes.ml:60). In order, once
+    /// `Worker::tell_deprecated_lets` has put those of `let`s with them. (R6f)
+    pub quiet_deprecations: Vec<Binder>,
     /// Runs of layers without a key. Per unit.
     pub passed: Vec<Passed>,
     /// By [`Key`]: the newest row of `passed`, or [`NONE`]; a key beyond the
@@ -887,6 +901,7 @@ impl Scopes {
         self.notes.clear();
         self.paths.clear();
         self.deprecations.clear();
+        self.quiet_deprecations.clear();
         for row in self.passed.drain(..) {
             self.passed_heads[row.key as usize] = NONE;
         }
@@ -1373,6 +1388,18 @@ impl Scopes {
         self.missing_units.push(name);
     }
 
+    /// The index of `segment`, which `name` names: the one this worker has, or a new
+    /// one ([`Scopes::add_unit`]). The unit is neither found by its name for that nor
+    /// logged as read. O(1).
+    pub fn known_unit(&mut self, name: Name, segment: Arc<Segment>) -> u32 {
+        self.grow_unit_heads(name);
+        let known = self.known_units[name.0 as usize];
+        match self.units.get(known as usize) {
+            Some(slot) if Arc::ptr_eq(&slot.segment, &segment) => known,
+            _ => self.add_unit(name, segment),
+        }
+    }
+
     /// 2 steps, one load when this unit asked before (the second is the read
     /// it logs); otherwise one call of `source`, and
     /// [`Scopes::add_unit`] when the worker has not read that segment, or
@@ -1383,11 +1410,7 @@ impl Scopes {
         match self.unit_heads[name.0 as usize] {
             NONE => match source.segment(self.names.text(name)) {
                 Some(segment) => {
-                    let known = self.known_units[name.0 as usize];
-                    let unit = match self.units.get(known as usize) {
-                        Some(slot) if Arc::ptr_eq(&slot.segment, &segment) => known,
-                        _ => self.add_unit(name, segment),
-                    };
+                    let unit = self.known_unit(name, segment);
                     self.unit_heads[name.0 as usize] = unit;
                     self.read_unit(unit, super::names::READ);
                     Some(unit)

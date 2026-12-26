@@ -79,6 +79,7 @@ impl<'a> Types<'a> {
             st,
             publisher,
             w,
+            includes: _,
         } = worker;
         let decls = &*decls;
         let held = Held { scopes, decls, w };

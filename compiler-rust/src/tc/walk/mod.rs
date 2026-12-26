@@ -295,6 +295,9 @@ pub enum ErrorKind {
     TypeParamsNotSupported,
     /// A value has the `t#row` of a fixed type in its type. `a`: its binder.
     RowTypeInSignature,
+    /// The unit is not what its interface says (`Includemod.Error`). `a`: the binder
+    /// that differs, or [`NONE`] when items are missing; `Worker::includes` has the rest.
+    NotIncluded,
     /// `Jsx_unboxed_props`, at the element: its props are an unboxed record.
     JsxUnboxedProps,
     /// `Jsx_component_without_make`: the path of the element is a module without

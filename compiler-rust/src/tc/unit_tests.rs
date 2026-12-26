@@ -526,11 +526,10 @@ fn generated_files_stop_at_the_first_reason() {
     );
 }
 
-/// An implementation with an interface is never `Ok`, however little it has:
-/// that it is included in the interface is not checked. What its items decline
-/// for comes first. The interface is a unit like any other.
+/// An implementation whose interface is not there is never `Ok`: today's checker
+/// says so. Its own errors come first. The interface is a unit like any other.
 #[test]
-fn a_unit_with_an_interface_is_not_checked_to_its_end() {
+fn a_unit_without_its_interface_is_not_checked_to_its_end() {
     let mut worker = Worker::new();
     let mut with_interface = |text: &str| {
         let (arena, structure) = parsed(text);
@@ -543,8 +542,7 @@ fn a_unit_with_an_interface_is_not_checked_to_its_end() {
     let interface = Err(Stop::Declined(Declined::Interface));
     assert_eq!(with_interface("type t = int"), interface);
     assert_eq!(with_interface(""), interface);
-    // The walk does not start: today's checker finds the error.
-    assert_eq!(with_interface("type t = nothing"), interface);
+    assert_eq!(with_interface("type t = nothing"), Err(Stop::Error));
     assert_eq!(
         with_interface("type t = int\n%%ext"),
         Err(Stop::Declined(Declined::ExtensionItem))

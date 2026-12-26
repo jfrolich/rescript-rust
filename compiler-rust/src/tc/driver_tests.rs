@@ -2,8 +2,9 @@
 //! `compile_source_in_process` under `both`, and what the checker was asked and
 //! answered. What it answers for a unit it is given is `unit_tests`'.
 
+use super::Stop;
 use super::bridge::units::units_read;
-use super::{Declined, Stop};
+use super::include_tests::TYPES;
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::cmi::portable_types::PortablePersStruct;
 use crate::context::IdGenerator;
@@ -164,21 +165,107 @@ fn a_unit_that_is_not_converted_fails_the_one_that_names_it() {
     assert!(compiled.unwrap_err().contains("broken on purpose"));
 }
 
-/// The driver says whether an implementation has an interface.
+/// The driver says whether an implementation has an interface, and the new checker
+/// compares the two.
 #[test]
-fn an_implementation_with_an_interface_is_not_checked_to_its_end() {
+fn an_implementation_is_included_in_its_interface() {
     let mut build = Build::new();
     build.add("Own", "type t = int");
     let (compiled, answer) = build.compile("Own", "type t = int", true);
-    assert_eq!(answer, Some(Ok(Err(Stop::Declined(Declined::Interface)))));
+    assert_eq!(answer, CHECKED);
     // Its interface is what the registry has of it, and the inclusion reads it.
     assert_eq!(compiled.err(), None);
-    let (compiled, _) = build.compile("Own", "type t = string", true);
+    let (compiled, answer) = build.compile("Own", "type t = string", true);
     assert!(compiled.is_err(), "the interface has another type");
+    assert_eq!(answer, REFUSED);
     // Its code does not see its interface (compiler/ml/env.ml:1094).
     let (compiled, _) = build.compile("Own", "type t = int\ntype u = Own.t", true);
     let error = compiled.unwrap_err();
     assert!(error.contains("Own can't be found"), "{error}");
+}
+
+/// Both checkers give OCaml's verdict for an implementation and its interface, one
+/// after another in one worker: a disagreement is an error of the compile.
+#[test]
+fn units_with_an_interface_have_todays_verdict() {
+    const CELL: &str = "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N | S('a)\n";
+    let weak = [
+        (
+            "let r: cell<opt<int>> = {contents: N}",
+            "let r = {contents: N}",
+            true,
+        ),
+        // Nothing asks for a type of what the interface hides.
+        ("let one = 1", "let one = 1\nlet r = {contents: N}", true),
+        // The first value gives the variable its type.
+        (
+            "let r: cell<opt<int>> = {contents: N}\nlet s: cell<opt<string>> = {contents: N}",
+            "let r = {contents: N}\nlet s = r",
+            false,
+        ),
+        (
+            "let r: cell<opt<int>> = {contents: N}\nlet s: cell<opt<int>> = {contents: N}",
+            "let r = {contents: N}\nlet s = r",
+            true,
+        ),
+    ];
+    let externals = [
+        (
+            "external f: int => int = \"f\"",
+            "external f: int => int = \"f\"",
+            true,
+        ),
+        (
+            "external f: int => int = \"g\"",
+            "external f: int => int = \"f\"",
+            false,
+        ),
+        // The arity is the type's, also when the interface does not show it.
+        (
+            "type fn\nexternal f: fn = \"f\"",
+            "type fn = int => int\nexternal f: int => int = \"f\"",
+            false,
+        ),
+        (
+            "@module(\"m\") external f: int => int = \"f\"",
+            "external f: int => int = \"f\"",
+            false,
+        ),
+        (
+            "external f: int => int = \"%identity\"",
+            "external f: 'a => 'a = \"%identity\"",
+            true,
+        ),
+        ("external f: int = \"f\"", "external f: int = \"f\"", true),
+        (
+            "@val external f: int => int = \"f\"",
+            "external f: int => int = \"f\"",
+            true,
+        ),
+        (
+            "external f: int => int = \"f\"",
+            "external f: int => int = \"g\"\nexternal f: int => int = \"f\"",
+            true,
+        ),
+    ];
+    let externals =
+        externals.map(|(want, have, accepted)| (want.to_string(), have.to_string(), accepted));
+    let types = TYPES
+        .iter()
+        .map(|&(want, have, differs)| (want.to_string(), have.to_string(), differs.is_empty()));
+    let weak = weak
+        .map(|(want, have, accepted)| (format!("{CELL}{want}"), format!("{CELL}{have}"), accepted));
+    let mut wrong = Vec::new();
+    for (want, have, accepted) in types.chain(weak).chain(externals) {
+        let mut build = Build::new();
+        build.add("Own", &want);
+        let (compiled, answer) = build.compile("Own", &have, true);
+        let expected = if accepted { CHECKED } else { REFUSED };
+        if answer != expected || compiled.is_ok() != accepted {
+            wrong.push(format!("{want}\n / {have}\n  {answer:?}, {compiled:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The opens and flags a file sets for itself, and those of the build.

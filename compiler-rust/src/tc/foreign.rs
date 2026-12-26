@@ -1270,6 +1270,15 @@ impl ForeignType {
     }
 }
 
+/// Whether there is a `@deprecated` among `attributes` (`deprecated_of_attrs`,
+/// compiler/ml/builtin_attributes.ml:60). O(attributes). (R6f)
+pub(super) fn is_deprecated(segment: &Segment, attributes: super::segment::Range) -> bool {
+    let range = attributes.start as usize..(attributes.start + attributes.len) as usize;
+    segment.signature.attributes[range]
+        .iter()
+        .any(|attribute| segment.text(attribute.name) == "deprecated")
+}
+
 /// Whether the `@deprecated` among `attributes` warns: a record without a
 /// `reason` does not (`deprecated_of_attrs_with_migrate`, compiler/ml/
 /// builtin_attributes.ml:68-112). O(attributes).

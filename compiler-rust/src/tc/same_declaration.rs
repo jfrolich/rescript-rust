@@ -13,19 +13,21 @@ use std::collections::HashMap;
 
 use super::decl::{
     ABSTRACT, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
-    MEMBER_WARNS, MemberRow, PRIVATE, RECORD, RECORD_ARRAY, VARIANT, own_type,
+    MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
+    own_type,
 };
 use super::decl_properties::{INJECTIVE, INV, NEG, POS};
 use super::expand::{ExpandMode, MAY_NEG, MAY_POS};
-use super::foreign::Origin;
+use super::foreign::{Origin, is_deprecated};
 use super::graph::{NONE, Ty, VAR};
+use super::include::Tables;
 use super::name_table::Name;
-use super::scope::{Binder, POSITIVE, PRIVATIZE};
+use super::scope::{Binder, POSITIVE, PRIVATIZE, WarningKind};
 use super::segment::{
-    ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DECL_UNBOXED, DeclarationKind,
-    LiteralRow, RecordRepresentationRow, RuntimeConstructorRow, Segment, ShapeRow, TypeDecl,
+    ConstructorArgumentsRow, ConstructorRow, DECL_IMMEDIATE, DECL_PRIVATE, DECL_UNBOXED,
+    DeclarationKind, LiteralRow, RecordRepresentationRow, RuntimeConstructorRow, Segment, ShapeRow,
+    TypeDecl,
 };
-use super::walk::Walker;
 use super::{Declined, Stop};
 
 /// One way in which two declarations differ (`type_mismatch`), in the order OCaml
@@ -114,12 +116,17 @@ impl Want<'_> {
         self.decl.flags & DECL_PRIVATE != 0
     }
 
+    /// O(1).
+    fn constructor(self, position: u32) -> ConstructorRow {
+        let member = self.segment.members[(self.decl.members + position) as usize];
+        self.segment.signature.constructors[member.args as usize]
+    }
+
     /// The roots of the arguments of a constructor, or `None` when it has an inline
     /// record or states its result: no constructor of the unit does. O(1).
     fn arguments(self, position: u32) -> Option<std::ops::Range<u32>> {
         let pools = &self.segment.signature;
-        let member = self.segment.members[(self.decl.members + position) as usize];
-        let constructor = pools.constructors[member.args as usize];
+        let constructor = self.constructor(position);
         match pools.constructor_arguments[constructor.arguments as usize] {
             ConstructorArgumentsRow::Tuple(roots) if constructor.result == NONE => {
                 Some(roots.start..roots.start + roots.len)
@@ -177,21 +184,19 @@ impl Declarations {
     /// more a field with those before it that agree (n * n, as OCaml).
     pub fn include(
         &mut self,
-        walker: &mut Walker<'_>,
+        tables: &mut Tables<'_>,
         have: u32,
         origin: Origin,
         declaration: u32,
     ) -> Result<bool, Stop> {
         self.reset();
-        let segment = walker.annot.scopes.units[origin.unit as usize]
-            .segment
-            .clone();
+        let segment = tables.scopes.units[origin.unit as usize].segment.clone();
         let want = Want {
             segment: &segment,
             decl: segment.type_declarations[declaration as usize],
             declaration,
         };
-        let difference = self.compare(walker, have, origin, want)?;
+        let difference = self.compare(tables, have, origin, want)?;
         self.differences.extend(difference);
         Ok(self.differences.is_empty())
     }
@@ -199,12 +204,12 @@ impl Declarations {
     /// The first difference that is no member's; those of members are pushed.
     fn compare(
         &mut self,
-        walker: &mut Walker<'_>,
+        tables: &mut Tables<'_>,
         have: u32,
         origin: Origin,
         want: Want<'_>,
     ) -> Result<Option<Difference>, Stop> {
-        let own = walker.decls.rows[have as usize];
+        let own = tables.decls.rows[have as usize];
         let arity = usize::from(own.arity);
         if own.arity != want.decl.arity {
             return Ok(Some(Difference::Arity));
@@ -218,8 +223,8 @@ impl Declarations {
         {
             return Ok(Some(Difference::Privacy));
         }
-        self.translate(walker, origin, want)?;
-        if let Some(difference) = self.manifests(walker, have, want) {
+        self.translate(tables, origin, want)?;
+        if let Some(difference) = self.manifests(tables, have, want) {
             return Ok(Some(difference));
         }
         let pools = &want.segment.signature;
@@ -248,11 +253,11 @@ impl Declarations {
                     true => POSITIVE,
                     false => PRIVATIZE,
                 };
-                self.mark(walker, have, own.member_len, usage);
-                self.variants(walker, have, want, first_tag)?;
+                self.mark(tables, have, own.member_len, usage);
+                self.variants(tables, have, want, first_tag)?;
             }
             (RECORD, DeclarationKind::Record) => {
-                self.records(walker, have, want);
+                self.records(tables, have, want);
                 let array = pools.record_representations[details.representation as usize]
                     == RecordRepresentationRow::Array;
                 if self.differences.is_empty() && array != (own.flags & RECORD_ARRAY != 0) {
@@ -271,7 +276,7 @@ impl Declarations {
         if !opaque && !private || arity == 0 {
             return Ok(None);
         }
-        let c = &mut *walker.annot.c;
+        let c = &mut *tables.c;
         let first = c.types.variances[have as usize] as usize;
         let have_variance = &c.types.occurs[first..first + arity];
         let want_variance = &pools.variance[want.decl.variance as usize..][..arity];
@@ -294,7 +299,7 @@ impl Declarations {
     /// The wanted types in one session, in the order parameters, manifest, members.
     fn translate(
         &mut self,
-        walker: &mut Walker<'_>,
+        tables: &mut Tables<'_>,
         origin: Origin,
         want: Want<'_>,
     ) -> Result<(), Stop> {
@@ -308,7 +313,7 @@ impl Declarations {
             #[cfg(test)]
             super::steps::tick();
             let member = segment.members[(decl.members + at) as usize];
-            let name = walker.annot.scopes.names.intern(segment.text(member.name));
+            let name = tables.scopes.names.intern(segment.text(member.name));
             self.members.push((name, self.roots.len() as u32));
             match decl.kind {
                 DeclarationKind::Record => self
@@ -320,15 +325,14 @@ impl Declarations {
                 }
             }
         }
-        let annot = &mut walker.annot;
-        annot
+        tables
             .st
             .foreign
             .roots(
-                annot.c,
-                &mut annot.st.declared,
-                annot.scopes,
-                annot.units,
+                tables.c,
+                &mut tables.st.declared,
+                tables.scopes,
+                tables.units,
                 origin,
                 &self.roots,
                 &mut self.wanted,
@@ -338,21 +342,21 @@ impl Declarations {
 
     /// `equal env true (params1 @ left) (params2 @ right)`, of what stands in `left` and
     /// `right` after the parameters.
-    fn equal(&self, walker: &mut Walker<'_>) -> bool {
-        walker.annot.c.equal(true, &self.left, &self.right)
+    fn equal(&self, tables: &mut Tables<'_>) -> bool {
+        tables.c.equal(true, &self.left, &self.right)
     }
 
     /// The parameters of both in `left` and `right`, nothing after them. 1 step a
     /// parameter.
-    fn parameters(&mut self, walker: &Walker<'_>, have: u32) {
-        let own = walker.decls.rows[have as usize];
+    fn parameters(&mut self, tables: &Tables<'_>, have: u32) {
+        let own = tables.decls.rows[have as usize];
         self.left.clear();
         self.right.clear();
         if own.arity != 0 {
             let first = own.params as usize;
             let arity = usize::from(own.arity);
             self.left
-                .extend_from_slice(&walker.decls.params[first..first + arity]);
+                .extend_from_slice(&tables.decls.params[first..first + arity]);
             self.right.extend_from_slice(&self.wanted[..arity]);
         }
     }
@@ -360,22 +364,22 @@ impl Declarations {
     /// The parameters and the manifests (includecore.ml:568-586).
     fn manifests(
         &mut self,
-        walker: &mut Walker<'_>,
+        tables: &mut Tables<'_>,
         have: u32,
         want: Want<'_>,
     ) -> Option<Difference> {
-        let own = walker.decls.rows[have as usize];
-        self.parameters(walker, have);
+        let own = tables.decls.rows[have as usize];
+        self.parameters(tables, have);
         if want.decl.manifest == NONE || own.manifest.0 == NONE {
-            if !self.equal(walker) {
+            if !self.equal(tables) {
                 return Some(Difference::Constraint);
             }
             if want.decl.manifest == NONE {
                 return None;
             }
             let manifest = self.wanted[usize::from(own.arity)];
-            let itself = own_type(&mut walker.annot.c.g, have, &self.right);
-            let same = walker.annot.c.equal(false, &[itself], &[manifest]);
+            let itself = own_type(&mut tables.c.g, have, &self.right);
+            let same = tables.c.equal(false, &[itself], &[manifest]);
             return (!same).then_some(Difference::Manifest);
         }
         // `check_super` (156-166): against a private manifest, that of the unit is
@@ -386,10 +390,10 @@ impl Declarations {
         loop {
             #[cfg(test)]
             super::steps::tick();
-            if self.equal(walker) {
+            if self.equal(tables) {
                 return None;
             }
-            let c = &mut *walker.annot.c;
+            let c = &mut *tables.c;
             let last = self.left.last_mut().expect("the manifest");
             let next = match want.private() {
                 true => c
@@ -405,12 +409,12 @@ impl Declarations {
     }
 
     /// Each constructor of the type is used (`Env.mark_constructor_used`). 1 step each.
-    fn mark(&self, walker: &mut Walker<'_>, have: u32, members: u32, usage: u8) {
-        let [_, first] = walker.decls.uses.binders[have as usize];
+    fn mark(&self, tables: &mut Tables<'_>, have: u32, members: u32, usage: u8) {
+        let [_, first] = tables.decls.uses.binders[have as usize];
         for at in 0..members {
             #[cfg(test)]
             super::steps::tick();
-            walker.annot.scopes.mark(Binder(first + at), usage);
+            tables.scopes.mark(Binder(first + at), usage);
         }
     }
 
@@ -418,27 +422,31 @@ impl Declarations {
     /// type's first row of `runtime_constructors`.
     fn variants(
         &mut self,
-        walker: &mut Walker<'_>,
+        tables: &mut Tables<'_>,
         have: u32,
         want: Want<'_>,
         first_tag: u32,
     ) -> Result<(), Stop> {
-        let own = walker.decls.rows[have as usize];
-        let reordered = self.align(walker, own.members, own.member_len);
-        self.parameters(walker, have);
+        let own = tables.decls.rows[have as usize];
+        let type_index = have;
+        let reordered = self.align(tables, own.members, own.member_len);
+        self.parameters(tables, have);
         let arity = self.left.len();
         for at in 0..self.aligned.len() {
             let Aligned::Both { have, want: other } = self.aligned[at] else {
                 self.unpaired(at);
                 continue;
             };
-            let member = walker.decls.members[(own.members + have) as usize];
+            let member = tables.decls.members[(own.members + have) as usize];
             if member.flags & MEMBER_RESULT != 0 {
                 return Err(Stop::Declined(Declined::GadtConstructor));
             }
-            // Warning 3 of an inclusion has no row yet.
-            if member.flags & MEMBER_WARNS != 0 {
-                return Err(Stop::Declined(Declined::Interface));
+            if member.flags & (MEMBER_WARNS | MEMBER_WARNS_QUIETLY) != 0
+                && !is_deprecated(want.segment, want.constructor(other).attributes)
+            {
+                let [_, first] = tables.decls.uses.binders[type_index as usize];
+                let kind = WarningKind::DeprecatedInclusion;
+                tables.scopes.warn(kind, NONE, first + have, 0);
             }
             let difference = match want.arguments(other) {
                 None => Some(Difference::MemberType { have }),
@@ -448,8 +456,8 @@ impl Declarations {
                 Some(roots) => {
                     self.left.truncate(arity);
                     self.right.truncate(arity);
-                    self.both(walker, member, other, roots.len());
-                    if !self.equal(walker) {
+                    self.both(tables, member, other, roots.len());
+                    if !self.equal(tables) {
                         Some(Difference::MemberType { have })
                     } else if !want.plain_tag(first_tag, other) {
                         Some(Difference::ConstructorTag { have })
@@ -467,28 +475,28 @@ impl Declarations {
     }
 
     /// The types of a member of each in `left` and `right`.
-    fn both(&mut self, walker: &Walker<'_>, have: MemberRow, want: u32, count: usize) {
+    fn both(&mut self, tables: &Tables<'_>, have: MemberRow, want: u32, count: usize) {
         let first = self.members[want as usize].1 as usize;
         self.left
-            .extend_from_slice(&walker.decls.types[have.types()]);
+            .extend_from_slice(&tables.decls.types[have.types()]);
         self.right
             .extend_from_slice(&self.wanted[first..first + count]);
     }
 
     /// `compare_records`.
-    fn records(&mut self, walker: &mut Walker<'_>, have: u32, want: Want<'_>) {
-        let own = walker.decls.rows[have as usize];
-        let reordered = self.align(walker, own.members, own.member_len);
+    fn records(&mut self, tables: &mut Tables<'_>, have: u32, want: Want<'_>) {
+        let own = tables.decls.rows[have as usize];
+        let reordered = self.align(tables, own.members, own.member_len);
         let member =
-            |walker: &Walker<'_>, at: u32| walker.decls.members[(own.members + at) as usize];
-        self.parameters(walker, have);
+            |tables: &Tables<'_>, at: u32| tables.decls.members[(own.members + at) as usize];
+        self.parameters(tables, have);
         let arity = self.left.len();
         for at in 0..self.aligned.len() {
             if let Aligned::Both { have, want } = self.aligned[at] {
-                self.both(walker, member(walker, have), want, 1);
+                self.both(tables, member(tables, have), want, 1);
             }
         }
-        let together = self.equal(walker);
+        let together = self.equal(tables);
         self.left.truncate(arity);
         self.right.truncate(arity);
         for at in 0..self.aligned.len() {
@@ -496,7 +504,7 @@ impl Declarations {
                 self.unpaired(at);
                 continue;
             };
-            let row = member(walker, have);
+            let row = member(tables, have);
             let published = want.segment.members[(want.decl.members + other) as usize];
             let label = want.segment.signature.labels[published.args as usize];
             if label.mutable != (row.flags & MEMBER_MUTABLE != 0) {
@@ -515,8 +523,8 @@ impl Declarations {
                 continue;
             }
             // With the fields before it that agree.
-            self.both(walker, row, other, 1);
-            if !self.equal(walker) {
+            self.both(tables, row, other, 1);
+            if !self.equal(tables) {
                 self.left.pop();
                 self.right.pop();
                 // The type of an optional field is an option, which is said already.
@@ -543,8 +551,8 @@ impl Declarations {
     /// `align` (includecore.ml:377-385): the members of both lined up in `aligned`,
     /// and whether those that both have are in another order. 1 step a member; the
     /// tables are made only when some name differs.
-    fn align(&mut self, walker: &Walker<'_>, first: u32, count: u32) -> bool {
-        let own = &walker.decls.members[first as usize..(first + count) as usize];
+    fn align(&mut self, tables: &Tables<'_>, first: u32, count: u32) -> bool {
+        let own = &tables.decls.members[first as usize..(first + count) as usize];
         let in_place = own.len() == self.members.len()
             && own.iter().zip(&self.members).all(|(have, want)| {
                 #[cfg(test)]

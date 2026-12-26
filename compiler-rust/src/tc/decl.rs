@@ -99,6 +99,9 @@ pub const MEMBER_OPTIONAL: u32 = 8;
 /// A constructor with `@deprecated`: a use warns (`check_deprecated`,
 /// compiler/ml/typecore.ml:1559, 4691). (R5b-2)
 pub const MEMBER_WARNS: u32 = 16;
+/// A constructor of the unit whose `@deprecated` is a record without a `reason`: a use
+/// does not warn, an inclusion does. (R6f)
+pub const MEMBER_WARNS_QUIETLY: u32 = 64;
 /// A constructor with `@warn_on_literal_pattern`: warning 52 for a constant as
 /// its argument in a pattern (1580-1584). (R5b-2)
 pub const MEMBER_LITERAL: u32 = 32;
@@ -1205,7 +1208,7 @@ impl Decls {
                 flags |= super::foreign::attribute_flag(annot.arena.get_string(name.txt));
             }
             if flags & MEMBER_WARNS != 0 && !reads_a_reason(annot.arena, constructor)? {
-                flags &= !MEMBER_WARNS;
+                flags ^= MEMBER_WARNS | MEMBER_WARNS_QUIETLY;
             }
             self.member(annot, constructor.pcd_name.txt, types, flags)?;
             types += len;

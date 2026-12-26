@@ -151,14 +151,16 @@ impl Tree for TypedSignature {
 /// Whether the unit is compiled from its rows, asked before anything of it is made:
 /// [`tree`] cannot decline. A unit with a warning is not (decision 162), and one with a
 /// derived item not yet: its rows are in `WalkState::derived` (decision 231). Nor is one
-/// with a module or an `open`, whose items and expressions have no tree here, or with a
+/// with an interface, whose coercion the rest of the compile takes from today's inclusion,
+/// or with a module or an `open`, whose items and expressions have no tree here, or with a
 /// polymorphic variant, an object, a coercion or a pattern `...t`: [`tree`] has no form
 /// for them yet. `Checked::report`, and one comparison a descriptor of the unit's types.
 pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
     let plain = |extra: &ExtraDescriptor| {
         matches!(extra, ExtraDescriptor::Poly | ExtraDescriptor::Univar(_))
     };
-    !checked.w.modules
+    !unit.has_interface
+        && !checked.w.modules
         && !checked.w.rows.formless
         && checked.c.extras.descriptors.iter().all(plain)
         && checked.w.derived.bindings.is_empty()

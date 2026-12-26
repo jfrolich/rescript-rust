@@ -391,6 +391,21 @@ struct Rebuild<'s> {
     visits: u64,
 }
 
+/// The externals of a segment as today's descriptions, for the comparison of two
+/// externals (`Primitive.coercible`). O(the strings of the segment) to make.
+pub(crate) struct Externals<'s>(Rebuild<'s>);
+
+impl<'s> Externals<'s> {
+    pub(crate) fn new(segment: &'s Segment) -> Self {
+        Externals(Rebuild::new(segment, false))
+    }
+
+    /// Row `row` of `SignaturePools::primitives`. O(its description).
+    pub(crate) fn get(&self, row: u32) -> PrimitiveDescription {
+        self.0.primitive(row)
+    }
+}
+
 impl<'s> Rebuild<'s> {
     /// O(strings + bytes + unresolved components log unresolved components):
     /// validate strings once and reserve missing-name diagnostic indices.

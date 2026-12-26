@@ -4,12 +4,10 @@
 
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::graph::NONE;
-use super::include::{How, Includes, Mismatch, Wanted};
+use super::include::{How, Includes, Mismatch, Tables, Wanted};
 use super::module::Structure;
 use super::name_table::Name;
 use super::scope::{POSITIVE, Scopes, USED};
-use super::walk::Walker;
-use super::walk::typetexp::Annot;
 use super::{Stop, steps};
 
 fn side_of(want: &str) -> NewSide {
@@ -44,6 +42,7 @@ fn included<T>(
         .signature;
     let mut includes = Includes::default();
     let worker = &mut side.worker;
+    worker.tell_deprecated_lets();
     // `walk` ended the unit as one without an interface, which exports all it has.
     let binders = &mut worker.scopes.binders;
     for at in worker.scopes.frozen.binders as usize..binders.used.len() {
@@ -53,23 +52,22 @@ fn included<T>(
         log: worker.scopes.frozen.log,
         first: worker.scopes.frozen.binders,
     };
-    let mut walker = Walker {
-        annot: Annot {
-            c: &mut worker.c,
-            scopes: &mut worker.scopes,
-            arena: &arena,
-            st: &mut worker.st,
-            units: &mut side.units,
-        },
-        decls: &mut worker.decls,
-        w: &mut worker.w,
-        unit: unit.items,
+    let mut tables = Tables {
+        c: &mut worker.c,
+        scopes: &mut worker.scopes,
+        decls: &worker.decls,
+        st: &mut worker.st,
+        schemes: &worker.w.schemes,
+        units: &mut side.units,
+        arena: &arena,
+        items: unit.items,
+        arities: &worker.w.arities,
     };
     let want = Wanted {
         unit: unit_index,
         signature,
     };
-    let answer = includes.include(&mut walker, whole, want);
+    let answer = includes.include(&mut tables, whole, want);
     let read = read(side, &includes);
     side.worker.reset();
     assert_eq!(side.worker.st.foreign.live(), 0, "{have}");
@@ -167,6 +165,12 @@ fn values_are_included_as_ocaml_includes_them() {
             "let f = (x: int) => x",
             "differs f",
         ),
+        // Two externals: neither has a place.
+        (
+            "external f: int => int = \"%identity\"\nlet x = 1",
+            "external g: int => int = \"%negint\"\nlet x = 1\nexternal f: 'a => 'a = \"%identity\"",
+            "= x@0",
+        ),
         // The order of the names of a pattern (typedtree.ml:497-529).
         (
             "let r1 = 1\nlet w = (1, 2)\nlet y = 1",
@@ -189,223 +193,225 @@ fn values_are_included_as_ocaml_includes_them() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The differences between two declarations; each answer is OCaml's, as an interface
-/// and an implementation, in OCaml's order. Empty: accepted.
+/// A wanted signature, a structure, and how they differ: OCaml's answer for the two as
+/// an interface and an implementation. Empty: accepted.
+pub(super) const TYPES: &[(&str, &str, &str)] = &[
+    ("type t", "type t = int", ""),
+    ("type t = int", "type t", "Manifest"),
+    ("type t = int", "type t = int", ""),
+    ("type t = int", "type u = int\ntype t = u", ""),
+    ("type t = string", "type t = int", "Manifest"),
+    ("type u\ntype t = u", "type u = int\ntype t = int", ""),
+    (
+        "type u\ntype t = u",
+        "type u = int\ntype t = string",
+        "Manifest",
+    ),
+    ("type t<'a>", "type t<'a> = int", ""),
+    ("type t<'a>", "type t", "Arity"),
+    ("type t", "type t<'a>", "Arity"),
+    ("type t<'a, 'b> = ('a, 'b)", "type t<'b, 'a> = ('b, 'a)", ""),
+    (
+        "type t<'a, 'b> = ('a, 'b)",
+        "type t<'b, 'a> = ('a, 'b)",
+        "Manifest",
+    ),
+    ("type t = private int", "type t = int", ""),
+    ("type t = private int", "type v = int\ntype t = v", ""),
+    ("type t = private int", "type t = string", "Manifest"),
+    ("type t = private A | B", "type t = A | B", ""),
+    ("type t", "type t = A | B", ""),
+    ("type t", "type t = {a: int}", ""),
+    ("type t = A | B", "type t = A | B", ""),
+    ("type t = A | B", "type t = B | A", "Order"),
+    ("type t = A | B", "type t = A", "OnlyWanted { want: 1 }"),
+    ("type t = A", "type t = A | B", "OnlyHave { have: 1 }"),
+    (
+        "type t = A | B | C",
+        "type t = A | X | C",
+        "Renamed { have: 1, want: 1 }",
+    ),
+    (
+        "type t = A | B | C | D",
+        "type t = B | X | A | D | E",
+        "Renamed { have: 1, want: 2 } OnlyHave { have: 4 } Order",
+    ),
+    (
+        "type t = A(int)",
+        "type t = A",
+        "ConstructorArity { have: 0 }",
+    ),
+    (
+        "type t = A(int)",
+        "type t = A(string)",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type t = A(int, int)",
+        "type t = A((int, int))",
+        "ConstructorArity { have: 0 }",
+    ),
+    (
+        "type t = A({x: int})",
+        "type t = A(int)",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type rec t<'a> = A(int): t<int>",
+        "type t<'a> = A(int)",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type t = {a: int, b: string}",
+        "type t = {a: int, b: string}",
+        "",
+    ),
+    (
+        "type t = {a: int, b: string}",
+        "type t = {b: string, a: int}",
+        "Order",
+    ),
+    (
+        "type t = {a: int, b: string}",
+        "type t = {a: string, b: int}",
+        "MemberType { have: 0 } MemberType { have: 1 }",
+    ),
+    (
+        "type t = {a: int, b: string}",
+        "type t = {a: int}",
+        "OnlyWanted { want: 1 }",
+    ),
+    (
+        "type t = {mutable a: int}",
+        "type t = {a: int}",
+        "Mutable { have: 0 }",
+    ),
+    (
+        "type t = {a: int}",
+        "type t = {mutable a: int}",
+        "Mutable { have: 0 }",
+    ),
+    (
+        "type t = {a?: int}",
+        "type t = {a: option<int>}",
+        "Optional { have: 0 }",
+    ),
+    (
+        "type t = {a?: int}",
+        "type t = {a: int}",
+        "Optional { have: 0 }",
+    ),
+    (
+        "type t = {@as(\"b\") a: int}",
+        "type t = {a: int}",
+        "RuntimeName { have: 0 }",
+    ),
+    (
+        "type t = {a: int}",
+        "type t = {c: int}",
+        "Renamed { have: 0, want: 0 }",
+    ),
+    (
+        "type t = {a: int, x: int, b: int}",
+        "type t = {a: string, y: int, b: string}",
+        "MemberType { have: 0 } Renamed { have: 1, want: 1 } MemberType { have: 2 }",
+    ),
+    ("type t = {a: int}", "type t = A", "Kind"),
+    ("type t = A", "type t = {a: int}", "Kind"),
+    ("type t = ..", "type t = A", "Kind"),
+    ("type t = A", "type t = int", "Kind"),
+    ("type t = {a: int}", "type t", "Kind"),
+    (
+        "type t = @as(\"x\") A | B",
+        "type t = A | B",
+        "ConstructorTag { have: 0 }",
+    ),
+    ("type t = @as(\"A\") A | B", "type t = A | B", ""),
+    (
+        "type t = @as(\"x\") A(int) | B",
+        "type t = A(int) | B",
+        "ConstructorTag { have: 0 }",
+    ),
+    (
+        "@tag(\"k\") type t = A(int) | B",
+        "type t = A(int) | B",
+        "TagName",
+    ),
+    ("@unboxed type t = A(int)", "type t = A(int)", "Unboxed"),
+    ("@unboxed type t = {a: int}", "type t = {a: int}", "Unboxed"),
+    ("type t<+'a>", "type t<'a> = 'a", ""),
+    ("type t<+'a>", "type t<'a> = 'a => int", "Variance"),
+    ("type t<-'a>", "type t<'a> = 'a => int", ""),
+    ("type t<'a>", "type t<'a> = 'a", ""),
+    ("type t<+'a>", "type t<'a> = {mutable a: 'a}", "Variance"),
+    ("type t<+'a> = private A('a)", "type t<'a> = A('a)", ""),
+    (
+        "type t<'a> = private ('a => int)",
+        "type t<'a> = 'a => int",
+        "",
+    ),
+    ("type t<+'a> = private int", "type t<'a> = int", ""),
+    ("@immediate type t", "type t = int", ""),
+    ("@immediate type t", "type t = string", "Immediate"),
+    ("@immediate type t", "type t = A | B", ""),
+    (
+        "type rec t<'a> = Leaf | Node(t<'a>, 'a)",
+        "type rec t<'a> = Leaf | Node(t<'a>, 'a)",
+        "",
+    ),
+    (
+        "type rec t<'a> = Leaf | Node(t<'a>, 'a)",
+        "type rec t<'a> = Leaf | Node(t<int>, 'a)",
+        "MemberType { have: 1 }",
+    ),
+    (
+        "type rec a = A(b)\nand b = B(a)",
+        "type rec b = B(a)\nand a = A(b)",
+        "",
+    ),
+    (
+        "type rec a = A(b)\nand b",
+        "type rec a = A(b)\nand b = B(a)",
+        "",
+    ),
+    (
+        "type t<'a, 'b> = A('a, 'b)",
+        "type t<'a, 'b> = A('b, 'a)",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "type t<'a, 'b> = A('a) | B('b)",
+        "type t<'b, 'a> = A('b) | B('a)",
+        "",
+    ),
+    (
+        "type t<'a> constraint 'a = int",
+        "type t<'a> = int",
+        "Constraint",
+    ),
+    (
+        "type t<'a> constraint 'a = int",
+        "type t<'a> constraint 'a = int",
+        "",
+    ),
+    (
+        "type u = int\ntype t = A(u)",
+        "type u = int\ntype t = A(int)",
+        "",
+    ),
+    ("type u\ntype t = A(u)", "type u = int\ntype t = A(int)", ""),
+    (
+        "type u\ntype t = A(u)",
+        "type u = int\ntype t = A(string)",
+        "MemberType { have: 0 }",
+    ),
+];
+
+/// The differences between two declarations, in OCaml's order.
 #[test]
 fn types_are_included_as_ocaml_includes_them() {
-    let cases = [
-        ("type t", "type t = int", ""),
-        ("type t = int", "type t", "Manifest"),
-        ("type t = int", "type t = int", ""),
-        ("type t = int", "type u = int\ntype t = u", ""),
-        ("type t = string", "type t = int", "Manifest"),
-        ("type u\ntype t = u", "type u = int\ntype t = int", ""),
-        (
-            "type u\ntype t = u",
-            "type u = int\ntype t = string",
-            "Manifest",
-        ),
-        ("type t<'a>", "type t<'a> = int", ""),
-        ("type t<'a>", "type t", "Arity"),
-        ("type t", "type t<'a>", "Arity"),
-        ("type t<'a, 'b> = ('a, 'b)", "type t<'b, 'a> = ('b, 'a)", ""),
-        (
-            "type t<'a, 'b> = ('a, 'b)",
-            "type t<'b, 'a> = ('a, 'b)",
-            "Manifest",
-        ),
-        ("type t = private int", "type t = int", ""),
-        ("type t = private int", "type v = int\ntype t = v", ""),
-        ("type t = private int", "type t = string", "Manifest"),
-        ("type t = private A | B", "type t = A | B", ""),
-        ("type t", "type t = A | B", ""),
-        ("type t", "type t = {a: int}", ""),
-        ("type t = A | B", "type t = A | B", ""),
-        ("type t = A | B", "type t = B | A", "Order"),
-        ("type t = A | B", "type t = A", "OnlyWanted { want: 1 }"),
-        ("type t = A", "type t = A | B", "OnlyHave { have: 1 }"),
-        (
-            "type t = A | B | C",
-            "type t = A | X | C",
-            "Renamed { have: 1, want: 1 }",
-        ),
-        (
-            "type t = A | B | C | D",
-            "type t = B | X | A | D | E",
-            "Renamed { have: 1, want: 2 } OnlyHave { have: 4 } Order",
-        ),
-        (
-            "type t = A(int)",
-            "type t = A",
-            "ConstructorArity { have: 0 }",
-        ),
-        (
-            "type t = A(int)",
-            "type t = A(string)",
-            "MemberType { have: 0 }",
-        ),
-        (
-            "type t = A(int, int)",
-            "type t = A((int, int))",
-            "ConstructorArity { have: 0 }",
-        ),
-        (
-            "type t = A({x: int})",
-            "type t = A(int)",
-            "MemberType { have: 0 }",
-        ),
-        (
-            "type rec t<'a> = A(int): t<int>",
-            "type t<'a> = A(int)",
-            "MemberType { have: 0 }",
-        ),
-        (
-            "type t = {a: int, b: string}",
-            "type t = {a: int, b: string}",
-            "",
-        ),
-        (
-            "type t = {a: int, b: string}",
-            "type t = {b: string, a: int}",
-            "Order",
-        ),
-        (
-            "type t = {a: int, b: string}",
-            "type t = {a: string, b: int}",
-            "MemberType { have: 0 } MemberType { have: 1 }",
-        ),
-        (
-            "type t = {a: int, b: string}",
-            "type t = {a: int}",
-            "OnlyWanted { want: 1 }",
-        ),
-        (
-            "type t = {mutable a: int}",
-            "type t = {a: int}",
-            "Mutable { have: 0 }",
-        ),
-        (
-            "type t = {a: int}",
-            "type t = {mutable a: int}",
-            "Mutable { have: 0 }",
-        ),
-        (
-            "type t = {a?: int}",
-            "type t = {a: option<int>}",
-            "Optional { have: 0 }",
-        ),
-        (
-            "type t = {a?: int}",
-            "type t = {a: int}",
-            "Optional { have: 0 }",
-        ),
-        (
-            "type t = {@as(\"b\") a: int}",
-            "type t = {a: int}",
-            "RuntimeName { have: 0 }",
-        ),
-        (
-            "type t = {a: int}",
-            "type t = {c: int}",
-            "Renamed { have: 0, want: 0 }",
-        ),
-        (
-            "type t = {a: int, x: int, b: int}",
-            "type t = {a: string, y: int, b: string}",
-            "MemberType { have: 0 } Renamed { have: 1, want: 1 } MemberType { have: 2 }",
-        ),
-        ("type t = {a: int}", "type t = A", "Kind"),
-        ("type t = A", "type t = {a: int}", "Kind"),
-        ("type t = ..", "type t = A", "Kind"),
-        ("type t = A", "type t = int", "Kind"),
-        ("type t = {a: int}", "type t", "Kind"),
-        (
-            "type t = @as(\"x\") A | B",
-            "type t = A | B",
-            "ConstructorTag { have: 0 }",
-        ),
-        ("type t = @as(\"A\") A | B", "type t = A | B", ""),
-        (
-            "type t = @as(\"x\") A(int) | B",
-            "type t = A(int) | B",
-            "ConstructorTag { have: 0 }",
-        ),
-        (
-            "@tag(\"k\") type t = A(int) | B",
-            "type t = A(int) | B",
-            "TagName",
-        ),
-        ("@unboxed type t = A(int)", "type t = A(int)", "Unboxed"),
-        ("@unboxed type t = {a: int}", "type t = {a: int}", "Unboxed"),
-        ("type t<+'a>", "type t<'a> = 'a", ""),
-        ("type t<+'a>", "type t<'a> = 'a => int", "Variance"),
-        ("type t<-'a>", "type t<'a> = 'a => int", ""),
-        ("type t<'a>", "type t<'a> = 'a", ""),
-        ("type t<+'a>", "type t<'a> = {mutable a: 'a}", "Variance"),
-        ("type t<+'a> = private A('a)", "type t<'a> = A('a)", ""),
-        (
-            "type t<'a> = private ('a => int)",
-            "type t<'a> = 'a => int",
-            "",
-        ),
-        ("type t<+'a> = private int", "type t<'a> = int", ""),
-        ("@immediate type t", "type t = int", ""),
-        ("@immediate type t", "type t = string", "Immediate"),
-        ("@immediate type t", "type t = A | B", ""),
-        (
-            "type rec t<'a> = Leaf | Node(t<'a>, 'a)",
-            "type rec t<'a> = Leaf | Node(t<'a>, 'a)",
-            "",
-        ),
-        (
-            "type rec t<'a> = Leaf | Node(t<'a>, 'a)",
-            "type rec t<'a> = Leaf | Node(t<int>, 'a)",
-            "MemberType { have: 1 }",
-        ),
-        (
-            "type rec a = A(b)\nand b = B(a)",
-            "type rec b = B(a)\nand a = A(b)",
-            "",
-        ),
-        (
-            "type rec a = A(b)\nand b",
-            "type rec a = A(b)\nand b = B(a)",
-            "",
-        ),
-        (
-            "type t<'a, 'b> = A('a, 'b)",
-            "type t<'a, 'b> = A('b, 'a)",
-            "MemberType { have: 0 }",
-        ),
-        (
-            "type t<'a, 'b> = A('a) | B('b)",
-            "type t<'b, 'a> = A('b) | B('a)",
-            "",
-        ),
-        (
-            "type t<'a> constraint 'a = int",
-            "type t<'a> = int",
-            "Constraint",
-        ),
-        (
-            "type t<'a> constraint 'a = int",
-            "type t<'a> constraint 'a = int",
-            "",
-        ),
-        (
-            "type u = int\ntype t = A(u)",
-            "type u = int\ntype t = A(int)",
-            "",
-        ),
-        ("type u\ntype t = A(u)", "type u = int\ntype t = A(int)", ""),
-        (
-            "type u\ntype t = A(u)",
-            "type u = int\ntype t = A(string)",
-            "MemberType { have: 0 }",
-        ),
-    ];
     let mut wrong = Vec::new();
-    for (want, have, expected) in cases {
+    for &(want, have, expected) in TYPES {
         let got = shown(&mut side_of(want), have);
         let expected = if expected.is_empty() { "= " } else { expected };
         if got != expected {
@@ -427,6 +433,58 @@ fn a_value_names_the_types_of_the_structure() {
     assert_eq!(shown(&mut side_of(f), other), "differs f");
     let hidden = "type t = int\ntype u = t\nlet f = (x: u) => x";
     assert_eq!(shown(&mut side_of(f), hidden), "= f@0");
+}
+
+/// Warning 3 for what the structure deprecates and the signature does not, before the
+/// comparison and in the order of the signature.
+#[test]
+fn an_inclusion_tells_what_is_deprecated() {
+    use super::scope::WarningKind;
+    let cases = [
+        (
+            "let x = 1\ntype t\ntype v = A | B",
+            "@deprecated(\"x\") let x = 1\n@deprecated(\"t\") type t = int\ntype v = @deprecated(\"A\") A | B",
+            "x t A",
+        ),
+        (
+            "@deprecated(\"other\") let x = 1",
+            "@deprecated(\"x\") let x = 1",
+            "",
+        ),
+        (
+            "@deprecated({reason: \"r\"}) let x = 1",
+            "@deprecated(\"x\") let x = 1",
+            "",
+        ),
+        ("let x = 1", "@deprecated let x = 1", "x"),
+        ("let x = 1", "@deprecated({reason: \"r\"}) let x = 1", "x"),
+        // A use of these does not warn.
+        (
+            "let x = 1\ntype v = A",
+            "@deprecated({migrate: y()}) let x = 1\ntype v = @deprecated({migrate: y()}) A",
+            "x A",
+        ),
+        // Also when the item differs.
+        ("let x = \"\"", "@deprecated(\"x\") let x = 1", "x"),
+        (
+            "type t = B | A",
+            "type t = @deprecated(\"a\") A | @deprecated(\"b\") B",
+            "B A",
+        ),
+    ];
+    for (want, have, expected) in cases {
+        let (_, told) = included(&mut side_of(want), have, |side, _| {
+            let scopes = &side.worker.scopes;
+            let rows = scopes.warnings.iter();
+            let told = rows.filter(|row| row.kind == WarningKind::DeprecatedInclusion);
+            told.map(|row| {
+                assert_eq!(row.loc, NONE, "at the file");
+                text(scopes, scopes.binders.key[row.a as usize])
+            })
+            .collect::<Vec<_>>()
+        });
+        assert_eq!(told.join(" "), expected, "{want} / {have}");
+    }
 }
 
 /// What warning 37 reads of a constructor: exported, exported through a private type,

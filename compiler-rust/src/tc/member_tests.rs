@@ -181,6 +181,7 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::UndefinedMethod
         | ErrorKind::TypeParamsNotSupported
         | ErrorKind::RowTypeInSignature
+        | ErrorKind::NotIncluded
         | ErrorKind::JsxUnboxedProps
         | ErrorKind::JsxWithoutMake => "other",
         ErrorKind::NotSubtype => "subtype",

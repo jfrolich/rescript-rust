@@ -593,7 +593,11 @@ where
         |checked, deprecated| {
             if unit.options.checker == CheckerChoice::Both {
                 // One with a module of its own publishes nothing yet, and is not compared.
-                let published = checked.publish(&checked_unit, deprecated).ok();
+                // One with an interface publishes nothing: the interface has.
+                let published = match checked_unit.has_interface {
+                    true => None,
+                    false => checked.publish(&checked_unit, deprecated).ok(),
+                };
                 return Accepted { published, typed: None };
             }
             if unit.whole_tree || !rows::has_tree(checked, &checked_unit) {
