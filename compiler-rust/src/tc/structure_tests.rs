@@ -1620,6 +1620,82 @@ module N = M
     }
 }
 
+/// A type of the unit named by an alias leaves the scope of the alias, or meets a
+/// variable from before it, by the name of its own module. Each run with OCaml.
+#[test]
+fn a_type_of_the_unit_leaves_its_alias_by_the_name_of_its_module() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    for (program, name, alias) in [
+        (
+            "module A = {type t = X\ntype p = (t, t)}\nmodule M = {module N = A\nlet r = ref(N)\nlet x: N.p = (N.X, N.X)}\nlet () = M.r.contents = S(M.x)\nlet a = M.r",
+            "(A.t)",
+            "N.t",
+        ),
+        (
+            "module A = {type t = X}\nlet a = ref(N)\nmodule N = A\nlet () = a.contents = S(N.X)",
+            "(A.t)",
+            "(N.t)",
+        ),
+        (
+            "let a = ref(N)\nmodule A = {type t<'a> = int}\nmodule N = A\nlet x: N.t<opt<int>> = 1\nlet () = a.contents = S(x)",
+            "(int)",
+            "",
+        ),
+        (
+            "module A = {type t = X}\nlet f = () => {module L = {module N = A\nlet x = N.X}\nL.x}",
+            "(A.t)",
+            "N.t",
+        ),
+        (
+            "module A = {type t = X\nlet v = X}\nlet a = ref(N)\nmodule N = A\nlet () = a.contents = S(N.v)",
+            "(A.t)",
+            "(N.t)",
+        ),
+        (
+            "module O = {type t = A\ntype p = (t, t)}\nlet f = () => {module L = O\n(x: L.t, y: L.p) => (x, y)}",
+            "(O.t)",
+            "L.t",
+        ),
+    ] {
+        let text = format!("{CELL}{program}");
+        assert!(today(&library, &text), "{program}");
+        let found = difference(&library, &mut side, &text, &mut LetThrough::default());
+        assert_eq!(found, None, "{program}");
+        let new = format!("{:?}", new_values(&mut side, &text, Ways::default()));
+        assert!(new.contains(name), "{program}\n  not {name}: {new}");
+        assert!(alias.is_empty() || !new.contains(alias), "{program}: {new}");
+    }
+    let later =
+        "let r = ref(N)\nmodule A = {type t = X}\nmodule N = A\nlet () = r.contents = S(N.X)";
+    let text = format!("{CELL}{later}");
+    assert!(!today(&library, &text));
+    assert_eq!(new(&mut side, &text), Err(Stop::Error));
+}
+
+/// A name without a path is not read from the module of the path before it, also when
+/// a `let` first asks whether its pattern states a type (`Walker::names_stated`). The
+/// first four have a type outside of modules that an alias would have to copy.
+#[test]
+fn a_bare_name_is_not_read_from_the_alias_before_it() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let module = "module M = {type t = K(int)\nlet v = K(1)}\nmodule N = M\n";
+    for program in [
+        "type z = N.t = K(int)\nlet f = z => {let x = N.v\nlet K(y) = z\n(x, y)}",
+        "type z = M.t = K(int)\nlet f = z => {let x = (N.v: N.t)\nlet K(y) = z\n(x, y, z)}",
+        "type z<'a> = Z(int) constraint 'a = int\nlet f = z => {let x = N.v\nlet Z(y) = z\n(x, y)}",
+        "type z<'a> = Z('a, int) constraint 'a = N.t\nlet f = z => {let x = N.v\nlet Z(w, y) = z\n(x, y, w)}",
+        "type z = Z(int)\nlet f = z => {let x = N.v\nlet Z(y) = z\n(x, y, z)}",
+        "open M\nlet f = () => {let x = N.v\nlet K(y) = v\n(x, y)}",
+    ] {
+        let text = format!("{module}{program}");
+        assert!(today(&library, &text), "{program}");
+        let found = difference(&library, &mut side, &text, &mut LetThrough::default());
+        assert_eq!(found, None, "{program}");
+    }
+}
+
 /// Warning 4 names the type with the modules the match does not stand in (each run with
 /// OCaml). Wrong bodies: the name alone; the whole path; the path at the end of the unit.
 #[test]
