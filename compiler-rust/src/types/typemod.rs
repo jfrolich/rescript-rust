@@ -6576,7 +6576,7 @@ pub fn lookup_module_type_by_lid(
 /// persistent environments. This mirrors OCaml's Env.scrape_alias behavior.
 pub fn resolve_mod_type_to_sig(
     mty: &crate::types::decl::ModuleType,
-    env: Option<&Env>,
+    env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
 ) -> Option<crate::types::decl::Signature> {
@@ -6593,7 +6593,7 @@ fn freshened_signature_from_module_type<'a>(
     use crate::types::decl::ModuleType as DeclMty;
 
     let sig = if let Some(sig) =
-        resolve_mod_type_to_sig(mty, Some(env), &mut tctx.persistent_env, tctx.type_ctx)
+        resolve_mod_type_to_sig(mty, env, &mut tctx.persistent_env, tctx.type_ctx)
     {
         sig
     } else {
@@ -6653,178 +6653,57 @@ fn add_signature_items_to_env(
 
 fn resolve_mod_type_to_sig_impl(
     mty: &crate::types::decl::ModuleType,
-    env: Option<&Env>,
+    env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-    visiting: &mut HashSet<Path>,
+    visiting: &mut HashSet<Followed>,
 ) -> Option<crate::types::decl::Signature> {
     use crate::types::decl::ModuleType as DeclMty;
     match mty {
         DeclMty::MtySignature(sig) => Some((**sig).clone()),
         DeclMty::MtyAlias(_, path) => resolve_path_to_sig_impl(path, env, pers_env, ctx, visiting),
+        // An abstract module type has no signature, whatever module bears its
+        // name.
         DeclMty::MtyIdent(path) => {
-            resolve_modtype_path_to_sig_impl(path, env, pers_env, ctx, visiting)
-                .or_else(|| resolve_path_to_sig_impl(path, env, pers_env, ctx, visiting))
+            if !visiting.insert(Followed::ModuleType(*path)) {
+                return None;
+            }
+            let result = find_modtype_expansion(path, env, pers_env, ctx)
+                .and_then(|mty| resolve_mod_type_to_sig_impl(&mty, env, pers_env, ctx, visiting));
+            visiting.remove(&Followed::ModuleType(*path));
+            result
         }
-        _ => None,
+        DeclMty::MtyFunctor { .. } => None,
     }
 }
 
-fn resolve_modtype_path_to_sig_impl(
-    path: &Path,
-    env: Option<&Env>,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-    visiting: &mut HashSet<Path>,
-) -> Option<crate::types::decl::Signature> {
-    if !visiting.insert(*path) {
-        return None;
-    }
-
-    let result = match path.view() {
-        PathView::Pident(id) => env.and_then(|local_env| {
-            let mtd = local_env.lookup_modtype(&Path::pident(*id)).ok()?;
-            let mty = mtd.mtd_type.as_ref()?;
-            resolve_mod_type_to_sig_impl(mty, env, pers_env, ctx, visiting)
-        }),
-        PathView::Pdot(parent, name, _) => env.and_then(|local_env| {
-            let (_, mtd) = crate::types::typecore::lookup_modtype_in_resolved_path(
-                parent,
-                name.as_str(),
-                local_env,
-                pers_env,
-                ctx,
-            )?;
-            let mty = mtd.mtd_type.as_ref()?;
-            resolve_mod_type_to_sig_impl(mty, env, pers_env, ctx, visiting)
-        }),
-        PathView::Papply(_, _) => None,
-    };
-
-    visiting.remove(path);
-    result
-}
-
-/// Resolve a module/modtype path to a signature by following through local and
-/// persistent environments.
+/// The signature of the module at `path`, through the local environment and
+/// the units.
 fn resolve_path_to_sig_impl(
     path: &Path,
-    env: Option<&Env>,
+    env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-    visiting: &mut HashSet<Path>,
+    visiting: &mut HashSet<Followed>,
 ) -> Option<crate::types::decl::Signature> {
-    use crate::types::decl::SignatureItem as SigItem;
-
-    if !visiting.insert(*path) {
+    if !visiting.insert(Followed::Module(*path)) {
         return None;
     }
-
     let result = match path.view() {
-        PathView::Pident(id) => {
-            let name = id.name();
-            if let Some(local_env) = env {
-                if let Ok(md) = local_env.lookup_module(&Path::pident(*id)) {
-                    if let Some(sig) =
-                        resolve_mod_type_to_sig_impl(&md.md_type, env, pers_env, ctx, visiting)
-                    {
-                        visiting.remove(path);
-                        return Some(sig);
-                    }
-                }
-
-                if let Ok(mtd) = local_env.lookup_modtype(&Path::pident(*id)) {
-                    if let Some(mty) = &mtd.mtd_type {
-                        if let Some(sig) =
-                            resolve_mod_type_to_sig_impl(mty, env, pers_env, ctx, visiting)
-                        {
-                            visiting.remove(path);
-                            return Some(sig);
-                        }
-                    }
-                }
-
-                if (id.is_persistent() || id.stamp() == 0)
-                    && let Some(pers) = pers_env.as_mut()
-                    && let Some(sig) = pers.get_renamed_sig(name, ctx)
-                {
-                    visiting.remove(path);
-                    return Some(sig);
-                }
-            }
-
-            if let Some(pers) = pers_env.as_mut() {
-                pers.get_renamed_sig(name, ctx)
-            } else {
-                None
-            }
-        }
-        PathView::Pdot(parent, name, _) => {
-            if let Some(local_env) = env {
-                if let Some((_, sig)) = crate::types::typecore::resolve_module_signature_for_path(
-                    path, local_env, pers_env, ctx,
-                ) {
-                    visiting.remove(path);
-                    return Some(sig);
-                }
-
-                if let Some((_, mtd)) = crate::types::typecore::lookup_modtype_in_resolved_path(
-                    parent,
-                    name.as_str(),
-                    local_env,
-                    pers_env,
-                    ctx,
-                ) {
-                    if let Some(mty) = &mtd.mtd_type {
-                        if let Some(sig) =
-                            resolve_mod_type_to_sig_impl(mty, env, pers_env, ctx, visiting)
-                        {
-                            visiting.remove(path);
-                            return Some(sig);
-                        }
-                    }
-                }
-            }
-
-            let parent_sig = if let Some(local_env) = env {
-                match crate::types::typecore::resolve_module_signature_for_path(
-                    parent, local_env, pers_env, ctx,
-                ) {
-                    Some((_, sig)) => sig,
-                    None => resolve_path_to_sig_impl(parent, env, pers_env, ctx, visiting)?,
-                }
-            } else {
-                resolve_path_to_sig_impl(parent, env, pers_env, ctx, visiting)?
-            };
-            for sig_item in &parent_sig {
-                match sig_item {
-                    SigItem::SigModule(id, md, _) if id.name() == name.as_str() => {
-                        if let Some(sig) =
-                            resolve_mod_type_to_sig_impl(&md.md_type, env, pers_env, ctx, visiting)
-                        {
-                            visiting.remove(path);
-                            return Some(sig);
-                        }
-                    }
-                    SigItem::SigModtype(id, mtd) if id.name() == name.as_str() => {
-                        if let Some(mty) = &mtd.mtd_type {
-                            if let Some(sig) =
-                                resolve_mod_type_to_sig_impl(mty, env, pers_env, ctx, visiting)
-                            {
-                                visiting.remove(path);
-                                return Some(sig);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
-        }
-        _ => None,
+        PathView::Pident(id) => match env.lookup_module(path) {
+            Ok(md) => resolve_mod_type_to_sig_impl(&md.md_type, env, pers_env, ctx, visiting),
+            Err(_) if id.is_persistent() => pers_env
+                .as_mut()
+                .and_then(|pers| pers.get_renamed_sig(id.name(), ctx)),
+            Err(_) => None,
+        },
+        PathView::Pdot(..) => crate::types::typecore::resolve_module_signature_for_path(
+            path, env, pers_env, ctx,
+        )
+        .map(|(_, sig)| sig),
+        PathView::Papply(_, _) => None,
     };
-
-    visiting.remove(path);
+    visiting.remove(&Followed::Module(*path));
     result
 }
 
@@ -6996,111 +6875,31 @@ fn apply_package_constraints_to_module_type(
         constraints: &[PackageConstraint],
         pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
         ctx: &crate::types::context::TypeContext,
-        visiting: &mut HashSet<Path>,
+        visiting: &mut HashSet<Followed>,
     ) -> Option<crate::types::decl::ModuleType> {
-        if !visiting.insert(*path) {
-            return None;
+        if let PathView::Pident(_) = path.view()
+            && let Ok(md) = env.lookup_module(path)
+        {
+            return apply_package_constraints_impl(
+                env,
+                &md.md_type,
+                constraints,
+                pers_env,
+                ctx,
+                visiting,
+            );
         }
-
-        let result = match path.view() {
-            PathView::Pident(id) => {
-                let ident_path = Path::pident(*id);
-                if let Ok(mtd) = env.lookup_modtype(&ident_path) {
-                    if let Some(mty) = mtd.mtd_type.as_ref() {
-                        apply_package_constraints_impl(
-                            env,
-                            mty,
-                            constraints,
-                            pers_env,
-                            ctx,
-                            visiting,
-                        )
-                    } else {
-                        None
-                    }
-                } else if let Ok(md) = env.lookup_module(&ident_path) {
-                    apply_package_constraints_impl(
-                        env,
-                        &md.md_type,
-                        constraints,
-                        pers_env,
-                        ctx,
-                        visiting,
-                    )
-                } else {
-                    let persistent_path = Path::pident(Ident::create_persistent(id.name()));
-                    crate::types::typecore::with_resolved_module_components_for_path(
-                        &persistent_path,
-                        env,
-                        pers_env,
-                        ctx,
-                        |components| {
-                            rewrite_package_constraints_over_sig(
-                                components.signature(),
-                                constraints,
-                            )
-                        },
-                    )
-                    .and_then(|(rewritten_sig, nested_modules)| {
-                        finish_rewritten_package_sig(
-                            env,
-                            rewritten_sig,
-                            nested_modules,
-                            pers_env,
-                            ctx,
-                        )
-                    })
-                }
-            }
-            PathView::Pdot(parent, name, _) => {
-                if let Some((rewritten_sig, nested_modules)) =
-                    crate::types::typecore::with_resolved_module_components_for_path(
-                        path,
-                        env,
-                        pers_env,
-                        ctx,
-                        |components| {
-                            rewrite_package_constraints_over_sig(
-                                components.signature(),
-                                constraints,
-                            )
-                        },
-                    )
-                {
-                    finish_rewritten_package_sig(env, rewritten_sig, nested_modules, pers_env, ctx)
-                } else if let Some((_, mtd)) =
-                    crate::types::typecore::lookup_modtype_in_resolved_path(
-                        parent,
-                        name.as_str(),
-                        env,
-                        pers_env,
-                        ctx,
-                    )
-                {
-                    if let Some(mty) = mtd.mtd_type.as_ref() {
-                        apply_package_constraints_impl(
-                            env,
-                            mty,
-                            constraints,
-                            pers_env,
-                            ctx,
-                            visiting,
-                        )
-                    } else {
-                        None
-                    }
-                } else {
-                    let sig = resolve_path_to_sig_impl(path, Some(env), pers_env, ctx, visiting)?;
-                    let (rewritten_sig, nested_modules) =
-                        rewrite_package_constraints_over_sig(&sig, constraints);
-                    finish_rewritten_package_sig(env, rewritten_sig, nested_modules, pers_env, ctx)
-                }
-            }
-            PathView::Papply(_, _) => None,
-        };
-
-        visiting.remove(path);
-        result
+        let (rewritten_sig, nested_modules) =
+            crate::types::typecore::with_resolved_module_components_for_path(
+                path,
+                env,
+                pers_env,
+                ctx,
+                |components| {
+                    rewrite_package_constraints_over_sig(components.signature(), constraints)
+                },
+            )?;
+        finish_rewritten_package_sig(env, rewritten_sig, nested_modules, pers_env, ctx)
     }
 
     fn apply_package_constraints_impl(
@@ -7109,22 +6908,40 @@ fn apply_package_constraints_to_module_type(
         constraints: &[PackageConstraint],
         pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
         ctx: &crate::types::context::TypeContext,
-        visiting: &mut HashSet<Path>,
+        visiting: &mut HashSet<Followed>,
     ) -> Option<crate::types::decl::ModuleType> {
         use crate::types::decl::ModuleType as DeclMty;
 
-        match mty {
+        let followed = match mty {
             DeclMty::MtySignature(sig) => {
                 let (rewritten_sig, nested_modules) =
                     rewrite_package_constraints_over_sig(sig, constraints);
-                finish_rewritten_package_sig(env, rewritten_sig, nested_modules, pers_env, ctx)
+                return finish_rewritten_package_sig(
+                    env,
+                    rewritten_sig,
+                    nested_modules,
+                    pers_env,
+                    ctx,
+                );
             }
-            DeclMty::MtyAlias(..) | DeclMty::MtyIdent(_) => {
-                let path = mty.ident_or_alias_path().unwrap();
+            DeclMty::MtyAlias(_, path) => Followed::Module(**path),
+            DeclMty::MtyIdent(path) => Followed::ModuleType(*path),
+            DeclMty::MtyFunctor { .. } => return None,
+        };
+        if !visiting.insert(followed) {
+            return None;
+        }
+        let result = match &followed {
+            Followed::Module(path) => {
                 resolve_path_package_constraints(env, path, constraints, pers_env, ctx, visiting)
             }
-            _ => None,
-        }
+            Followed::ModuleType(path) => find_modtype_expansion(path, env, pers_env, ctx)
+                .and_then(|mty| {
+                    apply_package_constraints_impl(env, &mty, constraints, pers_env, ctx, visiting)
+                }),
+        };
+        visiting.remove(&followed);
+        result
     }
 
     // Direct port of OCaml Typemod.package_constraints, but preserve the
@@ -7784,7 +7601,7 @@ fn extract_sig<'a>(
 
     if !matches!(mty, DeclMty::MtyAlias(..))
         && let Some(sg) =
-            resolve_mod_type_to_sig(mty, Some(env), &mut tctx.persistent_env, tctx.type_ctx)
+            resolve_mod_type_to_sig(mty, env, &mut tctx.persistent_env, tctx.type_ctx)
     {
         return Ok(sg);
     }
@@ -9107,6 +8924,14 @@ pub(crate) fn scrape_alias_module_type(
     }
 }
 
+/// A path being followed to its signature. A module and a module type may share
+/// one: `module M: M` in `A` is the module `A.M` of the module type `A.M`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Followed {
+    Module(Path),
+    ModuleType(Path),
+}
+
 /// `Env.find_modtype_expansion` (env.ml): the manifest of a module type path,
 /// or `None` for an abstract or unknown module type.
 pub(crate) fn find_modtype_expansion(
@@ -9331,8 +9156,11 @@ fn is_strengthened_with(
                 crate::types::TypeDesc::Tconstr { path, .. } if is_own(path, id)
             )
         }),
-        SigItem::SigModule(id, module, _) => (module.md_type.ident_or_alias_path())
-            .is_some_and(|path| is_own(path, id)),
+        // The module type `A.S` of `module S: S` is no module.
+        SigItem::SigModule(id, module, _) => matches!(
+            &module.md_type,
+            crate::types::decl::ModuleType::MtyAlias(_, path) if is_own(path, id)
+        ),
         _ => false,
     }
 }
@@ -10499,7 +10327,7 @@ fn approx_modtype_rec<'a>(
                         approx_modtype(tctx, &sig_env, arena, arena.get_mod_type(incl.pincl_mod))?;
                     if let Some(sig) = resolve_mod_type_to_sig(
                         &mty,
-                        Some(&sig_env),
+                        &sig_env,
                         &mut tctx.persistent_env,
                         tctx.type_ctx,
                     ) {
@@ -16535,7 +16363,8 @@ fn type_structure_item<'a>(
                     type_module_expr(tctx, env, arena, arena.get_mod_expr(incl.pincl_mod))
                 })?;
             // OCaml `extract_sig_open` (compiler/ml/typemod.ml:80-84) raises
-            // `Structure_expected` when the included module is a functor.
+            // `Structure_expected` when the included module is a functor, or
+            // has an abstract module type.
             {
                 let scraped = scrape_alias_module_type(
                     &typed_mod.mod_type,
@@ -16544,7 +16373,11 @@ fn type_structure_item<'a>(
                     tctx.type_ctx,
                 )
                 .unwrap_or_else(|| typed_mod.mod_type.clone());
-                if matches!(scraped, crate::types::decl::ModuleType::MtyFunctor { .. }) {
+                if matches!(
+                    scraped,
+                    crate::types::decl::ModuleType::MtyFunctor { .. }
+                        | crate::types::decl::ModuleType::MtyIdent(_)
+                ) {
                     return Err(TypeModError::StructureExpected {
                         loc: arena.get_mod_expr(incl.pincl_mod).pmod_loc,
                         mty: scraped,
@@ -16553,7 +16386,7 @@ fn type_structure_item<'a>(
             }
             let final_include_sig = resolve_mod_type_to_sig(
                 &typed_mod.mod_type,
-                Some(env),
+                env,
                 &mut tctx.persistent_env,
                 tctx.type_ctx,
             );
