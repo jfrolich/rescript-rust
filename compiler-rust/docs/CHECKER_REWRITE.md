@@ -16498,14 +16498,16 @@ offer_unit_to_checker
     the driver logs the answer as `tc-kept`. So whoever teaches the checker a form does nothing here,
     and whoever builds its tree moves one line from `Missing` to a form.
 
-    The compiler does not see a new meaning of a node that has a tree already. Three of those
-    are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a mark
-    of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not, has no tree), and a
-    new field of `PexpFun`. Two the walk tells `rows::missing` (`Rows::unbridged`): a `switch` with a
-    case `exception _` or `exception e`, whose pattern has no mark, and an exception that is built,
-    `Not_found`, a constructor by its syntax. `Primitive_promise.unsafe_async(e)` written by hand is a
-    call as any other and has a tree. A member or a declaration with a new representation is not: for that
-    the JavaScript is compared with the OCaml compiler's (`scripts/tc_coverage.py`).
+    The compiler does not see a new meaning of a node that has a tree already. Four of those
+    are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a `let`
+    that has one, a mark of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not,
+    has no tree), and a new field of `PexpFun`. Two the walk tells `rows::missing`
+    (`Rows::unbridged`): a `switch` with a case `exception _` or `exception e`, whose pattern has no
+    mark, and an exception that is built, `Not_found`, a constructor by its syntax.
+    `Primitive_promise.unsafe_async(e)` written by hand is a call as any other and has a tree.
+    Whoever teaches the checker a GADT constructor or an inline record asks for it there. A member
+    or a declaration with a new representation is not seen either: for that the JavaScript is
+    compared with the OCaml compiler's (`scripts/tc_coverage.py`).
 
     Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
     (R6b), and derived items (231). `t#row` needs a path through the unit, as in the publication.
@@ -16517,9 +16519,11 @@ offer_unit_to_checker
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
 
-    One difference is known. Today's road publishes the parameters of a type in an interface
-    as links (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
-    such an interface has another fingerprint on each road; the declarations are the same.
+    One difference is known. Today's road publishes an interface's type variables as links
+    (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
+    every interface with a type variable, `let f: 'a => 'a` too, has another fingerprint on
+    each road; the declarations are the same. When a unit changes its road, at the switch or
+    by an edit, the readers of such an interface compile once more.
     With its links followed, today's graph has the nodes, the sharing and the order of the
     segment's: the fork test compares that fingerprint for these, the exact one for all others.
 
@@ -16533,16 +16537,16 @@ offer_unit_to_checker
     the order of work, the units the worker had before, or the number of threads. Where it
     does not, the checker is wrong, and the hash does not hide it.
 
-    *The road is a seed of the hash.* An edited unit can change its road between two builds,
-    and so can every unit when the choice of the checker changes, which the recorded identity
-    of the compiler does not have. The old fingerprint is then compared with the new one, and
-    has to differ. Today's road keeps its hash without a seed. The version of the store
-    stays: the identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`),
-    so a build by another compiler starts clean.
+    *The road is not in the hash.* Equal content has an equal fingerprint on both roads, so
+    a unit that changes its road between two builds rebuilds no reader but those above. The
+    recorded identity of the compiler does not say `old` or `new` either. It does say `both`,
+    which has to compile every unit to compare it. The version of the store stays: the
+    identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`), so a build
+    by another compiler starts clean.
 
     Tests, step E: the two forms of `f` give two digests, one variable and two give two; a
     unit checked first in a worker and again after 100 others gives one; a row on a cycle
-    ends, in steps linear in its nodes; one interface has different digests on the two roads.
+    ends, in steps linear in its nodes.
 
 **What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
 Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and may be a real node: it says nothing.
@@ -16557,7 +16561,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the units of the build's plan (`plan_gentype`): the annotated ones and those they reach |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the annotated units of the build's plan (`plan_gentype`), and of those they reach for the written declarations (177) |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.
@@ -16569,6 +16573,11 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 165. **The units asked.** `loaded_units` decides what an incremental build
     rebuilds. The units the checker resolved (`Scopes::units`, in order) are loaded in the
     environment of `finish` as well, and nothing else is.
+    The checker resolves a type when a declaration it uses names it, where today's loads its
+    unit only to expand it, so the list can be longer: for `external f: int => Up.O.s<'a>` with
+    `constraint 'a = Third.t` it has `Third`. The build's record is the same. It has the items
+    read, closed over what their declarations name, and takes a loaded unit whole only when no
+    item of it is read. The fork's tests compare those units.
     `unit_reads`, which every `rescript` build collects, needs no old type: it is a set of
     paths in other units, those of values, members and constructors in `Rows` and those of
     the types that the types of the rows reach. The bridge makes it from the unit's
@@ -16644,6 +16653,15 @@ source map. The output is today's.
     tables that lives from unit to unit (`thread_store::current`); a context has it while it lives, and one made
     meanwhile gets an empty store. The bridge's own context lived until the tree was built, so every unit opened
     `Pervasives` and `Stdlib` from nothing. `check_unit` drops it before it calls `read`; a test counts the stores.
+
+177. **GenType reads the declarations of a unit that is only reached as they are written.** An
+    annotated unit takes the old road; of one without an annotation GenType reads the type declarations alone
+    (`main::register_type_declarations`), and `rows::tree` gives them (`TreeReader::Declarations`). Fields,
+    constructors and attributes come from the publication and the parse tree. The names of the parameters and
+    the manifest are built from the syntax (`rows/written.rs`), the path of a constructor from the row of its annotation node, where
+    `Annot::find_type` left the type index (`CoreTypeRow::type_index`): no second lookup, so a name that an
+    open or a later declaration has too is the one it was there. 1 step a node, only when GenType asks; the
+    lowering keeps a placeholder. A form without a tree (`forms::written`) has kept the unit on the old road before.
 
 **Order of building.** A: the fork, units with types and externals and interfaces
 first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
