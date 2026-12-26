@@ -41,7 +41,8 @@ impl Checked<'_> {
     /// which only a PPX writes.
     ///
     /// Cost: O(the text), and for a warning on a member one binary search of the
-    /// unit's types. Nothing without a warning.
+    /// unit's types; for the first warning 4 [`Scopes::module_around`]. Nothing without
+    /// a warning.
     pub fn report(&self, unit: &Unit<'_>) -> Result<Vec<Reported>, Declined> {
         report(self, unit)
     }
@@ -52,6 +53,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
     let scopes = &worker.scopes;
     let name = |name: Name| scopes.names.text(name).to_string();
     let mut out = Vec::with_capacity(scopes.warnings.len());
+    let modules = std::cell::OnceCell::new();
     for row in &scopes.warnings {
         let warning = match row.kind {
             WarningKind::Deprecated => worker.deprecated(row.a, row.b)?,
@@ -100,7 +102,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
                 }
             }
             WarningKind::ConstraintOnGadt => Warning::ConstraintOnGadt,
-            WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize])?,
+            WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize], &modules)?,
             WarningKind::External => worker.w.external[row.a as usize].warning.clone(),
             WarningKind::AmbiguousName
             | WarningKind::ToplevelExpression
@@ -206,6 +208,48 @@ impl Scopes {
             let row = self.paths[at as usize];
             names.push(self.names.text(row.name));
             at = row.parent;
+        }
+        names.reverse();
+        names.join(".")
+    }
+
+    /// By binder: the module that has it as a type or a module, else [`NONE`]. 1 step a
+    /// binder and a member of a module.
+    #[cold]
+    fn module_around(&self) -> Vec<u32> {
+        let mut around = vec![NONE; self.binders.len() as usize];
+        for at in 0..around.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let table = self.binders.payload[at];
+            if self.binders.kind[at] != BinderKind::Module || table == NONE {
+                continue;
+            }
+            let row = self.tables[table as usize];
+            for member in &self.members[row.first as usize..(row.first + row.len) as usize] {
+                #[cfg(test)]
+                super::steps::tick();
+                let target = member.target as usize;
+                if let BinderKind::Type | BinderKind::Module = self.binders.kind[target] {
+                    around[target] = at as u32;
+                }
+            }
+        }
+        around
+    }
+
+    /// The path of the type `binder` where the unit had `count` binders: with the modules
+    /// that had ended (`Path.name`; inside `M` its type is `t`, after it `M.t`). `around`
+    /// is [`Scopes::module_around`]. 1 step a module.
+    fn type_path_at(&self, binder: u32, count: u32, around: &[u32]) -> String {
+        let name = |at: u32| self.names.text(Key(self.binders.key[at as usize]).name());
+        let mut names = vec![name(binder)];
+        let mut module = around[binder as usize];
+        while module < count {
+            #[cfg(test)]
+            super::steps::tick();
+            names.push(name(module));
+            module = around[module as usize];
         }
         names.reverse();
         names.join(".")
@@ -374,15 +418,22 @@ impl Worker {
 
     /// Warnings 4, 8, 11, 12, 56 and 57. Warning 4 of a type of another unit
     /// needs its path, which is not built; it is off unless it is asked for.
-    fn of_match(&self, found: &Found) -> Result<Warning, Declined> {
+    /// `modules` is [`Scopes::module_around`] once it was asked for.
+    fn of_match(
+        &self,
+        found: &Found,
+        modules: &std::cell::OnceCell<Vec<u32>>,
+    ) -> Result<Warning, Declined> {
         Ok(match found {
-            Found::Fragile(owner) => {
+            Found::Fragile(owner, count) => {
                 let row = self.decls.row_of(*owner);
                 if row.kind == NOT_LOCAL {
                     return Err(Declined::WarningAttribute);
                 }
+                let around = modules.get_or_init(|| self.scopes.module_around());
+                let binder = self.decls.uses.binders[*owner as usize][0];
                 Warning::FragileMatch {
-                    typ: self.scopes.names.text(row.name).to_string(),
+                    typ: self.scopes.type_path_at(binder, *count, around),
                 }
             }
             Found::Partial(example) => Warning::PartialMatch {

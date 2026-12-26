@@ -255,7 +255,7 @@ impl Both {
                     Found::Partial(_) | Found::AllGuarded => 8,
                     Found::UnusedMatch(_) => 11,
                     Found::UnusedPattern(_) => 12,
-                    Found::Fragile(_) | Found::Unreachable | Found::Ambiguous(_) => return None,
+                    Found::Fragile(..) | Found::Unreachable | Found::Ambiguous(_) => return None,
                 },
                 WarningKind::UselessSpread => 23,
                 WarningKind::WildcardOfConstant => 28,

@@ -1098,6 +1098,79 @@ fn a_type_of_the_unit_through_an_alias_declines() {
     }
 }
 
+/// Warning 4 names the type with the modules the match does not stand in (each run with
+/// OCaml). Wrong bodies: the name alone; the whole path; the path at the end of the unit.
+#[test]
+fn a_fragile_match_names_the_module_of_its_type() {
+    let list = "-a+4";
+    let mut warnings = WarningConfig::new();
+    warnings.parse(list).expect("a list");
+    warnings.parse_as_error("-a").expect("a list");
+    let options = CompilerOptions {
+        check_only: true,
+        nopervasives: true,
+        warning_specs: vec![list.to_string()],
+        warning_error_specs: vec!["-a".to_string()],
+        ..Default::default()
+    };
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let module = "module M = {type k = X | Y}\n";
+    for (program, name) in [
+        (
+            "type k = X | Y\nlet f = x => switch x {| X => 1 | _ => 2}",
+            "k",
+        ),
+        ("MODlet f = x => switch x {| M.X => 1 | _ => 2}", "M.k"),
+        (
+            "MODopen M\nlet f = x => switch x {| X => 1 | _ => 2}",
+            "M.k",
+        ),
+        ("MODlet f = (x: M.k) => switch x {| X => 1 | _ => 2}", "M.k"),
+        (
+            "MODtype z = M.k\nlet f = (x: z) => switch x {| X => 1 | _ => 2}",
+            "M.k",
+        ),
+        (
+            "module M = {type k = X | Y\nlet f = x => switch x {| X => 1 | _ => 2}}",
+            "k",
+        ),
+        (
+            "module N = {MOD}\nlet f = x => switch x {| N.M.X => 1 | _ => 2}",
+            "N.M.k",
+        ),
+        (
+            "module N = {MODlet f = x => switch x {| M.X => 1 | _ => 2}}",
+            "M.k",
+        ),
+        (
+            "module N = {type k = X | Y\nmodule I = {let f = x => switch x {| X => 1 | _ => 2}}}",
+            "k",
+        ),
+        (
+            "let f = {MODlet g = x => switch x {| M.X => 1 | _ => 2}\n1}",
+            "M.k",
+        ),
+    ] {
+        let text = program.replace("MOD", module);
+        let (arena, structure) = parsed(&text);
+        let unit = Unit {
+            warnings: &warnings,
+            ..unit_of(&arena, &structure)
+        };
+        let new = reports_of(&mut side, &unit, &text);
+        assert_eq!(
+            new,
+            todays_reports_with(&library, &options, &text),
+            "{text}"
+        );
+        assert!(
+            new.len() == 1 && new[0].contains(&format!("type {name}.")),
+            "{new:?}"
+        );
+    }
+}
+
 /// What waits for the end of the unit meets types whose scope was left: each check in
 /// each scope says what OCaml says of it, which is the same in all (run with it). Of what
 /// waits only a match (11, 12, 56 and 57) and an argument of `ignore` (5) look at a type;
