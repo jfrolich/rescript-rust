@@ -899,7 +899,7 @@ mod tests {
             ("type a = {x: int} and c = {z: int} @spice and b = {x: int}", 0),
             ("type a = {y: int} @spice and b = {x: int}", 1),
             ("type a = B @spice and b = A(int)", 1),
-            ("type a = {x: int} @spice type b = {x: int}", 1),
+            ("type a = {x: int}\n@spice type b = {x: int}", 1),
         ] {
             assert_eq!(expand(source).1.plans().item_count(), plans, "{source}");
         }

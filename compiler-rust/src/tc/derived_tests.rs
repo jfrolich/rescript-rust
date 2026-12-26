@@ -668,7 +668,8 @@ fn the_labels_of_a_planned_record_are_all_of_one() {
 /// answer whether plans are on or off, and the new checker the same.
 #[test]
 fn a_group_that_shares_a_name_is_checked_from_its_general_form() {
-    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let library = tagged_library();
+    let around = Around::new(&[("Lib", &library)]);
     let mut side = around.library.worker();
     // The owner of the codec's type, or none for a unit that is refused.
     for (text, owner) in [
