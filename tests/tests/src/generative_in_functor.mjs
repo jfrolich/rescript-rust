@@ -106,6 +106,28 @@ let ThreeK = {
   n: n$1
 };
 
+function TypeOf(P) {
+  let L = {
+    x: "B"
+  };
+  let n = P.n + 3 | 0;
+  return {
+    L: L,
+    n: n
+  };
+}
+
+let L$1 = {
+  x: "B"
+};
+
+let n$2 = 4;
+
+let Four = {
+  L: L$1,
+  n: n$2
+};
+
 export {
   Make,
   InExpression,
@@ -116,5 +138,7 @@ export {
   TwoK,
   Three,
   ThreeK,
+  TypeOf,
+  Four,
 }
 /* n Not a pure module */

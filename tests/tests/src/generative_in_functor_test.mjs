@@ -5,14 +5,16 @@ import * as Test_utils from "./test_utils.mjs";
 import * as Generative_in_functor from "./generative_in_functor.mjs";
 
 Mocha.describe("Generative_in_functor", () => {
-  Mocha.test("a functor makes types in an expression and in a generative functor", () => Test_utils.eq("File \"generative_in_functor_test.res\", line 8, characters 7-14", [
+  Mocha.test("a functor makes types in an expression, a generative functor and a type of a module", () => Test_utils.eq("File \"generative_in_functor_test.res\", line 8, characters 7-14", [
     Generative_in_functor.One.read(),
     Generative_in_functor.TwoK.n,
-    Generative_in_functor.ThreeK.n
+    Generative_in_functor.ThreeK.n,
+    Generative_in_functor.Four.n
   ], [
     1,
     2,
-    3
+    3,
+    4
   ]));
 });
 

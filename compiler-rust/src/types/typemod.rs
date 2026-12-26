@@ -12407,10 +12407,10 @@ pub fn type_module_expr<'a>(
     type_module_expr_with_alias(tctx, env, arena, mod_expr, false, true)
 }
 
-/// Type check the module of an expression (`Typecore.type_module`), keeping an
-/// alias or not. The expression is no functor's body, also inside one, so it
-/// may make types (`type_module ~alias:true true false None`,
-/// typemod.ml:1719, 1814).
+/// Type check the module of an expression (`Typecore.type_module`) or of
+/// `module type of`, keeping an alias or not. It is no functor's body, also
+/// inside one, so it may make types (`type_module true false None`,
+/// typemod.ml:1719-1720, 1814).
 pub fn type_module_expr_with_alias_mode<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -12489,7 +12489,8 @@ fn type_module_type_of_expr_raw<'a>(
                 type_module_type_of_ident(tctx, env, arena, mod_expr, lid)
             })
         }
-        _ => type_module_expr(tctx, env, arena, mod_expr),
+        // typemod.ml:1720, 1756: the module is no functor's body.
+        _ => type_module_expr_with_alias_mode(tctx, env, arena, mod_expr, false),
     }
 }
 
