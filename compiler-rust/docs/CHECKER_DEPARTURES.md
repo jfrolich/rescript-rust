@@ -30564,3 +30564,40 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   Where `'b` occurs, as in `{h?: 'b. 'b => 'b}`, all three refuse. Not repaired in
   today's checker. With the switch such code is refused: it belongs in the
   changelog of the switch. The quantifier can be left out.
+
+## V — the warnings of an operand that OCaml types twice
+
+- **V-1, kept: a warning is said once a place.** OCaml types the operand of a unified
+  operator that did not decide a second time, with the expected type
+  (`translate_unified_ops`, compiler/ml/typecore.ml:4369-4487), and says its warnings
+  again; nested to the right, 2^n times. The new checker types each operand once. Run
+  with OCaml, `dep` being deprecated:
+
+  | Program | OCaml | New checker |
+  |---|---|---|
+  | `let a = 1 + dep` | 3 twice | once |
+  | `let a = 1 + (2 + dep)` | 3 four times | once |
+  | `let a = dep + 1` | 3 once | once |
+  | `let f = () => 1 + {let x = 2` newline `3}` | 26 twice | once |
+  | `let f = (a: int, y) => a + switch y {\| 1 => 2}` | 8 twice | once |
+
+  The rule: a row equal in number, place and text to an earlier one is not said again.
+  Everything else about warnings is OCaml's, their order too, and with warnings as errors
+  the verdict is the same.
+
+  In one shape the second typing has another text for warning 8: the left operand is a
+  match on polymorphic variants whose default case is guarded, and the right operand
+  closes the same row.
+
+  ```rescript
+  external magic: 'a => 'b = "%identity"
+  let f = x => (switch x {| #A => magic(1) | _ if false => magic(3)}) + {let _ = (x: [#A | #B])
+  1}
+  ```
+
+  OCaml names `#"<some other tag>"` and then, at the same place, `#B`. The new checker
+  says the first, as both do for the same match bound by a `let`.
+
+  `nested_values::compare_rows`, by which `RESCRIPT_CHECKER=both` and the tests compare,
+  allows this and no more. A further text it lets through is logged as
+  `tc-further-text`. Test: `an_operand_says_its_warnings_once`.

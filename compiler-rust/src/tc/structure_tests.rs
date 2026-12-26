@@ -4,7 +4,7 @@
 
 use super::bridge::rows::missing;
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
-use super::report_tests::{new_reports, todays_reports};
+use super::report_tests::{compare_reports, new_reports, todays_reports};
 use super::structure_oracle::generate;
 use super::unit::Worker;
 use super::walk::ErrorKind;
@@ -48,7 +48,12 @@ fn new(side: &mut NewSide, text: &str) -> Result<(), Stop> {
 
 /// What differs between the checkers in a unit both accept: the types of the values,
 /// those of its modules too, then the warnings with their places and texts.
-fn difference(library: &Library, side: &mut NewSide, text: &str) -> Option<String> {
+fn difference(
+    library: &Library,
+    side: &mut NewSide,
+    text: &str,
+    let_through: &mut usize,
+) -> Option<String> {
     let old = old_values_in(&library.registry, &[], text);
     let new = new_values(side, text, Ways::default());
     if old != new {
@@ -56,7 +61,13 @@ fn difference(library: &Library, side: &mut NewSide, text: &str) -> Option<Strin
     }
     let old = todays_reports(library, &[], text);
     let new = new_reports(side, &[], text);
-    (old != new).then(|| format!("{text}\n  today {old:#?}\n  new   {new:#?}"))
+    match compare_reports(&old, &new) {
+        Ok(further) => {
+            *let_through += further;
+            None
+        }
+        Err(difference) => Some(format!("{text}\n  {difference}")),
+    }
 }
 
 /// Generated units ([`generate`]), or those of the file `TC_TEXT`, which `////`
@@ -80,6 +91,7 @@ fn generated_units_of_modules_agree() {
     };
     let mut side = library.worker();
     let (mut accepted, mut refused, mut declined, mut unparsed) = (0, 0, 0, 0);
+    let mut let_through = 0;
     let mut wrong = Vec::new();
     for text in &texts {
         if !super::member_tests::is_program(text) {
@@ -92,13 +104,13 @@ fn generated_units_of_modules_agree() {
             (false, Err(Stop::Error)) => refused += 1,
             (true, Ok(())) => {
                 accepted += 1;
-                wrong.extend(difference(&library, &mut side, text));
+                wrong.extend(difference(&library, &mut side, text, &mut let_through));
             }
             (old, new) => wrong.push(format!("{text}\n  today {old}, new {new:?}")),
         }
     }
     println!(
-        "{} units: {accepted} accepted and compared, {refused} refused, {declined} declined, {unparsed} no program; {} differ",
+        "{} units: {accepted} accepted and compared, {refused} refused, {declined} declined, {unparsed} no program; {let_through} further texts of warning 8 let through; {} differ",
         texts.len(),
         wrong.len()
     );
@@ -123,7 +135,8 @@ fn judged(programs: &[(&str, bool)], before: &str) {
             wrong.push(format!(
                 "{program}\n  expected {accepted}, today {old}, new {new:?}"
             ));
-        } else if accepted && let Some(difference) = difference(&library, &mut side, &text) {
+        } else if accepted && let Some(difference) = difference(&library, &mut side, &text, &mut 0)
+        {
             wrong.push(difference);
         }
     }

@@ -551,13 +551,18 @@ jobs:
           : > "$log"
           for project in "$RESCRIPT_RUNTIME" "$root/tests/tests"; do
             if ! (cd "$project" && "$rescript" clean . && "$rescript" -vv build .) >> "$log" 2>&1; then
-              grep -v -e 'tc-names-replayed ' -e 'tc-declined ' -e 'tc-checked ' "$log" | tail -n 100
+              grep -v -e 'tc-names-replayed ' -e 'tc-declined ' -e 'tc-checked ' -e 'tc-verdict-only ' \
+                -e 'tc-warnings-compared ' "$log" | tail -n 100
               echo "::error::The RESCRIPT_CHECKER=both build of $project failed"
               exit 1
             fi
           done
           read -r units lookups < <(awk '$2 == "tc-names-replayed" { n++; s += $NF } END { print n + 0, s + 0 }' "$log")
           echo "Names replayed for $units units, $lookups lookups"
+          # Further texts of warning 8 (CHECKER_DEPARTURES.md, V-1), and how the units
+          # were compared that publish no segment.
+          awk '$2 == "tc-further-text" { f += $NF } $2 == "tc-values-compared" { v++ } $2 == "tc-warnings-compared" { w++ } $2 == "tc-warnings-unread" { u++ }
+            END { print "Warnings compared for " w + 0 " units, not read for " u + 0 "; values for " v + 0 "; further texts let through: " f + 0 }' "$log"
           if (( units == 0 )); then
             echo "::error::No unit was replayed: the rescript executable has no debug assertions"
             exit 1

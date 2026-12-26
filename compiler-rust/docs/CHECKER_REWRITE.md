@@ -15605,7 +15605,8 @@ or at the end of the unit (`check_delayed`), after the errors of its signature
     head expansion. OCaml types the operand that did not decide a second
     time, with the expected type, so `n` operands nested to the right cost 2^n.
     Here it is typed once and unified. Only when that is a clash is it
-    typed again, to find the place OCaml reports.
+    typed again, to find the place OCaml reports. So what an operand warns of is
+    said once a place (CHECKER_DEPARTURES.md, V-1).
 108. **`ignore`** with one plain argument is a call but for warning 5, which is an
     error by default (bsc_warnings.ml:49) and so part of the verdict:
     `let f = x => {let u = ignore(x); x(1)}` is refused. When the argument's type is a

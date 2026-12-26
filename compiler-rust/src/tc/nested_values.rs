@@ -27,6 +27,7 @@ use super::walk::typetexp::AnnotState;
 use crate::diagnostics::Warning;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::types::typecore::TypeCoreWarning;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// What `both` compares of an accepted unit besides its segment.
@@ -60,7 +61,11 @@ impl Compared {
                 }
                 false => String::new(),
             };
-            format!("{place} {error} {warning:?}")
+            WarningRow {
+                missing_case: warning.number() == 8,
+                text: format!("{error} {warning:?}"),
+                place,
+            }
         };
         let today = today
             .iter()
@@ -70,14 +75,63 @@ impl Compared {
             .iter()
             .map(|row| line(row.loc, row.error, &row.warning))
             .collect::<Vec<_>>();
-        if today != new {
-            return Err(format!(
-                "{filename}: the warnings of the new checker differ\nold: {today:#?}\nnew: {new:#?}"
-            ));
+        let further = compare_rows(&today, &new).map_err(|difference| {
+            format!("{filename}: the warnings of the new checker differ, {difference}")
+        })?;
+        if further > 0 {
+            log::debug!(target: "rescript_checker", "tc-further-text {filename} {further}");
         }
         log::debug!(target: "rescript_checker", "tc-warnings-compared {filename} {}", new.len());
         Ok(())
     }
+}
+
+/// A warning as it is compared.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct WarningRow {
+    /// Nothing when it is not known.
+    pub place: String,
+    /// It has number 8.
+    pub missing_case: bool,
+    pub text: String,
+}
+
+/// The warnings of both checkers are the same in the same order, but for what the second
+/// typing of an operand repeats in today's (CHECKER_DEPARTURES.md, V-1): a row equal to an
+/// earlier one counts once, on both sides, and a further text of warning 8 at a known
+/// place, which the new checker does not have, is let through. Answers how many were.
+/// The new checker may not say a row more often than today's does. O(the texts).
+pub(super) fn compare_rows(today: &[WarningRow], new: &[WarningRow]) -> Result<usize, String> {
+    // Each row once, and how often it is there.
+    fn once(rows: &[WarningRow]) -> (Vec<&WarningRow>, HashMap<&WarningRow, usize>) {
+        let (mut first, mut count) = (Vec::new(), HashMap::new());
+        for row in rows {
+            let times = count.entry(row).or_insert(0);
+            if *times == 0 {
+                first.push(row);
+            }
+            *times += 1;
+        }
+        (first, count)
+    }
+    let differ = |why: &str| Err(format!("{why}\nold: {today:#?}\nnew: {new:#?}"));
+    let ((mut old_rows, old_times), (new_rows, new_times)) = (once(today), once(new));
+    if new_times
+        .iter()
+        .any(|(row, times)| old_times.get(row).is_some_and(|old| times > old))
+    {
+        return differ("one is said more often");
+    }
+    let mut missing = HashSet::new();
+    let before = old_rows.len();
+    old_rows.retain(|row| {
+        let known = row.missing_case && !row.place.is_empty();
+        !known || missing.insert(&row.place) || new_times.contains_key(row)
+    });
+    if old_rows != new_rows {
+        return differ("a row is not the same");
+    }
+    Ok(before - old_rows.len())
 }
 
 impl Checked<'_> {
@@ -704,5 +758,40 @@ mod tests {
         ] {
             assert!(!agree(wrong));
         }
+    }
+
+    /// What is let through, and nothing beside it.
+    #[test]
+    fn a_repeated_warning_counts_once() {
+        let row = |place: &str, missing_case, text: &str| WarningRow {
+            place: place.into(),
+            missing_case,
+            text: text.into(),
+        };
+        let (a, b) = (row("1-2", false, "a"), row("3-4", false, "b"));
+        let (first, second) = (row("5-6", true, "| _"), row("5-6", true, "| #B"));
+        let compare = |today: &[&WarningRow], new: &[&WarningRow]| {
+            let rows = |rows: &[&WarningRow]| rows.iter().copied().cloned().collect::<Vec<_>>();
+            compare_rows(&rows(today), &rows(new)).ok()
+        };
+        assert_eq!(compare(&[&a, &b, &a, &a], &[&a, &b]), Some(0));
+        assert_eq!(compare(&[&a, &a], &[&a, &a]), Some(0));
+        assert_eq!(compare(&[&first, &a, &second], &[&first, &a]), Some(1));
+        assert_eq!(compare(&[&first, &second], &[&first, &second]), Some(0));
+        // Said more often, another order, one missing, one too many.
+        assert_eq!(compare(&[&a], &[&a, &a]), None);
+        assert_eq!(compare(&[&a, &b, &a], &[&b, &a]), None);
+        assert_eq!(compare(&[&a, &b, &a], &[&a]), None);
+        assert_eq!(compare(&[&a], &[&a, &b]), None);
+        // The second text alone, a further text at another place, at none, of another number.
+        assert_eq!(compare(&[&first, &second], &[&second]), None);
+        assert_eq!(
+            compare(&[&first, &row("5-7", true, "| #B")], &[&first]),
+            None
+        );
+        let nowhere = [row("", true, "| _"), row("", true, "| #B")];
+        assert_eq!(compare(&[&nowhere[0], &nowhere[1]], &[&nowhere[0]]), None);
+        let other = [row("5-6", false, "c"), row("5-6", false, "d")];
+        assert_eq!(compare(&[&other[0], &other[1]], &[&other[0]]), None);
     }
 }
