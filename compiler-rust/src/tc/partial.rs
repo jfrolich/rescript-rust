@@ -95,17 +95,22 @@ impl Checker {
     fn partial_child(&mut self, call: &mut Partial, child: Ty) -> Ty {
         let source = self.g.repr(child);
         let forward = self.g.forward[source.0 as usize];
+        let node = self.g.nodes[source.0 as usize];
         if forward.generation == self.g.copy_generation {
-            // `Tsubst ty -> ty`; a node inside the chain of a copied row is
-            // that row's variant (`ty.desc <- Tsubst ty2`, 809).
-            if forward.target & ROW_COPIED != 0 && self.is_variant(self.g.nodes[source.0 as usize]) {
+            // `Tsubst ty -> ty`.
+            if forward.target & ROW_COPIED == 0 || !self.is_variant(node) {
+                return self.forwarded(forward.target);
+            }
+            // A node inside the chain of a copied row. OCaml marks the row
+            // variable alone, so this one is asked for its level first, and
+            // only when it is copied it is that row's variant (`ty.desc <-
+            // Tsubst ty2`, 809).
+            if node.level == GENERIC || self.partial_holds(call, source) {
                 return Ty(forward.target & !ROW_COPIED);
             }
-            return self.forwarded(forward.target);
         }
         #[cfg(test)]
         super::steps::tick();
-        let node = self.g.nodes[source.0 as usize];
         let level = self.g.level;
         if node.level != GENERIC && !self.partial_holds(call, source) {
             #[cfg(test)]

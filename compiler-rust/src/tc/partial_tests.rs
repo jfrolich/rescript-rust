@@ -302,6 +302,43 @@ fn a_tag_given_to_one_variant_of_a_pair_is_in_the_other() {
     }
 }
 
+/// A node inside the chain of a row that is a type of its own too: one that is
+/// not generic is forgotten, before the row and after it (ctype.ml:746-764),
+/// and a generic one is the row's copy. It is one node deeper, so that the row is
+/// copied before it is asked.
+#[test]
+fn an_inner_row_is_asked_for_its_own_level() {
+    for (level, inner_first) in [(1, false), (1, true), (GENERIC, false), (GENERIC, true)] {
+        let mut c = checker(Mode::Success);
+        let more = var_at(&mut c, GENERIC);
+        let tag = |tag| [(tag, Tag::Present(None))];
+        let inner = variant_at(&mut c, level, &tag("A"), more, false, NONE);
+        let outer = variant_at(&mut c, GENERIC, &tag("B"), inner, false, NONE);
+        let deeper = tuple_at(&mut c, GENERIC, &[inner]);
+        let parts = if inner_first {
+            [deeper, outer]
+        } else {
+            [outer, deeper]
+        };
+        let source = tuple_at(&mut c, GENERIC, &parts);
+        let copy = c.instance_partial(source);
+        let [one, other] = [0, 1].map(|at| slot_of(&mut c, copy, at));
+        let (of_inner, of_outer) = if inner_first {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        let of_inner = slot_of(&mut c, of_inner, 0);
+        let is_variable = c.g.nodes[of_inner.0 as usize].tag() == VAR;
+        assert_eq!(is_variable, level == 1, "{level} {inner_first}");
+        assert_eq!(
+            of_inner == of_outer,
+            level == GENERIC,
+            "{level} {inner_first}"
+        );
+    }
+}
+
 /// A `Reither` field below the argument of an INNER row of a chain is found.
 #[test]
 fn the_question_reads_below_an_inner_row() {
