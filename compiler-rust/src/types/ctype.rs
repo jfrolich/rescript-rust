@@ -3646,29 +3646,6 @@ fn resolve_module_type_through_env_path(
         }
         PathView::Pdot(parent, name, _) => {
             let mut persistent_env = in_process_module_resolution_env(ctx);
-            let parent_is_opened_component = env.path_starts_with_opened_component(parent);
-            if parent_is_opened_component {
-                let selected_child_path = Path::pdot(*parent, name.to_string());
-                if let Some((_, sig)) = crate::types::typecore::resolve_module_signature_for_path(
-                    &selected_child_path,
-                    env,
-                    &mut persistent_env,
-                    ctx,
-                ) {
-                    // OCaml compiler/ml/env.ml:1094-1100 value lookup uses
-                    // `lookup_module_descr`, which descends through
-                    // env.ml:781-793's `comp_components`; that does not force
-                    // env.ml:1568's child `comp_modules` thunk. For any path
-                    // whose first dotted component came from an open, reuse
-                    // the selected component signature and leave the
-                    // module-declaration force to env.ml:865-882-equivalent
-                    // callers that actually ask for `find_module`.
-                    return Some(super::decl::ModuleType::MtySignature(std::sync::Arc::new(
-                        sig,
-                    )));
-                }
-            }
-            let mut persistent_env = in_process_module_resolution_env(ctx);
             let parent_alias_target = crate::types::typecore::module_alias_target_for_path(
                 parent,
                 env,
@@ -3686,23 +3663,10 @@ fn resolve_module_type_through_env_path(
             {
                 match &md.md_type {
                     super::decl::ModuleType::MtySignature(_) => {
-                        let parent_is_opened_component =
-                            env.path_starts_with_opened_component(parent);
-                        let preferred_child_path = (!parent_is_opened_component)
-                            .then_some(parent_alias_target.as_ref())
-                            .flatten()
-                            .map(|target_parent_path| {
+                        let preferred_child_path =
+                            parent_alias_target.as_ref().map(|target_parent_path| {
                                 Path::pdot(*target_parent_path, name.to_string())
                             });
-                        // OCaml compiler/ml/env.ml:1094-1100 resolves value
-                        // prefixes through `lookup_module_descr`; for dotted
-                        // opened components that path reads env.ml:781-793's
-                        // selected `comp_components` table. Do not
-                        // immediately rebuild the flattened alias target after
-                        // selecting an opened component path; OCaml only
-                        // forces the selected component module declaration at
-                        // env.ml:865-882 when normalization explicitly asks
-                        // for it.
                         crate::types::typecore::resolve_module_signature_for_path(
                             preferred_child_path.as_ref().unwrap_or(&access_path),
                             env,
