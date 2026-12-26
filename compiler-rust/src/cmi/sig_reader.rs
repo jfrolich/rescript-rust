@@ -712,6 +712,11 @@ impl<'a> SigReadContext<'a> {
     /// We use the `id` field to detect sharing: if we've already read a type_expr
     /// with the same id, we reuse the same TypeExprRef.
     fn read_type_expr(&mut self, value: &OcamlValue) -> TypeExprRef {
+        // A type below itself, as the variant in `c<(c<'a> as 'a)>`: the cache
+        // has it, by its id.
+        if let Some(target) = value.target() {
+            return self.read_type_expr(&target);
+        }
         let fields = &value.as_block().1;
         let id = fields[2].as_int();
 
@@ -753,6 +758,13 @@ impl<'a> SigReadContext<'a> {
     ///                Tlink=6, Tsubst=7, Tvariant=8, Tunivar=9, Tpoly=10, Tpackage=11
     fn read_type_desc(&mut self, value: &OcamlValue) -> TypeDesc {
         match value {
+            // Two types with one descriptor, the second below the first. The
+            // types below it end at the cache.
+            OcamlValue::Cycle(_) => {
+                let target = value.target().expect("a cycle has a target");
+                self.read_type_desc(&target)
+            }
+
             // Tnil is the only constant constructor
             OcamlValue::Int(0) => TypeDesc::Tnil,
 
@@ -1664,6 +1676,40 @@ mod tests {
 
     fn block(tag: u8, fields: Vec<OcamlValue>) -> OcamlValue {
         OcamlValue::Block(tag, Arc::from(fields))
+    }
+
+    /// `[#b]` named `?<'a>` with `'a` the variant itself, as OCaml writes the
+    /// name of a constrained parameter (`Datarepr.set_row_name`,
+    /// compiler/ml/datarepr.ml:299-309).
+    #[test]
+    fn a_type_below_itself_is_one_node() {
+        use crate::cmi::marshal_reader::MarshalReader;
+        use crate::types::type_expr::TypeDesc;
+        let payload = [
+            0xB0, // the type: 3 fields
+            0x98, // Tvariant
+            0xD0, // the row: 5 fields
+            0x40, // no fields
+            0xB0, 0x40, 0x40, 0x42, // row_more: Tnil, level 0, id 2
+            0x41, 0x40, // closed, not fixed
+            0x90, 0xA0, 0x40, // Some (path, ..)
+            0xA0, 0x04, 0x07, 0x40, // [the type, 7 objects back]
+            0x40, 0x41, // level 0, id 1
+        ];
+        let mut data = vec![0x84, 0x95, 0xA6, 0xBE];
+        for word in [payload.len() as u32, 7, 0, 0] {
+            data.extend(word.to_be_bytes());
+        }
+        data.extend(payload);
+        let value = MarshalReader::new().read_from_bytes(&data).unwrap();
+        let ctx = TypeContext::new(Arc::new(crate::context::IdGenerator::new()));
+        let ty = SigReadContext::new(&ctx).read_type_expr(&value);
+        let desc = ctx.get_desc(ty);
+        let TypeDesc::Tvariant(row) = &*desc else {
+            panic!("a variant");
+        };
+        let (_, args) = ctx.row_desc(row).row_name.expect("a name");
+        assert_eq!(args[..], [ty]);
     }
 
     /// `Ast_payload.semantic_string_of_payload` reads braces and backquoted
