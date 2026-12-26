@@ -603,10 +603,37 @@ fn an_external_of_another_unit_compiles_as_todays() {
         (&["Pervasives", "Low"][..], "", "M."),
         (&["Pervasives", "Mid"][..], "L.", "K."),
         (&["Pervasives", "Mid.L", "Mid.K"][..], "", ""),
+        // `K` is found through the open before it.
+        (&["Pervasives", "Mid", "K"][..], "L.", ""),
     ] {
         let texts = written.map(|text| text.replace("{L}", unit).replace("{K}", module));
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         compile_as_todays(&library, &[opens], &texts);
+    }
+}
+
+/// A build follows the modules the opens resolved to, in an interface as well: `K` is
+/// `Mid.K`, found through the open before it, and the unit's own name is passed over.
+#[test]
+fn an_open_found_through_another_is_read_as_todays() {
+    let library = Library::new(&[
+        ("Low", "module M = {type a = int}"),
+        ("Mid", "module K = Low.M\nmodule L = Low"),
+        ("Top", "module Q = Mid"),
+    ]);
+    for opens in [
+        &["Mid", "K"][..],
+        &["Mid.K"],
+        &["Top", "Q", "K"],
+        &["Top.Q", "L.M"],
+        &["Case", "Mid", "Case", "L", "M"],
+    ] {
+        for interface in [false, true] {
+            let options = options(CheckerChoice::Old, opens, "-a");
+            let road = compared(&library.registry, options, interface, "type t = int", None);
+            let road = road.unwrap_or_else(|error| panic!("{opens:?}: {error}"));
+            assert!(road != Road::Old, "{opens:?} by the old road");
+        }
     }
 }
 

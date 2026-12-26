@@ -17,6 +17,7 @@ use super::forms::{self, ItemForm, Missing, asked};
 use super::members::external;
 use super::to_old::own_signature;
 use super::types::Types;
+use crate::ident::Ident;
 use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION_BASE};
 use crate::parser::ast::{self, RecFlag};
 use crate::types::Variance;
@@ -26,7 +27,7 @@ use crate::types::decl::{
     ValueKind,
 };
 use crate::types::env::Env;
-use crate::types::path::Path;
+use crate::types::path::{NOPOS, Path};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
@@ -234,6 +235,7 @@ pub(crate) fn tree<T: Tree>(
 ) -> T {
     let ctx = check.type_ctx;
     load_units(&checked.scopes, check);
+    check.command_line_opens = command_line_opens(&checked.scopes, unit);
     let published = own_signature(segment, ctx);
     for item in &published {
         if let SignatureItem::SigType(ident, declared, _) = item {
@@ -399,6 +401,40 @@ fn load_units(scopes: &Scopes, check: &mut TypeCheckContext<'_>) {
             debug_assert!(found.is_some(), "{name} was read");
         }
     }
+}
+
+/// What each `-open` of the unit resolved to, in order, for the item reads
+/// (`TypeCheckContext::command_line_opens`): the path as the checker spells it, through the
+/// open it was found by. The opens a unit starts with are its first and have no location;
+/// `Pervasives` and `Stdlib` come before those, and today's road does not name them either.
+/// 1 step an open and 1 a component.
+fn command_line_opens(scopes: &Scopes, unit: &Unit<'_>) -> Vec<Path> {
+    let named = (unit.opens.modules.iter())
+        .filter(|&module| module != unit.name)
+        .count();
+    let initial = (scopes.opens.iter())
+        .take_while(|open| open.loc == NONE)
+        .count();
+    let mut names = Vec::new();
+    let opened = scopes.opens[initial - named..initial].iter().map(|open| {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        let mut at = open.path;
+        while at != NONE {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            let step = scopes.paths[at as usize];
+            names.push(scopes.names.text(step.name));
+            at = step.parent;
+        }
+        let root = names.pop().expect("an open has a path");
+        let mut path = Path::pident(Ident::create_persistent(root));
+        while let Some(name) = names.pop() {
+            path = Path::pdot_pos(path, name, NOPOS);
+        }
+        path
+    });
+    opened.collect()
 }
 
 fn item_loc(items: Items<'_>, at: usize) -> LocIdx {
