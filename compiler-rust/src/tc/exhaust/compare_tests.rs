@@ -439,10 +439,14 @@ fn programs_of_the_walk_have_todays_warnings() {
 
 fn programs() {
     const TYPES: &str = "type t = A(int, int) | B\nlet k = _ => true\n";
-    // A re-export in the unit itself is not checked yet.
+    // The inline records of `a.A` and `b.A` are two types.
+    const REPEATED: &str =
+        "type a = A({m: bool, n?: int}) | B\ntype b = a = A({m: bool, n?: int}) | B\n";
     let library = Library::new(&[(
         "Lib",
-        "type t = A(int, int) | B\ntype u = t = A(int, int) | B\ntype p = t = private A(int, int) | B",
+        "type t = A(int, int) | B\ntype u = t = A(int, int) | B\ntype p = t = private A(int, int) | B\n\
+            type a = A({m: bool, n?: int}) | B\ntype b = a = A({m: bool, n?: int}) | B\n\
+            type q = a = private A({m: bool, n?: int}) | B",
     )]);
     let mut side = library.worker();
     let mut registry = library.registry;
@@ -479,6 +483,19 @@ fn programs() {
         // typed again (compiler/ml/typecore.ml:1714-1723).
         ("type r = {a: bool, b: option<int>, c?: t}\nlet f = x => switch x { | {a: false} => 0 | {b: Some(_)} => 1 }".to_string(), [0, 1, 0]),
         ("type r = {a: bool, b: option<int>, c?: t}\nlet f = x => switch x { | {a: false, c: _} => 0 | {b: Some(_), c: B} => 1 }".to_string(), [0, 1, 0]),
+        // A counterexample with an inline record of a type that repeats another.
+        (format!("{REPEATED}let f = (x: a) => switch x {{ | A({{m: true}}) => 0 | B => 1 }}"), [0, 1, 0]),
+        (format!("{REPEATED}let f = (x: b) => switch x {{ | A({{m: true}}) => 0 | B => 1 }}"), [0, 1, 0]),
+        (format!("{REPEATED}let f = (x: a) => switch x {{ | A({{n: _}}) => 0 | B => 1 }}"), [0, 1, 0]),
+        (format!("{REPEATED}let f = (x: a) => switch x {{ | A({{m: true}}) => 0 | A({{m: false}}) | B => 1 }}"), [0, 0, 0]),
+        (format!("{REPEATED}let f = (x: b, y: a) => switch (x, y) {{ | (A({{m: true}}), _) | (_, A({{m: false}})) => 0 | (B, _) => 1 }}"), [0, 1, 0]),
+        (format!("{REPEATED}let f = (x: b, y: a) => switch [x, y] {{ | [A({{m: true}})] => 0 | [B] | [_, _] => 1 }}"), [0, 1, 0]),
+        ("let f = (x: Lib.a) => switch x { | A({m: true}) => 0 | B => 1 }".to_string(), [0, 1, 0]),
+        ("let f = (x: Lib.b) => switch x { | A({n: 1}) => 0 | B => 1 }".to_string(), [0, 1, 0]),
+        ("let f = (x: Lib.q) => switch x { | A({m: true}) => 0 | B => 1 }".to_string(), [0, 1, 0]),
+        ("type c = Lib.a = | ...Lib.a\nlet f = (x: c) => switch x { | A({m: true}) => 0 | B => 1 }".to_string(), [0, 1, 0]),
+        ("type c = Lib.a = | ...Lib.a\nlet f = (x: Lib.b) => switch x { | A({n: _, m: true}) => 0 | B => 1 }".to_string(), [0, 1, 0]),
+        ("exception E({m: bool})\nexception F = E\nlet f = x => switch x { | E({m: true}) => 0 | F({m: false}) => 1 }".to_string(), [0, 1, 0]),
         // A `let` and a parameter.
         ("let f = x => { let A(y, _) = x\n y }".to_string(), [0, 1, 0]),
         ("let f = (A(y, _)) => y".to_string(), [0, 1, 0]),

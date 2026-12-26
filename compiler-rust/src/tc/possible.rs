@@ -341,7 +341,8 @@ impl<'a> Walker<'a> {
                 let part = self.w.pats.lists[goal.a as usize + 1];
                 let part = self.optional_part(word, part);
                 let slots = self.w.values.len();
-                let typed = self.label_types(false, word & !FIELD_OPTIONAL, Ty(goal.b));
+                let label = self.label_again(word & !FIELD_OPTIONAL, Ty(goal.b))?;
+                let typed = self.label_types(false, label, Ty(goal.b));
                 let first = self.w.possible.vars.len() as u32;
                 let vars = self.w.values[slots..].iter().map(|&var| Ty(var));
                 self.w.possible.vars.extend(vars);
@@ -376,6 +377,21 @@ impl<'a> Walker<'a> {
                 Ok(Outcome::On)
             }
             Step::Or => Ok(self.or_done(goal, at)),
+        }
+    }
+
+    /// The label of an inline record in the type that is expected, where OCaml finds it by
+    /// its name (`disambiguate_label_by_ids`). With `type b = a = A({..})` the records of
+    /// `a.A` and `b.A` are two types and the constructor is one ([`Walker::identity`]), so
+    /// a counterexample can have the constructor of one and the labels of the other. Any
+    /// other record is one type however it is spelled. O(1).
+    fn label_again(&mut self, label: u32, record: Ty) -> Result<u32, Stop> {
+        match self.concrete(record) {
+            Some(known) if self.decls.is_inline(known.declaration) => {
+                let (_, position) = self.owner(label);
+                self.member(known.declaration, position)
+            }
+            _ => Ok(label),
         }
     }
 
