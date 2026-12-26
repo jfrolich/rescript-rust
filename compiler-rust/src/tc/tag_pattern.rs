@@ -973,7 +973,6 @@ impl<'a> Walker<'a> {
         lid: &Loc<LidentIdx>,
         expected: Ty,
     ) -> Result<(u32, Ty), Stop> {
-        self.w.rows.formless = true;
         let loc = lid.loc.0;
         let path = self.annot.arena.get_longident(lid.txt);
         let (_, owner) = self.annot.find_type(path, loc)?;
