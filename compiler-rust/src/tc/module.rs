@@ -117,7 +117,7 @@ impl Scopes {
 
     /// `open M` or `open! M` after [`Scopes::use_module`] (`open_signature`,
     /// compiler/ml/env.ml:2018-2048): what `M` is, and when it has members a
-    /// layer of them. `modules` ends with `M`. `root` is `ForeignTypes::module_spelling`'s. `report`
+    /// layer of them. `modules` ends with `M`. `root` is `ForeignTypes::module_instance`'s. `report`
     /// says that the open is not `open!` and has a place. It can warn, now or
     /// later, when also one of 33, 44 and 45 is on.
     ///

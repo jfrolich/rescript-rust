@@ -429,10 +429,10 @@ fn a_let_with_a_type_of_its_own_has_no_form() {
 fn a_mark_the_tree_does_not_know_has_no_form() {
     use super::pattern::{EXTENSION, FROM_SPREAD, IMPLICIT_OPTION, Pat, PatKind, REST};
     use super::pattern::{TAGGED, TYPE_SPREAD};
-    let marked = |flags| {
+    let of = |kind, flags| {
         let ty = super::graph::Ty(0);
         pattern(Pat {
-            kind: PatKind::Any,
+            kind,
             flags,
             len: 0,
             a: 0,
@@ -441,7 +441,10 @@ fn a_mark_the_tree_does_not_know_has_no_form() {
         })
         .err()
     };
-    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | REST | EXTENSION;
+    let marked = |flags| of(PatKind::Any, flags);
+    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | EXTENSION;
+    // A `...rest` has a tree at a record only.
+    assert_eq!(of(PatKind::Record, REST), None);
     assert_eq!((marked(0), marked(IMPLICIT_OPTION)), (None, None));
     for bit in (0..8).map(|at| 1u8 << at) {
         assert_eq!(marked(bit).is_some(), bit != IMPLICIT_OPTION, "{bit}");
@@ -583,6 +586,92 @@ fn an_expression_compiles_as_todays() {
         let javascript = unit.expect("compiles").0.javascript;
         assert!(javascript.contains(import), "{javascript}");
     }
+}
+
+/// The values a unit exports, in order, for each form of a pattern that binds several
+/// names. The order is OCaml's (`bound_idents`, compiler/ml/typedtree.ml:494-513), which
+/// was asked for each: it is the order of `export {..}`. Only the rest of a record is
+/// not where it is typed.
+#[test]
+fn the_names_of_a_let_are_exported_in_ocamls_order() {
+    const TYPES: &str = "type ta = {a: int, b: int, c: int, d: array<int>}
+type t = {b: int, c: int, d: array<int>}
+type n = {c: int, d: array<int>}
+type o = {x: t, y: int, z: t}
+type u = {y: int, z: t}
+type v = K(int, int)
+type vr = R(t, int)
+type ww = {o: o, k: int}
+type wk = {k: int}
+type s<'a> = One('a)
+";
+    let library = Library::new(&[]);
+    let mut wrong = Vec::new();
+    for (pattern, value, order) in [
+        ("{d, c, b}: t", "%T", "b c d"),
+        ("{b, c, d: _} as w: t", "%T", "b c w"),
+        ("(p, q) as w", "(1, 2)", "p q w"),
+        ("((p as p1, q) as w) as w1", "(1, 2)", "p p1 q w w1"),
+        ("K(p, q) as w", "K(1, 2)", "p q w"),
+        ("{b, ...n as r}: t", "%T", "r b"),
+        (
+            "{b, a, ...n as r}: ta",
+            "{a: 0, b: 1, c: 2, d: [3]}",
+            "r a b",
+        ),
+        ("{b, ...n as r} as w: t", "%T", "r b w"),
+        ("({b: (b: int), ...n as r}: t) as w", "%T", "r b w"),
+        ("R({b, ...n as r}, q) as w", "R(%T, 1)", "r b q w"),
+        ("One({b, ...n as r}) as w", "One(%T)", "r b w"),
+        ("{x: {b, ...n as r}, ...u as s}: o", "%O", "s r b"),
+        (
+            "{o: {x: {b, ...n as r}, ...u as s} as w, ...wk as m}: ww",
+            "{o: %O, k: 1}",
+            "m s r b w",
+        ),
+        (
+            "{x: {b, ...n as r}, y, z: {b: b2, ...n as r2}}: o",
+            "%O",
+            "r b y r2 b2",
+        ),
+        (
+            "(p, {b, ...n as r}, {c, d: e, b: f} as w)",
+            "(1, %T, %T)",
+            "p r b f c e w",
+        ),
+        (
+            "((p, {b, ...n as r}) | (p, {b, ...n as r})) as w",
+            "(1, %T)",
+            "p r b w",
+        ),
+        ("{b, ...n as r}: t = %T and (p, q)", "(1, 2)", "r b p q"),
+    ] {
+        let text = format!("let {pattern} = {value}")
+            .replace("%O", "{x: %T, y: 4, z: %T}")
+            .replace("%T", "{b: 1, c: 2, d: [3]}");
+        let text = format!("{TYPES}{text}");
+        let old = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, old, false, &text, None) {
+            Ok(Road::New) => {}
+            Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
+            Err(difference) => wrong.push(difference),
+        }
+        let new = options(CheckerChoice::New, &[], "-a");
+        let unit = outcome(&library.registry, &new, false, &text);
+        let signature = unit.expect("compiles").0.signature;
+        let mut names = Vec::new();
+        let items = signature.split("== exports\n").next();
+        for line in items.expect("the items").lines() {
+            if let Some(value) = line.strip_prefix("value ") {
+                let end = value.find(|c: char| !c.is_ascii_alphanumeric());
+                names.push(&value[..end.expect("a type follows")]);
+            }
+        }
+        if names.join(" ") != order {
+            wrong.push(format!("{text}\n--- {names:?}, OCaml {order}"));
+        }
+    }
+    none_differs(&wrong);
 }
 
 /// Parameters with defaults, whose variable `<l>Opt` nobody wrote: where its number stands

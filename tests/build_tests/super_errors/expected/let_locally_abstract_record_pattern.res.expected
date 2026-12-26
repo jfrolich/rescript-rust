@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/let_locally_abstract_record_pattern.res[0m:[2m3:7-9[0m
+
+  1 [2m│[0m type r = {x: int}
+  2 [2m│[0m let f = (r: r) => {
+  [1;31m3[0m [2m│[0m   let [1;31m{x}[0m: type a. r = r
+  4 [2m│[0m   x
+  5 [2m│[0m }
+
+  This pattern matches values of type [1;31mr[0m
+  but a pattern was expected which matches values of type [1;33mr[0m
