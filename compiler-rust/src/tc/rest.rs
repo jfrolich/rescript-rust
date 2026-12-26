@@ -272,20 +272,19 @@ impl<'a> Walker<'a> {
     }
 
     /// `Record_runtime.declaration_name` of a field: what `@as` gives, else its name.
-    /// Of another unit O(1) and a hash; of this one the cost of `Decls::runtime_name`.
+    /// Of another unit O(1), and a hash the first time; of this one the cost of `Decls::runtime_name`.
     fn runtime_name(&mut self, owner: u32, position: u32) -> Name {
         let run = self.members_of(owner);
         if run.row == NONE {
             return self.decls.runtime_name(run.first + position);
         }
         let row = self.annot.st.foreign.rows[run.row as usize];
-        let scopes = &mut *self.annot.scopes;
-        let segment = &*scopes.units[row.unit as usize].segment;
+        let segment = &*self.annot.scopes.units[row.unit as usize].segment;
         let first = segment.type_declarations[row.declaration as usize].members;
         let label = segment.members[(first + position) as usize].args;
         let name = segment.signature.labels[label as usize].runtime_name;
         if name != NONE {
-            return scopes.names.intern(segment.text(name));
+            return self.annot.scopes.segment_name(row.unit, name);
         }
         self.member_name(owner, position)
     }
