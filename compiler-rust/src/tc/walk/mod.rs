@@ -19,7 +19,7 @@ use super::graph::{GENERIC, NONE, Ty};
 use super::module::JsNames;
 use super::name_table::Name;
 use super::names::PathErrorKind;
-use super::pattern::Pats;
+use super::pattern::{Pats, is_var};
 use super::possible::Possible;
 use super::relate::Coercion;
 use super::scope::{Binder, TableId};
@@ -30,7 +30,7 @@ use super::{Declined, Stop};
 use crate::binary_ast::ppx::PpxWarning;
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
-use crate::parser::ast::{Attributes, ExpressionDesc};
+use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 use apply::Matching;
 use record::{FirstAttempt, Repeats};
@@ -790,7 +790,7 @@ impl<'a> Walker<'a> {
     #[inline]
     pub fn done(&mut self, node: ExprIdx, typed: Typed, resolved: u32) -> Flow {
         let scope = self.annot.scopes.current;
-        self.w.rows.set_expr(
+        let before = self.w.rows.set_expr(
             node,
             ExprRow {
                 ty: typed.ty,
@@ -798,7 +798,15 @@ impl<'a> Walker<'a> {
                 resolved,
             },
         );
+        self.met_before(before);
         Flow::Done(typed)
+    }
+
+    /// A node was typed, `before` when it had a row: it stands in two places, unless
+    /// it is in a value that is typed again. O(1).
+    #[inline]
+    pub(super) fn met_before(&mut self, before: bool) {
+        self.w.rows.shared_node |= before && self.w.again_at == NONE;
     }
 
     /// Enter `node` (1 step): a leaf is typed, any other construct pushes its
@@ -829,7 +837,14 @@ impl<'a> Walker<'a> {
                     self.no_warning_scope(&binding.pvb_attributes)?;
                     return Ok(self.enter_switch(node, binding.pvb_expr, walk));
                 }
-                return self.enter_let(node, *recursive, arena.vb_list(*bindings), walk);
+                let bindings = arena.vb_list(*bindings);
+                if let ([only], RecFlag::Nonrecursive) = (bindings, *recursive)
+                    && !is_var(arena, only.pvb_pat)
+                    && self.names_stated(only.pvb_pat)
+                {
+                    return Err(Stop::Declined(Declined::GadtMatch));
+                }
+                return self.enter_let(node, *recursive, bindings, walk);
             }
             ExpressionDesc::Pexp_fun(fun) => return self.enter_function(node, fun, walk),
             ExpressionDesc::Pexp_apply(apply) => return self.enter_apply(node, *apply, walk),

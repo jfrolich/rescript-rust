@@ -99,6 +99,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
                     type2: owner(twice.second & !LABEL_WARNING),
                 }
             }
+            WarningKind::ConstraintOnGadt => Warning::ConstraintOnGadt,
             WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize])?,
             WarningKind::External => worker.w.external[row.a as usize].warning.clone(),
             WarningKind::AmbiguousName

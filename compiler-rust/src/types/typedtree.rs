@@ -1083,12 +1083,16 @@ pub struct LabelDeclaration {
 // Environment and Row Reference Types
 // ============================================================================
 
-/// Reference to an environment (placeholder).
-/// In the full implementation, this would be an index or reference to the Env.
+/// Index of an environment stored with `TypeContext::store_typed_env`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvRef(pub u32);
 
 impl EnvRef {
+    /// No environment: of a node whose environment nothing reads, or of an
+    /// expression until `type_expect` gives it the one it was typed in.
+    /// Asking for it is a fault (`TypeContext::get_typed_env`).
+    pub const NONE: Self = Self(u32::MAX);
+
     #[inline]
     pub(crate) fn from_usize(idx: usize) -> Self {
         Self(u32::try_from(idx).expect("typed env arena index exceeds u32::MAX"))

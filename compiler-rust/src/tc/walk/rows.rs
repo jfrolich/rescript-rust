@@ -93,6 +93,11 @@ pub struct Rows {
     /// The parameters whose pattern does not match every value, a function's in
     /// their order.
     pub partial: Vec<PatIdx>,
+    /// A node was typed in a second place, so its row says only what holds there
+    /// ([`Declined::SharedNode`](super::super::Declined::SharedNode)). The value of a
+    /// polymorphic field, typed again in its own place, does not count: its first
+    /// attempt met each of its nodes, and would have told.
+    pub shared_node: bool,
 }
 
 impl Rows {
@@ -106,18 +111,20 @@ impl Rows {
         }
     }
 
-    /// Amortized O(1), no step: one store of 12 bytes.
+    /// Whether `node` had a row before. Amortized O(1), no step: one store of 12
+    /// bytes, and a load of the same line.
     #[inline]
-    pub fn set_expr(&mut self, node: ExprIdx, row: ExprRow) {
+    #[must_use]
+    pub fn set_expr(&mut self, node: ExprIdx, row: ExprRow) -> bool {
         match self.exprs.get_mut(node.0 as usize) {
-            Some(slot) => *slot = row,
+            Some(slot) => std::mem::replace(slot, row).ty.0 != NONE,
             None => self.add_expr(node, row),
         }
     }
 
     /// The row of a node beyond the end of its table, which grows to it.
     #[inline(never)]
-    fn add_expr(&mut self, node: ExprIdx, row: ExprRow) {
+    fn add_expr(&mut self, node: ExprIdx, row: ExprRow) -> bool {
         let (rows, at) = match node.0.checked_sub(SHARED_EXPRESSION_BASE) {
             Some(slot) => (&mut self.shared, slot as usize),
             None => (&mut self.exprs, node.0 as usize),
@@ -125,7 +132,7 @@ impl Rows {
         if at >= rows.len() {
             rows.resize(at + 1, NO_EXPR);
         }
-        rows[at] = row;
+        std::mem::replace(&mut rows[at], row).ty.0 != NONE
     }
 
     /// The row of a node that was left. O(1).
@@ -136,14 +143,16 @@ impl Rows {
         }
     }
 
-    /// Amortized O(1), no step.
+    /// Whether `node` had a row before; its type can still be missing then
+    /// (`Walker::settle_pattern`), its place in the pool not. Amortized O(1), no step.
     #[inline]
-    pub fn set_pat(&mut self, node: PatIdx, row: PatRow) {
+    #[must_use]
+    pub fn set_pat(&mut self, node: PatIdx, row: PatRow) -> bool {
         let at = node.0 as usize;
         if at >= self.pats.len() {
             self.pats.resize(at + 1, NO_PAT);
         }
-        self.pats[at] = row;
+        std::mem::replace(&mut self.pats[at], row).pat != NONE
     }
 
     /// O(1): forget the unit. The pattern names every field.
@@ -158,6 +167,7 @@ impl Rows {
             unbridged,
             fields,
             partial,
+            shared_node,
         } = self;
         exprs.clear();
         shared.clear();
@@ -168,5 +178,6 @@ impl Rows {
         *unbridged = false;
         fields.clear();
         partial.clear();
+        *shared_node = false;
     }
 }

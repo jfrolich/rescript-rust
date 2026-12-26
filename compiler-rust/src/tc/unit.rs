@@ -391,9 +391,6 @@ fn unbuilt_constructor(
         }
         ConstructorArguments::Pcstr_tuple(_) => {}
     }
-    if constructor.pcd_res.is_some() {
-        return Err(Declined::GadtConstructor);
-    }
     Ok(())
 }
 
@@ -579,7 +576,11 @@ impl Worker {
         self.c.set_env(self.scopes.environment);
         self.check_exports(names)?;
         self.scopes.mark_exported(names.log);
-        check_delayed(&mut self.walker(unit, source))
+        check_delayed(&mut self.walker(unit, source))?;
+        match self.w.rows.shared_node {
+            true => Err(Stop::Declined(Declined::SharedNode)),
+            false => Ok(()),
+        }
     }
 
     /// The walk over `unit`. O(1).

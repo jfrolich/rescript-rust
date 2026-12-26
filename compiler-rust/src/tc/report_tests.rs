@@ -339,7 +339,7 @@ fn the_warnings_of_a_unit_are_todays() {
 /// Units with an operand that OCaml types a second time, with the expected type
 /// (`translate_unified_ops`, compiler/ml/typecore.ml:4369-4487): how many warnings
 /// today's checker says and how many ours, and the further texts among today's
-/// (CHECKER_DEPARTURES.md, V-1). OCaml says as many as today's.
+/// (CHECKER_DEPARTURES.md, W-1). OCaml says as many as today's.
 #[test]
 fn an_operand_says_its_warnings_once() {
     let before = "@deprecated(\"d\") external dep: int = \"%dep\"\nexternal magic: 'a => 'b = \"%identity\"\n";

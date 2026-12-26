@@ -97,7 +97,7 @@ pub(super) struct WarningRow {
 }
 
 /// The warnings of both checkers are the same in the same order, but for what the second
-/// typing of an operand repeats in today's (CHECKER_DEPARTURES.md, V-1): a row equal to an
+/// typing of an operand repeats in today's (CHECKER_DEPARTURES.md, W-1): a row equal to an
 /// earlier one counts once, on both sides, and a further text of warning 8 at a known
 /// place, which the new checker does not have, is let through. Answers how many were.
 /// The new checker may not say a row more often than today's does. O(the texts).

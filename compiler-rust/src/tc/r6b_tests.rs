@@ -927,13 +927,7 @@ fn programs_of_the_partial_instance_have_todays_types() {
         let text = text.replace("  k(x)\n", "  let _ = k(x)\n");
         let today = old_values(&text);
         for ways in WAYS {
-            // One program has the end of a closed object twice, which the new
-            // checker makes two nodes of: an end holds nothing.
-            let new = match new_values(&mut worker, &text, ways) {
-                Verdict::Accepted(new) => Verdict::Accepted(new.replace("&13(nil)", "@6")),
-                other => other,
-            };
-            assert_eq!(new, today, "{text}");
+            assert_eq!(new_values(&mut worker, &text, ways), today, "{text}");
         }
     }
 }

@@ -289,6 +289,12 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
             "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
         ),
         ("Primitive_promise", PROMISES),
+        // What the JavaScript of the programs imports.
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+        ("Primitive_array", "let spread = (a: array<'a>) => a"),
     ]);
     let texts = [
         ("let x = #a", PolyVariant),

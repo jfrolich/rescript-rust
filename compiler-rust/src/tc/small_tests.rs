@@ -1950,8 +1950,7 @@ fn nested_dict_patterns_cost_one_occurrence_walk_each() {
 
 /// Every binding is a new environment, and the first expansion in one forgets those
 /// before it (`check_abbrev_env`, compiler/ml/ctype.ml:1163): `n` bindings that use the
-/// same ten abbreviations expand them again, each through its whole chain. The nodes
-/// expanded are shared by all bindings, so that a memo that was kept would answer.
+/// same ten abbreviations expand them again, each through its whole chain.
 #[test]
 fn bindings_that_expand_the_same_abbreviations_are_linear() {
     fn unit(n: usize, depth: usize, parameter: bool) -> String {
@@ -1976,14 +1975,15 @@ fn bindings_that_expand_the_same_abbreviations_are_linear() {
         }
         text
     }
-    linear("one step, no argument", |n| unit(n, 1, false), 1_000);
-    linear("ten steps, no argument", |n| unit(n, 10, false), 5_000);
-    linear("one step, an argument", |n| unit(n, 1, true), 1_000);
-    linear("ten steps, an argument", |n| unit(n, 10, true), 5_000);
+    linear("one step, no argument", |n| unit(n, 1, false), 380);
+    linear("ten steps, no argument", |n| unit(n, 10, false), 1_280);
+    linear("one step, an argument", |n| unit(n, 1, true), 660);
+    linear("ten steps, an argument", |n| unit(n, 10, true), 3_190);
 }
 
 /// [`bindings_that_expand_the_same_abbreviations_are_linear`] for the parameters of a
-/// function, which are one node at every use: a memo that was kept would answer.
+/// function, which are one node at every use. An annotation forgets the expansions of
+/// types without arguments by itself (compiler/ml/ctype.ml:542).
 #[test]
 fn uses_of_one_node_expand_it_again_in_each_binding() {
     fn unit(n: usize, depth: usize, parameter: bool) -> String {
@@ -2008,10 +2008,10 @@ fn uses_of_one_node_expand_it_again_in_each_binding() {
         }
         text + "1}"
     }
-    linear("one step, no argument", |n| unit(n, 1, false), 1_000);
-    linear("ten steps, no argument", |n| unit(n, 10, false), 5_000);
-    linear("one step, an argument", |n| unit(n, 1, true), 1_000);
-    linear("ten steps, an argument", |n| unit(n, 10, true), 5_000);
+    linear("one step, no argument", |n| unit(n, 1, false), 380);
+    linear("ten steps, no argument", |n| unit(n, 10, false), 1_280);
+    linear("one step, an argument", |n| unit(n, 1, true), 660);
+    linear("ten steps, an argument", |n| unit(n, 10, true), 3_190);
 }
 
 /// `unify_exp_types_through_private` (compiler/ml/typecore.ml:464-480): the elements of a

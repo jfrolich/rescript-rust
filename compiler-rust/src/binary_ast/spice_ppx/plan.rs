@@ -789,6 +789,7 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binary_ast::ast_iter::{self, AstIter};
     use crate::binary_ast::derive;
 
     /// Parse `source` and run the derive over its top-level items, with
@@ -883,6 +884,84 @@ mod tests {
             }
         }
         assert_eq!(declared, 3);
+    }
+
+    /// The nodes of a tree, by kind and index, each time they are met.
+    #[derive(Default)]
+    struct Met(Vec<(char, u32)>);
+
+    impl AstIter for Met {
+        fn expr(&mut self, arena: &ParseArena, idx: ExprIdx) {
+            self.0.push(('e', idx.0));
+            ast_iter::walk_expr(self, arena, arena.expanded(idx));
+        }
+        fn pat(&mut self, arena: &ParseArena, idx: PatIdx) {
+            self.0.push(('p', idx.0));
+            ast_iter::walk_pat(self, arena, idx);
+        }
+    }
+
+    /// The new checker has one row a node (CHECKER_REWRITE.md 10.24, decision 80).
+    #[test]
+    fn a_general_codec_has_no_node_in_two_places() {
+        let user = "(x => {\n  let y = x\n  f(y)\n}, (y, ~k=1) => g(y, k))";
+        let mut sources: Vec<String> = derive::fixtures::DECLARATIONS.map(String::from).into();
+        for shape in [
+            "{a: int, b?: string, c: option<array<int>>}",
+            "A | B(int) | C(string, array<int>)",
+            "[#a | #b(int)]",
+            "option<array<string>>",
+            "(int, string)",
+            "dict<int>",
+        ] {
+            sources.push(format!("@spice type t = {shape}"));
+        }
+        for shape in [
+            format!("@spice.codec({user}) int"),
+            format!("option<@spice.codec({user}) int>"),
+            format!("{{a: @spice.codec({user}) int, b?: @spice.codec({user}) int}}"),
+            format!("A(@spice.codec({user}) int) | B"),
+            "{@spice.default(f(x => x)) a: int, @spice.key(k(\"a\")) b?: int}".to_string(),
+            "{@spice.default(f(x => x)) @spice.key(k(\"a\")) a: option<int>}".to_string(),
+            "{@spice.key(k(\"a\")) a: int}".to_string(),
+            "A({@spice.key(k(\"a\")) a: int}) | B".to_string(),
+            "@spice.as(\"a\") A | @spice.as(\"b\") B".to_string(),
+        ] {
+            sources.push(format!("@spice type t = {shape}"));
+        }
+        sources.push("@spice @spice.fallback(f(x => x)) type t = {a: int}".to_string());
+        for tag in ["", " @tag(\"kind\")", "({legacyWrite: true})"] {
+            sources.push(format!(
+                "@spice @spice.serde{tag} type t = @spice.alias(\"z\") A | @spice.alias(\"y\") B(int) | C({{a: int}})"
+            ));
+        }
+        for shape in [
+            "@spice.alias(\"z\") A | B(int, string) | @spice.other C",
+            "@spice.alias(\"z\") A | B(int, string) | @spice.untagged D(string)",
+            "A | @spice.alias(\"y\") @spice.alias(\"z\") B({@spice.key(k(\"a\")) a: int}) | @spice.untagged D({x: int, y: int})",
+            "[@spice.alias(\"z\") #A | #B(int) | @spice.other #C]",
+            "[@spice.alias(\"z\") #A | @spice.alias(\"y\") #B(int, string) | @spice.untagged #D(string)]",
+        ] {
+            for legacy in ["", "({legacy: true})", "({legacyWrite: true})"] {
+                sources.push(format!("@spice @spice.serde{legacy} type t = {shape}"));
+            }
+        }
+        sources.push("@spice type t<'a> = {v: 'a, w: array<'a>}".to_string());
+        sources.push("@spice type rec t = {v: int, next: option<t>}".to_string());
+        let mut shared = Vec::new();
+        for source in &sources {
+            let (parser, tree) = derive::fixtures::frontend_source(source, false);
+            let mut met = Met::default();
+            ast_iter::walk_structure(&mut met, parser.arena(), &tree);
+            let mut nodes = met.0;
+            assert!(nodes.len() > 20, "{source}");
+            nodes.sort_unstable();
+            let count = nodes.windows(2).filter(|pair| pair[0] == pair[1]).count();
+            if count > 0 {
+                shared.push(format!("{count} in {source}"));
+            }
+        }
+        assert!(shared.is_empty(), "{}", shared.join("\n"));
     }
 
     #[test]

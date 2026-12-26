@@ -770,7 +770,7 @@ impl<'a> Walker<'a> {
     /// O(1) for a member of the unit, else a binary search of the unit's
     /// declarations, `ForeignTypes::module_spelling` and
     /// `ForeignTypes::enter`.
-    fn resolve(&mut self, found: Found) -> Result<(u32, u32), Stop> {
+    pub(super) fn resolve(&mut self, found: Found) -> Result<(u32, u32), Stop> {
         let annot = &mut self.annot;
         match found.item.kind() {
             ResolvedKind::Binder(binder) => {

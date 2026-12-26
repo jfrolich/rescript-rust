@@ -1,0 +1,1 @@
+- The new type checker declares and builds constructors that state their result (GADTs); a match on one still goes to the current checker.

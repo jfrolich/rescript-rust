@@ -53,7 +53,8 @@ use crate::fast_hash::AHashMap;
 use bases::Bases;
 
 /// A module as a path through an alias spells it: 16 bytes. A chain through
-/// `parent`, from which the path can be printed.
+/// `parent`, from which the path can be printed; the modules of this unit
+/// around a first alias of its own are not in it (CHECKER_REWRITE 10.18, F4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Spelling {
@@ -752,6 +753,9 @@ impl ForeignTypes {
             NONE => own_type(&mut c.g, row.type_index, &self.params),
             _ => stated,
         };
+        if stated.0 != NONE {
+            types.push(stated);
+        }
         self.close(c, declared, scopes, source, at, first_row)?;
         Ok(MemberRow {
             name,
@@ -783,7 +787,8 @@ impl ForeignTypes {
 
     /// An exception of another unit translated for this one, as
     /// [`ForeignTypes::member`] does a constructor: its name, the first of its types
-    /// in `types` and its flags. An inline record declines (R6e).
+    /// in `types` and its flags. An inline record declines (R6e), and a stated result
+    /// (R6c).
     ///
     /// Cost: 1 step, 1 a node of its types and the entry of the types they name.
     /// (R5b-6)
@@ -811,6 +816,10 @@ impl ForeignTypes {
         else {
             return Err(Declined::InlineRecord);
         };
+        // `exception E('a): exn`: what a pattern binds to the `'a` is an existential.
+        if row.result != NONE {
+            return Err(Declined::GadtMatch);
+        }
         let mut flags = roots.len << MEMBER_ARGS_SHIFT;
         let attributes = row.attributes.start as usize..;
         for attribute in &pools.attributes[attributes][..row.attributes.len as usize] {
