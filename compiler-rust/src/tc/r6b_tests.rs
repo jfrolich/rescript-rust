@@ -572,6 +572,23 @@ const PATTERNS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("let f = x => switch x { | #a(o) => o[\"x\"] | #b => 2 }", None),
     // A tag of a record.
     ("type p = {x: int}\nlet f = x => switch x { | #a({x: 1}) => 1 | #a({x: _}) => 2 | #b => 3 }", None),
+    // A match closes a weak row, which is then static.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 }", None),
+    // Its tag written again ends the row, as any use of it would.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 }\nlet s = () => q.contents = #b", None),
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 }\nlet w = [q.contents, #b]", None),
+    // With an argument.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b(1)}\nlet v = switch q.contents { | #b(x) => x }", None),
+    // An array.
+    ("let q = [#b]\nlet v = switch q { | [#b] => 1 | [] => 2 }", None),
+    // Beside a weak variable that an abbreviation drops, which is asked again.
+    ("type c<'a> = {mutable contents: 'a}\ntype e<'a> = int\nexternal e: c<'a> => e<'a> = \"%identity\"\nlet p = (e({contents: None}), {contents: #a})\nlet v = switch p { | (_, x) => switch x.contents { | #a => 1 } }", None),
+    // The same, left open.
+    ("type c<'a> = {mutable contents: 'a}\ntype e<'a> = int\nexternal e: c<'a> => e<'a> = \"%identity\"\nlet p = (e({contents: None}), {contents: #a})\nlet v = switch p { | (_, x) => switch x.contents { | #a => 1 | _ => 2 } }", Some((ErrorKind::NonGeneralizable, "4:5"))),
+    // A tag that may be absent leaves it weak.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 | #c => 2 }", Some((ErrorKind::NonGeneralizable, "2:5"))),
+    // So does a match that is left open.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 | _ => 2 }", Some((ErrorKind::NonGeneralizable, "2:5"))),
 ];
 
 /// Three and more uses of one value (decision 151), and the names of row

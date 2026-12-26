@@ -15525,8 +15525,10 @@ and those that stay above it. The tree costs each case's own parts once.
   shared heads before it, and a last `_`. *Still quadratic*: cases that stay at a
   split, `(_, 1), (A, 2), (_, 3)`, or-patterns of the first head,
   `A | B`, `C | D`, and ranges. One case with a head among the wildcards is
-  enough: the cases that stay are not split at a later part. OCaml is quadratic in all of
-  them.
+  enough: the cases that stay are not split at a later part. *Cubic*: wildcards on both sides,
+  `(A, _)`, `(_, B)`, `(C, _)`: each case is compatible with half of those before it, and
+  `minimal_before` asks those for the ones that cover each other, again for every case
+  (`get_mins` in `check_unused`, 2425). OCaml grows the same way in all of them.
 - *Three products beside it*: a guarded `_` asks every case before it that counts;
   a literal under an untagged payload looks through the constructors of the types around it
   (`Exhaust::shadowing`); and `Grouping::Covered`, the variables of one guarded case, looks
@@ -16325,6 +16327,31 @@ field the question is open again.
 - A tag is a `Parts` frame, not one of its own. A name written again in a literal is found once, when the literal is entered.
 - A coercion whose target names a type variable declines until R5b-1 has the half of an annotation that waits. A pair R6e has to answer sets
   `Checker::undecided`; the unit declines when the coercion comes to `subtype`. A coercion the enlarged target answers does not ask.
+
+**Where OCaml asks `static_row`** (closed, every tag present). It then leaves out the rest of
+the row, so a variable there counts for nothing. Annotations and `unify_row` end a static row
+in `Tnil`; only the end of a match leaves one whose rest is a variable
+(`close_variant` and `finalize_variant`), so only types of values have it.
+
+| OCaml | Here | Asked |
+|---|---|---|
+| `closed_schema_rec`, ctype.ml:4302 | `push_closing_children`, for `closed_schema` and `closed_expanding` | was missing: `let q = {contents: #a}` and `switch q.contents {| #a => 1}` was refused as not generalizable |
+| `free_vars_rec`, ctype.ml:421 | `Decls::visit`, `Decls::flows_of` | not needed: types of a declaration end in `Tnil` |
+| the same, in `closed_parameterized_type`, ctype.ml:2433 | `closed_over` | not needed: an expansion has a match's row only through an argument, whose nodes are marked first |
+| the same, for the types of a package, typemod.ml:1228, 1393 | none yet | R6d has to ask: a package type can hold the type of a value |
+| `reify`, ctype.ml:1841 | `reify_row` | yes |
+| `unify_row`, ctype.ml:2629 | `row_end` in `rows.rs`; the shortcuts `unify_tag` and `known_tag` leave such a row to it | yes; `known_tag` did not: `q.contents = #a` after that match published a variable where OCaml has `Tnil` |
+| `moregen_occur`, `moregen_row`, `rigidify_rec`, `eqtype_row`, ctype.ml:2904, 3046, 3143, 3333 | the same names in `relate.rs` | yes |
+| `build_subtype`, ctype.ml:3503 | `relate.rs`, one node on the way down | yes |
+| `nondep_type_rec`, ctype.ml:4456 | none yet | functors, not built |
+| `typexp`, subst.ml:192 | `duplicate_type` | yes |
+| `build_or_pat`, typecore.ml:673 | `row_of_type` | yes |
+| `check_absent_variant`, typecore.ml:2398 | `check_absent` | yes |
+| inherited tags, the end of a row, typetexp.ml:496, 537 | `inherit_tags`, `leave_row` | yes |
+| `set_fixed_row`, typedecl.ml:150 | `set_fixed_row` | yes: a static row is refused |
+| `free_vars` of a constructor, datarepr.ml:35 | the declaration walks | not needed, as in a declaration above |
+| `set_row_name`, datarepr.ml:305 | the row's name comes with the type's expansion | not needed: a declared static row ends in `Tnil`; names compared with OCaml's `.cmi` |
+| `proxy`, btype.ml:185, printtyp.ml:527 | `canonical/{view,normalize,printed}.rs` | yes |
 
 **Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. A type written `| ...a | C` declines (`VariantSpread`, R6e), so its pattern
 `...a` is reached by no program with such a type: R6e runs the pattern's programs too. `private` without a row variable: R6f. A tag's or a field's warning attribute:

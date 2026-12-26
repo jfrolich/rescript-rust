@@ -806,7 +806,7 @@ impl Checker {
     /// representative of its `more`, which is NOT pushed. Rows are not
     /// opened. O(fields + chain), one step a field, no allocation.
     /// (R3i; the loop is `Checker::reify_row`'s)
-    fn row_children(&mut self, ty: Ty, node: Node) -> (bool, Ty, VariantRow, Ty) {
+    pub(super) fn row_children(&mut self, ty: Ty, node: Node) -> (bool, Ty, VariantRow, Ty) {
         let start = self.g.work.len();
         let mut work = std::mem::take(&mut self.g.work);
         let (mut home, mut current, mut static_fields) = (ty, node, true);

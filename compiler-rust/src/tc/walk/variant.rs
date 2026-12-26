@@ -15,7 +15,9 @@ enum Known {
     /// Not that it is there: no variant, another tag, one a pattern may
     /// still take away.
     Nothing,
-    /// It is there without an argument, and no use changes the row.
+    /// It is there without an argument, and no use changes the row: that of a match
+    /// can be static with a variable at its end, which `unify_row` makes `Tnil`
+    /// (compiler/ml/ctype.ml:2629-2631).
     Constant,
     /// It is there with an argument of this type.
     Argument(Ty),
@@ -82,7 +84,11 @@ impl<'a> Walker<'a> {
             }
         });
         match (row, found) {
-            (Some((closed, _)), Some(Ty(NONE))) if closed && settled => Known::Constant,
+            (Some((true, end)), Some(Ty(NONE)))
+                if settled && self.annot.c.is_nil(self.annot.c.g.nodes[end.0 as usize]) =>
+            {
+                Known::Constant
+            }
             (Some(_), Some(ty)) if ty.0 != NONE => Known::Argument(ty),
             _ => Known::Nothing,
         }
