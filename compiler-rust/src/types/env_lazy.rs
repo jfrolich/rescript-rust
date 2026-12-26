@@ -1918,22 +1918,28 @@ fn access_path_is_direct_opened_component(env: &super::env::Env, access_path: &P
         && env.path_starts_with_opened_component(access_path)
 }
 
-/// The declaration of an alias in a loaded unit with its target at the path the
+/// A path the declaration of a module in a loaded unit names, at the path the
 /// modules around it give it (`prefix_idents`, compiler/ml/env.ml:1530, before
-/// `scrape_alias`, env.ml:1517). As declared the target starts at an identifier
+/// `scrape_alias`, env.ml:1517). As declared the path starts at an identifier
 /// only the unit binds: another unit of the same shape has the same stamps, and
 /// the components kept under that path are of whichever unit asked first.
 /// `None` when there is nothing to place. Cost: one probe a module out to the
-/// one that binds the target.
-fn placed_alias_decl(stored: &StoredModuleComponents) -> Option<ModuleDeclaration> {
-    let ModuleType::MtyAlias(presence, target) = &stored.module_decl.md_type else {
-        return None;
-    };
+/// one that binds the path.
+fn placed_in_loaded_unit(stored: &StoredModuleComponents, path: &Path) -> Option<Path> {
     let around = stored.parent_context.as_ref()?;
     if !around.path().head_opt().is_some_and(|head| head.is_persistent()) {
         return None;
     }
-    let placed = crate::cmi::enclosing_names::qualify(target, &mut |id| around.place(id))?;
+    crate::cmi::enclosing_names::qualify(path, &mut |id| around.place(id))
+}
+
+/// The declaration of an alias with its target placed
+/// ([`placed_in_loaded_unit`], with its cost).
+fn placed_alias_decl(stored: &StoredModuleComponents) -> Option<ModuleDeclaration> {
+    let ModuleType::MtyAlias(presence, target) = &stored.module_decl.md_type else {
+        return None;
+    };
+    let placed = placed_in_loaded_unit(stored, target)?;
     Some(ModuleDeclaration {
         md_type: ModuleType::MtyAlias(*presence, Arc::new(placed)),
         ..stored.module_decl.clone()
@@ -2395,7 +2401,8 @@ pub(crate) struct StoredModuleComponents {
     /// `TypeContext::local_stored_components`).
     binding: ModuleBindingId,
     cached_piece: OnceCell<Rc<super::context::StorePiece>>,
-    functor_component_result: OnceCell<ModuleType>,
+    /// The parameter of the functor and its result.
+    functor_component_result: OnceCell<(Ident, ModuleType)>,
     functor_component_piece: OnceCell<Rc<super::context::StorePiece>>,
     functor_result_subst_cache: OnceCell<RefCell<HashMap<Path, FunctorResultSubst>>>,
 }
@@ -2540,14 +2547,38 @@ impl StoredModuleComponents {
         Some(components)
     }
 
+    /// The declared module type, scraped as `components_of_module_maker`
+    /// (compiler/ml/env.ml:1640) does before it asks for a functor: `S0: T0`
+    /// is a functor when `T0` is the name of a functor type. It is read in the
+    /// environment that holds the items before this module, so the modules
+    /// around it are still to be named in what comes back, unless the path was
+    /// placed first; the flag says which.
+    ///
+    /// Cost: that of [`placed_in_loaded_unit`], and one lookup per name or
+    /// alias followed.
+    fn scrape_declared_path(
+        &self,
+        pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+        ctx: &super::context::TypeContext,
+    ) -> Option<(ModuleType, bool)> {
+        let path = self.module_decl.md_type.ident_or_alias_path()?;
+        let placed = placed_in_loaded_unit(self, path);
+        let path = placed.unwrap_or(*path);
+        let declared = match &self.module_decl.md_type {
+            ModuleType::MtyAlias(presence, _) => ModuleType::MtyAlias(*presence, Arc::new(path)),
+            _ => ModuleType::MtyIdent(path),
+        };
+        let scraped =
+            super::typemod::scrape_alias_module_type(&declared, &self.seed_env, pers_env, ctx)?;
+        Some((scraped, placed.is_some()))
+    }
+
     pub(crate) fn instantiate_functor_result_for_application(
         &self,
         arg_path: &Path,
+        pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
         ctx: &super::context::TypeContext,
     ) -> Option<ModuleType> {
-        let ModuleType::MtyFunctor { param, result, .. } = &self.module_decl.md_type else {
-            return None;
-        };
         // A store-resident component is shared with later compilations: its
         // cached results must be store builds, and a result for an argument
         // path local to this compilation is not cached at all.
@@ -2560,10 +2591,20 @@ impl StoredModuleComponents {
             }
             return Some(cached);
         }
-        let parent_context = self
-            .parent_context
-            .as_ref()
-            .map(|parent| (parent.path(), parent.signature().as_slice()));
+        let scraped;
+        let (functor, around) = match &self.module_decl.md_type {
+            written @ ModuleType::MtyFunctor { .. } => (written, self.parent_context.as_ref()),
+            _ => {
+                let placed;
+                (scraped, placed) = self.scrape_declared_path(pers_env, ctx)?;
+                let around = self.parent_context.as_ref().filter(|_| !placed);
+                (&scraped, around)
+            }
+        };
+        let ModuleType::MtyFunctor { param, result, .. } = functor else {
+            return None;
+        };
+        let parent_context = around.map(|parent| (parent.path(), parent.signature().as_slice()));
         let compute_component_result = || {
             // OCaml compiler/ml/env.ml:1595-1602 stores `fcomp_res =
             // Subst.modtype sub ty_res` in `Functor_comps` when the functor
@@ -2575,16 +2616,16 @@ impl StoredModuleComponents {
                 parent_context,
                 ctx,
             );
-            if let Some(enclosing) = &self.parent_context {
+            if let Some(enclosing) = around {
                 crate::cmi::enclosing_names::qualify_enclosing_names_around(
                     &mut result,
                     enclosing,
                     ctx,
                 );
             }
-            result
+            (*param, result)
         };
-        let component_result = if self.of_view.get() {
+        let (param, component_result) = if self.of_view.get() {
             // Instantiated for the compilation: the result's nodes are its
             // own, and the compilation caches the applied path's components.
             compute_component_result()
@@ -2609,7 +2650,7 @@ impl StoredModuleComponents {
         let substitute = || {
             crate::cmi::persistent_env::substitute_functor_result_module_path(
                 &component_result,
-                param,
+                &param,
                 arg_path,
                 ctx,
             )

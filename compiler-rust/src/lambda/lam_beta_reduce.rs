@@ -637,7 +637,14 @@ fn rewrite_bounded_vars(a: &mut LamArena, s: &mut Subst, lam: Lam, id_gen: &IdGe
             a.for_await_of(id, iter, body)
         }
         Node::Break | Node::Continue => lam,
+        // lam_bounded_vars.ml:176 keeps the old target, so a second copy
+        // writes the variable of the first.
         Node::Assign { id, value } => {
+            let id = match s.get(&a.ident(id)).map(|&target| a.node(target)) {
+                None => id,
+                Some(Node::Var(renamed)) => renamed,
+                Some(_) => unreachable!("an assigned variable is bound by a `let`"),
+            };
             let value = rw(a, s, value);
             a.assign_with(id, value)
         }
@@ -727,6 +734,39 @@ mod regression_tests {
         let reduced = simple_beta_reduce(&mut store, &AHashSet::new(), params, root, &args)?;
         Some(store.export(reduced))
     }
+    /// `let s = 0; (s = s; outer = s)`: the copy assigns its own `s`, and a
+    /// variable from outside stays.
+    #[test]
+    fn a_copy_assigns_its_own_variable() {
+        let mut a = LamArena::new();
+        let (s, outer) = (ids(1, 1)[0], ids(9, 1)[0]);
+        let zero = a.const_(crate::lambda::lam_constant::Constant::Int { i: 0, comment: None });
+        let vs = a.var(s);
+        let own = a.assign(s, vs);
+        let other = a.assign(outer, vs);
+        let both = a.seq_raw(own, other);
+        let body = a.let_(LetKind::Variable, s, zero, both);
+        let id_gen = IdGenerator::new();
+        id_gen.set_current_stamp(20);
+        let copy = rewrite_bounded_vars(&mut a, &mut Subst::default(), body, &id_gen);
+        let Node::Let { id: fresh, body, .. } = a.node(copy) else {
+            panic!("a `let`")
+        };
+        let fresh = a.ident(fresh);
+        assert_ne!(fresh, s);
+        let mut targets = Vec::new();
+        a.iter_children(body, |x| {
+            let Node::Assign { id, value } = a.node(x) else {
+                panic!("an assignment")
+            };
+            let Node::Var(read) = a.node(value) else {
+                panic!("a variable")
+            };
+            targets.push((a.ident(id), a.ident(read)));
+        });
+        assert_eq!(targets, [(fresh, fresh), (outer, fresh)]);
+    }
+
     #[test]
     fn unused_effectful_arguments_are_evaluated_in_parameter_order() {
         let params = ids(1, 3);

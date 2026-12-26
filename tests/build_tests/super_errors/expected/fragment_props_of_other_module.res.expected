@@ -1,0 +1,13 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/fragment_props_of_other_module.res[0m:[2m4:43-45[0m
+
+  2 [2m│[0m   type fragmentProps = {a: int, children: int}
+  3 [2m│[0m }
+  [1;31m4[0m [2m│[0m let x: M.fragmentProps = {a: 1, children: [1;31m"s"[0m}
+  5 [2m│[0m 
+
+  This has type: [1;31mstring[0m
+  But the record field [1;33mchildren[0m is expected to have type: [1;33mint[0m
+  
+  You can convert [1;33mstring[0m to [1;33mint[0m with [1;33mInt.fromString[0m.

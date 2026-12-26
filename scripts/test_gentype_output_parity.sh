@@ -24,7 +24,7 @@ fi
 
 if [[ $# -ne 0 ]]; then
     echo "Usage: $0 [--printer legacy|oxc] [--record]" >&2
-    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, and Tella." >&2
+    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, written-types, dependency-types, and Tella." >&2
     exit 2
 fi
 
@@ -474,9 +474,12 @@ run_build() {
     return 1
 }
 
+# With a third argument, a module of the project: the new type checker has to compile it,
+# not leave it to today's.
 run_suite() {
     local suite_name="$1"
     local project_dir="$2"
+    local by_new_checker="${3:-}"
     local suite_cache="$CACHE_DIR/$suite_name"
     local temp_dir
     local candidates_file
@@ -552,13 +555,18 @@ run_suite() {
         set -e
         cd "$0"
         "$1" clean
-        RESCRIPT_CHECKER=new "$1" build
+        RESCRIPT_CHECKER=new "$1" -vv build
     ' "$project_dir" "$REWATCH_BIN"; then
         compare_outputs "$suite_name" "$project_dir" "$candidates_file" "$manifest_file" "$suite_cache/new-checker" "$new_metrics"
         # shellcheck disable=SC1090
         new_differs=$(source "$new_metrics"; echo $((CHANGED_COUNT + MISSING_COUNT + EXTRA_COUNT)))
         echo "New type checker: $new_differs generated files differ (diffs in $suite_cache/new-checker/diffs)"
         [[ "$new_differs" -eq 0 ]] || sed -n '1,20p' "$suite_cache/new-checker/failures.txt" | sed 's/^/  - /'
+        if [[ -n "$by_new_checker" ]] \
+            && ! grep -qE "tc-compiled .*/$by_new_checker\.res" "$suite_cache/errors/rust-build-new.log"; then
+            echo -e "${RED}$suite_name: the new type checker did not compile $by_new_checker${RESET}" >&2
+            new_differs=1
+        fi
     else
         new_differs=1
     fi
@@ -622,15 +630,27 @@ setup_cache
 
 echo -e "${BOLD}GenType Output Parity${RESET}"
 echo "============================================"
-echo "This script always runs all three GenType generated-output suites."
+echo "This script always runs every GenType generated-output suite."
 echo "Rust target:    $RUST_TARGET"
 echo "Rewatch target: $REWATCH_TARGET"
 echo "Cache:          $CACHE_DIR"
 
 run_suite "typescript-react-example" "$PROJECT_ROOT/tests/gentype_tests/typescript-react-example"
 run_suite "stdlib-no-shims" "$PROJECT_ROOT/tests/gentype_tests/stdlib-no-shims"
+# Declarations GenType reads of modules without an annotation. Its imports name files no
+# one writes, so there is no TypeScript check of it.
+run_suite "written-types" "$PROJECT_ROOT/tests/gentype_tests/written-types" Declared
+# Imports of the types of dependencies. No one writes the files they name, so there is no
+# TypeScript check of it.
+run_suite "dependency-types" "$PROJECT_ROOT/tests/gentype_tests/dependency-types"
 total_suites=$((total_suites + 1))
 if REWATCH_EXECUTABLE="$REWATCH_BIN" bash "$PROJECT_ROOT/rewatch/tests/watch/33-watch-gentype-road.sh"; then
+    passed_suites=$((passed_suites + 1))
+else
+    failed_suites=$((failed_suites + 1))
+fi
+total_suites=$((total_suites + 1))
+if REWATCH_EXECUTABLE="$REWATCH_BIN" bash "$PROJECT_ROOT/rewatch/tests/watch/34-watch-gentype-dependency.sh"; then
     passed_suites=$((passed_suites + 1))
 else
     failed_suites=$((failed_suites + 1))

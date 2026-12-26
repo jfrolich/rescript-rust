@@ -99,7 +99,7 @@ fn get_files_in_scope() -> Result<Vec<String>> {
         if packages_to_format.contains(&package.name)
             && let Some(source_files) = &package.source_files
         {
-            for (path, _metadata) in source_files {
+            for path in source_files.keys() {
                 if let Some(extension) = path.extension()
                     && (extension == "res" || extension == "resi")
                 {

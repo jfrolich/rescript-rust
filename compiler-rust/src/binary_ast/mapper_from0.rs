@@ -49,6 +49,22 @@ pub fn map_signature(
     mapper.finish(result)
 }
 
+/// A copy of `expr` that shares no node with it, with the same locations: the way there and
+/// back that a tree takes through an external PPX. O(nodes of `expr`).
+///
+/// Nothing else in a build goes through parsetree0, so a new form of syntax has to survive
+/// this way as well, or it is lost in the expressions of `@spice` attributes. Only the round
+/// trip tests of this file check that: a new form needs one here.
+pub(crate) fn copy_expression(
+    arena: &mut ParseArena,
+    expr: &current::Expression,
+) -> Result<current::Expression, crate::binary_ast::ppx::PpxError> {
+    let expr = super::mapper_to0::Mapper::new(arena).map_expression(expr);
+    let mut mapper = Mapper::new(arena);
+    let copy = mapper.map_expression(&expr);
+    mapper.finish(copy)
+}
+
 // ========== Helper functions ==========
 
 fn map_closed_flag(flag: &pt0::ClosedFlag) -> current::ClosedFlag {

@@ -10,9 +10,15 @@ use super::builder_program::Case;
 use super::builder_shape::Scalar;
 use super::raw::{Eats, Moves, Piece, fill};
 use super::sourcemap::{Options, Spans};
-use super::{sourcemap_compare::decode, start};
+use super::sourcemap_compare::{compare, decode};
+use super::start;
+use crate::ident::{Ident, IdentFlags};
 use crate::intern::StrIdx;
+use crate::js_ir::arena::{
+    Expr, ExprKind, FunInfo, JsArena, JsDepsProgram, JsProgram, PropName, StmtKind,
+};
 use crate::js_ir::source_map::SourceMapMode;
+use crate::js_ir::{CallInfo, CallKind, ModulePathResolver};
 use crate::lambda::{LamLoc, LamLocTable};
 use crate::location::{Location, Position};
 use oxc_allocator::Allocator;
@@ -396,4 +402,152 @@ fn shifting_around_raw_javascript_costs_its_pieces_and_tokens() {
         });
         assert_eq!((small, large), (2 * 1_000 - 1, 2 * 10_000 - 1));
     }
+}
+
+/// The marks of `value` thrown, which are those of the printer in use.
+fn marks_as_in_use(
+    mut a: JsArena,
+    value: Expr,
+    locations: &Arc<LamLocTable>,
+) -> Vec<(i64, String)> {
+    let statement = a.stmt(StmtKind::Throw(value));
+    let program = JsDepsProgram {
+        program: JsProgram::new_in(vec![statement], vec![], a),
+        modules: vec![],
+        side_effect: None,
+    };
+    let resolver =
+        ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+    let options = Options {
+        target: Path::new("A.js"),
+        source: Path::new("missing.res"),
+        mode: SourceMapMode::Hidden,
+        sources_content: false,
+        source_root: "",
+        locations: locations.clone(),
+    };
+    let (legacy, legacy_map) = crate::js_ir::print_deps_program_with_source_map(
+        &program,
+        Some(&resolver),
+        &[],
+        false,
+        false,
+        false,
+        options.target,
+        options.source,
+        options.mode,
+        options.sources_content,
+        options.source_root,
+        options.locations.clone(),
+    );
+    let (text, map) = super::emit_with_source_map(
+        &program,
+        &resolver,
+        &[],
+        false,
+        false,
+        false,
+        &options,
+        None,
+    )
+    .unwrap();
+    let (legacy_map, map) = (legacy_map.unwrap(), map.unwrap());
+    let found = compare([&legacy, &legacy_map], [&text, &map]).unwrap();
+    assert!(
+        found.wrong.is_empty() && found.joined.is_empty(),
+        "{found:?}\n{legacy}\n{text}"
+    );
+    let lines: Vec<_> = text.lines().collect();
+    decode(&serde_json::from_str(&map).unwrap())
+        .into_iter()
+        .map(|(line, column, _, source, _)| (source + 1, lines[line][column..].to_string()))
+        .collect()
+}
+
+fn var(a: &mut JsArena, stamp: i32) -> Expr {
+    let id = Ident::new(format!("v{stamp}").as_str(), stamp, IdentFlags::NONE);
+    let id = a.ident_id(id);
+    a.expr(ExprKind::Var(id))
+}
+
+/// `callee(argument)`, a full call of a ReScript function.
+fn full_call(a: &mut JsArena, callee: i32, argument: Expr) -> Expr {
+    let (callee, arguments) = (var(a, callee), a.expr_list(&[argument]));
+    let info = a.call_id(CallInfo {
+        kind: CallKind::MlCall,
+        ..CallInfo::default()
+    });
+    a.expr(ExprKind::Call(callee, arguments, info))
+}
+
+/// js_dump.ml:564: the comment comes before the position.
+#[test]
+fn a_pure_call_is_marked_behind_its_comment() {
+    let (locations, at) = table(1);
+    let mut a = JsArena::new();
+    let argument = var(&mut a, 1);
+    let call = full_call(&mut a, 2, argument);
+    let call = a.with_expr_comment(call, Some("@__PURE__"));
+    let call = a.with_expr_loc(call, Some(at[0]));
+    let call = full_call(&mut a, 3, call);
+    let marks = marks_as_in_use(a, call, &locations);
+    assert_eq!(marks, [(1, "v2(v1));".to_string())]);
+}
+
+/// js_dump.ml:598: a comma in a comma has no parentheses, and is marked where
+/// its first part begins.
+#[test]
+fn a_comma_in_a_comma_is_marked_at_its_first_part() {
+    let (locations, at) = table(2);
+    let mut a = JsArena::new();
+    let [one, two, three] = [1, 2, 3].map(|stamp| {
+        let argument = var(&mut a, stamp);
+        full_call(&mut a, 9, argument)
+    });
+    let inner = a.expr(ExprKind::Seq(two, three));
+    let inner = a.with_expr_loc(inner, Some(at[1]));
+    let outer = a.expr(ExprKind::Seq(one, inner));
+    let outer = a.with_expr_loc(outer, Some(at[0]));
+    let marks = marks_as_in_use(a, outer, &locations);
+    let marks: Vec<_> = marks
+        .iter()
+        .map(|(line, text)| (*line, text.as_str()))
+        .collect();
+    assert_eq!(
+        marks,
+        [(1, "v9(v1), v9(v2), v9(v3);"), (2, "v9(v2), v9(v3);")]
+    );
+}
+
+/// js_dump.ml:1146 writes a property that is a variable by name, without its
+/// position; a function that is reduced to the variable it calls has one
+/// (js_dump.ml:384).
+#[test]
+fn a_property_that_is_a_reduced_function_is_marked_and_a_variable_is_not() {
+    let (locations, at) = table(2);
+    let mut a = JsArena::new();
+    let argument = var(&mut a, 1);
+    let call = full_call(&mut a, 2, argument);
+    let returned = a.stmt(StmtKind::Return(call));
+    let params = a.ident_list(&[Ident::new("v1", 1, IdentFlags::NONE)]);
+    let body = a.stmt_list(&[returned]);
+    let function = a.fun_id(FunInfo {
+        is_method: false,
+        params,
+        loop_params: None,
+        body,
+        return_unit: false,
+        async_: false,
+        directive: None,
+    });
+    let function = a.expr(ExprKind::Fun(function));
+    let function = a.with_expr_loc(function, Some(at[0]));
+    let variable = var(&mut a, 3);
+    let variable = a.with_expr_loc(variable, Some(at[1]));
+    let [f, g] = ["f", "g"].map(|name| PropName::Lit(a.str(name)));
+    let properties = a.prop_list(&[(f, function), (g, variable)]);
+    let object = a.expr(ExprKind::Object(properties));
+    let marks = marks_as_in_use(a, object, &locations);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(marks[0].0 == 1 && marks[0].1.starts_with("v2"), "{marks:?}");
 }

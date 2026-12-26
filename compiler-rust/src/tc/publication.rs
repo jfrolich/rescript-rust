@@ -11,9 +11,10 @@
 //! path, is asked here only; an expansion never does.
 
 use super::decl::{
-    ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, PREDEFINED, PRIVATE, RECORD,
-    RECORD_ARRAY, ROW_OF, VARIANT,
+    ABSTRACT, DeclRow, EXN, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, PREDEFINED,
+    PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
+use super::decl_runtime::Represented;
 use super::expand::MEMO_PRIVATE;
 use super::foreign::ForeignTypes;
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
@@ -26,7 +27,10 @@ use super::unify::Checker;
 use super::unit::{Item, Unit, Worker, exported};
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
-use crate::parser::ast::{Attribute, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription};
+use crate::parser::ast::{
+    Attribute, ExtensionConstructor, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription,
+};
+use crate::types::variant_runtime::ValueShape;
 
 /// `Pdot`'s position when nobody says one (`nopos`, compiler/ml/path.ml). No
 /// path in a type needs one: two paths are the same without it (`Path.same`),
@@ -699,8 +703,8 @@ fn module_row(out: &mut Out<'_>, segment: &Segment, module: u32, parent: u32) ->
     )
 }
 
-/// What a type is of: `normalize_signature` changes those of values only
-/// (compiler/ml/typemod.ml:1732-1735).
+/// What a type is of: `normalize_signature` changes those of values only, not those of
+/// types and exceptions (compiler/ml/typemod.ml:1732-1735).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Of {
     Value,
@@ -874,6 +878,7 @@ pub(super) fn publish_unit(
     };
     let mut filled = 0;
     let (mut next_group, mut next_value) = (0, 0);
+    let mut extensions = w.extensions.iter();
     // The exports of the items before this one.
     let mut bound = 0;
     let mut arities = w.arities.iter().copied();
@@ -933,6 +938,24 @@ pub(super) fn publish_unit(
                     value.write(&mut out);
                 }
                 bound = end;
+                continue;
+            }
+            Item::Exception(tree) => {
+                let &binder = extensions.next().expect("a binder an exception");
+                let member = source.scopes.binders.payload[binder.0 as usize];
+                let member = decls.members[member as usize];
+                let first = out.w.root_count();
+                for &ty in &decls.types[member.types()] {
+                    let ty = publisher.node(&mut source.c.g, &mut out.graph, ty);
+                    out.w.root(ty);
+                }
+                publisher.fill(&mut filled, Of::Declaration, &mut source, &mut out);
+                out.w.close_scheme(first);
+                let path = publisher.path(&source, &mut out, EXN);
+                let order = out.w.rows.ordered_items.len() as u32;
+                let name = source.scopes.names.text(member.name);
+                let ident = out.binder(name, binder.0, order);
+                write_exception(&mut out, tree, name, ident, path, first);
                 continue;
             }
             Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
@@ -1033,12 +1056,20 @@ pub(super) fn publish_unit(
                     len: u32::from(decl.arity),
                 },
                 manifest,
+                shape: decls.shape(type_index),
+                represented: decls.representation(type_index),
             };
             let members = match decl.member_len {
                 0 => &[],
                 len => &decls.members[decl.members as usize..][..len as usize],
             };
-            let row = declaration.write(&mut out, &variances, members.len() as u32, |out, at| {
+            let runtime_name = |at: usize| {
+                let member = decl.members + at as u32;
+                let renamed = members[at].flags & MEMBER_RENAMED != 0;
+                renamed.then(|| source.scopes.names.text(decls.runtime_name(member)))
+            };
+            let len = members.len() as u32;
+            let row = declaration.write(&mut out, &variances, len, runtime_name, |out, at| {
                 let member = members[at];
                 let first = out.w.root_count();
                 for &ty in &decls.types[member.types()] {
@@ -1074,6 +1105,40 @@ pub(super) fn publish_unit(
     let items = tail(out.w.rows.ordered_items.len(), 0);
     out.w.rows.signatures.push(items);
     out.w.finish(out.graph, row, NO_DIGEST)
+}
+
+/// The rows and the export of an exception whose types are the roots from `first`
+/// on, `ident` being its own and `path` that of `exn`. O(1) plus its name and attributes. (R5b-6)
+fn write_exception(
+    out: &mut Out<'_>,
+    tree: &ExtensionConstructor,
+    name: &str,
+    ident: u32,
+    path: u32,
+    first: u32,
+) {
+    let order = out.w.rows.ordered_items.len() as u32;
+    let arguments = ConstructorArgumentsRow::Tuple(tail(out.w.root_count() as usize, first));
+    let row = ExtensionRow {
+        path,
+        parameters: Range::default(),
+        arguments: push(&mut out.w.rows.constructor_arguments, arguments),
+        result: NONE,
+        attributes: out.attributes(&tree.pext_attributes),
+        loc: out.loc(tree.pext_loc.0),
+        private: false,
+        exception: true,
+    };
+    let declaration = push(&mut out.w.rows.extensions, row);
+    out.w.rows.ordered_items.push(SignatureItemRow {
+        ident,
+        declaration,
+        kind: SignatureKind::Extension,
+        status: ItemStatus::Extension(ExtensionStatus::Exception),
+    });
+    let payload = declaration | EXTENSION_PAYLOAD;
+    out.w
+        .export(0, name, ExportKind::Constructor, payload, order);
 }
 
 /// A value being written. Passed by reference, once a value.
@@ -1173,18 +1238,22 @@ struct Declaration<'a> {
     path: u32,
     parameters: Range,
     manifest: u32,
+    shape: &'a ValueShape,
+    /// What a record or a variant says of its values.
+    represented: Option<&'a Represented>,
 }
 
 impl Declaration<'_> {
     /// Its rows and the exports of its members; `member` gives a member's
-    /// name, the roots of its types and of the result it states, and its flags. 1
-    /// step a member, plus the
+    /// name, the roots of its types and of the result it states, and its flags,
+    /// `runtime_name` the name `@as` gives a label. 1 step a member, plus the
     /// attributes. The row of `type_declarations`.
     fn write<'n>(
         &self,
         out: &mut Out<'_>,
         variances: &[u8],
         member_len: u32,
+        runtime_name: impl Fn(usize) -> Option<&'n str>,
         mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, Range, u32, u32),
     ) -> u32 {
         let Declaration { decl, tree, .. } = *self;
@@ -1205,7 +1274,7 @@ impl Declaration<'_> {
                     let optional = flags & MEMBER_OPTIONAL != 0;
                     let row = LabelRow {
                         ident: out.binder(name, self.first_member + at as u32, NONE),
-                        runtime_name: NONE,
+                        runtime_name: out.w.opt_string(runtime_name(at)),
                         ty: roots.start,
                         attributes: out.attributes(&label.pld_attributes),
                         loc: out.loc(label.pld_loc.0),
@@ -1216,7 +1285,9 @@ impl Declaration<'_> {
                     let flags = u32::from(mutable) | u32::from(optional) << 1;
                     self.member(out, name, args, at, flags, ExportKind::Label);
                 }
-                let representation = if decl.flags & RECORD_ARRAY != 0 {
+                let representation = if self.represented.is_some() {
+                    RecordRepresentationRow::Unboxed(false)
+                } else if decl.flags & RECORD_ARRAY != 0 {
                     RecordRepresentationRow::Array
                 } else {
                     RecordRepresentationRow::Regular
@@ -1228,6 +1299,19 @@ impl Declaration<'_> {
             }
             (TypeKind::Ptype_variant(constructors), VARIANT) => {
                 debug_assert_eq!(constructors.len(), member_len as usize);
+                let tags = self.represented.map(|row| &row.tags);
+                // The `@tag` of the declaration goes to each constructor
+                // (compiler/ml/typedecl.ml:515-520).
+                let of_all: Vec<Attribute> = match self.represented {
+                    Some(_) => {
+                        let all = tree.ptype_attributes.iter();
+                        let is_tag =
+                            |(name, _): &&Attribute| out.arena.get_string(name.txt) == "tag";
+                        all.filter(is_tag).cloned().collect()
+                    }
+                    None => Vec::new(),
+                };
+                let stated = self.represented.and_then(|row| row.layout.as_ref());
                 // `Variant_runtime.plain_layout` (compiler/ml/variant_runtime.ml)
                 // follows from the names and from which have no argument.
                 let first = out.w.rows.runtime_constructors.len() as u32;
@@ -1235,41 +1319,56 @@ impl Declaration<'_> {
                     #[cfg(test)]
                     super::steps::tick();
                     let (name, roots, result, _) = member(out, at);
-                    let text = out.w.string(name);
-                    let literal = push(&mut out.w.rows.literals, LiteralRow::String(text));
-                    out.w.rows.runtime_constructors.push(if roots.len == 0 {
-                        RuntimeConstructorRow::Constant {
-                            name: text,
-                            literal,
-                        }
-                    } else {
-                        RuntimeConstructorRow::Tagged {
-                            name: text,
-                            literal,
-                            tag_name: NONE,
-                        }
-                    });
+                    if stated.is_none() {
+                        let text = out.w.string(name);
+                        let literal = push(&mut out.w.rows.literals, LiteralRow::String(text));
+                        out.w.rows.runtime_constructors.push(if roots.len == 0 {
+                            RuntimeConstructorRow::Constant {
+                                name: text,
+                                literal,
+                            }
+                        } else {
+                            RuntimeConstructorRow::Tagged {
+                                name: text,
+                                literal,
+                                tag_name: NONE,
+                            }
+                        });
+                    }
                     let arguments = ConstructorArgumentsRow::Tuple(roots);
                     let row = ConstructorRow {
                         ident: out.binder(name, self.first_member + at as u32, NONE),
-                        runtime_tag: NONE,
+                        runtime_tag: match tags.and_then(|tags| tags[at].as_ref()) {
+                            Some(tag) => out.w.literal(tag),
+                            None => NONE,
+                        },
                         arguments: push(&mut out.w.rows.constructor_arguments, arguments),
                         result,
-                        attributes: out.attributes(&constructor.pcd_attributes),
+                        attributes: match of_all.is_empty() {
+                            true => out.attributes(&constructor.pcd_attributes),
+                            false => {
+                                let own = constructor.pcd_attributes.iter().cloned();
+                                let all: Vec<_> = of_all.iter().cloned().chain(own).collect();
+                                out.attributes(&all)
+                            }
+                        },
                         loc: out.loc(constructor.pcd_loc.0),
                     };
                     let args = push(&mut out.w.rows.constructors, row);
                     self.member(out, name, args, at, 0, ExportKind::Constructor);
                 }
-                let layout = LayoutRow {
-                    constructors: tail(out.w.rows.runtime_constructors.len(), first),
-                    tag_name: NONE,
-                    unboxed: false,
+                let layout = match stated {
+                    Some(layout) => out.w.layout(layout),
+                    None => {
+                        let layout = LayoutRow {
+                            constructors: tail(out.w.rows.runtime_constructors.len(), first),
+                            tag_name: NONE,
+                            unboxed: false,
+                        };
+                        push(&mut out.w.rows.layouts, layout)
+                    }
                 };
-                (
-                    DeclarationKind::Variant,
-                    push(&mut out.w.rows.layouts, layout),
-                )
+                (DeclarationKind::Variant, layout)
             }
             (_, kind) => unreachable!("a declaration of kind {kind} is not its syntax's"),
         };
@@ -1277,6 +1376,10 @@ impl Declaration<'_> {
             kind,
             flags: if decl.flags & IMMEDIATE != 0 {
                 DECL_IMMEDIATE
+            } else {
+                0
+            } | if self.represented.is_some_and(|row| row.unboxed) {
+                DECL_UNBOXED
             } else {
                 0
             } | if decl.flags & PRIVATE != 0 {
@@ -1302,7 +1405,7 @@ impl Declaration<'_> {
             attributes,
             inlined_records: Range::default(),
             representation,
-            shape: push(&mut out.w.rows.shapes, ShapeRow::Unstated),
+            shape: out.w.shape(self.shape),
             newtype_level: NONE,
             scope_level: NONE,
         };

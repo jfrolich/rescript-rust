@@ -34,8 +34,6 @@
 //! | `located` | `NodeFlags::JS_LOC_PRESENT` |
 //! | `runs_no_code` | `facts::runs_no_code` |
 //! | `str_of` | the `text` of a `JStr`; `None` otherwise |
-//! | `owner` | `Bir::parents` of the node |
-//! | `kind_of` (by id) | `kind_of` of the node's operation |
 //! | `id_bound` | the length of `Bir::nodes` |
 //! | `keep_operand` | `child_at`, `Bir::detach` of the operand, `Bir::release` of the node |
 //! | `unpack_rev` | for the operands from the last to the first: `detach`, push; then `release` of the node |
@@ -65,7 +63,7 @@
 //! `push`, `pop`, `reserve`, and the four functions of cold data and
 //! `assume_strict` count nothing.
 use crate::bir::j::{facts, norm, plain};
-use crate::bir::lower::js::{Found, Js, JsxHead, Mark, Pools, Read, Replacement};
+use crate::bir::lower::js::{Found, Js, JsxHead, Mark, Pools, Read, Replacement, TagStep};
 use crate::bir::{
     Cold, ConstId, Constant, FuncId, ImportId, JsId, JsPayload, NodeFlags, NodeId, Op, StrId,
     VarId, View,
@@ -87,7 +85,7 @@ pub struct Rows {
     /// Operands of the list constructors, pushed by the caller.
     pub(super) operands: Vec<NodeId>,
     /// [`Js::steps`].
-    pub(super) steps: u64,
+    pub(crate) steps: u64,
     /// The traversal order and the renaming tables of `copy_fresh` and
     /// `copy_stmt`, kept between copies so that a copy in a warm unit
     /// allocates nothing (`Bir::copy_subtree_with_scratch`).
@@ -108,6 +106,16 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// The id of the node that holds the node `id`. O(1). For tests.
+    #[cfg(test)]
+    pub(crate) fn owner(&self, a: &Pools, id: u32) -> Option<u32> {
+        a.parents[id as usize].map(|owner| owner.0)
+    }
+    /// The kind of the node `id`. O(1). For tests.
+    #[cfg(test)]
+    pub(crate) fn kind_of(&self, a: &Pools, id: u32) -> Kind {
+        kind_of(a.node(NodeId(id)).op())
+    }
     /// `Bir::copy_subtree_with_scratch` of `root` without a renaming, with
     /// the storage of `Rows`. One step per node copied.
     pub(super) fn copy_recording(&mut self, a: &mut Pools, root: NodeId, fresh: &mut Vec<(VarId, VarId)>) -> NodeId {
@@ -241,6 +249,11 @@ impl Js for Rows {
         matches!(a.view(r), View::JNumber { value } if matches!(a.constant(value), Constant::Float(_)))
     }
     #[inline]
+    fn make_method(&mut self, a: &mut Pools, value: &mut E) {
+        let View::JFun { header, .. } = a.view(value.0) else { panic!("not a function literal") };
+        a.vars.funcs[header.index()].flags |= crate::bir::FuncHeader::METHOD;
+    }
+    #[inline]
     fn bigint<'r>(&self, a: &'r Pools, r: NodeId) -> Option<&'r str> {
         match a.view(r) {
             View::JNumber { value } => match a.constant(value) {
@@ -336,14 +349,6 @@ impl Js for Rows {
     }
 
     #[inline]
-    fn owner(&self, a: &Pools, id: u32) -> Option<u32> {
-        a.parents[id as usize].map(|owner| owner.0)
-    }
-    #[inline]
-    fn kind_of(&self, a: &Pools, id: u32) -> Kind {
-        kind_of(a.node(NodeId(id)).op())
-    }
-    #[inline]
     fn jsx_head(&self, a: &Pools, id: u32) -> Option<(JsxHead, JsId)> {
         let View::JJsx { values, info } = a.view(a.parents[id as usize]?) else { return None };
         if values[0].0 == id {
@@ -353,6 +358,17 @@ impl Js for Rows {
         } else {
             None
         }
+    }
+
+    #[inline]
+    fn dot_above(&self, a: &Pools, id: u32) -> Option<u32> {
+        a.parents[id as usize].filter(|owner| a.node(*owner).op() == Op::JDot).map(|owner| owner.0)
+    }
+    fn toward_tag(&self, a: &Pools, id: u32) -> TagStep {
+        if matches!(a.node(NodeId(id)).op(), Op::JDot | Op::JIndex) && matches!(self.jsx_head(a, id), Some((JsxHead::Tag, _))) {
+            return TagStep::InTag;
+        }
+        a.parents[id as usize].map_or(TagStep::Outside, |owner| TagStep::Up(owner.0))
     }
 
     fn read_of(&self, a: &Pools, reference: u32) -> Option<Read> {
@@ -390,6 +406,12 @@ impl Js for Rows {
         }
         self.steps += 2;
         a.replace_local(read, value.0);
+    }
+    #[inline]
+    fn write_reads(&mut self, _: &mut Pools) {}
+    #[inline]
+    fn site_of(&self, a: &Pools, reference: u32) -> u32 {
+        a.site_of(reference)
     }
     #[inline]
     fn id_bound(&self, a: &Pools) -> u32 {

@@ -10,6 +10,7 @@ use super::decl_oracle::{
     generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
     generate_variants, generate_wild,
 };
+use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
 use crate::cmi::persistent_env::{
@@ -26,6 +27,7 @@ use crate::driver::{
     typecheck_interface_source_in_process,
 };
 use crate::js_ir::ModuleFormat;
+use crate::parser::ast::{ExpressionDesc, StructureItemDesc};
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
 use crate::types::thread_store::stores_made;
@@ -41,7 +43,10 @@ struct Outcome {
     fingerprint: u64,
     javascript: String,
     warnings: String,
-    loaded: Vec<String>,
+    /// The units loaded of which no item is read: a build records those as read whole, and
+    /// asks of the others only the items (`written_interface`, rewatch/src/build/incremental.rs).
+    /// A road may load a unit the other does not when both read an item of it.
+    whole: Vec<String>,
     reads: BTreeSet<String>,
 }
 
@@ -146,12 +151,15 @@ fn outcome(
     let segment = published_segment(&unit, &ctx)?;
     let published = unit.with_published_graph(&ctx, |published| published.portable())?;
     let followed = followed_fingerprint(published, unit.fingerprint);
+    let read = registry.resolve_signature_reads(reads.clone());
     let outcome = Outcome {
         signature: exact_signature(&segment),
         fingerprint: unit.fingerprint,
         javascript,
         warnings,
-        loaded,
+        whole: (loaded.into_iter())
+            .filter(|unit| !read.contains_key(&crate::name::Name::new(unit)))
+            .collect(),
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
     };
     Ok((outcome, followed))
@@ -278,12 +286,23 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
+    use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
+    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
-    let library = Library::new(&[(
-        "Far",
-        "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
-    )]);
+    let library = Library::new(&[
+        (
+            "Far",
+            "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
+        ),
+        ("Primitive_promise", PROMISES),
+        // What the JavaScript of the programs imports.
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+        ("Primitive_array", "let spread = (a: array<'a>) => a"),
+    ]);
     let texts = [
         ("let x = #a", PolyVariant),
         (
@@ -318,6 +337,40 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("open Far\nlet x = 1", Open),
         ("let f = () => {open Far\n1}", LocalOpen),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
+        // A `switch` with a tree, but for the cases of exceptions: they would be cases of
+        // the value. Only a named exception marks its pattern.
+        (
+            "let f = g => switch g() { | exception _ => 1 | n => n }",
+            Exception,
+        ),
+        (
+            "let f = g => switch g() { | n => (n, None) | exception e => (0, Some(e)) }",
+            Exception,
+        ),
+        (
+            "let f = g => switch g() { | exception _ => 1 | true => 2 | false => 3 }",
+            Exception,
+        ),
+        (
+            "let f = g => switch g() { | exception Not_found => 1 | n => n }",
+            ExtensionPattern,
+        ),
+        // Constructors by their syntax.
+        ("let x = Not_found", Exception),
+        ("let x = Failure(\"a\")", Exception),
+        ("exception E(int)", Exception),
+        ("exception E(int)\nlet x = E(1)", Exception),
+        ("exception F = Not_found", Exception),
+        ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
+        ("let f = g => try g() catch { | _ => 1 }", Try),
+        ("let f = c => while c() { () }", Loop),
+        ("let f = g => { g(); 1 }", Sequence),
+        ("let f = x => `a${x}`", Template),
+        ("let x = dict{\"a\": 1}", Dict),
+        ("let f = x => [1, ...x]", LiteralSpread),
+        ("let f = x => assert(x)", Assert),
+        ("let f = async x => x", Async),
+        ("let f = async p => await p", Async),
         // An alias publishes nothing, a local one neither.
         ("let f = () => {module M = Far\n1}", Module),
     ];
@@ -330,6 +383,35 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         }
         assert_eq!(kept(), Some(missing), "{text}");
     }
+}
+
+/// The arena keeps the types of `let f: type a. ..` beside the pattern, and `value_constraint`
+/// is all that says so. The checker declines them today, so the forms are asked directly.
+#[test]
+fn a_let_with_a_type_of_its_own_has_no_form() {
+    let item = |text: &str| {
+        let (arena, structure) = decl_oracle::parsed(text);
+        let unit = decl_oracle::unit_of(&arena, &structure);
+        super::bridge::forms::item(&arena, unit.items.item(&arena, 0)).err()
+    };
+    let inner = |text: &str| {
+        let (arena, structure) = decl_oracle::parsed(text);
+        let StructureItemDesc::Pstr_eval(evaluated) = &structure[0].pstr_desc else {
+            panic!("{text} is an expression");
+        };
+        let mut desc = &arena.get_expanded_expr(evaluated.0).pexp_desc;
+        if let ExpressionDesc::Pexp_braces(braces) = desc {
+            desc = &arena.get_expanded_expr(braces.expr).pexp_desc;
+        }
+        assert!(matches!(desc, ExpressionDesc::Pexp_let(_)), "{text}");
+        super::bridge::forms::expression(&arena, desc).err()
+    };
+    let own = Some(Missing::LocallyAbstractType);
+    assert_eq!(item("let f: type a. a => a = x => x"), own);
+    assert_eq!(item("let g = 1 and f: type a. a => a = x => x"), own);
+    assert_eq!(item("let f: int => int = x => x"), None);
+    assert_eq!(inner("{let f: type a. a => a = x => x\nf(1)}"), own);
+    assert_eq!(inner("{let f: int => int = x => x\nf(1)}"), None);
 }
 
 /// A mark on a pattern that nobody has given a tree, one of no meaning yet too.
@@ -521,6 +603,23 @@ fn a_parameter_with_a_default_compiles_as_todays() {
     compile_as_todays(&library, &[&["Pervasives"]], DEFAULTS);
 }
 
+/// What an `async` function and an `await` are rewritten to in OCaml has a tree when it is
+/// written: a call. (R5b-6)
+#[test]
+fn a_written_promise_compiles_as_todays() {
+    let library = Library::new(&[("Primitive_promise", PROMISES)]);
+    let texts = [
+        "let f = e => Primitive_promise.unsafe_async(e)",
+        "let f: int => promise<int> = e => Primitive_promise.unsafe_async(e)",
+        "let f = (e: promise<int>) => Primitive_promise.unsafe_async(e)",
+        "let f = Primitive_promise.unsafe_async\nlet r = f(1)",
+        "let f = (p: promise<int>) => Primitive_promise.unsafe_await(p)",
+        "let f = e => Primitive_promise.unsafe_await(Primitive_promise.unsafe_async(e))",
+        "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+}
+
 /// What the programs use of the runtime: the unified operators, where their rule asks for
 /// them, and references.
 const OPERATORS: &str = "type ref<'a> = {mutable contents: 'a}\n\
@@ -572,6 +671,64 @@ fn a_written_unit_compiles_as_todays() {
         old_road.iter().all(|(_, text)| text.contains("= A")),
         "{old_road:#?}"
     );
+}
+
+/// A type that only a constraint of another unit names is published as the component table
+/// gives it: through the alias the constrained type is reached by when the alias's module
+/// has it, else by its own path. The paths are those of the OCaml compiler's `.cmi`.
+#[test]
+fn a_type_a_constraint_names_is_published_by_the_path_of_its_type() {
+    let library = Library::new(&[
+        (
+            "Low",
+            "type base = A | B\ntype s<'ty> constraint 'ty = base",
+        ),
+        ("Mid", "module L = Low"),
+        ("Far", "module N = Mid.L\nmodule M = Mid"),
+        ("Third", "type t = X | Y"),
+        (
+            "Other",
+            "type s<'ty> constraint 'ty = Third.t\nmodule T = Third\ntype u<'ty> constraint 'ty = T.t",
+        ),
+        (
+            "Nest",
+            "type outer = O\nmodule In = {\n  type base = A | B\n  type s<'ty> constraint 'ty = base\n  type o<'ty> constraint 'ty = outer\n}\ntype d<'ty> constraint 'ty = In.base",
+        ),
+        (
+            "Up",
+            "module O = Other\nmodule L = Nest\nmodule I = Nest.In",
+        ),
+    ]);
+    let mut wrong = Vec::new();
+    for (path, argument) in [
+        ("Low.s", "Low.base"),
+        ("Mid.L.s", "Mid.L.base"),
+        ("Far.N.s", "Far.N.base"),
+        ("Far.M.L.s", "Far.M.L.base"),
+        ("Up.O.s", "Third.t"),
+        ("Up.O.u", "Up.O.T.t"),
+        ("Up.L.In.s", "Up.L.In.base"),
+        ("Up.L.In.o", "Nest.outer"),
+        ("Up.L.d", "Up.L.In.base"),
+        ("Up.I.s", "Up.I.base"),
+        ("Up.I.o", "Nest.outer"),
+    ] {
+        let text = format!("@val external f: int => {path}<'a> = \"f\"");
+        for interface in [false, true] {
+            let mut options = options(CheckerChoice::Old, &[], "-a");
+            match compared(&library.registry, options.clone(), interface, &text, None) {
+                Ok(Road::Old) => wrong.push(format!("{text}\n--- by the old road")),
+                Ok(_) => {}
+                Err(difference) => wrong.push(difference),
+            }
+            options.checker = CheckerChoice::New;
+            let (outcome, _) = outcome(&library.registry, &options, interface, &text).unwrap();
+            if !outcome.signature.contains(&format!("{path}<{argument}>")) {
+                wrong.push(format!("{text}\n--- not {argument}\n{}", outcome.signature));
+            }
+        }
+    }
+    none_differs(&wrong);
 }
 
 /// Those of [`PROGRAMS`] that the lowering refuses: their externals have names it does not
@@ -797,4 +954,169 @@ fn linear() {
         // What a unit costs whatever its size is no part of a line.
         assert!(large <= 10 * small + 1_000, "{shape}: {small} {large}");
     }
+}
+
+/// What GenType keeps of the declarations of a unit without an annotation, for those that
+/// reach it, and the notes with it (decision 177).
+fn declarations(
+    registry: &ModuleRegistry,
+    road: CheckerChoice,
+    opens: &[&str],
+    text: &str,
+) -> String {
+    use crate::gentype::main::type_declarations_of_module;
+    compile_for_gentype(registry, road, opens, text);
+    let kept = type_declarations_of_module(GENTYPED);
+    assert_eq!(kept.len(), 1, "{text}");
+    format!("{:#?}", kept[0].1.decode())
+}
+
+/// The unit [`compile_for_gentype`] compiles.
+const GENTYPED: &str = "GentypeOfTheFork";
+
+/// Compiles a unit GenType is to know the declarations of.
+fn compile_for_gentype(registry: &ModuleRegistry, road: CheckerChoice, opens: &[&str], text: &str) {
+    // A directory that is not there: nothing is written.
+    let root = std::env::temp_dir().join("gentype-of-the-fork");
+    let file = root.join("src/GentypeOfTheFork.res");
+    let file = file.to_str().expect("a name");
+    let mut options = options(road, opens, "-a");
+    let root = root.to_str().expect("a name").to_string();
+    let flags = [
+        "-bs-project-root".to_string(),
+        root,
+        "-bs-gentype".to_string(),
+    ];
+    let config = crate::gentype::config::build_config_from_cli_args(None, &flags);
+    options.gentype_config = Some(Arc::new(config));
+    let done = compile_source_in_process(text, file, GENTYPED, &options, registry, false, None);
+    done.unwrap_or_else(|error| panic!("{text}: {error}"));
+}
+
+#[test]
+fn gentype_reads_the_declarations_as_they_are_written() {
+    let library = Library::new(&[(
+        "Far",
+        "type u<'x, 'y> = {x: 'x, y: 'y}\ntype t = A\ntype mine = int\ntype again<'k> = u<'k, 'k>\nmodule N = {\n  type d<'z> = array<'z>\n}\nmodule M = N",
+    )]);
+    // The text, and what has to be in the answer.
+    let texts = [
+        ("type t<'b> = Far.u<'b, 'b>", "\"b\""),
+        ("type t<'c> = Far.again<'c>", "again"),
+        ("type t = Far.mine", "mine"),
+        (
+            "type a<'v> = Far.N.d<'v>\ntype b<'w> = Far.M.d<'w>",
+            "\"w\"",
+        ),
+        (
+            "type f<'a, 'r> = (~x: int, ~y: string=?, 'a) => 'r",
+            "\"r\"",
+        ),
+        (
+            "type f = (@as(\"other\") ~x: int) => ((int, string)) => unit",
+            "Tuple",
+        ),
+        ("type t = (list<int> as 'l, 'l)", "\"l\""),
+        // One alias twice: its two types become one node, and each keeps its path.
+        ("type t = (Far.mine as 'x, int as 'x)", "mine"),
+        ("type t = (int as 'x, Far.mine as 'x)", "mine"),
+        (
+            "type rec t<'a> = array<u<'a>> and u<'b> = {next: option<t<'b>>}",
+            "\"b\"",
+        ),
+        (
+            "type c<'p> = array<'p> constraint 'p = int\ntype d = c<Far.mine>",
+            "mine",
+        ),
+        ("type p<_, 'n> = array<'n>", "\"n\""),
+        (
+            "/** said */ type t = {/** a field */ a: int, mutable c?: string}",
+            "a field",
+        ),
+        ("type t = | A | C(int, Far.mine)", "mine"),
+        ("type t", "TypeDeclaration"),
+    ];
+    for (text, holds) in texts {
+        // Without the open and with it, where a type has the name of one of `Far`.
+        for opens in [&[][..], &["Far"][..]] {
+            let old = declarations(&library.registry, CheckerChoice::Old, opens, text);
+            let _ = (compiled(), kept());
+            let new = declarations(&library.registry, CheckerChoice::New, opens, text);
+            assert!(compiled(), "{text}: {:?}", kept());
+            assert_eq!(old, new, "{text}");
+            assert!(new.contains(holds), "{text}: {new}");
+        }
+    }
+    // `t` is that of `Far` in the first, that of the unit in the second.
+    let text = "type a = t\ntype t = string\ntype b = t";
+    let old = declarations(&library.registry, CheckerChoice::Old, &["Far"], text);
+    let _ = compiled();
+    let new = declarations(&library.registry, CheckerChoice::New, &["Far"], text);
+    assert!(compiled());
+    assert_eq!(old, new);
+    // Those the new checker does not take, by whichever road.
+    for text in [
+        "type t = {@as(\"b\") a: Far.mine}",
+        "@tag(\"kind\") type t = | @as(1) A | B({x: int})",
+        "type t = private Far.mine",
+        "type t<'a> = private Far.N.d<'a>",
+        "type t<'p, 'q> = Far.u<'p, 'q> = {x: 'p, y: 'q}",
+        "type t = Far.t = A",
+    ] {
+        let old = declarations(&library.registry, CheckerChoice::Old, &[], text);
+        let new = declarations(&library.registry, CheckerChoice::New, &[], text);
+        assert_eq!(old, new, "{text}");
+    }
+    // A form without a tree that only an argument nobody reads has: `rows::missing` finds
+    // its descriptor in the graph.
+    for (text, why) in [
+        ("type ph<'a> = int\ntype a = ph<[#a]>", Missing::PolyVariant),
+        (
+            "type ph<'a> = int\ntype a = ph<{\"x\": int}>",
+            Missing::Object,
+        ),
+    ] {
+        let old = declarations(&library.registry, CheckerChoice::Old, &[], text);
+        let _ = (compiled(), kept());
+        let new = declarations(&library.registry, CheckerChoice::New, &[], text);
+        assert!(!compiled(), "{text}");
+        assert_eq!(kept(), Some(why), "{text}");
+        assert_eq!(old, new, "{text}");
+    }
+    // An annotated unit needs its values as well.
+    declarations(
+        &library.registry,
+        CheckerChoice::New,
+        &[],
+        "@genType type t = int",
+    );
+    assert!(!compiled());
+}
+
+/// 1 step a node of a written type and what `Types::convert` costs. The nested type is
+/// ten times shorter: GenType's own translation copies it at each level, on both roads.
+#[test]
+fn written_types_are_linear() {
+    let cost = |count: usize| {
+        let library = Library::new(&[]);
+        let wide = vec!["int"; count].join(", ");
+        let depth = count / 10;
+        let deep = format!("{}int{}", "array<".repeat(depth), ">".repeat(depth));
+        [format!("type t = ({wide})"), format!("type t = {deep}")].map(|text| {
+            steps::scope(|| {
+                let _ = compiled();
+                compile_for_gentype(&library.registry, CheckerChoice::New, &[], &text);
+                assert!(compiled());
+            })
+        })
+    };
+    let run = move || {
+        let (small, large) = (cost(1_000), cost(10_000));
+        println!("written types: {small:?} {large:?}");
+        for (small, large) in small.into_iter().zip(large) {
+            assert!(large <= 10 * small + 1_000, "{small} {large}");
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(1 << 30).spawn(run);
+    thread.expect("a thread").join().expect("linear");
 }

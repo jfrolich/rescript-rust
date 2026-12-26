@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/abstract_module_type_package_constraint.res[0m:[2m11:12-40[0m
+
+   9 [2m│[0m   },
+  10 [2m│[0m ) => {
+  [1;31m11[0m [2m│[0m   type p = [1;31mmodule(P.Q with type t = int)[0m
+  12 [2m│[0m }
+  13 [2m│[0m 
+
+  This module type is not a signature

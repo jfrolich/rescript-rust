@@ -88,9 +88,8 @@ use crate::types::type_expr::{
     RowFieldRef, TypeArg, TypeArgLabel, TypeArgList, TypeDesc, TypeExprRef, TypeRefList,
 };
 use crate::types::variant_runtime::{
-    Block, BlockType, ClassBlocks, ClassName, Configuration, ConstructorCase, ConstructorReference,
-    Instance,
-    Layout, LayoutRef, LiteralTag, ShapeAllocation, ShapeBlocks, Tag, TaggedBlock, ValueShape,
+    Block, Configuration, ConstructorCase, ConstructorReference, Layout, LayoutRef, LiteralTag, Tag,
+    TaggedBlock,
 };
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
@@ -486,14 +485,6 @@ impl<'s> Rebuild<'s> {
     }
 
     /// O(total length): owned strings of a range of `indices`.
-    /// A class name from its module (`NONE` for a global) and path.
-    fn class_name(&self, module: u32, path: u32) -> ClassName {
-        ClassName {
-            module_: (module != NONE).then(|| self.text(module).to_owned()),
-            path: self.text(path).to_owned(),
-        }
-    }
-
     fn string_list(&self, range: Range) -> Vec<String> {
         slice(&self.pools.indices, range)
             .iter()
@@ -648,7 +639,7 @@ impl<'s> Rebuild<'s> {
                         block_type,
                     } => ConstructorCase::Block(Block::Untagged {
                         tag: self.tag(name, literal),
-                        block_type: self.block_type(block_type),
+                        block_type: self.seg.block_type(block_type),
                     }),
                 })
                 .collect();
@@ -683,45 +674,6 @@ impl<'s> Rebuild<'s> {
             LiteralRow::Bool(value) => LiteralTag::Bool(value),
             LiteralRow::Null => LiteralTag::Null,
             LiteralRow::Undefined => LiteralTag::Undefined,
-        }
-    }
-
-    /// O(ancestors). A class or array kind gets fresh block allocations:
-    /// `from_old` keeps no allocation identity.
-    fn block_type(&self, row: u32) -> BlockType {
-        match self.pools.block_types[row as usize] {
-            BlockTypeRow::Number => BlockType::Number,
-            BlockTypeRow::String => BlockType::String,
-            BlockTypeRow::Bigint => BlockType::Bigint,
-            BlockTypeRow::Boolean => BlockType::Boolean,
-            BlockTypeRow::Array => BlockType::Instance(Instance::Array(ShapeAllocation::fresh())),
-            BlockTypeRow::Class {
-                module,
-                name,
-                ancestors,
-            } => BlockType::Instance(Instance::Class {
-                name: self.class_name(module, name),
-                ancestors: slice(&self.pools.indices, ancestors)
-                    .chunks_exact(2)
-                    .map(|pair| self.class_name(pair[0], pair[1]))
-                    .collect(),
-                blocks: ClassBlocks::fresh(ancestors.len as usize / 2),
-            }),
-            BlockTypeRow::Symbol => BlockType::Symbol,
-            BlockTypeRow::Function => BlockType::Function,
-            BlockTypeRow::Object => BlockType::Object,
-            BlockTypeRow::Unknown => BlockType::Unknown,
-        }
-    }
-
-    /// O(ancestors).
-    fn shape(&self, row: u32) -> ValueShape {
-        match self.pools.shapes[row as usize] {
-            ShapeRow::Unstated => ValueShape::Unstated,
-            ShapeRow::NeverUndefined => ValueShape::NeverUndefined,
-            ShapeRow::Recognized(block_type) => {
-                ValueShape::recognized_as(self.block_type(block_type), ShapeBlocks::fresh())
-            }
         }
     }
 
@@ -876,7 +828,10 @@ impl<'s> Rebuild<'s> {
 
     /// One step, plus one per list or parameter slot and the payload rows:
     /// the old descriptor and level of one segment node. `lists` and `params`
-    /// start at the frame's pool bases.
+    /// start at the frame's pool bases. A node of another unit is generic whatever its
+    /// level was (`newpersty`, compiler/ml/subst.ml:116-119): kept lower it would be one
+    /// node at every use, and one use would name the type for the next. The unit being
+    /// compiled keeps its own levels.
     fn node(
         &mut self,
         node: Node,
@@ -889,7 +844,10 @@ impl<'s> Rebuild<'s> {
             crate::tc::steps::tick();
             self.visits += 1;
         }
-        let level = i32::try_from(node.level).expect("a published level fits the old level");
+        let level = match self.own {
+            true => i32::try_from(node.level).expect("a published level fits the old level"),
+            false => GENERIC_LEVEL,
+        };
         let arity = node.arity() as usize;
         let b = node.b as usize;
         let desc = match node.tag() {
@@ -1475,7 +1433,7 @@ impl<'s> Rebuild<'s> {
             } else {
                 TypeRepresentation::Boxed
             },
-            type_shape: self.shape(cold.shape),
+            type_shape: self.seg.value_shape(cold.shape),
             type_inlined_types,
             type_path: self.declared(hot.path, binder),
         }
@@ -1875,6 +1833,9 @@ mod tests {
     use crate::tc::publish::publish;
     use crate::tc::steps;
     use crate::types::shared_store::SharedTypePool;
+    use crate::types::variant_runtime::{
+        BlockType, ClassBlocks, ClassName, Instance, ShapeAllocation, ValueShape,
+    };
 
     const N: u32 = 10_000;
     const UNRESOLVED: StrIdx = StrIdx(u32::MAX);
@@ -2266,7 +2227,7 @@ mod tests {
         assert_eq!(slots[3], value_type(&signature[2]));
         assert_eq!(level(graph, value_type(&signature[0])), GENERIC_LEVEL);
         assert_eq!(level(graph, slots[0]), GENERIC_LEVEL);
-        assert_eq!(level(graph, slots[3]), 3);
+        assert_eq!(level(graph, slots[3]), GENERIC_LEVEL);
         let SignatureItem::SigType(id, decl, OldRecStatus::TrecNot) = &signature[3] else {
             panic!("t is a type");
         };
@@ -2313,10 +2274,10 @@ mod tests {
                 assert_eq!(count, 4 * u64::from(N) + 5);
                 let published = output.into_published();
                 let graph = &published.graph;
-                for (item, expected) in published.signature.iter().zip([GENERIC_LEVEL, 1]) {
+                for item in published.signature.iter() {
                     let mut ty = value_type(item);
                     for _ in 1..N {
-                        assert_eq!(level(graph, ty), expected);
+                        assert_eq!(level(graph, ty), GENERIC_LEVEL);
                         let TypeDesc::Ttuple(list) = desc(graph, ty) else {
                             panic!("a chain link is a tuple");
                         };
@@ -2763,12 +2724,12 @@ mod tests {
         assert!(matches!(desc(graph, target), TypeDesc::Tvar(None)));
 
         let local = value_type(&signature[5]);
-        assert_eq!(level(graph, local), 2);
+        assert_eq!(level(graph, local), GENERIC_LEVEL);
         let TypeDesc::Tobject { fields } = desc(graph, local) else {
             panic!("a shared object");
         };
         assert!(matches!(desc(graph, fields), TypeDesc::Tnil));
-        assert_eq!(level(graph, fields), 2);
+        assert_eq!(level(graph, fields), GENERIC_LEVEL);
     }
 
     #[test]
@@ -3395,12 +3356,12 @@ mod tests {
         ];
         // Block equality ignores allocation identity, which `from_old` drops.
         for (row, expected) in blocks.iter().zip(expected_blocks) {
-            assert_eq!(rebuild.block_type(*row), expected);
+            assert_eq!(rebuild.seg.block_type(*row), expected);
         }
-        assert_eq!(rebuild.shape(shapes[0]), ValueShape::Unstated);
-        assert_eq!(rebuild.shape(shapes[1]), ValueShape::NeverUndefined);
+        assert_eq!(rebuild.seg.value_shape(shapes[0]), ValueShape::Unstated);
+        assert_eq!(rebuild.seg.value_shape(shapes[1]), ValueShape::NeverUndefined);
         assert_eq!(
-            rebuild.shape(shapes[2]).block_type(),
+            rebuild.seg.value_shape(shapes[2]).block_type(),
             Some(&class),
             "a recognized shape keeps its kind"
         );
