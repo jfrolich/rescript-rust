@@ -49,24 +49,65 @@ fn new(side: &mut NewSide, text: &str) -> Result<(), Stop> {
         .map(drop)
 }
 
+/// What [`difference`] lets through, counted.
+#[derive(Default)]
+struct LetThrough {
+    /// Further texts of warning 8 (CHECKER_DEPARTURES.md, W-1).
+    texts: usize,
+    /// Units where [`todays_name_of_an_alias`] is the difference.
+    names: usize,
+}
+
+/// Whether two texts of values are the same but for the type `t2` of [`LIBRARY`] read
+/// through its `module M2 = M1`: OCaml names it by the alias (`M2.t2`), as the new checker
+/// does, and today's by the module (`Dep.M1.t2`). To be removed when today's does too.
+/// O(the texts).
+fn todays_name_of_an_alias(old: &Verdict, new: &Verdict) -> bool {
+    let (Verdict::Accepted(old), Verdict::Accepted(new)) = (old, new) else {
+        return false;
+    };
+    fn words(text: &str) -> Vec<&str> {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .collect()
+    }
+    let without = |text: &str| -> String {
+        let mut kept = text.to_string();
+        let mut names = words(text);
+        // The longest first: one can end in another.
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        for name in names.into_iter().filter(|name| name.ends_with(".t2")) {
+            kept = kept.replace(name, "?");
+        }
+        kept
+    };
+    let (olds, news) = (words(old), words(new));
+    without(old) == without(new)
+        && olds.len() == news.len()
+        && olds.iter().zip(news).all(|(&old, new)| {
+            old == new || old == "Dep.M1.t2" && (new == "M2.t2" || new.ends_with(".M2.t2"))
+        })
+}
+
 /// What differs between the checkers in a unit both accept: the types of the values,
 /// those of its modules too, then the warnings with their places and texts.
 fn difference(
     library: &Library,
     side: &mut NewSide,
     text: &str,
-    let_through: &mut usize,
+    let_through: &mut LetThrough,
 ) -> Option<String> {
     let old = old_values_in(&library.registry, &[], text);
     let new = new_values(side, text, Ways::default());
-    if old != new {
+    if todays_name_of_an_alias(&old, &new) && old != new {
+        let_through.names += 1;
+    } else if old != new {
         return Some(format!("{text}\n  today {old:?}\n  new   {new:?}"));
     }
     let old = todays_reports(library, &[], text);
     let new = new_reports(side, &[], text);
     match compare_reports(&old, &new) {
         Ok(further) => {
-            *let_through += further;
+            let_through.texts += further;
             None
         }
         Err(difference) => Some(format!("{text}\n  {difference}")),
@@ -98,7 +139,7 @@ fn generated_units_of_modules_agree() {
     };
     let mut side = library.worker();
     let (mut accepted, mut refused, mut declined, mut unparsed) = (0, 0, 0, 0);
-    let mut let_through = 0;
+    let mut let_through = LetThrough::default();
     let mut reasons = std::collections::BTreeMap::new();
     let mut wrong = Vec::new();
     for text in &texts {
@@ -123,8 +164,10 @@ fn generated_units_of_modules_agree() {
         }
     }
     println!(
-        "{} units: {accepted} accepted and compared, {refused} refused, {declined} declined, {unparsed} no program; {let_through} further texts of warning 8 let through; {} differ",
+        "{} units: {accepted} accepted and compared, {refused} refused, {declined} declined, {unparsed} no program; {} further texts of warning 8 and {} names through an alias let through; {} differ",
         texts.len(),
+        let_through.texts,
+        let_through.names,
         wrong.len()
     );
     println!("declined: {reasons:?}");
@@ -149,7 +192,9 @@ pub(super) fn judged(programs: &[(&str, bool)], before: &str) {
             wrong.push(format!(
                 "{program}\n  expected {accepted}, today {old}, new {new:?}"
             ));
-        } else if accepted && let Some(difference) = difference(&library, &mut side, &text, &mut 0)
+        } else if accepted
+            && let Some(difference) =
+                difference(&library, &mut side, &text, &mut LetThrough::default())
         {
             wrong.push(difference);
         }
@@ -1000,7 +1045,10 @@ fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
     for (program, name) in [
         ("let a: Dep.c<[#b]> = #b", "name=Dep.c<"),
         ("module L = Dep\nlet a: L.c<[#b]> = #b", "name=L.c<"),
-        ("module L = Dep\nexternal a: L.c<[#b]> = \"a\"", "name=L.c<"),
+        (
+            "module L = Dep\nexternal a: L.c<[#b]> = \"%a\"",
+            "name=L.c<",
+        ),
         ("let a: Dep.Sub.s<[#b]> = #b", "name=Dep.Sub.s<"),
         ("module L = Dep\nlet a: L.Sub.s<[#b]> = #b", "name=L.Sub.s<"),
         ("open Dep\nlet a: c<[#b]> = #b", "name=Dep.c<"),
@@ -1024,7 +1072,12 @@ fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
             name => new.contains(name),
         };
         wrong.extend((!fits).then(|| format!("{program}\n  not {name:?}: {new}")));
-        wrong.extend(difference(&library, &mut side, program, &mut 0));
+        wrong.extend(difference(
+            &library,
+            &mut side,
+            program,
+            &mut LetThrough::default(),
+        ));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     for program in [
@@ -1040,7 +1093,10 @@ fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
         "type c<'a> = 'a constraint 'a = [#b]\nlet a: c<[#b]> = #b",
         "module D = {type l<'a> = array<'a> constraint 'a = [#b]}\nlet a: D.l<[#b]> = [#b]",
     ] {
-        assert_eq!(difference(&library, &mut side, program, &mut 0), None);
+        assert_eq!(
+            difference(&library, &mut side, program, &mut LetThrough::default()),
+            None
+        );
         assert_eq!(new(&mut side, program), Ok(()), "{program}");
     }
 }
@@ -1082,7 +1138,10 @@ fn an_open_hides_no_later_name_of_a_path() {
             reports.any(|report| report.contains("this open statement shadows the module"))
         };
         assert!(!shadowed(new_reports(&mut side, &[], &text)), "{used}");
-        assert_eq!(difference(&library, &mut side, &text, &mut 0), None);
+        assert_eq!(
+            difference(&library, &mut side, &text, &mut LetThrough::default()),
+            None
+        );
     }
 }
 
@@ -1139,7 +1198,6 @@ fn a_type_of_the_unit_through_an_alias_declines() {
         let answer = new(&mut side, &text);
         let reason = match program {
             _ if program.contains("include") => Declined::Include,
-            _ if program.contains(":>") => Declined::Coercion,
             _ if program.starts_with("type z = M3.t =") => Declined::Reexport,
             _ => Declined::AliasedLocalType,
         };
@@ -1155,7 +1213,10 @@ fn a_type_of_the_unit_through_an_alias_declines() {
     ] {
         let text = format!("{ALIASED}{program}");
         assert_eq!(new(&mut side, &text), Ok(()), "{program}");
-        assert_eq!(difference(&library, &mut side, &text, &mut 0), None);
+        assert_eq!(
+            difference(&library, &mut side, &text, &mut LetThrough::default()),
+            None
+        );
     }
 }
 
