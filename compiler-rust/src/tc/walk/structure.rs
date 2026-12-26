@@ -96,7 +96,6 @@ impl<'a> Walker<'a> {
         let weak = std::mem::replace(&mut self.w.weak, false);
         let outer = self.w.structures.last().is_some_and(|open| open.scoped);
         if node != NONE {
-            self.w.modules = true;
             self.annot.c.g.begin_def();
         }
         let names = self.annot.scopes.enter_structure();
@@ -391,7 +390,6 @@ impl<'a> Walker<'a> {
         lid: &Loc<LidentIdx>,
     ) -> Result<(), Stop> {
         self.w.unpublished = true;
-        self.w.modules = true;
         let item = self.module_row(name, loc, attributes);
         self.spell_module(lid)?;
         let AnnotState { path, modules, .. } = &mut *self.annot.st;
@@ -445,7 +443,6 @@ impl<'a> Walker<'a> {
         hides: OverrideFlag,
         loc: u32,
     ) -> Result<(), Stop> {
-        self.w.modules = true;
         self.spell_module(lid)?;
         let report = hides == OverrideFlag::Fresh && !self.annot.arena.loc_ghost(LocIdx(loc));
         let AnnotState {
