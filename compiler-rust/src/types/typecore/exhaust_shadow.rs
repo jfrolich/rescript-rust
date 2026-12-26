@@ -747,7 +747,8 @@ impl Host for Shadow<'_, '_> {
             expected,
             &typed,
             loc,
-        );
+        )
+        .expect("no package type in error");
         Ok(again.map(|again| {
             let ta = std::mem::take(&mut self.tctx.typed);
             self.again = true;

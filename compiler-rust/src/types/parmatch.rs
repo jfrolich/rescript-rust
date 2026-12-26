@@ -12,6 +12,7 @@
 //! Environment queries (type expansion, the constructors or labels of a type)
 //! go through [`Oracle`], implemented by the type checker.
 
+use crate::types::typecore::TypeCoreResult;
 use std::borrow::Cow;
 
 use crate::ident::Ident;
@@ -66,7 +67,13 @@ pub(crate) trait Oracle {
     fn print_pattern(&mut self, v: &Pattern) -> String;
     /// The type checker's `partial_pred` on `Conv.conv u`
     /// (typecore.ml:1743-1776): `None` when the counter-example does not type.
-    fn pred(&mut self, kind: PredKind, u: Pattern, loc: Option<LocIdx>) -> Option<Pattern>;
+    /// An error is one `partial_pred` lets through, and ends the unit.
+    fn pred(
+        &mut self,
+        kind: PredKind,
+        u: Pattern,
+        loc: Option<LocIdx>,
+    ) -> TypeCoreResult<Option<Pattern>>;
     /// Whether typing a wildcard of type `ty` (`None`: the type of the
     /// scrutinee) in [`Oracle::pred`] could meet a GADT constructor. Typing
     /// replaces such a wildcard by the constructors or fields of its type,
@@ -2812,20 +2819,20 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
         loc: LocIdx,
         casel: &[CaseRef<'a>],
         pss: &[Row],
-    ) -> Partiality {
+    ) -> TypeCoreResult<Partiality> {
         let Some(ps) = pss.first() else {
             if !casel.is_empty() && self.oracle.is_active(&ParmatchWarning::AllClausesGuarded) {
                 self.oracle.warn(loc, ParmatchWarning::AllClausesGuarded);
             }
-            return Partiality::Partial;
+            return Ok(Partiality::Partial);
         };
         let n = ps.len();
         match self.exhaust_gadt(None, pss, n) {
-            None => Partiality::Total,
+            None => Ok(Partiality::Total),
             Some(row) if row.len() == 1 => {
                 let u = self.export(row[0]);
-                let Some(v) = self.oracle.pred(PredKind::Partial, u, None) else {
-                    return Partiality::Total;
+                let Some(v) = self.oracle.pred(PredKind::Partial, u, None)? else {
+                    return Ok(Partiality::Total);
                 };
                 if self
                     .oracle
@@ -2837,7 +2844,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     let errmsg = self.partial_match_text(&v, casel, hint).unwrap_or_default();
                     self.oracle.warn(loc, ParmatchWarning::PartialMatch(errmsg));
                 }
-                Partiality::Partial
+                Ok(Partiality::Partial)
             }
             Some(_) => crate::misc::fatal_error("Parmatch.check_partial"),
         }
@@ -2915,10 +2922,10 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
         hint: Option<&str>,
         loc: LocIdx,
         casel: &[CaseRef<'a>],
-    ) -> Partiality {
+    ) -> TypeCoreResult<Partiality> {
         let pss = self.initial_matrix(casel);
         let pss = self.get_mins(pss);
-        let total = self.do_check_partial(hint, loc, casel, &pss);
+        let total = self.do_check_partial(hint, loc, casel, &pss)?;
         if total == Partiality::Total
             && self
                 .oracle
@@ -2926,7 +2933,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
         {
             self.do_check_fragile(loc, casel, &pss);
         }
-        total
+        Ok(total)
     }
 
     /// `is_dict_pattern` (parmatch.ml): a lowered dict pattern, a record
@@ -3068,7 +3075,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
     }
 
     /// `check_unused pred casel` (parmatch.ml:2159-2232).
-    pub fn check_unused(&mut self, casel: &[CaseRef<'a>]) {
+    pub fn check_unused(&mut self, casel: &[CaseRef<'a>]) -> TypeCoreResult<()> {
         let unused_match = self
             .oracle
             .is_active(&ParmatchWarning::UnusedMatch(String::new()));
@@ -3080,11 +3087,11 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 .oracle
                 .is_active(&ParmatchWarning::UnusedPat(String::new()))
         {
-            return;
+            return Ok(());
         }
         let (dead_cases, already_reported) = self.check_shadowed_payloads(casel);
         if !unused_match {
-            return;
+            return Ok(());
         }
         // `pref` is built with `::`, newest case first.
         let mut pref: Vec<Row> = Vec::new();
@@ -3138,7 +3145,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     if self.counter_example_may_not_type(u) && {
                         let exported = self.export(u);
                         self.oracle
-                            .pred(PredKind::Unused, exported, Some(case.lhs.pat_loc))
+                            .pred(PredKind::Unused, exported, Some(case.lhs.pat_loc))?
                             .is_none()
                     } {
                         self.oracle
@@ -3171,6 +3178,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 pref.insert(0, vec![q]);
             }
         }
+        Ok(())
     }
 }
 

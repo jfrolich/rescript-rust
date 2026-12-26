@@ -5405,7 +5405,12 @@ fn check_constraints_rec(
             if let Some(decl) = decl {
                 crate::types::ctype::enforce_constraints(ctx, env, expected, &decl);
             }
-            if !crate::types::ctype::matches(ctx, env, ty, expected) {
+            let matches = crate::types::ctype::matches(ctx, env, ty, expected);
+            // The error of a package type is not that of the constraint.
+            if let Some(error) = ctx.package_type_error() {
+                return Err(error.at(LocIdx::none()));
+            }
+            if !matches {
                 return Err(TypeModError::ConstraintFailed {
                     loc,
                     actual: ty,

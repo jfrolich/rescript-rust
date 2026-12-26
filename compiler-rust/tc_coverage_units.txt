@@ -481,6 +481,8 @@ tests/tests Module tests/tests/src/functor_parameter_modtype_extension.res
 tests/tests Module tests/tests/src/functor_result_origin.res
 tests/tests ModuleType tests/tests/src/functor_result_read_twice.res
 tests/tests FunctorApplication tests/tests/src/functor_result_read_twice_test.res
+tests/tests ModuleType tests/tests/src/functor_type_by_name.res
+tests/tests ModuleType tests/tests/src/functor_type_by_name_test.res
 tests/tests Module tests/tests/src/functor_unnamed_argument.res
 tests/tests ModuleType tests/tests/src/functors.res
 tests/tests Module tests/tests/src/functors_one_arg_at_a_time.res
@@ -812,6 +814,8 @@ tests/tests Checked tests/tests/src/oxc_jsx_children.res
 tests/tests Checked tests/tests/src/oxc_jsx_leaves.res
 tests/tests Compiled tests/tests/src/oxc_nested_nullish.res
 tests/tests Compiled tests/tests/src/oxc_optional_arrow.res
+tests/tests ModuleType tests/tests/src/package_constraint_module_type_name.res
+tests/tests PackageType tests/tests/src/package_constraint_module_type_name_test.res
 tests/tests ModuleType tests/tests/src/package_deprecated_inclusion.res
 tests/tests ModuleType tests/tests/src/package_deprecated_inclusion.resi
 tests/tests ModuleType tests/tests/src/package_module_type_same_name.res

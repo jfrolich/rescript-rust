@@ -8486,7 +8486,10 @@ pub(crate) fn enforce_constraints(
     decl: &crate::types::TypeDeclaration,
 ) {
     let unified = try_enforce_constraints(ctx, env, ty, decl);
-    debug_assert!(unified.is_ok(), "enforce_constraints failed to unify");
+    debug_assert!(
+        unified.is_ok() || ctx.package_type_error().is_some(),
+        "enforce_constraints failed to unify"
+    );
 }
 
 /// OCaml `Ctype.enforce_constraints` (ctype.ml:1292-1301), raising `Unify`
@@ -9566,6 +9569,8 @@ fn unify_types(
             let result = match result {
                 Some(result) => result,
                 None if state.mode == UnifyMode::Expression => Err(TypeError::Unify(vec![])),
+                // Not `Not_found` but an exception: no mode goes on after it.
+                None if ctx.package_type_error().is_some() => Err(TypeError::Unify(vec![])),
                 None => ctx
                     .type_list(side1.3)
                     .iter()

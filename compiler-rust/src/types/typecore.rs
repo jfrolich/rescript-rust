@@ -2298,7 +2298,7 @@ impl<'a> TypeCheckContext<'a> {
                 }
             } else {
                 let check = unused.next().expect("peeked");
-                run_delayed_unused_check(self, check);
+                run_delayed_unused_check(self, check)?;
             }
         }
     }
@@ -2833,6 +2833,7 @@ fn transl_type_globalized(
                     crate::types::unify(ctx, state, lowered_ty, used_ty)
                 });
                 if unified.is_err() {
+                    stop_if_raised(ctx)?;
                     ctx.restore_type_state(snapshot);
                     continue;
                 }
@@ -5541,6 +5542,7 @@ fn unify_head_only(
     let pattern_env = tctx.unify_state.env().unwrap_or(env);
     if let Some(decl) = crate::types::ctype::lookup_type_decl_for_path(ctx, pattern_env, &path) {
         crate::types::ctype::enforce_constraints(ctx, pattern_env, head, &decl);
+        stop_if_raised(ctx)?;
     }
     unify_pattern_types(tctx, loc, head, expected_ty)
 }
@@ -11047,7 +11049,7 @@ fn report_unused_match_cases(
     level: i32,
     ty_arg_check: TypeExprRef,
     check_ambiguous: bool,
-) {
+) -> TypeCoreResult<()> {
     // `unused_check ()` (typecore.ml:4483-4490): delayed when the match
     // contains polymorphic variants or needed `init_env`.
     let check_ambiguous = check_ambiguous
@@ -11055,12 +11057,12 @@ fn report_unused_match_cases(
             .warning_config
             .is_active(&Warning::AmbiguousPattern { vars: Vec::new() });
     if !unused_check_is_active(tctx) && !check_ambiguous {
-        return;
+        return Ok(());
     }
     if let [case] = cases
         && unused_check_is_trivial(tctx.type_ctx, &tctx.typed, tctx.typed.pattern(case.c_lhs), case.c_guard.is_some())
     {
-        return;
+        return Ok(());
     }
     let check_cases: Vec<UnusedCheckCase> = cases
         .iter()
@@ -11082,7 +11084,7 @@ fn report_unused_match_cases(
         level,
         ty_arg_check,
         check_ambiguous,
-    );
+    )
 }
 
 /// Delay [`check_absent_variant`] for the patterns of one match, one of which
@@ -11131,16 +11133,16 @@ fn report_unused_match_pattern(
     delayed: bool,
     level: i32,
     ty_arg_check: TypeExprRef,
-) {
+) -> TypeCoreResult<()> {
     if !unused_check_is_active(tctx) || unused_check_is_trivial(tctx.type_ctx, &tctx.typed, tctx.typed.pattern(lhs), false) {
-        return;
+        return Ok(());
     }
     let case = UnusedCheckCase {
         lhs,
         guarded: false,
         guard_idents: None,
     };
-    register_unused_match_check(tctx, env, vec![case], delayed, level, ty_arg_check, false);
+    register_unused_match_check(tctx, env, vec![case], delayed, level, ty_arg_check, false)
 }
 
 /// `check_unused` of one unguarded case without or-patterns: with no
@@ -11181,7 +11183,7 @@ fn register_unused_match_check(
     level: i32,
     ty_arg_check: TypeExprRef,
     check_ambiguous: bool,
-) {
+) -> TypeCoreResult<()> {
     let warning_config = tctx.warning_config.clone();
     if delayed {
         let seq = tctx.next_delayed_check_seq();
@@ -11201,6 +11203,7 @@ fn register_unused_match_check(
             check_ambiguous,
             seq,
         });
+        Ok(())
     } else {
         run_unused_check(
             tctx,
@@ -11210,11 +11213,11 @@ fn register_unused_match_check(
             cases,
             warning_config,
             check_ambiguous,
-        );
+        )
     }
 }
 
-fn run_delayed_unused_check(tctx: &mut TypeCheckContext<'_>, check: DelayedUnusedCheck) {
+fn run_delayed_unused_check(tctx: &mut TypeCheckContext<'_>, check: DelayedUnusedCheck) -> TypeCoreResult<()> {
     let cases = check
         .cases
         .iter()
@@ -11236,7 +11239,7 @@ fn run_delayed_unused_check(tctx: &mut TypeCheckContext<'_>, check: DelayedUnuse
         cases,
         check.warning_config,
         check.check_ambiguous,
-    );
+    )
 }
 
 fn run_unused_check(
@@ -11247,7 +11250,7 @@ fn run_unused_check(
     cases: Vec<UnusedCheckCase>,
     warning_config: WarningConfig,
     check_ambiguous: bool,
-) {
+) -> TypeCoreResult<()> {
     tctx.drain_open_slot_uses();
     let saved = std::mem::replace(&mut tctx.warning_config, warning_config);
     let expected_ty = crate::types::ctype::instance_in(tctx.type_ctx, env, ty_arg_check);
@@ -11257,8 +11260,8 @@ fn run_unused_check(
     // case patterns; see [`PatCase`].
     let mut ta = std::mem::take(&mut tctx.typed);
     let refs: Vec<_> = cases.iter().map(|case| PatCase { lhs: case.lhs, guarded: case.guarded }).collect();
-    parmatch_check_unused(tctx, &mut ta, env, level, expected_ty, &refs);
-    if check_ambiguous {
+    let checked = parmatch_check_unused(tctx, &mut ta, env, level, expected_ty, &refs);
+    if checked.is_ok() && check_ambiguous {
         // Parmatch.check_ambiguous_bindings (typecore.ml:4486), which lowers
         // the dict patterns of the cases.
         let pats: Vec<&Pattern> = cases.iter().map(|case| ta.pattern(case.lhs)).collect();
@@ -11288,6 +11291,7 @@ fn run_unused_check(
     exhaust_shadow::after_unused(shadow);
     tctx.drain_open_slot_uses();
     tctx.warning_config = saved;
+    checked
 }
 
 fn collect_expression_ident_heads(ta: &TypedArena, exp: TExprIdx, ids: &mut Vec<Ident>) {
@@ -11767,7 +11771,7 @@ fn type_cases(
     };
     let ty_arg_check = if do_init { subst_for_saving_copy(ctx, ty_arg) } else { ty_arg };
     let partial = if partial_flag {
-        parmatch_check_partial(tctx, env, lev, None, ty_arg_check, loc, &case_refs(&typed))
+        parmatch_check_partial(tctx, env, lev, None, ty_arg_check, loc, &case_refs(&typed))?
     } else {
         crate::types::typedtree::Partial::Partial
     };
@@ -11781,7 +11785,7 @@ fn type_cases(
         delay_absent_check(tctx, None, typed.iter().map(|case| case.c_lhs));
     }
     let delayed = do_init || contains_polyvars;
-    report_unused_match_cases(tctx, env, &typed, delayed, lev, ty_arg_check, true);
+    report_unused_match_cases(tctx, env, &typed, delayed, lev, ty_arg_check, true)?;
     Ok((typed, partial))
 }
 
@@ -11934,7 +11938,7 @@ fn type_match_cases<'a>(
         {
             pressure_variants_on_match_cases(tctx, env, &pending_cases);
             for pending in pending_cases.iter_mut() {
-                finalize_variant_in_pattern(tctx, env, &pending.typed_pat, false);
+                finalize_variant_in_pattern(tctx, env, &pending.typed_pat, false)?;
             }
         }
         // OCaml typecore.ml:4422-4423: "Contaminating" unifications start here.
@@ -12203,6 +12207,18 @@ fn type_match(
     })
 }
 
+/// For a caller that goes on after a failed comparison (`try .. with Unify _`):
+/// the error of a package type is not a `Unify` and ends the unit. The driver
+/// reports it, whatever error ends the check. O(1).
+fn stop_if_raised(ctx: &crate::types::context::TypeContext) -> TypeCoreResult<()> {
+    match ctx.package_type_error() {
+        Some(error) => Err(TypeCoreError::ModuleError(Box::new(
+            error.at(LocIdx::none()),
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Finalize variant patterns: convert Reither fields to Rpresent in open rows.
 /// Matches OCaml's finalize_variant (typecore.ml:358-385).
 fn finalize_variant_in_pattern(
@@ -12210,9 +12226,9 @@ fn finalize_variant_in_pattern(
     env: &Env,
     pat: &Pattern,
     convert_closed_reither: bool,
-) {
+) -> TypeCoreResult<()> {
     let node = FinalizeVariantNode::of(&tctx.typed, pat);
-    finalize_variant_node(tctx, env, node, convert_closed_reither);
+    finalize_variant_node(tctx, env, node, convert_closed_reither)
 }
 
 /// What [`finalize_variant_in_pattern`] reads from one pattern node, copied
@@ -12259,7 +12275,7 @@ fn finalize_variant_node(
     env: &Env,
     node: FinalizeVariantNode,
     convert_closed_reither: bool,
-) {
+) -> TypeCoreResult<()> {
     let FinalizeVariantNode {
         variant,
         pat_type,
@@ -12297,12 +12313,12 @@ fn finalize_variant_node(
                     );
                     if let Some(arg_pat) = arg.as_ref() {
                         for ty in types {
-                            let _ = unify_pattern_types(
+                            unify_pattern_types(
                                 tctx,
                                 tctx.typed.pattern(*arg_pat).pat_loc,
                                 tctx.typed.pattern(*arg_pat).pat_type,
                                 ty,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -12353,8 +12369,9 @@ fn finalize_variant_node(
 
     for child in children {
         let child = FinalizeVariantNode::of(&tctx.typed, tctx.typed.pattern(child));
-        finalize_variant_node(tctx, env, child, convert_closed_reither);
+        finalize_variant_node(tctx, env, child, convert_closed_reither)?;
     }
+    Ok(())
 }
 
 /// OCaml `contains_gadt` (typecore.ml:2369-2388): whether a constructor of a
@@ -13633,7 +13650,7 @@ fn type_function_nary(
             // typecore.ml:4040-4042.
             if typed_pattern_has_variant(&tctx.typed, &typed) {
                 parmatch_pressure_variants(tctx, env, &[&typed]);
-                finalize_variant_in_pattern(tctx, env, &typed, false);
+                finalize_variant_in_pattern(tctx, env, &typed, false)?;
             }
             // typecore.ml:4043: `List.iter (fun f -> f ()) !pattern_force`.
             run_globalize_forces(tctx, &body_env, state.take_globalize_forces())?;
@@ -13832,7 +13849,7 @@ fn type_function_nary(
                     lhs: typed,
                     guarded: false,
                 }],
-            );
+            )?;
             if contains_polyvars {
                 delay_absent_check(tctx, Some(env), std::iter::once(typed));
             }
@@ -13843,7 +13860,7 @@ fn type_function_nary(
                 do_init || contains_polyvars,
                 check_level,
                 ty_arg_check,
-            );
+            )?;
             partial
         };
         let fp_has_default = opt_param.is_some();
@@ -14152,6 +14169,7 @@ fn type_for_of(
         match unify_through_private(ctx, env, typed.exp_type, iterable_ty) {
             Ok(()) => typed,
             Err(iterable_error) => {
+                stop_if_raised(ctx)?;
                 ctx.restore_type_state(iterable_snapshot);
 
                 let array_snapshot = ctx.snapshot_type_state();
@@ -17034,6 +17052,7 @@ fn type_coerce(
             let coerce_result =
                 crate::types::unify(ctx, &mut coerce_unify_state, typed_inner.exp_type, enlarged);
             if coerce_result.is_err() {
+                stop_if_raised(ctx)?;
                 ctx.restore_type_state(coerce_snapshot);
                 false
             } else {
@@ -20727,8 +20746,7 @@ fn report_let_partial_match_warnings<'a>(
             &binding.vb_attributes,
             false,
             |tctx| {
-                report_let_partial_match_warning(tctx, env, binding);
-                Ok::<(), TypeCoreError>(())
+                report_let_partial_match_warning(tctx, env, binding)
             },
         )?;
     }
@@ -20739,7 +20757,7 @@ fn report_let_partial_match_warning<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
     binding: &ValueBinding,
-) {
+) -> TypeCoreResult<()> {
     let ctx = tctx.type_ctx;
     {
         // OCaml compiler/ml/typecore.ml:4680-4700 computes the LetUnwrap
@@ -20778,8 +20796,9 @@ fn report_let_partial_match_warning<'a>(
             tctx.typed.pattern(binding.vb_pat).pat_type,
             tctx.typed.pattern(binding.vb_pat).pat_loc,
             &[case],
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Type check let bindings.
@@ -20943,7 +20962,7 @@ fn type_let_bindings(
         for typed_pat in typed_patterns.iter_mut() {
             if typed_pattern_has_variant(&tctx.typed, typed_pat) {
                 parmatch_pressure_variants(tctx, env, &[&*typed_pat]);
-                finalize_variant_in_pattern(tctx, env, typed_pat, false);
+                finalize_variant_in_pattern(tctx, env, typed_pat, false)?;
             }
         }
         // typecore.ml:4569: `List.iter (fun f -> f ()) force`.
@@ -28846,7 +28865,7 @@ impl crate::types::parmatch::Oracle for TypecoreParmatchOracle<'_, '_> {
         kind: crate::types::parmatch::PredKind,
         u: Pattern,
         loc: Option<LocIdx>,
-    ) -> Option<Pattern> {
+    ) -> TypeCoreResult<Option<Pattern>> {
         let (mode, explode) = match kind {
             crate::types::parmatch::PredKind::Partial => {
                 (PatternMode::Normal, self.partial_explode)
@@ -28982,7 +29001,7 @@ impl crate::types::parmatch::Oracle for TranslParmatchOracle<'_> {
         _kind: crate::types::parmatch::PredKind,
         _u: Pattern,
         _loc: Option<LocIdx>,
-    ) -> Option<Pattern> {
+    ) -> TypeCoreResult<Option<Pattern>> {
         not_in_translation("pred")
     }
 
@@ -29101,7 +29120,7 @@ fn partial_pred(
     expected_ty: TypeExprRef,
     u: &Pattern,
     loc: Option<LocIdx>,
-) -> Option<Pattern> {
+) -> TypeCoreResult<Option<Pattern>> {
     let ctx = tctx.type_ctx;
     let old_constructors = std::mem::take(&mut tctx.generated_pattern_constructors);
     // `type_pat ~constrs ~labels` (typecore.ml:1915): Conv's tables.
@@ -29137,7 +29156,7 @@ fn partial_pred(
         tctx.unify_state.restore_backtrack_state(unify_snapshot);
         tctx.diagnostics.truncate(diagnostic_len);
         or_splits = state.or_splits;
-        if result.is_ok() || !or_splits.backtrack() {
+        if result.is_ok() || ctx.package_type_error().is_some() || !or_splits.backtrack() {
             break result;
         }
     };
@@ -29151,7 +29170,9 @@ fn partial_pred(
     tctx.generated_pattern_constructors = old_constructors;
     tctx.generated_pattern_labels = old_labels;
     tctx.generated_pattern_rests = old_rests;
-    result.ok()
+    // `with Error _` (typecore.ml:1939): the error of a package type is none.
+    stop_if_raised(ctx)?;
+    Ok(result.ok())
 }
 
 pub(crate) fn untype_constant(constant: &Constant, arena: &ParseArena) -> ParsedConstant {
@@ -29685,7 +29706,7 @@ fn parmatch_check_partial(
     expected_ty: TypeExprRef,
     loc: LocIdx,
     cases: &[PatCase],
-) -> crate::types::typedtree::Partial {
+) -> TypeCoreResult<crate::types::typedtree::Partial> {
     #[cfg(test)]
     let shadow = exhaust_shadow::partial(tctx, env, level, hint, expected_ty, loc, cases);
     // An unguarded irrefutable case makes `exhaust` answer `Rnone` without
@@ -29699,7 +29720,7 @@ fn parmatch_check_partial(
     {
         #[cfg(test)]
         exhaust_shadow::after_partial(shadow, cases.len(), &crate::types::parmatch::Partiality::Total);
-        return crate::types::typedtree::Partial::Total;
+        return Ok(crate::types::typedtree::Partial::Total);
     }
     // `check_partial_gadt` lowers the dict patterns of the cases.
     let mut ta = std::mem::take(&mut tctx.typed);
@@ -29717,12 +29738,13 @@ fn parmatch_check_partial(
     let partiality = pm.check_partial(hint, loc, &refs);
     drop(pm);
     tctx.typed = ta;
+    let partiality = partiality?;
     #[cfg(test)]
     exhaust_shadow::after_partial(shadow, cases.len(), &partiality);
-    match partiality {
+    Ok(match partiality {
         crate::types::parmatch::Partiality::Partial => crate::types::typedtree::Partial::Partial,
         crate::types::parmatch::Partiality::Total => crate::types::typedtree::Partial::Total,
-    }
+    })
 }
 
 /// A match case's pattern side, for the exhaustiveness checks.
@@ -29772,7 +29794,7 @@ fn parmatch_check_unused(
     level: i32,
     expected_ty: TypeExprRef,
     cases: &[PatCase],
-) {
+) -> TypeCoreResult<()> {
     // `check_unused` lowers the dict patterns of the cases.
     let lowered = lower_case_dict_patterns(tctx.type_ctx, ta, cases);
     let cases = &lowered_case_refs(ta, &lowered);
@@ -29785,7 +29807,7 @@ fn parmatch_check_unused(
         none_type: None,
     };
     let mut pm = crate::types::parmatch::Parmatch::new(oracle, ta);
-    pm.check_unused(cases);
+    pm.check_unused(cases)
 }
 
 #[cfg(test)]
