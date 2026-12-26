@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/unpack_in_functor_functor_result.res[0m:[2m3:14-24[0m
+
+  1 [2m│[0m module type M = {module G: (X: {}) => {type t}}
+  2 [2m│[0m module F = (P: {let p: module(M)}) => {
+  [1;31m3[0m [2m│[0m   module R = [1;31munpack(P.p)[0m
+  4 [2m│[0m }
+  5 [2m│[0m 
+
+  This expression creates fresh types.
+  It is not allowed inside applicative functors.
