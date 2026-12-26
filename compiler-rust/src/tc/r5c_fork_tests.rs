@@ -696,6 +696,7 @@ fn a_parameter_with_a_default_compiles_as_todays() {
 /// Inline records, of this unit and of another, and spreads of records and variants
 /// (CHECKER_REWRITE 10.25, decisions 192 to 196).
 const MEMBERS: &[&str] = &[
+    "@unboxed type t = A({x: int})\nlet f = (v: t) => switch v { | A(r) => r.x }\nlet g = A({x: 1})",
     "type r = {y: int}\ntype t = A({x: int, y: int}) | B\nlet f = v => switch v { | A({x: _, ...r as rest}) => rest.y | B => 0 }",
     "type r = {y: int}\n@tag(\"k\") type t = A({x: int, y: int}) | B\nlet f = v => switch v { | A({x: _, ...r as rest}) => rest | B => {y: 0} }",
     "type r = {y: int}\n@unboxed type t = A({x: int, y: int}) | S(string)\nlet f = v => switch v { | A({x: _, ...r as rest}) => rest | S(_) => {y: 0} }",

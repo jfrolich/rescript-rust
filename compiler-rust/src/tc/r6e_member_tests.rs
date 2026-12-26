@@ -2,6 +2,7 @@
 //! records and variants, and inline records. Under `both` the driver compares the verdicts of the two checkers and
 //! what they publish, whole; the answers written here are OCaml's.
 
+use super::decl::PRIVATE;
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::r6e_tests::{Says, compiled};
 use super::report_tests::new_reports;
@@ -18,6 +19,15 @@ enum Ocaml {
 use Ocaml::{Accepts, Refuses};
 
 const RECORD_SPREADS: &[(&str, Ocaml)] = &[
+    // The field is an object too, and still no part of one.
+    (
+        "type o = {\"q\": int}\ntype b = {...o, x: {\"r\": int}}",
+        Refuses,
+    ),
+    (
+        "type o = {\"q\": int}\ntype b = A({...o, x: {\"r\": int}})",
+        Refuses,
+    ),
     (
         "type a = {x: int, y?: string}\ntype b = {...a, z: float}\nlet v = {x: 1, z: 1.}",
         Accepts,
@@ -429,6 +439,56 @@ const VARIANT_SPREADS: &[(&str, Ocaml)] = &[
 ];
 
 const INLINE_RECORDS: &[(&str, Ocaml)] = &[
+    // An unboxed one is its field, and no block around it.
+    (
+        "@unboxed type rec t = A({x: t})\nlet rec v = A({x: v})",
+        Refuses,
+    ),
+    ("type rec t = A({x: t})\nlet rec v = A({x: v})", Accepts),
+    (
+        "type r = {x: int}\n@unboxed type t = A({x: int})\nlet f = v => switch v { | A({...r as rest}) => rest }",
+        Refuses,
+    ),
+    // A field of a private type can be written.
+    (
+        "type t = private A({mutable x: int})\nlet f = (v: t) => switch v { | A(r) => r.x = 2 }",
+        Accepts,
+    ),
+    // A type written below an alternative.
+    (
+        "type t = A({x: int}) | B({x: int})\nlet f = v => switch v { | A((_: _) | _) => 1 | B(_) => 2 }",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int})\nlet f = v => switch v { | A(_ | (_: _)) => 1 }",
+        Refuses,
+    ),
+    // An argument of any type is no record.
+    (
+        "type t = A({x: int})\nexternal z: unit => 'a = \"z\"\nlet v = A(z())",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int})\nexternal z: 'a = \"z\"\nlet v = A(z)",
+        Refuses,
+    ),
+    // The constraints of a type that a field names.
+    (
+        "type c<'t> = array<'t> constraint 't = int\ntype t = A({x: c<string>})",
+        Refuses,
+    ),
+    (
+        "type c<'t> = array<'t> constraint 't = int\ntype rec t = A({x: c<string>}) and u = B",
+        Refuses,
+    ),
+    (
+        "type rec c<'t> = array<'t> constraint 't = int\nand t = A({x: c<string>})",
+        Refuses,
+    ),
+    (
+        "type rec c<'t> = array<'t> constraint 't = int\nand t = A({y: int, x: c<int>})",
+        Accepts,
+    ),
     (
         "type o = {\"q\": int}\n@immediate @unboxed type t = {...o}",
         Refuses,
@@ -1122,6 +1182,59 @@ fn inline_records_of_another_unit() {
 
 /// `n` constructors with an inline record, one of `n` fields, one of as many variables, and
 /// `n` exceptions each rebound; each built and matched.
+/// An untagged variant has one case for objects, whoever declares the type of it.
+#[test]
+fn an_object_type_of_another_unit_is_an_object() {
+    let registry = registry_of("type o = {\"q\": int}\ntype k = o");
+    answers(
+        &registry,
+        &[
+            ("@unboxed type t = O(Dep.o) | S(string)", Accepts),
+            ("@unboxed type t = O(Dep.o) | U(array<int>)", Accepts),
+            ("@unboxed type t = O(Dep.o) | R({x: int})", Refuses),
+            ("@unboxed type t = O(Dep.k) | P(Dep.o)", Refuses),
+            // What the compiler does not see of an object, the type may say.
+            ("@notUndefined type t = Dep.o", Accepts),
+        ],
+    );
+}
+
+#[test]
+fn an_inline_record_has_the_parameters_and_the_privacy_of_its_type() {
+    for private in [false, true] {
+        let word = if private { "private " } else { "" };
+        // The parameters in the order they were made, and not that of the fields
+        // (`free_vars`, compiler/ml/datarepr.ml:21-41).
+        let text = format!("type t<'a, 'b> = {word}A({{y: 'b, x: 'a}})");
+        let mut side = NewSide::new();
+        let (arena, structure) = parsed(&text);
+        let unit = unit_of(&arena, &structure);
+        let walked = side.worker.walk(&unit, &mut side.units);
+        assert_eq!(walked, Ok(()), "{text}");
+        let (c, decls) = (&mut side.worker.c, &side.worker.decls);
+        let [(inline, member)] = decls.inlined[..]
+            .iter()
+            .map(|row| (row[0], row[1]))
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("one inline record: {text}");
+        };
+        let (owner, _) = decls.place_of(&c.g, member);
+        let mut parameters = |type_index: u32| {
+            let row = decls.rows[type_index as usize];
+            let first = row.params as usize;
+            let params = &decls.params[first..first + usize::from(row.arity)];
+            params.iter().map(|&ty| c.g.repr(ty)).collect::<Vec<_>>()
+        };
+        assert_eq!(parameters(inline), parameters(owner), "{text}");
+        assert_eq!(
+            decls.rows[inline as usize].flags & PRIVATE != 0,
+            private,
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn inline_records_are_linear() {
     let lines = |n: usize, line: &dyn Fn(usize) -> String, by: &str| -> String {
