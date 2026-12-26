@@ -15497,8 +15497,14 @@ and those that stay above it. The tree costs each case's own parts once.
   differs is found by the column code that is there anyway.
 - *Linear*: constructors, literals and tuples that differ somewhere, with any number of
   shared heads before it, and a last `_`. *Still quadratic*: cases that stay at a
-  split, `(_, 1), (A, 2), (_, 3)`, and or-patterns of the first head,
-  `A | B`, `C | D`. OCaml is quadratic in all of them.
+  split, `(_, 1), (A, 2), (_, 3)`, or-patterns of the first head,
+  `A | B`, `C | D`, and ranges. One case with a head among the wildcards is
+  enough: the cases that stay are not split at a later part. OCaml is quadratic in all of
+  them.
+- *Three products beside it*: a guarded `_` asks every case before it that counts;
+  a literal under an untagged payload looks through the constructors of the types around it
+  (`Exhaust::shadowing`); and `Grouping::Covered`, the variables of one guarded case, looks
+  for the group of an integer or a range among all groups so far.
 - *The sides of one or-pattern* are put in classes the same way (`compare_sides`), since
   `every_both` (1728) asks `compat` for every two of them: `A | B | C ..` of 10,000 sides
   took 250,477,059 steps in pairs and takes 662,059. An or-pattern of two sides is
