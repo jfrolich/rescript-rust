@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 import contextlib
 import io
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 import tc_coverage
-from tc_coverage import (CHECKED, COMPILED, answers, compare, counts, differing,
+from tc_coverage import (CHECKED, COMPILED, answers, compare, counts, differing, differing_records,
                          fallen_back, kept, outputs,
-                         read_counts, read_units)
+                         read_counts, read_units, record)
 
 
 def declined(reason, *units):
@@ -73,6 +74,33 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(differing(ours), files[1:])
             files[0].unlink()
             self.assertEqual(differing(ours), files)
+
+    def test_the_records_of_two_builds(self):
+        def built(reads, items):
+            with tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                self.assertRaises(ValueError, record, project)
+                (project / "lib/rescript").mkdir(parents=True)
+                with contextlib.closing(sqlite3.connect(project / "lib/rescript/rescript.sqlite")) as base:
+                    base.executescript("CREATE TABLE sources (path, module);"
+                                       "CREATE TABLE reads (module, data); CREATE TABLE items (module, data);")
+                    base.executemany("INSERT INTO sources VALUES (?, ?)",
+                                     [("A.res", "A"), ("A.resi", "A"), ("B.res", "B")])
+                    base.executemany("INSERT INTO reads VALUES (?, ?)", reads.items())
+                    base.executemany("INSERT INTO items VALUES (?, ?)", items.items())
+                    base.commit()
+                return record(project)
+
+        old = built({"B": "A\t1\tv:x,t:t\nC\t2\tv:y"}, {"A": "v:x\t1\nt:t\t2", "B": "v:z\t3"})
+        self.assertEqual(differing_records(old, old), ([], 0))
+        # The digest of what was read, and those of an interface.
+        new = built({"B": "A\t9\tv:x,t:t\nC\t2\tv:y"}, {"A": "v:x\t8\nt:t\t2", "B": "v:z\t3"})
+        self.assertEqual(differing_records(old, new), ([], 1))
+        # An item read of A less, a unit less, an item of A less, another digest of B.
+        new = built({"B": "A\t1\tv:x"}, {"A": "v:x\t1", "B": "v:z\t4"})
+        self.assertEqual(differing_records(old, new), (
+            ["B reads A: v:x,t:t and v:x", "B reads C: v:y and None",
+             "item t:t of A", "item v:z of B"], 0))
 
     def test_reruns_count_once(self):
         self.assertEqual(counts(answers(declined("Raw", "a.res", "a.res"))), {"Raw": 1})
@@ -156,15 +184,21 @@ esac
 """
 
     def run_main(self, ocaml, units, *flags):
-        """The exit code and the output of the script on a repository of three projects,
+        """The exit code and the output of the script on a repository of four projects,
         whose list of units is `units`."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            for project in ("packages/@rescript/runtime", "packages/@rescript/belt", "tests/tests"):
+            for project in ("packages/@rescript/runtime", "packages/@rescript/belt", "tests/tests",
+                            tc_coverage.COMPARED):
                 (root / project).mkdir(parents=True)
                 (root / project / "A.res").write_text("let a = 1\n")
                 (root / project / "rescript.json").write_text(
                     '{"package-specs": {"module": "esmodule", "suffix": ".mjs", "in-source": true}}')
+                (root / project / "lib/rescript").mkdir(parents=True)
+                with contextlib.closing(sqlite3.connect(
+                        root / project / "lib/rescript/rescript.sqlite")) as base:
+                    base.executescript("CREATE TABLE sources (path, module);"
+                                       "CREATE TABLE reads (module, data); CREATE TABLE items (module, data);")
             (root / "compiler-rust").mkdir()
             (root / "compiler-rust/tc_coverage.txt").write_text("")
             listed = root / "compiler-rust/tc_coverage_units.txt"
