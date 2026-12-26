@@ -9,7 +9,6 @@ use crate::helpers::emojis::*;
 use crate::project_context::{MonoRepoContext, ProjectContext};
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, anyhow};
-use console::style;
 use log::debug;
 use rayon::prelude::*;
 use rescript_compiler::gentype::module_resolver::{
