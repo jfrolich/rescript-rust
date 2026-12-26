@@ -50,6 +50,13 @@ try {
   for (const unit of calls) {
     assert.match(await js(unit), /\.f\(2, 1\)/, unit);
   }
+
+  // A new item shadows what a file that opens `Low` by its flags uses.
+  const swapped = await fs.readFile(low, "utf8");
+  await fs.writeFile(low, `${swapped}let ignore = 5\n`);
+  const shadowed = await execBuild();
+  assert.notEqual(shadowed.status, 0, "`ignore` is no function");
+  assert.match(shadowed.stdout + shadowed.stderr, /OwnOpen\.res/);
 } finally {
   await fs.writeFile(low, before);
   await fs.writeFile(coerced, coercedText);
