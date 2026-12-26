@@ -885,9 +885,14 @@ fn given_back((before, call): (&str, &str)) -> [(String, Option<String>); 2] {
 /// OCaml's verdict, error and place, and today's types, with and without a
 /// variable for each type nothing is known of.
 pub(super) fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
-    let mut worker = NewSide::new();
+    as_ocaml_in(&Library::new(&[]), programs);
+}
+
+/// [`as_ocaml`] of units that can name those of `library`.
+pub(super) fn as_ocaml_in(library: &Library, programs: &[(&str, Option<(ErrorKind, &str)>)]) {
+    let mut worker = library.worker();
     for &(text, error) in programs {
-        let today = old_values(text);
+        let today = old_values_in(&library.registry, &[], text);
         for ways in WAYS {
             worker.worker.w.error = None;
             let new = new_values(&mut worker, text, ways);

@@ -3,8 +3,9 @@
 //! two checkers and what they publish, whole; the answers written here are OCaml's.
 
 use super::decl::DeclErrorKind;
-use super::decl_oracle::{NewSide, Rng, Verdict};
-use super::r6b_tests::as_ocaml;
+use super::decl_oracle::{Library, NewSide, Rng, Verdict};
+use super::member_oracle::PROMISES;
+use super::r6b_tests::{as_ocaml, as_ocaml_in};
 use super::r6e_tests::{Says, compiled};
 use super::scope::WarningKind;
 use super::walk::ErrorKind;
@@ -525,6 +526,10 @@ const NEWTYPES: &[(&str, Option<(ErrorKind, &str)>)] = &[
         "let f = () => while true { let g: type a. a => a = x => {break\nx}\nlet _ = g }",
         Some((ErrorKind::BreakOutsideLoop, "1:58-62")),
     ),
+];
+
+/// `async` applies inside the names of a function.
+const ASYNC_NEWTYPES: &[(&str, Option<(ErrorKind, &str)>)] = &[
     (
         "let f = async (type a, x: a): a => x\nlet y = (f(1), f(\"\"))",
         None,
@@ -544,6 +549,8 @@ const NEWTYPES: &[(&str, Option<(ErrorKind, &str)>)] = &[
 #[test]
 fn newtypes_have_ocamls_verdict_and_todays_types() {
     as_ocaml(NEWTYPES);
+    let promises = Library::new(&[("Primitive_promise", PROMISES)]);
+    as_ocaml_in(&promises, ASYNC_NEWTYPES);
 }
 
 /// Warning 34 at the function or at the binding; one for a name given twice.
