@@ -8370,7 +8370,8 @@ pub fn initial_type_env(
         if compiling_module == Some(module_name.as_str()) {
             continue;
         }
-        crate::types::typemod::type_command_line_open(tctx, &mut env, module_name)?;
+        let opened = crate::types::typemod::type_command_line_open(tctx, &mut env, module_name)?;
+        tctx.command_line_opens.push(opened);
     }
     Ok(env)
 }
@@ -9119,7 +9120,7 @@ fn push_config_run_warnings(
 /// `iter_on_config_str`: only the first `@@config` among the leading
 /// attributes is processed (compiler/frontend/ast_config.ml:55-65).
 fn first_config_attribute_of_structure<'s>(
-    structure: &'s Structure,
+    structure: &'s [crate::parser::ast::StructureItem],
     arena: &ParseArena,
 ) -> Option<&'s crate::parser::ast::Attribute> {
     for item in structure {
@@ -9135,7 +9136,7 @@ fn first_config_attribute_of_structure<'s>(
 
 /// `iter_on_config_sig` (compiler/frontend/ast_config.ml:72-81).
 fn first_config_attribute_of_signature<'s>(
-    signature: &'s Signature,
+    signature: &'s [crate::parser::ast::SignatureItem],
     arena: &ParseArena,
 ) -> Option<&'s crate::parser::ast::Attribute> {
     for item in signature {
@@ -9179,7 +9180,7 @@ fn validate_file_config_from_signature(
 
 /// Extract `@@config({flags: [...]})` overrides from a parsed structure.
 pub fn extract_file_config_from_structure(
-    structure: &Structure,
+    structure: &[crate::parser::ast::StructureItem],
     arena: &crate::parse_arena::ParseArena,
 ) -> FileConfigOverrides {
     process_file_config(
@@ -9194,7 +9195,7 @@ pub fn extract_file_config_from_structure(
 
 /// Extract `@@config({flags: [...]})` overrides from a parsed signature.
 pub fn extract_file_config_from_signature(
-    signature: &Signature,
+    signature: &[crate::parser::ast::SignatureItem],
     arena: &crate::parse_arena::ParseArena,
 ) -> FileConfigOverrides {
     process_file_config(
@@ -11284,7 +11285,7 @@ fn compile_until_js(
             type_ctx,
             &tctx.typed,
             &typed_structure,
-            &options.open_modules,
+            &tctx.command_line_opens,
         )
     } else {
         Vec::new()
@@ -12200,7 +12201,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             type_ctx,
             &tctx.typed,
             &typed_signature,
-            &options.open_modules,
+            &tctx.command_line_opens,
         )
     } else {
         Vec::new()

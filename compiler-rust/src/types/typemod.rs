@@ -418,44 +418,42 @@ fn open_direct_persistent_module(
 /// runs `Typemod.type_open_ Override` on `Longident.parse m` located at
 /// `Location.in_file "command line"`, so a module that is not found stops the
 /// compile with the usual unbound-module error reported at "command line".
+///
+/// Returns the path the name resolved to.
 pub(crate) fn type_command_line_open(
     tctx: &mut TypeCheckContext<'_>,
     env: &mut Env,
     name: &str,
-) -> TypeModResult<()> {
+) -> TypeModResult<Path> {
     let ctx = tctx.type_ctx;
     // `Env.lookup_module` asks the environment before it looks for a unit
     // (compiler/ml/env.ml:1114-1136): a module of an earlier open, `Array` of
     // the Stdlib too, comes before a unit of its name.
+    let unit = Path::pident(Ident::create_persistent(name));
     if !name.contains('.')
         && env.find_module(name).is_err()
         && let Some(pers) = tctx.persistent_env.as_mut()
-        && pers.open_module(
-            name,
-            Path::pident(Ident::create_persistent(name)),
-            env,
-            ctx,
-            None,
-        )
+        && pers.open_module(name, unit, env, ctx, None)
     {
         // Env.open_signature (env.ml:1874-1877) exposes the opened components
         // without a root module binding; keep the raw signature registered for
         // descriptor lookup.
         pers.register_opened_raw_sig(ctx, name);
-        return Ok(());
+        return Ok(unit);
     }
     // A dotted name, or one the environment binds (such as a module of the
     // implicitly opened Stdlib): look it up like a source `open`.
     let arena = tctx.arena;
     let lid = command_line_longident(arena, name);
     let lookup_env = env.clone();
-    if lookup_module_path_by_lid(&lid, arena, &lookup_env, &mut tctx.persistent_env, ctx).is_none()
-    {
+    let Some(path) =
+        lookup_module_path_by_lid(&lid, arena, &lookup_env, &mut tctx.persistent_env, ctx)
+    else {
         let loc = arena.push_typecheck_command_line_loc();
         return Err(TypeModError::CoreError(
             crate::types::typecore::unbound_module_lookup_error(tctx, &lookup_env, loc, &lid),
         ));
-    }
+    };
     if crate::types::typecore::open_module_lid_components_into_env(
         &lid,
         arena,
@@ -472,7 +470,7 @@ pub(crate) fn type_command_line_open(
             return Err(err);
         }
     }
-    Ok(())
+    Ok(path)
 }
 
 /// `Longident.parse` (compiler/ml/longident.ml): split a dotted module path.

@@ -16778,6 +16778,9 @@ source map. The output is today's.
     place of its own, and a module found behind one has none (`NOPOS`). 1 step a component, once a row of
     values; no row grew. A form that needs a lookup by name has no tree until it has a path, so its unit
     takes the old road; no open stays for a rare case.
+    The item reads need what each `-open` resolved to, as it can be found through the one before it. Today's
+    road keeps the paths while it opens; here they are those the checker made for its warnings
+    (`Open::path`), the first opens of the unit after `Pervasives` and `Stdlib`.
     Tests: `a_value_of_another_unit_has_the_path_it_is_found_by`, `an_external_of_another_unit_compiles_as_todays`.
 
 **Order of building.** A: the fork, units with types and externals and interfaces
