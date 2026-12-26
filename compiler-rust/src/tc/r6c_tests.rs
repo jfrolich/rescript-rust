@@ -178,6 +178,56 @@ fn a_match_on_one_declines() {
     }
 }
 
+/// Whether a `let` is a match of its own is asked of the names in scope, those of
+/// another unit and of a module in it too; one that is not in scope says nothing.
+#[test]
+fn a_name_of_another_unit_makes_a_let_a_match() {
+    let library = Library::new(&[(
+        "Dep",
+        "type rec g<_> = I(int): g<int>\nmodule M = {type rec h<_> = H(int): h<int>}\ntype p = P(int)",
+    )]);
+    let one = |open: &str, name: &str| {
+        format!("{open}type n = {name}(int)\nlet f = x => {{ let {name}(n) = x\n n }}")
+    };
+    for (open, name, declines) in [
+        ("open Dep\n", "I", true),
+        ("open Dep.M\n", "H", true),
+        ("open Dep\n", "H", false),
+        ("open Dep\n", "P", false),
+        // The unit is read, and its names are not in scope.
+        ("type d = Dep.p\n", "I", false),
+    ] {
+        let text = one(open, name);
+        let says = compiled(&library.registry, &text);
+        match declines {
+            true => assert!(
+                matches!(says, Says::Declined(Declined::GadtMatch)),
+                "{text}\n{says:?}"
+            ),
+            false => assert!(matches!(says, Says::Accepted(_)), "{text}\n{says:?}"),
+        }
+    }
+}
+
+/// A name that no constructor states a result under is not looked for: a `let` costs
+/// the same with 10 and with 1,000 other constructors of its name in scope.
+#[test]
+fn a_let_does_not_ask_for_a_name_without_a_stated_result() {
+    let count = |others: usize| {
+        let types = |last: &str| {
+            let others = (0..others).map(|at| format!("type t{at} = C(int)\n"));
+            others.collect::<String>() + last
+        };
+        let steps_of = |text: String| {
+            let mut side = NewSide::new();
+            steps::scope(|| side.check_only(&text))
+        };
+        steps_of(types("let f = x => { let C(n) = x\n n }")) - steps_of(types("let f = x => x"))
+    };
+    let (few, many) = (count(10), count(1_000));
+    assert_eq!(few, many);
+}
+
 /// Kind and place of the errors of a declaration, and warning 62 at the first
 /// constraint.
 #[test]

@@ -743,8 +743,8 @@ pub const ARMED_IGNORED: u32 = 1 << 29;
 /// starts with [`Scopes::reset`].
 ///
 /// Kept for the worker: `names`, `units`, `known_units`, `imported_tables`,
-/// `imported_members`, `table_index`, `segment_names`, and the frozen prefix of the
-/// rest.
+/// `imported_members`, `table_index`, `segment_names`, `stated`, and the frozen prefix
+/// of the rest.
 /// Per unit: everything else.
 #[derive(Default)]
 pub struct Scopes {
@@ -818,6 +818,11 @@ pub struct Scopes {
     /// imported it.
     pub table_index: Vec<u32>,
     pub segment_names: SegmentNames,
+    /// A bit a [`Name`], set when a constructor of that name states its result in a
+    /// unit this worker has read or checked. Kept for the worker: a bit says only that
+    /// asking the constructors in scope is worth it ([`Scopes::may_state_result`]).
+    /// (R6c)
+    stated: Vec<u32>,
 
     /// Binders and opens (with [`ARMED_OPEN`]) whose unused warning is
     /// wanted, in the order armed (`Env.add_delayed_check_forced`).
@@ -1515,7 +1520,49 @@ impl Scopes {
         });
         self.grow_unit_heads(name);
         self.known_units[name.0 as usize] = unit;
+        self.read_stated(unit);
         unit
+    }
+
+    /// The constructors and exceptions of a new unit, its modules' too, that state their
+    /// result. No step: two loads an item that is a constructor, once a unit and worker,
+    /// as `repeats`.
+    fn read_stated(&mut self, unit: u32) {
+        let segment = self.units[unit as usize].segment.clone();
+        let pools = &segment.signature;
+        for item in &segment.items {
+            if item.kind != ExportKind::Constructor {
+                continue;
+            }
+            let result = if item.payload & EXTENSION_PAYLOAD != 0 {
+                pools.extensions[(item.payload & !EXTENSION_PAYLOAD) as usize].result
+            } else {
+                let member = segment.members[item.payload as usize];
+                pools.constructors[member.args as usize].result
+            };
+            if result != NONE {
+                let slot = &self.units[unit as usize];
+                let name = self.segment_names.name(&mut self.names, slot, item.name);
+                self.states_result(name);
+            }
+        }
+    }
+
+    /// A constructor `name` states its result. Amortized O(1).
+    pub fn states_result(&mut self, name: Name) {
+        let at = name.0 as usize;
+        if self.stated.len() <= at / 32 {
+            self.stated.resize(at / 32 + 1, 0);
+        }
+        self.stated[at / 32] |= 1 << (at % 32);
+    }
+
+    /// `false`: no constructor `name` in scope states its result. `true`: one may.
+    /// One load.
+    #[inline]
+    pub fn may_state_result(&self, name: Name) -> bool {
+        let word = self.stated.get(name.0 as usize / 32);
+        word.is_some_and(|word| word >> (name.0 % 32) & 1 != 0)
     }
 
     /// Amortized O(1), no step: make the tables by name cover `name`, growing them

@@ -715,8 +715,12 @@ impl Decls {
             if flags & MEMBER_RESULT != 0 {
                 self.types.push(result);
             }
+            let name = scopes.names.intern(name);
+            if flags & MEMBER_RESULT != 0 {
+                scopes.states_result(name);
+            }
             self.members.push(MemberRow {
-                name: scopes.names.intern(name),
+                name,
                 result,
                 types,
                 flags,
@@ -1580,6 +1584,9 @@ impl Decls {
             return Err(Stop::Error);
         }
         self.member_marks[name.0 as usize] = self.member_generation;
+        if flags & MEMBER_RESULT != 0 {
+            annot.scopes.states_result(name);
+        }
         self.members.push(MemberRow {
             name,
             result: Ty(NONE),

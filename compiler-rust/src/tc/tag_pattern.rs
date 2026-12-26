@@ -1073,7 +1073,8 @@ impl<'a> Walker<'a> {
     /// some constructor in scope with a name written in `pattern` states its result,
     /// also when another is chosen. A `let` with one is a `switch` (2675-2699).
     ///
-    /// 1 step a pattern and a candidate of its name. (R6c)
+    /// 1 step a pattern, and one a candidate of a name that some constructor of the
+    /// worker's units states a result under ([`Scopes::may_state_result`]). (R6c)
     pub fn names_stated(&mut self, pattern: PatIdx) -> bool {
         let arena = self.annot.arena;
         let names = std::cell::RefCell::new(SmallVec::<[StrIdx; 2]>::new());
@@ -1093,6 +1094,9 @@ impl<'a> Walker<'a> {
                 .st
                 .strs
                 .name(arena, &mut self.annot.scopes.names, name);
+            if !self.annot.scopes.may_state_result(name) {
+                return false;
+            }
             let key = Key::new(name, Namespace::Constructor);
             let mut candidates = self.annot.scopes.candidates_of(None, key);
             while let Some(found) = self.annot.scopes.next_candidate(&mut candidates) {
