@@ -54,8 +54,6 @@
 //! | `copy_stmt` | T6o | `Bir::copy_subtree_with_scratch(s, &[], fresh, ..)` with the copy storage and the label vector of `Rows`, as `copy_fresh` |
 //! | `declared` | T6q | the `var` of `SDecl` or `SRest` |
 //! | `block_ids` | T6q | the ids of the `statements` of an `SBlock`, in order |
-//! | `block_len` | T6x-e | the length of the `statements` of an `SBlock`, a detached entry counted |
-//! | `with_block_stmt` | T6x-e | `read` on entry `index` of the `statements` of an `SBlock` as a statement: the row is named for the length of the call; a panic when the entry's parent is not the block (a hole) |
 //! | `take_initialiser` | T4g | the `value` of the `SDecl`, `Bir::detach`ed, and the row written again without one |
 //! | `take_function` | T4g | the statements of the literal's block, each `Bir::detach`ed, on the pool list they were on; the block written over an empty list; `Bir::unbind_parameters` |
 //! | `substitute_parameters` | T4g | a walk on `Rows::work` of the children of the statement that are no statements: a `Var`, a `JCond` or a `JNot` that `splice::truth` decides is `Bir::replace_local`d, a `JFun` is not entered |
@@ -65,7 +63,7 @@
 //! | `rest_info` | T4d | the `info` of the `SRest` |
 //! | `binder` | T6r | the `var` of `SDecl`, `SRest`, `SForRange`, `SForOf` and `SForAwaitOf`; the `exception` of `STry`; `None` otherwise |
 //! | `status` | T6r | of an `SDecl` or an `SRest`: the bits of `aux` above the two of the `LetKind`, bit 15 apart (an `SRest` keeps it for its descriptor); a panic for any other |
-//! | `range_of` | T6r | of an `SForRange` its `var`, of an `SForRangeExisting` the `var` of its `variable` when that is a `Var`; with `rows::kind_of` of the operation of the part before the body (the bound); `None` for any other statement |
+//! | `range_of` | T6r | of an `SForRange` its `var`, of an `SForRangeExisting` the `var` of its `variable` when that is a `Var`; with `rows::kind_of` of the operation of the part before the body (the bound), `Dot` for a reference that prints as `globalThis.name`; `None` for any other statement |
 //! | `bodies` | T6r | 1 for an `SBlock`, an `SWhile` and the four loops; 1 or 2 for an `SIf` (its `else_`); the length of the `parts` of an `STry` and of the `actions` of an `SSwitch`; 0 otherwise |
 //! | `body` | T6r | the pool list of the `SBlock` that is list `index` (`body_block`): the block itself, the `then_` or `else_` of an `SIf`, the `body` of an `SWhile`, the last part of a loop, part `index` of an `STry`, action `index` of an `SSwitch`; the statements stay the block's; one step |
 //! | `set_body` | T6r | that block written again over the pool list given, with its flags and its `aux`; one step |
@@ -74,6 +72,7 @@
 //! | `below` | T6r | a walk on `Rows::work`, above what it holds, of the children of the statement that are no statements and of everything below them: a `JFun` is given by its header and not entered, a `Var` of a variable with `VarFlags::JS_GLOBAL` is given and, when `visit` says so, `Bir::qualify_global`ed; every other node has its children pushed, the last first; every node is read, whatever `want` is |
 //! | `literal` | T6v | `Bir::func_owners[header]` |
 //! | `references_in` | T6v | a walk on `Rows::work`, above what it holds, of the statement and everything below it but the block of a `JFun` |
+//! | `inside` | T6v | a walk on `Rows::work`, above what it holds, of the statements and of the binders of the variables, function literals entered when `visit` says so |
 //! | `imports` | T6v | a walk on `Rows::work`, above what it holds, of the statement and everything below it, the last child pushed first: a `JQualified` and a `JOptional` with `aux` 0 are given; it stops when `visit` says so |
 //! | `complete` | T6v | `Bir::finish_bulk` |
 //! | `reserve_below` | T6r | `Rows::work` gets room for one entry per node of the arena above what it holds: at most one allocation |
@@ -343,15 +342,6 @@ impl JsStmt for Rows {
             sink(statement.0);
         }
     }
-    #[cfg(test)]
-    fn block_len(&self, a: &Pools, block: &S) -> u32 {
-        let View::SBlock { statements } = a.view(block.0) else { panic!("not a block statement") };
-        statements.len() as u32
-    }
-    #[cfg(test)]
-    fn with_block_stmt<R>(&self, a: &Pools, block: &S, index: u32, read: impl FnOnce(&S) -> R) -> R {
-        read(&S(Self::block_entry(a, block, index)))
-    }
     #[inline]
     fn binder(&self, a: &Pools, s: &S) -> Option<VarId> {
         match a.view(s.0) {
@@ -383,7 +373,10 @@ impl JsStmt for Rows {
         };
         // The bound is the part before the body, with or without a first
         // value.
-        Some((var, kind_of(a.node(parts[parts.len() - 2]).op())))
+        let bound = parts[parts.len() - 2];
+        let kind = kind_of(a.node(bound).op());
+        // One that prints as `globalThis.name` is the read of a member.
+        Some((var, if kind == Kind::Var && a.global_qualified(bound) { Kind::Dot } else { kind }))
     }
     fn bodies(&self, a: &Pools, s: &S) -> u32 {
         match a.view(s.0) {
@@ -479,6 +472,8 @@ impl JsStmt for Rows {
     fn literal(&self, a: &Pools, header: FuncId) -> Option<u32> {
         a.func_owners.get(header.index()).copied().flatten().map(|literal| literal.0)
     }
+    #[inline]
+    fn keep_finish(&mut self, _: &Pools, _: &S, _: crate::name::Name) {}
     fn references_in(&mut self, a: &Pools, s: &S, mut visit: impl FnMut(Found)) -> u32 {
         // As `below`: the reads go above what the stack holds.
         let base = self.work.len();
@@ -491,6 +486,25 @@ impl JsStmt for Rows {
                 View::Var { var } => visit(Found::Var { var, id: node.0 }),
                 View::JQualified { module, .. } => visit(Found::Module { module, id: node.0 }),
                 View::JFun { header, .. } => visit(Found::Function(header)),
+                view => view.children_into(&mut self.work),
+            }
+        }
+        read
+    }
+    fn inside(&mut self, a: &Pools, values: (&[u32], &[VarId]), mut visit: impl FnMut(u32) -> bool) -> u32 {
+        // As `below`: the reads go above what the stack holds.
+        let base = self.work.len();
+        self.work.extend(values.0.iter().map(|&id| NodeId(id)));
+        self.work.extend(values.1.iter().filter_map(|&var| a.vars.binder(var)));
+        let mut read = 0;
+        while self.work.len() > base {
+            let node = self.work.pop().expect("a pending node");
+            read += 1;
+            match a.view(node) {
+                View::Var { .. } => {
+                    visit(node.0);
+                }
+                View::JFun { .. } if !visit(node.0) => {}
                 view => view.children_into(&mut self.work),
             }
         }
@@ -883,6 +897,18 @@ fn is_statement(op: crate::bir::Op) -> bool {
 /// is its row and a list its pool list.
 #[cfg(test)]
 impl Rows {
+    /// The number of statements of the block statement `block`. O(1). For tests.
+    #[cfg(test)]
+    pub(crate) fn block_len(&self, a: &Pools, block: &S) -> u32 {
+        let View::SBlock { statements } = a.view(block.0) else { panic!("not a block statement") };
+        statements.len() as u32
+    }
+    /// Statement `index` of the block statement `block`, lent to `read`. O(1). For
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn with_block_stmt<R>(&self, a: &Pools, block: &S, index: u32, read: impl FnOnce(&S) -> R) -> R {
+        read(&S(Self::block_entry(a, block, index)))
+    }
     /// The handle of a J statement built on the arena. O(1).
     pub(crate) fn stmt_from_node(node: NodeId) -> S {
         S(node)

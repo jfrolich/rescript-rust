@@ -392,7 +392,9 @@ jobs:
 
   compiler-tests:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    # The tests take about 25 minutes, and the job waits up to 30 minutes
+    # for the build and ocaml jobs when runners are scarce.
+    timeout-minutes: 70
     permissions:
       contents: read
       # To see when the build and ocaml jobs have uploaded their artifacts.

@@ -230,7 +230,7 @@ Produced with probes (rewatch build, default warnings plus the corpus flags):
 | deprecated codec (`@deprecated` on `M.t_encodeJson`) | warning 3 `deprecated: M.t_encodeJson`, file only, **twice** (once per encoder binding) | the lookup of the `Value` obligation emits it; each encoder binding has its own obligation, so twice, in the same order |
 | codec reached through an `open` | marks the open used (no warning 33); an unrelated `open` still warns | the same lookup marks the open |
 | codec hidden by an interface | no warning 32, also for a `hidden_encode` nothing uses (observed; the cause was not established). `_encodeJson` carries `@warning("-32")` | the bindings are entered as today and the `-32` attribute travels in the plan; the oracle compares the warnings |
-| non-exhaustive or redundant match (8, 11), unused variable (26, 27) | cannot occur: every generated match is total and every binder is used (checked by reading the generators; the oracle asserts no such warning on the corpus) | not produced |
+| non-exhaustive or redundant match (8, 11), unused variable (26, 27) | cannot occur: every generated match is total (a group whose declarations share a constructor takes the general path) and every binder is used (checked by reading the generators; the oracle asserts no such warning on the corpus) | not produced |
 | unused constructor or label of a private declaration | suppressed today because the body uses each | the `Label` and `Constructor` obligations mark each |
 
 **Fallback rule.** When any obligation of an item fails, the checker abandons
