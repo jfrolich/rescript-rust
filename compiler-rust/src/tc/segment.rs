@@ -2,7 +2,8 @@
 use super::graph::{NONE, Node, Param, Ty};
 use super::template::Template;
 use crate::types::variant_runtime::{
-    BlockType, ClassBlocks, ClassName, Instance, ShapeAllocation, ShapeBlocks, ValueShape,
+    BlockType, ClassBlocks, ClassName, Instance, LiteralTag, ShapeAllocation, ShapeBlocks,
+    ValueShape,
 };
 
 /// A namespace tag occupies one byte in an export row.
@@ -151,6 +152,19 @@ impl Segment {
             BlockTypeRow::Function => BlockType::Function,
             BlockTypeRow::Object => BlockType::Object,
             BlockTypeRow::Unknown => BlockType::Unknown,
+        }
+    }
+
+    /// O(1), and the text: what a constructor is at run time, or its tag.
+    pub(crate) fn literal(&self, row: u32) -> LiteralTag {
+        match self.signature.literals[row as usize] {
+            LiteralRow::String(text) => LiteralTag::String(self.text(text).to_owned()),
+            LiteralRow::Int(value) => LiteralTag::Int(value),
+            LiteralRow::Float(text) => LiteralTag::Float(self.text(text).to_owned()),
+            LiteralRow::BigInt(text) => LiteralTag::BigInt(self.text(text).to_owned()),
+            LiteralRow::Bool(value) => LiteralTag::Bool(value),
+            LiteralRow::Null => LiteralTag::Null,
+            LiteralRow::Undefined => LiteralTag::Undefined,
         }
     }
 
@@ -355,11 +369,20 @@ pub enum PathRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LongidentRow {
     Ident(u32),
-    Dot { parent: u32, name: u32 },
-    Apply { functor: u32, argument: u32 },
+    Dot {
+        parent: u32,
+        name: u32,
+    },
+    Apply {
+        functor: u32,
+        argument: u32,
+    },
     /// Unresolved component's raw diagnostic index (not a graph reference).
     Unresolved(u32),
-    UnresolvedDot { parent: u32, raw: u32 },
+    UnresolvedDot {
+        parent: u32,
+        raw: u32,
+    },
 }
 
 /// Unlike the sorted lookup index, signature rows retain declaration order.
@@ -470,7 +493,11 @@ pub enum BlockTypeRow {
     Unknown,
     /// A class: its module (`NONE` for a global) and path, and its
     /// ancestors, a range of `indices` holding a module and a path each.
-    Class { module: u32, name: u32, ancestors: Range },
+    Class {
+        module: u32,
+        name: u32,
+        ancestors: Range,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeRow {

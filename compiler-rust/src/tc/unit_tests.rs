@@ -87,8 +87,8 @@ const BOTH: &[(&str, Says)] = &[
     ("@unboxed type tNN = A(int)", Checked),
     ("@tag(\"k\") type tNN = A(int)", Checked),
     ("type tNN = | @as(1) A", Checked),
-    ("type tNN = int = A | B", Scan(Declined::Reexport)),
-    ("type tNN = private int", Scan(Declined::PrivateType)),
+    ("type tNN = int = A | B", Walk(Stop::Error)),
+    ("type tNN = private int", Checked),
     ("type tNN = private ([> #a] as 'r)", Scan(Declined::PrivateRow)),
     (
         "type tNN = array<module(S)>",
@@ -246,9 +246,10 @@ fn a_declaration_declines_for_what_is_written_first() {
     };
     let mut worker = Worker::new();
     for (text, reason) in [
-        ("@foo type t = private int".into(), Declined::PrivateType),
-        ("type t = int = private A".into(), Declined::Reexport),
-        ("type t = private A | ...int".into(), Declined::PrivateType),
+        (
+            "type t = private A | ...int".into(),
+            Declined::VariantSpread,
+        ),
         (
             "type t = A | ...int | B({x: int})".into(),
             Declined::VariantSpread,
@@ -275,12 +276,8 @@ fn a_declaration_declines_for_what_is_written_first() {
             format!("@warning(\"-3\") type t<{}>", many(65_536)),
             Declined::Arity,
         ),
-        (
-            "type t = module(S)\ntype u = private int".into(),
-            Declined::PrivateType,
-        ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 13]
+    ] as [(String, Declined); 10]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));
@@ -524,11 +521,10 @@ fn generated_files_stop_at_the_first_reason() {
     );
 }
 
-/// An implementation with an interface is never `Ok`, however little it has:
-/// that it is included in the interface is not checked. What its items decline
-/// for comes first. The interface is a unit like any other.
+/// An implementation whose interface is not there is never `Ok`: today's checker
+/// says so. Its own errors come first. The interface is a unit like any other.
 #[test]
-fn a_unit_with_an_interface_is_not_checked_to_its_end() {
+fn a_unit_without_its_interface_is_not_checked_to_its_end() {
     let mut worker = Worker::new();
     let mut with_interface = |text: &str| {
         let (arena, structure) = parsed(text);
@@ -541,8 +537,7 @@ fn a_unit_with_an_interface_is_not_checked_to_its_end() {
     let interface = Err(Stop::Declined(Declined::Interface));
     assert_eq!(with_interface("type t = int"), interface);
     assert_eq!(with_interface(""), interface);
-    // The walk does not start: today's checker finds the error.
-    assert_eq!(with_interface("type t = nothing"), interface);
+    assert_eq!(with_interface("type t = nothing"), Err(Stop::Error));
     assert_eq!(
         with_interface("type t = int\n%%ext"),
         Err(Stop::Declined(Declined::ExtensionItem))

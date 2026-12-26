@@ -670,7 +670,7 @@ impl Corpus {
                     text,
                     false,
                     options,
-                    result.ok().and_then(|result| result.pers_struct),
+                    result.map(|result| result.pers_struct),
                 );
             }
             if let Some(text) = &unit.implementation {
@@ -690,7 +690,7 @@ impl Corpus {
                     text,
                     true,
                     options,
-                    result.ok().and_then(|result| result.pers_struct),
+                    result.map(|result| result.pers_struct),
                 );
                 if unit.interface.is_none() {
                     published = own;
@@ -717,11 +717,15 @@ impl Corpus {
         text: &str,
         implementation: bool,
         options: &CompilerOptions,
-        published: Option<Arc<PortablePersStruct>>,
+        published: anyhow::Result<Option<Arc<PortablePersStruct>>>,
     ) -> Option<Arc<PortablePersStruct>> {
-        let Some(published) = published else {
-            counts.refused_files += 1;
-            return None;
+        let published = match published {
+            Ok(published) => published?,
+            Err(error) => {
+                println!("{name} is refused: {error}");
+                counts.refused_files += 1;
+                return None;
+            }
         };
         counts.files += 1;
         let ctx = TypeContext::new(Arc::new(IdGenerator::new()));

@@ -126,7 +126,11 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
             WarningKind::Preprocessor => Warning::Preprocessor {
                 message: scopes.messages[row.a as usize].clone(),
             },
-            WarningKind::AmbiguousName | WarningKind::ToplevelExpression => {
+            // The text of an inclusion has two places and comes with the tree of a unit
+            // with an interface.
+            WarningKind::DeprecatedInclusion
+            | WarningKind::AmbiguousName
+            | WarningKind::ToplevelExpression => {
                 return Err(Unprinted);
             }
         };
@@ -159,8 +163,9 @@ pub(super) fn read_deprecation(
     let Ok(reason) = payload.deprecated_with_migrate() else {
         return Err(Stop::Declined(Declined::UnreadAttribute));
     };
-    if let Some((text, migrates)) = reason {
-        scopes.deprecate(binder, text, migrates);
+    match reason {
+        Some((text, migrates)) => scopes.deprecate(binder, text, migrates),
+        None => scopes.quiet_deprecations.push(binder),
     }
     Ok(())
 }

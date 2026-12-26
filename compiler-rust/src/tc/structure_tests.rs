@@ -1015,7 +1015,8 @@ fn plain_names_are_not_compared() {
 /// scope outside: what leaves has the name it has without the alias, as in OCaml (each
 /// run with it). Today's checker names two of them otherwise, `Dep.Again.s` for `L.S` and
 /// `L.t` for `K.A`, so the types are compared with OCaml's. Wrong bodies: no scope; one for every alias; none for an alias in a
-/// module that is left weak; the level of the module around.
+/// module that is left weak; the level of the module around; only the types named after
+/// the last alias of a module that is left weak.
 #[test]
 fn a_type_through_an_alias_leaves_by_its_own_name() {
     let library = Library::new(&[(
@@ -1077,6 +1078,11 @@ fn a_type_through_an_alias_leaves_by_its_own_name() {
             "module M = {module L = Dep\nlet r = ref(N)\nlet () = r.contents = S(L.A)}\nlet a = M.r",
             "cell<&1(opt<&2(M.L.t)>)>",
         ),
+        // The first alias is used before the second is bound.
+        (
+            "module M = {module L = Dep\nlet x = L.A\nlet r = ref(N)\nmodule K = Dep\nlet y = L.A}\nlet () = M.r.contents = S((M.x, M.y))\nlet a = M.r",
+            "cell<&1(opt<&2(tuple(&3(Dep.t), @3))>)>",
+        ),
     ] {
         let text = format!("{CELL}type z<'a> = K | Z('a)\n{program}");
         assert!(today(&library, &text), "{program}");
@@ -1089,13 +1095,14 @@ fn a_type_through_an_alias_leaves_by_its_own_name() {
 /// `type c<'a> = 'a constraint 'a = [#b]` of another unit names the variant given to it,
 /// by the path it is spelled with (`Datarepr.set_row_name`, compiler/ml/
 /// datarepr.ml:299-309); a module that ends takes the name with it. Each run with OCaml.
-/// Wrong bodies: no name; a name for an open row or for a variant that is no parameter;
+/// Wrong bodies: no name; a name for an open row, or for a closed one with tags that may
+/// be absent, which does not end; a name for a variant that is no parameter;
 /// the name of the declaration under an alias.
 #[test]
 fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
     let library = Library::new(&[(
         "Dep",
-        "type c<'a> = 'a constraint 'a = [#b]\ntype e<'a, 'b> = 'a constraint 'a = [#p('b) | #q]\ntype o<'a> = 'a constraint 'a = [> #b]\ntype l<'a> = array<'a> constraint 'a = [#b]\nmodule Sub = {type s<'a> = 'a constraint 'a = [#b]}",
+        "type c<'a> = 'a constraint 'a = [#b]\ntype e<'a, 'b> = 'a constraint 'a = [#p('b) | #q]\ntype o<'a> = 'a constraint 'a = [> #b]\ntype k<'a> = 'a constraint 'a = [< #a | #b]\ntype l<'a> = array<'a> constraint 'a = [#b]\nmodule Sub = {type s<'a> = 'a constraint 'a = [#b]}",
     )]);
     let mut side = library.worker();
     let mut wrong = Vec::new();
@@ -1117,6 +1124,7 @@ fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
             "name=L.c<",
         ),
         ("let a = (x: Dep.o<[#b]>) => x", ""),
+        ("let a: Dep.k<[#a]> = #a", ""),
         ("let a: Dep.l<[#b]> = [#b]", ""),
         ("let a = {module L = Dep\n(#b: L.c<[#b]>)}", ""),
         ("let a = {module L = Dep\nlet x: L.c<[#b]> = #b\n[x]}", ""),
@@ -1247,6 +1255,73 @@ fn the_types_through_aliases_are_looked_at_once() {
     assert!(large <= 11 * small, "{small}, {large}");
 }
 
+/// A type of the unit repeats one of another unit that is read through an alias or an
+/// `open!`: verdicts and types, each run with OCaml.
+#[test]
+fn a_repeated_type_and_an_alias() {
+    let library = Library::new(&[("Dep", LIBRARY)]);
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for (program, types) in [
+        (
+            "module L = Dep\ntype z = L.t0 = A | B\nlet f: z = L.A\nlet g = (x: L.t0) => (x: z)\nlet a = A",
+            "value a: &0(z)",
+        ),
+        (
+            "type z = Dep.t0 = A | B\nmodule L = Dep\nlet f = L.A\nlet g: z = f\nlet a = [f, A]",
+            "value a: &0(array<&1(L.t0)>)",
+        ),
+        (
+            "open! Dep\ntype z = t0 = A | B\nlet a: Dep.t0 = A\nlet g = (x: Dep.t0) => switch x {| A => 1 | B => 2}",
+            "value a: &0(Dep.t0)",
+        ),
+        (
+            "type z = Dep.t0 = A | B\nopen! Dep\nlet a: z = A\nlet g = (x: z) => switch x {| A => 1 | B => 2}",
+            "value a: &0(z)",
+        ),
+        (
+            "module M = {module L = Dep\ntype z = L.t0 = A | B\nlet r = ref(N)\nlet x = A}\nlet () = M.r.contents = S(M.x)\nlet a = M.r",
+            "value a: &0(cell<&1(opt<&2(Dep.t0)>)>)",
+        ),
+        (
+            "let a = ref(N)\nmodule L = Dep\ntype z = L.t0 = A | B\nlet () = a.contents = S(L.A)",
+            "value a: &0(cell<&1(opt<&2(Dep.t0)>)>)",
+        ),
+        (
+            "let a = ref(N)\nmodule L = Dep\ntype z = L.t0 = A | B\nlet () = a.contents = S(A)",
+            "value a: &0(cell<&1(opt<&2(Dep.t0)>)>)",
+        ),
+        (
+            "let a = {module L = Dep\nL.A}\ntype z = Dep.t0 = A | B\nlet b: z = a",
+            "value a: &0(Dep.t0)",
+        ),
+        (
+            "module L = Dep.M2\ntype z = L.t2 = D | E\nlet a: z = L.D",
+            "value a: &0(z)",
+        ),
+        (
+            "module L = Dep.M2\ntype z = L.t2 = D | E\nlet a = L.v2",
+            "value a: &0(L.t2)",
+        ),
+        (
+            "module L = Dep\ntype z<'a> = L.d<'a> = L | K('a)\nlet a = K(1)\nlet g: L.d<int> = a",
+            "value a: &0(z<&1(int)>)",
+        ),
+        ("module L = Dep.M2\ntype z = L.t2 = D | F", ""),
+        ("module M = {type z = Dep.d<int> = L | K(int)}", ""),
+    ] {
+        let text = format!("{CELL}{program}");
+        assert_eq!(today(&library, &text), !types.is_empty(), "{program}");
+        let new = format!("{:?}", new_values(&mut side, &text, Ways::default()));
+        let fits = match types {
+            "" => new == "Rejected",
+            types => new.contains(types),
+        };
+        wrong.extend((!fits).then(|| format!("{program}\n  not {types:?}: {new}")));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 /// An open is used with the first name of a path only: what it hides of a later one it
 /// does not hide (`lookup_module`, compiler/ml/env.ml:985-1000). Each program has a name
 /// outside that a module of the path has too, and warns of nothing in OCaml.
@@ -1344,7 +1419,6 @@ fn a_type_of_the_unit_through_an_alias_declines() {
         let answer = new(&mut side, &text);
         let reason = match program {
             _ if program.contains("include") => Declined::Include,
-            _ if program.starts_with("type z = M3.t =") => Declined::Reexport,
             _ => Declined::AliasedLocalType,
         };
         assert_eq!(answer, Err(Stop::Declined(reason)), "{program}");
