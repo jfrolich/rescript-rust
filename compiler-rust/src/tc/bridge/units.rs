@@ -120,9 +120,11 @@ pub(crate) fn check_unit<R>(
         Items::Interface(items) => deprecated_of_sig(unit.arena, items),
     };
     let deprecated = deprecated.unwrap_or_default();
-    let answer = worker
-        .check_unit(unit, &mut units)
-        .map(|mut checked| read(&mut checked, deprecated.as_deref()));
+    let answer = worker.check_unit(unit, &mut units);
+    // A context holds the thread's store of tables while it lives. `read` makes the
+    // context of the tree, which would get an empty store, and open every unit from nothing.
+    units.env = None;
+    let answer = answer.map(|mut checked| read(&mut checked, deprecated.as_deref()));
     let failed = units.failed.take();
     KEPT.set(Some(kept));
     match failed {

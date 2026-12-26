@@ -47,7 +47,6 @@ pub enum Declined {
     /// `module type`. (R6d)
     ModuleType,
     /// `open`. (R5b)
-    Open,
     /// `include`. (R6d)
     Include,
     /// `exception`. (R6e)
@@ -289,3 +288,5 @@ mod r6e_tests;
 mod report_tests;
 #[cfg(test)]
 mod r6e_annotation_tests;
+#[cfg(test)]
+mod structure_tests;

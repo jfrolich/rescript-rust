@@ -505,7 +505,7 @@ impl RuntimeTypes for Types<'_, '_> {
 
     /// `abstractness` (compiler/ml/typeopt.ml): `Checker::expand_head` and
     /// O(1). No type of a unit that is checked is a parameter of a functor or
-    /// locally abstract: a module declines, and a group is no expression's.
+    /// locally abstract: a functor and `(type a) => ..` decline.
     fn abstractness(&mut self, ty: Ty) -> Abstractness {
         let (_, Some(type_index)) = self.head(ty) else {
             return Abstractness::NotAbstract;

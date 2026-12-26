@@ -1307,8 +1307,8 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
         ("let a = (1 :> float)", Declined::Coercion),
         ("let a = (type t, x) => x", Declined::Newtype),
-        ("let a = x => {open M; x}", Declined::Open),
-        ("let a = x => {module N = M; x}", Declined::Module),
+        ("let a = x => {module N = M(M)\nx}", Declined::Module),
+        ("module N = M(M)", Declined::Module),
         ("let a = %ext", Declined::ExtensionItem),
         (
             "let a = x => {let y = @warning(\"-3\") x; y}",

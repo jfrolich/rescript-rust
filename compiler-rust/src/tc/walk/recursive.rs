@@ -8,11 +8,14 @@ use super::super::graph::{ARROW, NONE, Node, Param, TUPLE, Ty};
 use super::super::members::Run;
 use super::super::pattern::{PatKind, REST, constructor};
 use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind, WarningKind};
+use super::super::unit::{Item, Items};
 use super::super::{Declined, Stop};
 use super::typetexp::arrow_params;
 use super::{COPIED, ErrorKind, UNUSED, Walker, rules};
-use crate::parse_arena::{CoreTypeIdx, ExprIdx, PatIdx};
-use crate::parser::ast::{ArgLabel, CoreTypeDesc, ExpressionDesc, RecFlag, ValueBinding};
+use crate::parse_arena::{CoreTypeIdx, ExprIdx, ModExprIdx, ParseArena, PatIdx};
+use crate::parser::ast::{
+    ArgLabel, CoreTypeDesc, ExpressionDesc, ModuleExprDesc, RecFlag, ValueBinding,
+};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 
 const OPTION: u32 = predefined_index("option");
@@ -94,6 +97,24 @@ enum Check {
         into: u32,
         found: u32,
     },
+}
+
+/// Whether the module of a `let module` evaluates something. O(its items).
+fn makes_values(arena: &ParseArena, module: ModExprIdx) -> bool {
+    let ModuleExprDesc::Pmod_structure(items) = &arena.get_mod_expr(module).pmod_desc else {
+        return false;
+    };
+    let items = Items::Implementation(items);
+    (0..items.len()).any(|at| {
+        matches!(
+            items.item(arena, at),
+            Item::Values(..)
+                | Item::Evaluated(..)
+                | Item::Derived(_)
+                | Item::Module(_)
+                | Item::Declined(_)
+        )
+    })
 }
 
 /// What `let rec` keeps for a worker.
@@ -666,6 +687,7 @@ impl<'a> Walker<'a> {
                 }
                 ExpressionDesc::Pexp_let((_, _, below)) => *below,
                 ExpressionDesc::Pexp_sequence(_, below) => *below,
+                ExpressionDesc::Pexp_letmodule(parts) => parts.2,
                 ExpressionDesc::Pexp_apply(apply) => return !self.makes_ref(apply.funct),
                 ExpressionDesc::Pexp_match(_)
                 | ExpressionDesc::Pexp_ifthenelse(_)
@@ -907,6 +929,15 @@ impl<'a> Walker<'a> {
                     context: Context::SAME,
                     into: found,
                 });
+            }
+            ExpressionDesc::Pexp_open(parts) => part(parts.2, Context::SAME),
+            // What a use of `M.x` is needs the use of the whole of `M` (`path`,
+            // compiler/ml/rec_check.ml:368), which nothing keeps yet.
+            ExpressionDesc::Pexp_letmodule(parts) => {
+                if makes_values(arena, parts.1) {
+                    return Err(Stop::Declined(Declined::Module));
+                }
+                part(parts.2, Context::SAME);
             }
             _ => return Err(Stop::Declined(Declined::Expression)),
         }

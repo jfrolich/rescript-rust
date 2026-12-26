@@ -523,7 +523,8 @@ fn annotations_are_linear() {
         let unit = unit_of(&arena, &structure);
         steps::scope(|| {
             let checked = side.worker.check_unit(&unit, &mut side.units);
-            checked.expect("accepted").publish(&unit, None);
+            let published = checked.expect("accepted").publish(&unit, None);
+            drop(published.expect("published"));
         })
     };
     let own = |n: usize| -> String {
@@ -562,8 +563,9 @@ fn annotations_are_linear() {
         ("alone", 40, &own),
         ("a chain", 80, &chain),
         ("a chain the other way", 80, &backwards),
-        // 2 of them the end of the unit: the type marked, and asked.
-        ("without one", 40 + 2, &plain),
+        // 3 of them the end of the unit: the type marked, asked, and asked for a name
+        // in JavaScript; 1 the item.
+        ("without one", 40 + 4, &plain),
     ] {
         let (small, large) = (count(&make(1_000)), count(&make(10_000)));
         println!("{what}: {small} {large}");
@@ -1059,6 +1061,57 @@ fn the_argument_of_an_unboxed_value_is_not_guarded() {
     }
 }
 
+/// What a type of a module of the unit states is asked as one of the unit itself.
+#[test]
+fn a_type_in_a_module_states_its_values() {
+    super::structure_tests::judged(
+        &[
+            (
+                "module M = {@unboxed type t = A(int)}\n@immediate type u = M.t",
+                true,
+            ),
+            (
+                "module M = {@unboxed type t = A(string)}\n@immediate type u = M.t",
+                false,
+            ),
+            (
+                "module M = {type t = | @as(undefined) A(int) | B(int)}\n@notUndefined type u = M.t",
+                false,
+            ),
+            (
+                "module M = {@instanceOf(\"X\") type x}\n@unboxed type t = A(M.x) | B(string)",
+                true,
+            ),
+            ("module M = {@unboxed type t = A(int) | B(float)}", false),
+            (
+                "module M = {type e = A | B}\nmodule N = M\n@unboxed @immediate type t = {x: N.e}",
+                true,
+            ),
+            (
+                "type e = A | B\nmodule M = {@unboxed @immediate type t = {x: e}}\n@unboxed @immediate type u = {y: M.t}",
+                true,
+            ),
+            (
+                "module M = {@unboxed type u<'a> = U('a)}\nopen M\ntype rec t = {next: u<t>}\nlet rec x = U(y) and y = {next: x}",
+                false,
+            ),
+            (
+                "module M = {type r = {@as(\"b\") a: int}}\nlet f = (x: M.r) => x.a",
+                true,
+            ),
+            (
+                "module M = {module I = {@unboxed type t = S(string) | N(int)}}\nlet f = (x: M.I.t) => switch x {| S(_) => 1 | N(_) => 2}",
+                true,
+            ),
+            (
+                "let f = () => {module M = {@unboxed @immediate type t = A(int)}\n let g = (x: M.t) => switch x {| A(y) => y}\n g(M.A(1))}",
+                true,
+            ),
+        ],
+        "",
+    );
+}
+
 /// Up to four types, most of them a variant with `@as`, `@tag` or `@unboxed`, or
 /// a record of one field; some around one of the others.
 fn represented_unit(seed: u64) -> String {
@@ -1205,7 +1258,8 @@ fn representations_are_linear() {
         let unit = unit_of(&arena, &structure);
         steps::scope(|| {
             let checked = side.worker.check_unit(&unit, &mut side.units);
-            checked.expect("accepted").publish(&unit, None);
+            let published = checked.expect("accepted").publish(&unit, None);
+            drop(published.expect("published"));
         })
     };
     let cases = |n: usize| -> String {
@@ -1235,9 +1289,9 @@ fn representations_are_linear() {
     for (what, most, make) in [
         ("cases", 40, &cases as &dyn Fn(usize) -> String),
         ("classes", 80, &classes),
-        // 8 of them the end of the unit: two types and two constructors, each
-        // marked and asked.
-        ("untagged around untagged", 113 + 8, &untagged),
+        // 12 of them the end of the unit: two types and two constructors, each
+        // marked, asked, and asked for a name in JavaScript; 1 the item.
+        ("untagged around untagged", 113 + 13, &untagged),
         ("unboxed around unboxed", 3_000, &around),
     ] {
         let (small, large) = (count(&make(1_000)), count(&make(10_000)));
