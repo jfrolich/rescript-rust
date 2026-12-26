@@ -5131,6 +5131,8 @@ fn format_variance((co, cn, inj): (bool, bool, bool)) -> String {
     output
 }
 
+/// `Bad_variance` (typedecl.ml:2307-2342): one filled box, whose lines break
+/// only where the next words do not fit.
 fn format_bad_variance_report(
     arena: &ParseArena,
     source: &str,
@@ -5140,31 +5142,42 @@ fn format_bad_variance_report(
     actual: (bool, bool, bool),
     expected: (bool, bool, bool),
 ) -> String {
-    let message = match param_index {
-        -1 => format!(
-            "In this definition, a type variable has a variance that\nis not reflected by its occurrence in type parameters.\nIt was expected to be {}, but it is {}.",
-            format_variance(expected),
-            format_variance(actual),
+    let (first, second, subject) = match param_index {
+        -1 => (
+            "In this definition, a type variable has a variance that",
+            "is not reflected by its occurrence in type parameters.",
+            Some("It".to_string()),
         ),
-        -2 => "In this definition, a type variable cannot be deduced\nfrom the type parameters."
-            .to_string(),
-        -3 => format!(
-            "In this definition, a type variable has a variance that\ncannot be deduced from the type parameters.\nIt was expected to be {}, but it is {}.",
-            format_variance(expected),
-            format_variance(actual),
+        -2 => (
+            "In this definition, a type variable cannot be deduced",
+            "from the type parameters.",
+            None,
         ),
-        _ => {
-            let param_index = param_index as usize;
-            format!(
-                "In this definition, expected parameter variances are not satisfied.\nThe {}{} type parameter was expected to be {},\nbut it is {}.",
-                param_index,
-                variance_suffix(param_index),
-                format_variance(expected),
-                format_variance(actual),
-            )
-        }
+        -3 => (
+            "In this definition, a type variable has a variance that",
+            "cannot be deduced from the type parameters.",
+            Some("It".to_string()),
+        ),
+        n => (
+            "In this definition, expected parameter",
+            "variances are not satisfied.",
+            Some(format!("The {n}{} type parameter", variance_suffix(n as usize))),
+        ),
     };
-    format_compiler_error_report(arena, source, filename, loc, &message)
+    let message = type_clash::render_error_message(|ppf| {
+        ppf.open_box(crate::parser::formatter::BoxKind::Box, 0);
+        ppf.str(first);
+        ppf.space();
+        ppf.str(second);
+        if let Some(subject) = subject {
+            ppf.space();
+            ppf.str(&format!("{subject} was expected to be {},", format_variance(expected)));
+            ppf.space();
+            ppf.str(&format!("but it is {}.", format_variance(actual)));
+        }
+        ppf.close_box();
+    });
+    format_compiler_error_report_formatted(arena, source, filename, loc, &message)
 }
 
 fn format_compiler_warning_report(
@@ -10153,11 +10166,20 @@ fn compile_with_lower_check(
     jsx_preserve: bool,
     unit: &str,
 ) -> Result<DepsProgram> {
-    if !options.backend.checks_lowering() {
-        return Ok(compiler.compile_deps_program_in_arena(arena, root, possible));
+    let program = if options.backend.checks_lowering() {
+        let (program, check) = compiler.compile_deps_program_with_lower_check::<true>(arena, root, possible);
+        crate::bir::shadow::check_lower(check.expect("opt-in capture"), unit, jsx_preserve)?;
+        program
+    } else {
+        compiler.compile_deps_program_in_arena(arena, root, possible)
+    };
+    // A pass that drops a declaration and keeps a use of it gives output that
+    // loads and then throws.
+    if cfg!(debug_assertions) || options.backend.checks_lowering() {
+        if let Some(name) = crate::js_ir::scope::undeclared(&program.program) {
+            anyhow::bail!("{unit}: the generated JavaScript uses {name}, which it does not declare");
+        }
     }
-    let (program, check) = compiler.compile_deps_program_with_lower_check::<true>(arena, root, possible);
-    crate::bir::shadow::check_lower(check.expect("opt-in capture"), unit, jsx_preserve)?;
     Ok(program)
 }
 
@@ -13754,6 +13776,25 @@ let f = (x: {head}<int>) => switch x {{ | Mine => 1 | _ => 2 }} }}"
             assert!(message.starts_with(text), "{group}: {message}");
             assert!(start.elapsed().as_secs() < 60, "{group}: {:?}", start.elapsed());
         }
+    }
+
+    /// The variant that `M.c` constrains its parameter to is named
+    /// `M.c<itself>`, and OCaml prints the missing argument without its loops
+    /// marked (typecore.ml:897-907): its compiler does not end, so the text is
+    /// our own.
+    #[test]
+    fn a_missing_argument_that_contains_itself_prints_its_loop() {
+        assert_eq!(
+            refusal(
+                "module M = {type c<'a> = 'a constraint 'a = [#a]}\n\
+                 external x: M.c<[#a]> => M.c<[#a]> = \"x\"\n\
+                 let y: M.c<[#a]> = x\n"
+            ),
+            (
+                "3:20".to_string(),
+                "This call is missing an argument of type M.c<(M.c<'a> as 'a)>".to_string()
+            )
+        );
     }
 
     /// The same with a cycle longer than any fixed number of heads.

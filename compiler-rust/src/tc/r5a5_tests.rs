@@ -286,8 +286,6 @@ fn what_is_not_built_declines_under_its_name() {
     use Declined::*;
     let mut side = NewSide::new();
     for (body, reason) in [
-        ("A | B: t", GadtConstructor),
-        ("A | B(int): t", GadtConstructor),
         ("A | @as(\"b\") B", VariantRuntime),
         ("A | @as(1) B(int)", VariantRuntime),
         ("A | @tag(\"b\") B(int)", VariantRuntime),
@@ -487,7 +485,15 @@ fn new_constructors(side: &mut NewSide) -> Vec<Vec<Constructor>> {
         let row = side.decls.row_of(index);
         let members = row.members as usize..(row.members + row.member_len) as usize;
         if row.kind != VARIANT {
-            assert_eq!(row, super::decl::NO_DECL);
+            // The constructors of `exn` are the exceptions, in no order of a declaration.
+            let none = match PREDEFINED[index as usize].name {
+                "exn" => super::decl::DeclRow {
+                    kind: super::decl::OPEN,
+                    ..super::decl::NO_DECL
+                },
+                _ => super::decl::NO_DECL,
+            };
+            assert_eq!(row, none);
             out.push(Vec::new());
             continue;
         }
@@ -509,13 +515,18 @@ fn new_constructors(side: &mut NewSide) -> Vec<Vec<Constructor>> {
             let params = &side.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
             let args = copies.iter().map(|&ty| {
                 if let Some(at) = params.iter().position(|&param| param == ty) {
-                    Param(at as u8)
-                } else if ty == result {
-                    Itself
-                } else {
-                    assert_eq!(side.c.g.nodes[ty.0 as usize].tag(), VAR);
-                    Existential
+                    return Param(at as u8);
                 }
+                let node = side.c.g.nodes[ty.0 as usize];
+                if node.tag() == VAR {
+                    return Existential;
+                }
+                // Its own type, by another node than the result's.
+                assert_ne!(ty, result);
+                assert_eq!((node.tag(), node.a), (CONSTR, index));
+                let own = &side.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
+                assert_eq!(own, params);
+                Itself
             });
             (
                 side.scopes.names.text(member.name).to_string(),

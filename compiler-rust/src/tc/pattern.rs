@@ -18,7 +18,8 @@ use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
 use super::{Declined, Stop};
 use crate::parse_arena::{CoreTypeIdx, ParseArena, PatIdx};
 use crate::parser::ast::{
-    ClosedFlag, Constant, CoreTypeDesc, PatternDesc, PatternRecordField, StringConst, StringLoc,
+    ClosedFlag, Constant, CoreTypeDesc, DictPatternEntry, PatternDesc, PatternRecordField,
+    StringConst, StringLoc,
 };
 use crate::types::decl::parse_ocaml_int_constant;
 
@@ -433,7 +434,7 @@ impl<'a> Walker<'a> {
                 self.w.pats.frames.push(frame);
                 let level = self.annot.c.g.level;
                 let element = self
-                    .element_type(expected, level)
+                    .element_type(ARRAY, expected, level)
                     .map_err(|_clash| self.pattern_clash(loc))?;
                 for _ in parts {
                     self.w.values.push(element.0);
@@ -467,9 +468,15 @@ impl<'a> Walker<'a> {
                 let (pat, _) = self.spread_pattern(lid, expected)?;
                 return Ok(self.written(node, pat, expected, NONE));
             }
-            PatternDesc::Ppat_dict(_) => Declined::Dict,
+            PatternDesc::Ppat_dict(entries) => {
+                self.w.pats.frames.push(frame);
+                return self.enter_dict_pattern(entries, loc);
+            }
             PatternDesc::Ppat_unpack(_) => Declined::Pack,
-            PatternDesc::Ppat_exception(_) => Declined::Try,
+            // One at the top of a case of a `switch` is taken off there.
+            PatternDesc::Ppat_exception(_) => {
+                return Err(self.refuse(ErrorKind::ExceptionPatternBelowToplevel, loc, NONE));
+            }
             PatternDesc::Ppat_extension(_) => Declined::ExtensionItem,
         };
         Err(Stop::Declined(reason))
@@ -510,6 +517,7 @@ impl<'a> Walker<'a> {
                 Ok(self.typed(frame.node, PatKind::Or, NONE, first, 2, frame.expected))
             }
             PatternDesc::Ppat_record(..) => self.resume_record_pattern(at, part),
+            PatternDesc::Ppat_dict(entries) => self.resume_dict_pattern(at, entries, part),
             PatternDesc::Ppat_constraint(parts) => Ok(self.resume_annotated(frame, parts.0, part)),
             _ => {
                 let named = matches!(
@@ -708,8 +716,12 @@ impl<'a> Walker<'a> {
         let mut first = self.children(slots);
         let mut len = count;
         let mut member = NONE;
+        let mut flags = 0;
         if matches!(kind, PatKind::Construct | PatKind::Variant) {
             member = self.w.values[base];
+            if kind == PatKind::Construct && self.decls.is_extension(member) {
+                flags = EXTENSION;
+            }
             let tuple = self.w.values[base + 1];
             if tuple != NONE {
                 // `C(a, b)` where the one argument is a tuple (1321), and
@@ -736,7 +748,7 @@ impl<'a> Walker<'a> {
             let pat = self.tagged_row(member, part, frame.expected, loc);
             return Ok(self.written(frame.node, pat, frame.expected, NONE));
         }
-        let pat = self.row(kind, 0, member, first, len, frame.expected, loc);
+        let pat = self.row(kind, flags, member, first, len, frame.expected, loc);
         Ok(self.written(frame.node, pat, frame.expected, member))
     }
 
@@ -920,13 +932,14 @@ impl<'a> Walker<'a> {
         c.unify(tuple, expected)
     }
 
-    /// `Ppat_array` (1773-1777): the type of the elements, taken from
-    /// `expected` when that is an array, as in [`Walker::tuple_types`].
-    pub fn element_type(&mut self, expected: Ty, level: u32) -> Result<Ty, Clash> {
+    /// `Ppat_array` (1773-1777), and the same for the other types of one argument:
+    /// the type of the elements of a `container` (`array`, `list` or `dict`), taken
+    /// from `expected` when that is one, as in [`Walker::tuple_types`].
+    pub fn element_type(&mut self, container: u32, expected: Ty, level: u32) -> Result<Ty, Clash> {
         let c = &mut *self.annot.c;
         let head = c.expand_head(expected, ExpandMode::Safe)?;
         let node = c.g.nodes[head.0 as usize];
-        if node.tag() == CONSTR && node.a == ARRAY {
+        if node.tag() == CONSTR && node.a == container {
             if level != GENERIC {
                 c.lower(expected, level)?;
                 c.lower(head, level)?;
@@ -935,22 +948,26 @@ impl<'a> Walker<'a> {
         }
         let element = variable(&mut c.g);
         c.g.nodes[element.0 as usize].level = level;
-        let array = constructor(&mut c.g, ARRAY, &[element]);
-        c.g.nodes[array.0 as usize].level = level;
-        c.unify(array, expected)?;
+        let whole = constructor(&mut c.g, container, &[element]);
+        c.g.nodes[whole.0 as usize].level = level;
+        c.unify(whole, expected)?;
         Ok(element)
     }
 
     /// `Ppat_construct` (1606-1611): the types of the member's arguments pushed on
     /// `WalkState::values`, its result unified with `expected`. One instance of
     /// the member and one unification; O(1) for a constant constructor whose type
-    /// is written there. Answers the type, the member's own when `expected` is
+    /// is written there and which states no result. Answers the type, the member's own when `expected` is
     /// `Ty(NONE)`.
     pub fn construct_types(&mut self, member: u32, expected: Ty) -> Result<Ty, Clash> {
         let row = self.decls.members[member as usize];
         let count = (row.flags >> MEMBER_ARGS_SHIFT) as usize;
         let own = self.annot.c.g.nodes[row.result.0 as usize].a;
-        if count == 0 && expected.0 != NONE && self.is_constructor(own, expected) {
+        if count == 0
+            && row.flags & MEMBER_RESULT == 0
+            && expected.0 != NONE
+            && self.is_constructor(own, expected)
+        {
             return Ok(expected);
         }
         let mut copies = std::mem::take(&mut self.decls.uses.copies);
@@ -1029,7 +1046,7 @@ impl<'a> Walker<'a> {
         let member = self.constructor(lid, expected, PATTERN, loc)?;
         let flags = self.decls.members[member as usize].flags;
         if flags & MEMBER_RESULT != 0 {
-            return Err(Stop::Declined(Declined::GadtConstructor));
+            return Err(Stop::Declined(Declined::GadtMatch));
         }
         let arity = (flags >> MEMBER_ARGS_SHIFT) as usize;
         let written = arena.pat_list(arguments.txt);
@@ -1232,7 +1249,7 @@ impl<'a> Walker<'a> {
             .c
             .unify(record, frame.expected)
             .map_err(|_clash| self.pattern_clash(loc))?;
-        let first = self.fields(base + RECORD_FIELDS, state);
+        let first = self.fields(base + RECORD_FIELDS, state, 2);
         self.leave_pattern();
         let pat = self.row(PatKind::Record, 0, NONE, first, state, frame.expected, loc);
         Ok(self.written(frame.node, pat, frame.expected, NONE))
@@ -1266,8 +1283,8 @@ impl<'a> Walker<'a> {
     }
 
     /// The slots of `count` fields become a run of [`Pats::lists`], as in
-    /// [`Walker::children`]. O(fields), no step.
-    fn fields(&mut self, slots: usize, count: usize) -> u32 {
+    /// [`Walker::children`]; `words` each. O(fields), no step.
+    fn fields(&mut self, slots: usize, count: usize, words: usize) -> u32 {
         if count == 0 {
             return NONE;
         }
@@ -1276,7 +1293,7 @@ impl<'a> Walker<'a> {
             lists.push(count as u32);
         }
         let first = lists.len() as u32;
-        lists.extend_from_slice(&self.w.values[slots..slots + 2 * count]);
+        lists.extend_from_slice(&self.w.values[slots..slots + words * count]);
         first
     }
 
@@ -1302,16 +1319,127 @@ impl<'a> Walker<'a> {
         let member = word & !FIELD_OPTIONAL;
         let optional = self.decls.members[member as usize].flags & MEMBER_OPTIONAL != 0;
         self.w.values[slot + 1] = if optional && word & FIELD_OPTIONAL == 0 {
-            let first = self.w.pats.lists.len() as u32;
-            self.w.pats.lists.push(part);
             let loc = self.w.pats.locs[part as usize];
-            let some = self.some_member();
-            self.row(PatKind::Construct, IMPLICIT_OPTION, some, first, 1, ty, loc)
+            self.implicit_some(part, ty, loc)
         } else {
             part
         };
         self.w.pats.frames[at].state += 1;
         self.next_field(fields, pattern.ppat_loc.0)
+    }
+
+    /// `wrap_some` (1337-1341): the `Some` around the typed pattern `part`, a row
+    /// at `loc` of the type `ty`. O(1).
+    pub fn implicit_some(&mut self, part: u32, ty: Ty, loc: u32) -> u32 {
+        let first = self.w.pats.lists.len() as u32;
+        self.w.pats.lists.push(part);
+        let some = self.some_member();
+        self.row(PatKind::Construct, IMPLICIT_OPTION, some, first, 1, ty, loc)
+    }
+
+    // ----- Dicts -----
+
+    /// `Ppat_dict` (1666-1701) up to its first entry. All keys are looked at
+    /// first. Slots: the type of the values; `option` of it; three an entry, as in
+    /// [`PatKind::Dict`]. (R5b-6)
+    ///
+    /// What the entries are matched with does not depend on the expected type:
+    /// that is unified last. O(entries) and 2 nodes, no step. That last
+    /// unification looks for the variable in all that is below, as `occur` does in
+    /// OCaml (ctype.ml:2218, 2240): patterns n deep cost O(n^2).
+    fn enter_dict_pattern(
+        &mut self,
+        entries: &'a [DictPatternEntry],
+        loc: u32,
+    ) -> Result<PatFlow, Stop> {
+        if entries.len() > 1 {
+            self.no_key_twice(entries)?;
+        }
+        let g = &mut self.annot.c.g;
+        let value = variable(g);
+        let option = constructor(g, OPTION, &[value]);
+        self.w.values.extend_from_slice(&[value.0, option.0]);
+        for entry in entries {
+            let optional = u32::from(entry.pdp_optional);
+            self.w
+                .values
+                .extend_from_slice(&[entry.pdp_key.txt.raw(), optional, NONE]);
+        }
+        self.next_entry(entries, loc)
+    }
+
+    /// The second of two equal keys is `Dict_key_multiply_defined` (1670-1676): of
+    /// several the one written first. The keys are compared as they are written.
+    /// A sort of the entries' keys, no step.
+    fn no_key_twice(&mut self, entries: &[DictPatternEntry]) -> Result<(), Stop> {
+        let mut order = std::mem::take(&mut self.decls.uses.order);
+        order.clear();
+        for (at, entry) in entries.iter().enumerate() {
+            let name = self.name(entry.pdp_key.txt);
+            order.push([name.0, at as u32]);
+        }
+        order.sort_unstable();
+        let again = order.windows(2).filter(|pair| pair[0][0] == pair[1][0]);
+        let again = again.map(|pair| pair[1]).min_by_key(|&[_, at]| at);
+        self.decls.uses.order = order;
+        match again {
+            None => Ok(()),
+            Some([name, at]) => {
+                let loc = entries[at as usize].pdp_key.loc.0;
+                Err(self.refuse(ErrorKind::DictKeyMultiplyDefined, loc, name))
+            }
+        }
+    }
+
+    /// The entry of the innermost frame's state, or the dict's row (1681-1701).
+    /// O(1); the last time O(entries), no step, and one unification.
+    fn next_entry(&mut self, entries: &'a [DictPatternEntry], loc: u32) -> Result<PatFlow, Stop> {
+        let frame = *self.w.pats.frames.last().expect("a frame is open");
+        let (base, state) = (frame.base as usize, frame.state as usize);
+        if let Some(entry) = entries.get(state) {
+            // Without `?` the pattern stands in a `Some`: `option<'v>` with an
+            // instance of its result leaves the pattern `'v`.
+            let ty = self.w.values[base + usize::from(entry.pdp_optional)];
+            return Ok(PatFlow::Child(entry.pdp_pattern, Ty(ty)));
+        }
+        let value = Ty(self.w.values[base]);
+        let dict = constructor(&mut self.annot.c.g, DICT, &[value]);
+        self.annot
+            .c
+            .unify(dict, frame.expected)
+            .map_err(|_clash| self.pattern_clash(loc))?;
+        let first = self.fields(base + DICT_ENTRIES, state, 3);
+        self.leave_pattern();
+        Ok(self.typed(
+            frame.node,
+            PatKind::Dict,
+            NONE,
+            first,
+            state,
+            frame.expected,
+        ))
+    }
+
+    /// The pattern of an entry is typed.
+    fn resume_dict_pattern(
+        &mut self,
+        at: usize,
+        entries: &'a [DictPatternEntry],
+        part: u32,
+    ) -> Result<PatFlow, Stop> {
+        let frame = self.w.pats.frames[at];
+        let base = frame.base as usize;
+        let slot = base + DICT_ENTRIES + 3 * frame.state as usize;
+        self.w.values[slot + 2] = if self.w.values[slot + 1] == 0 {
+            let loc = self.w.pats.locs[part as usize];
+            let option = Ty(self.w.values[base + 1]);
+            self.implicit_some(part, option, loc)
+        } else {
+            part
+        };
+        self.w.pats.frames[at].state += 1;
+        let loc = self.annot.arena.get_pat(frame.node).ppat_loc.0;
+        self.next_entry(entries, loc)
     }
 
     /// The member of the predefined `Some`. O(1).
@@ -1859,6 +1987,8 @@ pub fn constructor(g: &mut Graph, type_index: u32, arguments: &[Ty]) -> Ty {
 const CONSTRUCT_PARTS: usize = 2;
 /// The slots of a record's frame before its fields.
 const RECORD_FIELDS: usize = 2;
+/// The slots of a dict's frame before its entries.
+const DICT_ENTRIES: usize = 2;
 /// The bit of `WalkState::named`: the name is bound in the left part of an
 /// or-pattern whose right part is being typed, or whose variables were taken
 /// off. `pattern_group` is even.
