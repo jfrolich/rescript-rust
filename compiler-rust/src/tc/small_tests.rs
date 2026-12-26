@@ -1857,6 +1857,7 @@ fn a_case_typed_again_warns_again() {
             decls,
             w,
             unit: Items::Implementation(&structure),
+            item: crate::tc::unit::Item::Nothing,
         };
         let expected = walker.w.pats.rows[case.pat as usize].ty;
         let expected = walker.instance_of(expected);
