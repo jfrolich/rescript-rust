@@ -1096,7 +1096,7 @@ impl LambdaCompiler {
             Some(kind) => {
                 self.compile_declared_if_block(kind, result, cond, then_block, else_block)
             }
-            None => self.compile_test_assignment_block(result, cond, then_block, else_block),
+            None => self.compile_test_assignment_block(cond, then_block, else_block),
         }
     }
 

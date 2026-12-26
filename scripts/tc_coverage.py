@@ -59,6 +59,7 @@ REASONS = [
     "Expression",
     "RecordRest",
     "RepeatedField",
+    "SharedNode",
     "Jsx",
     "Coercion",
     "Newtype",

@@ -2784,7 +2784,7 @@ fn assignment_merge_applies_js_not_swap_before_conditional_like_ocaml() {
         &mut compiler.j,
     )];
 
-    let block = compiler.compile_test_assignment_block(&result, cond, then_block, else_block);
+    let block = compiler.compile_test_assignment_block(cond, then_block, else_block);
 
     expect_dump!(
         dump::block(&compiler.j, &block),
