@@ -272,6 +272,16 @@ impl Shape {
             .extend_from_slice(&tables.c.types.occurs[first..first + self.arity]);
     }
 
+    /// What `Mtype.strengthen_sig` makes of a type of a module that is a private
+    /// abbreviation: a public one of the type itself (compiler/ml/mtype.ml:54-69). One
+    /// without a manifest is compared with itself in [`Declarations::manifests`]. O(1).
+    fn strengthen(&mut self, c: &mut Checker) {
+        if self.kind == ABSTRACT && self.private() && self.manifest.0 != NONE {
+            self.flags &= !PRIVATE;
+            self.manifest = own_type(&mut c.g, self.own, self.params());
+        }
+    }
+
     /// The declaration `declaration` of another unit. 1 step a member and one name
     /// interned, its attributes, and the translation of its types.
     fn translate(
@@ -545,7 +555,8 @@ impl Declarations {
     /// Whether type `have` of the unit is what declaration `declaration` of another
     /// unit asks for; `differences` says why not. OCaml's order: each test only when
     /// those before it hold, the members with all their differences. The constructors
-    /// of `have` are marked once both are variants (616-630).
+    /// of `have` are marked once both are variants (616-630). `in_module`: `have` is
+    /// declared in a module ([`Shape::strengthen`]).
     ///
     /// Cost: [`Shape::read`] and [`Shape::translate`], one `Checker::equal` for the fields together and one a
     /// constructor, each with the parameters. When the fields differ in a type, one
@@ -554,12 +565,16 @@ impl Declarations {
         &mut self,
         tables: &mut Tables<'_>,
         have: u32,
+        in_module: bool,
         origin: Origin,
         declaration: u32,
     ) -> Result<bool, Stop> {
         self.reset();
         let segment = tables.scopes.units[origin.unit as usize].segment.clone();
         self.have.read(tables, have);
+        if in_module {
+            self.have.strengthen(tables.c);
+        }
         self.want
             .translate(tables, &mut self.roots, origin, &segment, declaration)?;
         self.compare(tables, NONE, false)

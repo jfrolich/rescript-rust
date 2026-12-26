@@ -646,9 +646,13 @@ impl Includes {
             let details = segment.signature.type_details[row.declaration as usize];
             deprecated(tables.scopes, binder, segment, details.attributes);
             let own = tables.scopes.binders.payload[at];
-            let same = self
-                .declarations
-                .include(tables, own, origin, row.declaration)?;
+            let same = self.declarations.include(
+                tables,
+                own,
+                self.open.len() > 1,
+                origin,
+                row.declaration,
+            )?;
             if !same {
                 return Err(self.refuse(Mismatch::Type { have: binder, item }));
             }

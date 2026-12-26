@@ -770,6 +770,103 @@ fn modules_of_one_module_type_are_not_one() {
     }
 }
 
+/// The types of a module are strengthened before they are compared: a private abbreviation
+/// is a public one of itself (`strengthen_sig`, compiler/ml/mtype.ml:54-69).
+#[test]
+fn a_private_type_of_a_module_is_itself() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "module M: {type t = private int}\nmodule N: {type t = M.t}",
+            "module M = {type t = private int}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module M: {type t = private int}",
+            "module M = {type t = private int}",
+            Accepted,
+        ),
+        (
+            "module M: {type t = int}",
+            "module M = {type t = private int}",
+            Refused,
+        ),
+        ("type t = int", "type t = private int", Refused),
+        (
+            "module M: {type t = private int\nmodule N: {type u}}\nmodule K: {module N: {type u = M.N.u}}",
+            "module M = {type t = private int\nmodule N = {type u = private int}}\nmodule K = M",
+            Accepted,
+        ),
+        (
+            "module M: {type t = private [> #a]}\nmodule N: {type t = M.t}",
+            "module M = {type t = private [> #a]}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {type t = private [> #a]}",
+            "module M = {type t = private [> #a]}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {type t = private [> #a]}",
+            "module M = {type t = private [> #a | #b]}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {type t = private [> #a | #b]}",
+            "module M = {type t = private [> #a]}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "module M: {type t = private A}\nmodule N: {type t = M.t}",
+            "module M = {type t = private A}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {type t = A}",
+            "module M = {type t = private A}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "module M: {type t<'a> = private array<'a>}\nmodule N: {type t<'a> = M.t<'a>}",
+            "module M = {type t<'a> = private array<'a>}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module M: {type t<+'a> = private int}\nmodule N: {type t<+'a>}",
+            "module M = {type t<+'a> = private int}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module M: {type t = private int\ntype u = private t}\nmodule N: {type u = private int}",
+            "module M = {type t = private int\ntype u = private t}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module M: {type t = private {..\"a\": int}}\nmodule N: {type t = M.t}",
+            "module M = {type t = private {..\"a\": int}}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {@immediate type t}",
+            "module M = {type t = private int}\nmodule N = M",
+            Accepted,
+        ),
+    ] {
+        let answer = match expected {
+            Accepted => Ok(()),
+            Refused | NoInterface => Err(Stop::Error),
+        };
+        let found = verdict(interface, implementation);
+        if found != (expected, Some(Ok(answer))) {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {found:?}, not {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `@warning` changes the warnings inside of a module, on it and on its type.
 #[test]
 fn a_module_of_an_interface_that_changes_warnings_declines() {
