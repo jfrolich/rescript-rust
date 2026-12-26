@@ -9647,16 +9647,6 @@ fn unify_types(
             unify(ctx, state, t1, link2)
         }
 
-        // Tpoly with empty vars: unwrap and retry
-        (TypeDesc::Tpoly { body, vars }, _) if vars.is_empty() => {
-            let body = *body;
-            unify(ctx, state, body, t2)
-        }
-        (_, TypeDesc::Tpoly { body, vars }) if vars.is_empty() => {
-            let body = *body;
-            unify(ctx, state, t1, body)
-        }
-
         // Types don't match — try fully expanding type aliases as last resort
         _ => {
             let is_constr1 = matches!(&*desc1, TypeDesc::Tconstr { .. });
