@@ -208,14 +208,15 @@ fn parsed(name: &str, text: &str) -> (ParseArena, Vec<StructureItem>) {
     (arena, structure)
 }
 
-/// Today's checker: a type context, the environments and `type_structure`,
-/// as the driver does for a unit.
+/// Today's checker: a type context, the environments, `type_structure` and the checks it
+/// delays, of unused cases and values, as the driver does for a unit.
 fn old(dep: &Dep, arena: &ParseArena, structure: &[StructureItem]) -> bool {
     let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
     let mut check = TypeCheckContext::new(&ctx, arena);
     check.set_persistent_env(PersistentEnv::from_registry(&dep.registry));
     let env = initial_env(&ctx);
     type_structure(&mut check, &env, arena, structure).is_ok()
+        && check.flush_value_usage_checks().is_ok()
 }
 
 fn new(
