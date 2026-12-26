@@ -9,6 +9,7 @@
 //! no recursion: a node is entered once and left once, children in source
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
+use super::super::outside::Declines;
 use super::super::expand::PLAIN_PARAMS;
 use super::super::decl_constraints::same_head;
 use super::super::foreign::{self, DeclaredParams, ForeignTypes, Named, Pattern};
@@ -19,7 +20,7 @@ use super::super::scope::{
     BinderKind, Found, Key, Namespace, ResolvedKind, Scopes, UnitSource,
 };
 use super::super::segment::{EXTENDED, ExtraDescriptor};
-use super::super::unify::Checker;
+use super::super::unify::{Checker, Clash};
 use super::super::unit::changes_warnings_any;
 use super::rowtype::RowState;
 use super::super::{Declined, Stop};
@@ -420,6 +421,26 @@ pub struct Annot<'a> {
     pub st: &'a mut AnnotState,
     /// Where a unit this worker has not read comes from. (R5a-2b)
     pub units: &'a mut dyn UnitSource,
+}
+
+/// The relations of the kernel, which ask the unit what the kernel does not know: one
+/// place that says what answers in an annotation. (CHECKER_REWRITE 10.28, decision 299)
+impl Annot<'_> {
+    /// [`Checker::unify`].
+    #[inline]
+    pub fn unify(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
+        self.c.unify(&mut Declines, left, right)
+    }
+
+    /// [`Checker::unify_var`].
+    pub fn unify_var(&mut self, var: Ty, ty: Ty) -> Result<(), Clash> {
+        self.c.unify_var(&mut Declines, var, ty)
+    }
+
+    /// [`Checker::equal`].
+    pub fn equal(&mut self, rename: bool, left: &[Ty], right: &[Ty]) -> bool {
+        self.c.equal(&mut Declines, rename, left, right)
+    }
 }
 
 impl Annot<'_> {
@@ -938,7 +959,7 @@ impl Annot<'_> {
             #[cfg(test)]
             super::super::steps::tick();
             let declared = self.declared(used.name);
-            if self.c.unify(used.ty, declared).is_err() {
+            if self.unify(used.ty, declared).is_err() {
                 return Err(self.st.fail(ErrorKind::TypeMismatch, used.loc));
             }
         }
@@ -1609,7 +1630,7 @@ impl Annot<'_> {
                 let var = self.st.values[base];
                 let ty = self.st.values[self.st.values.len() - 1];
                 // 403, 413: a clash is `Alias_type_mismatch`.
-                if self.c.unify_var(var, ty).is_err() {
+                if self.unify_var(var, ty).is_err() {
                     let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
                     return Err(self.st.fail(ErrorKind::AliasTypeMismatch, loc));
                 }
@@ -1756,7 +1777,7 @@ impl Annot<'_> {
             // 709-717: `unify env v ty` under a snapshot.
             let var = self.var_at(NONE, global);
             let token = self.c.g.speculate();
-            if self.c.unify(var, used.ty).is_err() {
+            if self.unify(var, used.ty).is_err() {
                 self.c.restore(token);
                 return Err(Stop::Declined(Declined::PolyType));
             }
@@ -1792,7 +1813,7 @@ impl Annot<'_> {
             super::super::steps::tick();
             let param = self.st.values[mark + at];
             let arg = self.st.values[args as usize + at];
-            self.c.unify_var(param, arg).map_err(|_clash| Stop::Error)?;
+            self.unify_var(param, arg).map_err(|_clash| Stop::Error)?;
         }
         Ok(())
     }

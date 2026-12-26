@@ -17312,6 +17312,12 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - *A decline in a relation* is a word of the checker, outside of what a `reset` of a relation clears, the first `Declined`, written by the implementer; the relation then ends as a clash. No undo log has it, so `restore` leaves it. `Worker::walk` reads it at its end, before the answer, `Ok` or any `Stop`, and publication at its own end.
       So nobody who catches a clash has to know of it: whatever he concludes is dropped with the unit, warnings too.
 
+      *As built* (`tc/outside.rs`): the argument comes first, `outside`. `Outside::packages` is asked once before the questions about a pair of packages; a refusal is the clash, so those have no answer for "not built". `Declines` refuses everything
+      and sets `Checker::declined`; it is what an expansion asks, and until R6d and slice 3b also what the walk asks. The walk asks in one place, `Walker::unify`, an annotation and `decl.rs` in one, `Annot::unify` (with `unify_var` and `equal`), an inclusion in `Tables::equal`;
+      the others name `Declines` themselves: `close_stubs`, `Publisher::variant`, `Includes::compare`, a coercion, and the tag shortcuts of a pattern. An `Annot` has no `Decls`: who fills in packages for annotations has to give it those of the module types.
+      Until a package can be written, the two tests above are one each: an expansion with two packages in the kernel (`an_expansion_with_two_packages_declines_the_unit`), and the word before a walk or a publication (`a_question_without_an_answer_declines_the_unit`).
+
+
       | Who catches a clash | What he does with it | With a decline |
       |---|---|---|
       | `unify_exp`, `unify_pat`, `pattern.rs` (but the next row), `recursive.rs`, `typetexp.rs` `force`, `close_stubs`, `translate`, `rowtype.rs` | the error of the unit | the word is read before the error |
@@ -17546,7 +17552,7 @@ and a cheap `instance_level`.
     generation, cleared in O(1) by a new generation where `reset_type_variables` stands: a declaration and each item of a structure (typecore.ml:5173, 5185; typedecl.ml:316, 420, 1802, 1899, 2013). An attempt that is undone gives no name back, so
     the attempts of the exhaustiveness check count: `possible` must make as many as OCaml. The text of a later message in the same item shows it. The constructor of an existential is one word in its row, for the hint of printtyp.ml:1324.
 363. **`LocalDecls` for real.** `fresh_abstract` pushes a row of `Decls`. `compare` reads both member runs in declaration order (`mcomp_type_decl`, ctype.ml:2011-2078); members of another unit are translated at that moment. Both are passed as
-    arguments of the pattern unification: the boxed `Checker::locals` that is taken out and put back goes. O(members) a pair, and a pair once (`compatible`).
+    arguments of the pattern unification: the boxed `Checker::locals` that is taken out and put back is gone (`tc/outside.rs`, 299). O(members) a pair, and a pair once (`compatible`).
 364. **Rows.** Equations with row types, `mcomp` of rows and objects, rows that `reify` fixes and rows in instance sets run on programs for the first time. The hand-made graphs of 8.12 and 8.13 stay; programs come from
     `gadt_case_closes_row`, `pattern_equation_private_row` and `gadt_instance_row_accepted`. `pressure_variants` is asked at the base (4857), not in an arm. This brings the program 10.22 asks for, two variants over one row variable read by a `duplicate_type`.
 365. **`let` and parameters.** A `let` of one binding, not recursive and without annotation, whose pattern contains a GADT is a match with one case (2675-2699): `Cases::Let`, which records use already, with function-style messages and the attributes of the binding on the pattern.

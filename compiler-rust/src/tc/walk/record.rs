@@ -489,7 +489,7 @@ impl<'a> Walker<'a> {
             let ty = Ty(self.w.values[base + FIELD]);
             // A clash is reported as the first attempt's error, which has the
             // place and the kind of this one.
-            if self.annot.c.unify(typed.ty, ty).is_err() || !self.stay_general(vars) {
+            if self.unify(typed.ty, ty).is_err() || !self.stay_general(vars) {
                 return Err(self.refuse(ErrorKind::LessGeneral, loc, NONE));
             }
             self.w.again_at = self.w.values[base + AGAIN];
@@ -662,7 +662,7 @@ impl<'a> Walker<'a> {
             super::super::steps::tick();
             let member = self.member(owner, position)?;
             let (argument, record) = self.plain_label(member);
-            if self.annot.c.unify(from, record).is_err() {
+            if self.unify(from, record).is_err() {
                 // `exp.exp_loc` (3156): not that of an annotation around it.
                 let loc = self.typed_location(source);
                 return Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE));

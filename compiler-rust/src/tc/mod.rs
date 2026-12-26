@@ -159,6 +159,7 @@ pub mod relate;
 mod rest;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
 pub mod rows;
+pub mod outside;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
 pub mod unify;
 // Entered by the walk with the matches on GADTs (R6c, slice 3b).

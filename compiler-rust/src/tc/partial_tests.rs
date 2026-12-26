@@ -1,5 +1,6 @@
 //! The tests of `partial.rs` (CHECKER_REWRITE.md 8.14).
 
+use super::outside::NoOutside;
 use super::differential::*;
 use super::graph::{GENERIC, Mode, NONE, Ty, VAR};
 use super::partial::arms;
@@ -210,7 +211,7 @@ fn the_row_variable_and_the_references_of_a_copied_row() {
             false,
             NONE,
         );
-        c.unify(copy, present).unwrap();
+        c.unify(&mut NoOutside, copy, present).unwrap();
         assert_eq!(shape(&mut c, copy), "[A() | ']");
         assert_eq!(
             shape(&mut c, source),

@@ -12,6 +12,7 @@ use super::exhaust::{Case, close_variants};
 use super::expand::{ABBREV, ALIAS, ExpandMode, OPEN_ROW};
 use super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
+use super::outside::{Declines, Outside};
 use super::pattern::{
     FROM_SPREAD, Pat, PatFlow, PatKind, TAGGED, TYPE_SPREAD, constructor, is_var,
 };
@@ -267,7 +268,7 @@ impl Checker {
     /// `close_variant` (compiler/ml/parmatch.ml:879-900) of the row of `ty`: the
     /// tags no pattern names are absent, and no other can come. O(tags and
     /// chains), 1 step a tag, one node and one unification.
-    pub fn close_variant(&mut self, ty: Ty) {
+    pub fn close_variant(&mut self, outside: &mut dyn Outside, ty: Ty) {
         let head = self.variant_of(ty).expect("the type of a tag");
         let node = self.open_row(head);
         let from = self.extras.row_scratch.len();
@@ -297,7 +298,7 @@ impl Checker {
         let rest = variable(&mut self.g);
         self.g.nodes[rest.0 as usize].level = GENERIC;
         let closed = self.build_variant(from..from, rest, true, row.fixed, (row, home.b));
-        let unified = self.unify(more, closed);
+        let unified = self.unify(outside, more, closed);
         debug_assert!(unified.is_ok(), "this unification cannot fail (889)");
     }
 
@@ -391,6 +392,7 @@ impl Checker {
     /// expanded yet.
     fn unify_tag(
         &mut self,
+        outside: &mut dyn Outside,
         indexes: &mut RowIndexes,
         (name, slot, payload): (u32, u32, Ty),
         home: Opened,
@@ -403,12 +405,12 @@ impl Checker {
         let constant = payload.0 == NONE;
         let expected = self.g.repr(expected);
         if self.g.nodes[expected.0 as usize].level <= self.g.level
-            && let Some(argument) = self.tag_of_use(indexes, name, constant, expected)
+            && let Some(argument) = self.tag_of_use(outside, indexes, name, constant, expected)
         {
             let own = self.tag_at(slot).end;
             let holders = self.resolve(own, RES_PRESENT, argument);
             if !constant {
-                if let Err(clash) = self.unify(payload, argument) {
+                if let Err(clash) = self.unify(outside, payload, argument) {
                     return Some(Err(clash));
                 }
                 self.settle(holders, RES_PRESENT);
@@ -458,7 +460,9 @@ impl Checker {
                 let holders = self.resolve(own, RES_PRESENT, field.first);
                 if !constant {
                     let fits = self.lower(field.first, level);
-                    if let Err(clash) = fits.and_then(|()| self.unify(payload, field.first)) {
+                    if let Err(clash) =
+                        fits.and_then(|()| self.unify(outside, payload, field.first))
+                    {
                         return Some(Err(clash));
                     }
                     self.settle(holders, RES_PRESENT);
@@ -469,7 +473,7 @@ impl Checker {
                 if constant != other || field.types != u32::from(!constant) {
                     return None;
                 }
-                if !constant && let Err(clash) = self.unify(payload, field.first) {
+                if !constant && let Err(clash) = self.unify(outside, payload, field.first) {
                     return Some(Err(clash));
                 }
                 let flags = either_flags(constant, true);
@@ -497,6 +501,7 @@ impl Checker {
     /// 2658-2704). O(1) and the index, where the unification reads the row.
     pub fn known_tag(
         &mut self,
+        outside: &mut dyn Outside,
         indexes: &mut RowIndexes,
         (name, variable): (u32, Ty),
         ty: Ty,
@@ -505,7 +510,7 @@ impl Checker {
             return None;
         }
         // What it reads is never written, so that no speculation matters.
-        if let Some(argument) = self.tag_of_use(indexes, name, variable.0 == NONE, ty) {
+        if let Some(argument) = self.tag_of_use(outside, indexes, name, variable.0 == NONE, ty) {
             return Some(argument);
         }
         if !self.g.trail.is_empty() {
@@ -543,6 +548,7 @@ impl Checker {
     /// a type, its expansion and index.
     fn tag_of_use(
         &mut self,
+        outside: &mut dyn Outside,
         indexes: &mut RowIndexes,
         name: u32,
         constant: bool,
@@ -604,7 +610,7 @@ impl Checker {
             let given = self.g.repr(self.g.lists[(node.b + at) as usize]);
             if self.g.nodes[parameter.0 as usize].tag() == VAR {
                 self.g.link(parameter, given);
-            } else if self.unify(parameter, given).is_err() {
+            } else if self.unify(outside, parameter, given).is_err() {
                 // Not of a use that was checked where it is written: its arguments
                 // satisfy the constraint. The expansion of the general way unifies
                 // the same pairs, so it would clash there too.
@@ -674,7 +680,7 @@ impl Checker {
     ///
     /// One unification an argument, where OCaml unifies the expansions, after its look
     /// at the environment (compiler/ml/ctype.ml:1163).
-    pub fn unify_uses(&mut self, left: Ty, right: Ty) -> bool {
+    pub fn unify_uses(&mut self, outside: &mut dyn Outside, left: Ty, right: Ty) -> bool {
         if self.gadt != 0 {
             return false;
         }
@@ -704,7 +710,7 @@ impl Checker {
                 continue;
             }
             let [left, right] = nodes.map(|node| self.g.lists[(node.b + 1 + at) as usize]);
-            if self.unify(left, right).is_err() {
+            if self.unify(outside, left, right).is_err() {
                 self.restore(token);
                 self.trace.truncate(trace);
                 return false;
@@ -843,8 +849,8 @@ impl<'a> Walker<'a> {
         // the unification, which can make the node a link.
         let home = c.open_row(row);
         let slot = home.b + home.arity() - 1;
-        c.unify_tag(&mut self.w.pats.indexes, (name, slot, payload), home, expected)
-            .unwrap_or_else(|| c.unify(row, expected))
+        c.unify_tag(&mut Declines, &mut self.w.pats.indexes, (name, slot, payload), home, expected)
+            .unwrap_or_else(|| c.unify(&mut Declines, row, expected))
             .map_err(|_clash| self.pattern_clash(loc))?;
         let entry = self.w.pats.tags.len() as u32;
         self.w.pats.tags.push(TagPattern {
@@ -913,9 +919,7 @@ impl<'a> Walker<'a> {
             unreachable!("a variant");
         };
         let count = self.annot.c.extras.variants[row as usize].fields.len;
-        self.annot
-            .c
-            .unify(ty, expected)
+        self.unify(ty, expected)
             .map_err(|_clash| self.pattern_clash(loc))?;
         let first = self.w.pats.tags.len() as u32;
         for at in field..field + count {

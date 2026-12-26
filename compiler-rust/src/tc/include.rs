@@ -10,6 +10,7 @@
 //! the signature afterwards names the structure's types, so nothing is
 //! substituted and no signature is copied.
 
+use super::outside::Declines;
 use super::bridge::to_old::Externals;
 use super::decl::Decls;
 use super::foreign::{Origin, is_deprecated};
@@ -47,6 +48,13 @@ pub struct Tables<'a> {
     pub arena: &'a ParseArena,
     pub items: Items<'a>,
     pub arities: &'a [u32],
+}
+
+impl Tables<'_> {
+    /// [`Checker::equal`], which asks this unit what the kernel does not know.
+    pub fn equal(&mut self, rename: bool, left: &[Ty], right: &[Ty]) -> bool {
+        self.c.equal(&mut Declines, rename, left, right)
+    }
 }
 
 /// The interface of the unit being checked, as it was published, in the unit's own
@@ -369,7 +377,7 @@ impl Includes {
         let own = tables.schemes[scheme as usize].ty;
         // The links this gives the weak variables of the structure stay
         // (includecore.ml:47).
-        let general = tables.c.moregeneral(true, own, wanted);
+        let general = tables.c.moregeneral(&mut Declines, true, own, wanted);
         let both = external && value.primitive != NONE;
         let same = general
             && match value.primitive {

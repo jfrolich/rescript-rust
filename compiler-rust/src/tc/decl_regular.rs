@@ -113,7 +113,7 @@ impl Decls {
             let used = node.a;
             if used == type_index {
                 let arguments = arguments(annot, node);
-                if !annot.c.equal(false, &own, &arguments) {
+                if !annot.equal(false, &own, &arguments) {
                     let regular = own_type(&mut annot.c.g, type_index, &own);
                     let definition = expansions[within as usize].of;
                     return Some((DeclErrorKind::ParametersDiffer, definition, ty, regular));
@@ -124,7 +124,7 @@ impl Decls {
                 let (params, body) = self.expansion(annot, used, false);
                 spend(fuel, annot.c.g.nodes.len() - made)?;
                 for (&param, &argument) in params.iter().zip(&arguments) {
-                    if annot.c.unify(param, argument).is_err() {
+                    if annot.unify(param, argument).is_err() {
                         // `params0`, not an instance: the names stay.
                         let row = self.rows[used as usize];
                         let params =

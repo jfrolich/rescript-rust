@@ -11,6 +11,7 @@
 //! Today's checker is driven as a build drives it for `rescript build
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
+use super::outside::NoOutside;
 use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED,
     MemberRow, PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
@@ -2994,7 +2995,10 @@ impl NewSide {
                     field_types(&self.c.g, node.b, node.arity(), field, &mut types);
                     let mut kept: Vec<Ty> = Vec::new();
                     for ty in types {
-                        if !kept.iter().any(|&before| self.c.equal(false, &[ty], &[before])) {
+                        if !kept
+                            .iter()
+                            .any(|&before| self.c.equal(&mut NoOutside, false, &[ty], &[before]))
+                        {
                             kept.push(ty);
                         }
                     }

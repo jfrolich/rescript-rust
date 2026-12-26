@@ -16,6 +16,7 @@
 //! node stays `NONE`.
 
 use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, TUPLE, Ty, VAR};
+use super::outside::Declines;
 use super::segment::{
     DECL_PRIVATE, DeclarationKind, EXTENDED, ExtraDescriptor, PathRow, Segment, SignatureKind, UNIT_SCOPE,
 };
@@ -1668,7 +1669,7 @@ impl Checker {
                     }
                 }
                 unified = true;
-                result = self.unify(param, argument);
+                result = self.unify(&mut Declines, param, argument);
             }
             if result.is_err() {
                 break;
@@ -1882,7 +1883,7 @@ impl Checker {
             debug_assert_ne!(root.0 & RELATIVE, 0, "a parameter is a node of the template");
             let param = Ty(base + (root.0 & !RELATIVE));
             let argument = self.g.lists[(node.b + 1 + index) as usize];
-            self.unify(param, argument)?;
+            self.unify(&mut Declines, param, argument)?;
         }
         Ok(())
     }

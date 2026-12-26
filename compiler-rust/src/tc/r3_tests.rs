@@ -14,7 +14,8 @@ use super::expand::{ABBREV, ALIAS, ExpandMode, INHERITS, Manifest, TypeInfo};
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, LINK, Mode, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::steps;
 use super::template::Template;
-use super::unify::Checker;
+use super::Declined;
+use super::unify::{Checker, Clash};
 
 // Type indices of the hand-built declaration table.
 pub(super) const INT: u32 = 0;
@@ -388,7 +389,7 @@ fn unify_of_equal_wide_types_is_linear() {
     let (left, right) = (wide(&mut c, 5000), wide(&mut c, 5000));
     let pairs = 10_001;
     let nodes = c.g.nodes.len();
-    let count = steps::scope(|| c.unify(left, right).unwrap());
+    let count = steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap());
     // Each pair: the pair itself, two pruned level walks, and the
     // occurrence walk of its right side (at most 2 nodes below the root;
     // the root's walk is the whole type once).
@@ -398,7 +399,7 @@ fn unify_of_equal_wide_types_is_linear() {
     // The link was written left to right (compiler/ml/ctype.ml:2331).
     assert_eq!(c.g.repr(left), right);
     // Again: one link to follow, nothing else.
-    assert!(steps::scope(|| c.unify(left, right).unwrap()) <= 1);
+    assert!(steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap()) <= 1);
     assert!(c.g.trail.is_empty(), "Mode::Success logs nothing");
 }
 
@@ -414,7 +415,7 @@ fn unify_of_equal_deep_types_fits_the_stack() {
             let mut c = checker(Mode::Success);
             let n = 10_000u64;
             let (left, right) = (chain(&mut c, n as u32), chain(&mut c, n as u32));
-            let count = steps::scope(|| c.unify(left, right).unwrap());
+            let count = steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap());
             assert!(count >= n);
             assert!(count <= n * (n + 1) / 2 + 260 * n, "{count}");
             assert_eq!(c.g.repr(left), right);
@@ -433,7 +434,7 @@ fn binding_a_variable_is_one_walk_of_the_type() {
             let mut c = checker(Mode::Success);
             let ty = chain(&mut c, 10_000);
             let v = var(&mut c);
-            let count = steps::scope(|| c.unify(v, ty).unwrap());
+            let count = steps::scope(|| c.unify(&mut NoOutside, v, ty).unwrap());
             assert!(count <= 20_000, "{count}");
             assert_eq!(c.g.repr(v), ty);
 
@@ -442,7 +443,7 @@ fn binding_a_variable_is_one_walk_of_the_type() {
             let v = var(&mut c);
             c.g.begin_def();
             let ty = chain(&mut c, 10_000);
-            let count = steps::scope(|| c.unify(v, ty).unwrap());
+            let count = steps::scope(|| c.unify(&mut NoOutside, v, ty).unwrap());
             assert!(count <= 20_000, "{count}");
             let level = c.g.nodes[v.0 as usize].level;
             assert!(c.g.nodes[ty.0 as usize].level == level);
@@ -454,7 +455,7 @@ fn binding_a_variable_is_one_walk_of_the_type() {
             let ty = chain(&mut c, 10_000);
             c.g.begin_def();
             let v = var(&mut c);
-            let count = steps::scope(|| c.unify(v, ty).unwrap());
+            let count = steps::scope(|| c.unify(&mut NoOutside, v, ty).unwrap());
             assert!(count <= 20_000, "{count}");
             assert_eq!(c.g.repr(v), ty);
         })
@@ -474,13 +475,13 @@ fn binding_finds_the_variable_under_a_lower_root() {
     c.g.end_def();
     let holder = tuple(&mut c, &[v]);
     assert!(c.g.nodes[holder.0 as usize].level < c.g.nodes[v.0 as usize].level);
-    assert!(c.unify(v, holder).is_err());
+    assert!(c.unify(&mut NoOutside, v, holder).is_err());
     let mut c = checker(Mode::Success);
     c.g.begin_def();
     let v = var(&mut c);
     c.g.end_def();
     let holder = tuple(&mut c, &[v]);
-    assert!(c.unify(holder, v).is_err());
+    assert!(c.unify(&mut NoOutside, holder, v).is_err());
 }
 
 /// `update_level` stops at a node that is not above the target level and
@@ -514,7 +515,7 @@ fn binding_lowers_only_what_update_level_reaches() {
                 [top, shared, shield]
             };
             let root = tuple_at(&mut c, 4, &children);
-            c.unify(v, root).unwrap();
+            c.unify(&mut NoOutside, v, root).unwrap();
             let case = (explain, shield_first);
             assert_eq!(c.g.repr(v), root, "{case:?}");
             assert_eq!(level(&c, root), 2, "{case:?}");
@@ -528,7 +529,7 @@ fn binding_lowers_only_what_update_level_reaches() {
         let v = var(&mut c);
         let hidden = constr_at(&mut c, 4, INT, &[]);
         let root = tuple_at(&mut c, 2, &[hidden]);
-        c.unify(v, root).unwrap();
+        c.unify(&mut NoOutside, v, root).unwrap();
         assert_eq!(level(&c, hidden), 4, "explain {explain}");
     }
 }
@@ -539,14 +540,14 @@ fn link_directions() {
     let mut c = checker(Mode::Success);
     // A variable becomes the other node, whichever side it is on.
     let (v, int) = (var(&mut c), constr(&mut c, INT, &[]));
-    c.unify(v, int).unwrap();
+    c.unify(&mut NoOutside, v, int).unwrap();
     assert_eq!(c.g.repr(v), int);
     let (v, int) = (var(&mut c), constr(&mut c, INT, &[]));
-    c.unify(int, v).unwrap();
+    c.unify(&mut NoOutside, int, v).unwrap();
     assert_eq!(c.g.repr(v), int);
     // Two variables: the left one links to the right one.
     let (l, r) = (var(&mut c), var(&mut c));
-    c.unify(l, r).unwrap();
+    c.unify(&mut NoOutside, l, r).unwrap();
     assert_eq!(c.g.repr(l), r);
     // Two nullary constructors of one type: left to right, and the right
     // one is lowered to the left one's level (`update_level !env t1.level
@@ -558,24 +559,24 @@ fn link_directions() {
     c.g.begin_def();
     let r = constr(&mut c, INT, &[]);
     assert_eq!(c.g.nodes[r.0 as usize].level, 3);
-    c.unify(l, r).unwrap();
+    c.unify(&mut NoOutside, l, r).unwrap();
     assert_eq!(c.g.repr(l), r);
     assert_eq!(c.g.nodes[r.0 as usize].level, 2);
     // Structures: left to right, before the children: the children of the
     // right node are the survivors.
     let (li, ri) = (constr(&mut c, INT, &[]), constr(&mut c, INT, &[]));
     let (l, r) = (tuple(&mut c, &[li]), tuple(&mut c, &[ri]));
-    c.unify(l, r).unwrap();
+    c.unify(&mut NoOutside, l, r).unwrap();
     assert_eq!(c.g.repr(l), r);
     assert_eq!(c.g.repr(li), ri);
     // Different constructors, different lengths, an arrow against a tuple.
     let (i, s) = (constr(&mut c, INT, &[]), constr(&mut c, STRING, &[]));
-    assert!(c.unify(i, s).is_err());
+    assert!(c.unify(&mut NoOutside, i, s).is_err());
     let (i, j) = (constr(&mut c, INT, &[]), constr(&mut c, INT, &[]));
     let (one, two) = (tuple(&mut c, &[i]), tuple(&mut c, &[i, j]));
-    assert!(c.unify(one, two).is_err());
+    assert!(c.unify(&mut NoOutside, one, two).is_err());
     let f = arrow(&mut c, &[i], j);
-    assert!(c.unify(f, one).is_err());
+    assert!(c.unify(&mut NoOutside, f, one).is_err());
 }
 
 /// Decision 5: in `Mode::Success` a top-level unification opens no
@@ -587,7 +588,7 @@ fn success_mode_keeps_nothing_for_a_failure() {
     let (i, s) = (constr(&mut c, INT, &[]), constr(&mut c, STRING, &[]));
     let (v, w) = (var(&mut c), var(&mut c));
     let (l, r) = (tuple(&mut c, &[v, i]), tuple(&mut c, &[w, s]));
-    assert!(c.unify(l, r).is_err());
+    assert!(c.unify(&mut NoOutside, l, r).is_err());
     assert!(c.unexplained_failure);
     assert!(c.g.trail.is_empty() && c.trace.is_empty() && c.saved.is_empty());
     assert_eq!(c.g.speculation_depth, 0);
@@ -602,7 +603,7 @@ fn success_mode_keeps_nothing_for_a_failure() {
     let (l, r) = (tuple(&mut c, &[v, i]), tuple(&mut c, &[w, s]));
     let before = c.g.nodes.clone();
     let token = c.g.speculate();
-    assert!(c.unify(l, r).is_err());
+    assert!(c.unify(&mut NoOutside, l, r).is_err());
     assert!(!c.unexplained_failure);
     c.g.restore(token);
     assert_eq!(c.g.nodes, before);
@@ -616,7 +617,7 @@ fn success_mode_keeps_nothing_for_a_failure() {
 fn explain_mode_keeps_the_trace_and_undoes_compression() {
     let mut c = checker(Mode::Explain);
     let (l, r) = (var(&mut c), var(&mut c));
-    c.unify(l, r).unwrap();
+    c.unify(&mut NoOutside, l, r).unwrap();
     assert!(c.g.trail.is_empty() && c.trace.is_empty());
     assert_eq!(c.g.speculation_depth, 0);
 
@@ -636,7 +637,7 @@ fn explain_mode_keeps_the_trace_and_undoes_compression() {
     let s = constr(&mut c, STRING, &[]);
     let w = var(&mut c);
     let (l, r) = (tuple(&mut c, &[w, v0]), tuple(&mut c, &[int, s]));
-    assert!(c.unify(l, r).is_err());
+    assert!(c.unify(&mut NoOutside, l, r).is_err());
     assert!(!c.unexplained_failure);
     assert_eq!(c.trace.first(), Some(&[l, r]), "outermost pair first");
     assert_eq!(c.trace.len(), 2);
@@ -667,7 +668,7 @@ fn explain_mode_binding_fails_before_it_lowers() {
     c.g.end_def();
     let levels: Vec<u32> = c.g.nodes.iter().map(|node| node.level).collect();
     assert!(levels[holder.0 as usize] > levels[v.0 as usize]);
-    assert!(c.unify(v, holder).is_err());
+    assert!(c.unify(&mut NoOutside, v, holder).is_err());
     let after: Vec<u32> = c.g.nodes.iter().map(|node| node.level).collect();
     assert_eq!(after, levels, "no level was written");
     assert_eq!(c.g.nodes[v.0 as usize].tag(), VAR);
@@ -946,7 +947,7 @@ fn an_application_memorizes_the_result_node() {
         c.lower_args(callee);
         let node = c.g.nodes[callee.0 as usize];
         let (param, result) = (c.g.params[node.b as usize].ty, Ty(node.a));
-        c.unify(j, param).unwrap();
+        c.unify(&mut NoOutside, j, param).unwrap();
         // `f` again, in the same definition.
         let again = c.instance(f);
         let node = c.g.nodes[again.0 as usize];
@@ -975,12 +976,12 @@ fn fixture_1_plain_node_takes_the_abbreviation() {
         let mut c = checker(Mode::Success);
         let a = var(&mut c);
         let int = constr(&mut c, INT, &[]);
-        c.unify(a, int).unwrap();
+        c.unify(&mut NoOutside, a, int).unwrap();
         let myint = constr(&mut c, MYINT, &[]);
         if swapped {
-            c.unify(myint, a).unwrap();
+            c.unify(&mut NoOutside, myint, a).unwrap();
         } else {
-            c.unify(a, myint).unwrap();
+            c.unify(&mut NoOutside, a, myint).unwrap();
         }
         assert_eq!(path(&mut c, a), MYINT);
         assert_eq!(c.g.repr(a), myint);
@@ -1002,9 +1003,9 @@ fn fixture_6b_one_label_instance_is_renamed() {
     let a = var(&mut c);
     let first = c.instance(label);
     let n = child(&mut c, first, 0);
-    c.unify(a, n).unwrap();
+    c.unify(&mut NoOutside, a, n).unwrap();
     let myint = constr(&mut c, MYINT, &[]);
-    c.unify(a, myint).unwrap();
+    c.unify(&mut NoOutside, a, myint).unwrap();
     assert_eq!(path(&mut c, a), MYINT);
     let second = c.instance(label);
     let n = child(&mut c, second, 0);
@@ -1026,13 +1027,13 @@ fn fixture_7_link_inside_another_bindings_type() {
     });
     let q = var(&mut c);
     let instance = c.instance(pair_const);
-    c.unify(q, instance).unwrap();
+    c.unify(&mut NoOutside, q, instance).unwrap();
     // The pattern `(a, _)` against `q`.
     let (a, rest) = (var(&mut c), var(&mut c));
     let pattern = tuple(&mut c, &[a, rest]);
-    c.unify(pattern, q).unwrap();
+    c.unify(&mut NoOutside, pattern, q).unwrap();
     let myint = constr(&mut c, MYINT, &[]);
-    c.unify(a, myint).unwrap();
+    c.unify(&mut NoOutside, a, myint).unwrap();
     let (first, second) = (child(&mut c, q, 0), child(&mut c, q, 1));
     assert_eq!(path(&mut c, first), MYINT);
     assert_eq!(path(&mut c, second), INT);
@@ -1051,7 +1052,7 @@ fn fixture_9_ground_node_gains_a_variable() {
     let mut c = checker(Mode::Success);
     let (a, w) = (var(&mut c), var(&mut c));
     let int = constr(&mut c, INT, &[]);
-    c.unify(a, int).unwrap();
+    c.unify(&mut NoOutside, a, int).unwrap();
     let takes = scheme(&mut c, |c| {
         let v = var(c);
         let p = constr(c, PHANTOM, &[v]);
@@ -1059,8 +1060,8 @@ fn fixture_9_ground_node_gains_a_variable() {
     });
     let instance = c.instance(takes);
     let (p, v) = (child(&mut c, instance, 0), child(&mut c, instance, 1));
-    c.unify(a, p).unwrap();
-    c.unify(w, v).unwrap();
+    c.unify(&mut NoOutside, a, p).unwrap();
+    c.unify(&mut NoOutside, w, v).unwrap();
     assert_eq!(path(&mut c, a), PHANTOM);
     let argument = child(&mut c, a, 0);
     assert_eq!(c.g.repr(argument), c.g.repr(w));
@@ -1081,9 +1082,9 @@ fn fixture_10_two_abbreviations_stay_two_nodes() {
         let mut c = checker(Mode::Success);
         let v = var(&mut c);
         let x = constr(&mut c, first, &[]);
-        c.unify(v, x).unwrap();
+        c.unify(&mut NoOutside, v, x).unwrap();
         let y = constr(&mut c, second, &[]);
-        c.unify(v, y).unwrap();
+        c.unify(&mut NoOutside, v, y).unwrap();
         assert_eq!(path(&mut c, v), first);
         assert_eq!(c.g.repr(v), x);
         assert_eq!(c.g.repr(y), y, "the second abbreviation node is not linked");
@@ -1098,7 +1099,7 @@ fn fixture_10_two_abbreviations_stay_two_nodes() {
     let mut c = checker(Mode::Success);
     let (s1, s2) = (constr(&mut c, STRING, &[]), constr(&mut c, STRING, &[]));
     let (x, y) = (constr(&mut c, PA, &[s1]), constr(&mut c, PB, &[s2]));
-    c.unify(x, y).unwrap();
+    c.unify(&mut NoOutside, x, y).unwrap();
     assert_eq!(path(&mut c, x), PA);
     assert_eq!(path(&mut c, y), PB);
     assert_ne!(c.g.repr(x), c.g.repr(y));
@@ -1118,7 +1119,7 @@ fn fixture_10_two_abbreviations_stay_two_nodes() {
     let (s1, s2) = (constr(&mut c, STRING, &[]), constr(&mut c, STRING, &[]));
     let (x, y) = (constr(&mut c, PA, &[s1]), constr(&mut c, PA, &[s2]));
     let nodes = c.g.nodes.len();
-    c.unify(x, y).unwrap();
+    c.unify(&mut NoOutside, x, y).unwrap();
     assert_eq!(path(&mut c, x), PA);
     assert_ne!(c.g.repr(x), c.g.repr(y));
     let expansion = c.find_expansion(x, false);
@@ -1137,9 +1138,9 @@ fn fixture_11_arrow_takes_the_abbreviation() {
     let f = var(&mut c);
     let (int, unit) = (constr(&mut c, INT, &[]), constr(&mut c, UNIT, &[]));
     let plain = arrow(&mut c, &[int], unit);
-    c.unify(f, plain).unwrap();
+    c.unify(&mut NoOutside, f, plain).unwrap();
     let cb = constr(&mut c, CB, &[]);
-    c.unify(f, cb).unwrap();
+    c.unify(&mut NoOutside, f, cb).unwrap();
     assert_eq!(path(&mut c, f), CB);
     assert_eq!(c.g.repr(plain), cb);
 }
@@ -1161,8 +1162,8 @@ fn idea_1_the_label_copy_survives() {
     let expected = constr(&mut c, BOX, &[string]);
     let label = c.instance(count);
     let (field, record) = (child(&mut c, label, 0), child(&mut c, label, 1));
-    c.unify(record, expected).unwrap();
-    c.unify(n, field).unwrap();
+    c.unify(&mut NoOutside, record, expected).unwrap();
+    c.unify(&mut NoOutside, n, field).unwrap();
     assert_eq!(path(&mut c, n), MYINT);
     assert_eq!(c.g.repr(n), field, "the copy is the representative");
     assert_eq!(c.g.nodes[field.0 as usize].level, 2);
@@ -1176,11 +1177,11 @@ fn occurrence_through_an_abbreviation() {
     let mut c = checker(Mode::Success);
     let v = var(&mut c);
     let ph = constr(&mut c, PHANTOM, &[v]);
-    assert!(c.unify(v, ph).is_ok());
+    assert!(c.unify(&mut NoOutside, v, ph).is_ok());
     let mut c = checker(Mode::Success);
     let v = var(&mut c);
     let p = constr(&mut c, PA, &[v]);
-    assert!(c.unify(v, p).is_err());
+    assert!(c.unify(&mut NoOutside, v, p).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,7 +1203,7 @@ fn occurrence_retry_through_ten_thousand_phantoms_is_linear() {
             let wide = tuple(&mut c, &elements);
             // Measured: 13 steps an element, most of them the expansion
             // (two loop steps, one parameter, the 3-node template).
-            let count = steps::scope(|| c.unify(v, wide).unwrap());
+            let count = steps::scope(|| c.unify(&mut NoOutside, v, wide).unwrap());
             assert!(count <= 14 * n, "{count}");
             assert_eq!(c.g.repr(v), wide);
             for &element in &elements {
@@ -1229,7 +1230,7 @@ fn occurrence_retry_down_ten_thousand_constructors_fits_the_stack() {
             for _ in 0..n {
                 chain = constr(&mut c, PHANTOM, &[chain]);
             }
-            let count = steps::scope(|| c.unify(v, chain).unwrap());
+            let count = steps::scope(|| c.unify(&mut NoOutside, v, chain).unwrap());
             assert!(count <= 6 * n, "{count}");
             assert_eq!(c.g.repr(v), chain);
         })
@@ -1262,7 +1263,7 @@ fn recursion_repair_over_ten_thousand_elements_is_linear() {
             let left = tuple(&mut c, &vars);
             let right = constr(&mut c, wide_type, &[left]);
             let before = c.g.nodes.len() as u64;
-            let count = steps::scope(|| c.unify(left, right).unwrap());
+            let count = steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap());
             assert!(count <= 12 * n, "{count}");
             assert_eq!(c.g.repr(left), right);
             assert_eq!(path(&mut c, vars[0]), INT);
@@ -1294,29 +1295,29 @@ fn unify_var_lowers_before_it_links() {
     };
     let mut c = checker(Mode::Success);
     let (v, w) = (named(&mut c, 2, 10), named(&mut c, 3, 20));
-    c.unify_var(v, w).unwrap();
+    c.unify_var(&mut NoOutside, v, w).unwrap();
     assert_eq!(c.g.repr(v), w);
     assert_eq!(c.g.nodes[w.0 as usize].a, 20);
     assert_eq!(c.g.nodes[w.0 as usize].level, 2);
     let mut c = checker(Mode::Success);
     let (v, w) = (named(&mut c, 2, 10), named(&mut c, 3, 20));
-    c.unify(v, w).unwrap();
+    c.unify(&mut NoOutside, v, w).unwrap();
     assert_eq!(c.g.nodes[w.0 as usize].a, 10, "unify1_var links first");
 
     let mut c = checker(Mode::Success);
     let v = var(&mut c);
     let ph = constr(&mut c, PHANTOM, &[v]);
-    c.unify_var(v, ph).unwrap();
+    c.unify_var(&mut NoOutside, v, ph).unwrap();
     assert_eq!(c.g.repr(v), ph);
 
     let mut c = checker(Mode::Explain);
     let v = var(&mut c);
     let p = constr(&mut c, PA, &[v]);
     let tuple_of_v = tuple(&mut c, &[v, v]);
-    assert!(c.unify_var(v, tuple_of_v).is_err());
+    assert!(c.unify_var(&mut NoOutside, v, tuple_of_v).is_err());
     assert_eq!(c.trace, [[v, tuple_of_v]]);
     assert_eq!(c.g.repr(v), v);
-    assert!(c.unify_var(v, p).is_err());
+    assert!(c.unify_var(&mut NoOutside, v, p).is_err());
     assert_eq!(c.g.repr(v), v);
 }
 
@@ -1655,7 +1656,7 @@ fn fields_a_side_lacks_are_built_on_one_row_variable() {
     let (right, rf) = obj(&mut c, &[("c", false, int)], rest2);
     let descriptors = c.extras.descriptors.clone();
     let nodes = c.g.nodes.len() as u32;
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     assert_eq!(c.extras.descriptors, descriptors, "no descriptor row made or written");
     assert_eq!(c.g.nodes.len() as u32 - nodes, 4, "three fields and one variable");
     assert_eq!(c.g.repr(left), right);
@@ -1690,7 +1691,7 @@ fn a_closed_row_takes_no_field() {
     let (closed, _) = obj(&mut c, &[("a", false, int), ("b", false, int)], nil);
     let (open, _) = obj(&mut c, &[("a", false, int)], rest);
     let nodes = c.g.nodes.len();
-    c.unify(closed, open).unwrap();
+    c.unify(&mut NoOutside, closed, open).unwrap();
     assert_eq!(c.g.nodes.len() - nodes, 1, "one built field");
     let (names, end) = row(&mut c, open);
     assert_eq!((names, end), (vec!["a".to_string(), "b".to_string()], nil));
@@ -1702,7 +1703,11 @@ fn a_closed_row_takes_no_field() {
         let rest = var(&mut c);
         let (closed, _) = obj(&mut c, &[("a", false, int)], nil);
         let (open, _) = obj(&mut c, &[("a", false, int), ("b", false, int)], rest);
-        let result = if swap { c.unify(open, closed) } else { c.unify(closed, open) };
+        let result = if swap {
+            c.unify(&mut NoOutside, open, closed)
+        } else {
+            c.unify(&mut NoOutside, closed, open)
+        };
         assert!(result.is_err(), "swap {swap}");
     }
 }
@@ -1725,7 +1730,7 @@ fn common_fields_unify_in_name_order_and_a_failure_restores_the_rests() {
     let (nil1, nil2) = (nil_at(&mut c, 2), nil_at(&mut c, 2));
     let (left, lf) = obj(&mut c, &[("b", false, int), ("a", false, int)], nil1);
     let (right, rf) = obj(&mut c, &[("a", false, string), ("b", false, unit)], nil2);
-    assert!(c.unify(left, right).is_err());
+    assert!(c.unify(&mut NoOutside, left, right).is_err());
     assert_eq!(c.trace.len(), 4, "{:?}", c.trace);
     assert_eq!(c.trace[0], [left, right]);
     let [f1, f2] = c.trace[1];
@@ -1789,7 +1794,7 @@ fn mutability_is_promoted_on_the_open_side_and_classes_merge() {
         let (r1, r2) = (class(&c, lf[0]), class(&c, rf[0]));
         let descriptors = c.extras.descriptors.clone();
         let token = c.g.speculate();
-        let result = c.unify(left, right);
+        let result = c.unify(&mut NoOutside, left, right);
         assert_eq!(result.is_ok(), unifies, "{open1} {mut1} {open2} {mut2}");
         assert_eq!(c.extras.descriptors, descriptors);
         if unifies {
@@ -1817,7 +1822,7 @@ fn the_row_variable_keeps_a_name() {
     c.g.nodes[rest1.0 as usize].a = 7;
     let (left, _) = obj(&mut c, &[("x", false, int)], rest1);
     let (right, _) = obj(&mut c, &[("x", false, int)], rest2);
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     assert_eq!(c.g.repr(rest1), rest2);
     assert_eq!(c.g.nodes[rest2.0 as usize].a, 7);
     assert_eq!(c.g.nodes[rest2.0 as usize].level, 2);
@@ -1839,7 +1844,7 @@ fn a_failure_keeps_the_name_the_row_variable_was_given() {
     c.g.nodes[rest1.0 as usize].a = 7;
     let (left, _) = obj(&mut c, &[("x", false, int)], rest1);
     let (right, _) = obj(&mut c, &[("x", false, string)], rest2);
-    assert!(c.unify(left, right).is_err());
+    assert!(c.unify(&mut NoOutside, left, right).is_err());
     assert_eq!(c.g.repr(rest1), rest1);
     assert_eq!(c.g.nodes[rest1.0 as usize].a, 7);
     assert_eq!(c.g.repr(rest2), rest2);
@@ -1860,25 +1865,25 @@ fn the_other_arms_of_objects() {
     let (rest1, rest2) = (var(&mut c), var(&mut c));
     let (_, lf) = obj(&mut c, &[("x", false, int)], rest1);
     let (_, rf) = obj(&mut c, &[("x", false, int)], rest2);
-    c.unify(lf[0], rf[0]).unwrap();
+    c.unify(&mut NoOutside, lf[0], rf[0]).unwrap();
     assert_eq!(c.g.repr(rest1), rest2);
     assert_eq!((c.g.repr(lf[0]), c.g.repr(rf[0])), (lf[0], rf[0]));
 
     let (nil1, nil2) = (nil_at(&mut c, 2), nil_at(&mut c, 2));
-    c.unify(nil1, nil2).unwrap();
+    c.unify(&mut NoOutside, nil1, nil2).unwrap();
     assert_eq!(c.g.repr(nil1), nil2);
 
     let v = var(&mut c);
     let (p1, p2) = (poly_at(&mut c, 2, v), poly_at(&mut c, 2, int));
-    c.unify(p1, p2).unwrap();
+    c.unify(&mut NoOutside, p1, p2).unwrap();
     assert_eq!((c.g.repr(p1), c.g.repr(v)), (p2, int));
 
     let nil = nil_at(&mut c, 2);
     let (object, fields) = obj(&mut c, &[("x", false, int)], nil);
     let pair = tuple(&mut c, &[int, int]);
-    assert!(c.unify(object, pair).is_err());
+    assert!(c.unify(&mut NoOutside, object, pair).is_err());
     let nil = nil_at(&mut c, 2);
-    assert!(c.unify(fields[0], nil).is_err());
+    assert!(c.unify(&mut NoOutside, fields[0], nil).is_err());
 }
 
 /// Where the occurrence tests cross an object. `occur_rec` does not
@@ -1902,7 +1907,7 @@ fn the_route_of_a_variable_crosses_an_object_and_the_occurrence_test_does_not() 
         let v = var(&mut c);
         let nil = nil_at(&mut c, 2);
         let (object, _) = obj(&mut c, &[("x", false, v)], nil);
-        c.unify(v, object).unwrap();
+        c.unify(&mut NoOutside, v, object).unwrap();
         assert_eq!(c.g.repr(v), object, "{mode:?}");
 
         let mut c = checker(mode);
@@ -1916,7 +1921,7 @@ fn the_route_of_a_variable_crosses_an_object_and_the_occurrence_test_does_not() 
         let field = field_at(&mut c, 1, "x", cell, v, nil);
         let object = extended_at(&mut c, 1, ExtraDescriptor::Object, &[field]);
         let wrapped = constr_at(&mut c, 3, id, &[object]);
-        c.unify(v, wrapped).unwrap();
+        c.unify(&mut NoOutside, v, wrapped).unwrap();
         assert_eq!(c.g.repr(v), wrapped, "{mode:?}");
         assert_eq!(c.g.nodes[wrapped.0 as usize].level, 1, "{mode:?}");
     }
@@ -2025,7 +2030,7 @@ fn objects_of_ten_thousand_fields_are_linear() {
         let (nil1, nil2) = (nil_at(&mut c, 2), nil_at(&mut c, 2));
         let (left, _) = obj(&mut c, &backward, nil1);
         let (right, _) = obj(&mut c, &forward, nil2);
-        steps::scope(|| c.unify(left, right).unwrap())
+        steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap())
     };
     let (small, large) = (common(1_000), common(10_000));
     assert!(large <= 11 * small, "common: {small} {large}");
@@ -2041,7 +2046,7 @@ fn objects_of_ten_thousand_fields_are_linear() {
         let (left, _) = obj(&mut c, &f, rest1);
         let (right, _) = obj(&mut c, &g, rest2);
         let nodes = c.g.nodes.len() as u32;
-        let count = steps::scope(|| c.unify(left, right).unwrap());
+        let count = steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap());
         assert_eq!(c.g.nodes.len() as u32 - nodes, 2 * n + 1);
         count
     };
@@ -2306,7 +2311,7 @@ fn an_open_row_takes_the_tags_it_lacks() {
     let right = variant_at(&mut c, 2, &[("B", Tag::Present(None))], rm2, false, NONE);
     let rows = rows_now(&c);
     let nodes = c.g.nodes.len() as u32;
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     assert_rows_kept(&c, &rows);
     assert_eq!(c.g.nodes.len() as u32 - nodes, 3, "a variable and two rows");
     assert_eq!(c.g.repr(left), right);
@@ -2322,7 +2327,7 @@ fn an_open_row_takes_the_tags_it_lacks() {
     }
     // Unifying them again is one node on both sides.
     let nodes = c.g.nodes.len();
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     assert_eq!(c.g.nodes.len(), nodes);
 }
 
@@ -2356,7 +2361,7 @@ fn a_closed_row_closes_the_other_and_a_static_row_ends_in_nil() {
         let rows = rows_now(&c);
         let nodes = c.g.nodes.len();
         let (left, right) = if swap { (open, closed) } else { (closed, open) };
-        c.unify(left, right).unwrap();
+        c.unify(&mut NoOutside, left, right).unwrap();
         assert_rows_kept(&c, &rows);
         assert_eq!(c.g.nodes.len() - nodes, 4, "swap {swap}");
         assert_eq!(shape(&mut c, right), "[closed A() B | nil]", "swap {swap}");
@@ -2395,7 +2400,7 @@ fn a_closed_row_refuses_a_tag_and_the_empty_type_is_a_clash() {
         let left = variant_at(&mut c, 2, &[("A", Tag::Present(None))], rm1, true, NONE);
         let right = variant_at(&mut c, 2, &[("B", Tag::Present(None))], rm2, both_closed, NONE);
         let rows = rows_now(&c);
-        assert!(c.unify(left, right).is_err());
+        assert!(c.unify(&mut NoOutside, left, right).is_err());
         assert_rows_kept(&c, &rows);
         assert_eq!((c.g.repr(left), c.g.repr(rm1), c.g.repr(rm2)), (left, rm1, rm2));
         assert_eq!(c.g.nodes[rm2.0 as usize].tag(), VAR);
@@ -2440,7 +2445,7 @@ fn a_reither_tag_becomes_present_and_a_closed_row_erases_the_others() {
         let left = variant_at(&mut c, 2, &tags, rm1, true, NONE);
         let right = variant_at(&mut c, 2, &[("A", Tag::Present(Some(i2)))], rm2, closed, NONE);
         let rows = rows_now(&c);
-        c.unify(left, right).unwrap();
+        c.unify(&mut NoOutside, left, right).unwrap();
         assert_rows_kept(&c, &rows);
         assert_eq!(c.g.repr(i1), c.g.repr(i2));
         let expected = if closed { "[closed A() | nil]" } else { "[closed A() B?c0 | ']" };
@@ -2463,7 +2468,7 @@ fn tag_pair(left: Kind, right: Kind, fixed: bool) -> Option<String> {
     let l = variant_at(&mut c, 2, &[("X", left(i1))], rm1, false, NONE);
     let r = variant_at(&mut c, 2, &[("X", right(i2))], rm2, false, NONE);
     let rows = rows_now(&c);
-    let result = c.unify(l, r);
+    let result = c.unify(&mut NoOutside, l, r);
     assert_rows_kept(&c, &rows);
     result.ok()?;
     let text = shape(&mut c, r);
@@ -2553,7 +2558,7 @@ fn the_row_keeps_a_name_only_when_it_stays_the_named_row() {
     let (rm1, rm2) = (var(&mut c), var(&mut c));
     let left = variant_at(&mut c, 2, &[("A", Tag::Present(None))], rm1, true, 5);
     let right = variant_at(&mut c, 2, &[("A", Tag::Present(None))], rm2, false, NONE);
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     assert_eq!(shape(&mut c, right), "[closed A | nil as 5]");
 
     let mut c = checker(Mode::Success);
@@ -2561,7 +2566,7 @@ fn the_row_keeps_a_name_only_when_it_stays_the_named_row() {
     let tags = [("A", Tag::Present(None)), ("B", Tag::Either(true, None, false))];
     let left = variant_at(&mut c, 2, &tags, rm1, true, 5);
     let right = variant_at(&mut c, 2, &[("A", Tag::Present(None))], rm2, true, NONE);
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     assert_eq!(shape(&mut c, right), "[closed A | nil]");
 }
 
@@ -2590,7 +2595,7 @@ fn a_fixed_row_gains_nothing() {
     let tags = [("A", Tag::Present(None)), ("B", Tag::Present(None))];
     let fixed = variant_at(&mut c, 2, &tags, rm2, false, NONE);
     let nodes = c.g.nodes.len();
-    c.unify(open, fixed).unwrap();
+    c.unify(&mut NoOutside, open, fixed).unwrap();
     assert_eq!(c.g.nodes.len() - nodes, 1, "the row the open one gains");
     assert_eq!(shape(&mut c, fixed), "[A B | t]");
     assert_eq!(shape(&mut c, rm1), "[fixed B | t]");
@@ -2603,7 +2608,7 @@ fn a_fixed_row_gains_nothing() {
     let wide = [("A", Tag::Present(None)), ("C", Tag::Present(None))];
     let open = variant_at(&mut c, 2, &wide, rm1, false, NONE);
     let fixed = variant_at(&mut c, 2, &tags, rm2, false, NONE);
-    assert!(c.unify(open, fixed).is_err());
+    assert!(c.unify(&mut NoOutside, open, fixed).is_err());
 }
 
 /// The cost of rows, as relations between n = 1,000 and n = 10,000 (the
@@ -2625,7 +2630,7 @@ fn rows_of_ten_thousand_tags_are_linear() {
         let (rm1, rm2) = (var(&mut c), var(&mut c));
         let left = variant_at(&mut c, 2, &backward, rm1, true, NONE);
         let right = variant_at(&mut c, 2, &forward, rm2, true, NONE);
-        steps::scope(|| c.unify(left, right).unwrap())
+        steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap())
     };
     let (small, large) = (common(1_000), common(10_000));
     assert!(large <= 11 * small, "common: {small} {large}");
@@ -2639,7 +2644,7 @@ fn rows_of_ten_thousand_tags_are_linear() {
         let left = variant_at(&mut c, 2, &f, rm1, false, NONE);
         let right = variant_at(&mut c, 2, &g, rm2, false, NONE);
         let nodes = c.g.nodes.len();
-        let count = steps::scope(|| c.unify(left, right).unwrap());
+        let count = steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap());
         assert_eq!(c.g.nodes.len() - nodes, 3, "a changed row is one node, whatever it gains");
         count
     };
@@ -2656,7 +2661,7 @@ fn rows_of_ten_thousand_tags_are_linear() {
         for label in &labels {
             right = variant_at(&mut c, 2, &[(label.as_str(), Tag::Present(None))], right, false, NONE);
         }
-        steps::scope(|| c.unify(left, right).unwrap())
+        steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap())
     };
     let (small, large) = (chain(1_000), chain(10_000));
     assert!(large <= 11 * small, "chain: {small} {large}");
@@ -2695,7 +2700,7 @@ fn a_set_more_clash_below_a_swapped_unify3_is_reversed() {
     let left = constr(&mut c, pv, &[]);
     let rm = var(&mut c);
     let right = variant_at(&mut c, 2, &[("C", Tag::Present(None))], rm, false, NONE);
-    assert!(c.unify(left, right).is_err());
+    assert!(c.unify(&mut NoOutside, left, right).is_err());
     let trace = c.trace.clone();
     assert_eq!(trace[0], [left, right]);
     let last = trace[trace.len() - 1];
@@ -2731,7 +2736,7 @@ fn an_escape_below_a_swapped_unify3_is_reversed() {
     let t = constr(&mut c, T, &[]);
     let int = constr(&mut c, INT, &[]);
     let right = tuple(&mut c, &[t, int]);
-    assert!(c.unify(left, right).is_err());
+    assert!(c.unify(&mut NoOutside, left, right).is_err());
     let trace = c.trace.clone();
     assert_eq!(trace.len(), 3);
     assert_eq!(trace[0], [left, right]);
@@ -2831,7 +2836,7 @@ fn universal_variables_pair_by_position() {
     let (left, [u, v]) = two_binders(&mut c, [0, 1, 0], [0, 1]);
     let (right, [u2, v2]) = two_binders(&mut c, [1, 0, 1], [1, 0]);
     let rows = rows_now(&c);
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     assert_eq!(c.g.repr(left), right);
     // `u` is the first bound variable of the left type, `v2` of the right.
     assert_eq!((c.g.repr(u), c.g.repr(v)), (v2, u2));
@@ -2843,7 +2848,10 @@ fn universal_variables_pair_by_position() {
             let mut c = checker(mode);
             let (left, _) = two_binders(&mut c, first, [0, 1]);
             let (right, [u2, v2]) = two_binders(&mut c, second, [0, 1]);
-            assert!(c.unify(left, right).is_err(), "{first:?} {second:?}");
+            assert!(
+                c.unify(&mut NoOutside, left, right).is_err(),
+                "{first:?} {second:?}"
+            );
             assert!(c.scopes.is_empty() && c.frames.is_empty() && c.saved.is_empty());
             if mode == Mode::Explain {
                 assert_eq!(c.trace.len(), 3, "{:?}", c.trace);
@@ -2881,14 +2889,14 @@ fn a_variable_of_an_outer_scope_pairs_in_its_scope() {
     let mut c = checker(Mode::Success);
     let (left, a, b) = nested(&mut c, false);
     let (right, a2, b2) = nested(&mut c, false);
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     assert_eq!((c.g.repr(a), c.g.repr(b)), (a2, b2));
     assert!(c.scopes.is_empty());
 
     let mut c = checker(Mode::Explain);
     let (left, a, _) = nested(&mut c, false);
     let (right, _, b2) = nested(&mut c, true);
-    assert!(c.unify(left, right).is_err());
+    assert!(c.unify(&mut NoOutside, left, right).is_err());
     assert_eq!(c.trace.len(), 4, "{:?}", c.trace);
     assert_eq!(c.trace[3], [a, b2]);
     assert!(c.scopes.is_empty() && c.frames.is_empty());
@@ -2910,7 +2918,7 @@ fn a_failure_leaves_no_scope_and_a_restore_undoes_the_pairings() {
     let (right, _) = two_binders(&mut c, [0, 1, 1], [0, 1]);
     let before = nodes_now(&c);
     let token = c.g.speculate();
-    assert!(c.unify(left, right).is_err());
+    assert!(c.unify(&mut NoOutside, left, right).is_err());
     assert!(c.scopes.is_empty() && c.frames.is_empty());
     // Four partner nodes (two variables a side), consecutive, and nothing
     // else: the scope named the first.
@@ -3004,7 +3012,7 @@ fn a_known_binder_escapes_before_the_bodies() {
         // `(w', u')`: index 1 is `w'`, index 0 is `u'`.
         let ([outer, inner, outer2, inner2], _, _) = build(&mut c, arrow, [1, 0]);
         let before = nodes_now(&c);
-        assert!(c.unify(outer, outer2).is_err());
+        assert!(c.unify(&mut NoOutside, outer, outer2).is_err());
         assert_eq!(
             c.trace,
             [[outer, outer2], [inner, inner2]],
@@ -3016,7 +3024,7 @@ fn a_known_binder_escapes_before_the_bodies() {
     }
     let mut c = checker(Mode::Success);
     let ([outer, _, outer2, _], u, [u2, w2]) = build(&mut c, false, [1, 1]);
-    c.unify(outer, outer2).unwrap();
+    c.unify(&mut NoOutside, outer, outer2).unwrap();
     assert_eq!([c.g.repr(u), c.g.repr(u2)], [w2, u2]);
     // Directly: the family walk. `binder` binds `u`; `other` names `u'`.
     let mut c = checker(Mode::Success);
@@ -3079,9 +3087,9 @@ fn a_free_universal_variable_is_refused() {
                 let x = var(&mut c);
                 let before = nodes_now(&c);
                 let result = if reversed {
-                    c.unify(target, x)
+                    c.unify(&mut NoOutside, target, x)
                 } else {
-                    c.unify(x, target)
+                    c.unify(&mut NoOutside, x, target)
                 };
                 assert!(result.is_err());
                 assert_eq!(
@@ -3102,14 +3110,14 @@ fn a_free_universal_variable_is_refused() {
             }
         }
         let x = var(&mut c);
-        c.unify(x, closed).unwrap();
+        c.unify(&mut NoOutside, x, closed).unwrap();
         assert_eq!(c.g.repr(x), closed);
         // `phantom`'s parameter does not occur in its body.
         c.types.variances = vec![NONE; TYPES];
         c.types.variances[PHANTOM as usize] = 0;
         c.types.occurs = vec![0];
         let x = var(&mut c);
-        c.unify(x, phantom).unwrap();
+        c.unify(&mut NoOutside, x, phantom).unwrap();
         assert_eq!(c.g.repr(x), phantom);
     }
 }
@@ -3213,9 +3221,9 @@ fn a_free_universal_variable_below_a_swapped_unify3_is_reversed() {
         let u = univar_at(&mut c, 2);
         let applied = constr(&mut c, k, &[x, u]);
         let result = if swapped {
-            c.unify(applied, x)
+            c.unify(&mut NoOutside, applied, x)
         } else {
-            c.unify(x, applied)
+            c.unify(&mut NoOutside, x, applied)
         };
         assert!(result.is_err());
         assert_eq!(c.trace.len(), 2, "{:?}", c.trace);
@@ -3266,7 +3274,7 @@ fn a_clash_in_the_bodies_below_a_swapped_unify3_is_reversed() {
     let string = constr(&mut c, STRING, &[]);
     let body2 = tuple(&mut c, &[u2, string]);
     let right = poly_of(&mut c, 2, body2, &[u2]);
-    assert!(c.unify(left, right).is_err());
+    assert!(c.unify(&mut NoOutside, left, right).is_err());
     assert_eq!(c.trace.len(), 3, "{:?}", c.trace);
     assert_eq!(c.trace[0], [left, right]);
     assert_eq!(c.trace[1][1], body2);
@@ -3334,7 +3342,7 @@ fn the_types_that_hold_a_universal_variable_are_unified_not_gained() {
     let (left, row1, u) = side(&mut c, true);
     let (right, row2, u2) = side(&mut c, true);
     let rows = rows_now(&c);
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     assert_eq!(c.g.repr(u2), u);
     assert_rows_kept(&c, &rows);
     // The left row's node is a link to the right one by now; the right
@@ -3349,7 +3357,7 @@ fn the_types_that_hold_a_universal_variable_are_unified_not_gained() {
         let mut c = checker(mode);
         let (left, _, u) = side(&mut c, true);
         let (right, _, _) = side(&mut c, false);
-        assert!(c.unify(left, right).is_err());
+        assert!(c.unify(&mut NoOutside, left, right).is_err());
         assert!(c.scopes.is_empty() && c.frames.is_empty());
         if mode == Mode::Explain {
             let [free, fresh] = *c.trace.last().expect("trace");
@@ -3437,7 +3445,7 @@ fn a_field_gains_what_it_lacked_before_the_holders_were_unified() {
         let (left, _, holder1, x1) = side(&mut c);
         let (right, row2, holder2, x2) = side(&mut c);
         let rows = rows_now(&c);
-        c.unify(left, right).unwrap();
+        c.unify(&mut NoOutside, left, right).unwrap();
         assert_rows_kept(&c, &rows);
         assert_eq!(c.g.repr(holder1), c.g.repr(holder2));
         assert_eq!(c.g.repr(x1), c.g.repr(x2));
@@ -3612,7 +3620,7 @@ fn the_arguments_of_a_stale_row_name_are_not_children() {
         let other = named_row(c, 2, "B", None);
         let named = named_row(c, 2, "A", Some(y));
         let rows = rows_now(c);
-        c.unify(other, named).unwrap();
+        c.unify(&mut NoOutside, other, named).unwrap();
         assert_rows_kept(c, &rows);
         assert_eq!(shape(c, named), "[A B | ']");
         named
@@ -3648,7 +3656,7 @@ fn the_arguments_of_a_stale_row_name_are_not_children() {
         let y = var(&mut c);
         let named = stale(&mut c, y);
         let v = var_at(&mut c, 1);
-        c.unify(v, named).unwrap();
+        c.unify(&mut NoOutside, v, named).unwrap();
         assert_eq!((level(&mut c, named), level(&mut c, y)), (1, 2), "binding");
 
         let mut c = checker(mode);
@@ -3808,7 +3816,7 @@ fn passive_variants_keep_the_levels_of_the_types_that_hold_a_universal_variable(
     };
     let (left, _, holder1, z1) = side(&mut c);
     let (right, row2, holder2, z2) = side(&mut c);
-    c.unify(left, right).unwrap();
+    c.unify(&mut NoOutside, left, right).unwrap();
     let level = |c: &Checker, ty: Ty| c.g.nodes[ty.0 as usize].level;
     assert_ne!(c.g.repr(holder1), c.g.repr(holder2));
     assert_eq!((level(&c, holder1), level(&c, holder2)), (2, 2));
@@ -3937,7 +3945,7 @@ fn universal_variables_at_ten_thousand() {
             poly_of(c, 2, vars[n as usize - 1], &vars)
         };
         let (left, right) = (side(&mut c), side(&mut c));
-        let count = steps::scope(|| c.unify(left, right).unwrap());
+        let count = steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap());
         assert!(c.scopes.is_empty());
         count
     };
@@ -3955,7 +3963,7 @@ fn universal_variables_at_ten_thousand() {
             ty
         };
         let (left, right) = (side(&mut c), side(&mut c));
-        let count = steps::scope(|| c.unify(left, right).unwrap());
+        let count = steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap());
         assert!(c.scopes.is_empty());
         count
     };
@@ -3980,7 +3988,7 @@ fn universal_variables_at_ten_thousand() {
             poly_of(c, 2, row, &[u])
         };
         let (left, right) = (side(&mut c), side(&mut c));
-        steps::scope(|| c.unify(left, right).unwrap())
+        steps::scope(|| c.unify(&mut NoOutside, left, right).unwrap())
     };
     let (small, large) = (row(1_000), row(10_000));
     assert!(large <= 11 * small, "row: {small} {large}");
@@ -3995,7 +4003,7 @@ fn universal_variables_at_ten_thousand() {
 #[test]
 fn sizes_of_universal_variables() {
     assert_eq!(std::mem::size_of::<PolyScope>(), 20);
-    assert_eq!(std::mem::size_of::<super::rows::Completion>(), 8);
+    assert_eq!(std::mem::size_of::<Completion>(), 8);
     assert_eq!(std::mem::size_of_val(&partner_node(Ty(NONE))), 16);
     let mut c = checker(Mode::Success);
     let (nodes, lists, rows) = (c.g.nodes.len(), c.g.lists.len(), c.extras.descriptors.len());
@@ -4026,7 +4034,7 @@ fn sizes_of_universal_variables() {
 // R3p: packages (section 8.6, decision 52).
 // ---------------------------------------------------------------------------
 
-use super::rows::{Completion, PackageDecls};
+use super::outside::{Completion, DeclMatch, Declines, NoOutside, Outside};
 use super::segment::PackageRow;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -4057,11 +4065,14 @@ struct Supplier {
     calls: Calls,
 }
 
-impl PackageDecls for Supplier {
-    fn compare(&self, left: u32, right: u32) -> std::cmp::Ordering {
+impl Outside for Supplier {
+    fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
+        Ok(())
+    }
+    fn compare_names(&mut self, left: u32, right: u32) -> std::cmp::Ordering {
         self.names[left as usize].cmp(self.names[right as usize])
     }
-    fn complete(&self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion {
+    fn complete(&mut self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion {
         let text = self.names[name as usize];
         self.calls.borrow_mut().push((path, text, level));
         let answer = self
@@ -4075,7 +4086,7 @@ impl PackageDecls for Supplier {
             Answer::Other => Completion::Other,
         }
     }
-    fn compatible(&self, c: &mut Checker, left: Node, right: Node) -> bool {
+    fn compatible(&mut self, c: &mut Checker, left: Node, right: Node) -> bool {
         let path = |c: &Checker, node: Node| match c.extras.descriptors[node.a as usize] {
             ExtraDescriptor::Package(row) => c.extras.packages[row as usize].path,
             _ => panic!("not a package"),
@@ -4085,17 +4096,23 @@ impl PackageDecls for Supplier {
             .push((path(c, left), "compatible", path(c, right)));
         self.compatible
     }
-    fn same_path(&self, left: u32, right: u32) -> bool {
+    fn same_path(&mut self, left: u32, right: u32) -> bool {
         self.calls.borrow_mut().push((left, "same_path", right));
         false
     }
-    fn subtype(&self, c: &mut Checker, left: Node, right: Node) -> bool {
+    fn subtype(&mut self, c: &mut Checker, left: Node, right: Node) -> bool {
         let path = |c: &Checker, node: Node| match c.extras.descriptors[node.a as usize] {
             ExtraDescriptor::Package(row) => c.extras.packages[row as usize].path,
             _ => panic!("not a package"),
         };
         self.calls.borrow_mut().push((path(c, left), "subtype", path(c, right)));
         self.compatible
+    }
+    fn fresh_abstract(&mut self, _: &mut Checker, _: u32) -> Result<u32, Clash> {
+        panic!("no pattern")
+    }
+    fn compare(&mut self, _: &mut Checker, _: u32, _: u32) -> DeclMatch {
+        panic!("no pattern")
     }
 }
 
@@ -4119,16 +4136,16 @@ fn with_supplier(
     names: &[&'static str],
     answers: &[(u32, &'static str, Answer)],
     compatible: bool,
-) -> (Checker, Calls) {
-    let mut c = checker(mode);
+) -> (Checker, Supplier, Calls) {
+    let c = checker(mode);
     let calls = Rc::new(RefCell::new(Vec::new()));
-    c.packages = Some(Rc::new(Supplier {
+    let supplier = Supplier {
         names: names.to_vec(),
         answers: answers.to_vec(),
         compatible,
         calls: calls.clone(),
-    }));
-    (c, calls)
+    };
+    (c, supplier, calls)
 }
 
 /// Two packages of one module type unify their types name by name, in
@@ -4167,27 +4184,73 @@ fn with_supplier(
 #[test]
 fn packages_of_one_module_type_unify_name_by_name() {
     let names = ["t", "u", "t", "u"];
-    let (mut c, calls) = with_supplier(Mode::Success, &names, &[], false);
+    let (mut c, mut outside, calls) = with_supplier(Mode::Success, &names, &[], false);
     let (x, y) = (var(&mut c), var(&mut c));
     let (int, string) = (constr(&mut c, INT, &[]), constr(&mut c, STRING, &[]));
     let left = package_at(&mut c, 2, 7, 0, &[x, int]);
     let right = package_at(&mut c, 2, 7, 2, &[string, y]);
-    c.unify(left, right).unwrap();
+    c.unify(&mut outside, left, right).unwrap();
     assert_eq!(
         (c.g.repr(left), c.g.repr(x), c.g.repr(y)),
         (right, string, int)
     );
     assert!(c.frames.is_empty() && c.saved.is_empty() && calls.borrow().is_empty());
-    assert!(c.packages.is_some(), "the supplier stays");
 
-    let (mut c, _) = with_supplier(Mode::Explain, &names, &[], false);
+    let (mut c, mut outside, _) = with_supplier(Mode::Explain, &names, &[], false);
     let ints = [constr(&mut c, INT, &[]), constr(&mut c, INT, &[])];
     let strings = [constr(&mut c, STRING, &[]), constr(&mut c, STRING, &[])];
     let left = package_at(&mut c, 2, 7, 0, &ints);
     let right = package_at(&mut c, 2, 7, 2, &strings);
-    assert!(c.unify(left, right).is_err());
+    assert!(c.unify(&mut outside, left, right).is_err());
     assert_eq!(c.trace, [[left, right], [ints[0], strings[0]]]);
-    assert!(c.frames.is_empty() && c.saved.is_empty() && c.packages.is_some());
+    assert!(c.frames.is_empty() && c.saved.is_empty());
+}
+
+/// An expansion unifies the parameters of a constrained abbreviation with its arguments
+/// (compiler/ml/ctype.ml:1129-1130) and has nobody to ask: a pair of packages there
+/// sends the unit to today's checker, whatever becomes of the clash (CHECKER_REWRITE
+/// 10.28, decision 299).
+///
+/// Witness, `type t<'a, 'b> = ('a, 'b) constraint 'b = box<'a>`, which OCaml expands for
+/// `t<module(S), box<module(S2)>>` when the two module types are equal:
+/// - with 7 and 8 the type stays unexpanded, and the unit is declined;
+/// - the same inside a speculation that is taken back;
+/// - with `int` twice it is expanded, and with `int` and `string` it is a clash, and
+///   nothing is declined.
+///
+/// The first reason stays. A new unit has none.
+#[test]
+fn an_expansion_with_two_packages_declines_the_unit() {
+    let constrained = || {
+        let mut c = checker(Mode::Success);
+        let param = var_at(&mut c, GENERIC);
+        let other = constr_at(&mut c, GENERIC, BOX, &[param]);
+        let body = tuple_at(&mut c, GENERIC, &[param, other]);
+        abbreviation(&mut c, PB, &[param, other], body);
+        c
+    };
+    let mut c = constrained();
+    let [left, right] = [7, 8].map(|path| package_at(&mut c, 2, path, 0, &[]));
+    let argument = constr(&mut c, BOX, &[right]);
+    let used = constr(&mut c, PB, &[left, argument]);
+    let token = c.g.speculate();
+    assert_eq!(c.expand_head(used, ExpandMode::Safe), Ok(used));
+    c.restore(token);
+    assert_eq!(c.declined, Some(Declined::PackageType));
+    c.decline(Declined::GadtMatch);
+    assert_eq!(c.declined, Some(Declined::PackageType));
+    let prefix = c.prefix();
+    c.reset(&prefix);
+    assert_eq!(c.declined, None);
+
+    for (second, expands) in [(INT, true), (STRING, false)] {
+        let mut c = constrained();
+        let (left, right) = (constr(&mut c, INT, &[]), constr(&mut c, second, &[]));
+        let argument = constr(&mut c, BOX, &[right]);
+        let used = constr(&mut c, PB, &[left, argument]);
+        let head = c.expand_head(used, ExpandMode::Safe).unwrap();
+        assert_eq!((head != used, c.declined), (expands, None));
+    }
 }
 
 /// A name one package lists and the other does not is completed from the
@@ -4222,7 +4285,7 @@ fn packages_of_one_module_type_unify_name_by_name() {
 /// - `u` abstract, missing, or another declaration: a clash, in the
 ///   explaining mode with the two packages as the only pair, and no frame
 ///   or saved descriptor left.
-/// - No declarations (`Checker::packages` is `None`): a clash.
+/// - No answer (`Declines`): a clash, and the unit is declined.
 /// - Different module types (7 and 8) with the same names: the lists are
 ///   unified FIRST and the declarations asked last whether the two are
 ///   compatible; a refusal is a clash with the two packages as the only
@@ -4233,15 +4296,16 @@ fn packages_of_one_module_type_unify_name_by_name() {
 fn a_package_is_completed_from_the_other_module_type() {
     let names = ["t", "t", "u"];
     for reversed in [false, true] {
-        let (mut c, calls) = with_supplier(Mode::Success, &names, &[(7, "u", Answer::Int)], false);
+        let (mut c, mut outside, calls) =
+            with_supplier(Mode::Success, &names, &[(7, "u", Answer::Int)], false);
         let (x, y) = (var(&mut c), var_at(&mut c, 1));
         let int = constr_at(&mut c, 1, INT, &[]);
         let left = package_at(&mut c, 2, 7, 0, &[x]);
         let right = package_at(&mut c, 1, 7, 1, &[int, y]);
         if reversed {
-            c.unify(right, left).unwrap()
+            c.unify(&mut outside, right, left).unwrap()
         } else {
-            c.unify(left, right).unwrap()
+            c.unify(&mut outside, left, right).unwrap()
         }
         assert_eq!(*calls.borrow(), [(7, "u", 1)], "reversed: {reversed}");
         assert_eq!(c.g.repr(x), int);
@@ -4249,28 +4313,31 @@ fn a_package_is_completed_from_the_other_module_type() {
         assert!(c.frames.is_empty() && c.saved.is_empty());
     }
     for answer in [Answer::Abstract, Answer::Missing, Answer::Other] {
-        let (mut c, _) = with_supplier(Mode::Explain, &names, &[(7, "u", answer)], true);
+        let (mut c, mut outside, _) =
+            with_supplier(Mode::Explain, &names, &[(7, "u", answer)], true);
         let (x, y) = (var(&mut c), var(&mut c));
         let int = constr(&mut c, INT, &[]);
         let left = package_at(&mut c, 2, 7, 0, &[x]);
         let right = package_at(&mut c, 2, 7, 1, &[int, y]);
-        assert!(c.unify(left, right).is_err(), "{answer:?}");
+        assert!(c.unify(&mut outside, left, right).is_err(), "{answer:?}");
         assert_eq!(c.trace, [[left, right]]);
-        assert!(c.frames.is_empty() && c.saved.is_empty() && c.packages.is_some());
+        assert!(c.frames.is_empty() && c.saved.is_empty());
         assert_eq!(c.g.repr(x), x, "nothing was unified");
     }
     let mut c = checker(Mode::Success);
     let (x, int) = (var(&mut c), constr(&mut c, INT, &[]));
     let left = package_at(&mut c, 2, 7, 0, &[x]);
     let right = package_at(&mut c, 2, 7, 0, &[int]);
-    assert!(c.unify(left, right).is_err());
+    assert!(c.unify(&mut Declines, left, right).is_err());
+    assert_eq!(c.declined, Some(Declined::PackageType));
 
     for compatible in [true, false] {
-        let (mut c, calls) = with_supplier(Mode::Explain, &["t", "t"], &[], compatible);
+        let (mut c, mut outside, calls) =
+            with_supplier(Mode::Explain, &["t", "t"], &[], compatible);
         let (x, int) = (var(&mut c), constr(&mut c, INT, &[]));
         let left = package_at(&mut c, 2, 7, 0, &[x]);
         let right = package_at(&mut c, 2, 8, 1, &[int]);
-        assert_eq!(c.unify(left, right).is_ok(), compatible);
+        assert_eq!(c.unify(&mut outside, left, right).is_ok(), compatible);
         assert_eq!(*calls.borrow(), [(7, "compatible", 8)]);
         assert!(c.frames.is_empty() && c.saved.is_empty());
         if !compatible {
@@ -4294,12 +4361,12 @@ fn packages_of_ten_thousand_names_are_linear() {
         names.extend(texts.iter().step_by(2));
         let answers: Vec<(u32, &'static str, Answer)> =
             texts.iter().map(|&text| (7, text, Answer::Int)).collect();
-        let (mut c, calls) = with_supplier(Mode::Success, &names, &answers, false);
+        let (mut c, mut outside, calls) = with_supplier(Mode::Success, &names, &answers, false);
         let all: Vec<Ty> = (0..n).map(|_| constr(&mut c, INT, &[])).collect();
         let half: Vec<Ty> = (0..n.div_ceil(2)).map(|_| var(&mut c)).collect();
         let left = package_at(&mut c, 2, 7, 0, &all);
         let right = package_at(&mut c, 2, 7, n, &half);
-        let count = steps::scope(|| c.unify(left, right).unwrap());
+        let count = steps::scope(|| c.unify(&mut outside, left, right).unwrap());
         assert_eq!(calls.borrow().len() as u32, n / 2);
         count
     };
@@ -4312,7 +4379,6 @@ fn packages_of_ten_thousand_names_are_linear() {
 // ---------------------------------------------------------------------------
 
 use super::expand::{DATATYPE, NEWTYPE, Newtype};
-use super::rows::{DeclMatch, LocalDecls};
 use super::unify::UnifyMode;
 
 /// `(type n0)` at level 1 and `(type n1)` at level 2: locally abstract.
@@ -4334,21 +4400,48 @@ const WRAP: u32 = 22;
 /// The first type `reify` makes.
 const FRESH: u32 = 23;
 
-/// The supplier of the hand-built tests: counts the fresh types from
-/// [`FRESH`], records the name index each was asked with, and answers
+/// The declarations of the hand-built tests of pattern mode: the name index each
+/// was asked with, and answers
 /// `compare` with `answer` after pushing `members`.
-struct Fresh {
-    next: u32,
-    asked: std::rc::Rc<std::cell::RefCell<Vec<u32>>>,
+pub(super) struct Fresh {
+    asked: Vec<u32>,
     answer: DeclMatch,
     members: Vec<[Ty; 2]>,
 }
 
-impl LocalDecls for Fresh {
-    fn fresh_abstract(&mut self, name: u32) -> u32 {
-        self.asked.borrow_mut().push(name);
-        self.next += 1;
-        self.next - 1
+impl Default for Fresh {
+    fn default() -> Fresh {
+        Fresh {
+            asked: Vec::new(),
+            answer: DeclMatch::Clash,
+            members: Vec::new(),
+        }
+    }
+}
+
+impl Outside for Fresh {
+    fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
+        Err(Clash)
+    }
+    fn compare_names(&mut self, _: u32, _: u32) -> std::cmp::Ordering {
+        panic!("no packages")
+    }
+    fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
+        panic!("no packages")
+    }
+    fn compatible(&mut self, _: &mut Checker, _: Node, _: Node) -> bool {
+        panic!("no packages")
+    }
+    fn same_path(&mut self, _: u32, _: u32) -> bool {
+        panic!("no packages")
+    }
+    fn subtype(&mut self, _: &mut Checker, _: Node, _: Node) -> bool {
+        panic!("no packages")
+    }
+
+    fn fresh_abstract(&mut self, c: &mut Checker, name: u32) -> Result<u32, Clash> {
+        self.asked.push(name);
+        Ok(c.types.rows.len() as u32)
     }
 
     fn compare(&mut self, c: &mut Checker, _: u32, _: u32) -> DeclMatch {
@@ -4362,9 +4455,9 @@ impl LocalDecls for Fresh {
 /// [`checker`] with the declarations of pattern mode: `int`, `string`,
 /// `unit` and `array` are predefined (`LOCAL` and `PREDEF`), `n0` and
 /// `n1` locally abstract types of the newtype levels 1 and 2, `k`, `d`,
-/// `e`, `t2`, `k2` and `wrap` types of another unit, and a supplier
-/// whose record of asked names is returned.
-pub(super) fn pattern_checker(mode: Mode) -> (Checker, std::rc::Rc<std::cell::RefCell<Vec<u32>>>) {
+/// `e`, `t2`, `k2` and `wrap` types of another unit. [`Fresh`] answers for
+/// them.
+pub(super) fn pattern_checker(mode: Mode) -> Checker {
     let mut c = checker(mode);
     for ty in [INT, STRING, UNIT] {
         c.types.set_local(ty);
@@ -4407,14 +4500,7 @@ pub(super) fn pattern_checker(mode: Mode) -> (Checker, std::rc::Rc<std::cell::Re
     c.g.level = level;
     abbreviation(&mut c, WRAP, &[parameter], body);
     assert_eq!(c.types.rows.len() as u32, FRESH);
-    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    c.locals = Some(Box::new(Fresh {
-        next: FRESH,
-        asked: asked.clone(),
-        answer: DeclMatch::Clash,
-        members: Vec::new(),
-    }));
-    (c, asked)
+    c
 }
 
 /// A variable at `level` whose name is `text`.
@@ -4450,11 +4536,14 @@ fn assert_pattern_left(c: &Checker) {
 #[test]
 fn an_equation_goes_to_the_locally_abstract_type_and_links_nothing() {
     for swapped in [false, true] {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let before = c.types.rows[N0 as usize];
         let (n0, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
         let pair = if swapped { [int, n0] } else { [n0, int] };
-        assert!(c.unify_pattern(2, true, true, pair[0], pair[1]).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, true, pair[0], pair[1])
+                .is_ok()
+        );
         assert_pattern_left(&c);
         assert_eq!(c.equations.len(), 1);
         assert_eq!(
@@ -4466,12 +4555,12 @@ fn an_equation_goes_to_the_locally_abstract_type_and_links_nothing() {
         assert!(!c.types.instantiable(N0));
         assert_eq!((c.g.repr(n0), c.g.repr(int)), (n0, int));
         let (other, target) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
-        assert!(c.unify(other, target).is_ok());
+        assert!(c.unify(&mut Fresh::default(), other, target).is_ok());
         c.cut_equations(0);
         assert!(c.equations.is_empty());
         assert_eq!(c.types.rows[N0 as usize], before);
         let (other, target) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
-        assert!(c.unify(other, target).is_err());
+        assert!(c.unify(&mut Fresh::default(), other, target).is_err());
     }
 }
 
@@ -4496,9 +4585,12 @@ fn of_two_instantiable_types_the_newer_gets_the_equation() {
         (T, T2, T2),
         (T2, T, T),
     ] {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let (l, r) = (constr(&mut c, left, &[]), constr(&mut c, right, &[]));
-        assert!(c.unify_pattern(2, true, true, l, r).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, true, l, r)
+                .is_ok()
+        );
         assert_eq!(c.equations.len(), 1, "{left} {right}");
         assert_eq!(c.equations[0].type_index, source, "{left} {right}");
         let other = if source == left { right } else { left };
@@ -4517,11 +4609,14 @@ fn of_two_instantiable_types_the_newer_gets_the_equation() {
 /// Reaches: R3h.
 #[test]
 fn the_body_of_an_equation_is_a_generic_copy() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     let (int, string) = (constr(&mut c, INT, &[]), constr(&mut c, STRING, &[]));
     let destination = tuple(&mut c, &[int, string]);
     let n0 = constr(&mut c, N0, &[]);
-    assert!(c.unify_pattern(2, true, true, n0, destination).is_ok());
+    assert!(
+        c.unify_pattern(&mut Fresh::default(), 2, true, true, n0, destination)
+            .is_ok()
+    );
     let manifest = c.types.manifests[c.types.rows[N0 as usize].manifest as usize];
     let body = manifest.body;
     assert_ne!(body, destination);
@@ -4551,14 +4646,18 @@ fn the_body_of_an_equation_is_a_generic_copy() {
 /// Reaches: R3h.
 #[test]
 fn reify_makes_one_type_for_each_variable_in_visit_order() {
-    let (mut c, asked) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
+    let mut outside = Fresh::default();
     let (x, y) = (named_var_at(&mut c, 2, "x"), named_var_at(&mut c, 3, "y"));
     let inner = tuple(&mut c, &[y, x]);
     let destination = tuple(&mut c, &[x, inner]);
     let n0 = constr(&mut c, N0, &[]);
-    assert!(c.unify_pattern(2, true, true, n0, destination).is_ok());
+    assert!(
+        c.unify_pattern(&mut outside, 2, true, true, n0, destination)
+            .is_ok()
+    );
     assert_eq!(
-        *asked.borrow(),
+        outside.asked,
         [name_index(&mut c, "x"), name_index(&mut c, "y")]
     );
     for (variable, level, ty) in [(x, 2, FRESH), (y, 3, FRESH + 1)] {
@@ -4589,12 +4688,15 @@ fn reify_makes_one_type_for_each_variable_in_visit_order() {
 #[test]
 fn reify_links_a_variable_below_the_newtype_level_and_clashes() {
     for mode in [Mode::Success, Mode::Explain] {
-        let (mut c, _) = pattern_checker(mode);
+        let mut c = pattern_checker(mode);
         let old = var_at(&mut c, 1);
         let int = constr(&mut c, INT, &[]);
         let destination = tuple(&mut c, &[old, int]);
         let n0 = constr(&mut c, N0, &[]);
-        assert!(c.unify_pattern(2, true, true, n0, destination).is_err());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, true, n0, destination)
+                .is_err()
+        );
         assert_pattern_left(&c);
         assert!(c.equations.is_empty());
         let node = c.g.repr(old);
@@ -4634,11 +4736,14 @@ fn the_arguments_of_one_type_are_unified_by_the_flags() {
         (K, false, false, false),
         (D, false, false, false),
     ] {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         c.types.set_local(BOX);
         let (n0, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
         let (left, right) = (constr(&mut c, ty, &[n0]), constr(&mut c, ty, &[int]));
-        assert!(c.unify_pattern(2, generate, injective, left, right).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, generate, injective, left, right)
+                .is_ok()
+        );
         assert_pattern_left(&c);
         assert_eq!(
             c.equations.len(),
@@ -4666,7 +4771,7 @@ fn the_arguments_of_one_type_are_unified_by_the_flags() {
 fn two_structures_are_assumed_equal_and_not_linked() {
     for mode in [Mode::Success, Mode::Explain] {
         for clash in [false, true] {
-            let (mut c, _) = pattern_checker(mode);
+            let mut c = pattern_checker(mode);
             let (n0, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
             // The clash is two tuples of different lengths, which no
             // arm of a constructor takes (`mcomp` is R3r's).
@@ -4678,7 +4783,7 @@ fn two_structures_are_assumed_equal_and_not_linked() {
             };
             let (left, right) = (tuple(&mut c, &[n0, first]), tuple(&mut c, &[int, second]));
             let (l, r) = (c.g.nodes[left.0 as usize], c.g.nodes[right.0 as usize]);
-            let result = c.unify_pattern(2, true, true, left, right);
+            let result = c.unify_pattern(&mut Fresh::default(), 2, true, true, left, right);
             assert_eq!(result.is_err(), clash);
             assert_pattern_left(&c);
             assert_eq!(
@@ -4722,11 +4827,17 @@ fn two_structures_are_assumed_equal_and_not_linked() {
 /// Reaches: R3h.
 #[test]
 fn the_newer_of_two_locally_abstract_types_is_expanded_once() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     let (n1, older) = (constr(&mut c, N1, &[]), constr(&mut c, N0, &[]));
-    assert!(c.unify_pattern(3, true, true, n1, older).is_ok());
+    assert!(
+        c.unify_pattern(&mut Fresh::default(), 3, true, true, n1, older)
+            .is_ok()
+    );
     let (n0, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
-    assert!(c.unify_pattern(4, true, true, n0, int).is_ok());
+    assert!(
+        c.unify_pattern(&mut Fresh::default(), 4, true, true, n0, int)
+            .is_ok()
+    );
     assert_eq!(c.equations.len(), 2);
     assert_eq!(
         (c.equations[0].type_index, c.equations[1].type_index),
@@ -4741,7 +4852,7 @@ fn the_newer_of_two_locally_abstract_types_is_expanded_once() {
     // equation (compiler/ml/ctype.ml:1226; R3s).
     c.g.level = 4;
     let (left, right) = (constr(&mut c, N1, &[]), constr(&mut c, N0, &[]));
-    assert!(c.unify(left, right).is_ok());
+    assert!(c.unify(&mut Fresh::default(), left, right).is_ok());
     assert_eq!((c.g.repr(left), c.g.repr(right)), (left, right));
     // The unification traced GADT instances (an equation is a local
     // constraint), so once R3s is built the expansion is in the node's
@@ -4756,7 +4867,7 @@ fn the_newer_of_two_locally_abstract_types_is_expanded_once() {
     // now on the right. The `n1` node stays a node, and the `n0` node is
     // linked to a node of `n0`.
     let (left, right) = (constr(&mut c, N0, &[]), constr(&mut c, N1, &[]));
-    assert!(c.unify(left, right).is_ok());
+    assert!(c.unify(&mut Fresh::default(), left, right).is_ok());
     assert_eq!(c.g.repr(right), right);
     assert_eq!(path(&mut c, left), N0);
 }
@@ -4844,14 +4955,18 @@ fn an_equation_names_its_type_only_below_a_structure_or_a_contractive_type() {
         ("d<(a, int)>", Box::new(over_pair(D)), false, true),
     ];
     for (text, build, constrained, added) in cases {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         if constrained {
             c.types.constrained_bits = vec![0; K as usize + 1];
             c.types.constrained_bits[K as usize] = 1;
         }
         let destination = build(&mut c);
         let n0 = constr(&mut c, N0, &[]);
-        assert!(c.unify_pattern(2, true, true, n0, destination).is_ok(), "{text}");
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, true, n0, destination)
+                .is_ok(),
+            "{text}"
+        );
         assert_pattern_left(&c);
         assert_eq!(c.equations.len(), usize::from(added), "{text}");
         let flags = c.types.rows[N0 as usize].flags;
@@ -4925,13 +5040,13 @@ fn a_type_on_the_way_is_skipped_whatever_its_strictness() {
         c.g.link(hole, y);
         (y, x)
     };
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     let (y, _) = build(&mut c);
     assert_eq!(c.non_recursive_abbrev(N0, y), Ok(true));
     assert!(c.frames.is_empty());
     // The same answer a second time: the marks of a call are its own.
     assert_eq!(c.non_recursive_abbrev(N0, y), Ok(true));
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     let (y, x) = build(&mut c);
     let r = constr(&mut c, K2, &[y, x]);
     assert_eq!(c.non_recursive_abbrev(N0, r), Ok(false));
@@ -4986,11 +5101,12 @@ fn a_variable_is_bound_to_a_type_that_holds_it_below_a_structure() {
         };
         for (shape, pattern) in [(0, true), (1, true), (2, true), (3, false), (4, false), (5, true)] {
             for swapped in [false, true] {
-                let (mut c, _) = pattern_checker(mode);
+                let mut c = pattern_checker(mode);
                 let v = var_at(&mut c, 1);
                 let ty = build(&mut c, shape, v);
                 let pair = if swapped { [ty, v] } else { [v, ty] };
-                let result = c.unify_pattern(2, true, true, pair[0], pair[1]);
+                let result =
+                    c.unify_pattern(&mut Fresh::default(), 2, true, true, pair[0], pair[1]);
                 assert_eq!(result.is_ok(), pattern, "{shape} {swapped}");
                 assert_pattern_left(&c);
                 if pattern {
@@ -5002,19 +5118,25 @@ fn a_variable_is_bound_to_a_type_that_holds_it_below_a_structure() {
                     assert_eq!(c.g.repr(v), v, "{shape} {swapped}");
                 }
                 // Expression mode refuses every one of them.
-                let (mut c, _) = pattern_checker(mode);
+                let mut c = pattern_checker(mode);
                 let v = var_at(&mut c, 1);
                 let ty = build(&mut c, shape, v);
                 let pair = if swapped { [ty, v] } else { [v, ty] };
-                assert!(c.unify(pair[0], pair[1]).is_err(), "{shape} {swapped}");
+                assert!(
+                    c.unify(&mut Fresh::default(), pair[0], pair[1]).is_err(),
+                    "{shape} {swapped}"
+                );
             }
         }
         // The levels below the structure are lowered.
-        let (mut c, _) = pattern_checker(mode);
+        let mut c = pattern_checker(mode);
         let (v, w) = (var_at(&mut c, 1), var_at(&mut c, 2));
         let inner = tuple(&mut c, &[w, v]);
         let ty = tuple(&mut c, &[v, inner]);
-        assert!(c.unify_pattern(2, true, true, v, ty).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, true, v, ty)
+                .is_ok()
+        );
         for node in [ty, inner, w] {
             assert_eq!(c.g.nodes[node.0 as usize].level, 1);
         }
@@ -5044,11 +5166,13 @@ fn pattern_mode_at_ten_thousand() {
         ty
     };
     let structures = |n: u32| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let (left, right) = (chain(&mut c, n), chain(&mut c, n));
         let nodes = c.g.nodes.len();
         let mut result = Err(super::unify::Clash);
-        let count = steps::scope(|| result = c.unify_pattern(2, true, true, left, right));
+        let count = steps::scope(|| {
+            result = c.unify_pattern(&mut Fresh::default(), 2, true, true, left, right)
+        });
         assert!(result.is_ok());
         assert_pattern_left(&c);
         // The nullary `int` pairs are linked in every mode
@@ -5063,16 +5187,17 @@ fn pattern_mode_at_ten_thousand() {
     assert!(large <= 11 * small, "structures: {small} {large}");
 
     let reified = |n: u32| {
-        let (mut c, asked) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
+        let mut outside = Fresh::default();
         let variables: Vec<Ty> = (0..n).map(|_| var(&mut c)).collect();
         let mut elements = variables.clone();
         elements.extend(&variables);
         let ty = tuple(&mut c, &elements);
         c.newtype_level = 2;
         let mut result = Err(super::unify::Clash);
-        let count = steps::scope(|| result = c.reify(ty));
+        let count = steps::scope(|| result = c.reify(&mut outside, ty));
         assert!(result.is_ok());
-        assert_eq!(asked.borrow().len(), n as usize);
+        assert_eq!(outside.asked.len(), n as usize);
         count
     };
     let (small, large) = (reified(1_000), reified(10_000));
@@ -5081,23 +5206,24 @@ fn pattern_mode_at_ten_thousand() {
     // A chain of n tuples, each naming the one below twice, over one
     // variable: n + 1 nodes and 2^n paths. Every node is visited once.
     let shared = |n: u32| {
-        let (mut c, asked) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
+        let mut outside = Fresh::default();
         let mut ty = var(&mut c);
         for _ in 0..n {
             ty = tuple(&mut c, &[ty, ty]);
         }
         c.newtype_level = 2;
         let mut result = Err(super::unify::Clash);
-        let count = steps::scope(|| result = c.reify(ty));
+        let count = steps::scope(|| result = c.reify(&mut outside, ty));
         assert!(result.is_ok());
-        assert_eq!(asked.borrow().len(), 1);
+        assert_eq!(outside.asked.len(), 1);
         count
     };
     let (small, large) = (shared(1_000), shared(10_000));
     assert!(large <= 11 * small, "reify of shared nodes: {small} {large}");
 
     let equations = |n: u32| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let first = c.types.rows.len() as u32;
         for _ in 0..n {
             let row = c.types.rows[T as usize];
@@ -5107,7 +5233,10 @@ fn pattern_mode_at_ten_thousand() {
         let count = steps::scope(|| {
             for index in 0..n {
                 let (ty, int) = (constr(&mut c, first + index, &[]), constr(&mut c, INT, &[]));
-                assert!(c.unify_pattern(2, true, true, ty, int).is_ok());
+                assert!(
+                    c.unify_pattern(&mut Fresh::default(), 2, true, true, ty, int)
+                        .is_ok()
+                );
             }
             assert_eq!(c.equations.len(), n as usize);
             c.cut_equations(0);
@@ -5136,7 +5265,7 @@ fn pattern_mode_at_ten_thousand() {
 #[test]
 fn an_equation_over_ten_thousand_shared_nodes_is_linear() {
     let run = |n: u32, strict: bool, bottom: u32| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         if strict {
             c.types.constrained_bits = vec![0; K2 as usize + 1];
             c.types.constrained_bits[K2 as usize] = 3;
@@ -5228,17 +5357,23 @@ fn duplicate_copies_below_a_generic_node() {
 #[test]
 fn an_argument_that_is_not_injective_is_tried_and_then_reified() {
     for mode in [Mode::Success, Mode::Explain] {
-        let (mut c, _) = pattern_checker(mode);
+        let mut c = pattern_checker(mode);
         let (n0, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
         let (left, right) = (constr(&mut c, K, &[n0]), constr(&mut c, K, &[int]));
-        assert!(c.unify_pattern(2, true, false, left, right).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, false, left, right)
+                .is_ok()
+        );
         assert_pattern_left(&c);
         assert!(c.equations.is_empty());
         assert_eq!(c.g.speculation_depth, 0);
 
         let (v, int) = (var(&mut c), constr(&mut c, INT, &[]));
         let (left, right) = (constr(&mut c, K, &[v]), constr(&mut c, K, &[int]));
-        assert!(c.unify_pattern(2, true, false, left, right).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, false, left, right)
+                .is_ok()
+        );
         assert_eq!(c.g.repr(v), int);
 
         let ints = |c: &mut Checker, n: usize| {
@@ -5249,7 +5384,10 @@ fn an_argument_that_is_not_injective_is_tried_and_then_reified() {
         let (two, three) = (ints(&mut c, 2), ints(&mut c, 3));
         let (l, r) = (tuple(&mut c, &[v, two]), tuple(&mut c, &[int, three]));
         let (left, right) = (constr(&mut c, K, &[l]), constr(&mut c, K, &[r]));
-        assert!(c.unify_pattern(2, true, false, left, right).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, false, left, right)
+                .is_ok()
+        );
         assert_pattern_left(&c);
         let node = c.g.repr(v);
         assert_eq!(path(&mut c, node), FRESH);
@@ -5260,7 +5398,10 @@ fn an_argument_that_is_not_injective_is_tried_and_then_reified() {
         let (two, three) = (ints(&mut c, 2), ints(&mut c, 3));
         let (l, r) = (tuple(&mut c, &[w, two]), tuple(&mut c, &[string, three]));
         let (left, right) = (constr(&mut c, K2, &[v, l]), constr(&mut c, K2, &[int, r]));
-        assert!(c.unify_pattern(2, true, false, left, right).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, false, left, right)
+                .is_ok()
+        );
         assert_pattern_left(&c);
         assert_eq!(c.g.repr(v), int);
         let node = c.g.repr(w);
@@ -5271,7 +5412,10 @@ fn an_argument_that_is_not_injective_is_tried_and_then_reified() {
         c.types.injective_bits[K as usize] = 1;
         let (n0, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
         let (left, right) = (constr(&mut c, K, &[n0]), constr(&mut c, K, &[int]));
-        assert!(c.unify_pattern(2, true, false, left, right).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, false, left, right)
+                .is_ok()
+        );
         assert_eq!(c.equations.len(), 1);
     }
 }
@@ -5294,11 +5438,11 @@ fn an_argument_that_is_not_injective_is_tried_and_then_reified() {
 #[test]
 fn rows_that_clash_are_reified_and_compared() {
     for mode in [Mode::Success, Mode::Explain] {
-        let (mut c, _) = pattern_checker(mode);
+        let mut c = pattern_checker(mode);
         let (more1, more2) = (var(&mut c), var(&mut c));
         let fixed = variant_at(&mut c, 2, &[("A", Tag::Present(None))], more1, false, NONE);
         c.newtype_level = 2;
-        assert!(c.reify(fixed).is_ok());
+        assert!(c.reify(&mut Fresh::default(), fixed).is_ok());
         c.newtype_level = 0;
         assert!(shape(&mut c, fixed).contains("fixed"));
         let open = variant_at(
@@ -5309,7 +5453,10 @@ fn rows_that_clash_are_reified_and_compared() {
             false,
             NONE,
         );
-        assert!(c.unify_pattern(2, true, true, fixed, open).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), 2, true, true, fixed, open)
+                .is_ok()
+        );
         assert_pattern_left(&c);
         assert_eq!((c.g.repr(fixed), c.g.repr(open)), (fixed, open));
         assert!(shape(&mut c, open).contains("fixed"));
@@ -5328,7 +5475,7 @@ fn rows_that_clash_are_reified_and_compared() {
             );
             let left = variant_at(&mut c, 2, &[("A", Tag::Present(None))], nil1, true, NONE);
             let right = variant_at(&mut c, 2, &[("B", Tag::Present(None))], nil2, true, NONE);
-            let result = c.unify_pattern(2, generate, true, left, right);
+            let result = c.unify_pattern(&mut Fresh::default(), 2, generate, true, left, right);
             assert_eq!(result.is_err(), clash);
             assert_pattern_left(&c);
             assert_eq!((c.g.repr(left), c.g.repr(right)), (left, right));
@@ -5354,12 +5501,12 @@ fn rows_that_clash_are_reified_and_compared() {
 /// - `d<int>` against `e<int>`, two data types: what the supplier
 ///   answers: `Clash`; `Members` with no pair: compatible; `Members`
 ///   after pushing the pair of `int` and `string`: a clash; with no
-///   supplier: a clash (CHECKER_REWRITE 8.9, "No supplier").
+///   answer (`Declines`): a clash, and the unit is declined.
 ///
 /// Reaches: R3r.
 #[test]
 fn mcomp_answers_by_the_declarations() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     let int = |c: &mut Checker| constr(c, INT, &[]);
     let (v, i, s, t) = (
         var(&mut c),
@@ -5396,7 +5543,7 @@ fn mcomp_answers_by_the_declarations() {
         (d_int, d_string, true),
     ] {
         assert_eq!(
-            c.mcomp(left, right).is_ok(),
+            c.mcomp(&mut Fresh::default(), left, right).is_ok(),
             compatible,
             "{left:?} {right:?}"
         );
@@ -5407,27 +5554,23 @@ fn mcomp_answers_by_the_declarations() {
     }
     c.types.injective_bits = vec![0; D as usize + 1];
     c.types.injective_bits[D as usize] = 1;
-    assert!(c.mcomp(d_int, d_string).is_err());
+    assert!(c.mcomp(&mut Fresh::default(), d_int, d_string).is_err());
 
     let e_int = {
         let a = int(&mut c);
         constr(&mut c, E, &[a])
     };
-    let supplier = |answer: DeclMatch, members: Vec<[Ty; 2]>| -> Option<Box<dyn LocalDecls>> {
-        Some(Box::new(Fresh {
-            next: FRESH,
-            asked: Default::default(),
-            answer,
-            members,
-        }))
+    assert!(c.mcomp(&mut Fresh::default(), d_int, e_int).is_err());
+    let mut outside = Fresh {
+        answer: DeclMatch::Members,
+        ..Fresh::default()
     };
-    assert!(c.mcomp(d_int, e_int).is_err());
-    c.locals = supplier(DeclMatch::Members, Vec::new());
-    assert!(c.mcomp(d_int, e_int).is_ok());
-    c.locals = supplier(DeclMatch::Members, vec![[i, s]]);
-    assert!(c.mcomp(d_int, e_int).is_err());
-    c.locals = None;
-    assert!(c.mcomp(d_int, e_int).is_err());
+    assert!(c.mcomp(&mut outside, d_int, e_int).is_ok());
+    outside.members = vec![[i, s]];
+    assert!(c.mcomp(&mut outside, d_int, e_int).is_err());
+    assert_eq!(c.declined, None);
+    assert!(c.mcomp(&mut Declines, d_int, e_int).is_err());
+    assert_eq!(c.declined, Some(Declined::GadtMatch));
     assert!(c.compatible.keys.is_empty());
 }
 
@@ -5446,7 +5589,7 @@ fn mcomp_answers_by_the_declarations() {
 #[test]
 fn mcomp_at_ten_thousand() {
     let run = |n: u32| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let chain = |c: &mut Checker| {
             let mut ty = constr(c, T, &[]);
             for _ in 0..n {
@@ -5461,7 +5604,7 @@ fn mcomp_at_ten_thousand() {
             tuple(&mut c, &vec![b; n as usize]),
         );
         let mut result = Err(super::unify::Clash);
-        let count = steps::scope(|| result = c.mcomp(left, right));
+        let count = steps::scope(|| result = c.mcomp(&mut Fresh::default(), left, right));
         assert!(result.is_ok());
         assert!(c.compatible.keys.is_empty() && c.frames.is_empty());
         count
@@ -5486,7 +5629,7 @@ fn mcomp_at_ten_thousand() {
 #[test]
 fn recovering_ten_thousand_attempts_is_linear() {
     let run = |n: u32| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let side = |c: &mut Checker, width: usize| {
             let elements: Vec<Ty> = (0..n)
                 .map(|_| {
@@ -5499,7 +5642,9 @@ fn recovering_ten_thousand_attempts_is_linear() {
         };
         let (left, right) = (side(&mut c, 2), side(&mut c, 3));
         let mut result = Err(super::unify::Clash);
-        let count = steps::scope(|| result = c.unify_pattern(2, true, false, left, right));
+        let count = steps::scope(|| {
+            result = c.unify_pattern(&mut Fresh::default(), 2, true, false, left, right)
+        });
         assert!(result.is_ok());
         assert_pattern_left(&c);
         assert_eq!(c.g.speculation_depth, 0);
@@ -5527,7 +5672,7 @@ fn recovering_ten_thousand_attempts_is_linear() {
 #[test]
 fn mcomp_on_ten_thousand_fields_and_tags_is_linear() {
     let run = |n: u32, rows: bool| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let chain = |c: &mut Checker| {
             let mut ty = constr(c, T, &[]);
             for _ in 0..n {
@@ -5551,7 +5696,7 @@ fn mcomp_on_ten_thousand_fields_and_tags_is_linear() {
         let (a, b) = (chain(&mut c), chain(&mut c));
         let (left, right) = (side(&mut c, a), side(&mut c, b));
         let mut result = Err(super::unify::Clash);
-        let count = steps::scope(|| result = c.mcomp(left, right));
+        let count = steps::scope(|| result = c.mcomp(&mut Fresh::default(), left, right));
         assert!(result.is_ok());
         assert!(c.compatible.keys.is_empty() && c.frames.is_empty());
         assert!(count >= u64::from(n), "{count}");
@@ -5599,7 +5744,7 @@ fn mcomp_on_ten_thousand_fields_and_tags_is_linear() {
 #[test]
 fn recovering_inside_ten_thousand_nested_attempts_is_linear() {
     let run = |n: u32| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let side = |c: &mut Checker, tag: &str| {
             let mut ty = constr(c, INT, &[]);
             for _ in 0..n {
@@ -5613,7 +5758,9 @@ fn recovering_inside_ten_thousand_nested_attempts_is_linear() {
         };
         let (left, right) = (side(&mut c, "B"), side(&mut c, "C"));
         let (mut result, mut deepest) = (Err(super::unify::Clash), 0);
-        let count = steps::scope(|| result = c.unify_pattern(2, false, false, left, right));
+        let count = steps::scope(|| {
+            result = c.unify_pattern(&mut Fresh::default(), 2, false, false, left, right)
+        });
         assert!(result.is_ok());
         assert_pattern_left(&c);
         assert_eq!(c.g.speculation_depth, 0);
@@ -5653,14 +5800,14 @@ fn recovering_inside_ten_thousand_nested_attempts_is_linear() {
 fn a_named_row_on_the_left_loses_its_arguments_in_pattern_mode() {
     for mode in [Mode::Success, Mode::Explain] {
         for pattern in [true, false] {
-            let (mut c, _) = pattern_checker(mode);
+            let mut c = pattern_checker(mode);
             let y = var(&mut c);
             let named = named_row(&mut c, 2, "A", Some(y));
             let other = named_row(&mut c, 2, "B", None);
             let result = if pattern {
-                c.unify_pattern(2, true, true, named, other)
+                c.unify_pattern(&mut Fresh::default(), 2, true, true, named, other)
             } else {
-                c.unify(named, other)
+                c.unify(&mut Fresh::default(), named, other)
             };
             assert!(result.is_ok());
             assert_eq!(c.g.repr(named) == named, pattern);
@@ -5853,7 +6000,7 @@ fn matching_the_fields_of_a_fixed_copy_at_ten_thousand_is_linear() {
 /// Reaches: R3h.
 #[test]
 fn the_occurrence_test_of_pattern_mode_keeps_its_set_per_path() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     let level = std::mem::replace(&mut c.g.level, GENERIC);
     let parameter = var(&mut c);
     let body = constr(&mut c, INT, &[]);
@@ -5868,7 +6015,10 @@ fn the_occurrence_test_of_pattern_mode_keeps_its_set_per_path() {
     let x = constr(&mut c, K2, &[cycle, pair]);
     c.g.link(hole, x);
     let r = constr(&mut c, K2, &[cycle, x]);
-    assert!(c.unify_pattern(2, true, true, u, r).is_ok());
+    assert!(
+        c.unify_pattern(&mut Fresh::default(), 2, true, true, u, r)
+            .is_ok()
+    );
     assert_pattern_left(&c);
     assert_eq!(c.g.repr(u), c.g.repr(r));
 }
@@ -5902,7 +6052,7 @@ fn the_occurrence_test_keeps_its_set_per_path() {
             let r = constr(&mut c, K2, &[cycle, x]);
             c.types.open_group = true;
             assert!(c.occur(u, r).is_ok(), "{mode:?} {tuples}");
-            assert!(c.unify(u, r).is_ok(), "{mode:?} {tuples}");
+            assert!(c.unify(&mut NoOutside, u, r).is_ok(), "{mode:?} {tuples}");
             assert_eq!(c.g.repr(u), c.g.repr(r));
         }
     }
@@ -5950,7 +6100,7 @@ fn shared_types_are_walked_once_outside_a_group() {
 #[test]
 fn the_occurrence_test_of_pattern_mode_at_ten_thousand_is_linear() {
     fn run(n: u32) -> u64 {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let v = var_at(&mut c, 1);
         let int = constr(&mut c, INT, &[]);
         let mut ty = tuple(&mut c, &[v, int]);
@@ -5958,7 +6108,8 @@ fn the_occurrence_test_of_pattern_mode_at_ten_thousand_is_linear() {
             ty = constr(&mut c, K2, &[ty, ty]);
         }
         let mut result = Err(super::unify::Clash);
-        let count = steps::scope(|| result = c.unify_pattern(2, true, true, v, ty));
+        let count =
+            steps::scope(|| result = c.unify_pattern(&mut Fresh::default(), 2, true, true, v, ty));
         assert!(result.is_ok());
         assert_pattern_left(&c);
         assert_eq!(c.g.repr(v), c.g.repr(ty));
@@ -5981,7 +6132,7 @@ fn the_occurrence_test_of_pattern_mode_at_ten_thousand_is_linear() {
 /// [`pattern_checker`] with the current level 3: the sources of the R3q
 /// tests are built at level 1 or generic, so a copy is told by its level.
 pub(super) fn poly_checker() -> Checker {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     c.g.level = 3;
     c
 }
@@ -6769,11 +6920,14 @@ pub(super) const CASE: u32 = 5;
 /// What `type rec t<_> = Int: t<int>` and `switch x { | Int => ... }`
 /// with `x: t<a>` leave (CHECKER_DEPARTURES A1).
 fn case_checker(mode: Mode) -> Checker {
-    let (mut c, _) = pattern_checker(mode);
+    let mut c = pattern_checker(mode);
     c.g.level = CASE;
     c.enter_instance_scope(CASE);
     let (n0, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
-    assert!(c.unify_pattern(CASE, true, true, n0, int).is_ok());
+    assert!(
+        c.unify_pattern(&mut Fresh::default(), CASE, true, true, n0, int)
+            .is_ok()
+    );
     assert_eq!(c.equations.len(), 1);
     c.g.level = CASE + 1;
     c
@@ -6783,7 +6937,7 @@ fn case_checker(mode: Mode) -> Checker {
 /// unification that expands `y` under tracing.
 fn used_at_int(c: &mut Checker) -> (Ty, Ty) {
     let (y, int) = (constr(c, N0, &[]), constr(c, INT, &[]));
-    assert!(c.unify(y, int).is_ok());
+    assert!(c.unify(&mut NoOutside, y, int).is_ok());
     (y, int)
 }
 
@@ -6831,15 +6985,15 @@ fn an_expansion_under_tracing_gives_the_set_its_first_members() {
     // The result of the `if` is a variable made outside the case: the
     // branch `y` may not come down to it (p01).
     let result = var_at(&mut c, CASE - 1);
-    assert!(c.unify(result, y).is_err());
+    assert!(c.unify(&mut Fresh::default(), result, y).is_err());
     assert_eq!(c.g.nodes[y.0 as usize].level, CASE + 1);
     // A node of `int` that is no member comes down (p03: the annotation).
     let (result, annotation) = (var_at(&mut c, CASE - 1), constr(&mut c, INT, &[]));
-    assert!(c.unify(result, annotation).is_ok());
+    assert!(c.unify(&mut Fresh::default(), result, annotation).is_ok());
     assert_eq!(c.g.nodes[annotation.0 as usize].level, CASE - 1);
     // Inside the case a member is used freely (p04: `y + 1`).
     let inside = var_at(&mut c, CASE);
-    assert!(c.unify(inside, y).is_ok());
+    assert!(c.unify(&mut Fresh::default(), inside, y).is_ok());
 }
 
 /// A node below the level of its equation is not expanded under tracing:
@@ -6860,7 +7014,7 @@ fn an_expansion_under_tracing_gives_the_set_its_first_members() {
 fn a_node_below_its_equation_is_not_expanded_under_tracing() {
     let mut c = case_checker(Mode::Explain);
     let (below, int) = (constr_at(&mut c, CASE - 1, N0, &[]), constr_at(&mut c, CASE - 1, INT, &[]));
-    assert!(c.unify(below, int).is_err());
+    assert!(c.unify(&mut Fresh::default(), below, int).is_err());
     let &[node, variable] = c.trace.last().expect("the pair of the refusal");
     assert_eq!(node, below);
     let variable = c.g.nodes[variable.0 as usize];
@@ -6955,12 +7109,16 @@ fn unify2_adds_the_chain_of_the_side_that_is_in_no_set() {
     for swapped in [false, true] {
         let mut c = case_checker(Mode::Success);
         let (y, w) = (constr(&mut c, N0, &[]), constr(&mut c, MYINT, &[]));
-        let result = if swapped { c.unify(w, y) } else { c.unify(y, w) };
+        let result = if swapped {
+            c.unify(&mut Fresh::default(), w, y)
+        } else {
+            c.unify(&mut Fresh::default(), y, w)
+        };
         assert!(result.is_ok());
         assert_eq!(c.instance_level(w), CASE, "swapped: {swapped}");
         // `w` was linked or kept; what it expanded to is a member too.
         let below = var_at(&mut c, CASE - 1);
-        assert!(c.unify(below, w).is_err());
+        assert!(c.unify(&mut Fresh::default(), below, w).is_err());
     }
 }
 
@@ -7066,7 +7224,7 @@ fn a_restore_undoes_an_addition_and_a_keep_keeps_it() {
     // A member is found by its representative (env.ml:1314-1323).
     let (variable, member) = (var(&mut c), constr(&mut c, INT, &[]));
     c.add_instances(CASE, &[variable]);
-    assert!(c.unify(variable, member).is_ok());
+    assert!(c.unify(&mut NoOutside, variable, member).is_ok());
     assert_eq!(c.instance_level(member), CASE);
 }
 
@@ -7093,7 +7251,7 @@ fn a_restore_undoes_an_addition_and_a_keep_keeps_it() {
 /// Reaches: R3h, R3s.
 #[test]
 fn leaving_a_case_puts_its_environment_back() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     c.g.level = CASE;
     let outer = c.enter_instance_scope(CASE);
     assert_eq!((outer.equations, outer.scope, outer.local), (0, NONE, 0));
@@ -7101,7 +7259,10 @@ fn leaving_a_case_puts_its_environment_back() {
     c.add_instances(CASE, &[shared]);
     let inner = c.enter_instance_scope(CASE + 2);
     let (n0, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
-    assert!(c.unify_pattern(CASE + 2, true, true, n0, int).is_ok());
+    assert!(
+        c.unify_pattern(&mut Fresh::default(), CASE + 2, true, true, n0, int)
+            .is_ok()
+    );
     assert_ne!(c.gadt & GADT_LOCAL, 0);
     c.add_instances(CASE + 2, &[shared]);
     assert_eq!(c.instance_level(shared), CASE + 2);
@@ -7157,7 +7318,7 @@ fn an_existential_type_alone_turns_tracing_on() {
         c.expand_head(pa, ExpandMode::Safe).unwrap();
         assert_ne!(c.find_expansion(pa, false).0, NONE);
         let (left, right) = (constr(&mut c, MYINT, &[]), constr(&mut c, INT, &[]));
-        assert!(c.unify(left, right).is_ok());
+        assert!(c.unify(&mut NoOutside, left, right).is_ok());
         assert_eq!(c.gadt & GADT_TRACING, 0);
         // Forgotten when tracing was turned on; kept otherwise.
         assert_eq!(c.find_expansion(pa, false).0 == NONE, local);
@@ -7210,12 +7371,12 @@ fn a_constructor_expanded_under_tracing_is_not_linked_at_once() {
     let mut c = case_checker(Mode::Success);
     let (y, z, int) = (constr(&mut c, N0, &[]), constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
     let (left, right) = (tuple(&mut c, &[y, y]), tuple(&mut c, &[int, z]));
-    assert!(c.unify(left, right).is_ok());
+    assert!(c.unify(&mut Fresh::default(), left, right).is_ok());
     assert_eq!((c.g.repr(y), c.g.repr(z)), (y, z));
     // Without a cached expansion the same two nodes link.
     let mut c = case_checker(Mode::Success);
     let (y, z) = (constr(&mut c, N0, &[]), constr(&mut c, N0, &[]));
-    assert!(c.unify(y, z).is_ok());
+    assert!(c.unify(&mut Fresh::default(), y, z).is_ok());
     assert_eq!(c.g.repr(y), z);
 }
 
@@ -7244,7 +7405,7 @@ fn the_wrappers_of_the_kernel_trace_by_themselves() {
     assert_eq!(c.instance_level(result), CASE);
     assert_eq!(c.gadt & GADT_TRACING, 0);
     let outside = var_at(&mut c, CASE - 1);
-    assert!(c.unify(outside, result).is_err());
+    assert!(c.unify(&mut Fresh::default(), outside, result).is_err());
     // `unify_var` and `non_recursive_abbrev`: a memorized expansion of a
     // constructor with an argument is forgotten by each.
     let memorized = |c: &mut Checker| {
@@ -7256,7 +7417,7 @@ fn the_wrappers_of_the_kernel_trace_by_themselves() {
     };
     let pa = memorized(&mut c);
     let (variable, int) = (var(&mut c), constr(&mut c, INT, &[]));
-    assert!(c.unify_var(variable, int).is_ok());
+    assert!(c.unify_var(&mut Fresh::default(), variable, int).is_ok());
     assert_eq!((c.find_expansion(pa, false).0, c.gadt & GADT_TRACING), (NONE, 0));
     let pa = memorized(&mut c);
     let int = constr(&mut c, INT, &[]);
@@ -7267,7 +7428,7 @@ fn the_wrappers_of_the_kernel_trace_by_themselves() {
     c.gadt &= !GADT_LOCAL;
     let pa = memorized(&mut c);
     let (variable, int) = (var(&mut c), constr(&mut c, INT, &[]));
-    assert!(c.unify_var(variable, int).is_ok());
+    assert!(c.unify_var(&mut Fresh::default(), variable, int).is_ok());
     assert_eq!(c.non_recursive_abbrev(N1, int), Ok(true));
     assert_ne!(c.find_expansion(pa, false).0, NONE);
     assert_eq!(mark.local, GADT_LOCAL);
@@ -7292,14 +7453,17 @@ fn the_wrappers_of_the_kernel_trace_by_themselves() {
 /// Reaches: R3h, R3r, R3s.
 #[test]
 fn a_pair_after_the_first_equation_of_a_pattern_is_traced() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     c.g.level = CASE;
     c.enter_instance_scope(CASE);
     let (a1, a2) = (constr(&mut c, N0, &[]), constr(&mut c, N0, &[]));
     let (i1, i2) = (constr(&mut c, INT, &[]), constr(&mut c, INT, &[]));
     let (left, right) = (tuple(&mut c, &[a1, a2]), tuple(&mut c, &[i1, i2]));
     assert_eq!(c.gadt, 0);
-    assert!(c.unify_pattern(CASE, true, true, left, right).is_ok());
+    assert!(
+        c.unify_pattern(&mut Fresh::default(), CASE, true, true, left, right)
+            .is_ok()
+    );
     assert_eq!(c.equations.len(), 1);
     assert_eq!(c.gadt, GADT_LOCAL | GADT_MEMBER);
     assert!(c.frames.is_empty());
@@ -7470,7 +7634,7 @@ fn the_marks_of_a_walk_survive_an_addition_to_an_instance_set() {
 /// an arrow at the top (the arrow is not searched while not strict,
 /// `| _ -> if strict then ...`, compiler/ml/ctype.ml:1525-1529).
 fn arrow_case_checker() -> Checker {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     c.g.level = CASE;
     c.enter_instance_scope(CASE);
     let (n0, inner, int) = (
@@ -7479,7 +7643,10 @@ fn arrow_case_checker() -> Checker {
         constr(&mut c, INT, &[]),
     );
     let destination = arrow(&mut c, &[int], inner);
-    assert!(c.unify_pattern(CASE, true, true, n0, destination).is_ok());
+    assert!(
+        c.unify_pattern(&mut Fresh::default(), CASE, true, true, n0, destination)
+            .is_ok()
+    );
     assert_eq!(c.equations.len(), 1);
     c.g.level = CASE + 1;
     c
@@ -7706,24 +7873,24 @@ fn moregeneral_instantiates_what_may_be_and_keeps_its_links() {
     };
     let (general, special) = (identity(&mut c), ints(&mut c));
     let level = c.g.level;
-    assert!(c.moregeneral(false, general, special));
-    assert!(!c.moregeneral(false, special, general));
+    assert!(c.moregeneral(&mut NoOutside, false, general, special));
+    assert!(!c.moregeneral(&mut NoOutside, false, special, general));
     let (a, b) = (var_at(&mut c, GENERIC), var_at(&mut c, GENERIC));
     let two = arrow_at(&mut c, GENERIC, &[a], b);
-    assert!(c.moregeneral(false, two, general));
-    assert!(!c.moregeneral(false, general, two));
+    assert!(c.moregeneral(&mut NoOutside, false, two, general));
+    assert!(!c.moregeneral(&mut NoOutside, false, general, two));
     // The schemes themselves are untouched: every link went to a copy.
     assert_eq!((c.g.repr(a), c.g.repr(b)), (a, b));
     // A weak variable.
     let w = var_at(&mut c, 2);
     let weak = arrow_at(&mut c, 2, &[w], w);
-    assert!(!c.moregeneral(false, weak, special));
+    assert!(!c.moregeneral(&mut NoOutside, false, weak, special));
     assert_eq!(c.g.repr(w), w);
-    assert!(c.moregeneral(true, weak, special));
+    assert!(c.moregeneral(&mut NoOutside, true, weak, special));
     assert_eq!(path(&mut c, w), INT);
     let w = var_at(&mut c, 2);
     let weak = arrow_at(&mut c, 2, &[w], w);
-    assert!(!c.moregeneral(true, weak, general));
+    assert!(!c.moregeneral(&mut NoOutside, true, weak, general));
     assert_eq!(c.g.repr(w), w);
     assert_eq!((c.g.level, c.frames.len(), c.scopes.len(), c.trace.len()), (level, 0, 0, 0));
 }
@@ -7769,16 +7936,16 @@ fn equal_renames_bijectively_and_restores() {
     let myint = constr_at(&mut c, GENERIC, MYINT, &[]);
     let int = constr_at(&mut c, GENERIC, INT, &[]);
     let before = c.g.nodes.clone();
-    assert!(c.equal(true, &[ab], &[cd]));
-    assert!(!c.equal(false, &[ab], &[cd]));
-    assert!(c.equal(false, &[ab], &[ab]));
-    assert!(!c.equal(true, &[aa], &[cd]));
-    assert!(!c.equal(true, &[ab], &[cc]));
-    assert!(c.equal(true, &[aa], &[cc]));
-    assert!(c.equal(true, &[ab, aa], &[cd, cc]));
-    assert!(!c.equal(true, &[ab, ab], &[cd, cc]));
-    assert!(!c.equal(true, &[ab], &[cd, cc]));
-    assert!(c.equal(false, &[myint], &[int]));
+    assert!(c.equal(&mut NoOutside, true, &[ab], &[cd]));
+    assert!(!c.equal(&mut NoOutside, false, &[ab], &[cd]));
+    assert!(c.equal(&mut NoOutside, false, &[ab], &[ab]));
+    assert!(!c.equal(&mut NoOutside, true, &[aa], &[cd]));
+    assert!(!c.equal(&mut NoOutside, true, &[ab], &[cc]));
+    assert!(c.equal(&mut NoOutside, true, &[aa], &[cc]));
+    assert!(c.equal(&mut NoOutside, true, &[ab, aa], &[cd, cc]));
+    assert!(!c.equal(&mut NoOutside, true, &[ab, ab], &[cd, cc]));
+    assert!(!c.equal(&mut NoOutside, true, &[ab], &[cd, cc]));
+    assert!(c.equal(&mut NoOutside, false, &[myint], &[int]));
     assert_eq!(c.g.nodes[..before.len()], before[..]);
     // The expansion above wrote nothing that is logged, so the memo of
     // `myint` is still there (`backtrack` cleans the memos only after a
@@ -7787,7 +7954,7 @@ fn equal_renames_bijectively_and_restores() {
     assert_ne!(c.memo.live, 0);
     c.cleanup_abbrev();
     c.types.rows[MYINT as usize].flags = PRIVATE;
-    assert!(!c.equal(false, &[myint], &[int]));
+    assert!(!c.equal(&mut NoOutside, false, &[myint], &[int]));
     assert_eq!(c.g.nodes[..before.len()], before[..]);
     assert_eq!((c.frames.len(), c.scopes.len(), c.trace.len(), c.saved.len()), (0, 0, 0, 0));
 }
@@ -7839,11 +8006,11 @@ fn matches_instantiates_nothing_of_its_first_argument() {
         let (i, j) = (constr_at(&mut c, 2, INT, &[]), constr_at(&mut c, 2, INT, &[]));
         let ints = tuple_at(&mut c, 2, &[i, j]);
         let before = c.g.nodes.clone();
-        assert!(c.matches(ab, cd));
-        assert!(!c.matches(ab, cc));
-        assert!(!c.matches(ab, int_d));
-        assert!(c.matches(ints, cd));
-        assert!(c.matches(cc, ab));
+        assert!(c.matches(&mut NoOutside, ab, cd));
+        assert!(!c.matches(&mut NoOutside, ab, cc));
+        assert!(!c.matches(&mut NoOutside, ab, int_d));
+        assert!(c.matches(&mut NoOutside, ints, cd));
+        assert!(c.matches(&mut NoOutside, cc, ab));
         assert_eq!(c.g.nodes[..before.len()], before[..], "{mode:?}");
         assert!(!c.unexplained_failure);
         assert_eq!((c.frames.len(), c.trace.len(), c.rigid_vars.len()), (0, 0, 0));
@@ -7889,8 +8056,8 @@ fn matches_does_not_let_a_row_gain_a_tag() {
     let (a2, _) = open(&mut c, &[("A", Tag::Present(None))]);
     let (ab, _) = open(&mut c, &[("A", Tag::Present(None)), ("B", Tag::Present(None))]);
     let before = c.g.nodes.clone();
-    assert!(c.matches(a1, a2));
-    assert!(!c.matches(a1, ab));
+    assert!(c.matches(&mut NoOutside, a1, a2));
+    assert!(!c.matches(&mut NoOutside, a1, ab));
     assert_eq!(c.g.nodes[more1.0 as usize].tag(), VAR);
     assert_eq!(c.g.nodes[..before.len()], before[..]);
 }
@@ -7929,15 +8096,15 @@ fn relations_at_ten_thousand() {
     let run = |n: u32| -> [u64; 4] {
         let mut c = checker(Mode::Success);
         let (l, r) = (wide_vars(&mut c, n, GENERIC), wide_vars(&mut c, n, GENERIC));
-        let renamed = steps::scope(|| assert!(c.equal(true, &[l], &[r])));
+        let renamed = steps::scope(|| assert!(c.equal(&mut NoOutside, true, &[l], &[r])));
         let (l, r) = (chain(&mut c, n), chain(&mut c, n));
-        let deep = steps::scope(|| assert!(c.equal(false, &[l], &[r])));
+        let deep = steps::scope(|| assert!(c.equal(&mut NoOutside, false, &[l], &[r])));
         let (l, r) = (wide_vars(&mut c, n, 2), wide_vars(&mut c, n, 2));
-        let matched = steps::scope(|| assert!(c.matches(l, r)));
+        let matched = steps::scope(|| assert!(c.matches(&mut NoOutside, l, r)));
         let general = wide_vars(&mut c, n, GENERIC);
         let ints: Vec<Ty> = (0..n).map(|_| constr_at(&mut c, GENERIC, INT, &[])).collect();
         let special = tuple_at(&mut c, GENERIC, &ints);
-        let more = steps::scope(|| assert!(c.moregeneral(false, general, special)));
+        let more = steps::scope(|| assert!(c.moregeneral(&mut NoOutside, false, general, special)));
         [renamed, deep, matched, more]
     };
     let (small, large) = (run(1_000), run(10_000));
@@ -7955,7 +8122,7 @@ fn relations_at_ten_thousand() {
         ty
     };
     let (l, r) = (shared(&mut c), shared(&mut c));
-    let count = steps::scope(|| assert!(c.equal(false, &[l], &[r])));
+    let count = steps::scope(|| assert!(c.equal(&mut NoOutside, false, &[l], &[r])));
     assert!(count <= 500, "{count}");
 }
 
@@ -7992,20 +8159,20 @@ fn relations_over_ten_thousand_fields_and_tags() {
         let (nil1, nil2) = (nil_at(&mut c, GENERIC), nil_at(&mut c, GENERIC));
         let (left, _) = obj(&mut c, &backward, nil1);
         let (right, _) = obj(&mut c, &forward, nil2);
-        let fields = steps::scope(|| assert!(c.equal(false, &[left], &[right])));
+        let fields = steps::scope(|| assert!(c.equal(&mut NoOutside, false, &[left], &[right])));
         let rest = var_at(&mut c, GENERIC);
         let (open, _) = obj(&mut c, &[], rest);
-        let built = steps::scope(|| assert!(c.moregeneral(false, open, right)));
+        let built = steps::scope(|| assert!(c.moregeneral(&mut NoOutside, false, open, right)));
         let names = labels("t", n);
         let forward: Vec<(&str, Tag)> = names.iter().map(|l| (l.as_str(), Tag::Present(None))).collect();
         let backward: Vec<(&str, Tag)> = forward.iter().rev().copied().collect();
         let (rm1, rm2) = (var_at(&mut c, GENERIC), var_at(&mut c, GENERIC));
         let left = variant_at(&mut c, GENERIC, &backward, rm1, true, NONE);
         let right = variant_at(&mut c, GENERIC, &forward, rm2, true, NONE);
-        let tags = steps::scope(|| assert!(c.equal(false, &[left], &[right])));
+        let tags = steps::scope(|| assert!(c.equal(&mut NoOutside, false, &[left], &[right])));
         let more = var_at(&mut c, GENERIC);
         let open = variant_at(&mut c, GENERIC, &[], more, false, NONE);
-        let gained = steps::scope(|| assert!(c.moregeneral(false, open, right)));
+        let gained = steps::scope(|| assert!(c.moregeneral(&mut NoOutside, false, open, right)));
         c.g.level = 2;
         let with_vars = |c: &mut Checker| {
             let tags: Vec<(&str, Tag)> = names.iter().map(|l| (l.as_str(), Tag::Present(Some(var_at(c, 2))))).collect();
@@ -8013,7 +8180,7 @@ fn relations_over_ten_thousand_fields_and_tags() {
             variant_at(c, 2, &tags, more, false, NONE)
         };
         let (left, right) = (with_vars(&mut c), with_vars(&mut c));
-        let rigid = steps::scope(|| assert!(c.matches(left, right)));
+        let rigid = steps::scope(|| assert!(c.matches(&mut NoOutside, left, right)));
         [fields, built, tags, gained, rigid]
     };
     let (small, large) = (run(1_000), run(10_000));
@@ -8066,7 +8233,7 @@ fn the_copy_of_the_subject_shares_the_references_of_its_rows() {
         variant_at(c, 2, &[("B", Tag::Either(false, Some(int), false))], more, true, NONE)
     };
     let (pattern, subject) = (row(&mut c), row(&mut c));
-    assert!(c.moregeneral(true, pattern, subject));
+    assert!(c.moregeneral(&mut NoOutside, true, pattern, subject));
     let end = |c: &mut Checker, ty: Ty| {
         let (fields, _, _) = read_row(c, ty);
         assert_eq!(fields.len(), 1);
@@ -8170,7 +8337,7 @@ fn a_coercion_collects_its_constraints_and_forcing_unifies_them_in_order() {
         let right = arrow(&mut c, &[a2, b2], r2);
         let before = nodes_now(&c);
         let mut out = Coercion::default();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_eq!(nodes_now(&c), before, "subtype links nothing");
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[a2, a1], [b2, b1], [r1, r2]]);
@@ -8181,19 +8348,19 @@ fn a_coercion_collects_its_constraints_and_forcing_unifies_them_in_order() {
             assert!(out.links.is_empty());
             assert!(out.constraints.iter().all(|k| k.trace == NONE && k.scopes == NONE));
         }
-        c.force_subtype(&out).unwrap();
+        c.force_subtype(&mut NoOutside, &out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!((c.g.repr(a2), c.g.repr(b2), c.g.repr(r1)), (a1, b1, r2));
         // A variable against a constructor.
         let (x, int) = (var(&mut c), constr(&mut c, INT, &[]));
-        c.subtype(x, int, &mut out).unwrap();
+        c.subtype(&mut NoOutside, x, int, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[x, int]]);
         if mode == Mode::Explain {
             assert_eq!(trace_of(&out, 0), [[x, int]]);
         }
         // A caller that never forces: nothing is held, and the next call
         // empties the collection.
-        c.subtype(int, int, &mut out).unwrap();
+        c.subtype(&mut NoOutside, int, int, &mut out).unwrap();
         assert!(out.constraints.is_empty());
         assert_eq!(c.g.repr(x), x);
     }
@@ -8249,7 +8416,7 @@ fn a_tuple_of_another_length_and_a_forced_clash_are_the_two_errors() {
         let (short, long) = (tuple(&mut c, &ints[..2]), tuple(&mut c, &ints[2..]));
         let (left, right) = (arrow(&mut c, &[x], short), arrow(&mut c, &[y], long));
         let mut out = Coercion::default();
-        assert!(c.subtype(left, right, &mut out).is_err());
+        assert!(c.subtype(&mut NoOutside, left, right, &mut out).is_err());
         assert_subtype_left(&c, &out);
         assert!(out.constraints.is_empty());
         if mode == Mode::Explain {
@@ -8264,11 +8431,11 @@ fn a_tuple_of_another_length_and_a_forced_clash_are_the_two_errors() {
         let (int, string) = (constr(&mut c, INT, &[]), constr(&mut c, STRING, &[]));
         let (inner1, inner2) = (tuple(&mut c, &[int, string]), tuple(&mut c, &[z, w]));
         let (left, right) = (tuple(&mut c, &[x, inner1]), tuple(&mut c, &[y, inner2]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[x, y], [int, z], [string, w]]);
         let other = constr(&mut c, STRING, &[]);
-        c.unify(z, other).unwrap();
-        assert!(c.force_subtype(&out).is_err());
+        c.unify(&mut NoOutside, z, other).unwrap();
+        assert!(c.force_subtype(&mut NoOutside, &out).is_err());
         assert_subtype_left(&c, &out);
         assert_eq!((c.g.repr(x), c.g.repr(w)), (y, w));
         if mode == Mode::Explain {
@@ -8327,7 +8494,7 @@ fn the_arguments_of_a_constructor_follow_its_variance() {
         let run = |c: &mut Checker, out: &mut Coercion, ty: u32| {
             let (x, y) = (var(c), var(c));
             let (left, right) = (constr(c, ty, &[x]), constr(c, ty, &[y]));
-            c.subtype(left, right, out).unwrap();
+            c.subtype(&mut NoOutside, left, right, out).unwrap();
             assert_subtype_left(c, out);
             (x, y, left, right)
         };
@@ -8355,19 +8522,19 @@ fn the_arguments_of_a_constructor_follow_its_variance() {
         if mode == Mode::Explain {
             assert_eq!(trace_of(&out, 0), [[left, right]]);
         }
-        c.force_subtype(&out).unwrap();
+        c.force_subtype(&mut NoOutside, &out).unwrap();
         assert_eq!(c.g.repr(x), y);
 
         let (i1, i2) = (constr(&mut c, INT, &[]), constr(&mut c, INT, &[]));
         let (left, right) = (constr(&mut c, inv, &[i1]), constr(&mut c, inv, &[i2]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert!(out.constraints.is_empty());
 
         let (x, y) = (var(&mut c), var(&mut c));
         let (ix, iy) = (constr(&mut c, inv, &[x]), constr(&mut c, inv, &[y]));
         let (left, right) = (constr(&mut c, inv, &[ix]), constr(&mut c, inv, &[iy]));
         let nodes = c.g.nodes.len();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(c.g.nodes.len(), nodes + 2);
         let [[l, r]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
@@ -8383,7 +8550,7 @@ fn the_arguments_of_a_constructor_follow_its_variance() {
             } else {
                 (tuple(&mut c, &[ip, p]), tuple(&mut c, &[iq, q]))
             };
-            c.subtype(left, right, &mut out).unwrap();
+            c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
             assert_subtype_left(&c, &out);
             let found = pairs(&mut c, &out);
             let boxed = found.last().unwrap();
@@ -8450,7 +8617,7 @@ fn abbreviations_expand_and_what_is_left_out_is_refused() {
         let mut out = Coercion::default();
         let (myint, int) = (constr(&mut c, MYINT, &[]), constr(&mut c, INT, &[]));
         for (left, right) in [(myint, int), (int, myint)] {
-            c.subtype(left, right, &mut out).unwrap();
+            c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
             assert!(out.constraints.is_empty());
             assert_subtype_left(&c, &out);
         }
@@ -8460,7 +8627,7 @@ fn abbreviations_expand_and_what_is_left_out_is_refused() {
         let (x, y) = (var(&mut c), var(&mut c));
         let i = constr(&mut c, INT, &[]);
         let (left, right) = (constr(&mut c, PA, &[x]), tuple(&mut c, &[y, i]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[x, y]]);
         if mode == Mode::Explain {
             assert_eq!(trace_of(&out, 0).len(), 2);
@@ -8470,28 +8637,28 @@ fn abbreviations_expand_and_what_is_left_out_is_refused() {
         let body = constr_at(&mut c, GENERIC, INT, &[]);
         let private = abbreviated(&mut c, &[], body, true);
         let (p, int) = (constr(&mut c, private, &[]), constr(&mut c, INT, &[]));
-        c.subtype(p, int, &mut out).unwrap();
+        c.subtype(&mut NoOutside, p, int, &mut out).unwrap();
         assert!(out.constraints.is_empty());
-        c.subtype(int, p, &mut out).unwrap();
+        c.subtype(&mut NoOutside, int, p, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[int, p]]);
-        assert!(c.force_subtype(&out).is_err());
+        assert!(c.force_subtype(&mut NoOutside, &out).is_err());
         assert_subtype_left(&c, &out);
 
         let (nt, t) = (constr(&mut c, NT, &[]), constr(&mut c, T, &[]));
-        c.subtype(nt, t, &mut out).unwrap();
+        c.subtype(&mut NoOutside, nt, t, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[nt, t]]);
-        c.force_subtype(&out).unwrap();
+        c.force_subtype(&mut NoOutside, &out).unwrap();
 
         let (int, string) = (constr(&mut c, INT, &[]), constr(&mut c, STRING, &[]));
-        c.subtype(int, string, &mut out).unwrap();
+        c.subtype(&mut NoOutside, int, string, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[int, string]]);
-        assert!(c.force_subtype(&out).is_err());
+        assert!(c.force_subtype(&mut NoOutside, &out).is_err());
         let nil = nil_at(&mut c, 2);
         let row = variant_at(&mut c, 2, &[("A", Tag::Present(None))], nil, true, NONE);
         let r = constr(&mut c, R, &[]);
-        c.subtype(row, r, &mut out).unwrap();
+        c.subtype(&mut NoOutside, row, r, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[row, r]]);
-        assert!(c.force_subtype(&out).is_err());
+        assert!(c.force_subtype(&mut NoOutside, &out).is_err());
         assert_subtype_left(&c, &out);
     }
 }
@@ -8551,7 +8718,7 @@ fn objects_are_related_field_by_field() {
         let (nil1, nil2) = (nil_at(&mut c, 2), nil_at(&mut c, 2));
         let (left, lf) = obj(&mut c, &[("a", false, x), ("b", false, int)], nil1);
         let (right, rf) = obj(&mut c, &[("a", false, y)], nil2);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[x, y]]);
         if mode == Mode::Explain {
@@ -8565,7 +8732,7 @@ fn objects_are_related_field_by_field() {
         let (small, _) = obj(&mut c, &[("a", false, i1)], nil1);
         let (large, large_fields) = obj(&mut c, &[("a", false, i2), ("b", false, i3)], nil2);
         let b_of_large = field_of(&c, large_fields[1]);
-        c.subtype(small, large, &mut out).unwrap();
+        c.subtype(&mut NoOutside, small, large, &mut out).unwrap();
         let [[l, r]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
         let built = field_of(&c, r);
         assert_eq!(l, nil1);
@@ -8573,7 +8740,7 @@ fn objects_are_related_field_by_field() {
         assert_eq!(built.2, c.g.nodes[large_fields[0].0 as usize].level, "at the level of the right list");
         let end = c.g.nodes[built.4.0 as usize];
         assert_eq!((end.tag(), end.level), (VAR, 3), "a new variable at the current level");
-        assert!(c.force_subtype(&out).is_err());
+        assert!(c.force_subtype(&mut NoOutside, &out).is_err());
         if mode == Mode::Explain {
             assert_eq!(c.subtype_trace, [[small, large]]);
         }
@@ -8581,18 +8748,18 @@ fn objects_are_related_field_by_field() {
         let r = var(&mut c);
         let i4 = constr(&mut c, INT, &[]);
         let (open, _) = obj(&mut c, &[("a", false, i4)], r);
-        c.subtype(large, open, &mut out).unwrap();
+        c.subtype(&mut NoOutside, large, open, &mut out).unwrap();
         let [[l, rest]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
         let built = field_of(&c, l);
         assert_eq!((rest, built.0, built.4), (r, b_of_large.0, nil2));
-        c.force_subtype(&out).unwrap();
+        c.force_subtype(&mut NoOutside, &out).unwrap();
         assert_eq!(c.g.repr(r), l);
         c.g.end_def();
 
         let (x, y, r1, r2) = (var(&mut c), var(&mut c), var(&mut c), var(&mut c));
         let (left, _) = obj(&mut c, &[("a", false, x)], r1);
         let (right, _) = obj(&mut c, &[("a", false, y)], r2);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[left, right]]);
 
         c.g.begin_def();
@@ -8600,7 +8767,7 @@ fn objects_are_related_field_by_field() {
         let (nil1, nil2) = (nil_at(&mut c, 2), nil_at(&mut c, 2));
         let (left, lf) = obj(&mut c, &[("a", false, x)], nil1);
         let (right, rf) = obj(&mut c, &[("a", true, y)], nil2);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         let [[source, target]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
         let (source, target) = (field_of(&c, source), field_of(&c, target));
@@ -8620,7 +8787,7 @@ fn objects_are_related_field_by_field() {
         let (large, _) = obj(&mut c, &[("a", false, i2), ("b", false, i3)], nil2);
         let (left, right) = (constr(&mut c, inv, &[small]), constr(&mut c, inv, &[large]));
         let nodes = c.g.nodes.len();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!((out.constraints.len(), c.g.nodes.len()), (1, nodes + 2));
     }
@@ -8684,7 +8851,7 @@ fn variants_are_related_tag_by_tag() {
         let (x, y) = (var(&mut c), var(&mut c));
         let left = closed(&mut c, &[("A", Tag::Present(None)), ("B", Tag::Present(Some(x)))]);
         let right = closed(&mut c, &[("A", Tag::Present(None)), ("B", Tag::Present(Some(y))), ("C", Tag::Present(None))]);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[x, y]]);
         if mode == Mode::Explain {
@@ -8693,19 +8860,19 @@ fn variants_are_related_tag_by_tag() {
 
         let left = closed(&mut c, &[("A", Tag::Present(None)), ("C", Tag::Present(None))]);
         let right = closed(&mut c, &[("A", Tag::Present(None))]);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[left, right]]);
-        assert!(c.force_subtype(&out).is_err());
+        assert!(c.force_subtype(&mut NoOutside, &out).is_err());
 
         let more = var(&mut c);
         let left = variant_at(&mut c, 2, &[("A", Tag::Present(None))], more, false, NONE);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_eq!(pairs(&mut c, &out), [[left, right]]);
 
         let (x, y) = (var(&mut c), var(&mut c));
         let left = closed(&mut c, &[("B", Tag::Either(false, Some(x), false))]);
         let right = closed(&mut c, &[("B", Tag::Present(Some(y)))]);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[x, y]]);
 
@@ -8714,7 +8881,7 @@ fn variants_are_related_tag_by_tag() {
         let row1 = closed(&mut c, &[("A", Tag::Present(None)), ("B", Tag::Present(Some(x)))]);
         let row2 = closed(&mut c, &[("A", Tag::Present(Some(int))), ("B", Tag::Present(Some(y)))]);
         let (left, right) = (tuple(&mut c, &[row1, x]), tuple(&mut c, &[row2, y]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[row1, row2]]);
         if mode == Mode::Explain {
@@ -8724,14 +8891,14 @@ fn variants_are_related_tag_by_tag() {
         let (t1, t2) = (constr(&mut c, T, &[]), constr(&mut c, T, &[]));
         let left = variant_at(&mut c, 2, &[("A", Tag::Present(None))], t1, true, NONE);
         let right = variant_at(&mut c, 2, &[("A", Tag::Present(None))], t2, true, NONE);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert!(out.constraints.is_empty());
 
         let (u1, u2) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
         let (x, y) = (var(&mut c), var(&mut c));
         let left = variant_at(&mut c, 2, &[("A", Tag::Present(Some(x)))], u1, true, NONE);
         let right = variant_at(&mut c, 2, &[("A", Tag::Present(Some(y)))], u2, true, NONE);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[u1, u2], [x, y]]);
     }
@@ -8768,7 +8935,7 @@ fn a_constraint_keeps_the_scopes_it_was_made_under() {
         let (u, v, x, y) = (univar_at(&mut c, 2), univar_at(&mut c, 2), var(&mut c), var(&mut c));
         let (b1, b2) = (tuple(&mut c, &[u, x]), tuple(&mut c, &[v, y]));
         let (left, right) = (poly_of(&mut c, 2, b1, &[u]), poly_of(&mut c, 2, b2, &[v]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[u, v], [x, y]]);
         assert_eq!(out.scopes.len(), 1);
@@ -8779,9 +8946,9 @@ fn a_constraint_keeps_the_scopes_it_was_made_under() {
         // Without its scope the first constraint clashes; nothing was
         // linked by the attempt.
         let bare = Coercion { constraints: vec![Constraint { scopes: NONE, trace: NONE, ..out.constraints[0] }], ..Coercion::default() };
-        assert!(c.force_subtype(&bare).is_err());
+        assert!(c.force_subtype(&mut NoOutside, &bare).is_err());
         c.unexplained_failure = false;
-        c.force_subtype(&out).unwrap();
+        c.force_subtype(&mut NoOutside, &out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!((c.g.repr(u), c.g.repr(x)), (v, y));
 
@@ -8789,11 +8956,11 @@ fn a_constraint_keeps_the_scopes_it_was_made_under() {
         let (t1, t2) = (tuple(&mut c, &[u, w1]), tuple(&mut c, &[v, w2]));
         let (i1, i2) = (poly_of(&mut c, 2, t1, &[w1]), poly_of(&mut c, 2, t2, &[w2]));
         let (left, right) = (poly_of(&mut c, 2, i1, &[u]), poly_of(&mut c, 2, i2, &[v]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[u, v], [w1, w2]]);
         assert_eq!((out.scopes.len(), out.scopes[1].parent, out.constraints[0].scopes, out.constraints[1].scopes), (2, 0, 1, 1));
-        c.force_subtype(&out).unwrap();
+        c.force_subtype(&mut NoOutside, &out).unwrap();
         assert_subtype_left(&c, &out);
 
         let (u, x) = (univar_at(&mut c, 2), var(&mut c));
@@ -8801,7 +8968,7 @@ fn a_constraint_keeps_the_scopes_it_was_made_under() {
         let (b1, b2) = (tuple(&mut c, &[u, i1]), tuple(&mut c, &[x, i2]));
         let (left, right) = (poly_of(&mut c, 2, b1, &[u]), poly_of(&mut c, 2, b2, &[]));
         let nodes = c.g.nodes.len() as u32;
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         let [[fresh, target]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
         assert!(fresh.0 >= nodes && c.g.nodes[fresh.0 as usize].tag() == VAR && target == x);
@@ -8813,8 +8980,8 @@ fn a_constraint_keeps_the_scopes_it_was_made_under() {
 /// `Checker::subtype_package`).
 ///
 /// Witnesses, with names `t` and `u` and the module types 7 and 8:
-/// - no supplier: the constraint of the two packages, which forcing
-///   refuses (unification has no supplier either).
+/// - no answer (`Declines`): the constraint of the two packages, which
+///   forcing refuses, and the unit is declined.
 /// - one module type, `{t = x, u = a}` against `{t = y, u = b}`: the
 ///   constraints `(a, b)` then `(x, y)`: LAST name first (`cstrs' @
 ///   cstrs`, reversed at 4231). No trial, the declarations are not
@@ -8839,25 +9006,31 @@ fn packages_are_completed_and_tried() {
     let mut out = Coercion::default();
     let (x, y) = (var(&mut c), var(&mut c));
     let (left, right) = (package_at(&mut c, 2, 7, 0, &[x]), package_at(&mut c, 2, 7, 1, &[y]));
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(&mut Declines, left, right, &mut out).unwrap();
     assert_eq!(pairs(&mut c, &out), [[left, right]]);
-    assert!(c.force_subtype(&out).is_err());
+    assert!(c.force_subtype(&mut Declines, &out).is_err());
+    assert_eq!(c.declined, Some(Declined::PackageType));
 
     let names = ["t", "u", "t", "u"];
-    let (mut c, calls) = with_supplier(Mode::Success, &names, &[], false);
+    let (mut c, mut outside, calls) = with_supplier(Mode::Success, &names, &[], false);
     let [x, y, a, b] = [(); 4].map(|()| var(&mut c));
     let (left, right) = (package_at(&mut c, 2, 7, 0, &[x, a]), package_at(&mut c, 2, 7, 2, &[y, b]));
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(&mut outside, left, right, &mut out).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!(pairs(&mut c, &out), [[a, b], [x, y]]);
-    assert!(calls.borrow().is_empty() && c.packages.is_some());
+    assert!(calls.borrow().is_empty());
 
     for accepted in [true, false] {
         let names = ["t", "u", "t"];
-        let (mut c, calls) = with_supplier(Mode::Success, &names, &[(8, "u", Answer::Abstract)], accepted);
+        let (mut c, mut outside, calls) = with_supplier(
+            Mode::Success,
+            &names,
+            &[(8, "u", Answer::Abstract)],
+            accepted,
+        );
         let [x, y, a] = [(); 3].map(|()| var(&mut c));
         let (left, right) = (package_at(&mut c, 2, 7, 0, &[x, a]), package_at(&mut c, 2, 8, 2, &[y]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut outside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(*calls.borrow(), [(8, "u", 2), (7, "same_path", 8), (7, "subtype", 8)]);
         assert_eq!((c.g.repr(x), c.g.repr(y)), (x, y), "the trial is restored");
@@ -8866,10 +9039,10 @@ fn packages_are_completed_and_tried() {
     }
 
     let names = ["t", "t", "u"];
-    let (mut c, calls) = with_supplier(Mode::Success, &names, &[], true);
+    let (mut c, mut outside, calls) = with_supplier(Mode::Success, &names, &[], true);
     let [x, y, b] = [(); 3].map(|()| var(&mut c));
     let (left, right) = (package_at(&mut c, 2, 7, 0, &[x]), package_at(&mut c, 2, 8, 1, &[y, b]));
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(&mut outside, left, right, &mut out).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!(*calls.borrow(), [(7, "u", 2)]);
     assert_eq!(pairs(&mut c, &out), [[left, right]]);
@@ -9141,18 +9314,18 @@ fn subtyping_at_ten_thousand() {
             tuple(c, &vars)
         };
         let (l, r) = (wide(&mut c), wide(&mut c));
-        let collected = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let collected = steps::scope(|| c.subtype(&mut NoOutside, l, r, &mut out).unwrap());
         assert_eq!(out.constraints.len(), n as usize);
-        let forced = steps::scope(|| c.force_subtype(&out).unwrap());
+        let forced = steps::scope(|| c.force_subtype(&mut NoOutside, &out).unwrap());
         let (l, r) = (chain(&mut c, n), chain(&mut c, n));
-        let deep = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let deep = steps::scope(|| c.subtype(&mut NoOutside, l, r, &mut out).unwrap());
         let function = |c: &mut Checker| {
             let params: Vec<Ty> = (0..n).map(|_| var(c)).collect();
             let result = var(c);
             arrow(c, &params, result)
         };
         let (l, r) = (function(&mut c), function(&mut c));
-        let arrows = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let arrows = steps::scope(|| c.subtype(&mut NoOutside, l, r, &mut out).unwrap());
         assert_eq!(out.constraints.len(), n as usize + 1);
         let co = declared(&mut c, &vec![MAY_POS; n as usize]);
         let applied = |c: &mut Checker| {
@@ -9160,7 +9333,7 @@ fn subtyping_at_ten_thousand() {
             constr(c, co, &arguments)
         };
         let (l, r) = (applied(&mut c), applied(&mut c));
-        let arguments = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let arguments = steps::scope(|| c.subtype(&mut NoOutside, l, r, &mut out).unwrap());
         assert_eq!(out.constraints.len(), n as usize);
         let inv = declared(&mut c, &[MAY_POS | MAY_NEG]);
         let nested = |c: &mut Checker| {
@@ -9171,7 +9344,7 @@ fn subtyping_at_ten_thousand() {
             ty
         };
         let (l, r) = (nested(&mut c), nested(&mut c));
-        let invariant = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let invariant = steps::scope(|| c.subtype(&mut NoOutside, l, r, &mut out).unwrap());
         assert_eq!(out.constraints.len(), 1);
 
         let names = labels("f", n);
@@ -9184,12 +9357,12 @@ fn subtyping_at_ten_thousand() {
             obj(c, &fields, nil).0
         };
         let (l, r) = (object(&mut c, true), object(&mut c, false));
-        let fields = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let fields = steps::scope(|| c.subtype(&mut NoOutside, l, r, &mut out).unwrap());
         assert_eq!(out.constraints.len(), n as usize);
         let nil = nil_at(&mut c, 2);
         let (empty, _) = obj(&mut c, &[], nil);
         let nodes = c.g.nodes.len();
-        let built = steps::scope(|| c.subtype(empty, r, &mut out).unwrap());
+        let built = steps::scope(|| c.subtype(&mut NoOutside, empty, r, &mut out).unwrap());
         assert_eq!((out.constraints.len(), c.g.nodes.len()), (1, nodes + n as usize + 1));
 
         let tags = labels("T", n);
@@ -9202,7 +9375,7 @@ fn subtyping_at_ten_thousand() {
             variant_at(c, 2, &list, nil, true, NONE)
         };
         let (l, r) = (row(&mut c, true), row(&mut c, false));
-        let rows = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let rows = steps::scope(|| c.subtype(&mut NoOutside, l, r, &mut out).unwrap());
         assert_eq!(out.constraints.len(), n as usize);
 
         let mut e = checker(Mode::Explain);
@@ -9211,7 +9384,7 @@ fn subtyping_at_ten_thousand() {
         for _ in 0..n {
             (l, r) = (tuple(&mut e, &[l]), tuple(&mut e, &[r]));
         }
-        let trace = steps::scope(|| assert!(e.subtype(l, r, &mut out).is_err()));
+        let trace = steps::scope(|| assert!(e.subtype(&mut NoOutside, l, r, &mut out).is_err()));
         assert_eq!(e.subtype_trace.len(), n as usize + 1);
 
         let mut c = checker(Mode::Success);
@@ -9225,9 +9398,9 @@ fn subtyping_at_ten_thousand() {
             ty
         };
         let (l, r) = (scoped(&mut c), scoped(&mut c));
-        c.subtype(l, r, &mut out).unwrap();
+        c.subtype(&mut NoOutside, l, r, &mut out).unwrap();
         assert_eq!((out.constraints.len(), out.scopes.len()), (n as usize, n as usize));
-        let scopes = steps::scope(|| c.force_subtype(&out).unwrap());
+        let scopes = steps::scope(|| c.force_subtype(&mut NoOutside, &out).unwrap());
         [collected, forced, deep, arrows, arguments, invariant, fields, built, rows, trace, scopes]
     };
     let (small, large) = (run(1_000), run(10_000));
@@ -9246,7 +9419,7 @@ fn subtyping_at_ten_thousand() {
     };
     let (l, r) = (shared(&mut c), shared(&mut c));
     let mut out = Coercion::default();
-    let count = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+    let count = steps::scope(|| c.subtype(&mut NoOutside, l, r, &mut out).unwrap());
     assert!(count <= 500 && out.constraints.is_empty(), "{count}");
     let _ = MAY_NEG;
 }
@@ -9362,7 +9535,7 @@ struct Relating {
 }
 
 impl Relating {
-    fn run(&self, c: &mut Checker) -> bool {
+    fn run(&mut self, c: &mut Checker) -> bool {
         match self.runs {
             Runs::Nothing => {}
             Runs::Empties => c.empty_scopes(),
@@ -9370,37 +9543,44 @@ impl Relating {
                 c.related.keys.clear();
                 c.related.keys.insert(super::unify::PairSet::key(left, right));
             }
-            Runs::Equal => assert!(c.equal(false, &[], &[])),
-            Runs::EqualPair(left, right) => assert!(!c.equal(false, &[left], &[right])),
-            Runs::EqualRenaming(left, right) => assert!(c.equal(true, &[left], &[right])),
+            Runs::Equal => assert!(c.equal(self, false, &[], &[])),
+            Runs::EqualPair(left, right) => assert!(!c.equal(self, false, &[left], &[right])),
+            Runs::EqualRenaming(left, right) => assert!(c.equal(self, true, &[left], &[right])),
         }
         true
     }
 }
 
-impl PackageDecls for Relating {
-    fn compare(&self, left: u32, right: u32) -> std::cmp::Ordering {
+impl Outside for Relating {
+    fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
+        Ok(())
+    }
+    fn compare_names(&mut self, left: u32, right: u32) -> std::cmp::Ordering {
         left.cmp(&right)
     }
-    fn complete(&self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
+    fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
         Completion::Missing
     }
-    fn compatible(&self, c: &mut Checker, _: Node, _: Node) -> bool {
+    fn compatible(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {
         self.run(c)
     }
-    fn same_path(&self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: u32, _: u32) -> bool {
         false
     }
-    fn subtype(&self, c: &mut Checker, _: Node, _: Node) -> bool {
+    fn subtype(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {
         self.run(c)
+    }
+    fn fresh_abstract(&mut self, c: &mut Checker, name: u32) -> Result<u32, Clash> {
+        Fresh::default().fresh_abstract(c, name)
+    }
+    fn compare(&mut self, _: &mut Checker, _: u32, _: u32) -> DeclMatch {
+        panic!("no data types")
     }
 }
 
 /// A checker at level 2 whose declarations are a [`Relating`].
-fn relating(mode: Mode, runs: Runs) -> Checker {
-    let mut c = checker(mode);
-    c.packages = Some(Rc::new(Relating { runs }));
-    c
+fn relating(mode: Mode, runs: Runs) -> (Checker, Relating) {
+    (checker(mode), Relating { runs })
 }
 
 /// `'a. (first, second)` twice, over two new universal variables `u`
@@ -9459,9 +9639,13 @@ fn emptied_scopes_come_back_when_the_polymorphic_type_is_left() {
         for (package, runs, accepted) in
             [(0, Runs::Empties, false), (1, Runs::Empties, true), (0, Runs::Nothing, true)]
         {
-            let mut c = relating(mode, runs);
+            let (mut c, mut outside) = relating(mode, runs);
             let ([left, right], [u, v]) = package_and_univar(&mut c, package, false);
-            assert_eq!(c.unify(left, right).is_ok(), accepted, "package at {package}");
+            assert_eq!(
+                c.unify(&mut outside, left, right).is_ok(),
+                accepted,
+                "package at {package}"
+            );
             assert!(c.scopes.is_empty() && c.frames.is_empty());
             assert_eq!(c.scope_floor, 0);
             if accepted {
@@ -9469,12 +9653,16 @@ fn emptied_scopes_come_back_when_the_polymorphic_type_is_left() {
             }
         }
         for (package, accepted) in [(0, false), (1, true)] {
-            let mut c = relating(mode, Runs::Empties);
+            let (mut c, mut outside) = relating(mode, Runs::Empties);
             let ([l1, r1], _) = package_and_univar(&mut c, package, false);
             let (a, b) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
             let (l2, r2) = (poly_of(&mut c, 2, a, &[a]), poly_of(&mut c, 2, b, &[b]));
             let (left, right) = (tuple(&mut c, &[l1, l2]), tuple(&mut c, &[r1, r2]));
-            assert_eq!(c.unify(left, right).is_ok(), accepted, "package at {package}");
+            assert_eq!(
+                c.unify(&mut outside, left, right).is_ok(),
+                accepted,
+                "package at {package}"
+            );
             assert!(c.scopes.is_empty() && c.frames.is_empty());
             assert_eq!(c.scope_floor, 0);
         }
@@ -9557,32 +9745,36 @@ fn a_trial_of_two_packages_empties_the_scopes_of_the_body_it_is_in() {
             (0, false, Runs::Nothing, vec![0], true),
             (0, false, Runs::Empties, vec![NONE], false),
         ] {
-            let mut c = relating(mode, runs);
+            let (mut c, mut outside) = relating(mode, runs);
             let ([left, right], [u, v]) = package_and_univar(&mut c, package, int);
-            c.subtype(left, right, &mut out).unwrap();
+            c.subtype(&mut outside, left, right, &mut out).unwrap();
             assert_subtype_left(&c, &out);
             let held: Vec<u32> = out.constraints.iter().map(|k| k.scopes).collect();
             assert_eq!(held, scopes, "package at {package}, int {int}");
             let last = pairs(&mut c, &out)[if package == 0 { out.constraints.len() - 1 } else { 0 }];
             assert_eq!(last, [u, v]);
-            assert_eq!(c.force_subtype(&out).is_ok(), accepted, "package at {package}, int {int}");
+            assert_eq!(
+                c.force_subtype(&mut outside, &out).is_ok(),
+                accepted,
+                "package at {package}, int {int}"
+            );
             assert_subtype_left(&c, &out);
             if !accepted && mode == Mode::Explain {
                 assert_eq!(c.subtype_trace.last(), Some(&[u, v]));
             }
         }
 
-        let mut c = relating(mode, Runs::Nothing);
+        let (mut c, mut outside) = relating(mode, Runs::Nothing);
         let ([l1, r1], [b1, b2]) = package_and_univar(&mut c, 0, true);
         let (a1, a2) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
         let (t1, t2) = (tuple(&mut c, &[l1, a1]), tuple(&mut c, &[r1, a2]));
         let (left, right) = (poly_of(&mut c, 2, t1, &[a1]), poly_of(&mut c, 2, t2, &[a2]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut outside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         let held: Vec<u32> = out.constraints.iter().map(|k| k.scopes).collect();
         assert_eq!(held, [1, NONE, 0]);
         assert_eq!(pairs(&mut c, &out)[1..], [[b1, b2], [a1, a2]]);
-        assert!(c.force_subtype(&out).is_err());
+        assert!(c.force_subtype(&mut outside, &out).is_err());
         assert_subtype_left(&c, &out);
     }
 }
@@ -9605,11 +9797,11 @@ fn a_trial_of_two_packages_empties_the_scopes_of_the_body_it_is_in() {
 fn the_pairs_of_a_coercion_are_not_those_of_a_relation_run_inside_it() {
     let mut c = checker(Mode::Success);
     let (x, y) = (var(&mut c), var(&mut c));
-    c.packages = Some(Rc::new(Relating { runs: Runs::Table(x, y) }));
+    let mut outside = Relating { runs: Runs::Table(x, y) };
     let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
     let (left, right) = (tuple(&mut c, &[p1, x]), tuple(&mut c, &[p2, y]));
     let mut out = Coercion::default();
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(&mut outside, left, right, &mut out).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!(pairs(&mut c, &out), [[x, y]]);
 }
@@ -9654,37 +9846,37 @@ fn the_pairs_of_a_coercion_are_not_those_of_a_relation_run_inside_it() {
 #[test]
 fn an_inclusion_check_that_runs_a_relation_empties_the_scopes() {
     for (package, runs, accepted) in [(0, Runs::Equal, false), (1, Runs::Equal, true), (0, Runs::Nothing, true)] {
-        let mut c = relating(Mode::Success, runs);
+        let (mut c, mut outside) = relating(Mode::Success, runs);
         let ([left, right], _) = package_and_univar(&mut c, package, false);
-        assert_eq!(c.unify(left, right).is_ok(), accepted, "package at {package}");
+        assert_eq!(c.unify(&mut outside, left, right).is_ok(), accepted, "package at {package}");
         assert!(c.scopes.is_empty() && c.frames.is_empty() && c.scope_floor == 0 && c.relating == 0);
     }
 
     let mut c = checker(Mode::Success);
     let (x, y) = (var(&mut c), var(&mut c));
-    c.packages = Some(Rc::new(Relating { runs: Runs::EqualPair(x, y) }));
+    let mut outside = Relating { runs: Runs::EqualPair(x, y) };
     let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
     let (left, right) = (tuple(&mut c, &[p1, x]), tuple(&mut c, &[p2, y]));
-    assert!(!c.equal(false, &[left], &[right]));
+    assert!(!c.equal(&mut outside, false, &[left], &[right]));
     assert!(c.related_shelf.is_empty() && c.relating == 0);
 
     // A relation that fails inside a polymorphic type after the check
     // emptied the scopes leaves the floor where its entry put it.
-    let mut c = relating(Mode::Success, Runs::Equal);
+    let (mut c, mut outside) = relating(Mode::Success, Runs::Equal);
     let ([left, right], _) = package_and_univar(&mut c, 0, false);
-    assert!(!c.equal(false, &[left], &[right]));
+    assert!(!c.equal(&mut outside, false, &[left], &[right]));
     assert!(c.scopes.is_empty() && c.scope_floor == 0 && c.frames.is_empty());
 
     // `'a. ('b. ('b, module(S)), 'a)`: the check empties the scopes
     // inside the inner type, whose exit puts them back for `'a`.
     for (relation, unified) in [(true, false), (false, true)] {
-        let mut c = relating(Mode::Success, Runs::Equal);
+        let (mut c, mut outside) = relating(Mode::Success, Runs::Equal);
         let ([l1, r1], _) = package_and_univar(&mut c, 1, false);
         let (a1, a2) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
         let (t1, t2) = (tuple(&mut c, &[l1, a1]), tuple(&mut c, &[r1, a2]));
         let (left, right) = (poly_of(&mut c, 2, t1, &[a1]), poly_of(&mut c, 2, t2, &[a2]));
-        assert!(!relation || c.equal(false, &[left], &[right]));
-        assert!(!unified || c.unify(left, right).is_ok());
+        assert!(!relation || c.equal(&mut outside, false, &[left], &[right]));
+        assert!(!unified || c.unify(&mut outside, left, right).is_ok());
         assert!(c.scopes.is_empty() && c.scope_floor == 0);
     }
 
@@ -9692,12 +9884,18 @@ fn an_inclusion_check_that_runs_a_relation_empties_the_scopes() {
         let mut c = checker(Mode::Success);
         let [a, b, d, p, q] = [(); 5].map(|()| var(&mut c));
         let runs = if inner_renames_a { Runs::EqualRenaming(a, q) } else { Runs::EqualRenaming(p, q) };
-        c.packages = Some(Rc::new(Relating { runs }));
+        let mut outside = Relating { runs };
         let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
         let left = tuple(&mut c, &[a, p1, a]);
         let (same, other) = (tuple(&mut c, &[b, p2, b]), tuple(&mut c, &[b, p2, d]));
-        assert!(c.equal(true, &[left], &[same]), "the inner relation renames a: {inner_renames_a}");
-        assert!(!c.equal(true, &[left], &[other]), "the inner relation renames a: {inner_renames_a}");
+        assert!(
+            c.equal(&mut outside, true, &[left], &[same]),
+            "the inner relation renames a: {inner_renames_a}"
+        );
+        assert!(
+            !c.equal(&mut outside, true, &[left], &[other]),
+            "the inner relation renames a: {inner_renames_a}"
+        );
         assert!(c.related_shelf.is_empty() && c.relating == 0);
     }
 }
@@ -9721,19 +9919,19 @@ fn an_inclusion_check_that_runs_a_relation_empties_the_scopes() {
 #[test]
 fn a_coercion_whose_inclusion_check_runs_a_relation() {
     let mut out = Coercion::default();
-    let mut c = relating(Mode::Success, Runs::Equal);
+    let (mut c, mut outside) = relating(Mode::Success, Runs::Equal);
     let ([left, right], [u, v]) = package_and_univar(&mut c, 0, false);
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(&mut outside, left, right, &mut out).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!((pairs(&mut c, &out), out.constraints[0].scopes), (vec![[u, v]], NONE));
-    assert!(c.force_subtype(&out).is_err());
+    assert!(c.force_subtype(&mut outside, &out).is_err());
 
     let mut c = checker(Mode::Success);
     let (x, y) = (var(&mut c), var(&mut c));
-    c.packages = Some(Rc::new(Relating { runs: Runs::EqualPair(x, y) }));
+    let mut outside = Relating { runs: Runs::EqualPair(x, y) };
     let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
     let (left, right) = (tuple(&mut c, &[p1, x]), tuple(&mut c, &[p2, y]));
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(&mut outside, left, right, &mut out).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!(pairs(&mut c, &out), [[x, y]]);
 }
@@ -9765,7 +9963,7 @@ struct Nesting {
 }
 
 impl Nesting {
-    fn check(&self, c: &mut Checker, left: Node, right: Node) -> bool {
+    fn check(&mut self, c: &mut Checker, left: Node, right: Node) -> bool {
         let path = |c: &Checker, node: Node| match c.extras.descriptors[node.a as usize] {
             ExtraDescriptor::Package(row) => c.extras.packages[row as usize].path,
             _ => panic!("not a package"),
@@ -9777,9 +9975,9 @@ impl Nesting {
         };
         if let Some((walk, l, r, expected)) = next {
             let answer = match walk {
-                Walk::Unify => c.unify(l, r).is_ok(),
-                Walk::Equal => c.equal(false, &[l], &[r]),
-                Walk::Moregeneral => c.moregeneral(false, l, r),
+                Walk::Unify => c.unify(self, l, r).is_ok(),
+                Walk::Equal => c.equal(self, false, &[l], &[r]),
+                Walk::Moregeneral => c.moregeneral(self, false, l, r),
             };
             assert_eq!(answer, expected, "{walk:?} inside the check");
         }
@@ -9787,21 +9985,30 @@ impl Nesting {
     }
 }
 
-impl PackageDecls for Nesting {
-    fn compare(&self, left: u32, right: u32) -> std::cmp::Ordering {
+impl Outside for Nesting {
+    fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
+        Ok(())
+    }
+    fn compare_names(&mut self, left: u32, right: u32) -> std::cmp::Ordering {
         left.cmp(&right)
     }
-    fn complete(&self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
+    fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
         Completion::Missing
     }
-    fn compatible(&self, c: &mut Checker, left: Node, right: Node) -> bool {
+    fn compatible(&mut self, c: &mut Checker, left: Node, right: Node) -> bool {
         self.check(c, left, right)
     }
-    fn same_path(&self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: u32, _: u32) -> bool {
         false
     }
-    fn subtype(&self, c: &mut Checker, left: Node, right: Node) -> bool {
+    fn subtype(&mut self, c: &mut Checker, left: Node, right: Node) -> bool {
         self.check(c, left, right)
+    }
+    fn fresh_abstract(&mut self, _: &mut Checker, _: u32) -> Result<u32, Clash> {
+        panic!("no pattern")
+    }
+    fn compare(&mut self, _: &mut Checker, _: u32, _: u32) -> DeclMatch {
+        panic!("no pattern")
     }
 }
 
@@ -9835,9 +10042,9 @@ impl PackageDecls for Nesting {
 /// - two packages of the paths 9 and 10: accepted, and the supplier is
 ///   asked about `(9, 10)` INSIDE the check of `(7, 8)`.
 ///
-/// Seen to fail with `unify_package` and `package_end` taking the
-/// supplier out of `Checker::packages` for their calls (the form before
-/// this turn): every inner walk answers `false`.
+/// Seen to fail with `unify_package` and `package_end` taking a
+/// supplier that the checker held out of it for their calls: every inner
+/// walk answers `false`.
 #[test]
 fn a_walk_the_supplier_starts_finds_the_supplier() {
     for walk in [Walk::Unify, Walk::Equal, Walk::Moregeneral] {
@@ -9846,16 +10053,15 @@ fn a_walk_the_supplier_starts_finds_the_supplier() {
             let ints = [constr(&mut c, INT, &[]), constr(&mut c, INT, &[])];
             let inner = [package_at(&mut c, 2, 9, 0, &ints[..1]), package_at(&mut c, 2, other, 0, &ints[1..])];
             let asked = Rc::new(RefCell::new(Vec::new()));
-            c.packages = Some(Rc::new(Nesting {
+            let mut outside = Nesting {
                 plan: RefCell::new(vec![(walk, inner[0], inner[1], true)]),
                 asked: asked.clone(),
-            }));
+            };
             let (left, right) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
-            assert!(c.unify(left, right).is_ok(), "{walk:?}, the inner paths 9 and {other}");
+            assert!(c.unify(&mut outside, left, right).is_ok(), "{walk:?}, the inner paths 9 and {other}");
             let expected: &[(u32, u32)] = if other == 9 { &[(7, 8)] } else { &[(7, 8), (9, 10)] };
             assert_eq!(*asked.borrow(), expected, "{walk:?}, the inner paths 9 and {other}");
             assert!(c.frames.is_empty() && c.saved.is_empty() && c.relating == 0);
-            assert!(c.packages.is_some());
         }
     }
 }
@@ -9877,27 +10083,28 @@ fn nested_inclusion_checks_end_with_the_supplier() {
     let package = |c: &mut Checker, path: u32| package_at(c, 2, path, 0, &[]);
     let chain: Vec<Ty> = (7..15).map(|path| package(&mut c, path)).collect();
     let asked = Rc::new(RefCell::new(Vec::new()));
-    c.packages = Some(Rc::new(Nesting {
+    let mut outside = Nesting {
         plan: RefCell::new(vec![
             (Walk::Unify, chain[2], chain[3], true),
             (Walk::Unify, chain[4], chain[5], true),
             (Walk::Unify, chain[6], chain[7], true),
         ]),
         asked: asked.clone(),
-    }));
-    assert!(c.unify(chain[0], chain[1]).is_ok());
+    };
+    assert!(c.unify(&mut outside, chain[0], chain[1]).is_ok());
     assert_eq!(*asked.borrow(), [(7, 8), (9, 10), (11, 12), (13, 14)]);
     assert!(c.frames.is_empty() && c.saved.is_empty());
 
     let mut c = checker(Mode::Success);
     let chain: Vec<Ty> = (7..11).map(|path| package(&mut c, path)).collect();
     let asked = Rc::new(RefCell::new(Vec::new()));
-    c.packages = Some(Rc::new(Nesting {
+    let mut outside = Nesting {
         plan: RefCell::new(vec![(Walk::Unify, chain[2], chain[3], true)]),
         asked: asked.clone(),
-    }));
+    };
     let mut out = Coercion::default();
-    c.subtype(chain[0], chain[1], &mut out).unwrap();
+    c.subtype(&mut outside, chain[0], chain[1], &mut out)
+        .unwrap();
     assert_eq!(*asked.borrow(), [(7, 8), (9, 10)]);
     assert!(out.constraints.is_empty() && c.subtyping.is_empty());
     // The trial was restored: the inner link is gone.
@@ -9917,7 +10124,7 @@ struct Checks {
 }
 
 impl Checks {
-    fn check(&self, c: &mut Checker) -> bool {
+    fn check(&mut self, c: &mut Checker) -> bool {
         let at = self.next.get();
         self.next.set(at + 1);
         if let Some(check) = self.plan.get(at) {
@@ -9927,27 +10134,39 @@ impl Checks {
     }
 }
 
-impl PackageDecls for Checks {
-    fn compare(&self, left: u32, right: u32) -> std::cmp::Ordering {
+impl Outside for Checks {
+    fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
+        Ok(())
+    }
+    fn compare_names(&mut self, left: u32, right: u32) -> std::cmp::Ordering {
         left.cmp(&right)
     }
-    fn complete(&self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
+    fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
         Completion::Missing
     }
-    fn compatible(&self, c: &mut Checker, _: Node, _: Node) -> bool {
+    fn compatible(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {
         self.check(c)
     }
-    fn same_path(&self, _: u32, _: u32) -> bool {
+    fn same_path(&mut self, _: u32, _: u32) -> bool {
         false
     }
-    fn subtype(&self, c: &mut Checker, _: Node, _: Node) -> bool {
+    fn subtype(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {
         self.check(c)
+    }
+    fn fresh_abstract(&mut self, _: &mut Checker, _: u32) -> Result<u32, Clash> {
+        panic!("no pattern")
+    }
+    fn compare(&mut self, _: &mut Checker, _: u32, _: u32) -> DeclMatch {
+        panic!("no pattern")
     }
 }
 
-/// Give `c` a [`Checks`] supplier.
-fn with_checks(c: &mut Checker, plan: Vec<Check>) {
-    c.packages = Some(Rc::new(Checks { plan, next: std::cell::Cell::new(0) }));
+/// A [`Checks`] at its first check.
+fn with_checks(plan: Vec<Check>) -> Checks {
+    Checks {
+        plan,
+        next: std::cell::Cell::new(0),
+    }
 }
 
 /// Two packages without arguments of the module types 7 and 8.
@@ -10000,17 +10219,20 @@ fn two_packages(c: &mut Checker) -> [Ty; 2] {
 #[test]
 fn a_polymorphic_type_entered_in_an_emptied_body_reads_no_dead_scope() {
     for mode in [Mode::Success, Mode::Explain] {
-        let mut c = relating(mode, Runs::Empties);
+        let (mut c, mut outside) = relating(mode, Runs::Empties);
         let [p, q] = two_packages(&mut c);
         let [b, cc, d] = [(); 3].map(|()| univar_at(&mut c, 2));
         let (t1, t2) = (tuple(&mut c, &[b, b]), tuple(&mut c, &[d, b]));
         let (p2, q2) = (poly_of(&mut c, 2, t1, &[b]), poly_of(&mut c, 2, t2, &[d]));
         let (t1, t2) = (tuple(&mut c, &[p, p2]), tuple(&mut c, &[q, q2]));
         let (left, right) = (poly_of(&mut c, 2, t1, &[b]), poly_of(&mut c, 2, t2, &[cc]));
-        assert!(c.unify(left, right).is_ok(), "the first witness, {mode:?}");
+        assert!(
+            c.unify(&mut outside, left, right).is_ok(),
+            "the first witness, {mode:?}"
+        );
         assert!(c.scopes.is_empty() && c.frames.is_empty() && c.scope_floor == 0);
 
-        let mut c = relating(mode, Runs::Empties);
+        let (mut c, mut outside) = relating(mode, Runs::Empties);
         let [p, q] = two_packages(&mut c);
         let [b, b2, cc, d, e, f] = [(); 6].map(|()| univar_at(&mut c, 2));
         let (t1, t2) = (tuple(&mut c, &[b2, b, cc]), tuple(&mut c, &[e, f, cc]));
@@ -10018,7 +10240,10 @@ fn a_polymorphic_type_entered_in_an_emptied_body_reads_no_dead_scope() {
         let (p2, q2) = (poly_of(&mut c, 2, p3, &[b2]), poly_of(&mut c, 2, q3, &[d]));
         let (t1, t2) = (tuple(&mut c, &[p, p2]), tuple(&mut c, &[q, q2]));
         let (left, right) = (poly_of(&mut c, 2, t1, &[b]), poly_of(&mut c, 2, t2, &[cc]));
-        assert!(c.unify(left, right).is_ok(), "the second witness, {mode:?}");
+        assert!(
+            c.unify(&mut outside, left, right).is_ok(),
+            "the second witness, {mode:?}"
+        );
         assert!(c.scopes.is_empty() && c.frames.is_empty() && c.scope_floor == 0);
     }
 }
@@ -10060,24 +10285,28 @@ fn a_polymorphic_type_entered_in_an_emptied_body_reads_no_dead_scope() {
 fn an_inclusion_check_that_runs_moregeneral() {
     let ints = |c: &mut Checker| -> Check {
         let (i1, i2) = (constr(c, INT, &[]), constr(c, INT, &[]));
-        Box::new(move |c| assert!(c.moregeneral(false, i1, i2)))
+        Box::new(move |c| assert!(c.moregeneral(&mut NoOutside, false, i1, i2)))
     };
     for (package, scopes) in [(0, NONE), (1, 0)] {
         let mut c = checker(Mode::Success);
         let plan = vec![ints(&mut c)];
-        with_checks(&mut c, plan);
+        let mut outside = with_checks(plan);
         let ([left, right], [u, v]) = package_and_univar(&mut c, package, false);
         let mut out = Coercion::default();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut outside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!((pairs(&mut c, &out), out.constraints[0].scopes), (vec![[u, v]], scopes));
-        assert_eq!(c.force_subtype(&out).is_ok(), scopes != NONE);
+        assert_eq!(c.force_subtype(&mut outside, &out).is_ok(), scopes != NONE);
 
         let mut c = checker(Mode::Success);
         let plan = vec![ints(&mut c)];
-        with_checks(&mut c, plan);
+        let mut outside = with_checks(plan);
         let ([left, right], _) = package_and_univar(&mut c, package, false);
-        assert_eq!(c.unify(left, right).is_ok(), scopes != NONE, "package at {package}");
+        assert_eq!(
+            c.unify(&mut outside, left, right).is_ok(),
+            scopes != NONE,
+            "package at {package}"
+        );
         assert!(c.scopes.is_empty() && c.scope_floor == 0 && c.relating == 0);
     }
 
@@ -10085,12 +10314,11 @@ fn an_inclusion_check_that_runs_moregeneral() {
     let (i1, i2) = (constr(&mut c, INT, &[]), constr(&mut c, INT, &[]));
     let seen = Rc::new(std::cell::Cell::new(0));
     let count = seen.clone();
-    with_checks(
-        &mut c,
+    let mut outside = with_checks(
         vec![Box::new(move |c| {
             let before = c.related.keys.clone();
             assert!(!before.is_empty(), "the outer relation entered its root pair");
-            assert!(c.moregeneral(false, i1, i2));
+            assert!(c.moregeneral(&mut NoOutside, false, i1, i2));
             assert!(c.related.keys == before, "the outer table after the inner relation");
             count.set(count.get() + 1);
         })],
@@ -10098,7 +10326,7 @@ fn an_inclusion_check_that_runs_moregeneral() {
     let [p, q] = two_packages(&mut c);
     let (x, y) = (var(&mut c), var(&mut c));
     let (left, right) = (tuple(&mut c, &[p, x]), tuple(&mut c, &[q, y]));
-    assert!(!c.equal(false, &[left], &[right]));
+    assert!(!c.equal(&mut outside, false, &[left], &[right]));
     assert_eq!(seen.get(), 1);
     assert!(c.related_shelf.is_empty() && c.relating == 0);
 }
@@ -10122,7 +10350,7 @@ fn an_inclusion_check_that_runs_moregeneral() {
 /// the length inside `'c`).
 #[test]
 fn the_leave_of_an_inner_polymorphic_type_puts_the_floor_back() {
-    let mut c = relating(Mode::Success, Runs::Nothing);
+    let (mut c, mut outside) = relating(Mode::Success, Runs::Nothing);
     let [a1, a2, b1, b2, c1, c2] = [(); 6].map(|()| univar_at(&mut c, 2));
     let side = |c: &mut Checker, path: u32, [a, b, cc]: [Ty; 3]| {
         let int = constr(c, INT, &[]);
@@ -10134,7 +10362,7 @@ fn the_leave_of_an_inner_polymorphic_type_puts_the_floor_back() {
     };
     let (left, right) = (side(&mut c, 7, [a1, b1, c1]), side(&mut c, 8, [a2, b2, c2]));
     let mut out = Coercion::default();
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(&mut outside, left, right, &mut out).unwrap();
     assert_subtype_left(&c, &out);
     let found: Vec<_> = out.constraints.iter().map(|k| (k.left, k.right, k.scopes)).collect();
     assert_eq!(found[1..], [(b1, b2, NONE), (c1, c2, 2)]);
@@ -10178,17 +10406,20 @@ fn the_outer_renaming_is_normalized_after_an_inner_relation() {
     for (same, expected) in [(true, true), (false, false)] {
         let mut c = checker(Mode::Success);
         let [a, a2, b, d, p, q] = [(); 6].map(|()| var(&mut c));
-        with_checks(
-            &mut c,
+        let mut outside = with_checks(
             vec![Box::new(move |c| {
                 c.g.link(a, a2);
-                assert!(c.equal(true, &[p], &[q]));
+                assert!(c.equal(&mut NoOutside, true, &[p], &[q]));
             })],
         );
         let [m, n] = two_packages(&mut c);
         let left = tuple(&mut c, &[a, m, a2]);
         let right = tuple(&mut c, &[b, n, if same { b } else { d }]);
-        assert_eq!(c.equal(true, &[left], &[right]), expected, "same: {same}");
+        assert_eq!(
+            c.equal(&mut outside, true, &[left], &[right]),
+            expected,
+            "same: {same}"
+        );
         assert!(c.related_shelf.is_empty() && c.relating == 0);
         assert_eq!(c.g.repr(a), a, "the speculation of the outer relation is restored");
     }
@@ -10220,7 +10451,7 @@ fn the_outer_renaming_is_normalized_after_an_inner_relation() {
 #[test]
 fn forcing_assigns_the_scopes_again_for_each_constraint() {
     for mode in [Mode::Success, Mode::Explain] {
-        let mut c = relating(mode, Runs::Empties);
+        let (mut c, mut outside) = relating(mode, Runs::Empties);
         let [p, q] = two_packages(&mut c);
         let [a1, a2, b1, b2] = [(); 4].map(|()| univar_at(&mut c, 2));
         let x = var(&mut c);
@@ -10229,10 +10460,10 @@ fn forcing_assigns_the_scopes_again_for_each_constraint() {
         let (s1, s2) = (poly_of(&mut c, 2, b1, &[b1]), poly_of(&mut c, 2, b2, &[b2]));
         let (left, right) = (tuple(&mut c, &[f1, s1]), tuple(&mut c, &[f2, s2]));
         let mut out = Coercion::default();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut outside, left, right, &mut out).unwrap();
         assert_eq!(out.constraints.iter().map(|k| k.scopes).collect::<Vec<_>>(), [0, 0, 1]);
-        c.unify(x, p).unwrap();
-        assert!(c.force_subtype(&out).is_ok(), "{mode:?}");
+        c.unify(&mut outside, x, p).unwrap();
+        assert!(c.force_subtype(&mut outside, &out).is_ok(), "{mode:?}");
         assert_subtype_left(&c, &out);
         assert_eq!((c.g.repr(a1), c.g.repr(b1)), (c.g.repr(a2), c.g.repr(b2)));
     }
@@ -10259,7 +10490,7 @@ fn matches_with_a_scope_open_reads_no_scope() {
     let (d1, d2) = (c.g.nodes[left.0 as usize], c.g.nodes[right.0 as usize]);
     c.enter_poly(d1, d2).unwrap();
     assert_eq!((c.scopes.len(), c.scope_floor), (1, 0));
-    assert!(!c.matches(a, b));
+    assert!(!c.matches(&mut NoOutside, a, b));
     assert_eq!((c.scopes.len(), c.scope_floor), (1, 1));
     // The pair of the bodies, then the frame that leaves the scope.
     c.frames.pop();
@@ -10296,8 +10527,10 @@ fn matches_with_a_scope_open_reads_no_scope() {
 #[test]
 fn an_attempt_that_fails_after_an_emptying_puts_the_floor_back() {
     for mode in [Mode::Success, Mode::Explain] {
-        let (mut c, _) = pattern_checker(mode);
-        c.packages = Some(Rc::new(Relating { runs: Runs::Empties }));
+        let mut c = pattern_checker(mode);
+        let mut outside = Relating {
+            runs: Runs::Empties,
+        };
         let [p, q] = two_packages(&mut c);
         let ints = |c: &mut Checker, n: usize| {
             let elements: Vec<Ty> = (0..n).map(|_| constr(c, INT, &[])).collect();
@@ -10309,7 +10542,11 @@ fn an_attempt_that_fails_after_an_emptying_puts_the_floor_back() {
         let (a1, a2) = (poly_of(&mut c, 2, t1, &[u1]), poly_of(&mut c, 2, t2, &[u2]));
         let (b1, b2) = (poly_of(&mut c, 2, w1, &[w1]), poly_of(&mut c, 2, w2, &[w2]));
         let (left, right) = (constr(&mut c, K2, &[a1, b1]), constr(&mut c, K2, &[a2, b2]));
-        assert!(c.unify_pattern(2, true, false, left, right).is_ok(), "{mode:?}");
+        assert!(
+            c.unify_pattern(&mut outside, 2, true, false, left, right)
+                .is_ok(),
+            "{mode:?}"
+        );
         assert_pattern_left(&c);
         assert_eq!(c.scope_floor, 0);
         assert_eq!(c.g.repr(w1), c.g.repr(w2), "{mode:?}");
@@ -10338,7 +10575,7 @@ fn an_attempt_that_fails_after_an_emptying_puts_the_floor_back() {
 /// is owed with the expansions (CHECKER_REWRITE 8.4, "The owed tests").
 #[test]
 fn mcomp_after_an_emptying_leaves_the_floor() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     let (a, b) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
     let (left, right) = (poly_of(&mut c, 2, a, &[a]), poly_of(&mut c, 2, b, &[b]));
     let (d1, d2) = (c.g.nodes[left.0 as usize], c.g.nodes[right.0 as usize]);
@@ -10347,7 +10584,7 @@ fn mcomp_after_an_emptying_leaves_the_floor() {
     c.empty_scopes();
     let [u1, u2, w1, w2] = [(); 4].map(|()| univar_at(&mut c, 2));
     let (p1, p2) = (poly_of(&mut c, 2, u1, &[u1]), poly_of(&mut c, 2, u2, &[u2]));
-    assert!(c.mcomp(p1, p2).is_ok());
+    assert!(c.mcomp(&mut Fresh::default(), p1, p2).is_ok());
     assert_eq!((c.scopes.len(), c.scope_floor, c.frames.len()), (1, 1, 0));
     let ints = |c: &mut Checker, n: usize| {
         let elements: Vec<Ty> = (0..n).map(|_| constr(c, INT, &[])).collect();
@@ -10356,7 +10593,7 @@ fn mcomp_after_an_emptying_leaves_the_floor() {
     let (two, three) = (ints(&mut c, 2), ints(&mut c, 3));
     let (t1, t2) = (tuple(&mut c, &[w1, two]), tuple(&mut c, &[w2, three]));
     let (p1, p2) = (poly_of(&mut c, 2, t1, &[w1]), poly_of(&mut c, 2, t2, &[w2]));
-    assert!(c.mcomp(p1, p2).is_err());
+    assert!(c.mcomp(&mut Fresh::default(), p1, p2).is_err());
     assert_eq!((c.scopes.len(), c.scope_floor, c.frames.len()), (1, 1, 0));
 }
 
@@ -10405,7 +10642,7 @@ fn rows_that_end_in_universal_variables_and_raise_exit() {
         let row1 = variant_at(&mut c, 2, &[("B", Tag::Present(None))], u, false, NONE);
         let row2 = variant_at(&mut c, 2, &[("B", Tag::Present(Some(int)))], v, false, NONE);
         let (left, right) = (tuple(&mut c, &[row1, u]), tuple(&mut c, &[row2, v]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[row1, row2]], "{mode:?}");
 
@@ -10424,7 +10661,7 @@ fn rows_that_end_in_universal_variables_and_raise_exit() {
                 NONE,
             );
             let (left, right) = (tuple(&mut c, &[row1, x, u]), tuple(&mut c, &[row2, y, v]));
-            c.subtype(left, right, &mut out).unwrap();
+            c.subtype(&mut NoOutside, left, right, &mut out).unwrap();
             assert_subtype_left(&c, &out);
             let expected: &[[Ty; 2]] = if typed == "B" { &[[row1, row2]] } else { &[[row1, row2], [x, y]] };
             assert_eq!(pairs(&mut c, &out), expected, "{mode:?}, the argument on #{typed}");
@@ -10529,7 +10766,11 @@ fn a_field_is_lowered_to_the_row_variable_under_tracing() {
             let (left, _) = obj(&mut c, &[("f", false, y)], rest);
             let nil = nil_at(&mut c, CASE + 1);
             let (right, _) = obj(&mut c, &[("f", false, int)], nil);
-            assert_eq!(c.unify(left, right).is_ok(), accepted, "{mode:?}, the row variable at {rest_level}");
+            assert_eq!(
+                c.unify(&mut Fresh::default(), left, right).is_ok(),
+                accepted,
+                "{mode:?}, the row variable at {rest_level}"
+            );
             assert!(c.frames.is_empty() && c.saved.is_empty());
             assert_eq!(c.gadt & GADT_TRACING, 0);
             if accepted {
@@ -10585,7 +10826,7 @@ fn a_row_is_lowered_to_its_row_variable_under_tracing() {
                 let (m1, m2) = (var_at(&mut c, more_level), var_at(&mut c, CASE + 1));
                 let v = variant_at(&mut c, CASE + 1, &[("A", Tag::Present(Some(int)))], m1, false, NONE);
                 let literal = variant_at(&mut c, CASE + 1, &[("A", Tag::Present(Some(y)))], m2, false, NONE);
-                let result = if reversed { c.unify(literal, v) } else { c.unify(v, literal) };
+                let result = if reversed { c.unify(&mut Fresh::default(), literal, v) } else { c.unify(&mut Fresh::default(), v, literal) };
                 assert_eq!(result.is_ok(), accepted, "{mode:?}, reversed: {reversed}, the row variable at {more_level}");
                 assert!(c.frames.is_empty() && c.saved.is_empty());
                 assert_eq!(c.gadt & GADT_TRACING, 0);
@@ -10648,7 +10889,7 @@ fn a_member_that_is_a_variable_is_not_lowered_below_its_set() {
         let (v, w) = (var_at(&mut c, CASE + 1), var_at(&mut c, CASE - 1));
         c.add_instances(CASE, &[v]);
         assert_ne!(c.gadt & GADT_MEMBER, 0);
-        assert!(c.unify(w, v).is_err(), "{mode:?}");
+        assert!(c.unify(&mut Fresh::default(), w, v).is_err(), "{mode:?}");
         assert_eq!((c.g.repr(w), c.g.repr(v)), (w, v));
         assert_eq!((c.g.nodes[w.0 as usize].tag(), c.g.nodes[v.0 as usize].level), (VAR, CASE + 1));
         if mode == Mode::Explain {
@@ -10657,18 +10898,18 @@ fn a_member_that_is_a_variable_is_not_lowered_below_its_set() {
             assert_eq!((node, variable.tag(), variable.level), (v, VAR, CASE - 1));
         }
         let inside = var_at(&mut c, CASE);
-        assert!(c.unify(inside, v).is_ok());
+        assert!(c.unify(&mut Fresh::default(), inside, v).is_ok());
         let lowered = c.g.repr(v);
         assert_eq!(c.g.nodes[lowered.0 as usize].level, CASE);
         let (free, low) = (var_at(&mut c, CASE + 1), var_at(&mut c, CASE - 1));
-        assert!(c.unify(low, free).is_ok());
+        assert!(c.unify(&mut Fresh::default(), low, free).is_ok());
         let free = c.g.repr(free);
         assert_eq!(c.g.nodes[free.0 as usize].level, CASE - 1);
 
         let mut c = case_checker(mode);
         let (v, w) = (var_at(&mut c, CASE + 1), var_at(&mut c, CASE - 1));
         c.add_instances(CASE, &[v]);
-        assert!(c.unify(v, w).is_ok(), "{mode:?}");
+        assert!(c.unify(&mut Fresh::default(), v, w).is_ok(), "{mode:?}");
         assert_eq!((c.g.repr(v), c.g.nodes[w.0 as usize].level), (w, CASE - 1));
     }
 }
@@ -10699,7 +10940,7 @@ fn a_member_that_is_a_universal_variable_is_not_lowered_below_its_set() {
                 (poly_of(&mut c, CASE - 1, first, &[first]), poly_of(&mut c, CASE - 1, second, &[second]));
             let (left, right) = (c.g.nodes[left.0 as usize], c.g.nodes[right.0 as usize]);
             c.enter_poly(left, right).unwrap();
-            let result = c.unify(first, second);
+            let result = c.unify(&mut Fresh::default(), first, second);
             let refused = member && !swapped;
             assert_eq!(result.is_err(), refused, "{mode:?} {member} {swapped}");
             if refused {
@@ -10738,7 +10979,11 @@ fn a_member_that_is_a_universal_variable_is_not_lowered_below_its_set() {
 #[test]
 fn the_lowerings_under_tracing_at_ten_thousand() {
     let objects = |n: u32, traced: bool| {
-        let mut c = if traced { case_checker(Mode::Success) } else { pattern_checker(Mode::Success).0 };
+        let mut c = if traced {
+            case_checker(Mode::Success)
+        } else {
+            pattern_checker(Mode::Success)
+        };
         c.g.level = CASE + 1;
         let labels: Vec<String> = (0..n).map(|at| format!("f{at:05}")).collect();
         let side = |c: &mut Checker| -> Vec<(&str, bool, Ty)> {
@@ -10748,7 +10993,7 @@ fn the_lowerings_under_tracing_at_ten_thousand() {
         let (rest, nil) = (var_at(&mut c, CASE), nil_at(&mut c, CASE + 1));
         let (left, _) = obj(&mut c, &f1, rest);
         let (right, _) = obj(&mut c, &f2, nil);
-        let count = steps::scope(|| c.unify(left, right).unwrap());
+        let count = steps::scope(|| c.unify(&mut Fresh::default(), left, right).unwrap());
         for at in [0, n as usize - 1] {
             let lowered = c.g.nodes[f1[at].2.0 as usize].level;
             assert_eq!(lowered, if traced { CASE } else { CASE + 1 }, "field {at}, traced: {traced}");
@@ -10756,7 +11001,11 @@ fn the_lowerings_under_tracing_at_ten_thousand() {
         count
     };
     let rows = |n: u32, traced: bool| {
-        let mut c = if traced { case_checker(Mode::Success) } else { pattern_checker(Mode::Success).0 };
+        let mut c = if traced {
+            case_checker(Mode::Success)
+        } else {
+            pattern_checker(Mode::Success)
+        };
         c.g.level = CASE + 1;
         let labels: Vec<String> = (0..n).map(|at| format!("T{at:05}")).collect();
         let side = |c: &mut Checker| -> Vec<(&str, Tag)> {
@@ -10766,7 +11015,7 @@ fn the_lowerings_under_tracing_at_ten_thousand() {
         let (m1, m2) = (var_at(&mut c, CASE), var_at(&mut c, CASE + 1));
         let left = variant_at(&mut c, CASE + 1, &t1, m1, false, NONE);
         let right = variant_at(&mut c, CASE + 1, &t2, m2, false, NONE);
-        let count = steps::scope(|| c.unify(left, right).unwrap());
+        let count = steps::scope(|| c.unify(&mut Fresh::default(), left, right).unwrap());
         let Tag::Present(Some(first)) = t1[0].1 else { unreachable!() };
         let first = c.g.repr(first);
         assert_eq!(c.g.nodes[first.0 as usize].level <= CASE, traced, "traced: {traced}");
@@ -10870,12 +11119,12 @@ fn enlarging_a_tuple_copies_its_slots_once() {
 #[test]
 fn a_trial_of_two_packages_unifies_ten_thousand_pairs() {
     let run = |n: u32| -> u64 {
-        let mut c = relating(Mode::Success, Runs::Nothing);
+        let (mut c, mut outside) = relating(Mode::Success, Runs::Nothing);
         let vars: Vec<Ty> = (0..n).map(|_| var(&mut c)).collect();
         let ints: Vec<Ty> = (0..n).map(|_| constr(&mut c, INT, &[])).collect();
         let (left, right) = (package_at(&mut c, 2, 7, 0, &vars), package_at(&mut c, 2, 8, 0, &ints));
         let mut out = Coercion::default();
-        let count = steps::scope(|| c.subtype(left, right, &mut out).unwrap());
+        let count = steps::scope(|| c.subtype(&mut outside, left, right, &mut out).unwrap());
         assert_subtype_left(&c, &out);
         assert_eq!(out.constraints.len(), n as usize);
         for &v in &vars {
@@ -10901,7 +11150,7 @@ fn moregen_occur_walks_ten_thousand_nodes() {
         let vars: Vec<Ty> = (0..n).map(|_| var_at(&mut c, 3)).collect();
         let subject = tuple_at(&mut c, 3, &vars);
         let mut related = false;
-        let count = steps::scope(|| related = c.moregen(true, pattern, subject));
+        let count = steps::scope(|| related = c.moregen(&mut NoOutside, true, pattern, subject));
         assert!(related);
         assert_eq!(c.g.repr(pattern), subject);
         for &v in &vars {
@@ -10933,7 +11182,7 @@ fn moregen_row_walks_ten_thousand_common_tags() {
         let pattern = variant_at(&mut c, 2, &left, m1, false, NONE);
         let subject = variant_at(&mut c, 2, &right, m2, false, NONE);
         let mut related = false;
-        let count = steps::scope(|| related = c.moregen(true, pattern, subject));
+        let count = steps::scope(|| related = c.moregen(&mut NoOutside, true, pattern, subject));
         assert!(related);
         for &x in &xs {
             let x = c.g.repr(x);

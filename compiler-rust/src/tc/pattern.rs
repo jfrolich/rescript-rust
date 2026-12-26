@@ -594,7 +594,7 @@ impl<'a> Walker<'a> {
             let place = pattern.ppat_loc.0;
             let ty = self.annot.transl_delayed(annotation);
             let ty = self.annotated(ty)?;
-            if self.annot.c.unify(ty, frame.expected).is_err() {
+            if self.unify(ty, frame.expected).is_err() {
                 return Err(self.pattern_clash(place));
             }
             if self.w.speculations.len() > 1 {
@@ -620,7 +620,7 @@ impl<'a> Walker<'a> {
         let ty = self.leave_annotation(ty);
         let own = self.instance_of(ty);
         let expected = self.instance_of(ty);
-        if self.annot.c.unify(own, frame.expected).is_err() {
+        if self.unify(own, frame.expected).is_err() {
             return Err(self.pattern_clash(loc));
         }
         self.w.pats.frames.push(frame);
@@ -904,7 +904,7 @@ impl<'a> Walker<'a> {
             return Ok(());
         }
         let ty = constructor(&mut self.annot.c.g, type_index, &[]);
-        self.annot.c.unify(ty, expected)
+        self.unify(ty, expected)
     }
 
     /// Whether `ty` is the type `type_index`, unexpanded, at a level that needs
@@ -956,7 +956,7 @@ impl<'a> Walker<'a> {
             b,
         };
         let tuple = g.push(tuple);
-        c.unify(tuple, expected)
+        self.unify(tuple, expected)
     }
 
     /// `Ppat_array` (1773-1777), and the same for the other types of one argument:
@@ -977,7 +977,7 @@ impl<'a> Walker<'a> {
         c.g.nodes[element.0 as usize].level = level;
         let whole = constructor(&mut c.g, container, &[element]);
         c.g.nodes[whole.0 as usize].level = level;
-        c.unify(whole, expected)?;
+        self.unify(whole, expected)?;
         Ok(element)
     }
 
@@ -1007,7 +1007,7 @@ impl<'a> Walker<'a> {
         if expected.0 == NONE {
             return Ok(result);
         }
-        c.unify(result, expected)?;
+        self.unify(result, expected)?;
         Ok(expected)
     }
 
@@ -1029,7 +1029,7 @@ impl<'a> Walker<'a> {
         }
         self.w.values.extend(vars.iter().map(|ty| ty.0));
         self.decls.uses.copies = vars;
-        c.unify(result, record)?;
+        self.unify(result, record)?;
         Ok(argument)
     }
 
@@ -1296,9 +1296,7 @@ impl<'a> Walker<'a> {
                     .warn(WarningKind::MissingFields, loc, pat, owner);
             }
         }
-        self.annot
-            .c
-            .unify(record, frame.expected)
+        self.unify(record, frame.expected)
             .map_err(|_clash| self.pattern_clash(loc))?;
         let PatternDesc::Ppat_record(written) = &arena.get_pat(frame.node).ppat_desc else {
             unreachable!("a record");
@@ -1496,9 +1494,7 @@ impl<'a> Walker<'a> {
         }
         let value = Ty(self.w.values[base]);
         let dict = constructor(&mut self.annot.c.g, DICT, &[value]);
-        self.annot
-            .c
-            .unify(dict, frame.expected)
+        self.unify(dict, frame.expected)
             .map_err(|_clash| self.pattern_clash(loc))?;
         let first = self.fields(base + DICT_ENTRIES, state, 3);
         self.leave_pattern();
@@ -1638,7 +1634,7 @@ impl<'a> Walker<'a> {
                 (Some((left, left_ty)), Some((right, right_ty))) => {
                     let (left, right) = (name(left), name(right));
                     if left == right {
-                        if self.annot.c.unify(left_ty, right_ty).is_err() {
+                        if self.unify(left_ty, right_ty).is_err() {
                             return Err(self.refuse(ErrorKind::OrPatternTypeClash, loc, left.0));
                         }
                         continue;
@@ -1791,7 +1787,7 @@ impl<'a> Walker<'a> {
                 let mut clash = None;
                 for (part, &argument) in copies.iter().enumerate() {
                     let ty = Ty(self.w.values.pop().expect("a part"));
-                    if clash.is_none() && self.annot.c.unify(ty, argument).is_err() {
+                    if clash.is_none() && self.unify(ty, argument).is_err() {
                         clash = Some(self.w.pats.lists[first + part]);
                     }
                 }
@@ -1814,7 +1810,7 @@ impl<'a> Walker<'a> {
             PatKind::Or => {
                 let left = Ty(self.w.values.pop().expect("a part"));
                 let right = Ty(self.w.values.pop().expect("a part"));
-                if self.annot.c.unify(right, left).is_err() {
+                if self.unify(right, left).is_err() {
                     let part = self.w.pats.lists[first + 1];
                     return Err(self.pattern_clash(self.w.pats.locs[part as usize]));
                 }
@@ -1855,7 +1851,7 @@ impl<'a> Walker<'a> {
             super::steps::tick();
             let member = self.member(owner, position)?;
             let (argument, result) = self.plain_label(member);
-            if self.annot.c.unify(ty, result).is_err() {
+            if self.unify(ty, result).is_err() {
                 return Err(self.pattern_clash(loc));
             }
             let slot = first + 2 * field;
@@ -1863,7 +1859,7 @@ impl<'a> Walker<'a> {
                 field += 1;
                 if self.refinable(member) {
                     let part = Ty(self.w.values.pop().expect("a part"));
-                    if self.annot.c.unify(part, argument).is_err() {
+                    if self.unify(part, argument).is_err() {
                         let part = self.w.pats.lists[slot + 1];
                         return Err(self.pattern_clash(self.w.pats.locs[part as usize]));
                     }
@@ -1872,8 +1868,8 @@ impl<'a> Walker<'a> {
             }
             // Not matched: the type of the field is that of the record matched.
             let (other, record) = self.plain_label(member);
-            if self.annot.c.unify(argument, other).is_err()
-                || self.annot.c.unify(whole, record).is_err()
+            if self.unify(argument, other).is_err()
+                || self.unify(whole, record).is_err()
             {
                 return Err(self.pattern_clash(loc));
             }

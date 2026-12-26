@@ -25,7 +25,7 @@ use super::relate::Coercion;
 use super::same_declaration::Declarations;
 use super::scope::{Binder, TableId};
 use super::template::Template;
-use super::unify::GADT_MEMBER;
+use super::unify::{Clash, GADT_MEMBER};
 use super::unit::{Group, Item, Items, changes_warnings};
 use super::{Declined, Stop};
 use crate::binary_ast::ppx::PpxWarning;
@@ -1050,11 +1050,18 @@ impl<'a> Walker<'a> {
         frame
     }
 
+    /// [`Checker::unify`], which asks the unit what the kernel does not know: one place
+    /// that says what answers in the walk. (CHECKER_REWRITE 10.28, decision 299)
+    #[inline]
+    pub fn unify(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
+        self.annot.unify(left, right)
+    }
+
     /// `unify_exp_types` (compiler/ml/typecore.ml:440-444): a clash is an error
     /// at `node`, whose location is read only then.
     #[inline]
     pub fn unify_exp(&mut self, node: ExprIdx, left: Ty, right: Ty) -> Result<(), Stop> {
-        match self.annot.c.unify(left, right) {
+        match self.unify(left, right) {
             Ok(()) => Ok(()),
             Err(_clash) => Err(self.clash(node)),
         }
@@ -1064,7 +1071,7 @@ impl<'a> Walker<'a> {
     /// [`Walker::unify_exp`].
     #[inline]
     pub fn unify_pat(&mut self, node: PatIdx, left: Ty, right: Ty) -> Result<(), Stop> {
-        match self.annot.c.unify(left, right) {
+        match self.unify(left, right) {
             Ok(()) => Ok(()),
             Err(_clash) => {
                 // `pat_loc`: under an annotation that of the pattern in it.

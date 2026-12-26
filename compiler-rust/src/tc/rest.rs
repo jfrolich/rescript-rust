@@ -109,7 +109,7 @@ impl<'a> Walker<'a> {
         let (source, at) = match self.concrete(matched.record) {
             Some(known) => (known.declaration, matched.loc),
             None => {
-                if self.annot.c.unify(matched.record, ty).is_err() {
+                if self.unify(matched.record, ty).is_err() {
                     return Err(self.pattern_clash(place));
                 }
                 (owner, place)
@@ -158,7 +158,7 @@ impl<'a> Walker<'a> {
             let field = field?.map_err(|()| self.pattern_clash(place))?;
             let given = self.field_type(source, of_source, source_type);
             let given = given?.map_err(|()| self.pattern_clash(place))?;
-            if self.annot.c.unify(field, given).is_err() {
+            if self.unify(field, given).is_err() {
                 return Err(self.pattern_clash(place));
             }
         }
@@ -251,10 +251,7 @@ impl<'a> Walker<'a> {
         let result = c.instance_constructor(&[argument], row.result, &mut copies);
         let ty = copies[0];
         self.decls.uses.copies = copies;
-        Ok(self
-            .annot
-            .c
-            .unify(result, record)
+        Ok(self.unify(result, record)
             .map(|()| ty)
             .map_err(|_clash| ()))
     }

@@ -569,6 +569,41 @@ fn a_unit_without_its_interface_is_not_checked_to_its_end() {
     assert_eq!(answer(&mut worker, &file.unit(&arena)).unwrap().len(), 2);
 }
 
+/// A relation that had no answer sends its unit to today's checker, whatever the walk
+/// concluded: that all is well, an error of its own, or another reason. The next unit is
+/// not touched. The word stands in for a question inside an attempt that is taken back:
+/// no source reaches one yet, as packages decline where they are written. The same when
+/// the question comes with the publication. (CHECKER_REWRITE 10.28, decision 299)
+#[test]
+fn a_question_without_an_answer_declines_the_unit() {
+    let mut worker = Worker::new();
+    let declined = Stop::Declined(Declined::PackageType);
+    for (text, alone) in [
+        ("type t = int", None),
+        ("type t = nothing", Some(Stop::Error)),
+        ("%%ext", Some(Stop::Declined(Declined::ExtensionItem))),
+    ] {
+        let (arena, file) = File::parse(text, false);
+        let unit = file.unit(&arena);
+        worker.c.decline(Declined::PackageType);
+        assert_eq!(
+            answer(&mut worker, &unit).err(),
+            Some(declined.clone()),
+            "{text}"
+        );
+        assert_eq!(answer(&mut worker, &unit).err(), alone, "{text}");
+    }
+    let (arena, file) = File::parse("type t = int", false);
+    let unit = file.unit(&arena);
+    let mut checked = worker.check_unit(&unit, &mut Published::default()).unwrap();
+    assert!(checked.publish(&unit, None).is_ok());
+    checked.worker().c.decline(Declined::PackageType);
+    assert_eq!(
+        checked.publish(&unit, None).err(),
+        Some(Declined::PackageType)
+    );
+}
+
 /// Two values with one name in JavaScript are an error in an implementation and in
 /// an interface (`check_js_names`, compiler/ml/typemod.ml:1859,
 /// compiler/core/js_implementation.ml:55). An external has no such name, and of

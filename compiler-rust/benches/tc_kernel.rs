@@ -14,6 +14,7 @@ use rescript_compiler::tc::graph::{
     ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR,
 };
 use rescript_compiler::tc::name_table::Name;
+use rescript_compiler::tc::outside::Declines;
 use rescript_compiler::tc::scope::{Binder, BinderKind, Key, Namespace, Scopes};
 use rescript_compiler::tc::unify::Checker;
 use std::hint::black_box;
@@ -288,7 +289,8 @@ fn main() {
             let left = black_box(operand(left_shape));
             let right = black_box(operand(right_shape));
             if unify {
-                c.unify(left, right).expect("unifiable benchmark operands");
+                c.unify(&mut Declines, left, right)
+                    .expect("unifiable benchmark operands");
             }
             sink += left.0 as u64 + right.0 as u64;
         }
@@ -440,7 +442,7 @@ fn constructor_application(op: &str, n: u64) {
         let left = black_box(operand());
         let right = black_box(operand());
         if unify {
-            c.unify(left, right)
+            c.unify(&mut Declines, left, right)
                 .expect("unifiable constructor applications");
         }
         sink += left.0 as u64 + right.0 as u64;

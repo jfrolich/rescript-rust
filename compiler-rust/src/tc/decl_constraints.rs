@@ -396,7 +396,7 @@ impl Decls {
             let mark = *self.mark(annot.c, param);
             let met = mark.checked_sub(base).filter(|&at| at != 0);
             if let Some(&other) = met.and_then(|at| self.constraints.bound.get(at as usize)) {
-                if !annot.c.equal(false, &[other], &[argument]) {
+                if !annot.equal(false, &[other], &[argument]) {
                     return false;
                 }
                 continue;
@@ -445,7 +445,7 @@ fn escapes(annot: &mut Annot<'_>, ty: Ty) -> bool {
     let token = annot.c.g.speculate();
     let type_index = annot.c.g.nodes[ty.0 as usize].a;
     let declared = declared_instance(annot, type_index);
-    let escapes = annot.c.unify(ty, declared).is_err();
+    let escapes = annot.unify(ty, declared).is_err();
     annot.c.restore(token);
     escapes
 }

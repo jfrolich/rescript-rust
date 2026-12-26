@@ -592,7 +592,7 @@ impl Declarations {
             self.differences.push(Difference::Arity);
             return Ok(false);
         }
-        if !c.equal(false, &self.left, self.want.params()) {
+        if !tables.equal(false, &self.left, self.want.params()) {
             self.differences.push(Difference::Constraint);
             return Ok(false);
         }
@@ -770,7 +770,7 @@ impl Declarations {
     /// `equal env true (params1 @ left) (params2 @ right)`, of what stands in `left` and
     /// `right` after the parameters.
     fn equal(&self, tables: &mut Tables<'_>) -> bool {
-        tables.c.equal(true, &self.left, &self.right)
+        tables.equal(true, &self.left, &self.right)
     }
 
     /// The parameters of both in `left` and `right`, nothing after them. 1 step a
@@ -796,7 +796,7 @@ impl Declarations {
                 return None;
             }
             let itself = own_type(&mut tables.c.g, self.have.own, &self.right);
-            let same = tables.c.equal(false, &[itself], &[manifest]);
+            let same = tables.equal(false, &[itself], &[manifest]);
             return (!same).then_some(Difference::Manifest);
         }
         // `check_super` (156-166): against a private manifest, that of the unit is

@@ -8,6 +8,7 @@
 //! So what is still to be typed is a chain of [`Goal`]s and what is typed a chain
 //! too, and a [`Choice`] keeps the heads of both.
 
+use super::outside::Declines;
 use super::decl::{
     MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_OPTIONAL, MEMBER_RESULT, MEMBER_WARNS, RECORD,
     VARIANT, predefined_index, variable,
@@ -364,7 +365,7 @@ impl<'a> Walker<'a> {
                 Ok(Outcome::On)
             }
             Step::Label => Ok(self.label_done(goal)),
-            Step::Whole => Ok(self.annot.c.unify(Ty(goal.b), goal.ty).into()),
+            Step::Whole => Ok(self.unify(Ty(goal.b), goal.ty).into()),
             Step::Leave => {
                 self.w.possible.parts.pop();
                 Ok(Outcome::On)
@@ -606,11 +607,15 @@ impl<'a> Walker<'a> {
                 let indexes = &mut self.w.pats.indexes;
                 // `Parmatch.some_other_tag` is of every row (1645).
                 if row.a == SOME_OTHER_TAG {
-                } else if let Some(known) = self.annot.c.known_tag(indexes, (row.a, payload), ty) {
+                } else if let Some(known) =
+                    self.annot
+                        .c
+                        .known_tag(&mut Declines, indexes, (row.a, payload), ty)
+                {
                     payload = known;
                 } else {
                     let tag = self.annot.c.matched_tag_row(row.a, payload);
-                    if self.annot.c.unify(tag, ty).is_err() {
+                    if self.unify(tag, ty).is_err() {
                         return Ok(Outcome::Fail);
                     }
                 }

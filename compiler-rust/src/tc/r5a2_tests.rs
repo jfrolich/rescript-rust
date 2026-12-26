@@ -16,6 +16,7 @@
 //! `type r = {m: <annotation>}` is parsed and the field's annotation
 //! node is translated ([`parse_field`]).
 
+use super::outside::NoOutside;
 use super::decl_oracle::Published;
 use super::decl::Decls;
 use super::decl_oracle::{Verdict, old_judge};
@@ -998,8 +999,8 @@ fn a_scheme_is_generalized() {
     let string = constr_at(&mut w.c, level, 14, &[]);
     let first = w.c.g.params[w.c.g.nodes[one.0 as usize].b as usize].ty;
     let other = w.c.g.params[w.c.g.nodes[two.0 as usize].b as usize].ty;
-    assert!(w.c.unify(first, int).is_ok());
-    assert!(w.c.unify(other, string).is_ok());
+    assert!(w.c.unify(&mut NoOutside, first, int).is_ok());
+    assert!(w.c.unify(&mut NoOutside, other, string).is_ok());
     // The next item: its `'a` is a new variable.
     w.st.strs.reset();
     let (arena, root) = parse("'a");

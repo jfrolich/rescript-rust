@@ -451,9 +451,13 @@ impl Checked<'_> {
         unit: &Unit<'_>,
         deprecated: Option<&str>,
     ) -> Result<Segment, Declined> {
-        match self.0.w.unpublished {
-            true => Err(Declined::Module),
-            false => Ok(publish_unit(self.0, unit, deprecated)),
+        if self.0.w.unpublished {
+            return Err(Declined::Module);
+        }
+        let segment = publish_unit(self.0, unit, deprecated);
+        match self.0.c.declined {
+            Some(declined) => Err(declined),
+            None => Ok(segment),
         }
     }
 }
@@ -545,17 +549,28 @@ impl Worker {
     ) -> Option<Box<crate::types::typemod::TypeModError>> {
         let walked = self.walk(unit, source);
         let error = self.decls.annotation_error.take();
-        assert!(error.is_none() || walked == Err(Stop::Error));
+        let declined = matches!(walked, Err(Stop::Declined(_)));
+        assert!(error.is_none() || declined || walked == Err(Stop::Error));
         self.reset();
-        error
+        error.filter(|_| !declined)
     }
 
-    /// [`Worker::check_unit`] without the reset.
+    /// [`Worker::check_unit`] without the reset. What the walk concluded, a warning, an
+    /// error or that all is well, counts for nothing when a relation in it had no answer
+    /// ([`Checker::declined`]).
     pub(super) fn walk(
         &mut self,
         unit: &Unit<'_>,
         source: &mut dyn UnitSource,
     ) -> Result<(), Stop> {
+        let walked = self.walk_unit(unit, source);
+        match self.c.declined {
+            Some(declined) => Err(Stop::Declined(declined)),
+            None => walked,
+        }
+    }
+
+    fn walk_unit(&mut self, unit: &Unit<'_>, source: &mut dyn UnitSource) -> Result<(), Stop> {
         debug_assert!(self.w.groups.is_empty(), "the unit before is forgotten");
         scan_unit(unit).map_err(Stop::Declined)?;
         self.scopes.warning_sets.start(unit.warnings.clone());

@@ -19,6 +19,7 @@ use super::segment::{
 use super::template::{Forward, Template};
 use super::unify::{Checker, Clash, Frame, FrameKind};
 use super::Declined;
+use super::outside::{Completion, DeclMatch, Outside};
 
 /// Bit 31 of [`FieldRef::name`] in [`Checker::unify_fields`]'s scratch:
 /// the name is on both sides. Name indices stay below it.
@@ -352,76 +353,6 @@ pub fn partner_node(partner: Ty) -> Node {
     }
 }
 
-/// What a module type answers for one type name a package of it does not
-/// list (`complete_type_list`, compiler/ml/ctype.ml:2135-2169).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Completion {
-    /// A public abstract type without parameters that has a manifest: an
-    /// instance of the manifest, free of the module type's own names, at
-    /// the level asked for (`(n, nondep_instance env' lv2 id2 t2)`,
-    /// ctype.ml:2155).
-    Type(Ty),
-    /// A public abstract type without parameters and without a manifest
-    /// (ctype.ml:2156-2163): skipped with `allow_absent` (subtyping, R3j),
-    /// incompatible otherwise.
-    Abstract,
-    /// The module type has no type of that name (`Not_found`, ctype.ml:
-    /// 2166): skipped with `allow_absent`, incompatible otherwise.
-    Missing,
-    /// Any other declaration, or a manifest that cannot be freed of the
-    /// module type's own names (`raise Exit`, ctype.ml:2164):
-    /// incompatible.
-    Other,
-}
-
-/// What [`Checker::unify_package`] asks of the declarations, which the
-/// kernel does not have (CHECKER_REWRITE 8.6, decision 52). R5a supplies
-/// it over its module types; the tests of R3p supply one built by hand.
-/// Three questions and no state the kernel reads: the names of a package
-/// are ordered by `Longident.cmp`, which is on the declarations' side.
-///
-/// Every method takes `&self`: the supplier is one shared handle
-/// ([`Checker::packages`]) and a walk it starts on the checker it is
-/// handed asks the SAME supplier about the packages it meets, as every
-/// `unify_package` of OCaml reads the one `!package_subtype`
-/// (compiler/ml/ctype.ml:2115, 2178-2179). State of its own goes behind
-/// a `Cell` or `RefCell` that is not held across a call into the
-/// checker. The nesting of such calls is bounded by the supplier alone
-/// (CHECKER_REWRITE 8.6, decision 129).
-pub trait PackageDecls {
-    /// `Longident.cmp` (compiler/ml/longident.ml:17-28) of two names of
-    /// package rows. A name is a POSITION in the pool that
-    /// `PackageRow::longidents` ranges over (`SignaturePools::indices` for
-    /// the rows of a segment): `row.longidents.start + i` for the `i`-th
-    /// name. The kernel never reads that pool. O(components).
-    fn compare(&self, left: u32, right: u32) -> Ordering;
-    /// The answer of module type `path` (a `PackageRow::path`) for the
-    /// type name `name`, as [`Completion`]; an instance is made in `c` at
-    /// `level`. Called once per name one package lists and the other
-    /// does not.
-    fn complete(&self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion;
-    /// For two packages of different paths, after their completed lists
-    /// are unified: `eq_package_path env p1 p2 || (!package_subtype env p1
-    /// n1 tl1 p2 n2 tl2 && !package_subtype env p2 n2 tl2 p1 n1 tl1)`
-    /// (ctype.ml:2175-2180), without the `Path.same` the kernel has
-    /// already tested. `left` and `right` are the two descriptors; the
-    /// arguments are their slots.
-    fn compatible(&self, c: &mut Checker, left: Node, right: Node) -> bool;
-    /// `eq_package_path env p1 p2` (compiler/ml/ctype.ml:2110-2112) for
-    /// two `PackageRow::path` that are not one index: whether the two
-    /// module type paths are one after `normalize_package_path`.
-    /// Subtyping asks it apart from the test below (ctype.ml:4084).
-    /// (R3j)
-    fn same_path(&self, left: u32, right: u32) -> bool;
-    /// `!package_subtype env p1 nl1 tl1 p2 nl2 tl2`
-    /// (compiler/ml/ctype.ml:4092; typemod.ml:1224-1238): whether the
-    /// module type of the left package is included in the right one's,
-    /// in that ONE direction, after the completed lists were unified
-    /// under a speculation the caller restores. `left` and `right` are
-    /// the two descriptors. (R3j)
-    fn subtype(&self, c: &mut Checker, left: Node, right: Node) -> bool;
-}
-
 /// One equation of pattern mode (`Env.add_local_constraint`,
 /// compiler/ml/ctype.ml:2093-2100): the type that gets a manifest and what an
 /// equation changes in its `TypeInfo` row, as it is on the side that is NOT in the
@@ -448,48 +379,6 @@ impl Equation {
             flags: u32::from(row.flags & (ABBREV | NEWTYPE)),
         }
     }
-}
-
-/// What two declarations answer when `mcomp` compares them
-/// (`mcomp_type_decl`, compiler/ml/ctype.ml:2011-2039).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeclMatch {
-    /// The kinds, the representations, the names, flags and number of the
-    /// members agree; the pairs of member types were pushed
-    /// ([`Checker::push_compatible`]).
-    Members,
-    /// They cannot be one type (`raise (Unify [])`).
-    Clash,
-}
-
-/// What pattern mode asks of the declarations, which the kernel does not
-/// have (CHECKER_REWRITE 8.9). R5a supplies it; the tests of R3h supply
-/// one built by hand. Held in [`Checker::locals`]; without one, `reify`
-/// of a type that has a variable stops the compiler (a caller that types
-/// a pattern installs one first) and two different data types clash.
-pub trait LocalDecls {
-    /// A new locally abstract type for `reify` (`create_fresh_constr`,
-    /// compiler/ml/ctype.ml:1815-1826): the supplier makes the identifier
-    /// (`get_new_abstract_name` of `"$'" ^ name`, or `"$"` when `name` is
-    /// `NONE`; `name` is the variable's name index) and whatever its own
-    /// tables hold for a declaration, and returns the type index. The
-    /// kernel writes the [`TypeTable`](super::expand::TypeTable) row
-    /// (abstract, [`NEWTYPE`](super::expand::NEWTYPE), both newtype levels
-    /// the current one). O(1) amortized.
-    fn fresh_abstract(&mut self, name: u32) -> u32;
-    /// `mcomp_type_decl` for two DIFFERENT types that are both data types
-    /// (a record, a variant or an open type) and not both names of the
-    /// unit being checked (ctype.ml:2026-2037): `Clash` unless both are
-    /// records of one representation, both variants, or both open; for
-    /// records and variants every pair of member types is pushed with
-    /// [`Checker::push_compatible`], in declaration order, the result
-    /// before the arguments, and a difference in names, mutability,
-    /// optionality, argument shape or number of members is a `Clash`
-    /// (`mcomp_variant_description`, `mcomp_record_description`,
-    /// ctype.ml:2047-2078). The member types are nodes of `c`'s graph:
-    /// the declarations' own types, not instances for the two argument
-    /// lists, as in OCaml. O(members).
-    fn compare(&mut self, c: &mut Checker, left: u32, right: u32) -> DeclMatch;
 }
 
 /// O(1): the `a` of a [`RES_EITHER`] node with `c` and `m`.
@@ -4353,25 +4242,22 @@ impl Checker {
     /// lower of the two expansions' levels (ctype.ml:2283-2285).
     ///
     /// One merge of the two name lists (`PackageRow::longidents`, each
-    /// sorted by `Longident.cmp`; [`PackageDecls::compare`]), which is
+    /// sorted by `Longident.cmp`; [`Outside::compare_names`]), which is
     /// `complete_type_list` in both directions (ctype.ml:2135-2169): a
     /// name both list gives the pair of the two arguments; a name only
-    /// the left lists asks [`PackageDecls::complete`] of the RIGHT
+    /// the left lists asks [`Outside::complete`] of the RIGHT
     /// package's path at `lv2` and pairs the left argument with the
     /// answer; a name only the right lists asks the left path at `lv1`.
     /// An answer that is not [`Completion::Type`] is a clash (`Not_found`
-    /// in expression mode, ctype.ml:2420-2421), as is a missing
-    /// [`Checker::packages`]. First `left` goes on `saved` and a
+    /// in expression mode, ctype.ml:2420-2421), as is a refusal of
+    /// [`Outside::packages`]. First `left` goes on `saved` and a
     /// [`FrameKind::PackageEnd`] frame of `t1x`, `t2x` with that index as
     /// its `extra` is pushed; then one pair a name as the merge meets
     /// them; when the merge is complete the pairs' part of `frames` is
     /// reversed in place, so that they are popped in name order
     /// (`unify_list`, ctype.ml:2175). A clash during the merge cuts
     /// `frames` and `saved` back to where they were: nothing stays
-    /// pushed. The supplier is a clone of the handle in
-    /// [`Checker::packages`] (one non-atomic increment a call), which
-    /// stays in place: a walk the supplier starts finds it (decision
-    /// 129). Pattern mode (`List.iter
+    /// pushed. Pattern mode (`List.iter
     /// (reify env) (tl1 @ tl2)`) is R3h's. O(names of both), one step a
     /// name; no allocation beyond the frames. Cold and not inlined, as its
     /// `todo!` was: packages are rare, and inlined it moves the code of
@@ -4380,13 +4266,12 @@ impl Checker {
     #[inline(never)]
     pub fn unify_package(
         &mut self,
+        outside: &mut dyn Outside,
         [t1x, t2x]: [Ty; 2],
         left: Node,
         right: Node,
     ) -> Result<(), Clash> {
-        let Some(decls) = self.packages.clone() else {
-            return Err(Clash);
-        };
+        outside.packages(self)?;
         let (base, saved_base) = (self.frames.len(), self.saved.len());
         self.saved.push(left);
         self.frames.push(Frame {
@@ -4395,7 +4280,7 @@ impl Checker {
             kind: FrameKind::PackageEnd,
             extra: saved_base as u32,
         });
-        let merged = self.merge_packages(&*decls, left, right);
+        let merged = self.merge_packages(outside, left, right);
         if merged.is_err() {
             self.frames.truncate(base);
             self.saved.truncate(saved_base);
@@ -4406,14 +4291,14 @@ impl Checker {
     }
 
     /// The merge of [`Checker::unify_package`]: one turn a name of either
-    /// list, one [`PackageDecls::compare`] while both lists have names
-    /// left, one [`PackageDecls::complete`] for a name of one side only,
+    /// list, one [`Outside::compare_names`] while both lists have names
+    /// left, one [`Outside::complete`] for a name of one side only,
     /// one pair pushed a turn, in name order. Stops at the first answer
-    /// that is not a type. O(names of both) plus the supplier; no
+    /// that is not a type. O(names of both) plus the answers; no
     /// allocation beyond the frames.
     fn merge_packages(
         &mut self,
-        decls: &dyn PackageDecls,
+        outside: &mut dyn Outside,
         left: Node,
         right: Node,
     ) -> Result<(), Clash> {
@@ -4435,7 +4320,7 @@ impl Checker {
             } else if j == n2 {
                 Ordering::Less
             } else {
-                decls.compare(name1, name2)
+                outside.compare_names(name1, name2)
             };
             let [l, r] = match order {
                 Ordering::Equal => [
@@ -4445,11 +4330,11 @@ impl Checker {
                 // A name only the left lists: the right module type's
                 // answer (`complete_type_list env n1 lv2 (Mty_ident p2)`,
                 // ctype.ml:2173).
-                Ordering::Less => match decls.complete(self, row2.path, name1, level) {
+                Ordering::Less => match outside.complete(self, row2.path, name1, level) {
                     Completion::Type(ty) => [self.g.lists[(args1 + i) as usize], ty],
                     _ => return Err(Clash),
                 },
-                Ordering::Greater => match decls.complete(self, row1.path, name2, level) {
+                Ordering::Greater => match outside.complete(self, row1.path, name2, level) {
                     Completion::Type(ty) => [ty, self.g.lists[(args2 + j) as usize]],
                     _ => return Err(Clash),
                 },
@@ -4478,25 +4363,21 @@ impl Checker {
     /// are unified, and the two paths decide (`if eq_package_path env p1
     /// p2 || ... then () else raise Not_found`, compiler/ml/ctype.ml:
     /// 2176-2181). Equal `PackageRow::path` indices: `Ok` (`Path.same`).
-    /// Otherwise [`PackageDecls::compatible`] with the left descriptor
+    /// Otherwise [`Outside::compatible`] with the left descriptor
     /// (`saved[frame.extra]`) and the right node's; `false` is a clash
     /// with no pair of its own. `saved` is cut back to the frame's
-    /// `extra`. O(1) plus the supplier, which is a clone of the handle
-    /// (decision 129). Cold and not inlined, like
+    /// `extra`. O(1) plus the answer. Cold and not inlined, like
     /// [`Checker::unify_package`]. (R3p)
     #[cold]
     #[inline(never)]
-    pub fn package_end(&mut self, frame: Frame) -> Result<(), Clash> {
+    pub fn package_end(&mut self, outside: &mut dyn Outside, frame: Frame) -> Result<(), Clash> {
         let left = self.saved[frame.extra as usize];
         self.saved.truncate(frame.extra as usize);
         let right = self.g.nodes[frame.right.0 as usize];
         if self.package_row(left).path == self.package_row(right).path {
             return Ok(());
         }
-        let Some(decls) = self.packages.clone() else {
-            return Err(Clash);
-        };
-        let compatible = decls.compatible(self, left, right);
+        let compatible = outside.compatible(self, left, right);
         if compatible { Ok(()) } else { Err(Clash) }
     }
 
@@ -4507,7 +4388,7 @@ impl Checker {
     /// every argument of the left package, then of the right one, in
     /// order, and `Ok` unless one clashes. Its two callers: the package
     /// arm of pattern mode when [`Checker::unify_package`] clashes in its
-    /// merge (a completion that is no type, or no supplier), and the pop
+    /// merge (a completion that is no type, or no answer), and the pop
     /// of a [`FrameKind::PackageEnd`] frame whose
     /// [`Checker::package_end`] clashed (the two paths are not
     /// compatible). One load of `umode`, on a failure path; then
@@ -4515,7 +4396,12 @@ impl Checker {
     /// 63)
     #[cold]
     #[inline(never)]
-    pub fn package_fallback(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
+    pub fn package_fallback(
+        &mut self,
+        outside: &mut dyn Outside,
+        left: Ty,
+        right: Ty,
+    ) -> Result<(), Clash> {
         if self.umode == super::unify::UnifyMode::Expression {
             return Err(Clash);
         }
@@ -4524,7 +4410,7 @@ impl Checker {
             let arguments = self.package_row(node).arguments;
             for slot in arguments.start..arguments.start + arguments.len {
                 let argument = self.g.lists[(node.b + slot) as usize];
-                self.reify(argument)?;
+                self.reify(outside, argument)?;
             }
         }
         Ok(())
@@ -4574,8 +4460,7 @@ impl Checker {
     ///   ctype.ml:1856-1857): no kernel type has such a path; not built;
     /// - anything else: its children in `iter_type_expr`'s order.
     ///
-    /// No supplier ([`Checker::locals`] is `None`) and a variable to
-    /// reify: a panic that names `Checker::locals`.
+    /// A variable for which [`Outside::fresh_abstract`] has no type: a clash.
     ///
     /// Cost: one step and one mark a node reached; per variable one
     /// `TypeInfo` row (16 bytes), one `Newtype` row (8), one node and one
@@ -4583,7 +4468,7 @@ impl Checker {
     /// allocates for a row without fields. A variant node costs one
     /// descriptor load and one `VariantRow` load per chain node and one
     /// `field_repr` per field. (R3h; CHECKER_REWRITE 8.9)
-    pub fn reify(&mut self, ty: Ty) -> Result<(), Clash> {
+    pub fn reify(&mut self, outside: &mut dyn Outside, ty: Ty) -> Result<(), Clash> {
         let generation = self.fresh_marks();
         self.g.work.clear();
         self.g.work.push(ty);
@@ -4601,7 +4486,7 @@ impl Checker {
             super::steps::tick();
             let node = self.g.nodes[t.0 as usize];
             if node.tag() == VAR {
-                let fresh = self.fresh_abstract(node.level, node.a);
+                let fresh = self.fresh_abstract(outside, node.level, node.a)?;
                 self.g.link(t, fresh);
                 if node.level < self.newtype_level {
                     self.g.work.clear();
@@ -4612,7 +4497,7 @@ impl Checker {
             if node.head & EXTENDED != 0
                 && matches!(self.extras.descriptors[node.a as usize], ExtraDescriptor::Variant(_))
             {
-                self.reify_row(t, node)?;
+                self.reify_row(outside, t, node)?;
                 continue;
             }
             // `iter_type_expr`'s order: pushed last first.
@@ -4641,7 +4526,7 @@ impl Checker {
     /// ctype.ml:826-830: OCaml's copy sets the flag, the kernel's copy
     /// shares the row). O(chain nodes + fields + their types), no
     /// allocation but what the fixed row allocates.
-    fn reify_row(&mut self, ty: Ty, node: Node) -> Result<(), Clash> {
+    fn reify_row(&mut self, outside: &mut dyn Outside, ty: Ty, node: Node) -> Result<(), Clash> {
         let start = self.g.work.len();
         let mut work = std::mem::take(&mut self.g.work);
         let (mut home, mut current, mut static_fields) = (ty, node, true);
@@ -4689,7 +4574,7 @@ impl Checker {
             return Ok(());
         }
         assert_eq!(variable.tag(), VAR, "the row variable of a row that is not fixed");
-        let fresh = self.fresh_abstract(variable.level, variable.a);
+        let fresh = self.fresh_abstract(outside, variable.level, variable.a)?;
         let scratch = self.extras.row_scratch.len();
         let tail = self.build_variant(scratch..scratch, fresh, row.closed, true, (row, current.b));
         self.g.nodes[tail.0 as usize].level = variable.level;
@@ -4706,25 +4591,34 @@ impl Checker {
 
     /// `create_fresh_constr lev name` of `reify` (compiler/ml/ctype.ml:
     /// 1815-1826): a node of a new locally abstract type at `level`.
-    /// [`LocalDecls::fresh_abstract`] gives the type index for the
+    /// [`Outside::fresh_abstract`] gives the type index for the
     /// variable's name index `name` (or `NONE`); the `TypeTable` row of
-    /// that index is pushed (`rows.len()` must equal the index: the
-    /// supplier counts with the table): abstract, [`NEWTYPE`], a
+    /// that index is pushed (`rows.len()` must equal the index): abstract, [`NEWTYPE`], a
     /// `Newtype` row of `(newtype_level, newtype_level)`
     /// (`new_declaration (Some (newtype_level, newtype_level)) None`),
     /// scope `newtype_level` (`get_level`, ctype.ml:562-569), and
     /// `TypeTable::scoped` counts it. Then a constructor node without
-    /// arguments of it at `level`. Panics, naming `Checker::locals`, when
-    /// no supplier is installed. O(1) amortized: two rows, one node, one
+    /// arguments of it at `level`. Without an answer a clash, with the stack
+    /// `g.work` emptied. O(1) amortized: two rows, one node, one
     /// list slot. (R3h)
-    fn fresh_abstract(&mut self, level: u32, name: u32) -> Ty {
-        let mut locals = self
-            .locals
-            .take()
-            .expect("Checker::locals: reify needs a supplier of locally abstract types");
-        let fresh = locals.fresh_abstract(name);
-        self.locals = Some(locals);
-        assert_eq!(self.types.rows.len() as u32, fresh, "the supplier counts with the table");
+    fn fresh_abstract(
+        &mut self,
+        outside: &mut dyn Outside,
+        level: u32,
+        name: u32,
+    ) -> Result<Ty, Clash> {
+        let fresh = match outside.fresh_abstract(self, name) {
+            Ok(fresh) => fresh,
+            Err(clash) => {
+                self.g.work.clear();
+                return Err(clash);
+            }
+        };
+        assert_eq!(
+            self.types.rows.len() as u32,
+            fresh,
+            "a type index is a row of the table"
+        );
         let newtype = self.types.newtypes.len() as u32;
         let newtype_level = self.newtype_level;
         self.types.newtypes.push(Newtype { level: newtype_level, expansion_level: newtype_level });
@@ -4743,7 +4637,12 @@ impl Checker {
         self.gadt |= super::unify::GADT_LOCAL;
         let b = self.g.lists.len() as u32;
         self.g.lists.push(Ty(NONE));
-        self.g.push(Node { head: CONSTR, level, a: fresh, b })
+        Ok(self.g.push(Node {
+            head: CONSTR,
+            level,
+            a: fresh,
+            b,
+        }))
     }
 
     /// `raise (Unify [(t, newvar2 level)])` of `reify`
@@ -5087,10 +4986,10 @@ impl Checker {
     /// cuts `frames` and `scopes` back to the lengths the call found
     /// (`univar_pairs := old_univars`, ctype.ml:1677-1679). One step a
     /// pair popped; O(pairs). (R3r)
-    pub fn mcomp(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
+    pub fn mcomp(&mut self, outside: &mut dyn Outside, left: Ty, right: Ty) -> Result<(), Clash> {
         let (base, scopes) = (self.frames.len(), self.scopes.len());
         self.push_compatible(left, right);
-        let result = self.mcomp_frames(base);
+        let result = self.mcomp_frames(outside, base);
         if result.is_err() {
             // `univar_pairs := old_univars; raise exn` (ctype.ml:
             // 1677-1679), with the floor of the lowest scope entered.
@@ -5105,7 +5004,7 @@ impl Checker {
     }
 
     /// One more pair for the `mcomp` in progress: what
-    /// [`LocalDecls::compare`] calls for each pair of member types.
+    /// [`Outside::compare`] calls for each pair of member types.
     /// O(1) amortized: one [`FrameKind::Pair`] frame. (R3r)
     pub fn push_compatible(&mut self, left: Ty, right: Ty) {
         self.frames.push(Frame { left, right, kind: FrameKind::Pair, extra: 0 });
@@ -5120,7 +5019,7 @@ impl Checker {
     /// callees. One step a pair popped; a [`FrameKind::LeavePoly`]
     /// frame is one `truncate` and no step. O(pairs) plus the
     /// expansions.
-    fn mcomp_frames(&mut self, base: usize) -> Result<(), Clash> {
+    fn mcomp_frames(&mut self, outside: &mut dyn Outside, base: usize) -> Result<(), Clash> {
         while self.frames.len() > base {
             let frame = self.frames.pop().expect("a frame above the base");
             if frame.kind == FrameKind::LeavePoly {
@@ -5169,7 +5068,7 @@ impl Checker {
                     }
                     self.push_slots(d1.b, d2.b, d1.arity());
                 }
-                (CONSTR, CONSTR) => self.mcomp_type_decl(d1, d2)?,
+                (CONSTR, CONSTR) => self.mcomp_type_decl(outside, d1, d2)?,
                 (CONSTR, _) | (_, CONSTR) => {
                     let path = if d1.tag() == CONSTR { d1.a } else { d2.a };
                     if let Some(&row) = self.types.rows.get(path as usize)
@@ -5224,11 +5123,10 @@ impl Checker {
     /// the arguments whose parameter is [`TypeTable::injective`]. Two
     /// types, both `non_aliasable`: a clash. Two data types: the
     /// arguments (a clash when their numbers differ), then what
-    /// [`LocalDecls::compare`] pushes or a clash; without a supplier a
-    /// clash. One data type and an abstract type that is not
+    /// [`Outside::compare`] pushes or a clash. One data type and an abstract type that is not
     /// `non_aliasable`, or two abstract types: compatible; else a clash.
-    /// O(arguments) plus the supplier.
-    fn mcomp_type_decl(&mut self, d1: Node, d2: Node) -> Result<(), Clash> {
+    /// O(arguments) plus the answer.
+    fn mcomp_type_decl(&mut self, outside: &mut dyn Outside, d1: Node, d2: Node) -> Result<(), Clash> {
         let (Some(&row1), Some(&row2)) = (self.types.rows.get(d1.a as usize), self.types.rows.get(d2.a as usize))
         else {
             return Ok(());
@@ -5251,12 +5149,10 @@ impl Checker {
                     return Err(Clash);
                 }
                 self.push_slots(d1.b + 1, d2.b + 1, d1.arity());
-                let Some(mut decls) = self.locals.take() else {
-                    return Err(Clash);
-                };
-                let answer = decls.compare(self, d1.a, d2.a);
-                self.locals = Some(decls);
-                if answer == DeclMatch::Clash { Err(Clash) } else { Ok(()) }
+                match outside.compare(self, d1.a, d2.a) {
+                    DeclMatch::Members => Ok(()),
+                    DeclMatch::Clash => Err(Clash),
+                }
             }
             (false, false) => Ok(()),
             (false, true) if !TypeTable::non_aliasable(row1) => Ok(()),
@@ -6502,7 +6398,10 @@ mod tests {
         let left = add_row(&mut c, 0..10_000, true, present);
         let right = add_row(&mut c, 10_000..20_000, true, present);
         let nodes = c.g.nodes.len();
-        let steps = super::super::steps::scope(|| c.unify(left, right).unwrap());
+        let steps = super::super::steps::scope(|| {
+            c.unify(&mut super::super::outside::NoOutside, left, right)
+                .unwrap()
+        });
         assert_eq!(c.g.nodes.len() - nodes, 3, "a variable and two rows");
         assert!(steps <= 7 * 20_000, "{steps}");
     }

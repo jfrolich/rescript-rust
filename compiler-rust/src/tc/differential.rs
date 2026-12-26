@@ -50,10 +50,11 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use super::outside::{Completion, DeclMatch, Outside};
 use super::bridge::from_old::{Input, from_old};
 use super::expand::{ExpandMode, TypeTable};
 use super::graph::{ARROW, CONSTR, GENERIC, Mode, NONE, Node, TUPLE, Ty, VAR};
-use super::unify::Checker;
+use super::unify::{Checker, Clash};
 use super::segment::{PathRow, SchemeRoot, Segment, SignatureKind};
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry, PersistentEnv};
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
@@ -2231,7 +2232,7 @@ pub(crate) struct New {
     refs: Vec<u64>,
     /// [`PATTERN`]: the names of the locally abstract types `reify` made,
     /// by type index from the segment's last path on ([`FreshNames`]).
-    fresh: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    fresh: FreshNames,
     /// Set while the bodies of equations are printed: a `nil` prints as
     /// `nil`, as on the old side (`OldSeen::bare_nil`).
     bare_nil: bool,
@@ -2241,25 +2242,50 @@ pub(crate) struct New {
     applied: usize,
 }
 
-/// The supplier of a [`PATTERN`] case (`rows::LocalDecls`): a fresh
+/// The supplier of a [`PATTERN`] case (`Outside`): a fresh
 /// abstract type gets the next type index after the segment's paths and
 /// the name `get_new_abstract_name` gives it (compiler/ml/ctype.ml:
 /// 908-922): `$'a`, then `$'a1`; `$0`, `$1` for a variable without a
 /// name. The program has one data type, so two different data types are
 /// never compared: `Clash`.
+#[derive(Default)]
 struct FreshNames {
     first: u32,
     strings: Vec<String>,
-    names: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    names: Vec<String>,
 }
 
-impl super::rows::LocalDecls for FreshNames {
-    fn fresh_abstract(&mut self, name: u32) -> u32 {
+impl Outside for FreshNames {
+    fn packages(&mut self, _: &mut Checker) -> Result<(), Clash> {
+        Err(Clash)
+    }
+
+    fn compare_names(&mut self, _: u32, _: u32) -> std::cmp::Ordering {
+        unreachable!("no answer about packages")
+    }
+
+    fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
+        unreachable!("no answer about packages")
+    }
+
+    fn compatible(&mut self, _: &mut Checker, _: Node, _: Node) -> bool {
+        unreachable!("no answer about packages")
+    }
+
+    fn same_path(&mut self, _: u32, _: u32) -> bool {
+        unreachable!("no answer about packages")
+    }
+
+    fn subtype(&mut self, _: &mut Checker, _: Node, _: Node) -> bool {
+        unreachable!("no answer about packages")
+    }
+
+    fn fresh_abstract(&mut self, _: &mut Checker, name: u32) -> Result<u32, Clash> {
         let prefix = match self.strings.get(name as usize) {
             Some(name) if !name.is_empty() => format!("$'{name}"),
             _ => "$".to_string(),
         };
-        let mut names = self.names.borrow_mut();
+        let names = &mut self.names;
         let spelled = |index: usize| {
             if index == 0 && !prefix.ends_with('$') {
                 prefix.clone()
@@ -2272,11 +2298,11 @@ impl super::rows::LocalDecls for FreshNames {
             index += 1;
         }
         names.push(spelled(index));
-        self.first + names.len() as u32 - 1
+        Ok(self.first + names.len() as u32 - 1)
     }
 
-    fn compare(&mut self, _: &mut Checker, _: u32, _: u32) -> super::rows::DeclMatch {
-        super::rows::DeclMatch::Clash
+    fn compare(&mut self, _: &mut Checker, _: u32, _: u32) -> DeclMatch {
+        DeclMatch::Clash
     }
 }
 
@@ -2406,11 +2432,11 @@ impl New {
         let strings = (0..pools.strings.len() as u32)
             .map(|at| self.string(at).to_string())
             .collect();
-        self.checker.locals = Some(Box::new(FreshNames {
+        self.fresh = FreshNames {
             first: pools.paths.len() as u32,
             strings,
-            names: self.fresh.clone(),
-        }));
+            names: Vec::new(),
+        };
     }
 
     /// O(equations × printed nodes): [`PATTERN`]: the equations in force
@@ -2451,7 +2477,7 @@ impl New {
     fn type_name(&self, index: u32) -> String {
         let paths = self.segment.signature.paths.len() as u32;
         if index >= paths {
-            return self.fresh.borrow()[(index - paths) as usize].clone();
+            return self.fresh.names[(index - paths) as usize].clone();
         }
         self.path_name(index).to_string()
     }
@@ -2721,7 +2747,7 @@ impl New {
             Op::Unify(left, right) => {
                 let (left, right) = (self.operands[left as usize], self.operands[right as usize]);
                 let bound = self.bound_variable(left, right);
-                let result = self.checker.unify(left, right).map_err(|_| ());
+                let result = self.checker.unify(&mut self.fresh, left, right).map_err(|_| ());
                 if let (Fault::UnprunedBinding, Ok(()), Some((level, ty))) = (fault, result, bound) {
                     self.lower_unpruned(ty, level);
                 }
@@ -2833,18 +2859,20 @@ impl New {
             }
             Op::Moregeneral(pattern, subject, inst_nongen) => {
                 let (pattern, subject) = (self.operands[pattern as usize], self.operands[subject as usize]);
-                let answer = self.checker.moregeneral(inst_nongen, pattern, subject);
+                let answer = self.checker.moregeneral(&mut self.fresh, inst_nongen, pattern, subject);
                 self.answer("moregeneral", answer != (fault == Fault::WrongAnswer));
             }
             Op::Equal(left, right, rename) => {
                 let (left, right) = (self.operands[left as usize], self.operands[right as usize]);
-                let answer = self.checker.equal(rename, &[left], &[right]);
+                let answer = self
+                    .checker
+                    .equal(&mut self.fresh, rename, &[left], &[right]);
                 self.checker.cleanup_abbrev();
                 self.answer("equal", answer != (fault == Fault::WrongAnswer));
             }
             Op::Matches(ty, pattern) => {
                 let (ty, pattern) = (self.operands[ty as usize], self.operands[pattern as usize]);
-                let answer = self.checker.matches(ty, pattern);
+                let answer = self.checker.matches(&mut self.fresh, ty, pattern);
                 self.checker.cleanup_abbrev();
                 self.answer("matches", answer != (fault == Fault::WrongAnswer));
             }
@@ -2852,7 +2880,10 @@ impl New {
                 let (left, right) = (self.operands[left as usize], self.operands[right as usize]);
                 let mut line = format!("{}: subtype = ", self.applied);
                 let mut coercion = super::relate::Coercion::default();
-                let collected = self.checker.subtype(left, right, &mut coercion).is_ok();
+                let collected = self
+                    .checker
+                    .subtype(&mut self.fresh, left, right, &mut coercion)
+                    .is_ok();
                 let collected = collected != (fault == Fault::WrongCollect);
                 if fault == Fault::WrongCollect {
                     coercion.constraints.clear();
@@ -2878,7 +2909,7 @@ impl New {
                 if fault == Fault::DroppedConstraint {
                     coercion.constraints.pop();
                 }
-                let forced = self.checker.force_subtype(&coercion).is_ok();
+                let forced = self.checker.force_subtype(&mut self.fresh, &coercion).is_ok();
                 line.push_str(if forced { ", forced\n" } else { ", force clash\n" });
                 self.relations.push_str(&line);
                 if !forced {
@@ -2899,7 +2930,10 @@ impl New {
             Op::Gadt(left, right, flags) => {
                 let (left, right) = (self.operands[left as usize], self.operands[right as usize]);
                 if fault == Fault::ExpressionMode {
-                    return self.checker.unify(left, right).map_err(|_| ());
+                    return self
+                        .checker
+                        .unify(&mut self.fresh, left, right)
+                        .map_err(|_| ());
                 }
                 let level = self.checker.g.level;
                 // A caller that goes on after a failed pattern
@@ -2910,7 +2944,7 @@ impl New {
                 let mark = self.checker.case_mark();
                 let result =
                     self.checker
-                        .unify_pattern(level, flags & 1 != 0, flags & 2 != 0, left, right);
+                        .unify_pattern(&mut self.fresh, level, flags & 1 != 0, flags & 2 != 0, left, right);
                 if result.is_err() {
                     if self.plan.has(INSTANCES) {
                         // The whole environment: the reified types it
@@ -7426,7 +7460,7 @@ mod tests {
     /// private type: [`Op::Expand`] is `expand_head`); two packages (no
     /// program has a package type: that needs a module type in the
     /// unit, and on the new side a supplier of declarations,
-    /// `Checker::packages`, which `New::convert` does not install; the
+    /// `Outside::packages`, which the harness does not answer; the
     /// harness's one supplier is [`FreshNames`], of pattern mode); a
     /// closed variant against a declared variant (4039-4061: the arm
     /// takes a nullary constructor, and the one variant a program

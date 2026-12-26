@@ -1,5 +1,6 @@
 //! What the checks of a match ask, answered by the tables of the walk.
 
+use super::super::outside::Declines;
 use super::check::{Found, Host, Literal, On, Runtime};
 use super::matrix::{Node, RowIs, SOME_OTHER_TAG, Tag, Types};
 use super::print;
@@ -103,7 +104,7 @@ impl Types for Asked<'_, '_> {
     }
     fn close(&mut self, node: Node) {
         let ty = self.walker.w.pats.rows[node.source as usize].ty;
-        self.walker.annot.c.close_variant(ty);
+        self.walker.annot.c.close_variant(&mut Declines, ty);
     }
 }
 

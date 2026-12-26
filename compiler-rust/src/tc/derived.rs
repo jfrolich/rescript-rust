@@ -413,7 +413,7 @@ impl<'a> Walker<'a> {
 
     /// `left` and `right` are to be one type. One unification.
     fn same(&mut self, left: Ty, right: Ty) -> Result<(), Stop> {
-        self.annot.c.unify(left, right).or_else(general)
+        self.unify(left, right).or_else(general)
     }
 
     /// One obligation: what it resolved to.

@@ -13,6 +13,8 @@ use super::expand::{
 use super::graph::{
     ARROW, CONSTR, Change, GENERIC, Graph, LINK, Mode, NONE, Node, Speculation, TUPLE, Ty, VAR,
 };
+use super::Declined;
+use super::outside::Outside;
 use super::rows::{Extras, PolyScope};
 use super::segment::{EXTENDED, ExtraDescriptor};
 
@@ -351,14 +353,6 @@ pub struct Checker {
     /// that never empties inside a polymorphic body. (CHECKER_REWRITE
     /// 8.6, decision 127)
     pub scope_floor: u32,
-    /// What [`Checker::unify_package`] asks about module types; `None`
-    /// until a caller that has declarations sets it (R5a). A shared
-    /// handle that is cloned for a call and never taken out, so that a
-    /// walk the supplier starts on this checker finds it (OCaml's
-    /// `!package_subtype` is one global, compiler/ml/ctype.ml:2115);
-    /// read only where two packages meet. (R3p; CHECKER_REWRITE 8.6,
-    /// decision 129)
-    pub packages: Option<std::rc::Rc<dyn super::rows::PackageDecls>>,
     /// `current_newtype_level` (compiler/ml/ctype.ml:1802-1808): the level
     /// of the pattern being typed, or 0 outside
     /// [`Checker::unify_pattern`] (`None`; no node is at level 0). (R3h)
@@ -371,9 +365,6 @@ pub struct Checker {
     /// ([`Checker::cut_equations`]). (R3h, R6c)
     pub equations: Vec<super::rows::Equation>,
     pub arms: super::arms::Arms,
-    /// What `reify` and `mcomp` ask about declarations; `None` until a
-    /// caller that has declarations sets it (R5a). (R3h)
-    pub locals: Option<Box<dyn super::rows::LocalDecls>>,
     /// The open attempts of pattern mode, innermost last; empty outside
     /// a pattern unification. (R3r)
     pub tries: Vec<Try>,
@@ -431,6 +422,12 @@ pub struct Checker {
     /// the declarations of its types (compiler/ml/ctype.ml:3707-4062), which
     /// is not built: it has no answer, whatever it collected. (R6e)
     pub undecided: bool,
+    /// Why the unit goes to today's checker, whatever is concluded from here on: the
+    /// first question of the unit that no [`Outside`] answered. The relation that asked
+    /// ended as a clash, which many callers take for a no; [`Checker::restore`] leaves
+    /// the word, and `unit::Worker::walk` and `unit::Checked::publish` read it before
+    /// their answer. (CHECKER_REWRITE 10.28, decision 299)
+    pub declined: Option<Declined>,
     /// After a failed [`Checker::subtype`] or
     /// [`Checker::force_subtype`] in `Mode::Explain`: the pairs
     /// `subtype_rec` went through down to the constraint that failed,
@@ -484,11 +481,9 @@ impl Checker {
             pairs: PairSet::default(),
             scopes: Vec::new(),
             scope_floor: 0,
-            packages: None,
             newtype_level: 0,
             equations: Vec::new(),
             arms: super::arms::Arms::default(),
-            locals: None,
             tries: Vec::new(),
             compatible: PairSet::default(),
             related: PairSet::default(),
@@ -503,6 +498,7 @@ impl Checker {
             subtyping: Vec::new(),
             subtyped: PairSet::default(),
             undecided: false,
+            declined: None,
             subtype_trace: Vec::new(),
             enlarging: Vec::new(),
             enlarged: Vec::new(),
@@ -566,11 +562,9 @@ impl Checker {
             pairs,
             scopes,
             scope_floor,
-            packages,
             newtype_level,
             equations,
             arms,
-            locals,
             tries,
             compatible,
             related,
@@ -585,6 +579,7 @@ impl Checker {
             subtyping,
             subtyped,
             undecided,
+            declined,
             subtype_trace,
             enlarging,
             enlarged,
@@ -609,11 +604,9 @@ impl Checker {
         pairs.keys.clear();
         scopes.clear();
         *scope_floor = 0;
-        *packages = None;
         *newtype_level = 0;
         equations.clear();
         arms.reset();
-        *locals = None;
         tries.clear();
         compatible.keys.clear();
         related.keys.clear();
@@ -625,22 +618,31 @@ impl Checker {
         subtyping.clear();
         subtyped.keys.clear();
         *undecided = false;
+        *declined = None;
         subtype_trace.clear();
         enlarging.clear();
         enlarged.clear();
+    }
+
+    /// The unit goes to today's checker, for `why` unless there is a reason already:
+    /// [`Checker::declined`]. O(1).
+    #[cold]
+    pub fn decline(&mut self, why: Declined) -> Clash {
+        self.declined.get_or_insert(why);
+        Clash
     }
 
     /// Unify two types. Inline: two `repr` and a compare; one node on both
     /// sides costs nothing more (compiler/ml/ctype.ml:2229-2233). Otherwise
     /// [`Checker::unify_distinct`]. (R3a)
     #[inline]
-    pub fn unify(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
+    pub fn unify(&mut self, outside: &mut dyn Outside, left: Ty, right: Ty) -> Result<(), Clash> {
         let left = self.g.repr(left);
         let right = self.g.repr(right);
         if left == right {
             return Ok(());
         }
-        self.unify_distinct(left, right)
+        self.unify_distinct(outside, left, right)
     }
 
     /// The outer `unify` (compiler/ml/ctype.ml:2728-2733) and the loop over
@@ -656,11 +658,16 @@ impl Checker {
     /// GADT instances (R3s; CHECKER_REWRITE 8.11): one load of
     /// [`Checker::gadt`] and one branch; with [`GADT_LOCAL`] or
     /// [`GADT_PATTERN`] the call is [`Checker::unify_distinct_gadt`].
-    pub fn unify_distinct(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
+    pub fn unify_distinct(
+        &mut self,
+        outside: &mut dyn Outside,
+        left: Ty,
+        right: Ty,
+    ) -> Result<(), Clash> {
         if self.gadt & (GADT_LOCAL | GADT_PATTERN) != 0 {
-            return self.unify_distinct_gadt(left, right);
+            return self.unify_distinct_gadt(outside, left, right);
         }
-        self.unify_distinct_from(left, right, false)
+        self.unify_distinct_from(outside, left, right, false)
     }
 
     /// The body of [`Checker::unify_distinct`], whose cost it has. With
@@ -671,7 +678,13 @@ impl Checker {
     /// `late` is a constant at the call of `unify_distinct`, the hot one;
     /// `unify_distinct_gadt`, out of line, gives it a value.
     #[inline(always)]
-    fn unify_distinct_from(&mut self, left: Ty, right: Ty, late: bool) -> Result<(), Clash> {
+    fn unify_distinct_from(
+        &mut self,
+        outside: &mut dyn Outside,
+        left: Ty,
+        right: Ty,
+        late: bool,
+    ) -> Result<(), Clash> {
         let top = self.depth == 0;
         let explain = self.g.mode == Mode::Explain;
         // `unify_takes_snapshot` (types/context.rs:1609), as decision 5 of
@@ -687,9 +700,10 @@ impl Checker {
         let trace_base = self.trace.len();
         self.depth += 1;
         let mut result = if late {
-            self.late_pair(left, right).and_then(|()| self.resume_frames(base))
+            self.late_pair(outside, left, right)
+                .and_then(|()| self.resume_frames(outside, base))
         } else {
-            self.run_frames(base, left, right)
+            self.run_frames(outside, base, left, right)
         };
         // A clash above a started attempt of pattern mode is the
         // attempt's (8.9, decision 68): one load of `tries.len()`, on
@@ -697,7 +711,7 @@ impl Checker {
         if let Err(pair) = result
             && !self.tries.is_empty()
         {
-            result = self.recover_frames(base, pair);
+            result = self.recover_frames(outside, base, pair);
         }
         self.depth -= 1;
         match result {
@@ -744,13 +758,18 @@ impl Checker {
     /// body. (R3s; CHECKER_REWRITE 8.11, decisions 97 and 105)
     #[cold]
     #[inline(never)]
-    fn unify_distinct_gadt(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
+    fn unify_distinct_gadt(
+        &mut self,
+        outside: &mut dyn Outside,
+        left: Ty,
+        right: Ty,
+    ) -> Result<(), Clash> {
         let before = self.gadt & GADT_TRACING;
         let late = self.gadt & GADT_LOCAL == 0;
         if !late {
             self.trace_on();
         }
-        let result = self.unify_distinct_from(left, right, late);
+        let result = self.unify_distinct_from(outside, left, right, late);
         self.gadt = self.gadt & !GADT_TRACING | before;
         result
     }
@@ -808,9 +827,9 @@ impl Checker {
     /// them. O(1) plus the callee. (R3s; decision 105)
     #[cold]
     #[inline(never)]
-    fn late_pair(&mut self, left: Ty, right: Ty) -> Result<(), [Ty; 2]> {
+    fn late_pair(&mut self, outside: &mut dyn Outside, left: Ty, right: Ty) -> Result<(), [Ty; 2]> {
         if self.gadt & (GADT_LOCAL | GADT_TRACING) != GADT_LOCAL {
-            return self.run_frames(usize::MAX, left, right);
+            return self.run_frames(outside, usize::MAX, left, right);
         }
         let untrace = Frame {
             left: Ty(NONE),
@@ -821,7 +840,7 @@ impl Checker {
         self.frames.push(untrace);
         self.trace_on();
         let base = self.frames.len();
-        self.run_frames(base, left, right)
+        self.run_frames(outside, base, left, right)
     }
 
     /// One pair of distinct representatives: the first step of `unify`
@@ -830,7 +849,12 @@ impl Checker {
     /// memorized expansion are lowered and linked, left to right
     /// (ctype.ml:2248-2257); everything else goes to
     /// [`Checker::unify_expanded`]. O(1) plus the callee. (R3a)
-    pub fn unify_pair(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
+    pub fn unify_pair(
+        &mut self,
+        outside: &mut dyn Outside,
+        left: Ty,
+        right: Ty,
+    ) -> Result<(), Clash> {
         #[cfg(test)]
         super::steps::tick();
         let l = self.g.nodes[left.0 as usize];
@@ -851,7 +875,7 @@ impl Checker {
                 return self.bind_leaf(var, before, ty);
             }
             let route = target.tag() == CONSTR;
-            return self.bind_routed(var, ty, route.then_some([left, right]));
+            return self.bind_routed(outside, var, ty, route.then_some([left, right]));
         }
         // `has_cached_expansion p1 !a1` reads the node's own memo
         // (ctype.ml:2254), which `proper_abbrevs` never writes for a
@@ -892,7 +916,7 @@ impl Checker {
         if l.head & r.head & EXTENDED != 0 && self.both_univars(l, r) {
             return self.unify_univars([left, right], l, r);
         }
-        self.unify_expanded(left, right)
+        self.unify_expanded(outside, left, right)
     }
 
     /// The first step of `unify` for two universal variables
@@ -975,8 +999,8 @@ impl Checker {
     /// descriptor on a clash. One walk of `ty` ([`Checker::binding_scan`])
     /// when no type has a scope; with scoped types the level update is a
     /// separate [`Checker::lower`]. (R3a)
-    pub fn bind(&mut self, var: Ty, ty: Ty) -> Result<(), Clash> {
-        self.bind_routed(var, ty, None)
+    pub fn bind(&mut self, outside: &mut dyn Outside, var: Ty, ty: Ty) -> Result<(), Clash> {
+        self.bind_routed(outside, var, ty, None)
     }
 
     /// [`Checker::bind`], or, when `route` holds the pair of a variable and
@@ -985,7 +1009,13 @@ impl Checker {
     /// compiler/ml/ctype.ml:2240-2241). The occurrence found by the binding
     /// walk is the `deep_occur` test: on this route it crosses objects and
     /// variant rows, which `occur_rec` does not enter. The cost is [`Checker::bind`]'s, or one walk and the callee.
-    fn bind_routed(&mut self, var: Ty, ty: Ty, route: Option<[Ty; 2]>) -> Result<(), Clash> {
+    fn bind_routed(
+        &mut self,
+        outside: &mut dyn Outside,
+        var: Ty,
+        ty: Ty,
+        route: Option<[Ty; 2]>,
+    ) -> Result<(), Clash> {
         let before = self.g.nodes[var.0 as usize];
         let target = self.g.nodes[ty.0 as usize];
         if self.binds_leaf(target) {
@@ -1003,7 +1033,7 @@ impl Checker {
         // scoped types its one level is `Checker::lower`'s, below.
         if !childless(target) && self.binding_occurrence(var, ty, occur_first, route.is_some())? {
             let [left, right] = route.expect("routed occurrence");
-            return self.unify_expanded(left, right);
+            return self.unify_expanded(outside, left, right);
         }
         // `occur_univar env t2` (ctype.ml:2219), after `occur` and before
         // the link. A target without a child is not a universal variable
@@ -1472,7 +1502,12 @@ impl Checker {
     /// pushed. In R3a the expansion is absent (both heads are their own
     /// expansion); R3c adds it. O(1) plus one [`Checker::occur`], two
     /// [`Checker::lower`] and one push per child. (R3a, R3c)
-    pub fn unify_expanded(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
+    pub fn unify_expanded(
+        &mut self,
+        outside: &mut dyn Outside,
+        left: Ty,
+        right: Ty,
+    ) -> Result<(), Clash> {
         // `ignore (expand_head_unif !env t1); ignore (expand_head_unif !env
         // t2)`, then both again: an expansion may change the representative
         // of the other side (ctype.ml:2278-2283). When neither side expanded
@@ -1562,6 +1597,7 @@ impl Checker {
         // never both that (8.9, decision 64).
         if t1 == expanded_left || t2 != expanded_right {
             self.unify3(
+                outside,
                 [t1, expanded_left, t2, expanded_right],
                 [left, right],
                 false,
@@ -1569,6 +1605,7 @@ impl Checker {
             )
         } else {
             self.unify3(
+                outside,
                 [t2, expanded_right, t1, expanded_left],
                 [left, right],
                 true,
@@ -1631,6 +1668,7 @@ impl Checker {
     /// 2301-2303): one swap per entry, on the failure path only.
     fn unify3(
         &mut self,
+        outside: &mut dyn Outside,
         [t1, t1x, t2, t2x]: [Ty; 4],
         pair: [Ty; 2],
         swapped: bool,
@@ -1688,7 +1726,13 @@ impl Checker {
         if pattern {
             // `add_type_equality` in place of the link (ctype.ml:2332):
             // CHECKER_REWRITE 8.9, decision 64.
-            return self.unify3_pattern([t1, t1x, t2, t2x], pair, swapped, create_recursion);
+            return self.unify3_pattern(
+                outside,
+                [t1, t1x, t2, t2x],
+                pair,
+                swapped,
+                create_recursion,
+            );
         }
         // Two variant nodes get the slots of their references while both
         // are nodes (`Checker::open_row`): the left one is a link after
@@ -1732,7 +1776,7 @@ impl Checker {
         }
         let mark = self.trace.len();
         let pushed = if extended {
-            self.extended_children([t1x, t2x], d1, d2)
+            self.extended_children(outside, [t1x, t2x], d1, d2)
         } else {
             self.push_children(d1, d2)
         };
@@ -2007,7 +2051,7 @@ impl Checker {
     /// must stay a variable-free binding of expansion, with the trace of
     /// `Mode::Explain`. O(1) plus [`Checker::bind`] or [`Checker::unify`].
     /// (R3c)
-    pub fn unify_var(&mut self, var: Ty, ty: Ty) -> Result<(), Clash> {
+    pub fn unify_var(&mut self, outside: &mut dyn Outside, var: Ty, ty: Ty) -> Result<(), Clash> {
         let var = self.g.repr(var);
         let ty = self.g.repr(ty);
         if var == ty {
@@ -2015,7 +2059,7 @@ impl Checker {
         }
         // `| _ -> unify (ref env) t1 t2`.
         if self.g.nodes[var.0 as usize].tag() != VAR {
-            return self.unify(var, ty);
+            return self.unify(outside, var, ty);
         }
         let before = self.g.nodes[var.0 as usize];
         let target = self.g.nodes[ty.0 as usize];
@@ -2027,7 +2071,7 @@ impl Checker {
         let mut turned_on = false;
         if self.gadt & GADT_LOCAL != 0 {
             if target.tag() == CONSTR && self.deep_occur(var, ty) {
-                return self.unify(var, ty);
+                return self.unify(outside, var, ty);
             }
             turned_on = self.trace_on();
         }
@@ -2044,7 +2088,7 @@ impl Checker {
                 // t1 t2` (ctype.ml:2751).
                 Ok(true) => {
                     self.trace_off(turned_on);
-                    return self.unify(var, ty);
+                    return self.unify(outside, var, ty);
                 }
                 Ok(false) => {}
                 Err(clash) => result = Err(clash),
@@ -2076,8 +2120,14 @@ impl Checker {
     /// `unify_gadt` (compiler/ml/ctype.ml:2735-2746): one unification in
     /// pattern mode with equations and injectivity assumed, at
     /// `newtype_level`: [`Checker::unify_pattern`]. (R3h)
-    pub fn unify_gadt(&mut self, newtype_level: u32, left: Ty, right: Ty) -> Result<(), Clash> {
-        self.unify_pattern(newtype_level, true, true, left, right)
+    pub fn unify_gadt(
+        &mut self,
+        outside: &mut dyn Outside,
+        newtype_level: u32,
+        left: Ty,
+        right: Ty,
+    ) -> Result<(), Clash> {
+        self.unify_pattern(outside, newtype_level, true, true, left, right)
     }
 
     /// One top-level unification in pattern mode (`unify_gadt`,
@@ -2101,6 +2151,7 @@ impl Checker {
     /// unification. (R3h; CHECKER_REWRITE 8.9)
     pub fn unify_pattern(
         &mut self,
+        outside: &mut dyn Outside,
         newtype_level: u32,
         generate: bool,
         injective: bool,
@@ -2115,7 +2166,7 @@ impl Checker {
         self.generate_equations = generate;
         self.assume_injective = injective;
         self.newtype_level = newtype_level;
-        let result = self.unify(left, right);
+        let result = self.unify(outside, left, right);
         (self.umode, self.generate_equations, self.assume_injective) = before;
         self.gadt = self.gadt & !GADT_PATTERN | pattern;
         self.newtype_level = 0;
@@ -2233,6 +2284,7 @@ impl Checker {
     #[inline(never)]
     fn unify3_pattern(
         &mut self,
+        outside: &mut dyn Outside,
         [t1, t1x, t2, t2x]: [Ty; 4],
         pair: [Ty; 2],
         swapped: bool,
@@ -2249,7 +2301,7 @@ impl Checker {
         if create_recursion {
             self.frames.push(Frame { left: t2, right: t2x, kind: FrameKind::Recursion, extra: 0 });
         }
-        let result = self.pattern_arm([t1x, t2x], d1, d2);
+        let result = self.pattern_arm(outside, [t1x, t2x], d1, d2);
         if result.is_err() {
             self.frames.truncate(frames);
             if swapped {
@@ -2266,7 +2318,13 @@ impl Checker {
     /// CHECKER_REWRITE 8.9, decision 64, first row that applies
     /// (compiler/ml/ctype.ml:2333-2425). It pushes nothing when it
     /// clashes. O(1) plus a push per child, or one of the callees.
-    fn pattern_arm(&mut self, [t1x, t2x]: [Ty; 2], d1: Node, d2: Node) -> Result<(), Clash> {
+    fn pattern_arm(
+        &mut self,
+        outside: &mut dyn Outside,
+        [t1x, t2x]: [Ty; 2],
+        d1: Node,
+        d2: Node,
+    ) -> Result<(), Clash> {
         let plain = (d1.head | d2.head) & EXTENDED == 0;
         let generate = self.generate_equations;
         match (d1.tag(), d2.tag()) {
@@ -2311,17 +2369,21 @@ impl Checker {
             return self.add_gadt_equation(d2.a, t1x);
         }
         if generate && left {
-            self.reify(t2x)?;
+            self.reify(outside, t2x)?;
             return self.add_gadt_equation(d1.a, t2x);
         }
         if generate && right {
-            self.reify(t1x)?;
+            self.reify(outside, t1x)?;
             return self.add_gadt_equation(d2.a, t1x);
         }
         if d1.tag() == CONSTR || d2.tag() == CONSTR {
-            self.reify(t1x)?;
-            self.reify(t2x)?;
-            return if generate { self.mcomp(t1x, t2x) } else { Ok(()) };
+            self.reify(outside, t1x)?;
+            self.reify(outside, t2x)?;
+            return if generate {
+                self.mcomp(outside, t1x, t2x)
+            } else {
+                Ok(())
+            };
         }
         if d1.head & d2.head & EXTENDED == 0 {
             return Err(Clash);
@@ -2346,11 +2408,11 @@ impl Checker {
             }
             (ExtraDescriptor::Poly, ExtraDescriptor::Poly) => self.enter_poly(d1, d2),
             (ExtraDescriptor::Package(_), ExtraDescriptor::Package(_)) => {
-                match self.unify_package([t1x, t2x], d1, d2) {
+                match self.unify_package(outside, [t1x, t2x], d1, d2) {
                     Ok(()) => Ok(()),
                     // `Not_found`: the lists reified (ctype.ml:2416-2424;
                     // 8.9, decision 63).
-                    Err(Clash) => self.package_fallback(t1x, t2x),
+                    Err(Clash) => self.package_fallback(outside, t1x, t2x),
                 }
             }
             _ => Err(Clash),
@@ -2442,7 +2504,7 @@ impl Checker {
     /// nothing else of `tries` or `frames`: O(writes restored) plus the
     /// three callees, one step a record taken. (R3r; CHECKER_REWRITE 8.9,
     /// decision 68)
-    pub fn recover(&mut self, base: usize) -> Option<Result<(), Clash>> {
+    pub fn recover(&mut self, outside: &mut dyn Outside, base: usize) -> Option<Result<(), Clash>> {
         if (self.tries.last()?.frame as usize) < base {
             return None;
         }
@@ -2468,10 +2530,12 @@ impl Checker {
         // `backtrack snap; reify env t1; reify env t2` and, for two
         // variants, `if generate_equations then mcomp` (ctype.ml:
         // 2370-2374, 2407-2411).
-        let fallback = self.reify(frame.left).and_then(|()| self.reify(frame.right));
+        let fallback = self
+            .reify(outside, frame.left)
+            .and_then(|()| self.reify(outside, frame.right));
         Some(fallback.and_then(|()| {
             if record.flags & 4 != 0 && self.generate_equations {
-                self.mcomp(frame.left, frame.right)
+                self.mcomp(outside, frame.left, frame.right)
             } else {
                 Ok(())
             }
@@ -2489,12 +2553,17 @@ impl Checker {
     /// callees. (R3r)
     #[cold]
     #[inline(never)]
-    fn recover_frames(&mut self, base: usize, pair: [Ty; 2]) -> Result<(), [Ty; 2]> {
+    fn recover_frames(
+        &mut self,
+        outside: &mut dyn Outside,
+        base: usize,
+        pair: [Ty; 2],
+    ) -> Result<(), [Ty; 2]> {
         let mut pair = pair;
         loop {
-            match self.recover(base) {
+            match self.recover(outside, base) {
                 None => return Err(pair),
-                Some(Ok(())) => match self.resume_frames(base) {
+                Some(Ok(())) => match self.resume_frames(outside, base) {
                     Ok(()) => return Ok(()),
                     Err(next) => pair = next,
                 },
@@ -2512,14 +2581,14 @@ impl Checker {
     /// in step. O(frames popped). (R3r)
     #[cold]
     #[inline(never)]
-    fn resume_frames(&mut self, base: usize) -> Result<(), [Ty; 2]> {
+    fn resume_frames(&mut self, outside: &mut dyn Outside, base: usize) -> Result<(), [Ty; 2]> {
         while self.frames.len() > base {
             let frame = self.frames.pop().expect("a frame above the base");
             match frame.kind {
                 FrameKind::Pair => {
                     let (left, right) = (self.g.repr(frame.left), self.g.repr(frame.right));
                     if left != right {
-                        self.late_pair(left, right)?;
+                        self.late_pair(outside, left, right)?;
                     }
                 }
                 FrameKind::Untrace => self.gadt &= !GADT_TRACING,
@@ -2534,7 +2603,11 @@ impl Checker {
                 FrameKind::Flags => self.put_flags(frame.extra),
                 FrameKind::Try => self.try_frame(frame)?,
                 FrameKind::PackageEnd => {
-                    if self.package_end(frame).is_err() && self.package_fallback(frame.left, frame.right).is_err() {
+                    if self.package_end(outside, frame).is_err()
+                        && self
+                            .package_fallback(outside, frame.left, frame.right)
+                            .is_err()
+                    {
                         return Err([Ty(NONE), Ty(NONE)]);
                     }
                 }
@@ -2701,7 +2774,13 @@ impl Checker {
     /// variables never come here: `unify3` takes them first). Like
     /// [`Checker::push_children`], it pushes nothing when it fails. O(1)
     /// plus the callee.
-    fn extended_children(&mut self, [t1x, t2x]: [Ty; 2], left: Node, right: Node) -> Result<(), Clash> {
+    fn extended_children(
+        &mut self,
+        outside: &mut dyn Outside,
+        [t1x, t2x]: [Ty; 2],
+        left: Node,
+        right: Node,
+    ) -> Result<(), Clash> {
         let (l, r) = (
             self.extras.descriptors[left.a as usize],
             self.extras.descriptors[right.a as usize],
@@ -2727,7 +2806,7 @@ impl Checker {
                 self.unify_row([t1x, t2x], left, right)
             }
             (ExtraDescriptor::Package(_), ExtraDescriptor::Package(_)) => {
-                self.unify_package([t1x, t2x], left, right)
+                self.unify_package(outside, [t1x, t2x], left, right)
             }
             _ => Err(Clash),
         }
@@ -2742,10 +2821,16 @@ impl Checker {
     /// inline. On a clash returns the failing pair, as it stood, and leaves
     /// the frames: for the root pair, the frames its call left, as when the
     /// root was a popped frame.
-    fn run_frames(&mut self, base: usize, left: Ty, right: Ty) -> Result<(), [Ty; 2]> {
+    fn run_frames(
+        &mut self,
+        outside: &mut dyn Outside,
+        base: usize,
+        left: Ty,
+        right: Ty,
+    ) -> Result<(), [Ty; 2]> {
         let [mut left, mut right] = [left, right];
         loop {
-            if self.unify_pair(left, right).is_err() {
+            if self.unify_pair(outside, left, right).is_err() {
                 return Err([left, right]);
             }
             // The next pair whose sides differ, running the other frames.
@@ -2786,8 +2871,10 @@ impl Checker {
                         // A clash here is the enclosing pair's (`Unify []`);
                         // in pattern mode the two lists are reified instead
                         // (`Not_found`, ctype.ml:2420-2422; decision 63).
-                        if self.package_end(frame).is_err()
-                            && self.package_fallback(frame.left, frame.right).is_err()
+                        if self.package_end(outside, frame).is_err()
+                            && self
+                                .package_fallback(outside, frame.left, frame.right)
+                                .is_err()
                         {
                             return Err([Ty(NONE), Ty(NONE)]);
                         }

@@ -17,6 +17,7 @@ use std::cmp::Ordering;
 use super::decl::predefined_index;
 use super::expand::{DATATYPE, ExpandMode, link_node};
 use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, Ty, VAR};
+use super::outside::{Completion, Outside};
 use super::rows::{RES_ABSENT, RES_PRESENT, cell_mutable, cell_repr, each_field_types, either_flags, field_repr};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind, VariantRow};
 use super::unify::{Checker, Clash, Frame, FrameKind};
@@ -106,13 +107,19 @@ impl Checker {
     /// until the next cleanup, as in OCaml (CHECKER_REWRITE 8.6, decision
     /// 114). Cost: two copies of the subject and one of the pattern, then
     /// the walk. (R3i)
-    pub fn moregeneral(&mut self, inst_nongen: bool, pattern: Ty, subject: Ty) -> bool {
+    pub fn moregeneral(
+        &mut self,
+        outside: &mut dyn Outside,
+        inst_nongen: bool,
+        pattern: Ty,
+        subject: Ty,
+    ) -> bool {
         let level = std::mem::replace(&mut self.g.level, GENERIC - 1);
         let subject = self.copy(subject);
         let subject = self.duplicate_type(subject);
         self.g.level = GENERIC;
         let pattern = self.copy(pattern);
-        let result = self.moregen(inst_nongen, pattern, subject);
+        let result = self.moregen(outside, inst_nongen, pattern, subject);
         self.g.level = level;
         result
     }
@@ -368,13 +375,19 @@ impl Checker {
     /// was linked stays, on either answer. Cost: O(pairs visited), each
     /// one [`Checker::moregen_pair`]; one hash insertion a pair that is
     /// not decided at its first test. (R3i)
-    pub fn moregen(&mut self, inst_nongen: bool, pattern: Ty, subject: Ty) -> bool {
+    pub fn moregen(
+        &mut self,
+        outside: &mut dyn Outside,
+        inst_nongen: bool,
+        pattern: Ty,
+        subject: Ty,
+    ) -> bool {
         self.empty_scopes();
         self.enter_relation();
         self.related.empty();
         let base = self.frames.len();
         self.push_pair(pattern, subject);
-        let result = self.relate_run(Relation::Moregen { inst_nongen }, base);
+        let result = self.relate_run(outside, Relation::Moregen { inst_nongen }, base);
         self.leave_relation();
         result
     }
@@ -413,7 +426,13 @@ impl Checker {
     /// them. Cost: O(pairs visited), each one [`Checker::eqtype_pair`],
     /// one hash insertion a pair not decided at its first test, plus the
     /// restore (one step a write). (R3i)
-    pub fn equal(&mut self, rename: bool, left: &[Ty], right: &[Ty]) -> bool {
+    pub fn equal(
+        &mut self,
+        outside: &mut dyn Outside,
+        rename: bool,
+        left: &[Ty],
+        right: &[Ty],
+    ) -> bool {
         self.empty_scopes();
         if left.len() != right.len() {
             return false;
@@ -430,7 +449,7 @@ impl Checker {
         for (&l, &r) in left.iter().zip(right).rev() {
             self.push_pair(l, r);
         }
-        let result = self.relate_run(Relation::Equal { rename }, base);
+        let result = self.relate_run(outside, Relation::Equal { rename }, base);
         self.restore(token);
         self.leave_relation();
         result
@@ -466,14 +485,14 @@ impl Checker {
     /// `Mode::Success` does not set `unexplained_failure`. Cost: the
     /// walk of `ty`, one unification, one expansion a variable, the
     /// restore. (R3i)
-    pub fn matches(&mut self, ty: Ty, pattern: Ty) -> bool {
+    pub fn matches(&mut self, outside: &mut dyn Outside, ty: Ty, pattern: Ty) -> bool {
         let token = self.g.speculate();
         let trace = self.trace.len();
         self.rigid_vars.clear();
         self.rigidify(ty);
         self.cleanup_abbrev();
         self.empty_scopes();
-        let result = self.unify(ty, pattern).is_ok() && self.all_distinct_vars();
+        let result = self.unify(outside, ty, pattern).is_ok() && self.all_distinct_vars();
         self.rigid_vars.clear();
         self.trace.truncate(trace);
         self.restore(token);
@@ -486,9 +505,9 @@ impl Checker {
     /// compiler/ml/ctype.ml:1677-1679) and the trace (a callee that
     /// clashed in `Mode::Explain` pushed its pair; 8.6, decision 25) go
     /// back to their lengths at the entry. O(1) plus the walk. (R3i)
-    fn relate_run(&mut self, relation: Relation, base: usize) -> bool {
+    fn relate_run(&mut self, outside: &mut dyn Outside, relation: Relation, base: usize) -> bool {
         let (saved, scopes, trace) = (self.saved.len(), self.scopes.len(), self.trace.len());
-        let result = self.relate_frames(relation, base).is_ok();
+        let result = self.relate_frames(outside, relation, base).is_ok();
         if !result && self.scopes.len() != scopes {
             // `univar_pairs := old_univars; raise exn` (ctype.ml:
             // 1677-1679): the floor of the lowest scope entered too.
@@ -521,7 +540,12 @@ impl Checker {
     ///
     /// One step a frame popped. No recursion: a type 10,000 deep costs
     /// 16 bytes of frame a level. (R3i)
-    fn relate_frames(&mut self, relation: Relation, base: usize) -> Result<(), Clash> {
+    fn relate_frames(
+        &mut self,
+        outside: &mut dyn Outside,
+        relation: Relation,
+        base: usize,
+    ) -> Result<(), Clash> {
         while self.frames.len() > base {
             let Some(frame) = self.frames.pop() else {
                 break;
@@ -535,12 +559,16 @@ impl Checker {
                         continue;
                     }
                     match relation {
-                        Relation::Moregen { inst_nongen } => self.moregen_pair(inst_nongen, left, right)?,
-                        Relation::Equal { rename } => self.eqtype_pair(rename, left, right)?,
+                        Relation::Moregen { inst_nongen } => {
+                            self.moregen_pair(outside, inst_nongen, left, right)?
+                        }
+                        Relation::Equal { rename } => {
+                            self.eqtype_pair(outside, rename, left, right)?
+                        }
                     }
                 }
                 FrameKind::LeavePoly => self.leave_poly(frame),
-                FrameKind::PackageEnd => self.package_end(frame)?,
+                FrameKind::PackageEnd => self.package_end(outside, frame)?,
                 FrameKind::Field => self.relate_field(frame)?,
                 FrameKind::RowField => {
                     debug_assert!(matches!(relation, Relation::Moregen { .. }), "eqtype pushes no row field");
@@ -570,7 +598,13 @@ impl Checker {
     ///
     /// O(1) plus the callees; one hash lookup and at most one insertion.
     /// (R3i)
-    fn moregen_pair(&mut self, inst_nongen: bool, t1: Ty, t2: Ty) -> Result<(), Clash> {
+    fn moregen_pair(
+        &mut self,
+        outside: &mut dyn Outside,
+        inst_nongen: bool,
+        t1: Ty,
+        t2: Ty,
+    ) -> Result<(), Clash> {
         let (l, r) = (self.g.nodes[t1.0 as usize], self.g.nodes[t2.0 as usize]);
         if l.tag() == VAR && may_instantiate(inst_nongen, l.level) {
             self.moregen_occur(l.level, t2)?;
@@ -593,7 +627,7 @@ impl Checker {
             self.g.link(t1x, t2);
             return Ok(());
         }
-        self.relate_children(Relation::Moregen { inst_nongen }, [t1x, t2x], l, r)
+        self.relate_children(outside, Relation::Moregen { inst_nongen }, [t1x, t2x], l, r)
     }
 
     /// One pair of `eqtype` (compiler/ml/ctype.ml:3196-3270), `t1` and
@@ -613,7 +647,13 @@ impl Checker {
     ///
     /// O(1) plus the callees; one hash lookup and at most one insertion.
     /// (R3i)
-    fn eqtype_pair(&mut self, rename: bool, t1: Ty, t2: Ty) -> Result<(), Clash> {
+    fn eqtype_pair(
+        &mut self,
+        outside: &mut dyn Outside,
+        rename: bool,
+        t1: Ty,
+        t2: Ty,
+    ) -> Result<(), Clash> {
         let (l, r) = (self.g.nodes[t1.0 as usize], self.g.nodes[t2.0 as usize]);
         if rename && l.tag() == VAR && r.tag() == VAR {
             return self.rename_pair(t1, t2);
@@ -631,7 +671,7 @@ impl Checker {
         if rename && l.tag() == VAR && r.tag() == VAR {
             return self.rename_pair(t1x, t2x);
         }
-        self.relate_children(Relation::Equal { rename }, [t1x, t2x], l, r)
+        self.relate_children(outside, Relation::Equal { rename }, [t1x, t2x], l, r)
     }
 
     /// The structure arms the two relations share
@@ -652,11 +692,18 @@ impl Checker {
     ///   [`Checker::eqtype_row`];
     /// - two packages: [`Checker::unify_package`], whose pairs this
     ///   relation's loop pops and whose [`FrameKind::PackageEnd`] it
-    ///   runs; without a supplier ([`Checker::packages`] is `None`) a
+    ///   runs; without an answer ([`Outside::packages`]) a
     ///   clash, as in unification.
     ///
     /// O(1) plus the callee; pushes nothing when it fails. (R3i)
-    fn relate_children(&mut self, relation: Relation, [t1x, t2x]: [Ty; 2], l: Node, r: Node) -> Result<(), Clash> {
+    fn relate_children(
+        &mut self,
+        outside: &mut dyn Outside,
+        relation: Relation,
+        [t1x, t2x]: [Ty; 2],
+        l: Node,
+        r: Node,
+    ) -> Result<(), Clash> {
         if (l.head | r.head) & EXTENDED == 0 {
             return self.push_children(l, r);
         }
@@ -682,7 +729,9 @@ impl Checker {
                 Relation::Moregen { inst_nongen } => self.moregen_row(inst_nongen, [t1x, t2x]),
                 Relation::Equal { .. } => self.eqtype_row([t1x, t2x]),
             },
-            (ExtraDescriptor::Package(_), ExtraDescriptor::Package(_)) => self.unify_package([t1x, t2x], l, r),
+            (ExtraDescriptor::Package(_), ExtraDescriptor::Package(_)) => {
+                self.unify_package(outside, [t1x, t2x], l, r)
+            }
             _ => Err(Clash),
         }
     }
@@ -1702,7 +1751,7 @@ impl Checker {
     /// `scopes` has the length it had. [`Checker::subtyped`] is cleared
     /// at the entry and at the end, as OCaml clears twice (4213, 4217).
     /// It is the table of subtyping ALONE (`subtypes ()`, one global of
-    /// OCaml): the relations a supplier runs inside the walk have
+    /// OCaml): the relations an answer runs inside the walk have
     /// [`Checker::related`] (`Type_pairs.create`, 3115, 3370) and do
     /// not see or clear this one (CHECKER_REWRITE 8.6, decision 128). [`Checker::subtype_trace`]
     /// is cleared. The root pair goes on [`Checker::subtyping`] with the
@@ -1730,7 +1779,13 @@ impl Checker {
     /// that is not one node, plus the callees; 16 bytes of frame a
     /// pending pair, 16 a constraint, and in `Mode::Explain` 12 a pair
     /// pushed. No recursion. (R3j)
-    pub fn subtype(&mut self, left: Ty, right: Ty, out: &mut Coercion) -> Result<(), Clash> {
+    pub fn subtype(
+        &mut self,
+        outside: &mut dyn Outside,
+        left: Ty,
+        right: Ty,
+        out: &mut Coercion,
+    ) -> Result<(), Clash> {
         let entry = self.scopes.len();
         self.empty_scopes();
         out.constraints.clear();
@@ -1743,7 +1798,7 @@ impl Checker {
         let base = self.subtyping.len();
         let link = self.subtype_link(out, NONE, left, right);
         self.subtyping.push(SubFrame { left, right, link, kind: SubKind::Pair, dirty: false });
-        let result = self.subtype_frames(out, base);
+        let result = self.subtype_frames(outside, out, base);
         self.subtyped.empty();
         let Err(link) = result else {
             return Ok(());
@@ -1822,7 +1877,11 @@ impl Checker {
     /// scopes entered plus the scopes open at the last constraint (the
     /// constraints are in the order of the walk); on a clash one step a
     /// pair of the trace. (R3j)
-    pub fn force_subtype(&mut self, coercion: &Coercion) -> Result<(), Clash> {
+    pub fn force_subtype(
+        &mut self,
+        outside: &mut dyn Outside,
+        coercion: &Coercion,
+    ) -> Result<(), Clash> {
         let entry = self.scopes.len();
         self.subtype_trace.clear();
         let mut held = NONE;
@@ -1834,7 +1893,10 @@ impl Checker {
                 held = self.open_scopes(coercion, held, constraint.scopes);
             }
             self.scope_floor = entry as u32;
-            if self.unify(constraint.left, constraint.right).is_err() {
+            if self
+                .unify(outside, constraint.left, constraint.right)
+                .is_err()
+            {
                 self.scopes.truncate(entry);
                 self.scope_floor = entry as u32;
                 if self.g.mode == super::graph::Mode::Explain {
@@ -1997,13 +2059,18 @@ impl Checker {
     /// stay for the caller to cut. One step a frame popped. No
     /// recursion: a type 10,000 deep costs 16 bytes of frame a level.
     /// (R3j)
-    fn subtype_frames(&mut self, out: &mut Coercion, base: usize) -> Result<(), u32> {
+    fn subtype_frames(
+        &mut self,
+        outside: &mut dyn Outside,
+        out: &mut Coercion,
+        base: usize,
+    ) -> Result<(), u32> {
         while self.subtyping.len() > base {
             #[cfg(test)]
             super::steps::tick();
             let frame = self.subtyping.pop().unwrap();
             match frame.kind {
-                SubKind::Pair => self.subtype_pair(out, frame)?,
+                SubKind::Pair => self.subtype_pair(outside, out, frame)?,
                 SubKind::Constrain => self.constrain(out, frame.link, frame.left, frame.right),
                 SubKind::Leave => {
                     self.scopes.pop();
@@ -2147,7 +2214,12 @@ impl Checker {
     /// 13. Anything else: `constrain` (4101).
     ///
     /// O(1) plus the callee; one hash insertion. (R3j)
-    fn subtype_pair(&mut self, out: &mut Coercion, frame: SubFrame) -> Result<(), u32> {
+    fn subtype_pair(
+        &mut self,
+        outside: &mut dyn Outside,
+        out: &mut Coercion,
+        frame: SubFrame,
+    ) -> Result<(), u32> {
         let (t1, t2) = (self.g.repr(frame.left), self.g.repr(frame.right));
         if t1 == t2 || !self.subtyped.keys.insert(ordered(t1, t2)) {
             return Ok(());
@@ -2234,7 +2306,7 @@ impl Checker {
                     return Ok(());
                 }
                 (ExtraDescriptor::Package(_), ExtraDescriptor::Package(_)) => {
-                    self.subtype_package(out, [t1, t2], d1, d2, link);
+                    self.subtype_package(outside, out, [t1, t2], d1, d2, link);
                     return Ok(());
                 }
                 _ => {}
@@ -2737,10 +2809,10 @@ impl Checker {
     ///           (trace, t1, t2, !(current_univar_pairs ()), None) :: cstrs)
     /// ```
     ///
-    /// No supplier ([`Checker::packages`] is `None`): `constrain` of
+    /// [`Outside::packages`] refuses: `constrain` of
     /// the two nodes, which unification then refuses. Otherwise one
     /// merge of the two name lists
-    /// ([`super::rows::PackageDecls::compare`]), one
+    /// ([`Outside::compare_names`]), one
     /// [`SubKind::Constrain`] frame a name of `ntl2`, in name order
     /// (they are scratch above the length found: this body takes them
     /// off again before it returns), so that they are constrained, and
@@ -2749,21 +2821,19 @@ impl Checker {
     /// - a name both list: the two arguments;
     /// - a name only the RIGHT lists: the left module type's answer at
     ///   the left node's level
-    ///   ([`super::rows::PackageDecls::complete`]) and the right
+    ///   ([`Outside::complete`]) and the right
     ///   argument; an answer that is no type ends the arm;
     /// - a name only the LEFT lists (`~allow_absent:true`): the left
     ///   argument and the right module type's answer at the right
-    ///   node's level; [`super::rows::Completion::Abstract`] and
-    ///   [`super::rows::Completion::Missing`] skip the name,
-    ///   [`super::rows::Completion::Other`] ends the arm.
+    ///   node's level; [`Completion::Abstract`] and
+    ///   [`Completion::Missing`] skip the name,
+    ///   [`Completion::Other`] ends the arm.
     ///
     /// Then, unless the two paths are one index or
-    /// [`super::rows::PackageDecls::same_path`]: one speculation, each
+    /// [`Outside::same_path`]: one speculation, each
     /// pair of the frames unified in name order,
-    /// [`super::rows::PackageDecls::subtype`], and
-    /// [`Checker::restore`] on either answer. The supplier is a clone
-    /// of the handle in `Checker::packages`, which stays in place for
-    /// the walks the supplier starts (decision 129).
+    /// [`Outside::subtype`], and
+    /// [`Checker::restore`] on either answer.
     ///
     /// The scopes (CHECKER_REWRITE 8.6, decision 127). The `unify` of
     /// the trial is the typer's, which empties the list of scopes
@@ -2772,7 +2842,7 @@ impl Checker {
     /// (3089, 3358); nothing puts it back before the enclosing
     /// `enter_poly` ends (1675). So: [`Checker::empty_scopes`] before
     /// the first pair of the trial is unified (with no pair, only what
-    /// the supplier's relations do); the supplier says nothing about
+    /// the relations of the answer do); the answer says nothing about
     /// what it ran. After the trial the frames are taken off: when the
     /// arm goes on, each is `constrain`ed, last name first, under the
     /// `out.held` the arm FOUND (`cstrs'` reads the list at 4083,
@@ -2787,16 +2857,23 @@ impl Checker {
     /// trial).
     ///
     /// Cost: O(names of both), one step a merge step, 16 bytes of frame
-    /// a name, plus the supplier; for two paths the unifications and
+    /// a name, plus the answers; for two paths the unifications and
     /// the restore. Cold. (R3j)
     #[cold]
     #[inline(never)]
-    fn subtype_package(&mut self, out: &mut Coercion, [t1, t2]: [Ty; 2], d1: Node, d2: Node, link: u32) {
-        use super::rows::Completion;
-        let Some(decls) = self.packages.clone() else {
+    fn subtype_package(
+        &mut self,
+        outside: &mut dyn Outside,
+        out: &mut Coercion,
+        [t1, t2]: [Ty; 2],
+        d1: Node,
+        d2: Node,
+        link: u32,
+    ) {
+        if outside.packages(self).is_err() {
             self.constrain(out, link, t1, t2);
             return;
-        };
+        }
         let (row1, row2) = (self.package_of(d1), self.package_of(d2));
         let (n1, n2) = (row1.longidents.len, row2.longidents.len);
         let (args1, args2) = (d1.b + row1.arguments.start, d2.b + row2.arguments.start);
@@ -2812,7 +2889,7 @@ impl Checker {
             } else if j == n2 {
                 Ordering::Less
             } else {
-                decls.compare(name1, name2)
+                outside.compare_names(name1, name2)
             };
             let mut pair = None;
             match order {
@@ -2820,12 +2897,12 @@ impl Checker {
                     pair = Some([self.g.lists[(args1 + i) as usize], self.g.lists[(args2 + j) as usize]]);
                 }
                 // Only the left lists the name (`~allow_absent:true`).
-                Ordering::Less => match decls.complete(self, row2.path, name1, d2.level) {
+                Ordering::Less => match outside.complete(self, row2.path, name1, d2.level) {
                     Completion::Type(ty) => pair = Some([self.g.lists[(args1 + i) as usize], ty]),
                     Completion::Abstract | Completion::Missing => {}
                     Completion::Other => ok = false,
                 },
-                Ordering::Greater => match decls.complete(self, row1.path, name2, d1.level) {
+                Ordering::Greater => match outside.complete(self, row1.path, name2, d1.level) {
                     Completion::Type(ty) => pair = Some([ty, self.g.lists[(args2 + j) as usize]]),
                     _ => ok = false,
                 },
@@ -2836,19 +2913,19 @@ impl Checker {
                 self.subtyping.push(SubFrame { left, right, link, kind: SubKind::Constrain, dirty: false });
             }
         }
-        if ok && row1.path != row2.path && !decls.same_path(row1.path, row2.path) {
+        if ok && row1.path != row2.path && !outside.same_path(row1.path, row2.path) {
             let token = self.g.speculate();
             let trace = self.trace.len();
             for at in base..self.subtyping.len() {
                 let frame = self.subtyping[at];
                 // `unify env t1 t2` is `unify_pairs (ref env) t1 t2 []` (2773).
                 self.empty_scopes();
-                if self.unify(frame.left, frame.right).is_err() {
+                if self.unify(outside, frame.left, frame.right).is_err() {
                     ok = false;
                     break;
                 }
             }
-            ok = ok && decls.subtype(self, d1, d2);
+            ok = ok && outside.subtype(self, d1, d2);
             self.trace.truncate(trace);
             self.restore(token);
         }
@@ -3481,7 +3558,7 @@ impl Checker {
     /// [`Checker::leave_relation`] on every way out. The first relation
     /// (no other is running) moves nothing: one load, one branch, one
     /// store. A relation entered while another runs (the inclusion
-    /// check of two packages, from `package_end`: the supplier is
+    /// check of two packages, from `package_end`: the answer is
     /// handed this checker) puts the running one's table, its list
     /// [`Checker::renamed`] and its `renaming_trail` on
     /// [`Checker::related_shelf`] and takes emptied ones from

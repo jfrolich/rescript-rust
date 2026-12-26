@@ -27,6 +27,7 @@ use super::expand::{
 };
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::members::Members;
+use super::outside::Declines;
 use super::name_table::Name;
 use super::report::{read_deprecation, reads_a_reason};
 use super::scope::{Binder, BinderKind, Key, Namespace, Scopes, WarningKind};
@@ -1299,7 +1300,7 @@ impl Decls {
             #[cfg(test)]
             super::steps::tick();
             let (left, right, loc) = self.written[at];
-            if annot.c.unify(left, right).is_err() {
+            if annot.unify(left, right).is_err() {
                 return Err(self.refuse(DeclErrorKind::InconsistentConstraint, loc, left, right));
             }
         }
@@ -1758,7 +1759,8 @@ impl Decls {
                 a: type_index,
                 b,
             });
-            c.unify(fresh, stub).map_err(|_clash| Stop::Error)?;
+            c.unify(&mut Declines, fresh, stub)
+                .map_err(|_clash| Stop::Error)?;
         }
         Ok(())
     }

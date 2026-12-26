@@ -10,6 +10,7 @@
 //! the member: locations and attributes. What a type index is called, its
 //! path, is asked here only; an expansion never does.
 
+use super::outside::Declines;
 use super::decl::{
     ABSTRACT, DeclRow, EXN, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, PREDEFINED,
     PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
@@ -398,7 +399,7 @@ impl Publisher {
                             super::steps::tick();
                             let ty = types[at];
                             if (first..kept)
-                                .any(|before| worker.c.equal(false, &[ty], &[types[before]]))
+                                .any(|before| worker.c.equal(&mut Declines, false, &[ty], &[types[before]]))
                             {
                                 continue;
                             }

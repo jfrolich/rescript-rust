@@ -4,7 +4,7 @@ use super::arms::ArmId;
 use super::decl_oracle::Rng;
 use super::expand::{ExpandMode, TypeInfo};
 use super::graph::{Mode, NONE};
-use super::r3_tests::{CASE, INT, N0, N1, STRING, constr, pattern_checker};
+use super::r3_tests::{CASE, Fresh, INT, N0, N1, STRING, constr, pattern_checker};
 use super::steps;
 use super::unify::{Checker, GADT_LOCAL};
 
@@ -26,7 +26,7 @@ fn equate(c: &mut Checker, ty: u32, target: u32) {
 /// nothing that is read later changes.
 fn same(c: &mut Checker, ty: u32, target: u32) -> bool {
     let (left, right) = (constr(c, ty, &[]), constr(c, target, &[]));
-    c.unify(left, right).is_ok()
+    c.unify(&mut Fresh::default(), left, right).is_ok()
 }
 
 /// `(type a, x: g<a>) => switch x { | I(_) => .. | S(_) => .. }`: `a` is an `int` in the
@@ -35,7 +35,7 @@ fn same(c: &mut Checker, ty: u32, target: u32) -> bool {
 /// entered do not come; what was memorized in one arm is read in the next.
 #[test]
 fn an_arm_is_entered_again() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     // The match: a node below its level may not use an equation of its arms
     // (compiler/ml/ctype.ml:1226).
     c.g.level = CASE;
@@ -48,7 +48,10 @@ fn an_arm_is_entered_again() {
         assert_eq!((c.types.rows == before, c.arms.in_force), (true, 0));
         c.begin_arm();
         let (ty, target) = (constr(c, N0, &[]), constr(c, target, &[]));
-        assert!(c.unify_pattern(CASE, true, true, ty, target).is_ok());
+        assert!(
+            c.unify_pattern(&mut Fresh::default(), CASE, true, true, ty, target)
+                .is_ok()
+        );
         c.end_arm()
     };
     let first = arm(&mut c, INT);
@@ -81,7 +84,7 @@ fn an_arm_is_entered_again() {
 /// brings back what was before both. Wrong body: they are taken out in the order made.
 #[test]
 fn the_equations_of_an_arm_are_taken_out_last_first() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     let before = c.types.rows.clone();
     c.begin_arm();
     equate(&mut c, N0, INT);
@@ -102,7 +105,7 @@ fn the_equations_of_an_arm_are_taken_out_last_first() {
 /// holds in every arm. Wrong body: `Equation` keeps the whole row.
 #[test]
 fn a_bit_written_late_holds_in_every_arm() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     c.begin_arm();
     equate(&mut c, N0, INT);
     let arm = c.end_arm();
@@ -120,7 +123,7 @@ fn a_bit_written_late_holds_in_every_arm() {
 /// bodies: `go_to` leaves the scope, or the bit; `drop_arm` does.
 #[test]
 fn an_arm_has_its_scope_and_its_local_types() {
-    let (mut c, _) = pattern_checker(Mode::Success);
+    let mut c = pattern_checker(Mode::Success);
     let stands = |c: &Checker| (c.g.members.scope(), c.gadt & GADT_LOCAL);
     c.begin_arm();
     c.enter_instance_scope(CASE);
@@ -151,7 +154,7 @@ fn an_arm_has_its_scope_and_its_local_types() {
 fn moving_between_arms_agrees_with_a_table_an_arm() {
     for seed in 0..300 {
         let mut rng = Rng(seed);
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let first = newtypes(&mut c, 4);
         let mut tables: Vec<Vec<TypeInfo>> = vec![c.types.rows.clone()];
         for _ in 0..40 {
@@ -188,7 +191,7 @@ fn moving_between_arms_agrees_with_a_table_an_arm() {
 #[test]
 fn moving_costs_the_way() {
     let siblings = |n: u32| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let arms: Vec<ArmId> = (0..n)
             .map(|_| {
                 c.go_to(ArmId::UNIT);
@@ -204,7 +207,7 @@ fn moving_costs_the_way() {
         })
     };
     let nested = |n: u32| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let first = newtypes(&mut c, n);
         for at in 0..n {
             c.begin_arm();
@@ -226,7 +229,7 @@ fn moving_costs_the_way() {
         steps::scope(|| c.go_to(ArmId::UNIT))
     };
     let wide = |n: u32| {
-        let (mut c, _) = pattern_checker(Mode::Success);
+        let mut c = pattern_checker(Mode::Success);
         let first = newtypes(&mut c, n);
         c.begin_arm();
         (0..n).for_each(|at| equate(&mut c, first + at, INT));

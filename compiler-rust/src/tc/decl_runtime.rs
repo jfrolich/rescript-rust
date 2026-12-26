@@ -246,7 +246,7 @@ impl<'a, 'b> Types<'a, 'b> {
             let mut copies = Vec::with_capacity(1);
             let result = c.instance_constructor(&[argument], member.result, &mut copies);
             // The variables of a constructor with a result are not the parameters.
-            if member.flags & MEMBER_RESULT == 0 && c.unify(result, head).is_err() {
+            if member.flags & MEMBER_RESULT == 0 && self.annot.unify(result, head).is_err() {
                 return None;
             }
             (head, constructor) = self.head(copies[0]);

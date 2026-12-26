@@ -215,7 +215,7 @@ impl<'a> Walker<'a> {
             let g = &mut self.annot.c.g;
             let (value, answer) = (variable(g), variable(g));
             let wanted = constructor(g, TAGGED_TEMPLATE, &[value, answer]);
-            if self.annot.c.unify(tag, wanted).is_err() {
+            if self.unify(tag, wanted).is_err() {
                 let loc = self.typed_location(template.tag);
                 return Err(self.refuse(ErrorKind::TaggedTemplateNonTag, loc, NONE));
             }

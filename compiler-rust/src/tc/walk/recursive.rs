@@ -230,7 +230,7 @@ impl<'a> Walker<'a> {
                 Approximate::Unify(node, slot, place) => {
                     let ty = Ty(self.w.values[slot as usize]);
                     let annotated = Ty(self.w.values[slot as usize + 1]);
-                    if self.annot.c.unify(ty, annotated).is_err() {
+                    if self.unify(ty, annotated).is_err() {
                         let loc = self.location(node);
                         return Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE));
                     }

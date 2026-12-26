@@ -1,6 +1,7 @@
 //! `switch` and `try` (CHECKER_REWRITE.md 10.22, decisions 82, 101, 132 and 133).
 //! (R5b-2, R5b-6)
 
+use super::super::outside::Declines;
 use super::super::Stop;
 use super::super::decl::{EXN, predefined_index};
 use super::super::exhaust::{self, Case, DelayedMatch, Partial};
@@ -346,7 +347,7 @@ impl<'a> Walker<'a> {
             let g = &mut self.annot.c.g;
             if g.repr(ty) != g.repr(one) {
                 self.pattern_environment(ends + at - 1);
-                if !self.annot.c.unify_uses(ty, one) {
+                if !self.annot.c.unify_uses(&mut Declines, ty, one) {
                     self.unify_pat(pattern, ty, one)?;
                 }
             } else if let Some((_, true)) = instance {
@@ -668,7 +669,7 @@ mod tests {
         let matched = var_at(c, 1);
         let int = constr_at(c, 1, INT, &[]);
         let token = c.g.speculate();
-        c.unify(matched, int).unwrap();
+        c.unify(&mut Declines, matched, int).unwrap();
         let kept = kept_type(c, matched);
         c.restore(token);
         assert_eq!(c.g.nodes[matched.0 as usize].tag(), VAR);

@@ -1,5 +1,6 @@
 //! `(e :> t)` (CHECKER_REWRITE.md, "R6b as designed", decision 150).
 
+use super::super::outside::Declines;
 use super::super::graph::{NONE, Ty};
 use super::super::scope::Binder;
 use super::super::{Declined, Stop};
@@ -74,7 +75,7 @@ impl<'a> Walker<'a> {
         let token = self.annot.c.g.speculate();
         let (large, _) = self.annot.c.enlarge_type(target);
         let forced = self.annot.force_aside(waiting);
-        let fits = forced.is_ok() && self.annot.c.unify(source, large).is_ok();
+        let fits = forced.is_ok() && self.unify(source, large).is_ok();
         match fits {
             true => self.annot.c.g.keep(token),
             false => self.annot.c.restore(token),
@@ -94,7 +95,7 @@ impl<'a> Walker<'a> {
         waiting: Option<u32>,
     ) -> Result<(), Stop> {
         let c = &mut *self.annot.c;
-        let result = c.subtype(source, target, &mut self.w.coercion);
+        let result = c.subtype(&mut Declines, source, target, &mut self.w.coercion);
         // Two tuples of different lengths are refused whatever else is asked.
         if result.is_err() {
             return Err(self.refuse(ErrorKind::NotSubtype, loc, NONE));
@@ -106,7 +107,12 @@ impl<'a> Walker<'a> {
             let forced = self.annot.force_aside(waiting);
             self.annotated(forced)?;
         }
-        if self.annot.c.force_subtype(&self.w.coercion).is_err() {
+        if self
+            .annot
+            .c
+            .force_subtype(&mut Declines, &self.w.coercion)
+            .is_err()
+        {
             return Err(self.refuse(ErrorKind::NotSubtype, loc, NONE));
         }
         Ok(())

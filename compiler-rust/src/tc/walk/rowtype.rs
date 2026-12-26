@@ -519,8 +519,8 @@ impl Annot<'_> {
                 let before = self.st.rows_open.parts[known].types.start;
                 let left = self.st.values[types.start as usize];
                 let right = self.st.values[before as usize];
-                if !self.c.equal(false, &[left], &[right]) {
-                    self.c.unify(left, right).map_err(|_clash| Stop::Error)?;
+                if !self.equal(false, &[left], &[right]) {
+                    self.unify(left, right).map_err(|_clash| Stop::Error)?;
                 }
             }
             _ => self.join_tags(known, name, types, kind)?,
@@ -546,12 +546,12 @@ impl Annot<'_> {
         let left = self.one_tag(later);
         let right = self.one_tag(known as u32);
         self.st.rows_open.parts.pop();
-        if self.c.equal(false, &[left], &[right]) {
+        if self.equal(false, &[left], &[right]) {
             return Ok(());
         }
         // Before the unification: it makes the right node or the left a link.
         let home = self.c.open_row(right);
-        self.c.unify(left, right).map_err(|_clash| Stop::Error)?;
+        self.unify(left, right).map_err(|_clash| Stop::Error)?;
         if matches!(kind, PartKind::Tag(RowFieldKind::Either { .. })) {
             // The slots of the row: the types, `more`, the reference.
             let reference = home.b + home.arity() - 1;

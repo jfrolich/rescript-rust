@@ -3,6 +3,7 @@
 //! `compiler/`: its verdict and, for an error, the text at its location and
 //! the types it names.
 
+use super::outside::NoOutside;
 use super::decl::DeclErrorKind;
 use super::decl_oracle::*;
 use super::expand::{ExpandMode, PLAIN_PARAMS, PROJECTS};
@@ -991,12 +992,12 @@ fn relations_read_a_constrained_use() {
     let (mut side, _, use_) = applied(ELEMENT, |side| vec![array_of(side, "int")]);
     let int = predefined(&mut side, "int", &[]);
     let string = predefined(&mut side, "string", &[]);
-    assert!(side.c.equal(false, &[use_], &[int]));
-    assert!(!side.c.equal(false, &[use_], &[string]));
-    assert!(side.c.matches(use_, int));
-    assert!(!side.c.matches(use_, string));
-    assert!(side.c.moregeneral(false, int, use_));
-    assert!(!side.c.moregeneral(false, string, use_));
+    assert!(side.c.equal(&mut NoOutside, false, &[use_], &[int]));
+    assert!(!side.c.equal(&mut NoOutside, false, &[use_], &[string]));
+    assert!(side.c.matches(&mut NoOutside, use_, int));
+    assert!(!side.c.matches(&mut NoOutside, use_, string));
+    assert!(side.c.moregeneral(&mut NoOutside, false, int, use_));
+    assert!(!side.c.moregeneral(&mut NoOutside, false, string, use_));
 }
 
 /// `rows.rs`: the parameter that is a type makes the occurrence walk of an
@@ -1066,7 +1067,11 @@ fn a_dropped_argument_holds_nothing() {
             variable = super::decl::variable(&mut side.c.g);
             vec![predefined(side, "array", &[variable])]
         });
-        assert_eq!(side.c.unify(variable, use_).is_err(), occurs, "{body}");
+        assert_eq!(
+            side.c.unify(&mut NoOutside, variable, use_).is_err(),
+            occurs,
+            "{body}"
+        );
     }
 }
 
