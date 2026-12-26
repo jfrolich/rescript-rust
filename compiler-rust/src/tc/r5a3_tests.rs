@@ -400,6 +400,17 @@ const PRIVATE_WAYS: &[(&str, u32, &str)] = &[
         31,
         "In the definition of a, type",
     ),
+    // The private type is behind another name.
+    (
+        "type g<'a> = int\ntype rec h<'a> = private 'a\nand k<'a> = h<'a>\nand t<'a> = g<t<k<'a>>>",
+        64,
+        "In the definition of t, type",
+    ),
+    (
+        "type g<'a> = int\ntype h<'a> = private 'a\ntype rec k<'a> = h<'a>\nand t<'a> = g<t<k<'a>>>",
+        65,
+        "In the definition of t, type",
+    ),
 ];
 
 /// The error of the unit just refused in the words of the compiler, a type by
