@@ -18398,30 +18398,40 @@ let f = switch x {
     /// parameter before it, come first.
     #[test]
     fn an_existential_after_a_thousand_names_keeps_its_level() {
-        let names = |sep: &str, name: fn(usize) -> String| (0..1_100).map(name).collect::<Vec<_>>().join(sep);
-        let array = names(", ", |k| format!("a{k}"));
-        let lets = names("\n", |k| format!("let z{k} = {k}"));
-        for (params, pattern) in [
-            ("p: (array<int>, k)", format!("switch p {{ | ([{array}], K(v, h)) => BODY | _ => \"\" }}")),
-            ("~a=() => {LETS\n1}, K(v, h): k", "{ignore(a)\nBODY}".to_string()),
-        ] {
-            let program = |body: &str| {
-                let source = format!(
+        // `type_expect_with_recarg` calls itself for the rest of each `let`, so 1,100 of
+        // them need more than a test's stack in a debug build. This is the stack of a
+        // worker of the build (`STACK_SIZE`, rewatch/src/build/pools.rs).
+        std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(|| {
+                let names = |sep: &str, name: fn(usize) -> String| (0..1_100).map(name).collect::<Vec<_>>().join(sep);
+                let array = names(", ", |k| format!("a{k}"));
+                let lets = names("\n", |k| format!("let z{k} = {k}"));
+                for (params, pattern) in [
+                    ("p: (array<int>, k)", format!("switch p {{ | ([{array}], K(v, h)) => BODY | _ => \"\" }}")),
+                    ("~a=() => {LETS\n1}, K(v, h): k", "{ignore(a)\nBODY}".to_string()),
+                ] {
+                    let program = |body: &str| {
+                        let source = format!(
                     "type rec k = K('a, 'a => string): k\ntype cell<'a> = {{mutable contents: 'a}}\n\
                      external ignore: 'a => unit = \"%ignore\"\nlet f = ({params}) => {pattern}\n"
-                );
-                typecheck_result(&source.replace("LETS", &lets).replace("BODY", body))
-            };
-            for body in [
-                "h(v)",
-                "{let q = [v]\nignore(q)\n\"\"}",
-                "{let c = {contents: v}\nh(c.contents)}",
-                "{let c = {contents: None}\nc.contents = Some(v)\n\"\"}",
-            ] {
-                program(body).unwrap_or_else(|error| panic!("{params}, {body}: {error:?}"));
-            }
-            assert!(program("v").is_err(), "{params}: the existential left its case");
-        }
+                        );
+                        typecheck_result(&source.replace("LETS", &lets).replace("BODY", body))
+                    };
+                    for body in [
+                        "h(v)",
+                        "{let q = [v]\nignore(q)\n\"\"}",
+                        "{let c = {contents: v}\nh(c.contents)}",
+                        "{let c = {contents: None}\nc.contents = Some(v)\n\"\"}",
+                    ] {
+                        program(body).unwrap_or_else(|error| panic!("{params}, {body}: {error:?}"));
+                    }
+                    assert!(program("v").is_err(), "{params}: the existential left its case");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// The same count over nested matches, parameters and equations.
@@ -18439,6 +18449,18 @@ let f = switch x {
             let equations = existentials(arms, start, |_| "{let _: int = y\nh(v)}".into());
             typecheck_result(&equations).unwrap_or_else(|error| panic!("equations, {arms}: {error:?}"));
         }
+    }
+
+    /// The equation of a pattern keeps both levels of its type: what `t` is made of
+    /// after the match may be written into a value made before it.
+    #[test]
+    fn an_equation_keeps_the_level_of_its_source() {
+        typecheck_result(
+            "type rec eq<_, _> = Refl: eq<'a, 'a>\ntype cell<'a> = {mutable contents: 'a}\n\
+             let f = (type t, e: eq<t, int>, y: t) => {\n  let c = {contents: None}\n  \
+             switch e { | Refl => c.contents = Some(y) }\n  c\n}\n",
+        )
+        .expect("OCaml accepts it");
     }
 
     #[test]
