@@ -436,7 +436,7 @@ tests/tests ModuleType tests/tests/src/fixed_private_row_test.res
 tests/tests RecursiveModule tests/tests/src/flat_make_export.res
 tests/tests Checked tests/tests/src/flat_make_export_hidden.res
 tests/tests Checked tests/tests/src/flat_make_export_hidden.resi
-tests/tests Module tests/tests/src/flat_make_export_reexport.res
+tests/tests Checked tests/tests/src/flat_make_export_reexport.res
 tests/tests Checked tests/tests/src/flat_make_export_reexport.resi
 tests/tests Checked tests/tests/src/flat_make_export_test.res
 tests/tests ModuleType tests/tests/src/flat_make_export_use.res
@@ -564,7 +564,7 @@ tests/tests Checked tests/tests/src/gpr_3697_test.res
 tests/tests WarningAttribute tests/tests/src/gpr_373_test.res
 tests/tests Compiled tests/tests/src/gpr_3770_test.res
 tests/tests Checked tests/tests/src/gpr_3852_alias.res
-tests/tests Module tests/tests/src/gpr_3852_alias_reify.res
+tests/tests Checked tests/tests/src/gpr_3852_alias_reify.res
 tests/tests Checked tests/tests/src/gpr_3852_alias_reify.resi
 tests/tests Compiled tests/tests/src/gpr_3852_effect.res
 tests/tests Module tests/tests/src/gpr_3865.res
