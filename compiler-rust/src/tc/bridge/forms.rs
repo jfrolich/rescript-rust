@@ -22,8 +22,6 @@ use crate::parser::ast::{
 pub(crate) enum Missing {
     /// A warning, or a report that is refused.
     Warning,
-    /// A unit with an interface (decision 265).
-    Interface,
     /// A derived item (decision 231).
     Derived,
     /// `#a`, as an expression, a pattern or a part of a type.

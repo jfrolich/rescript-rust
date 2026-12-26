@@ -16920,8 +16920,8 @@ units fall back for a library that is curried or has other names; the census of 
 
 ### 10.27 R6f as designed: interfaces, inclusion, private and re-exported types
 
-Replaces 6.9 (f). Decisions are numbered from 260. Built: the comparison of values and types, private rows included, and the end of a unit
-with an interface. Not built: modules and exceptions, the printed text of its warning 3, the coercion's way to the lowering (264; such a unit keeps the old road, `Missing::Interface`),
+Replaces 6.9 (f). Decisions are numbered from 260. Built: the comparison of values and types, private rows included, the end of a unit
+with an interface, and its coercion for the lowering (264). Not built: modules and exceptions, the printed text of its warning 3 (such a unit keeps the old road),
 re-exports and private types (268, 269). No figure is measured. Files without a directory are in
 compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc/include.rs`; arms in `decl.rs`, `unit.rs`, `walk/structure.rs`.
 
@@ -16965,7 +16965,7 @@ compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc
       reads it for `id_pos_list` too.
     - `How::External` is an external the interface shows as a value, with the interface's type in this unit's nodes (`Tcoerce_primitive`). An external that is
       one on both sides has no row. `identity` is OCaml's `simplify_structure_coercion`: all as they are, in place, and none left over.
-    - *Readers.* `bridge/rows.rs` makes `ModuleCoercion` from the rows, 1 step a row, and `finish` skips `check_compunit_inclusion`: with it there would be two
+    - *Readers.* `bridge/rows.rs` makes `ModuleCoercion` from the rows, 1 step a row, and the driver does not ask `check_compunit_inclusion_for_errors`: with it there would be two
       answers. The exports of the JavaScript follow from that coercion, in the order of the interface. Publication reads nothing: the interface's own compile has
       published, and the implementation publishes nothing.
 265. **The end of a unit with an interface** (typemod.ml:1831-1856). `check_js_names` and `check_nongen_schemes` are NOT asked of the implementation. The inclusion

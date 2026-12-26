@@ -6,6 +6,7 @@
 use super::super::decl::Decls;
 use super::super::foreign::ForeignTypes;
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
+use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{FIRST_STAMP, Publisher, stamp_of};
 use super::super::rows::Extras;
@@ -55,6 +56,7 @@ pub(crate) struct Held<'a> {
     pub(crate) scopes: &'a Scopes,
     pub(crate) decls: &'a Decls,
     pub(crate) w: &'a WalkState,
+    pub(crate) includes: &'a Includes,
 }
 
 /// O(1): the first stamp no binder of the unit held has.
@@ -80,10 +82,15 @@ impl<'a> Types<'a> {
             st,
             publisher,
             w,
-            includes: _,
+            includes,
         } = worker;
         let decls = &*decls;
-        let held = Held { scopes, decls, w };
+        let held = Held {
+            scopes,
+            decls,
+            w,
+            includes,
+        };
         let types = Types {
             ctx,
             forward: vec![UNMADE; c.g.nodes.len()],
