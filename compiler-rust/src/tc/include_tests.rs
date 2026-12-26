@@ -1,13 +1,13 @@
 //! Tests of the inclusion in a published signature (R6f, CHECKER_REWRITE.md
 //! 10.27). The wanted signature is that of the unit `Want`, written as an
-//! implementation: abstract types, externals and values.
+//! implementation.
 
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::graph::NONE;
 use super::include::{How, Includes, Mismatch, Wanted};
 use super::module::Structure;
 use super::name_table::Name;
-use super::scope::Scopes;
+use super::scope::{POSITIVE, Scopes, USED};
 use super::walk::Walker;
 use super::walk::typetexp::Annot;
 use super::{Stop, steps};
@@ -44,6 +44,11 @@ fn included<T>(
         .signature;
     let mut includes = Includes::default();
     let worker = &mut side.worker;
+    // `walk` ended the unit as one without an interface, which exports all it has.
+    let binders = &mut worker.scopes.binders;
+    for at in worker.scopes.frozen.binders as usize..binders.used.len() {
+        binders.used[at] &= !(USED | POSITIVE);
+    }
     let whole = Structure {
         log: worker.scopes.frozen.log,
         first: worker.scopes.frozen.binders,
@@ -80,6 +85,12 @@ fn shown(side: &mut NewSide, have: &str) -> String {
         match includes.mismatch {
             Some(Mismatch::Missing { count, .. }) => format!("missing {count}"),
             Some(Mismatch::Value { have, .. }) => format!("differs {}", name(have.0)),
+            Some(Mismatch::Type { .. }) => {
+                let all = includes.declarations.differences.iter();
+                all.map(|one| format!("{one:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
             None => {
                 let rows = includes.rows.iter().map(|row| {
                     let external = matches!(row.how, How::External(_));
@@ -178,28 +189,387 @@ fn values_are_included_as_ocaml_includes_them() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The differences between two declarations; each answer is OCaml's, as an interface
+/// and an implementation, in OCaml's order. Empty: accepted.
+#[test]
+fn types_are_included_as_ocaml_includes_them() {
+    let cases = [
+        ("type t", "type t = int", ""),
+        ("type t = int", "type t", "Manifest"),
+        ("type t = int", "type t = int", ""),
+        ("type t = int", "type u = int\ntype t = u", ""),
+        ("type t = string", "type t = int", "Manifest"),
+        ("type u\ntype t = u", "type u = int\ntype t = int", ""),
+        (
+            "type u\ntype t = u",
+            "type u = int\ntype t = string",
+            "Manifest",
+        ),
+        ("type t<'a>", "type t<'a> = int", ""),
+        ("type t<'a>", "type t", "Arity"),
+        ("type t", "type t<'a>", "Arity"),
+        ("type t<'a, 'b> = ('a, 'b)", "type t<'b, 'a> = ('b, 'a)", ""),
+        (
+            "type t<'a, 'b> = ('a, 'b)",
+            "type t<'b, 'a> = ('a, 'b)",
+            "Manifest",
+        ),
+        ("type t = private int", "type t = int", ""),
+        ("type t = private int", "type v = int\ntype t = v", ""),
+        ("type t = private int", "type t = string", "Manifest"),
+        ("type t = private A | B", "type t = A | B", ""),
+        ("type t", "type t = A | B", ""),
+        ("type t", "type t = {a: int}", ""),
+        ("type t = A | B", "type t = A | B", ""),
+        ("type t = A | B", "type t = B | A", "Order"),
+        ("type t = A | B", "type t = A", "OnlyWanted { want: 1 }"),
+        ("type t = A", "type t = A | B", "OnlyHave { have: 1 }"),
+        (
+            "type t = A | B | C",
+            "type t = A | X | C",
+            "Renamed { have: 1, want: 1 }",
+        ),
+        (
+            "type t = A | B | C | D",
+            "type t = B | X | A | D | E",
+            "Renamed { have: 1, want: 2 } OnlyHave { have: 4 } Order",
+        ),
+        (
+            "type t = A(int)",
+            "type t = A",
+            "ConstructorArity { have: 0 }",
+        ),
+        (
+            "type t = A(int)",
+            "type t = A(string)",
+            "MemberType { have: 0 }",
+        ),
+        (
+            "type t = A(int, int)",
+            "type t = A((int, int))",
+            "ConstructorArity { have: 0 }",
+        ),
+        (
+            "type t = A({x: int})",
+            "type t = A(int)",
+            "MemberType { have: 0 }",
+        ),
+        (
+            "type rec t<'a> = A(int): t<int>",
+            "type t<'a> = A(int)",
+            "MemberType { have: 0 }",
+        ),
+        (
+            "type t = {a: int, b: string}",
+            "type t = {a: int, b: string}",
+            "",
+        ),
+        (
+            "type t = {a: int, b: string}",
+            "type t = {b: string, a: int}",
+            "Order",
+        ),
+        (
+            "type t = {a: int, b: string}",
+            "type t = {a: string, b: int}",
+            "MemberType { have: 0 } MemberType { have: 1 }",
+        ),
+        (
+            "type t = {a: int, b: string}",
+            "type t = {a: int}",
+            "OnlyWanted { want: 1 }",
+        ),
+        (
+            "type t = {mutable a: int}",
+            "type t = {a: int}",
+            "Mutable { have: 0 }",
+        ),
+        (
+            "type t = {a: int}",
+            "type t = {mutable a: int}",
+            "Mutable { have: 0 }",
+        ),
+        (
+            "type t = {a?: int}",
+            "type t = {a: option<int>}",
+            "Optional { have: 0 }",
+        ),
+        (
+            "type t = {a?: int}",
+            "type t = {a: int}",
+            "Optional { have: 0 }",
+        ),
+        (
+            "type t = {@as(\"b\") a: int}",
+            "type t = {a: int}",
+            "RuntimeName { have: 0 }",
+        ),
+        (
+            "type t = {a: int}",
+            "type t = {c: int}",
+            "Renamed { have: 0, want: 0 }",
+        ),
+        (
+            "type t = {a: int, x: int, b: int}",
+            "type t = {a: string, y: int, b: string}",
+            "MemberType { have: 0 } Renamed { have: 1, want: 1 } MemberType { have: 2 }",
+        ),
+        ("type t = {a: int}", "type t = A", "Kind"),
+        ("type t = A", "type t = {a: int}", "Kind"),
+        ("type t = ..", "type t = A", "Kind"),
+        ("type t = A", "type t = int", "Kind"),
+        ("type t = {a: int}", "type t", "Kind"),
+        (
+            "type t = @as(\"x\") A | B",
+            "type t = A | B",
+            "ConstructorTag { have: 0 }",
+        ),
+        ("type t = @as(\"A\") A | B", "type t = A | B", ""),
+        (
+            "type t = @as(\"x\") A(int) | B",
+            "type t = A(int) | B",
+            "ConstructorTag { have: 0 }",
+        ),
+        (
+            "@tag(\"k\") type t = A(int) | B",
+            "type t = A(int) | B",
+            "TagName",
+        ),
+        ("@unboxed type t = A(int)", "type t = A(int)", "Unboxed"),
+        ("@unboxed type t = {a: int}", "type t = {a: int}", "Unboxed"),
+        ("type t<+'a>", "type t<'a> = 'a", ""),
+        ("type t<+'a>", "type t<'a> = 'a => int", "Variance"),
+        ("type t<-'a>", "type t<'a> = 'a => int", ""),
+        ("type t<'a>", "type t<'a> = 'a", ""),
+        ("type t<+'a>", "type t<'a> = {mutable a: 'a}", "Variance"),
+        ("type t<+'a> = private A('a)", "type t<'a> = A('a)", ""),
+        (
+            "type t<'a> = private ('a => int)",
+            "type t<'a> = 'a => int",
+            "",
+        ),
+        ("type t<+'a> = private int", "type t<'a> = int", ""),
+        ("@immediate type t", "type t = int", ""),
+        ("@immediate type t", "type t = string", "Immediate"),
+        ("@immediate type t", "type t = A | B", ""),
+        (
+            "type rec t<'a> = Leaf | Node(t<'a>, 'a)",
+            "type rec t<'a> = Leaf | Node(t<'a>, 'a)",
+            "",
+        ),
+        (
+            "type rec t<'a> = Leaf | Node(t<'a>, 'a)",
+            "type rec t<'a> = Leaf | Node(t<int>, 'a)",
+            "MemberType { have: 1 }",
+        ),
+        (
+            "type rec a = A(b)\nand b = B(a)",
+            "type rec b = B(a)\nand a = A(b)",
+            "",
+        ),
+        (
+            "type rec a = A(b)\nand b",
+            "type rec a = A(b)\nand b = B(a)",
+            "",
+        ),
+        (
+            "type t<'a, 'b> = A('a, 'b)",
+            "type t<'a, 'b> = A('b, 'a)",
+            "MemberType { have: 0 }",
+        ),
+        (
+            "type t<'a, 'b> = A('a) | B('b)",
+            "type t<'b, 'a> = A('b) | B('a)",
+            "",
+        ),
+        (
+            "type t<'a> constraint 'a = int",
+            "type t<'a> = int",
+            "Constraint",
+        ),
+        (
+            "type t<'a> constraint 'a = int",
+            "type t<'a> constraint 'a = int",
+            "",
+        ),
+        (
+            "type u = int\ntype t = A(u)",
+            "type u = int\ntype t = A(int)",
+            "",
+        ),
+        ("type u\ntype t = A(u)", "type u = int\ntype t = A(int)", ""),
+        (
+            "type u\ntype t = A(u)",
+            "type u = int\ntype t = A(string)",
+            "MemberType { have: 0 }",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (want, have, expected) in cases {
+        let got = shown(&mut side_of(want), have);
+        let expected = if expected.is_empty() { "= " } else { expected };
+        if got != expected {
+            wrong.push(format!(
+                "{want}\n / {have}\n  expected {expected}, got {got}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A value of the wanted signature names the structure's types, whatever the order.
+#[test]
+fn a_value_names_the_types_of_the_structure() {
+    let f = "type t\nlet f = (x: t) => x";
+    let before = "let f = (x: int) => x\ntype t = int";
+    assert_eq!(shown(&mut side_of(f), before), "= f@0");
+    let other = "let f = (x: int) => x\ntype t = string";
+    assert_eq!(shown(&mut side_of(f), other), "differs f");
+    let hidden = "type t = int\ntype u = t\nlet f = (x: u) => x";
+    assert_eq!(shown(&mut side_of(f), hidden), "= f@0");
+}
+
+/// What warning 37 reads of a constructor: exported, exported through a private type,
+/// or not at all (compiler/ml/includecore.ml:616-630).
+#[test]
+fn an_inclusion_marks_the_constructors() {
+    use super::scope::{BinderKind, PATTERN, PRIVATIZE};
+    let cases = [
+        ("type t = A | B", POSITIVE),
+        ("type t = private A | B", PRIVATIZE),
+        ("type t", 0),
+        // Marked before the difference is found.
+        ("type t = A", POSITIVE),
+    ];
+    for (want, expected) in cases {
+        let (_, bits) = included(&mut side_of(want), "type t = A | B", |side, _| {
+            let scopes = &side.worker.scopes;
+            let first = scopes.frozen.binders as usize;
+            let all = first..scopes.binders.kind.len();
+            let constructors = all.filter(|&at| scopes.binders.kind[at] == BinderKind::Constructor);
+            constructors
+                .map(|at| scopes.binders.used[at] & (POSITIVE | PATTERN | PRIVATIZE))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(bits, [expected; 2], "{want}");
+    }
+}
+
 /// A second unit in the worker, after one that was refused in the middle of its
-/// inclusion, does not find the first one's types behind the names of `Want`. The
-/// types themselves are not compared yet, so both declare the type after the values:
-/// the pairs are written before the first comparison, and [`included`] asks that
-/// none is left on either exit.
+/// inclusion, does not find the first one's types behind the names of `Want`:
+/// [`included`] asks that no entry is left on any exit.
 #[test]
 fn the_types_of_a_refused_unit_are_taken_back() {
-    let mut side = side_of("type t\nlet one = 1\ntype u");
-    let refused = "type t = int\nlet one = \"\"\ntype u = string";
-    let declined = Err(Stop::Declined(super::Declined::Interface));
-    let first = included(&mut side, refused, |side, _| side.worker.st.foreign.live());
-    assert_eq!(first, (declined, 2));
-    let missing = included(&mut side, "type u = int", |side, _| {
-        side.worker.st.foreign.live()
-    });
+    let mut side = side_of("type t\nlet one = 1\ntype u = t");
+    let live = |side: &NewSide, _: &Includes| side.worker.st.foreign.live();
+    let refused = "type t = int\nlet one = \"\"\ntype u = int";
+    assert_eq!(included(&mut side, refused, live), (Err(Stop::Error), 2));
+    let missing = included(&mut side, "type u = int", live);
     assert_eq!(missing, (Err(Stop::Error), 1));
-    let again = included(
-        &mut side,
-        "type u = int\ntype t = u\nlet one = 1",
-        |side, _| side.worker.st.foreign.live(),
-    );
-    assert_eq!(again, (declined, 2));
+    let accepted = "type u = string\ntype t = string\nlet one = 1";
+    assert_eq!(included(&mut side, accepted, live), (Ok(()), 2));
+    let differs = "type t = int\nlet one = 1\ntype u = string";
+    assert_eq!(included(&mut side, differs, live), (Err(Stop::Error), 2));
+    let again = "type t = string\nlet one = 1\ntype u = string";
+    assert_eq!(included(&mut side, again, live), (Ok(()), 2));
+}
+
+/// Ten times the members, types or private steps are ten times the steps. Fields
+/// that differ in a type are not here: they are n * n, as in OCaml.
+#[test]
+fn a_declaration_is_linear_in_its_members() {
+    let list = |n: u32, one: &dyn Fn(u32) -> String| (0..n).map(one).collect::<String>();
+    let variant = |n, name: &str| {
+        format!(
+            "type t<'a> ={}",
+            list(n, &|at| format!(" | {name}{at}('a)"))
+        )
+    };
+    let reversed = |n: u32| {
+        format!(
+            "type t<'a> ={}",
+            list(n, &|at| format!(" | C{}('a)", n - 1 - at))
+        )
+    };
+    let record = |n| format!("type t<'a> = {{{}}}", list(n, &|at| format!("f{at}: 'a, ")));
+    let types = |n| list(n, &|at| format!("type t{at} = int\n"));
+    let opaque = |n| list(n, &|at| format!("type t{at}\n"));
+    let chain = |n: u32| {
+        let steps = list(n, &|at| format!("type t{} = t{at}\n", at + 1));
+        format!("type t0 = int\n{steps}type t = t{n}")
+    };
+    type Case<'a> = (&'a str, &'a dyn Fn(u32) -> (String, String), bool);
+    let cases: [Case<'_>; 6] = [
+        (
+            "constructors",
+            &|n| (variant(n, "C"), variant(n, "C")),
+            true,
+        ),
+        ("renamed", &|n| (variant(n, "D"), variant(n, "C")), false),
+        ("reversed", &|n| (reversed(n), variant(n, "C")), false),
+        ("fields", &|n| (record(n), record(n)), true),
+        ("types", &|n| (opaque(n), types(n)), true),
+        (
+            "chain",
+            &|n| ("type t = private int".to_string(), chain(n)),
+            true,
+        ),
+    ];
+    for (name, texts, accepted) in cases {
+        let steps_of = |n: u32| {
+            let (want, have) = texts(n);
+            let mut side = side_of(&want);
+            let whole = |side: &mut NewSide| {
+                steps::scope(|| assert_eq!(included(side, &have, |_, _| ()).0.is_ok(), accepted))
+            };
+            whole(&mut side);
+            whole(&mut side)
+        };
+        let (small, large) = (steps_of(300), steps_of(3_000));
+        assert!(large <= 10 * small + 3_000, "{name}: {small} {large}");
+    }
+}
+
+/// The runtime items of a module in the order of their binders are those of OCaml's
+/// signature in its order (compiler/ml/typedtree.ml:497-529), which is the order of
+/// the fields of the JavaScript object: a field by its place in the type, an alias
+/// after what it names, an or-pattern by its left side.
+#[test]
+fn the_binders_of_a_module_are_in_the_order_of_its_signature() {
+    use super::scope::BinderKind;
+    let have = "module M = {
+  type r = {r: int, s: int}
+  type v = A(int, int) | B(int, int)
+  let {s: b, r: a} = {r: 1, s: 2}
+  let (y, z) as w = (3, 4)
+  let (A(p, q) | B(q, p)) = A(5, 6)
+  module N = {let n = 1}
+  let last = 7
+}";
+    let (arena, structure) = parsed(have);
+    let mut side = NewSide::new();
+    let unit = unit_of(&arena, &structure);
+    let NewSide { worker, units, .. } = &mut side;
+    worker.walk(&unit, units).expect("accepted");
+    let scopes = &worker.scopes;
+    let named = |at: u32| {
+        scopes
+            .names
+            .text(Name(scopes.binders.key[at as usize] >> 3))
+    };
+    let module = (scopes.frozen.binders..scopes.binders.len())
+        .find(|&at| named(at) == "M")
+        .expect("bound");
+    let table = scopes.tables[scopes.binders.payload[module as usize] as usize];
+    let members = &scopes.members[table.first as usize..][..table.len as usize];
+    let kind = |at: u32| scopes.binders.kind[at as usize];
+    let runtime = members.iter().map(|member| member.target);
+    let mut runtime: Vec<u32> = runtime
+        .filter(|&at| matches!(kind(at), BinderKind::Let | BinderKind::Module))
+        .collect();
+    runtime.sort_unstable();
+    let names: Vec<&str> = runtime.into_iter().map(named).collect();
+    assert_eq!(names, ["a", "b", "y", "z", "w", "p", "q", "N", "last"]);
 }
 
 /// Twice as many items are twice the steps, in the same order, in reverse, and when

@@ -450,6 +450,43 @@ impl ForeignTypes {
         Ok(ty)
     }
 
+    /// The types of `roots`, rows of `SignaturePools::roots` of ONE template of
+    /// `origin`'s unit, pushed on `types` as generic nodes of this unit's graph: what
+    /// they share, a parameter above all, is one node. The types they name are
+    /// entered. `Err` as [`ForeignTypes::enter`], and the cost of
+    /// [`ForeignTypes::value`] and 1 step a root. (R6f)
+    #[allow(clippy::too_many_arguments)]
+    pub fn roots(
+        &mut self,
+        c: &mut Checker,
+        declared: &mut DeclaredParams,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        origin: Origin,
+        roots: &[u32],
+        types: &mut Vec<Ty>,
+    ) -> Result<(), Declined> {
+        let Some(&first) = roots.first() else {
+            return Ok(());
+        };
+        let first_type = self.rows.len();
+        let first_row = c.types.rows.len();
+        let segment = &*scopes.units[origin.unit as usize].segment;
+        let of = segment.signature.roots[first as usize].template;
+        let template = segment.templates[of as usize];
+        self.begin();
+        for &root in roots {
+            #[cfg(test)]
+            super::steps::tick();
+            let root = segment.signature.roots[root as usize];
+            debug_assert_eq!(root.template, of, "a declaration has one template");
+            let ty = self.reference(c, template, root.ty);
+            types.push(ty);
+        }
+        self.drain(c, scopes, source, origin, template)?;
+        self.close(c, declared, scopes, source, first_type, first_row)
+    }
+
     /// Amortized O(1), once a predefined type and worker: `name` is the
     /// predefined type `type_index`.
     pub fn set_predefined(&mut self, name: Name, type_index: u32) {

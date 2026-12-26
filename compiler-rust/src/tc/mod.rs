@@ -197,6 +197,8 @@ pub(crate) mod foreign;
 // of a unit asks for it.
 #[allow(dead_code)]
 pub(crate) mod include;
+#[allow(dead_code)]
+pub(crate) mod same_declaration;
 // R5b: expressions, patterns, structures (CHECKER_REWRITE.md 10.22). The
 // allowance is for what a later slice reads first; the slice that owns a file
 // takes it off.

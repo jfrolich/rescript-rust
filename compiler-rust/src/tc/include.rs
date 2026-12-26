@@ -1,7 +1,8 @@
 //! The inclusion of one signature in another (`Includemod`, `Includecore`;
 //! CHECKER_REWRITE.md 10.27): whether a structure has what a published
 //! signature asks for, and where each runtime item of that signature is found
-//! in it. Built so far: values. An item of any other kind declines.
+//! in it. Built so far: values and types (`same_declaration`). An item of any other
+//! kind declines.
 //!
 //! The types of the wanted signature stand for those of the structure: before
 //! anything is compared, the entry of each in `ForeignTypes::slots` gets the type
@@ -12,6 +13,7 @@
 use super::foreign::Origin;
 use super::graph::{NONE, Ty};
 use super::module::Structure;
+use super::same_declaration::Declarations;
 use super::scope::{Binder, BinderKind, DEPRECATED, HIDDEN, Key, Namespace};
 use super::segment::SignatureKind;
 use super::walk::Walker;
@@ -59,6 +61,8 @@ pub enum Mismatch {
     Missing { count: u32, first: u32 },
     /// `Value_descriptions`: the binder and the row of `ordered_items`.
     Value { have: Binder, item: u32 },
+    /// `Type_declarations`: the same; `Includes::declarations` has the differences.
+    Type { have: Binder, item: u32 },
 }
 
 /// What the inclusions of a unit found, and their scratch.
@@ -76,6 +80,8 @@ pub struct Includes {
     /// By binder, from the structure's first on: its place among the runtime
     /// items, or [`NONE`].
     positions: Vec<u32>,
+    /// The comparison of the last two declarations.
+    pub declarations: Declarations,
 }
 
 impl Includes {
@@ -87,12 +93,14 @@ impl Includes {
             mismatch,
             pairs,
             positions,
+            declarations,
         } = self;
         rows.clear();
         *identity = false;
         *mismatch = None;
         pairs.clear();
         positions.clear();
+        declarations.reset();
     }
 
     /// Whether `have`, the structure whose scope is the current one, is included in
@@ -105,7 +113,7 @@ impl Includes {
     /// structure the type that is wanted.
     ///
     /// Cost: 1 step a binding of the structure, 2 an item of the signature and
-    /// one name interned; for a value `ForeignTypes::value` and
+    /// one name interned; for a type `Declarations::include`, for a value `ForeignTypes::value` and
     /// `Checker::moregeneral`.
     pub fn include(
         &mut self,
@@ -188,6 +196,10 @@ impl Includes {
                 }
             };
             let name = segment.text(pools.identifiers[row.ident as usize].name);
+            // The `t#row` of a private row (compiler/ml/includemod.ml:343-350).
+            if namespace == Namespace::Type && name.ends_with("#row") {
+                return Err(Stop::Declined(Declined::PrivateRow));
+            }
             let name = walker.annot.scopes.names.intern(name);
             let key = Key::new(name, namespace);
             let Some(binder) = walker.annot.scopes.declared_in(have, key) else {
@@ -229,9 +241,25 @@ impl Includes {
             .clone();
         let row = segment.signature.ordered_items[item as usize];
         let at = binder.0 as usize;
+        let origin = Origin {
+            unit: want.unit,
+            spelling: NONE,
+        };
         if row.kind == SignatureKind::Type {
             walker.annot.scopes.mark_type(binder);
-            return Err(Stop::Declined(Declined::Interface));
+            // Warning 3 of an inclusion has no row yet.
+            if walker.annot.scopes.binders.used[at] & DEPRECATED != 0 {
+                return Err(Stop::Declined(Declined::Interface));
+            }
+            let own = walker.annot.scopes.binders.payload[at];
+            let same = self
+                .declarations
+                .include(walker, own, origin, row.declaration)?;
+            if !same {
+                self.mismatch = Some(Mismatch::Type { have: binder, item });
+                return Err(Stop::Error);
+            }
+            return Ok(());
         }
         walker.annot.scopes.mark_used(binder);
         // Warning 3 of an inclusion has no row yet, and the primitives of two
@@ -243,10 +271,6 @@ impl Includes {
         {
             return Err(Stop::Declined(Declined::Interface));
         }
-        let origin = Origin {
-            unit: want.unit,
-            spelling: NONE,
-        };
         let annot = &mut walker.annot;
         let wanted = annot
             .st
