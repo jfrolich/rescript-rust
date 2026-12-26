@@ -13,6 +13,9 @@ mod exit;
 mod export;
 mod globals;
 pub mod js;
+pub(crate) mod js_oxc;
+pub(crate) mod js_oxc_file;
+mod js_oxc_stmt;
 pub mod js_stmt;
 pub(crate) mod names;
 pub(crate) mod seal;
@@ -404,13 +407,17 @@ pub(crate) struct DecisionStats {
     pub decision_legacy_inline: usize,
 }
 
-pub(crate) struct Lowered {
+pub(crate) struct Lowered<B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
+    /// The implementation, and the root block: what the builder prints. Rows are
+    /// read from `program`.
+    pub js: B,
+    pub root: B::S,
     pub program: super::bridge_j::Imported,
     /// Read by the rule tests against the legacy output's flag.
     #[cfg(test)]
     pub finished: Finished,
-    /// The exported identifiers, in export order (`export.rs`).
-    pub exports: Vec<Ident>,
+    /// The exported variables, in export order (`export.rs`).
+    pub exports: Vec<VarId>,
     /// The modules of the program, in the order they are imported in
     /// (`State::modules`).
     pub modules: Vec<crate::bir::ImportId>,
@@ -428,6 +435,14 @@ pub(crate) struct Lowered {
     /// The unit before its lists were sealed and spliced
     /// (`Options::keep_unsealed`).
     pub unsealed: Option<Result<crate::js_ir::arena::JsDepsProgram, Unsupported>>,
+}
+
+impl<B: js_stmt::JsStmt> Lowered<B> {
+    /// The identifiers of `exports`, for check mode. Cost: one read per export
+    /// and the list.
+    pub(crate) fn exported_idents(&self) -> Vec<Ident> {
+        self.exports.iter().map(|var| self.program.idents[var.index()]).collect()
+    }
 }
 
 /// N1: C:663 compile_deps_program_in_arena; one fresh J arena for this migration cut.
@@ -487,6 +502,12 @@ impl Default for Options<'_> {
 /// [`lower`] with every option. Cost: that of `unit::lower`.
 pub(crate) fn lower_with(input: super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
     unit::lower(input, options)
+}
+
+/// [`lower_with`] on the implementation `js`.
+/// Cost: that of `unit::lower`.
+pub(crate) fn lower_on<B: js_stmt::JsStmt>(js: B, input: super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered<B>, Unsupported> {
+    unit::lower_on(js, input, options)
 }
 
 /// One immutable summary acquisition per imported module; indexed by ImportId.
@@ -841,6 +862,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         }
     }
 }
+#[cfg(test)]
 impl<'a> State<'a> {
     /// [`State::with`] on J rows. Cost: that of `with`.
     fn new(input: super::bridge::Imported) -> Self {
@@ -929,15 +951,15 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// N1: C:663 compile_deps_program_in_arena, the unit: what its
     /// last value does, then its exports (`export.rs`). Cost: that of
     /// `end_value`, `export` and `finish`.
-    fn complete_unit(mut self, probed: Probed<B>) -> Lowered {
+    fn complete_unit(mut self, probed: Probed<B>) -> Lowered<B> {
         let out = self.realize(Cx::value(), probed);
         self.end_value(out.value);
         let start = Span { start: out.stmts.start, len: 0 };
         let run = self.statements.since(start);
-        let exports = self.export(run, out.finished);
+        self.export(run, out.finished);
         let run = self.statements.since(start);
         let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
-        self.finish(list, out.finished, exports)
+        self.finish(list, out.finished)
     }
 
     /// Report `error` at `loc`. OCaml stops at the first error, so a later one
@@ -951,14 +973,14 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// carried by a plain sentinel SExp after the statements.
     /// Nothing is exported, so the shake keeps what it would remove.
     #[cfg(test)]
-    fn complete(mut self, cx: Cx, probed: Probed<B>) -> Lowered {
+    fn complete(mut self, cx: Cx, probed: Probed<B>) -> Lowered<B> {
         self.names.shake.keep = true;
         self.complete_shaken(cx, probed)
     }
 
     /// As `complete`, of what the shake leaves.
     #[cfg(test)]
-    fn complete_shaken(mut self, cx: Cx, probed: Probed<B>) -> Lowered {
+    fn complete_shaken(mut self, cx: Cx, probed: Probed<B>) -> Lowered<B> {
         let out = self.realize(cx, probed);
         let value = out.value.unwrap_or_else(|| {
             let mut undefined = self.js.undefined(&mut self.arena, false);
@@ -972,13 +994,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             len: 0,
         });
         let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
-        self.finish(list, out.finished, Vec::new())
+        self.finish(list, out.finished)
     }
 
     /// The root block over the top-level list in flight, which is consumed.
     /// One step per statement of the list and one write per catch of the
     /// unit.
-    fn finish(mut self, list: B::L, _finished: Finished, exports: Vec<Ident>) -> Lowered {
+    fn finish(mut self, list: B::L, _finished: Finished) -> Lowered<B> {
         // The rest of the unit's finish reads the root by its id: the bulk
         // finish and the importer take a row until T6s, the replay of the
         // names until T6r.
@@ -1013,6 +1035,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             }
             let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
             project::project(&mut self.js, &mut self.arena, plan, fresh);
+            self.js.write_reads(&mut self.arena);
         }
         // The external shadow is decided for the program with what the shake
         // removes; everything after it is computed from what is left
@@ -1046,10 +1069,12 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         let (close_steps, globals_qualified, global_steps) = self.arena.js_scope.as_ref()
             .map_or((0, 0, 0), |scope| (scope.close_steps, scope.globals.qualified, scope.globals.steps));
         Lowered {
+            js: self.js,
+            root: block,
             program: super::bridge_j::Imported::from_lowering(self.arena, root, self.idents),
             #[cfg(test)]
             finished: _finished,
-            exports,
+            exports: self.exported,
             modules,
             asked_modules,
             error: self.error,
