@@ -902,6 +902,50 @@ fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
     }
 }
 
+const PATTERN_CLASH: ErrorKind = ErrorKind::PatternTypeClash;
+
+/// A `let` whose pattern has a polymorphic type: only a variable or `_` has one, also
+/// when the type does not contain its variable (`Tpoly (t, [])`,
+/// compiler/ml/typetexp.ml:569, which `unify3` takes with another alone,
+/// compiler/ml/ctype.ml:2413).
+const POLYMORPHIC_LETS: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    ("let x: 'a. int = 1\nlet y: int = x", None),
+    (
+        "let x: 'a. 'a => 'a = y => y\nlet z = (x(1), x(\"\"))",
+        None,
+    ),
+    ("let _: 'a. int = 1", None),
+    (
+        "let (x, _): 'a. (int, int) = (1, 2)",
+        Some((PATTERN_CLASH, "1:5-10")),
+    ),
+    (
+        "let (f, _): 'a. ('a => 'a, int) = (x => x, 1)",
+        Some((PATTERN_CLASH, "1:5-10")),
+    ),
+    ("let 1: 'a. int = 1", Some((PATTERN_CLASH, "1:5"))),
+    ("let (1 | _): 'a. int = 1", Some((PATTERN_CLASH, "1:6"))),
+    ("let #a: 'a. [#a] = #a", Some((PATTERN_CLASH, "1:5-6"))),
+    (
+        "type r = {x: int}\nlet f = (r: r) => {let {x}: 'a. r = r\nx}",
+        Some((PATTERN_CLASH, "2:24-26")),
+    ),
+    (
+        "type r = {x: int}\nlet r = {x: 1}\nlet {x}: 'a. r = r",
+        Some((PATTERN_CLASH, "3:5-7")),
+    ),
+    // The name has the polymorphic type itself: it is on the other side.
+    (
+        "let x as y: 'a. int = 1\nlet z: int = x",
+        Some((ErrorKind::ExprTypeClash, "2:14")),
+    ),
+];
+
+#[test]
+fn a_polymorphic_let_has_ocamls_verdict_and_todays_types() {
+    as_ocaml(POLYMORPHIC_LETS);
+}
+
 #[test]
 fn expressions_have_ocamls_verdict_and_todays_types() {
     as_ocaml(EXPRESSIONS);

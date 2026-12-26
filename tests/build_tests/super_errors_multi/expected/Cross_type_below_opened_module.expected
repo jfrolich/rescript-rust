@@ -1,0 +1,10 @@
+We've found a bug for you!
+  /.../fixtures/Cross_type_below_opened_module/User.res:3:17-42
+
+  1 │ // The type is named as without the open: no second name beside it.
+  2 │ open Library
+  3 │ let x: string = Copy.Inner.Shape.Circle(1)
+  4 │ 
+
+  This has type: Library.Copy.Inner.Shape.t
+  But it's expected to have type: string
