@@ -618,10 +618,10 @@ fn rewrite_bounded_vars(a: &mut LamArena, s: &mut Subst, lam: Lam, id_gen: &IdGe
             let id = rebind(a, a.ident(id), s, id_gen);
             let from = rw(a, s, from);
             let to = rw(a, s, to);
+            // OCaml rewrites the rewritten start once more
+            // (lam_bounded_vars.ml:108). An argument in it can have the name of
+            // a variable of the function, which comes from another module.
             let body = rw(a, s, body);
-            // lam_bounded_vars.ml: `Lambda.for_ ident (aux l1) l2 dir l3`
-            // rewrites the already rewritten start expression once more.
-            let from = rw(a, s, from);
             a.for_(id, from, to, dir, body)
         }
         Node::ForOf { id, iter, body } => {
@@ -765,6 +765,26 @@ mod regression_tests {
             targets.push((a.ident(id), a.ident(read)));
         });
         assert_eq!(targets, [(fresh, fresh), (outer, fresh)]);
+    }
+
+    /// `for i = n to n`, with `p` for `n`, where `p` is also a name in the
+    /// function: the start is `p` like the end, not what `p` stands for.
+    #[test]
+    fn the_start_of_a_copied_loop_is_rewritten_once() {
+        let mut a = LamArena::new();
+        let names = ids(1, 4);
+        let [i, n, p, q] = names[..] else { unreachable!() };
+        let (vn, vp, vq) = (a.var(n), a.var(p), a.var(q));
+        let looped = a.for_(i, vn, vn, crate::lambda::DirectionFlag::Upto, vn);
+        let mut s: Subst = [(n, vp), (p, vq)].into_iter().collect();
+        let id_gen = IdGenerator::new();
+        id_gen.set_current_stamp(20);
+        let copy = rewrite_bounded_vars(&mut a, &mut s, looped, &id_gen);
+        let Node::For { kids, .. } = a.node(copy) else {
+            panic!("a loop")
+        };
+        let (from, to, body) = a.for_parts(kids);
+        assert_eq!([from, to, body].map(|x| a.as_var(x)), [Some(p); 3]);
     }
 
     #[test]

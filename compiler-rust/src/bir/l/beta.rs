@@ -775,10 +775,6 @@ enum CopyWork {
     Enter(NodeId),
     Rebind(NodeId),
     Build(NodeId, u32),
-    /// `Lambda.for_ ident (aux l1) l2 dir l3`: the start expression is
-    /// rewritten a second time (lam_beta_reduce.rs:616-618).
-    Again,
-    Release(NodeId),
 }
 fn copy(
     e: &mut Engine<'_>,
@@ -809,13 +805,6 @@ fn copy(
         while let Some(task) = work.pop() {
             match task {
                 CopyWork::Rebind(n) => rebind(e, scratch, n),
-                CopyWork::Release(n) => e.release(n),
-                CopyWork::Again => {
-                    let at = values.len() - 3;
-                    let start = values.remove(at);
-                    work.push(CopyWork::Release(start));
-                    work.push(CopyWork::Enter(start));
-                }
                 CopyWork::Enter(n) => {
                     let count = e.bir().view(n).child_count();
                     match e.bir().view(n) {
@@ -871,7 +860,6 @@ fn copy(
                         View::For { .. } => {
                             rebind(e, scratch, n);
                             work.push(CopyWork::Build(n, 3));
-                            work.push(CopyWork::Again);
                             work.extend(
                                 (0..count)
                                     .rev()
@@ -1066,12 +1054,10 @@ fn copy(
                             aux,
                             weight,
                         ),
-                        // After `Again` the values are the end, the body, then
-                        // the start expression rewritten twice.
                         View::For { var, .. } => e.node(
                             View::For {
                                 var: renamed(scratch, var),
-                                parts: &[c[2], c[0], c[1]],
+                                parts: c,
                             },
                             aux,
                             weight,
@@ -1585,9 +1571,8 @@ mod tests {
 
     /// Fresh identifiers and their order: every binder of the copied body
     /// (function, `let`, `let rec`, handler, exception, the three loops) is
-    /// renamed in the order `Lam_bounded_vars.rewrite` does it, a `for`
-    /// loop's start expression twice; the parameter bound to an argument
-    /// with side effects comes first. The comparison checks each stamp.
+    /// renamed in the order `rewrite_bounded_vars` does it; the parameter
+    /// bound to an argument with side effects comes first. The comparison checks each stamp.
     #[test]
     fn a_copied_body_renames_every_binder_in_the_legacy_order() {
         let mut a = LamArena::new();
@@ -1596,8 +1581,8 @@ mod tests {
         let function = fun(&mut a, &[x], body);
         let argument = call(&mut a, "argument", 20);
         let applied = app(&mut a, function, &[argument]);
-        // x, h, exn, i, t (twice), r, p, item.
-        assert_eq!(compare(a, applied, false), 9);
+        // x, h, exn, i, t, r, p, item.
+        assert_eq!(compare(a, applied, false), 8);
     }
 
     /// The copy of `fun x -> let s = x; (s = x; outer = s)` assigns its own

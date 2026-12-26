@@ -9903,6 +9903,13 @@ but for the three cases at the end of 8
     right in 432, wrong in 93, and OCaml stops on 75; here all 600 are right.
     No file of the runtime, Belt or `tests/tests` changes.
 
+21. *The start of an inlined `for`.* OCaml gives the start expression of a loop
+    in an inlined function its new names twice (`Lambda.for_ ident (aux l1) ..`,
+    `lam_bounded_vars.ml:108`). The second time it finds the arguments, and one
+    of them can have the number of a variable of the function, which comes from
+    another module. `B.f(q, p)` for `(n, k) => {k(n); for i in n to n + 1 {k(i)}}`
+    then starts at `p`. Here it is done once, in both backends.
+
 #### T6d: statements, functions, JSX and the program
 
 Status: built, and called by `emit/build.rs` (T6f):
