@@ -27,6 +27,7 @@ use crate::driver::{
     typecheck_interface_source_in_process,
 };
 use crate::js_ir::ModuleFormat;
+use crate::js_ir::source_map::SourceMapMode;
 use crate::parser::ast::{ExpressionDesc, StructureItemDesc};
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
@@ -419,10 +420,10 @@ fn a_let_with_a_type_of_its_own_has_no_form() {
 fn a_mark_the_tree_does_not_know_has_no_form() {
     use super::pattern::{EXTENSION, FROM_SPREAD, IMPLICIT_OPTION, Pat, PatKind, REST};
     use super::pattern::{TAGGED, TYPE_SPREAD};
-    let marked = |flags| {
+    let of = |kind, flags| {
         let ty = super::graph::Ty(0);
         pattern(Pat {
-            kind: PatKind::Any,
+            kind,
             flags,
             len: 0,
             a: 0,
@@ -431,7 +432,10 @@ fn a_mark_the_tree_does_not_know_has_no_form() {
         })
         .err()
     };
-    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | REST | EXTENSION;
+    let marked = |flags| of(PatKind::Any, flags);
+    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | EXTENSION;
+    // A `...rest` has a tree at a record only.
+    assert_eq!(of(PatKind::Record, REST), None);
     assert_eq!((marked(0), marked(IMPLICIT_OPTION)), (None, None));
     for bit in (0..8).map(|at| 1u8 << at) {
         assert_eq!(marked(bit).is_some(), bit != IMPLICIT_OPTION, "{bit}");
@@ -575,6 +579,92 @@ fn an_expression_compiles_as_todays() {
     }
 }
 
+/// The values a unit exports, in order, for each form of a pattern that binds several
+/// names. The order is OCaml's (`bound_idents`, compiler/ml/typedtree.ml:494-513), which
+/// was asked for each: it is the order of `export {..}`. Only the rest of a record is
+/// not where it is typed.
+#[test]
+fn the_names_of_a_let_are_exported_in_ocamls_order() {
+    const TYPES: &str = "type ta = {a: int, b: int, c: int, d: array<int>}
+type t = {b: int, c: int, d: array<int>}
+type n = {c: int, d: array<int>}
+type o = {x: t, y: int, z: t}
+type u = {y: int, z: t}
+type v = K(int, int)
+type vr = R(t, int)
+type ww = {o: o, k: int}
+type wk = {k: int}
+type s<'a> = One('a)
+";
+    let library = Library::new(&[]);
+    let mut wrong = Vec::new();
+    for (pattern, value, order) in [
+        ("{d, c, b}: t", "%T", "b c d"),
+        ("{b, c, d: _} as w: t", "%T", "b c w"),
+        ("(p, q) as w", "(1, 2)", "p q w"),
+        ("((p as p1, q) as w) as w1", "(1, 2)", "p p1 q w w1"),
+        ("K(p, q) as w", "K(1, 2)", "p q w"),
+        ("{b, ...n as r}: t", "%T", "r b"),
+        (
+            "{b, a, ...n as r}: ta",
+            "{a: 0, b: 1, c: 2, d: [3]}",
+            "r a b",
+        ),
+        ("{b, ...n as r} as w: t", "%T", "r b w"),
+        ("({b: (b: int), ...n as r}: t) as w", "%T", "r b w"),
+        ("R({b, ...n as r}, q) as w", "R(%T, 1)", "r b q w"),
+        ("One({b, ...n as r}) as w", "One(%T)", "r b w"),
+        ("{x: {b, ...n as r}, ...u as s}: o", "%O", "s r b"),
+        (
+            "{o: {x: {b, ...n as r}, ...u as s} as w, ...wk as m}: ww",
+            "{o: %O, k: 1}",
+            "m s r b w",
+        ),
+        (
+            "{x: {b, ...n as r}, y, z: {b: b2, ...n as r2}}: o",
+            "%O",
+            "r b y r2 b2",
+        ),
+        (
+            "(p, {b, ...n as r}, {c, d: e, b: f} as w)",
+            "(1, %T, %T)",
+            "p r b f c e w",
+        ),
+        (
+            "((p, {b, ...n as r}) | (p, {b, ...n as r})) as w",
+            "(1, %T)",
+            "p r b w",
+        ),
+        ("{b, ...n as r}: t = %T and (p, q)", "(1, 2)", "r b p q"),
+    ] {
+        let text = format!("let {pattern} = {value}")
+            .replace("%O", "{x: %T, y: 4, z: %T}")
+            .replace("%T", "{b: 1, c: 2, d: [3]}");
+        let text = format!("{TYPES}{text}");
+        let old = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, old, false, &text, None) {
+            Ok(Road::New) => {}
+            Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
+            Err(difference) => wrong.push(difference),
+        }
+        let new = options(CheckerChoice::New, &[], "-a");
+        let unit = outcome(&library.registry, &new, false, &text);
+        let signature = unit.expect("compiles").0.signature;
+        let mut names = Vec::new();
+        let items = signature.split("== exports\n").next();
+        for line in items.expect("the items").lines() {
+            if let Some(value) = line.strip_prefix("value ") {
+                let end = value.find(|c: char| !c.is_ascii_alphanumeric());
+                names.push(&value[..end.expect("a type follows")]);
+            }
+        }
+        if names.join(" ") != order {
+            wrong.push(format!("{text}\n--- {names:?}, OCaml {order}"));
+        }
+    }
+    none_differs(&wrong);
+}
+
 /// Parameters with defaults, whose variable `<l>Opt` nobody wrote: where its number stands
 /// among those of the others, and its name beside others of the same text.
 const DEFAULTS: &[&str] = &[
@@ -606,6 +696,10 @@ fn a_parameter_with_a_default_compiles_as_todays() {
 /// Inline records, of this unit and of another, and spreads of records and variants
 /// (CHECKER_REWRITE 10.25, decisions 192 to 196).
 const MEMBERS: &[&str] = &[
+    "type r = {y: int}\ntype t = A({x: int, y: int}) | B\nlet f = v => switch v { | A({x: _, ...r as rest}) => rest.y | B => 0 }",
+    "type r = {y: int}\n@tag(\"k\") type t = A({x: int, y: int}) | B\nlet f = v => switch v { | A({x: _, ...r as rest}) => rest | B => {y: 0} }",
+    "type r = {y: int}\n@unboxed type t = A({x: int, y: int}) | S(string)\nlet f = v => switch v { | A({x: _, ...r as rest}) => rest | S(_) => {y: 0} }",
+    "type r = {x: int, y: int}\ntype t = A({x: int, y: int}) | B\nlet f = v => switch v { | A({...r as rest}) => rest | B => {x: 1, y: 0} }",
     "type t = A({mutable a: int, @as(\"k\") b?: string}) | B\nlet x = A({a: 1})\nlet y = A({a: 1, b: \"s\"})\nlet f = x => switch x { | A({a, ?b}) => (a, b) | B => (0, None) }",
     "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => {\n  let () = r.a = 2\n  A({...r, b: \"c\"})\n} | B => B }\nlet g = x => switch x { | A(r) => A(r) | B => B }",
     "@unboxed type t = A({x: int, y: string}) | S(string)\nlet f = x => switch x { | A({x, y}) => (x, y) | S(y) => (0, y) }\nlet v = [A({x: 1, y: \"\"}), S(\"a\")]",
@@ -714,11 +808,7 @@ fn a_written_unit_compiles_as_todays() {
     none_differs(&wrong);
     println!("{old_road:#?}\nwith links followed: {unlinked}");
     assert!((8..=14).contains(&unlinked), "{unlinked}");
-    // A repeated manifest is another slice's (`Declined::Reexport`).
-    assert!(
-        old_road.iter().all(|(_, text)| text.contains("= A")),
-        "{old_road:#?}"
-    );
+    assert!(old_road.is_empty(), "{old_road:#?}");
 }
 
 /// A type that only a constraint of another unit names is published as the component table
@@ -872,6 +962,271 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
     assert_eq!(fingerprints[2], fingerprints[1]);
 }
 
+/// What a build reads of an implementation and its interface.
+#[derive(Debug, PartialEq)]
+struct Pair {
+    interface: Outcome,
+    javascript: String,
+    warnings: String,
+    loaded: Vec<String>,
+    reads: BTreeSet<String>,
+    /// What the implementation says to its importers beside the interface.
+    exports: String,
+    /// The JavaScript of a unit that reads both.
+    reader: String,
+}
+
+/// An interface compiled by `roads[0]`, its implementation by `roads[1]` and a reader of
+/// the two by today's, or the error of the implementation; and whether the
+/// implementation went by the new road.
+fn interfaced(
+    roads: [CheckerChoice; 2],
+    format: ModuleFormat,
+    warnings: &str,
+    [interface, implementation, reader]: [&str; 3],
+) -> (Result<Pair, String>, bool) {
+    let mut library = Library::new(&[("Far", "type f = F(int)\nlet far = F(1)")]);
+    let options = |checker| CompilerOptions {
+        output_module_format: Some(format),
+        // The JavaScript has its map in it, and no location comes from a publication.
+        source_map: SourceMapMode::Inline,
+        keep_locs: false,
+        ..options(checker, &[], warnings)
+    };
+    let on = options(roads[0]);
+    let registry = &library.registry;
+    let (mut first, followed) = outcome(registry, &on, true, interface).expect("an interface");
+    // As in `both`.
+    first.fingerprint = followed.unwrap_or(first.fingerprint);
+    let done = typecheck_interface_source_in_process(interface, "Case.resi", "Case", &on, registry);
+    let unit = done.unwrap().pers_struct.expect("published");
+    let info = InMemoryModuleInfo::new("Case.res".into(), true, Default::default(), false);
+    let info = decl_oracle::in_package(info);
+    library.registry.register_module_arc("Case", unit, info);
+    let registry = &library.registry;
+    let on = options(roads[1]);
+    let _ = (compiled(), read());
+    let done = compile_source_in_process(
+        implementation,
+        "Case.res",
+        "Case",
+        &on,
+        registry,
+        true,
+        None,
+    );
+    let new = compiled();
+    let (loaded, reads) = read();
+    let done = match done {
+        Ok(done) => done,
+        Err(error) => return (Err(error.to_string()), new),
+    };
+    assert!(done.pers_struct.is_none(), "the interface has published");
+    let sorted = |rows: Vec<String>| rows.into_iter().collect::<BTreeSet<_>>();
+    let arities = done.cmj_export_arities.iter();
+    let constants = done.cmj_export_constants.iter();
+    let exports = format!(
+        "{} {:?} {:?}",
+        done.is_pure,
+        sorted(arities.map(|row| format!("{row:?}")).collect()),
+        sorted(constants.map(|row| format!("{row:?}")).collect()),
+    );
+    let on = CompilerOptions {
+        source_filename: Some("Reader.res".into()),
+        ..options(CheckerChoice::Old)
+    };
+    let of_reader =
+        compile_source_in_process(reader, "Reader.res", "Reader", &on, registry, false, None);
+    let pair = Pair {
+        interface: first,
+        javascript: done.js_output,
+        warnings: done.warnings,
+        loaded,
+        reads: reads.iter().map(|read| format!("{read:?}")).collect(),
+        exports,
+        reader: of_reader.expect("the reader compiles").js_output,
+    };
+    (Ok(pair), new)
+}
+
+/// An implementation with an interface: what either checker makes of the two, also when
+/// only one of the files goes by the new road.
+#[test]
+fn an_implementation_and_its_interface_compile_as_todays() {
+    use CheckerChoice::{New, Old};
+    const CELL: &str = "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N | S('a)\n";
+    // The interface, the implementation, a reader, the road of the implementation.
+    let pairs = [
+        ("let x: int", "let x = 1", "let y = Case.x", true),
+        // Hidden values have a place in the implementation, and the interface has its order.
+        (
+            "let c: int => int\nlet a: int",
+            "let a = 1\nlet b = _ => a\nlet c = x => b(x)",
+            "let y = Case.c(Case.a)",
+            true,
+        ),
+        // One a later value of its name hides.
+        (
+            "let x: string",
+            "let x = 1\nlet x = \"a\"",
+            "let y = Case.x",
+            true,
+        ),
+        ("", "let x = 1", "let y = 1", true),
+        (
+            "type t\nlet x: t",
+            "type t = int\nlet x: t = 1",
+            "let y = Case.x",
+            true,
+        ),
+        (
+            "type t = A | B(int)\nlet f: t => int",
+            "type t = A | B(int)\nlet f = x => switch x { | A => 0 | B(n) => n }",
+            "let y = Case.f(B(2))",
+            true,
+        ),
+        // Externals: on both sides, shown as a value, and with a narrower type.
+        (
+            "external f: int => int = \"f\"\nlet x: int",
+            "external f: int => int = \"f\"\nlet x = f(1)",
+            "let y = Case.f(Case.x)",
+            true,
+        ),
+        (
+            "let f: int => int\nlet x: int",
+            "@module(\"m\") external f: int => int = \"g\"\nlet x = 1",
+            "let y = Case.f(Case.x)",
+            true,
+        ),
+        (
+            "let x: int\nlet id: int => int\nlet add: (int, int) => int",
+            "external add: (int, int) => int = \"%addint\"\nlet x = 1\nexternal id: 'a => 'a = \"%identity\"",
+            "let y = Case.add(Case.id(1), Case.x)",
+            true,
+        ),
+        (
+            "type t\nlet v: t => t",
+            "type t = {a: int}\nexternal v: t => t = \"v\"\nlet z = v({a: 1})",
+            "let y = Case.v",
+            true,
+        ),
+        (
+            "let far: Far.f\nlet n: int",
+            "let far = Far.far\nlet n = switch far { | F(n) => n }",
+            "let y = Case.n",
+            true,
+        ),
+        // A weak variable: given a type, and hidden.
+        (
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N | S('a)\nlet r: cell<opt<int>>",
+            &format!("{CELL}let r = {{contents: N}}"),
+            "let y = Case.r.contents",
+            true,
+        ),
+        (
+            "let one: int",
+            &format!("{CELL}let r = {{contents: N}}\nlet one = 1"),
+            "let y = Case.one",
+            true,
+        ),
+        // A name JavaScript does not have.
+        ("let \\\"a-b\": int", "let \\\"a-b\" = 1", "let y = 1", true),
+        ("let x: string", "let x = 1", "let y = 1", false),
+        ("let x: int\nlet y: int", "let x = 1", "let y = 1", false),
+    ];
+    let mut wrong = Vec::new();
+    for (interface, implementation, reader, by_new) in pairs {
+        let texts = [interface, implementation, reader];
+        for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
+            let (old, _) = interfaced([Old, Old], format, "-a", texts);
+            for roads in [[New, New], [Old, New], [New, Old]] {
+                let (pair, new) = interfaced(roads, format, "-a", texts);
+                if new != (by_new && roads[1] == New) {
+                    wrong.push(format!("{texts:?}\n--- {roads:?}: by the new road: {new}"));
+                }
+                if pair != old || pair.is_ok() != by_new {
+                    wrong.push(format!(
+                        "{texts:?}\n--- old\n{old:#?}\n--- {roads:?}\n{pair:#?}"
+                    ));
+                }
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// A warning of the lowering, at the external that the interface shows as a value: the unit
+/// has gone by the new road by then.
+#[test]
+fn a_warning_of_the_lowering_is_told_as_todays() {
+    use CheckerChoice::{New, Old};
+    let texts = [
+        "let one: int\nlet eq: ('a, 'a) => bool",
+        "let one = 1\n\nexternal eq: ('a, 'a) => bool = \"%equal\"",
+        "let y = Case.eq(1, 2)",
+    ];
+    let format = ModuleFormat::EsModule;
+    let (old, _) = interfaced([Old, Old], format, "+102", texts);
+    let (new, by_new) = interfaced([New, New], format, "+102", texts);
+    assert!(by_new);
+    assert_eq!(new, old);
+    let warnings = new.unwrap().warnings;
+    assert!(warnings.contains("Case.res:3:1"), "{warnings}");
+}
+
+/// A unit with private types, and one that reads them.
+#[test]
+fn private_types_compile_as_todays() {
+    let library = Library::new(&[("Far", "type p = private int\ntype v = private A | B(int)")]);
+    let texts = [
+        "type t = private int\nlet f = (x: t) => x",
+        "type t = private A | B(int)\nlet f = (x: t) => switch x { | A => 0 | B(n) => n }",
+        "type t = private {a: int, b?: int}\nlet f = (x: t) => x.a\nlet g = ({a}: t) => a",
+        "type rec t = private A(t) | B\nlet f = x => switch x { | A(A(_)) => 1 | A(B) => 2 | B => 3 }",
+        "type u = private Far.p\ntype w = private Far.v\nlet f = (x: Far.v) => switch x { | A => 0 | B(n) => n }",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+}
+
+/// A unit with types that repeat others with their members, private ones too.
+#[test]
+fn repeated_types_compile_as_todays() {
+    let library = Library::new(&[(
+        "Far",
+        "type v = A | B(int)\ntype r<'a> = {a: 'a, mutable b?: int}\ntype rec g<'a> = N(int): g<int> | M: g<string>",
+    )]);
+    let texts = [
+        "type v = Far.v = A | B(int)\nlet x = B(1)\nlet f = (y: Far.v) => switch y { | A => x | B(_) => A }",
+        "type r<'a> = Far.r<'a> = {a: 'a, mutable b?: int}\nlet f = (x: Far.r<int>) => x.a\nlet y = f({a: 1})",
+        "type v = Far.v = private A | B(int)\nlet f = (x: v) => switch x { | A => 0 | B(n) => n }",
+        "type rec u = K | L(u)\ntype v = u = K | L(u)\nlet f = (x: v): u => L(x)\nlet y = f(K)",
+        "type rec g<'a> = Far.g<'a> = N(int): g<int> | M: g<string>\nlet x = N(1)",
+        "type rec t = u = private A | B(t) and u = A | B(u)\nlet f = x => switch x { | A => 0 | B(_) => 1 }",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+}
+
+/// What the interface hides and nothing uses is told once, by today's checker.
+#[test]
+fn a_value_that_an_interface_hides_is_told_as_todays() {
+    use CheckerChoice::{New, Old};
+    let texts = [
+        "type t\nlet x: int",
+        "type t = A | B\ntype u = int\nlet hidden = 1\nlet x = 1",
+        "let y = Case.x",
+    ];
+    let format = ModuleFormat::EsModule;
+    let (old, _) = interfaced([Old, Old], format, "+32+34+37", texts);
+    let (new, by_new) = interfaced([New, New], format, "+32+34+37", texts);
+    assert!(!by_new);
+    assert_eq!(kept(), Some(Missing::Warning));
+    assert_eq!(new, old);
+    let warnings = new.unwrap().warnings;
+    for text in ["unused value hidden", "unused type u", "constructor A"] {
+        assert_eq!(warnings.matches(text).count(), 1, "{text}: {warnings}");
+    }
+}
+
 /// The context of the tree gets the store of the thread, with what the units before opened
 /// (decision 172): the bridge's own context, which read `Low`, is gone by then.
 #[test]
@@ -924,7 +1279,6 @@ fn a_unit_that_is_not_accepted_takes_the_old_road() {
             Some("Multiple definition of the type name t"),
         ),
         ("module M = {type t = int}", None),
-        ("type t = private int", None),
         (
             "external f: No.t = \"%a\"",
             Some("The module or file No can't be found."),

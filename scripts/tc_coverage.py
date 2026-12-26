@@ -61,7 +61,7 @@ GENERAL = "General"
 REASONS = [
     "Arity",
     "Expression",
-    "RecordRest",
+    "RestOverlap",
     "RepeatedField",
     "SharedNode",
     "Jsx",
@@ -79,8 +79,6 @@ REASONS = [
     "GadtMatch",
     "PrivateRow",
     "ExtensibleType",
-    "Reexport",
-    "PrivateType",
     "ObjectType",
     "PolyVariantType",
     "PolyType",

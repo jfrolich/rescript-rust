@@ -14,6 +14,7 @@ use crate::types::decl_loc::DeclLoc;
 use crate::types::env::Env;
 use crate::types::env_lazy::{constructors_of_type_path, label_descrs};
 use crate::types::path::Path;
+use crate::types::variant_runtime::{Block, ConstructorCase};
 use std::sync::Arc;
 
 /// The members of the types one unit builds, reads or matches, described by the
@@ -92,6 +93,24 @@ impl<'a> Descriptions<'a> {
                 }));
         }
         &self.constructors[(*first + position) as usize]
+    }
+
+    /// The field with the tag of a constructor with an inline record, which a `...rest`
+    /// of it leaves out (`runtime_excluded_labels`, compiler/ml/typecore_record_rest.ml:
+    /// 103-111). `None` for an exception and an untagged one. O(1).
+    pub(crate) fn tag_field(&self, constructor: &ConstructorDescription) -> Option<String> {
+        let declared = inline_declaration(constructor);
+        let TypeKind::TypeRecord(_, RecordRepresentation::RecordInlined { representation, .. }) =
+            &declared.type_kind
+        else {
+            return None;
+        };
+        match representation.representation(self.ctx) {
+            ConstructorCase::Block(Block::Tagged(block)) => {
+                Some(block.tag_name.unwrap_or_else(|| "TAG".to_string()))
+            }
+            ConstructorCase::Block(Block::Untagged { .. }) | ConstructorCase::Constant(_) => None,
+        }
     }
 
     /// The representation of the record type `path`, or of the inline record of

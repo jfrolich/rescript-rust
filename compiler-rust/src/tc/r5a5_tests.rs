@@ -288,8 +288,6 @@ fn what_is_not_built_declines_under_its_name() {
     for (body, reason) in [
         ("A | @foo @ppwarning(\"x\") B(int)", WarningAttribute),
         ("A | B({x: int, @warning(\"-30\") y: int})", WarningAttribute),
-        ("private A | B", PrivateType),
-        ("k = K | L", Reexport),
         ("A | B(int, module(S))", PackageType),
     ] {
         for text in [

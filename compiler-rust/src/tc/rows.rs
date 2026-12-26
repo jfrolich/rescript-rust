@@ -159,14 +159,16 @@ impl NameTexts {
     }
 
     /// The text of name `name` of the worker's `NameTable`, which a tag or a
-    /// field that is made has: copied the first time a worker needs it, one
-    /// load after that. Other names have no text here. (R6b)
-    pub fn add(&mut self, name: u32, text: &str) {
+    /// field that is made has: asked for and copied the first time a worker
+    /// needs it, one load after that. Other names have no text here. (R6b)
+    #[inline]
+    pub fn add<'t>(&mut self, name: u32, text: impl FnOnce() -> &'t str) {
         let at = name as usize;
         if at >= self.spans.len() {
             self.spans.resize(at + 1, Range { start: NONE, len: 0 });
         }
         if self.spans[at].start == NONE {
+            let text = text();
             let start = self.bytes.len() as u32;
             self.spans[at] = Range { start, len: text.len() as u32 };
             self.bytes.extend_from_slice(text.as_bytes());
@@ -6368,6 +6370,16 @@ mod tests {
         assert_eq!(std::mem::size_of::<FieldRepr>(), 16);
         // One per equation in force (CHECKER_REWRITE 8.9, decision 67).
         assert_eq!(std::mem::size_of::<Equation>(), 20);
+    }
+
+    #[test]
+    fn a_text_is_asked_for_once_a_name() {
+        let mut names = NameTexts::default();
+        names.add(3, || "size");
+        names.add(1, || "");
+        names.add(3, || panic!("asked again"));
+        names.add(1, || panic!("asked again"));
+        assert_eq!((names.text(3), names.text(1)), (&b"size"[..], &b""[..]));
     }
 
     /// O(1): push a node.

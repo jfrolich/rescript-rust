@@ -170,15 +170,8 @@ impl Segment {
         }
     }
 
-    /// O(1): the constructors of a variant as they are at run time.
-    pub(crate) fn cases(&self, declaration: u32) -> &[RuntimeConstructorRow] {
-        let layout = self.signature.type_details[declaration as usize].representation;
-        let cases = self.signature.layouts[layout as usize].constructors;
-        &self.signature.runtime_constructors[cases.start as usize..][..cases.len as usize]
-    }
-
-    /// O(1): a row of `literals`.
-    pub(crate) fn literal_tag(&self, row: u32) -> LiteralTag {
+    /// O(1), and the text: what a constructor is at run time, or its tag.
+    pub(crate) fn literal(&self, row: u32) -> LiteralTag {
         match self.signature.literals[row as usize] {
             LiteralRow::String(text) => LiteralTag::String(self.text(text).to_owned()),
             LiteralRow::Int(value) => LiteralTag::Int(value),
@@ -188,6 +181,13 @@ impl Segment {
             LiteralRow::Null => LiteralTag::Null,
             LiteralRow::Undefined => LiteralTag::Undefined,
         }
+    }
+
+    /// O(1): the constructors of a variant as they are at run time.
+    pub(crate) fn cases(&self, declaration: u32) -> &[RuntimeConstructorRow] {
+        let layout = self.signature.type_details[declaration as usize].representation;
+        let cases = self.signature.layouts[layout as usize].constructors;
+        &self.signature.runtime_constructors[cases.start as usize..][..cases.len as usize]
     }
 
     /// The `@unboxed` and the `@tag` of the declaration of a variant. One comparison an

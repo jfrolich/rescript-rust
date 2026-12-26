@@ -352,7 +352,8 @@ pub struct AnnotState {
     /// The variables of the annotations of the patterns being typed, whose
     /// second half waits ([`Annot::force`]). (R5b-1)
     delayed: Vec<UsedVar>,
-    /// Those of the coercions whose source is being typed ([`Annot::set_aside`]).
+    /// Those of the coercions whose source is being typed ([`Annot::set_aside`]) and of
+    /// the annotations whose pattern is ([`Annot::hold`]).
     set_aside: Vec<UsedVar>,
 }
 
@@ -563,7 +564,7 @@ impl Annot<'_> {
     /// Cost: 3 steps for one component, one in each of the three calls, plus
     /// the open layers. For n components n steps for the walk, n - 1 for the
     /// uses of the modules, one search each in a table of m members (log m),
-    /// 1 step an alias, and `ForeignTypes::module_spelling`. For a type of another unit `ForeignTypes::enter`: 1
+    /// 1 step an alias, and `ForeignTypes::module_instance`. For a type of another unit `ForeignTypes::enter`: 1
     /// step when this unit has it. (R5a-1, R5a-2b)
     pub fn find_type(&mut self, lid: &Longident, loc: u32) -> Result<(u32, u32), Stop> {
         let last = Key::new(self.component(lid)?, Namespace::Type);
@@ -605,9 +606,9 @@ impl Annot<'_> {
                     let AnnotState {
                         foreign, modules, ..
                     } = &mut *self.st;
-                    let spelling =
-                        foreign.module_spelling(self.scopes, self.units, modules, found.layer);
-                    if spelling != NONE {
+                    let instance =
+                        foreign.module_instance(self.scopes, self.units, modules, found.layer);
+                    if instance != NONE {
                         return Err(Stop::Declined(Declined::AliasedLocalType));
                     }
                 }
@@ -620,11 +621,11 @@ impl Annot<'_> {
                     modules,
                     ..
                 } = &mut *self.st;
-                let spelling =
-                    foreign.module_spelling(self.scopes, self.units, modules, found.layer);
+                let instance =
+                    foreign.module_instance(self.scopes, self.units, modules, found.layer);
                 let named = Named {
                     target: self.scopes.imported_type(row),
-                    spelling,
+                    instance,
                 };
                 let type_index = foreign
                     .enter(self.c, declared, self.scopes, self.units, named)
@@ -968,6 +969,26 @@ impl Annot<'_> {
         let start = self.st.set_aside.len() as u32;
         self.st.set_aside.append(&mut self.st.delayed);
         start
+    }
+
+    /// How many variables wait. O(1).
+    pub fn waiting(&self) -> usize {
+        self.st.delayed.len()
+    }
+
+    /// Those of a pattern's annotation, which wait from `from` on, are set aside while
+    /// the pattern in it is typed. The answer is for [`Annot::release`]. O(variables of
+    /// the annotation).
+    pub fn hold(&mut self, from: usize) -> u32 {
+        let start = self.st.set_aside.len() as u32;
+        self.st.set_aside.extend(self.st.delayed.drain(from..));
+        start
+    }
+
+    /// They wait again, now the last ones, so the first that [`Annot::force`] takes
+    /// (compiler/ml/typecore.ml:1874). O(variables of the annotation).
+    pub fn release(&mut self, start: u32) {
+        self.st.delayed.extend(self.st.set_aside.drain(start as usize..));
     }
 
     /// [`Annot::force`] of the variables set aside from `start` on, which stay:

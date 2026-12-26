@@ -6,6 +6,7 @@
 use super::super::decl::Decls;
 use super::super::foreign::ForeignTypes;
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
+use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{FIRST_STAMP, Publisher, stamp_of};
 use super::super::rows::Extras;
@@ -57,6 +58,7 @@ pub(crate) struct Held<'a> {
     pub(crate) scopes: &'a Scopes,
     pub(crate) decls: &'a Decls,
     pub(crate) w: &'a WalkState,
+    pub(crate) includes: &'a Includes,
     /// By `CoreTypeIdx`.
     pub(crate) annotations: &'a [CoreTypeRow],
 }
@@ -84,12 +86,14 @@ impl<'a> Types<'a> {
             st,
             publisher,
             w,
+            includes,
         } = worker;
         let decls = &*decls;
         let held = Held {
             scopes,
             decls,
             w,
+            includes,
             annotations: &st.rows,
         };
         let types = Types {
@@ -124,6 +128,13 @@ impl<'a> Types<'a> {
     /// How many type indices there are. O(1).
     pub(crate) fn type_count(&self) -> usize {
         self.paths.len()
+    }
+
+    /// The type index of a type that is a constructor. O(1).
+    pub(crate) fn constructor(&mut self, ty: Ty) -> Option<u32> {
+        let ty = self.g.repr(ty);
+        let node = self.g.nodes[ty.0 as usize];
+        (node.tag() == CONSTR).then_some(node.a)
     }
 
     /// `Decls::place_of`.

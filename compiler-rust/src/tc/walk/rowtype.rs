@@ -501,8 +501,8 @@ impl Annot<'_> {
         #[cfg(test)]
         super::super::steps::tick();
         let Some(known) = self.st.rows_open.written(name) else {
-            let text = self.scopes.names.text(name);
-            self.c.extras.names.add(name.0, text);
+            let names = &self.scopes.names;
+            self.c.extras.names.add(name.0, || names.text(name));
             let rows = &mut self.st.rows_open;
             if let Some(bound) = rows.find(name, rows.top().bound) {
                 rows.parts[bound as usize].kind = PartKind::Met;
@@ -711,7 +711,7 @@ impl Annot<'_> {
     /// with a text for the kernel. One hash of the text.
     pub(in super::super) fn part_name(&mut self, text: &str) -> Name {
         let name = self.scopes.names.intern(text);
-        self.c.extras.names.add(name.0, text);
+        self.c.extras.names.add(name.0, || text);
         name
     }
 

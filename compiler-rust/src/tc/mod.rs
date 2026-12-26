@@ -16,8 +16,9 @@ pub enum Declined {
     /// An expression that stands alone, a default, an annotation in an expression.
     /// (R5b-1)
     Expression,
-    /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
-    RecordRest,
+    /// Warning 112, a field both matched with `?` and in the rest of its record:
+    /// OCaml gives it again in a counterexample. (Decision 345, the second commit)
+    RestOverlap,
     /// The value of a polymorphic field that would be typed again too often
     /// (`walk::record::Repeats`).
     RepeatedField,
@@ -59,8 +60,6 @@ pub enum Declined {
     GadtMatch,
     PrivateRow,
     ExtensibleType,
-    Reexport,
-    PrivateType,
     ObjectType,
     PolyVariantType,
     PolyType,
@@ -152,6 +151,7 @@ pub mod canonical;
 pub mod expand;
 pub mod partial;
 pub mod relate;
+mod rest;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
 pub mod rows;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
@@ -177,6 +177,12 @@ pub(crate) mod decl_runtime;
 pub(crate) mod walk;
 #[allow(dead_code)]
 pub(crate) mod foreign;
+// R6f: inclusion (CHECKER_REWRITE.md 10.27). Called by the tests only until the end
+// of a unit asks for it.
+#[allow(dead_code)]
+pub(crate) mod include;
+#[allow(dead_code)]
+pub(crate) mod same_declaration;
 // R5b: expressions, patterns, structures (CHECKER_REWRITE.md 10.22). The
 // allowance is for what a later slice reads first; the slice that owns a file
 // takes it off.
@@ -191,6 +197,10 @@ pub(crate) mod possible;
 pub(crate) mod exhaust;
 #[allow(dead_code)]
 pub(crate) mod module;
+// R6d: modules made from a signature (CHECKER_REWRITE.md 10.28). Read first by the
+// inclusion of signatures (R6f).
+#[allow(dead_code)]
+pub(crate) mod instance;
 pub mod warnings;
 mod report;
 mod generalize;
@@ -230,6 +240,8 @@ mod small_tests;
 mod member_oracle;
 #[cfg(test)]
 mod member_tests;
+#[cfg(test)]
+mod rest_tests;
 #[cfg(test)]
 mod driver_tests;
 // The bridge from a checked unit to today's lowering. (R5c)
@@ -283,6 +295,8 @@ mod r6e_member_tests;
 mod r6c_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod include_tests;
 #[cfg(test)]
 mod r6e_annotation_tests;
 #[cfg(test)]

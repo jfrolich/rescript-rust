@@ -898,7 +898,7 @@ impl ModuleRegistry {
         &self,
         resolved: &super::item_deps::ResolvedReads,
     ) -> super::item_deps::ResolvedReads {
-        use super::item_deps::{ItemKey, Kind, Segs, UnitRead};
+        use super::item_deps::{ItemKey, Kind, ModuleUse, Segs, UnitRead};
         let source = RegistryUnitSource {
             registry: self,
             lambdas: true,
@@ -916,6 +916,7 @@ impl ModuleRegistry {
                             unit: lambda_unit,
                             segs: Segs::new(),
                             kind: Kind::Module,
+                            module_use: ModuleUse::Taken,
                         });
                     }
                 };
@@ -1942,6 +1943,13 @@ impl PersistentEnv {
     /// cache), without loading it: one probe of the registry.
     pub(crate) fn published_unit(&self, name: &str) -> Option<Arc<PortablePersStruct>> {
         let (name, published) = self.portable_cache_entry(name)?;
+        (!self.view.overrides.hidden_modules.contains(&name)).then_some(published)
+    }
+
+    /// The published form of the interface of the unit being compiled, `name`, which its
+    /// own code cannot name ([`Self::load_own_interface`]), without loading it.
+    pub(crate) fn published_interface(&self, name: &str) -> Option<Arc<PortablePersStruct>> {
+        let (name, published) = self.registry_entry(name)?;
         (!self.view.overrides.hidden_modules.contains(&name)).then_some(published)
     }
 

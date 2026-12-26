@@ -21,7 +21,8 @@ use super::decl_properties::{
 };
 use super::decl_runtime::{Represented, Stated, has_tag_name};
 use super::expand::{
-    ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
+    self, ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF,
+    TypeInfo,
 };
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::members::Members;
@@ -127,6 +128,9 @@ pub const MEMBER_OPTIONAL: u32 = 8;
 /// A constructor with `@deprecated`: a use warns (`check_deprecated`,
 /// compiler/ml/typecore.ml:1559, 4691). (R5b-2)
 pub const MEMBER_WARNS: u32 = 16;
+/// A constructor of the unit whose `@deprecated` is a record without a `reason`: a use
+/// does not warn, an inclusion does. (R6f)
+pub const MEMBER_WARNS_QUIETLY: u32 = 64;
 /// A constructor with `@warn_on_literal_pattern`: warning 52 for a constant as
 /// its argument in a pattern (1580-1584). (R5b-2)
 pub const MEMBER_LITERAL: u32 = 32;
@@ -604,6 +608,16 @@ pub struct DeclError {
     /// The type "in the definition of" which `left` stands
     /// ([`DeclErrorKind::ParametersDiffer`]), else `NONE`.
     pub definition: u32,
+}
+
+/// How the manifest of a declaration of kind `kind` with the flags `flags` is expanded
+/// (`find_type_expansion`, compiler/ml/env.ml:944-957): a private one only where private
+/// types are, but one of a private row and one that a definition repeats always. O(1).
+pub(super) fn expansion_flag(kind: u8, flags: u8) -> u8 {
+    match kind == ABSTRACT && flags & (PRIVATE | FIXED) == PRIVATE {
+        true => expand::PRIVATE,
+        false => ABBREV,
+    }
 }
 
 impl Decls {
@@ -1169,6 +1183,14 @@ impl Decls {
                 &mut annot.scopes.names,
                 declaration.ptype_name.txt,
             );
+            let private = match declaration.ptype_private {
+                PrivateFlag::Public => 0,
+                PrivateFlag::Private if is_fixed(annot.arena, declaration) => PRIVATE | FIXED,
+                PrivateFlag::Private => PRIVATE,
+            };
+            // Abstract until its kind is known, as OCaml's (`enter_type`,
+            // compiler/ml/typedecl.ml:76-103).
+            let expands = expansion_flag(ABSTRACT, private);
             let mut manifest = NONE;
             if recursive {
                 let stub = match declaration.ptype_manifest {
@@ -1186,16 +1208,13 @@ impl Decls {
                 scope: 0,
                 newtype: NONE,
                 arity,
-                flags: LOCAL | if manifest != NONE { ABBREV } else { 0 },
+                flags: LOCAL | if manifest != NONE { expands } else { 0 },
                 reserved: PLAIN_PARAMS,
             });
             let marked = match is_immediate(annot.arena, &declaration.ptype_attributes) {
                 true => MARKED_IMMEDIATE,
                 false => 0,
-            } | match is_fixed(annot.arena, declaration) {
-                true => PRIVATE | FIXED,
-                false => 0,
-            };
+            } | private;
             self.rows.push(DeclRow {
                 kind: ABSTRACT,
                 flags: if recursive { STUB } else { 0 } | marked,
@@ -1928,7 +1947,7 @@ impl Decls {
             flags |= super::foreign::attribute_flag(name);
         }
         if flags & MEMBER_WARNS != 0 && !reads_a_reason(annot.arena, constructor)? {
-            flags &= !MEMBER_WARNS;
+            flags ^= MEMBER_WARNS | MEMBER_WARNS_QUIETLY;
         }
         if constructor.pcd_res.is_some() {
             if !recursive {
@@ -1985,11 +2004,23 @@ impl Decls {
                     if row.flags & MEMBER_RESULT != 0 {
                         self.rows[type_index as usize].flags |= RESULTS;
                     }
+                    let kept = MEMBER_WARNS | MEMBER_WARNS_QUIETLY | MEMBER_LITERAL | MEMBER_RESULT;
+                    let mut flags = row.flags & kept;
+                    if let LabelOrigin::Published(unit, row) = origin {
+                        // A row of a use has only a deprecation that a use tells.
+                        let segment = &annot.scopes.units[unit as usize].segment;
+                        let attributes = segment.signature.constructors[row as usize].attributes;
+                        if flags & MEMBER_WARNS == 0
+                            && super::foreign::is_deprecated(segment, attributes)
+                        {
+                            flags |= MEMBER_WARNS_QUIETLY;
+                        }
+                    }
                     self.members.push(MemberRow {
                         name: row.name,
                         result: Ty(NONE),
                         types: NONE,
-                        flags: row.flags & (MEMBER_WARNS | MEMBER_LITERAL | MEMBER_RESULT),
+                        flags,
                     });
                     tags.push(tag);
                 }
@@ -2094,7 +2125,7 @@ impl Decls {
         if let Some((unit, row)) = self.published_constructor(annot, member) {
             let segment = &*annot.scopes.units[unit as usize].segment;
             let tag = segment.signature.constructors[row as usize].runtime_tag;
-            let tag = (tag != NONE).then(|| segment.literal_tag(tag));
+            let tag = (tag != NONE).then(|| segment.literal(tag));
             return (LabelOrigin::Published(unit, row), tag);
         }
         let (owner, position) = self.place_of(&annot.c.g, member);
@@ -2867,7 +2898,8 @@ impl Decls {
                 let slot = capture_manifest(c, &self.params[params], row.manifest, slot);
                 let info = &mut c.types.rows[type_index as usize];
                 info.manifest = slot;
-                info.flags |= ABBREV;
+                info.flags =
+                    info.flags & !(ABBREV | expand::PRIVATE) | expansion_flag(row.kind, row.flags);
             }
         }
         self.mark_group(c);

@@ -1225,6 +1225,10 @@ pub(crate) fn single_record_binding(
         return None;
     }
     let [binding] = arena.vb_list(bindings) else { return None; };
+    // `pvb_constraint = None` (compiler/frontend/bs_builtin_ppx.ml:373-400).
+    if arena.value_constraint(binding.pvb_pat).is_some() {
+        return None;
+    }
     let pattern = match &arena.get_pat(binding.pvb_pat).ppat_desc {
         PatternDesc::Ppat_alias(inner, _) => &arena.get_pat(*inner).ppat_desc,
         pattern => pattern,

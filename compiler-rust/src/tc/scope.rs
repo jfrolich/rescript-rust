@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 use super::name_table::{Name, NameTable};
 use super::segment::{
-    AttributePayloadRow, EXTENSION_PAYLOAD, ExportItem, ExportKind, Segment, SemanticStringValue,
+    AttributePayloadRow, DeclarationKind, EXTENSION_PAYLOAD, ExportItem, ExportKind, Segment, SemanticStringValue,
 };
 use super::warnings::{UNSET, WarningSets};
 
@@ -377,6 +377,9 @@ pub const OPEN_USED: u32 = 1;
 /// `Open::flags` bit: `open!`; the layer reports no shadowing
 /// (compiler/ml/env.ml:1884, `ovf = Fresh`).
 pub const OPEN_OVERRIDE: u32 = 2;
+/// `Open::flags` bit: the module is of a unit with a type that repeats another
+/// ([`UnitSlot::repeats`]). (R6f)
+pub const OPEN_REPEATS: u32 = 4;
 
 /// One `open`: 20 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,13 +388,13 @@ pub struct Open {
     /// The location of the `open`, where its warnings are reported.
     pub loc: u32,
     /// The spelling of the opened path when it goes through a module alias
-    /// (`foreign::ForeignTypes::module_spelling`), else [`NONE`]: a name
+    /// (`foreign::ForeignTypes::module_instance`), else [`NONE`]: a name
     /// found through the open has the opened path before it. R4 stores it;
     /// the lookup of a type reads it (R5a-2b).
     pub root: u32,
     /// First [`ShadowNote`] of this open, or [`NONE`].
     pub shadowed: u32,
-    /// [`OPEN_USED`], [`OPEN_OVERRIDE`].
+    /// [`OPEN_USED`], [`OPEN_OVERRIDE`], [`OPEN_REPEATS`].
     pub flags: u32,
     /// The opened path, a row of `Scopes::paths`, or [`NONE`]: what a warning
     /// says before a name found through the open.
@@ -513,13 +516,70 @@ pub struct Candidates {
     layer: u32,
 }
 
-/// A dependency this worker has read: 16 bytes. Kept for the worker.
+/// A dependency this worker has read: 24 bytes. Kept for the worker.
 pub struct UnitSlot {
     pub segment: Arc<Segment>,
     pub name: Name,
     /// First of the unit's `Segment::children.len()` slots in
     /// `Scopes::table_index`.
     pub tables: u32,
+    /// First of the unit's `SignaturePools::strings.len()` slots in
+    /// `Scopes::segment_names`.
+    pub strings: u32,
+    /// Whether one of its types repeats the members of another (`type t = M.t = ..`).
+    /// (R6f)
+    pub repeats: bool,
+}
+
+/// The [`Name`] of each string of the segments a worker has read: 4 bytes a
+/// string. A segment's strings and a worker's names have no index in common, so
+/// a string is hashed once, when its name is first asked. Kept for the worker,
+/// and never stale: a segment has its own slots, from [`UnitSlot::strings`], and
+/// a unit compiled again is another segment.
+#[derive(Default)]
+pub struct SegmentNames {
+    by_string: Vec<u32>,
+}
+
+impl SegmentNames {
+    /// The name of string `string` of `unit`'s segment. No step, a compare and
+    /// two loads when it was asked before, else [`SegmentNames::intern`]. The
+    /// compare is for a release build too: the slot after a unit's last is
+    /// another unit's name.
+    #[inline]
+    pub fn name(&mut self, names: &mut NameTable, unit: &UnitSlot, string: u32) -> Name {
+        assert!((string as usize) < unit.segment.signature.strings.len());
+        match self.by_string[(unit.strings + string) as usize] {
+            NONE => self.intern(names, unit, string),
+            name => Name(name),
+        }
+    }
+
+    /// 1 step, once a string and worker: one `NameTable::intern`.
+    #[cold]
+    fn intern(&mut self, names: &mut NameTable, unit: &UnitSlot, string: u32) -> Name {
+        #[cfg(test)]
+        super::steps::tick();
+        let name = names.intern(unit.segment.text(string));
+        self.by_string[(unit.strings + string) as usize] = name.0;
+        name
+    }
+
+    /// Amortized O(strings), a fill, once a segment and worker: empty slots for
+    /// the strings of `segment`; the first of them.
+    fn add(&mut self, segment: &Segment) -> u32 {
+        let first = self.by_string.len();
+        let end = first + segment.signature.strings.len();
+        assert!(end <= NONE as usize, "more than 2^32 strings");
+        self.by_string.resize(end, NONE);
+        first as u32
+    }
+
+    /// How many slots there are.
+    #[cfg(test)]
+    pub fn slots(&self) -> usize {
+        self.by_string.len()
+    }
 }
 
 /// `Scopes::unit_heads` value of a name no unit has (asked once a unit).
@@ -536,6 +596,12 @@ pub trait UnitSource {
     /// The published segment of the unit `name`, or `None` when there is no
     /// such unit. Not on a per-lookup path.
     fn segment(&mut self, name: &str) -> Option<Arc<Segment>>;
+
+    /// The interface of the unit being checked, `name`, which its own code cannot name.
+    /// Once a unit that has one. (R6f)
+    fn interface(&mut self, name: &str) -> Option<Arc<Segment>> {
+        self.segment(name)
+    }
 }
 
 /// The lengths that [`Scopes::freeze`] records and [`Scopes::reset`]
@@ -621,6 +687,8 @@ pub enum WarningKind {
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
     PrivateMutation,
+    /// Warning 112, at the `...rest`. `a`: its run in `Pats::overlaps`.
+    RestOverlap,
     /// Warning 21, raised by the walk at the last expression of a statement that
     /// does not return, or that leaves the loop before more code. (R5b-6)
     NonreturningStatement,
@@ -637,6 +705,10 @@ pub enum WarningKind {
     /// attributes. `a`: its row in `WalkState::external`, `b`: its
     /// number. (R6e)
     External,
+    /// Warning 3 of an inclusion: an item is deprecated and what is asked for does not say
+    /// so. At the file for the interface of the unit, at the declaration for a re-export.
+    /// `a`: the binder of the item, or of what repeats it. (R6f)
+    DeprecatedInclusion,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
     /// formed, 1 for a payload that is no string.
@@ -671,7 +743,8 @@ pub const ARMED_IGNORED: u32 = 1 << 29;
 /// starts with [`Scopes::reset`].
 ///
 /// Kept for the worker: `names`, `units`, `known_units`, `imported_tables`,
-/// `imported_members`, `table_index`, and the frozen prefix of the rest.
+/// `imported_members`, `table_index`, `segment_names`, and the frozen prefix of the
+/// rest.
 /// Per unit: everything else.
 #[derive(Default)]
 pub struct Scopes {
@@ -710,6 +783,11 @@ pub struct Scopes {
     pub paths: Vec<PathStep>,
     /// By binder, ascending. Per unit.
     pub deprecations: Vec<Deprecation>,
+    /// The binders whose `@deprecated` says nothing at a use, being a record without a
+    /// `reason`, but does in an inclusion (`deprecated_of_attrs`,
+    /// compiler/ml/builtin_attributes.ml:60). In order, once
+    /// `Worker::tell_deprecated_lets` has put those of `let`s with them. (R6f)
+    pub quiet_deprecations: Vec<Binder>,
     /// Runs of layers without a key. Per unit.
     pub passed: Vec<Passed>,
     /// By [`Key`]: the newest row of `passed`, or [`NONE`]; a key beyond the
@@ -739,6 +817,7 @@ pub struct Scopes {
     /// table `s` of the unit, or [`NONE`] while this worker has not
     /// imported it.
     pub table_index: Vec<u32>,
+    pub segment_names: SegmentNames,
 
     /// Binders and opens (with [`ARMED_OPEN`]) whose unused warning is
     /// wanted, in the order armed (`Env.add_delayed_check_forced`).
@@ -961,6 +1040,7 @@ impl Scopes {
         self.notes.clear();
         self.paths.clear();
         self.deprecations.clear();
+        self.quiet_deprecations.clear();
         for row in self.passed.drain(..) {
             self.passed_heads[row.key as usize] = NONE;
         }
@@ -1075,11 +1155,15 @@ impl Scopes {
         });
         scope.opens = index;
         self.new_environment();
+        let repeats = table.0 & IMPORTED != 0 && {
+            let unit = self.imported_tables[(table.0 & !IMPORTED) as usize].unit;
+            self.units[unit as usize].repeats
+        };
         self.opens.push(Open {
             loc,
             root,
             shadowed: NONE,
-            flags,
+            flags: flags | if repeats { OPEN_REPEATS } else { 0 },
             path: NONE,
         });
         index
@@ -1406,8 +1490,9 @@ impl Scopes {
 
     // ----- R4d: dependencies as member tables -----
 
-    /// Amortized O(1): register a unit this worker has not seen, with
-    /// `Segment::children.len()` empty slots in `table_index`, and point
+    /// Amortized O(strings), a fill: register a unit this worker has not seen, with
+    /// `Segment::children.len()` empty slots in `table_index` and one a string in
+    /// `segment_names`, and point
     /// `known_units[name]` at it. Returns its index. One `Arc` clone per
     /// worker and unit, never per lookup. Panics at 2^24 units.
     pub fn add_unit(&mut self, name: Name, segment: Arc<Segment>) -> u32 {
@@ -1416,10 +1501,17 @@ impl Scopes {
         let tables = self.table_index.len() as u32;
         let slots = self.table_index.len() + segment.children.len();
         self.table_index.resize(slots, NONE);
+        let strings = self.segment_names.add(&segment);
+        let repeats = segment
+            .type_declarations
+            .iter()
+            .any(|row| row.manifest != NONE && row.kind != DeclarationKind::Abstract);
         self.units.push(UnitSlot {
             segment,
             name,
             tables,
+            strings,
+            repeats,
         });
         self.grow_unit_heads(name);
         self.known_units[name.0 as usize] = unit;
@@ -1448,6 +1540,18 @@ impl Scopes {
         self.missing_units.push(name);
     }
 
+    /// The index of `segment`, which `name` names: the one this worker has, or a new
+    /// one ([`Scopes::add_unit`]). The unit is neither found by its name for that nor
+    /// logged as read. O(1).
+    pub fn known_unit(&mut self, name: Name, segment: Arc<Segment>) -> u32 {
+        self.grow_unit_heads(name);
+        let known = self.known_units[name.0 as usize];
+        match self.units.get(known as usize) {
+            Some(slot) if Arc::ptr_eq(&slot.segment, &segment) => known,
+            _ => self.add_unit(name, segment),
+        }
+    }
+
     /// 2 steps, one load when this unit asked before (the second is the read
     /// it logs); otherwise one call of `source`, and
     /// [`Scopes::add_unit`] when the worker has not read that segment, or
@@ -1458,11 +1562,7 @@ impl Scopes {
         match self.unit_heads[name.0 as usize] {
             NONE => match source.segment(self.names.text(name)) {
                 Some(segment) => {
-                    let known = self.known_units[name.0 as usize];
-                    let unit = match self.units.get(known as usize) {
-                        Some(slot) if Arc::ptr_eq(&slot.segment, &segment) => known,
-                        _ => self.add_unit(name, segment),
-                    };
+                    let unit = self.known_unit(name, segment);
                     self.unit_heads[name.0 as usize] = unit;
                     self.read_unit(unit, super::names::READ);
                     Some(unit)
@@ -1490,7 +1590,7 @@ impl Scopes {
     /// The imported table of export table `signature` of `unit`
     /// (`Segment::children[signature]`). 1 step, one load when this worker
     /// imported it before. The first time: one row per export item, n
-    /// steps, n interns of the items' names (one hash each), a stable sort
+    /// steps, [`SegmentNames::name`] of each item (1 step more), a stable sort
     /// by key (O(n log n) comparisons), and for each item a scan of its
     /// declaration's attributes for `@deprecated` (`MEMBER_DEPRECATED`).
     /// An item's namespace is its `ExportKind`, and an extension constructor
@@ -1511,9 +1611,11 @@ impl Scopes {
             imported_signatures,
             imported_members,
             table_index,
+            segment_names,
             ..
         } = self;
-        let segment = &*units[unit as usize].segment;
+        let slot_of_unit = &units[unit as usize];
+        let segment = &*slot_of_unit.segment;
         let range = segment.children[signature as usize];
         let first = imported_members.len() as u32;
         imported_members.reserve(range.len as usize);
@@ -1521,7 +1623,7 @@ impl Scopes {
             #[cfg(test)]
             super::steps::tick();
             let item = segment.items[index as usize];
-            let name = names.intern(segment.text(item.name));
+            let name = segment_names.name(names, slot_of_unit, item.name);
             // `ExportKind`'s discriminants are `Namespace`'s.
             imported_members.push(Member {
                 key: name.0 << 3 | item.kind as u32,
@@ -1550,6 +1652,18 @@ impl Scopes {
         imported_signatures.push(signature);
         table_index[slot] = id;
         TableId(id | IMPORTED)
+    }
+
+    /// [`SegmentNames::name`] of string `string` of `unit`'s segment, its cost.
+    #[inline]
+    pub fn segment_name(&mut self, unit: u32, string: u32) -> Name {
+        let Scopes {
+            names,
+            units,
+            segment_names,
+            ..
+        } = self;
+        segment_names.name(names, &units[unit as usize], string)
     }
 
     /// O(1), three loads: the segment and export item a row of
@@ -1622,7 +1736,7 @@ mod tests {
         sizes!(
             Namespace => 1, Key => 4, Binder => 4, BinderKind => 1, Scope => 12,
             TableId => 4, Table => 12, Member => 12, Layer => 12, Open => 20, PathStep => 8,
-            ShadowNote => 8, Passed => 16, Resolved => 4, Found => 8, UnitSlot => 16,
+            ShadowNote => 8, Passed => 16, Resolved => 4, Found => 8, UnitSlot => 24,
             Warning => 16, WarningKind => 1, Frozen => 32, GroupUse => 8,
         );
         // What the walk passes down or stores per node.

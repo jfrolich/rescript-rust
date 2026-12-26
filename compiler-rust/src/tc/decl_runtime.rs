@@ -35,8 +35,9 @@ use crate::types::typemod::{
     check_unboxed_type_attributes, parsed_tag_name, process_constructor_tag,
 };
 use crate::types::variant_layout::{
-    Case, Payload, RuntimeAnnotation, RuntimeTypes, annotated_shape, annotation_error,
-    check_annotation_of, is_annotation_attribute, layout_of, shape_of,
+    Case, Payload, RuntimeAnnotation, RuntimeTypes, Undefinedness, annotated_shape,
+    annotation_error, check_annotation_of, is_annotation_attribute, kind_of, layout_of, shape_of,
+    undefinedness,
 };
 use crate::types::variant_runtime::{
     Block, BlockType, ClassName, Configuration, ConstructorCase, Instance, Layout, LiteralTag,
@@ -891,6 +892,34 @@ impl Decls {
             ConstructorCase::Block(Block::Tagged(tagged)) => tagged.tag_name.clone(),
             ConstructorCase::Block(Block::Untagged { .. }) | ConstructorCase::Constant(_) => None,
         }
+    }
+
+    /// `compare_runtime_annotations` (compiler/ml/includecore.ml:535-566): whether `own`,
+    /// a type of the unit over its parameters, has the values that `wanted`, what an
+    /// interface states of it, says. The questions of [`undefinedness`], or [`kind_of`].
+    pub(super) fn has_shape(
+        &mut self,
+        annot: &mut Annot<'_>,
+        own: Ty,
+        wanted: &ValueShape,
+    ) -> Result<bool, Stop> {
+        // As in `check_annotations`.
+        let token = annot.c.g.speculate();
+        let mut types = Types::new(self, annot);
+        let same = match wanted {
+            ValueShape::Unstated => true,
+            ValueShape::NeverUndefined => matches!(
+                undefinedness(&mut types, own),
+                Undefinedness::CannotBeUndefined | Undefinedness::Unseen
+            ),
+            ValueShape::RecognizedAs(shape) => {
+                kind_of(&mut types, own).as_ref() == Some(&shape.block_type)
+            }
+        };
+        let stop = types.stop;
+        annot.c.restore(token);
+        annot.c.cleanup_abbrev();
+        stop.map_or(Ok(same), Err)
     }
 
     /// The error of an annotation, for the reporter. Cold.

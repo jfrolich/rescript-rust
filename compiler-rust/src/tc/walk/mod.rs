@@ -22,6 +22,7 @@ use super::names::PathErrorKind;
 use super::pattern::{Pats, is_var};
 use super::possible::Possible;
 use super::relate::Coercion;
+use super::same_declaration::Declarations;
 use super::scope::{Binder, TableId};
 use super::template::Template;
 use super::unify::GADT_MEMBER;
@@ -325,6 +326,18 @@ pub enum ErrorKind {
     OrPatternTypeClash,
     /// `a`: the member row.
     FieldNotOptional,
+    // `...T as rest` (compiler/ml/typecore_record_rest.ml:4-22); `a`: the first
+    // field's `Name` where one is meant.
+    RestInvalidType,
+    RestWithoutType,
+    RestNotRecord,
+    RestFieldNotOptional,
+    RestFieldMissing,
+    RestExtraField,
+    RestRuntimeName,
+    RestUnboxed,
+    RestArray,
+    RestMutableSource,
     /// `a`: the member row in a pattern, the `Name` in an expression.
     LabelMultiplyDefined,
     /// `a`: the `Name`, as of the next two.
@@ -373,8 +386,14 @@ pub enum ErrorKind {
     /// `#...t` and `...t`.
     NotAVariantType,
     TypeParamsNotSupported,
+    /// `Definition_mismatch` of a type that repeats another with its members, at the
+    /// declaration. `a`: the type; `WalkState::repeated` has the differences.
+    NotRepeated,
     /// A value has the `t#row` of a fixed type in its type. `a`: its binder.
     RowTypeInSignature,
+    /// The unit is not what its interface says (`Includemod.Error`). `a`: the binder
+    /// that differs, or [`NONE`] when items are missing; `Worker::includes` has the rest.
+    NotIncluded,
     /// `Jsx_unboxed_props`, at the element: its props are an unboxed record.
     JsxUnboxedProps,
     /// `Jsx_component_without_make`: the path of the element is a module without
@@ -466,6 +485,8 @@ pub struct WalkState {
     /// (R5b-6)
     pub extensions: Vec<Binder>,
     pub js_names: JsNames,
+    /// The comparison of the last re-export with what it repeats. (R6f)
+    pub repeated: Declarations,
     /// The `t#row` of the fixed types, their binders ascending. (R6b)
     pub fixed_rows: Vec<FixedRow>,
     /// Kept from one use to the next, its content for none.
@@ -570,6 +591,7 @@ impl WalkState {
             item_ends,
             extensions,
             js_names: _,
+            repeated,
             fixed_rows,
             leaving: _,
             unpublished,
@@ -615,6 +637,7 @@ impl WalkState {
         groups.clear();
         item_ends.clear();
         extensions.clear();
+        repeated.reset();
         fixed_rows.clear();
         *unpublished = false;
         *odd_names = false;

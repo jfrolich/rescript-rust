@@ -2,7 +2,6 @@
 //! records and variants, and inline records. Under `both` the driver compares the verdicts of the two checkers and
 //! what they publish, whole; the answers written here are OCaml's.
 
-use super::Declined;
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::r6e_tests::{Says, compiled};
 use super::report_tests::new_reports;
@@ -632,7 +631,7 @@ const INLINE_RECORDS: &[(&str, Ocaml)] = &[
         Accepts,
     ),
     (
-        "type t = A({x: int}) | B({x: string})\nlet f = v => switch v { | A(r) => r.x | B(r) => String.length(r.x) }",
+        "type t = A({x: int}) | B({x: string})\nlet f = v => switch v { | A(r) => r.x | B(r) => switch r.x { | \"a\" => 1 | _ => 0 } }",
         Accepts,
     ),
     (
@@ -772,10 +771,6 @@ fn answers(registry: &ModuleRegistry, programs: &[(&str, Ocaml)]) {
     for (text, ocaml) in programs {
         let says = compiled(registry, &format!("{text}\n"));
         let same = match ocaml {
-            // Until private types are checked (R6f).
-            _ if text.contains("private ") && matches!(says, Says::Declined(_)) => {
-                matches!(says, Says::Declined(Declined::PrivateType))
-            }
             Accepts => matches!(says, Says::Accepted(_)),
             Refuses => matches!(says, Says::Refused(_)),
         };
@@ -1229,4 +1224,103 @@ fn linear(programs: &[(&str, &dyn Fn(usize) -> String)], most: u64) {
         assert!(large <= 11 * small, "{what}: {small} {large}");
         assert!(small <= most * 1_000, "{what}: {small}");
     }
+}
+
+/// Types with inline records or spreads that repeat another, or are private (R6f).
+const REPEATED_OR_PRIVATE: &[(&str, Ocaml)] = &[
+    (
+        "type a = A({x: int}) | B\ntype b = a = A({x: int}) | B\nlet v: a = (A({x: 1}): b)\nlet f = (v: b) => switch v { | A({x}) => x | B => 0 }",
+        Accepts,
+    ),
+    (
+        "type a = A({x: int}) | B\ntype b = a = A({x: string}) | B",
+        Refuses,
+    ),
+    (
+        "type a = A({x: int, y: int})\ntype b = a = A({y: int, x: int})",
+        Refuses,
+    ),
+    (
+        "type a = A({x: int})\ntype b = a = A({mutable x: int})",
+        Refuses,
+    ),
+    (
+        "type a = A({@as(\"k\") x: int})\ntype b = a = A({x: int})",
+        Refuses,
+    ),
+    (
+        "type a = A({x?: int})\ntype b = a = A({x: option<int>})",
+        Refuses,
+    ),
+    (
+        "type a<'t> = A({x: 't, y: array<'t>})\ntype b<'t> = a<'t> = A({x: 't, y: array<'t>})\nlet f = (v: b<int>) => switch v { | A(r) => r.x }\nlet g = (v: a<int>) => switch v { | A(r) => r.x }",
+        Accepts,
+    ),
+    (
+        "type a<'t, 'u> = A({x: 't, y: 'u})\ntype b<'t, 'u> = a<'t, 'u> = A({x: 'u, y: 't})",
+        Refuses,
+    ),
+    ("type a = A(int)\ntype b = a = A({x: int})", Refuses),
+    ("type a = A({x: int})\ntype b = a = A({z: int})", Refuses),
+    (
+        "type a = A({x: int})\ntype b = a = | ...a\nlet v: a = (A({x: 1}): b)",
+        Accepts,
+    ),
+    (
+        "type a = {x: int, y: string}\ntype b = a = {...a}\nlet v: a = ({x: 1, y: \"\"}: b)",
+        Accepts,
+    ),
+    (
+        "type c = {x: int}\ntype a = {x: int, y: string}\ntype b = a = {...c, y: string}",
+        Accepts,
+    ),
+    (
+        "module M = {type t = A({x: int})}\ntype t = M.t = A({x: int})\nlet f = v => switch v { | M.A(r) => A(r) }",
+        Refuses,
+    ),
+    (
+        "module M = {type t = A({x: int})}\ntype t = M.t = A({x: int})\nlet f = (v: M.t) => switch v { | A(r) => r.x }",
+        Accepts,
+    ),
+    (
+        "type a = private A({x: int})\nlet f = (v: a) => switch v { | A(r) => r.x }",
+        Accepts,
+    ),
+    (
+        "type a = private A({mutable x: int})\nlet f = (v: a) => switch v { | A(r) => r.x = 1 }",
+        Accepts,
+    ),
+    (
+        "type a = private {x: int}\ntype b = {...a, y: int}\nlet v: b = {x: 1, y: 2}",
+        Accepts,
+    ),
+    (
+        "type a = private A({x: int}) | B\ntype b = | ...a | C\nlet v: b = A({x: 1})",
+        Accepts,
+    ),
+    (
+        "type a = private A({x: int})\nlet v: a = A({x: 1})",
+        Refuses,
+    ),
+    (
+        "type rec a<_> = A({x: int}): a<int> | B: a<string>\ntype rec b<'t> = a<'t> = A({x: int}): b<int> | B: b<string>",
+        Accepts,
+    ),
+    (
+        "type a = {x: {y: int}}\ntype b = a = {x: {y: int}}",
+        Refuses,
+    ),
+    (
+        "@unboxed type a = private A({x: int})\nlet f = (v: a) => switch v { | A({x}) => x }",
+        Accepts,
+    ),
+    (
+        "type a = private A({x: int})\nlet f = (v: a) => switch v { | A(r) => A({...r, x: 2}) }",
+        Refuses,
+    ),
+];
+
+#[test]
+fn repeated_and_private_inline_records_have_ocamls_answers() {
+    answers(&ModuleRegistry::new(), REPEATED_OR_PRIVATE);
 }

@@ -90,6 +90,13 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
             WarningKind::PrivateMutation => Warning::BsPrivateRecordMutation {
                 field_name: name(Name(row.a)),
             },
+            WarningKind::RestOverlap => {
+                let overlaps = &worker.w.pats.overlaps[row.a as usize..];
+                let names = &overlaps[1..=overlaps[0] as usize];
+                Warning::BsRecordRestOptionalOverlap {
+                    fields: names.iter().map(|&at| name(Name(at))).collect(),
+                }
+            }
             WarningKind::DuplicateMember => {
                 let twice = worker.decls.warnings[row.a as usize];
                 let owner = |index: u32| name(worker.decls.row_of(index).name);
@@ -125,7 +132,10 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
             WarningKind::ConstraintOnGadt => Warning::ConstraintOnGadt,
             WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize])?,
             WarningKind::External => worker.w.external[row.a as usize].warning.clone(),
-            WarningKind::AmbiguousName
+            // The text of an inclusion has two places and comes with the tree of a unit
+            // with an interface.
+            WarningKind::DeprecatedInclusion
+            | WarningKind::AmbiguousName
             | WarningKind::ToplevelExpression
             | WarningKind::IllegalPayload
             | WarningKind::Preprocessor => return Err(Declined::WarningAttribute),
@@ -160,8 +170,9 @@ pub(super) fn read_deprecation(
     let Ok(reason) = payload.deprecated_with_migrate() else {
         return Err(Stop::Declined(Declined::WarningAttribute));
     };
-    if let Some((text, migrates)) = reason {
-        scopes.deprecate(binder, text, migrates);
+    match reason {
+        Some((text, migrates)) => scopes.deprecate(binder, text, migrates),
+        None => scopes.quiet_deprecations.push(binder),
     }
     Ok(())
 }

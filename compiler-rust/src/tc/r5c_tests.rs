@@ -520,7 +520,7 @@ fn a_member_has_the_description_of_its_row() {
     let library = member_oracle::whole_library();
     let mut side = library.worker();
     let mut compared = [0; 2];
-    for seed in 0..1_500 {
+    for seed in 0..2_000 {
         let case = member_oracle::generate(seed);
         let unit = held(
             &mut side,

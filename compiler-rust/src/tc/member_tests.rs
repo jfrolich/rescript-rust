@@ -57,7 +57,7 @@ pub(super) struct Both {
     pub(super) side: NewSide,
 }
 
-fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
+pub(super) fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
     let mut parser = Parser::new("Case.res", text);
     let structure = module::parse_structure(&mut parser);
     (!parser.has_errors()).then(|| (parser.into_arena(), structure))
@@ -76,7 +76,7 @@ pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
 }
 
 /// The warnings the walk itself raises, by number and place.
-fn walk_warnings(arena: &ParseArena, warnings: &[Warning]) -> String {
+pub(super) fn walk_warnings(arena: &ParseArena, warnings: &[Warning]) -> String {
     let rows = warnings.iter().filter_map(|row| {
         let number = match row.kind {
             WarningKind::DeprecatedMember => 3,
@@ -85,6 +85,7 @@ fn walk_warnings(arena: &ParseArena, warnings: &[Warning]) -> String {
             WarningKind::WildcardOfConstant => 28,
             WarningKind::AmbiguousName => 41,
             WarningKind::PrivateMutation => 111,
+            WarningKind::RestOverlap => 112,
             _ => return None,
         };
         Some(match row.loc {
@@ -117,6 +118,16 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::OrPatternVariables => "or-pattern",
         ErrorKind::OrPatternTypeClash => "or-clash",
         ErrorKind::FieldNotOptional => "optional",
+        ErrorKind::RestInvalidType => "rest form",
+        ErrorKind::RestWithoutType => "rest without type",
+        ErrorKind::RestNotRecord => "rest no record",
+        ErrorKind::RestFieldNotOptional => "rest overlap",
+        ErrorKind::RestFieldMissing => "rest missing",
+        ErrorKind::RestRuntimeName => "rest name",
+        ErrorKind::RestExtraField => "rest extra",
+        ErrorKind::RestUnboxed => "rest unboxed",
+        ErrorKind::RestArray => "rest array",
+        ErrorKind::RestMutableSource => "rest mutable",
         ErrorKind::LabelMultiplyDefined => "label twice",
         ErrorKind::DictKeyMultiplyDefined => "key twice",
         ErrorKind::PolymorphicLabel => "polymorphic",
@@ -147,6 +158,8 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::UndefinedMethod
         | ErrorKind::TypeParamsNotSupported
         | ErrorKind::RowTypeInSignature
+        | ErrorKind::NotRepeated
+        | ErrorKind::NotIncluded
         | ErrorKind::JsxUnboxedProps
         | ErrorKind::JsxWithoutMake
         | ErrorKind::BreakOutsideLoop
@@ -168,7 +181,15 @@ fn word(kind: ErrorKind) -> &'static str {
 
 impl Both {
     pub(super) fn new() -> Both {
-        let library = member_oracle::whole_library();
+        Both::of(member_oracle::whole_library())
+    }
+
+    /// The two over these units, in the order to compile them.
+    pub(super) fn over(units: &[(&str, &str)]) -> Both {
+        Both::of(Library::new(units))
+    }
+
+    fn of(library: Library) -> Both {
         let side = library.worker();
         Both { library, side }
     }
@@ -1468,7 +1489,7 @@ let v = y => {g: ((y: 'k), {f: mk((z: 'k) => z.x)}, mk(1))}",
 }
 
 /// [`unit_of`] with every warning on.
-fn every_warning<'a>(arena: &'a ParseArena, structure: &'a [StructureItem]) -> Unit<'a> {
+pub(super) fn every_warning<'a>(arena: &'a ParseArena, structure: &'a [StructureItem]) -> Unit<'a> {
     const EVERY: WarningConfig = WarningConfig::everything();
     Unit {
         warnings: &EVERY,
@@ -2158,14 +2179,19 @@ fn interfaces_of_ocaml_agree() {
 // Cost.
 // ---------------------------------------------------------------------------
 
-fn join(n: usize, element: impl Fn(usize) -> String, between: &str) -> String {
+pub(super) fn join(n: usize, element: impl Fn(usize) -> String, between: &str) -> String {
     (0..n).map(element).collect::<Vec<_>>().join(between)
 }
 
 /// The steps of a unit of `n` elements over the unit `Big` at 1,000 and 10,000,
 /// and that it is accepted: linear, counted, and at most `per_element` an
 /// element. It runs on a stack of 2 MB.
-fn linear(shape: &str, big: fn(usize) -> String, make: fn(usize) -> String, per_element: u64) {
+pub(super) fn linear(
+    shape: &str,
+    big: fn(usize) -> String,
+    make: fn(usize) -> String,
+    per_element: u64,
+) {
     let steps_at = |n: usize| {
         std::thread::Builder::new()
             .stack_size(1 << 30)
@@ -2243,13 +2269,14 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| Big.A{at}(y) => y"), " ")
             )
         },
-        99,
+        // 1 of them its name, the first time a worker asks it.
+        99 + 1,
     );
     linear(
         "n constructors built of another unit's type",
         constructors,
         |n| format!("let f = [{}]", join(n, |at| format!("Big.A{at}(1)"), ", ")),
-        37,
+        37 + 1,
     );
     linear(
         "n fields built, matched and read, the last first",
@@ -2277,7 +2304,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        139,
+        139 + 1,
     );
     linear(
         "n types with one label, each used by its known type",

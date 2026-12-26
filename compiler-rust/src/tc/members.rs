@@ -14,7 +14,7 @@ use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
 use super::pattern::FIELD_OPTIONAL;
 use super::scope::{
-    Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, POSITIVE, Resolved,
+    Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, OPEN_REPEATS, POSITIVE, Resolved,
     ResolvedKind, Scopes, TableId, UNIT_MASK, WarningKind,
 };
 use super::segment::{ConstructorArgumentsRow, DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD, Segment};
@@ -189,6 +189,9 @@ pub struct Members {
     /// What rows of `WarningKind::AmbiguousName` say: a count and the names, a
     /// count and the type indices, and 1 when it is one warning for a record.
     pub ambiguous: Vec<u32>,
+    /// By type index: that a type of the unit repeats this one, the end of its chain
+    /// ([`TypeTable::end_of`]). Empty while none does. (R6f)
+    repeated: Vec<bool>,
 }
 
 impl Members {
@@ -226,6 +229,7 @@ impl Members {
             written,
             written_at,
             ambiguous,
+            repeated,
         } = self;
         binders.truncate(first as usize);
         runs.clear();
@@ -240,6 +244,16 @@ impl Members {
         written.clear();
         written_at.clear();
         ambiguous.clear();
+        repeated.clear();
+    }
+
+    /// A type of the unit repeats the members of `end`. Amortized O(1).
+    pub fn repeat(&mut self, end: u32) {
+        let at = end as usize;
+        if at >= self.repeated.len() {
+            self.repeated.resize(at + 1, false);
+        }
+        self.repeated[at] = true;
     }
 
     /// The binders of a type of this worker's own tables. Amortized O(1).
@@ -485,10 +499,10 @@ impl Decls {
         if flags & MEMBER_FIELDS != 0 {
             let segment = &annot.scopes.units[exception.unit as usize].segment;
             let arguments = segment.signature.extensions[exception.extension as usize].arguments;
-            let target = match exception.spelling {
+            let target = match exception.instance {
                 NONE => None,
                 _ => {
-                    let own = ForeignException { spelling: NONE, ..exception };
+                    let own = ForeignException { instance: NONE, ..exception };
                     let member = self.exception_member(annot, own, row.flags);
                     self.member_at(annot, EXN, member)?;
                     Some(self.inline_type(&annot.c.g, member))
@@ -672,7 +686,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The name of the member of `owner` at `position`, used or not. One
-    /// `NameTable::intern` for one of another unit that is not.
+    /// `Scopes::segment_name` for one of another unit that is not.
     pub fn member_name(&mut self, owner: u32, position: u32) -> Name {
         let run = self.members_of(owner);
         let name = self.decls.members[run.at(position) as usize].name;
@@ -684,7 +698,7 @@ impl<'a> Walker<'a> {
         let segment = &*scopes.units[row.unit as usize].segment;
         let declared = segment.type_declarations[row.declaration as usize];
         let member = segment.members[(declared.members + position) as usize];
-        scopes.names.intern(segment.text(member.name))
+        scopes.segment_name(row.unit, member.name)
     }
 
     // ----- By name -----
@@ -716,8 +730,14 @@ impl<'a> Walker<'a> {
         let mut labels = Labels::default();
         if foreign {
             let row = self.annot.st.foreign.rows[run.row as usize];
-            let scopes = &mut *self.annot.scopes;
-            let segment = &*scopes.units[row.unit as usize].segment;
+            let Scopes {
+                names,
+                units,
+                segment_names,
+                ..
+            } = &mut *self.annot.scopes;
+            let slot = &units[row.unit as usize];
+            let segment = &*slot.segment;
             let first = segment.type_declarations[row.declaration as usize].members as usize;
             for (position, member) in segment.members[first..first + run.len as usize]
                 .iter()
@@ -725,7 +745,7 @@ impl<'a> Walker<'a> {
             {
                 #[cfg(test)]
                 super::steps::tick();
-                let name = scopes.names.intern(segment.text(member.name));
+                let name = segment_names.name(names, slot, member.name);
                 pairs.push([name.0, position as u32]);
                 // Bits 0 and 1 of a label's flags (bridge/from_old.rs).
                 labels.add(member.flags & 2 != 0, member.flags & 1 != 0);
@@ -761,7 +781,7 @@ impl<'a> Walker<'a> {
     /// The position of the member `name` of type `owner`. At most 8 steps for a
     /// small type of the unit, else [`Walker::index`] once and log2 of the
     /// members.
-    fn position(&mut self, owner: u32, name: Name) -> Option<u32> {
+    pub(super) fn position(&mut self, owner: u32, name: Name) -> Option<u32> {
         let run = self.members_of(owner);
         if run.row == NONE && run.len <= SCANNED {
             let members = run.first as usize..(run.first + run.len) as usize;
@@ -892,7 +912,7 @@ impl<'a> Walker<'a> {
     /// another unit is filled when it is chosen, by [`Walker::member`]. (R5b-6)
     ///
     /// O(1) for a member of the unit, else a binary search of the unit's
-    /// declarations, `ForeignTypes::module_spelling` and
+    /// declarations, `ForeignTypes::module_instance` and
     /// `ForeignTypes::enter`.
     pub(super) fn resolve(&mut self, found: Found) -> Result<(u32, u32), Stop> {
         let annot = &mut self.annot;
@@ -935,12 +955,12 @@ impl<'a> Walker<'a> {
                     let AnnotState {
                         foreign, modules, ..
                     } = &mut *annot.st;
-                    let spelling =
-                        foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
+                    let instance =
+                        foreign.module_instance(annot.scopes, annot.units, modules, found.layer);
                     let exception = ForeignException {
                         unit,
                         extension,
-                        spelling,
+                        instance,
                     };
                     let row = self.decls.exception_member(&mut self.annot, exception, name);
                     return Ok((EXN, row));
@@ -958,11 +978,11 @@ impl<'a> Walker<'a> {
                     modules,
                     ..
                 } = &mut *annot.st;
-                let spelling =
-                    foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
+                let instance =
+                    foreign.module_instance(annot.scopes, annot.units, modules, found.layer);
                 let named = Named {
                     target: TypeTarget::Declared { unit, declaration },
-                    spelling,
+                    instance,
                 };
                 let owner = foreign
                     .enter(annot.c, declared, annot.scopes, annot.units, named)
@@ -1011,8 +1031,41 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Whether a type of the unit repeats `owner`. O(1) while none repeats any, else
+    /// 1 step a manifest of the chain. (R6f)
+    fn is_repeated(&mut self, owner: u32) -> bool {
+        if self.decls.uses.repeated.is_empty() {
+            return false;
+        }
+        let c = &mut *self.annot.c;
+        let end = c.types.end_of(&mut c.g, owner);
+        self.decls.uses.repeated.get(end as usize) == Some(&true)
+    }
+
+    /// `disambiguate_by_type` (compiler/ml/typecore.ml:1011-1016): the innermost
+    /// candidate that belongs to the type of `owner`, used. 1 step a candidate up to
+    /// it, as in OCaml. (R6f)
+    fn innermost(
+        &mut self,
+        key: Key,
+        table: Option<TableId>,
+        owner: u32,
+        loc: u32,
+    ) -> Result<Option<(u32, u32)>, Stop> {
+        let mut candidates = self.annot.scopes.candidates_of(table, key);
+        while let Some(candidate) = self.annot.scopes.next_candidate(&mut candidates) {
+            let (other, position) = self.resolve(candidate)?;
+            if self.same_type(owner, other) {
+                self.use_member(candidate, key, other, loc)?;
+                return Ok(Some((other, position)));
+            }
+        }
+        Ok(None)
+    }
+
     /// A member of known type that is in scope through an open which can still
-    /// say something, an unused open or one that hides a name
+    /// say something, an unused open or one that hides a name, or whose unit
+    /// repeats a type
     /// (compiler/ml/typecore.ml:1005-1010, 1035): the innermost candidate of the type
     /// is used, a re-export of it too, and answered. `None` when nothing was
     /// opened that way: then nothing tells a member in scope from one that is
@@ -1025,7 +1078,9 @@ impl<'a> Walker<'a> {
         let scopes = &*self.annot.scopes;
         let first = scopes.scopes[scopes.current as usize].opens;
         let mut layer = first;
-        while layer != NONE && scopes.opens[layer as usize].flags & OPEN_OVERRIDE != 0 {
+        while layer != NONE
+            && scopes.opens[layer as usize].flags & (OPEN_OVERRIDE | OPEN_REPEATS) == OPEN_OVERRIDE
+        {
             layer = scopes.layers[layer as usize].older;
         }
         if layer == NONE {
@@ -1058,7 +1113,8 @@ impl<'a> Walker<'a> {
     /// re-export of it. A path is looked up in its module only.
     ///
     /// Unqualified: [`Walker::position`] and [`Walker::opened`], whatever the
-    /// number of types that have a member of the name. By a path: 1 step a
+    /// number of types that have a member of the name; [`Walker::innermost`] of a type
+    /// that is repeated. By a path: 1 step a
     /// member of the name in the module.
     fn of_type(
         &mut self,
@@ -1074,25 +1130,24 @@ impl<'a> Walker<'a> {
                 self.use_type(owner);
                 return Err(self.refuse(ErrorKind::WrongName, loc, key.0));
             };
-            if let Some(opened) = self.opened(key, owner, loc)? {
-                return Ok(opened);
+            // A re-export in scope is answered for the type it repeats: it can be
+            // private where that one is not, or say something else of a member.
+            let found = match self.is_repeated(owner) {
+                true => self.innermost(key, None, owner, loc)?,
+                false => self.opened(key, owner, loc)?,
+            };
+            if let Some(found) = found {
+                return Ok(found);
             }
             self.use_type(owner);
             return Ok((owner, position));
         };
-        let mut candidates = self.annot.scopes.candidates_of(Some(table), key);
-        let mut none = true;
-        while let Some(candidate) = self.annot.scopes.next_candidate(&mut candidates) {
-            none = false;
-            let (other, position) = self.resolve(candidate)?;
-            if self.same_type(owner, other) {
-                self.use_member(candidate, key, other, loc)?;
-                return Ok((other, position));
-            }
+        if let Some(found) = self.innermost(key, Some(table), owner, loc)? {
+            return Ok(found);
         }
-        match none {
-            true => Err(self.unbound(key, loc)),
-            false => Err(self.refuse(ErrorKind::NameTypeMismatch, loc, key.0)),
+        match self.annot.scopes.search(table, key) {
+            None => Err(self.unbound(key, loc)),
+            Some(_) => Err(self.refuse(ErrorKind::NameTypeMismatch, loc, key.0)),
         }
     }
 

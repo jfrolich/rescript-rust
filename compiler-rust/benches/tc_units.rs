@@ -8,7 +8,8 @@
 //! generated unit of that many lines, `over:LINES` one whose calls are of a unit
 //! `Dep`, compiled before the first round, and `calls:KIND:LINES` one call of a
 //! kind of [`CALLS`] a line: less the line of `calls:name:LINES`, which calls
-//! nothing, that is the call with its constants. No unit opens anything. One that is
+//! nothing, that is the call with its constants. A kind of [`MODULES`] is a value of
+//! another module a line, less the line of `calls:module-name:LINES`. No unit opens anything. One that is
 //! not accepted ends the run: a verdict has no cost to compare.
 //!
 //! What one side does and the other does not:
@@ -43,10 +44,10 @@ use std::sync::Arc;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The units `Dep` and `Pervasives`, for both checkers.
+/// The units `Dep`, `Pervasives` and `Many`, for both checkers.
 struct Dep {
     registry: ModuleRegistry,
-    segments: [(&'static str, Arc<Segment>); 2],
+    segments: [(&'static str, Arc<Segment>); 3],
 }
 
 const DEP: &str = "let pick = (c, a, b) => c ? a : b\nlet apply = (f, x) => f(x)\n";
@@ -77,15 +78,57 @@ let labels = (~a as _: int, ~b as _: int) => 1
 let optional = (~a as _: option<int>=?, _: int) => 1
 ";
 
-/// [`CALLED`], then `lines` lines that are the same call. O(lines).
+/// The kinds that name a value of another module: always the same one, or (`#` is the
+/// number of the line) one no line before it has named, whose type is then read.
+/// The new checker still declines `local-alias` (`Declined::AliasedLocalType`), so
+/// the workflow leaves it out.
+const MODULES: [(&str, &str); 7] = [
+    ("module-name", "two"),
+    ("local-alias", "In.two"),
+    ("unit", "Many.two"),
+    ("unit-first", "Many.many#"),
+    ("unit-alias", "Al.two"),
+    ("unit-alias-first", "Al.many#"),
+    ("unit-alias-nested", "Al.Inner.two"),
+];
+const NAMED: &str = "let two = 2
+module M = {
+  let two = 2
+}
+module In = M
+module Al = Many
+";
+
+/// `Many`: `values` values of its own types, and a few that are named again and again.
+fn many(values: usize) -> String {
+    let mut out = String::from(
+        "type t = A\ntype pair<'a> = ('a, t)\nlet two = 2\nmodule Inner = {\n  let two = A\n}\n",
+    );
+    for at in 0..values {
+        let _ = writeln!(out, "let many{at} = (x: pair<int>) => (x, A)");
+    }
+    out
+}
+const MANY: usize = 1000;
+
+/// [`CALLED`] or [`NAMED`], then `lines` lines that are the same call. O(lines).
 fn calls(kind: &str, lines: usize) -> String {
-    let (_, call) = CALLS
-        .iter()
-        .find(|(name, _)| *name == kind)
-        .unwrap_or_else(|| panic!("no kind of call `{kind}`"));
-    let mut out = String::from(CALLED);
+    let find = |kinds: &[(&str, &'static str)]| {
+        let found = kinds.iter().find(|(name, _)| *name == kind);
+        found.map(|(_, call)| *call)
+    };
+    let (before, call) = match (find(&CALLS), find(&MODULES)) {
+        (Some(call), _) => (CALLED, call),
+        (None, Some(call)) => (NAMED, call),
+        (None, None) => panic!("no kind of call `{kind}`"),
+    };
+    assert!(
+        !call.contains('#') || lines <= MANY,
+        "`Many` has {MANY} values"
+    );
+    let mut out = String::from(before);
     for at in 0..lines {
-        let _ = writeln!(out, "let v{at} = {call}");
+        let _ = writeln!(out, "let v{at} = {}", call.replace('#', &at.to_string()));
     }
     out
 }
@@ -98,7 +141,9 @@ impl Dep {
             nopervasives: true,
             ..Default::default()
         };
-        let segments = [("Dep", DEP), ("Pervasives", PERVASIVES)].map(|(name, text)| {
+        let many = many(MANY);
+        let units = [("Dep", DEP), ("Pervasives", PERVASIVES), ("Many", &many)];
+        let segments = units.map(|(name, text)| {
             let file = format!("{name}.res");
             let compiled =
                 compile_source_in_process(text, &file, name, &options, &registry, false, None)

@@ -3,16 +3,18 @@
 //! field and the binders, which the parse tree has not.
 
 use super::super::super::graph::NONE;
-use super::super::super::pattern::{FIELD_OPTIONAL, Pat, PatConstant};
+use super::super::super::pattern::{FIELD_OPTIONAL, Pat, PatConstant, REST};
 use super::super::super::scope::Binder;
 use super::super::forms::{self, PatForm, asked};
 use super::builder::{Builder, noloc};
-use crate::parse_arena::{LocIdx, Located};
+use crate::parse_arena::{LidentIdx, LocIdx, Located};
 use crate::parser::ast::ClosedFlag;
-use crate::types::typecore::parse_bigint_literal;
+use crate::types::LabelDescription;
+use crate::types::typecore::{parse_bigint_literal, record_rest_excluded_labels};
 use crate::types::typedtree::{
-    Constant, DictPatternEntry, IntervalBound, Pattern, PatternDesc, TPatIdx,
+    Constant, DictPatternEntry, IntervalBound, Pattern, PatternDesc, RecordPatternRest, TPatIdx,
 };
+use std::sync::Arc;
 
 /// A row to enter, or one whose children are made.
 pub(super) enum PatTask {
@@ -117,7 +119,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     let written = word & FIELD_OPTIONAL != 0;
                     fields.push((noloc(self.parsed.none_lid()), label, child, written));
                 }
-                PatternDesc::Tpat_record(fields, ClosedFlag::Open, None)
+                let rest =
+                    (pat.flags & REST != 0).then(|| Box::new(self.record_rest(pat, &fields)));
+                PatternDesc::Tpat_record(fields, ClosedFlag::Open, rest)
             }
             PatForm::Dict => {
                 let (first, _) = self.held.w.pats.children(pat);
@@ -134,6 +138,39 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 PatternDesc::Tpat_dict(entries)
             }
             PatForm::Or => PatternDesc::Tpat_or(children[0], children[1], None),
+        }
+    }
+
+    /// The `...rest` of a record. The names left out are those of the fields written, and
+    /// the tag's of an inline record. O(fields), and a binary search.
+    fn record_rest(
+        &mut self,
+        pat: Pat,
+        fields: &[(Located<LidentIdx>, Arc<LabelDescription>, TPatIdx, bool)],
+    ) -> RecordPatternRest {
+        let constructor = self
+            .types
+            .constructor(pat.ty)
+            .and_then(|record| self.inline(record));
+        let tag = constructor.and_then(|constructor| self.descriptions.tag_field(&constructor));
+        let written = fields
+            .iter()
+            .map(|(_, label, _, _)| label.lbl_runtime_name.to_string())
+            .collect();
+        let binder = Binder(pat.a);
+        let rest_ident = self.types.ident(binder);
+        let rest_loc = LocIdx(self.held.scopes.binders.loc[pat.a as usize]);
+        let scheme = self.held.scopes.binders.payload[pat.a as usize];
+        let ty = self.held.w.schemes[scheme as usize].ty;
+        RecordPatternRest {
+            rest_loc,
+            rest_name: Located {
+                txt: rest_ident.name().to_string(),
+                loc: rest_loc,
+            },
+            rest_ident,
+            rest_type: self.types.convert(ty),
+            excluded_runtime_labels: record_rest_excluded_labels(written, tag),
         }
     }
 

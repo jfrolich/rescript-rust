@@ -1557,11 +1557,6 @@ impl Maker {
     /// Declare a type whose needs are declared, if it can be.
     fn declare(&mut self) -> Option<Tree> {
         let row = self.pick(DECLARED.len());
-        // A private or re-exported type of the unit declines
-        // (`Declined::PrivateType`, `Reexport`): those are the library's here.
-        if DECLARED[row].body.starts_with("private ") || DECLARED[row].body.contains(" = ") {
-            return None;
-        }
         let ready = DECLARED[row]
             .needs
             .iter()
@@ -1971,10 +1966,20 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 38] = [
+pub(crate) const KINDS: [(&str, &str); 48] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
+    ("must have the form: ...Type.t", "rest form"),
+    ("requires a type annotation. Use", "rest without type"),
+    ("cannot be used as a record rest", "rest no record"),
+    ("both the explicit pattern and the rest", "rest overlap"),
+    ("not part of the rest type", "rest missing"),
+    ("has runtime representation", "rest name"),
+    ("does not exist in the source record", "rest extra"),
+    ("cannot be used with unboxed record", "rest unboxed"),
+    ("The rest of a record pattern cannot", "rest array"),
+    ("cannot be used on records with mutable", "rest mutable"),
     ("is not a variant type", "no variant"),
     ("is not a subtype of", "subtype"),
     ("must occur on both sides", "or-pattern"),
