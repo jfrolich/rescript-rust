@@ -13847,6 +13847,15 @@ The numbers follow 10.15's. "OCaml" is a compiler built from the current
     those are the positions. A declaration without parameters, which OCaml
     does not start from, has no position to give, and
     `type rec t = g<u<int>> and u<'b> = g<t>` is refused from `u`.
+    *A private abbreviation* is not expanded there (env.ml:1032-1044): OCaml
+    starts at one, and no way leads through one. So it is in no set, and
+    `Decls::private_parameters` asks each on its own. Positions are too much for that: the ways
+    from a public type to a private one and back are not asked by OCaml, so
+    `type rec d<'a> = private g<p<'a, int>> and p<'a, 'b> = g<d<'a>>` is accepted
+    though `p` comes back with another `'b`. The walk is made from the end:
+    what has to be `d`'s parameter where `p` names `d` has to be it at every use
+    of `p`. Nor is an argument a parameter through a private one: with
+    `type h<'a> = private 'a`, `type rec t<'a> = g<t<h<'a>>>` is refused.
     An error stops the check, as in OCaml, at whichever use is met first.
     OCaml's other error here, `Constraint_failed` (1046), is
     `check_constraints`' too: 10.21, decision 77.
