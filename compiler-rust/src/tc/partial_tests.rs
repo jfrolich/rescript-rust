@@ -26,17 +26,12 @@ const PLANS: [u16; 4] = [
 /// lowered below its scope: the inner `n1` of the expansion is linked to the
 /// expansion its memo has (compiler/ml/ctype.ml:595-604, 1190-1205) and the
 /// lowering ends; today's checker refuses.
-///
-/// Before it one where the copy meets a constructor without arguments whose
-/// expansion is known, for the very node it is copying: OCaml's copy is a link
-/// to that node (`find_repr`, compiler/ml/ctype.ml:780-782), the new checker's
-/// too; today's makes a second node of the same closed type.
-const DIFFERS: [u64; 2] = [36_000_190, 35_000_150];
+const DIFFERS: [u64; 1] = [35_000_150];
 
 /// The copy, `correct_levels` and the question against today's checker,
 /// (`differential::old_partial`): equal up to renaming, with the sharing of nodes, cells and references, and levels.
 /// The seeds are fixed, so the counts are exact; each arm at least 200
-/// times. [`DIFFERS`] differ, before or after the copy.
+/// times. [`DIFFERS`] differs, before or after the copy.
 #[test]
 fn generated_schemes_agree_with_todays_checker() {
     arms::take();

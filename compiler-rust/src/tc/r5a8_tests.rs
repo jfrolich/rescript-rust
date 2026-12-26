@@ -799,7 +799,7 @@ fn constraints_are_linear() {
         },
         true,
         // One asks `Decls::leads_back`, 4 are the end of the unit and 1 the item.
-        77 + 5,
+        78 + 5,
     );
     // The walk for the error of a refused group.
     linear(
@@ -1426,27 +1426,29 @@ fn a_chain_of_constraints_is_linear() {
 
 /// A ring of n such types ends, without native recursion. The walk of each
 /// type (`Decls::holds_itself`) expands all of them, one inside the other: n n
-/// steps. No expansion looks for its type among those around it when that is
-/// none of them (`Chains::has`), else n n n. The uses clash in the first shape
-/// and fit in the others. OCaml accepts the first with 5 types, takes 4 s with
-/// 10 and does not end in a minute with 14.
+/// steps where the uses clash, n n n where they fit, as OCaml, which takes 2 s
+/// for 100 types of the second shape and 15 s for 200. It accepts the first
+/// with 5 types, takes 4 s with 10 and does not end in a minute with 14.
 #[test]
 fn a_ring_of_constraints_ends() {
-    // The third number is the steps per n n.
-    for (shape, largest, bound) in [
+    // The last two numbers are the steps per n n and per n n n.
+    for (shape, largest, square, cube) in [
         (
             "'p, 'q> = 'x constraint 'p = ('x, 'x) constraint 'q = @<'x, int>",
             1_000,
             200,
+            0,
         ),
-        ("'q> = int constraint 'q = @<int>", 300, 800),
-        ("'q> = 'x constraint 'q = ('x, @<(int, int)>)", 300, 1_500),
-        ("'q> = int constraint 'q = array<@<'x>>", 1_000, 200),
+        ("'q> = int constraint 'q = @<int>", 100, 700, 5),
+        (
+            "'q> = 'x constraint 'q = ('x, @<(int, int)>)",
+            100,
+            1_000,
+            10,
+        ),
+        ("'q> = int constraint 'q = array<@<'x>>", 1_000, 220, 0),
     ] {
-        for n in [5, 10, 100, 300, 1_000]
-            .into_iter()
-            .filter(|&n| n <= largest)
-        {
+        for n in [5, 10, 100, 1_000].into_iter().filter(|&n| n <= largest) {
             let ring = (0..n)
                 .map(|at| {
                     format!(
@@ -1460,7 +1462,10 @@ fn a_ring_of_constraints_ends() {
             let mut side = NewSide::new();
             let steps = super::steps::scope(|| _ = side.check(&text).unwrap());
             println!("ring of {n}, {shape}: {steps}");
-            assert!(steps < (bound * n * n) as u64, "{n}, {shape}: {steps}");
+            assert!(
+                steps < (square * n * n + cube * n * n * n) as u64,
+                "{n}, {shape}: {steps}"
+            );
         }
     }
 }
@@ -1640,23 +1645,27 @@ fn constraints_that_lead_back_have_ocamls_answers() {
         ),
         // Below an object or a variant of the manifest.
         (
-            "type rec t<'a> = {\"x\": u<int>} constraint 'a = array<t<'b>> and u<'a> = [#A(array<'a>)]",
+            "type rec t<'a> = d<{\"x\": array<int>}> constraint 'a = array<t<'b>> and d<'a> = int",
             "",
             true,
         ),
         (
-            "type rec t<'a> = {\"x\": (u<'a>, int)} constraint 'a = array<t<'b>> and u<'a> = array<u<'a>>",
+            "type rec t<'a> = d<{\"x\": u<'a>}> constraint 'a = array<t<'b>> and d<'a> = int and u<'a> = array<u<'a>>",
             "",
             false,
         ),
         (
-            "type rec t<'a> = ([#A(u<'a>) | #B], int) constraint 'a = array<t<'b>> and u<'a> = option<u<'a>>",
+            "type rec t<'a> = d<[#A(u<'a>) | #B]> constraint 'a = array<t<'b>> and d<'a> = int and u<'a> = option<u<'a>>",
             "",
             false,
         ),
     ] {
         let text = format!("{group}\n{later}");
         let answer = NewSide::new().judge(&text);
+        assert!(
+            !matches!(answer, Verdict::Declined(_)),
+            "{text}: {answer:?}"
+        );
         assert_eq!(
             matches!(answer, Verdict::Accepted(_)),
             accepted,

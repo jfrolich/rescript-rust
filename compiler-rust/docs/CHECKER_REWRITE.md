@@ -10612,8 +10612,8 @@ now takes any (its doc comment names the three places).
 
 **The judge.** `generated_schemes_agree_with_todays_checker`: 17,000 generated
 cases of four plans, equal up to renaming with the sharing of nodes, cells and
-references, and levels. All agree but two seeds (`DIFFERS` in
-`partial_tests.rs`, each with its reason). How often
+references, and levels. All agree but one seed (`DIFFERS` in
+`partial_tests.rs`, with its reason). How often
 each arm was taken:
 
 | Arm | Times |
@@ -14738,8 +14738,10 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     not walked again, though a later expansion can bind a variable of it.
     (b) A variable left over in the use of a type in its own parameters is none;
     one left by the constraint of another type is "unbound", as in OCaml.
-    Each type of a ring of n is walked through all n, so a ring costs n * n
-    walks of one type (`a_ring_of_constraints_ends` has the steps). OCaml takes 4 s for n = 10 and does not end in a minute for 14.
+    Each type of a ring of n is walked through all n, one expansion inside the
+    other: n * n steps where the uses clash and n * n * n where they fit
+    (`a_ring_of_constraints_ends`). OCaml takes 15 s for 200 types that fit; of
+    those that clash 4 s for 10, and it does not end in a minute for 14.
 75. **"A type variable cannot be deduced from the type parameters"**
     (decision 53). A variable a parameter holds without being one is allowed
     when a type of the parameters it is in is equal to the type it is used in
