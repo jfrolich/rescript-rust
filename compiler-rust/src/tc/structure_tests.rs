@@ -984,6 +984,67 @@ fn a_type_through_an_alias_leaves_by_its_own_name() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// `type c<'a> = 'a constraint 'a = [#b]` of another unit names the variant given to it,
+/// by the path it is spelled with (`Datarepr.set_row_name`, compiler/ml/
+/// datarepr.ml:299-309); a module that ends takes the name with it. Each run with OCaml.
+/// Wrong bodies: no name; a name for an open row or for a variant that is no parameter;
+/// the name of the declaration under an alias.
+#[test]
+fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
+    let library = Library::new(&[(
+        "Dep",
+        "type c<'a> = 'a constraint 'a = [#b]\ntype e<'a, 'b> = 'a constraint 'a = [#p('b) | #q]\ntype o<'a> = 'a constraint 'a = [> #b]\ntype l<'a> = array<'a> constraint 'a = [#b]\nmodule Sub = {type s<'a> = 'a constraint 'a = [#b]}",
+    )]);
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for (program, name) in [
+        ("let a: Dep.c<[#b]> = #b", "name=Dep.c<"),
+        ("module L = Dep\nlet a: L.c<[#b]> = #b", "name=L.c<"),
+        ("module L = Dep\nexternal a: L.c<[#b]> = \"a\"", "name=L.c<"),
+        ("let a: Dep.Sub.s<[#b]> = #b", "name=Dep.Sub.s<"),
+        ("module L = Dep\nlet a: L.Sub.s<[#b]> = #b", "name=L.Sub.s<"),
+        ("open Dep\nlet a: c<[#b]> = #b", "name=Dep.c<"),
+        ("let a: Dep.e<[#p(int) | #q], int> = #q", "name=Dep.e<"),
+        ("let a = (x: Dep.c<_>) => x", "name=Dep.c<"),
+        ("let a = (x: Dep.c<'t>, y: 't) => y", "name=Dep.c<"),
+        (
+            "module L = Dep\nlet a = (x: L.c<'t>, y: 't) => y",
+            "name=L.c<",
+        ),
+        ("let a = (x: Dep.o<[#b]>) => x", ""),
+        ("let a: Dep.l<[#b]> = [#b]", ""),
+        ("let a = {module L = Dep\n(#b: L.c<[#b]>)}", ""),
+        ("let a = {module L = Dep\nlet x: L.c<[#b]> = #b\n[x]}", ""),
+        ("let a = {module L = Dep\n(x: L.c<'t>, y: 't) => y}", ""),
+    ] {
+        assert!(today(&library, program), "{program}");
+        let new = format!("{:?}", new_values(&mut side, program, Ways::default()));
+        let fits = match name {
+            "" => new.contains("variant[") && !new.contains("name="),
+            name => new.contains(name),
+        };
+        wrong.extend((!fits).then(|| format!("{program}\n  not {name:?}: {new}")));
+        wrong.extend(difference(&library, &mut side, program, &mut 0));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    for program in [
+        "module D = {type c<'a> = 'a constraint 'a = [#b]}\nlet a: D.c<[#b]> = #b",
+        "module D = {type c<'a> = 'a constraint 'a = [#b]\nlet a: c<[#b]> = #b}",
+    ] {
+        assert!(today(&library, program), "{program}");
+        let declined = Err(Stop::Declined(Declined::NamedVariant));
+        assert_eq!(new(&mut side, program), declined, "{program}");
+    }
+    // The unit's own type names nothing, and one of a module that is no parameter is taken.
+    for program in [
+        "type c<'a> = 'a constraint 'a = [#b]\nlet a: c<[#b]> = #b",
+        "module D = {type l<'a> = array<'a> constraint 'a = [#b]}\nlet a: D.l<[#b]> = [#b]",
+    ] {
+        assert_eq!(difference(&library, &mut side, program, &mut 0), None);
+        assert_eq!(new(&mut side, program), Ok(()), "{program}");
+    }
+}
+
 /// An open is used with the first name of a path only: what it hides of a later one it
 /// does not hide (`lookup_module`, compiler/ml/env.ml:985-1000). Each program has a name
 /// outside that a module of the path has too, and warns of nothing in OCaml.

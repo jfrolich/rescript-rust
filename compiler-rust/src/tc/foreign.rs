@@ -972,6 +972,9 @@ impl ForeignTypes {
         };
         self.drain(c, scopes, source, origin, template)?;
         if !plain {
+            if let Some(variant) = parameter_variant(c, &self.params, body) {
+                name_variant(c, variant, row.type_index, &self.params);
+            }
             declared.add(row.type_index, &self.params);
             if let (_, Some(bits)) = shape_of_params(c, &self.params) {
                 c.types.set_constrained(row.type_index, bits);
@@ -1353,6 +1356,64 @@ fn has_reason(segment: &Segment, attributes: super::segment::Range) -> bool {
             _ => true,
         },
     )
+}
+
+/// The parameter an abbreviation stands for when it is a static variant, as in
+/// `type c<'a> = 'a constraint 'a = [#b]`; `body` may be `NONE`. Of the variants
+/// `Datarepr.set_row_name` names (compiler/ml/datarepr.ml:299-309) this is the one whose
+/// name shows: an argument unified with the parameter takes it. 1 step a parameter up to
+/// it and 1 a tag.
+pub(super) fn parameter_variant(c: &mut Checker, params: &[Ty], body: Ty) -> Option<Ty> {
+    if body.0 == NONE {
+        return None;
+    }
+    let body = c.g.repr(body);
+    let found = params.iter().any(|&param| {
+        #[cfg(test)]
+        super::steps::tick();
+        c.g.repr(param) == body
+    });
+    if !found {
+        return None;
+    }
+    let mut open = false;
+    let node = c.g.nodes[body.0 as usize];
+    let (closed, _) = c.read_row(node, |_, field| {
+        open |= matches!(field.kind, RowFieldKind::Either { .. });
+    })?;
+    (closed && !open).then_some(body)
+}
+
+/// `Datarepr.set_row_name` of a declaration a module has as a component
+/// (compiler/ml/env.ml:1670): `variant`, a static one just translated, is named
+/// `type_index<params>`. The variant is one of `params`, so it is below itself. 1 step a
+/// parameter; the slots of the node are copied, as the arguments stand after them.
+fn name_variant(c: &mut Checker, variant: Ty, type_index: u32, params: &[Ty]) {
+    let node = c.g.nodes[variant.0 as usize];
+    let ExtraDescriptor::Variant(at) = c.extras.descriptors[node.a as usize] else {
+        unreachable!("a variant");
+    };
+    let row = &mut c.extras.variants[at as usize];
+    // The arguments of a name it has stand after `more`.
+    let start = row.more + 1;
+    row.name = type_index;
+    row.name_arguments = Range {
+        start,
+        len: params.len() as u32,
+    };
+    let b = c.g.lists.len() as u32;
+    let from = node.b as usize;
+    c.g.lists.extend_from_within(from..from + start as usize);
+    for &param in params {
+        #[cfg(test)]
+        super::steps::tick();
+        c.g.lists.push(param);
+    }
+    c.g.nodes[variant.0 as usize] = Node {
+        head: node.head & 0xff | (start + params.len() as u32) << 8,
+        b,
+        ..node
+    };
 }
 
 /// The bit of `MemberRow::flags` an attribute of a constructor sets. O(1).

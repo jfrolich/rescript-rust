@@ -325,6 +325,19 @@ impl<'a> Walker<'a> {
         }
         self.decls.check_group(&mut self.annot, recursive, group)?;
         let first = self.decls.group;
+        if open.node != NONE {
+            // Its variant is named outside the module and not inside
+            // (`Datarepr.set_row_name`, compiler/ml/env.ml:1670); here the type has one
+            // row for both.
+            for type_index in first..first + self.decls.group_len {
+                let row = self.decls.rows[type_index as usize];
+                let params = row.params as usize..row.params as usize + usize::from(row.arity);
+                let params = &self.decls.params[params];
+                if foreign::parameter_variant(self.annot.c, params, row.manifest).is_some() {
+                    return Err(Stop::Declined(Declined::NamedVariant));
+                }
+            }
+        }
         if self.w.weak || open.scoped {
             let scope = self.annot.c.g.level;
             // The `t#row` of the group too.

@@ -11986,6 +11986,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
+| `NamedVariant` | `type c<'a> = 'a constraint 'a = [#b]` in a module of this unit: outside it the variant is named `M.c`, inside it has no name (`Datarepr.set_row_name`, env.ml:1670). One of another unit has the name from its translation | R6d |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
