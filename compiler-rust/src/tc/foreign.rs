@@ -56,7 +56,7 @@ use super::unify::Checker;
 use crate::fast_hash::AHashMap;
 use bases::Bases;
 
-/// `module N = M` of this unit: 8 bytes.
+/// `module N = M` of this unit: 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 struct Alias {
@@ -65,6 +65,9 @@ struct Alias {
     /// was made (`Path.binding_time`, compiler/ml/ctype.ml:562-569), and one that would
     /// leave is expanded to what `M` calls it. 0 while nothing can be older than `N`.
     scope: u32,
+    /// The length of `ForeignTypes::rows` when it was bound: every type spelled through
+    /// it has a later row.
+    rows: u32,
 }
 
 /// The parameters of the types without `expand::PLAIN_PARAMS`: as they are
@@ -465,14 +468,20 @@ impl ForeignTypes {
     /// `binder` is an alias of a module, younger than every other one. O(1).
     pub fn set_alias(&mut self, binder: u32, scope: u32) {
         debug_assert!(self.aliases.last().is_none_or(|last| last.binder < binder));
-        self.aliases.push(Alias { binder, scope });
+        let rows = self.rows.len() as u32;
+        self.aliases.push(Alias {
+            binder,
+            scope,
+            rows,
+        });
     }
 
     /// The aliases from binder `first` on are of a module that ends, and have `scope` from
     /// now on, with the types spelled through them, unless they had one: `Walker::close_weak`.
     ///
-    /// Cost: 1 step an alias of the module, and when it has one 1 step a type of other
-    /// units the unit has and [`ForeignTypes::scope_of`] of its instance.
+    /// Cost: 1 step an alias of the module, and 1 step a type of other units the unit
+    /// first named after the oldest of them, and [`ForeignTypes::scope_of`] of its
+    /// instance.
     pub fn scope_aliases(&mut self, c: &mut Checker, first: u32, scope: u32) {
         let from = self.aliases.partition_point(|alias| alias.binder < first);
         for alias in &mut self.aliases[from..] {
@@ -482,10 +491,10 @@ impl ForeignTypes {
                 alias.scope = scope;
             }
         }
-        if from == self.aliases.len() {
+        let Some(oldest) = self.aliases.get(from) else {
             return;
-        }
-        for at in 0..self.rows.len() {
+        };
+        for at in oldest.rows as usize..self.rows.len() {
             #[cfg(test)]
             super::steps::tick();
             let row = self.rows[at];
@@ -1615,7 +1624,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<ForeignType>(), 16);
-        assert_eq!(std::mem::size_of::<Alias>(), 8);
+        assert_eq!(std::mem::size_of::<Alias>(), 12);
         assert_eq!(std::mem::size_of::<Origin>(), 8);
         assert_eq!(std::mem::size_of::<Named>(), 16);
         assert_eq!(std::mem::size_of::<Pattern>(), 16);

@@ -1218,6 +1218,35 @@ fn an_inferred_row_takes_the_name_of_a_variant() {
     }
 }
 
+/// n modules that each have an alias, a type through it and a weak variable: each looks at
+/// its own types when it ends. Wrong body: `scope_aliases` over every type of other units.
+#[test]
+fn the_types_through_aliases_are_looked_at_once() {
+    let library = Library::new(&[("Dep", "type t = A | B\nlet x = A")]);
+    let steps_at = |n: usize| {
+        let modules: String = (0..n)
+            .map(|i| {
+                format!(
+                    "module M{i} = {{module L = Dep\nlet r = ref(N)\nlet x = L.x\nlet y: L.t = L.A}}\nlet () = M{i}.r.contents = S(1)\n"
+                )
+            })
+            .collect();
+        let (arena, structure) = parsed(&format!("{CELL}{modules}"));
+        let NewSide {
+            mut worker,
+            mut units,
+            ..
+        } = library.worker();
+        steps::scope(|| {
+            let answer = worker.check_unit(&unit_of(&arena, &structure), &mut units);
+            assert_eq!(answer.map(drop), Ok(()));
+        })
+    };
+    let (small, large) = (steps_at(200), steps_at(2_000));
+    println!("{small} steps at 200, {large} at 2,000");
+    assert!(large <= 11 * small, "{small}, {large}");
+}
+
 /// An open is used with the first name of a path only: what it hides of a later one it
 /// does not hide (`lookup_module`, compiler/ml/env.ml:985-1000). Each program has a name
 /// outside that a module of the path has too, and warns of nothing in OCaml.

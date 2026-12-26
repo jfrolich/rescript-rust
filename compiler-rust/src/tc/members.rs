@@ -962,7 +962,8 @@ impl<'a> Walker<'a> {
     /// is not, for there is no warning 40 (compiler/ext/warnings.ml).
     ///
     /// Cost: a `Scopes::search` an open layer younger than the type, and the members of
-    /// the name in it.
+    /// the name in it, up to the layer that has it. So n uses below n opens cost n x n
+    /// when only the outermost has the member, or none.
     fn opened(&mut self, key: Key, owner: u32, loc: u32) -> Result<Option<(u32, u32)>, Stop> {
         let scopes = &*self.annot.scopes;
         let mut layer = scopes.scopes[scopes.current as usize].opens;
