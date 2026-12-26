@@ -11976,7 +11976,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `VariantSpread` | `A | ...b` in a variant type | R6e |
 | `Reexport` | `type t = M.t = A | B`, `type t = u = {x: int}` | R6f |
 | `Arity` | a type of more than 65,535 parameters, a constructor of more than 65,535 arguments (10.17, decision 55) | none |
-| `PrivateType` | `type t = private ...` that is not a row | R6f |
 | `ObjectType` | `{"x": int}`, `{..}` in an annotation | R6b |
 | `PolyVariantType` | `[#a | #b]` in an annotation | R6b |
 | `PolyType` | `'a. 'a => 'a` (until R5a-2) | R5a-2 |
@@ -14255,7 +14254,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -16962,10 +16961,6 @@ obligation.
   declaration's own (`cstr_inlined`, `of != Owner::Declared`, `types/derived.rs`) and refuses the unit.
   `Walker::constructor_obligation` has no such condition, so it would be a wrong accept. The slice that takes inline
   records adds the condition, `Stop::General`, and the program to `CONDITIONS`.
-- *A private type of the unit*, `@spice.encode type t = private A(int) | B`, which today's checker accepts, and the same with
-  `@spice.decode`, which it refuses: decline as `PrivateType`. The conditions are there
-  (`first_member` of a built label, `constructor_obligation`), untested for a type of the unit. The slice that takes private
-  types: `a_codec_of_a_private_type_waits_for_private_types` fails then and says what is to come.
 - *A name of the library that comes by an `include`*, or is a functor's parameter: `Spice`, `JSON`, `Option` or `Array`.
   They decline as `Include` or `ModuleType`, so no plan is judged there yet. One that the unit declares in a module, by an
   alias or by an `open` is judged: `a_unit_that_replaces_a_part_of_the_library`, plan against general form against today's
@@ -16980,7 +16975,7 @@ units fall back for a library that is curried or has other names; the census of 
 
 Replaces 6.9 (f). Decisions are numbered from 260. Built: the comparison of values, types and exceptions, private rows included, the end of a unit
 with an interface, and its coercion for the lowering (264). Not built: modules, the printed text of its warning 3 (such a unit keeps the old road),
-re-exports and private types (268, 269). No figure is measured. Files without a directory are in
+re-exports (268). No figure is measured. Files without a directory are in
 compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc/include.rs`; arms in `decl.rs`, `unit.rs`, `walk/structure.rs`.
 
 260. **One comparison, three callers.** `Includes::include(have, want)` compares two structures: a unit with its interface, a module inside
@@ -17042,7 +17037,7 @@ compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc
 268. **Re-exports.** The manifest's HEAD as written is looked up, not expanded: `Z.v = A` for an abbreviation `v` of `X.t` is refused, "kinds differ". The arguments
     must be the parameters, in order. The declaration is asked with `equality`, which marks the constructors of both. Its own type is not substituted: it has the manifest, expands to
     the other type, private or not, and `type rec t = private X.t = A | B(t)` is accepted. The scan stops declining; the manifest of a data type is an abbreviation for the kernel (`ABBREV | DATATYPE`).
-269. **Private types that are no row.** The kernel has them (`expand::PRIVATE`, `ExpandMode::Opt`). To build: the bit in `Decls::enter`; decision 56's variance from
+269. **Private types that are no row.** The kernel has them (`expand::PRIVATE`, `ExpandMode::Opt`). Built: the bit in `Decls::enter`, and `PRIVATE` in place of `ABBREV` in its `TypeInfo` (`decl::expansion_flag`); decision 56's variance from
     the source instead of by hand; well-foundedness through the manifest as for a public one; building a private constructor or record is an error, matching and reading are not; writing a
     mutable field is warning 111. A manifest against a private one of the interface is expanded step by step, privately, until it is equal (`check_super`, includecore.ml:156-166).
 270. **Errors.** `ErrorKind::NotIncluded`, with the pair and a row for each difference; the text is R8c's. The place needs three cases, so it is an enum: the implementation's item for a

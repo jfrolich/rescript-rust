@@ -21,7 +21,8 @@ use super::decl_properties::{
     of_parameter,
 };
 use super::expand::{
-    ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
+    self, ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF,
+    TypeInfo,
 };
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::members::Members;
@@ -488,6 +489,16 @@ pub struct DeclError {
     pub definition: u32,
 }
 
+/// How the manifest of a declaration of kind `kind` with the flags `flags` is expanded
+/// (`find_type_expansion`, compiler/ml/env.ml:944-957): a private one only where private
+/// types are, but one of a private row and one that a definition repeats always. O(1).
+pub(super) fn expansion_flag(kind: u8, flags: u8) -> u8 {
+    match kind == ABSTRACT && flags & (PRIVATE | FIXED) == PRIVATE {
+        true => expand::PRIVATE,
+        false => ABBREV,
+    }
+}
+
 impl Decls {
     /// The predefined types of a worker, once: for each row of
     /// [`PREDEFINED`], in order, a row of `Checker::types` (the arity,
@@ -905,6 +916,14 @@ impl Decls {
                 &mut annot.scopes.names,
                 declaration.ptype_name.txt,
             );
+            let private = match declaration.ptype_private {
+                PrivateFlag::Public => 0,
+                PrivateFlag::Private if is_fixed(annot.arena, declaration) => PRIVATE | FIXED,
+                PrivateFlag::Private => PRIVATE,
+            };
+            // Abstract until its kind is known, as OCaml's (`enter_type`,
+            // compiler/ml/typedecl.ml:76-103).
+            let expands = expansion_flag(ABSTRACT, private);
             let mut manifest = NONE;
             if recursive {
                 let stub = match declaration.ptype_manifest {
@@ -922,16 +941,13 @@ impl Decls {
                 scope: 0,
                 newtype: NONE,
                 arity,
-                flags: LOCAL | if manifest != NONE { ABBREV } else { 0 },
+                flags: LOCAL | if manifest != NONE { expands } else { 0 },
                 reserved: PLAIN_PARAMS,
             });
             let marked = match is_immediate(annot.arena, &declaration.ptype_attributes) {
                 true => MARKED_IMMEDIATE,
                 false => 0,
-            } | match is_fixed(annot.arena, declaration) {
-                true => PRIVATE | FIXED,
-                false => 0,
-            };
+            } | private;
             self.rows.push(DeclRow {
                 kind: ABSTRACT,
                 flags: if recursive { STUB } else { 0 } | marked,
@@ -973,7 +989,10 @@ impl Decls {
     /// one. (R6b)
     fn enter_row_types(&mut self, annot: &mut Annot<'_>, group: &[TypeDeclaration]) {
         self.group_rows = annot.c.types.rows.len() as u32;
-        let count = group.iter().filter(|each| is_fixed(annot.arena, each)).count() as u32;
+        let count = group
+            .iter()
+            .filter(|each| is_fixed(annot.arena, each))
+            .count() as u32;
         if count == 0 {
             return;
         }
@@ -1028,7 +1047,8 @@ impl Decls {
                 });
                 let key = Key::new(name, Namespace::Type);
                 let binders = &mut annot.scopes.binders;
-                let binder = binders.push(key, at as u32, declaration.ptype_loc.0, BinderKind::Type);
+                let binder =
+                    binders.push(key, at as u32, declaration.ptype_loc.0, BinderKind::Type);
                 self.uses.bound(at as u32, binder, binders.len());
             }
         }
@@ -1044,7 +1064,9 @@ impl Decls {
             .position(|row| row.members == type_index);
         let row_type = self.group_rows + owned.expect("a fixed type has a row type") as u32;
         let row = self.rows[type_index as usize];
-        let head = c.expand_head(row.manifest, ExpandMode::Safe).map_err(|_clash| Stop::Error)?;
+        let head = c
+            .expand_head(row.manifest, ExpandMode::Safe)
+            .map_err(|_clash| Stop::Error)?;
         let head = c.g.repr(head);
         let node = c.g.nodes[head.0 as usize];
         let end = c.row_rest(head).ok_or(Stop::Error)?;
@@ -1690,7 +1712,8 @@ impl Decls {
                 let slot = capture_manifest(c, &self.params[params], row.manifest, slot);
                 let info = &mut c.types.rows[type_index as usize];
                 info.manifest = slot;
-                info.flags |= ABBREV;
+                info.flags =
+                    info.flags & !(ABBREV | expand::PRIVATE) | expansion_flag(row.kind, row.flags);
             }
         }
         self.mark_group(c);

@@ -94,8 +94,11 @@ const BOTH: &[(&str, Says)] = &[
     ),
     ("type tNN = | @as(1) A", Scan(Declined::VariantRuntime)),
     ("type tNN = int = A | B", Scan(Declined::Reexport)),
-    ("type tNN = private int", Scan(Declined::PrivateType)),
-    ("type tNN = private ([> #a] as 'r)", Scan(Declined::PrivateRow)),
+    ("type tNN = private int", Checked),
+    (
+        "type tNN = private ([> #a] as 'r)",
+        Scan(Declined::PrivateRow),
+    ),
     (
         "type tNN = array<module(S)>",
         Walk(Stop::Declined(Declined::PackageType)),
@@ -259,7 +262,6 @@ fn a_declaration_declines_for_what_is_written_first() {
             "@tag(\"k\") @unboxed type t = A(int)".into(),
             Declined::VariantRuntime,
         ),
-        ("@foo type t = private int".into(), Declined::PrivateType),
         (
             "@unboxed @tag(\"k\") type t = A(int)".into(),
             Declined::Unboxed,
@@ -269,7 +271,10 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::Unboxed,
         ),
         ("type t = int = private A".into(), Declined::Reexport),
-        ("type t = private A | ...int".into(), Declined::PrivateType),
+        (
+            "type t = private A | ...int".into(),
+            Declined::VariantSpread,
+        ),
         (
             "type t = A | ...int | B({x: int})".into(),
             Declined::VariantSpread,
@@ -296,12 +301,8 @@ fn a_declaration_declines_for_what_is_written_first() {
             format!("@unboxed type t<{}>", many(65_536)),
             Declined::Unboxed,
         ),
-        (
-            "type t = module(S)\ntype u = private int".into(),
-            Declined::PrivateType,
-        ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 16]
+    ] as [(String, Declined); 14]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));

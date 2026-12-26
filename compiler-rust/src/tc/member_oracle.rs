@@ -1557,9 +1557,9 @@ impl Maker {
     /// Declare a type whose needs are declared, if it can be.
     fn declare(&mut self) -> Option<Tree> {
         let row = self.pick(DECLARED.len());
-        // A private or re-exported type of the unit declines
-        // (`Declined::PrivateType`, `Reexport`): those are the library's here.
-        if DECLARED[row].body.starts_with("private ") || DECLARED[row].body.contains(" = ") {
+        // A re-exported type of the unit declines (`Declined::Reexport`): those are the
+        // library's here.
+        if DECLARED[row].body.contains(" = ") {
             return None;
         }
         let ready = DECLARED[row]

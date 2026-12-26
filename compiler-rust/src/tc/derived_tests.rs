@@ -7,7 +7,7 @@ use super::decl_oracle::{
 use super::report_tests::{RAISED, reports_of, todays_reports_with};
 use super::unit::{Opens, Unit};
 use super::walk_oracle::{Ways, new_values_of, values_of};
-use super::{Declined, Stop, steps};
+use super::{Stop, steps};
 use crate::binary_ast::derive::fixtures::{DECLARATIONS, FAILING, LIBRARY, RECORD_LIBRARY};
 use crate::binary_ast::derive::plan::ObligationIdx;
 use crate::diagnostics::WarningConfig;
@@ -436,7 +436,7 @@ const REPLACED: &[(&str, &str, Result<(), Stop>)] = &[
     (
         "module JSON = {type rec t = private Object(dict<t>) | Null}",
         "@spice.encode type t = {x: int}",
-        Err(Stop::Declined(Declined::PrivateType)),
+        GENERAL,
     ),
     // What a record and a variant read.
     (
@@ -624,11 +624,9 @@ fn every_condition_of_an_obligation_is_asked() {
 }
 
 /// A private type of the unit is matched on by its encoder and built by its decoder, so
-/// today's checker accepts the first and refuses the second. The new checker knows no
-/// private type yet; when it does, the first is accepted here too and the second falls
-/// back.
+/// the first is accepted and the second falls back to its general form, which is refused.
 #[test]
-fn a_codec_of_a_private_type_waits_for_private_types() {
+fn a_private_type_is_encoded_and_not_decoded() {
     let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
     let mut side = around.library.worker();
     for body in ["A(int) | B", "{a: int}"] {
@@ -637,7 +635,8 @@ fn a_codec_of_a_private_type_waits_for_private_types() {
             assert_eq!(around.today(&text).is_ok(), accepted, "{text}");
             let (answer, items) = around.new_checker(&mut side, &text, true);
             assert_eq!(items, 1, "{text}");
-            assert_eq!(answer, Err(Stop::Declined(Declined::PrivateType)), "{text}");
+            let expected = if accepted { Ok(()) } else { Err(Stop::General) };
+            assert_eq!(answer.map(drop), expected, "{text}");
         }
     }
 }

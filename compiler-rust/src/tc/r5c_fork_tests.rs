@@ -943,6 +943,20 @@ fn a_warning_of_the_lowering_is_told_as_todays() {
     assert!(warnings.contains("Case.res:3:1"), "{warnings}");
 }
 
+/// A unit with private types, and one that reads them.
+#[test]
+fn private_types_compile_as_todays() {
+    let library = Library::new(&[("Far", "type p = private int\ntype v = private A | B(int)")]);
+    let texts = [
+        "type t = private int\nlet f = (x: t) => x",
+        "type t = private A | B(int)\nlet f = (x: t) => switch x { | A => 0 | B(n) => n }",
+        "type t = private {a: int, b?: int}\nlet f = (x: t) => x.a\nlet g = ({a}: t) => a",
+        "type rec t = private A(t) | B\nlet f = x => switch x { | A(A(_)) => 1 | A(B) => 2 | B => 3 }",
+        "type u = private Far.p\ntype w = private Far.v\nlet f = (x: Far.v) => switch x { | A => 0 | B(n) => n }",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+}
+
 /// What the interface hides and nothing uses is told once, by today's checker.
 #[test]
 fn a_value_that_an_interface_hides_is_told_as_todays() {
@@ -1016,7 +1030,6 @@ fn a_unit_that_is_not_accepted_takes_the_old_road() {
             Some("Multiple definition of the type name t"),
         ),
         ("module M = {type t = int}", None),
-        ("type t = private int", None),
         (
             "external f: No.t = \"%a\"",
             Some("The module or file No can't be found."),

@@ -326,6 +326,96 @@ fn units_with_an_interface_have_todays_verdict() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Programs with private types that are no row, with OCaml's verdict: what is private is
+/// matched and read, and not built.
+#[test]
+fn private_types_have_todays_verdict() {
+    let build = Build::new();
+    for (text, accepted) in [
+        ("type t = private int", true),
+        ("type t = private int\nlet f = (x: t) => (x :> int)", true),
+        ("type t = private int\nlet x: t = 1", false),
+        ("type t = private int\nlet f = (x: t): int => x", false),
+        ("type t = private A | B\nlet x = A", false),
+        (
+            "type t = private A | B\nlet f = (x: t) => switch x { | A => 1 | B => 2 }",
+            true,
+        ),
+        ("type t = private {a: int}\nlet x = {a: 1}", false),
+        ("type t = private {a: int}\nlet f = (x: t) => x.a", true),
+        (
+            "type t = private {mutable a: int}\nlet f = (x: t) => x.a = 1",
+            true,
+        ),
+        (
+            "type t = private {a: int}\nlet f = (x: t) => {...x, a: 2}",
+            false,
+        ),
+        ("type t = private {a: int}\nlet f = ({a}: t) => a", true),
+        ("type rec t = private t", false),
+        ("type rec t = private array<t>", false),
+        ("type rec t = private u and u = private t", false),
+        ("type rec t = private u and u = t", false),
+        (
+            "type rec t = private u and u = private int\nlet f = (x: t) => (x :> int)",
+            true,
+        ),
+        ("type rec t = private u and u = {a: t}", true),
+        ("type t<+'a> = private array<'a>", false),
+        ("type t<+'a> = private 'a => int", false),
+        ("type t<-'a> = private 'a => int", true),
+        ("type t<'a> = private int", true),
+        ("type t<+'a> = private int", true),
+        ("type t<'a> = private {a: 'a}", true),
+        ("type t<+'a> = private {mutable a: 'a}", false),
+        ("type rec t<'a> = private array<t<array<'a>>>", false),
+        ("type t<'a> = private 'a constraint 'a = int", true),
+        (
+            "type t = private int\ntype u = private t\nlet f = (x: u) => (x :> int)",
+            true,
+        ),
+        (
+            "type t = private int\nlet a: array<t> = []\nlet f = () => (a :> array<int>)",
+            false,
+        ),
+        (
+            "type t = private int\nlet f = (x: t) => switch x { | 1 => 1 | _ => 2 }",
+            false,
+        ),
+        ("type t = private A(int)\nlet f = (A(n): t) => n", true),
+        (
+            "type rec t = private A(t) | B\nlet f = (x: t) => switch x { | A(A(_)) => 1 | A(B) => 2 | B => 3 }",
+            true,
+        ),
+        ("@immediate type t = private int", true),
+        ("@immediate type t = private string", false),
+        (
+            "type t = private option<int>\nlet f = (x: t) => switch x { | Some(n) => n | None => 0 }",
+            false,
+        ),
+        (
+            "type u = {a: int}\ntype t = private u\nlet f = (x: t) => x.a",
+            false,
+        ),
+        ("type u = A | B\ntype t = private u\nlet x: t = A", false),
+        (
+            "type u = A | B\ntype t = private u\nlet f = (x: t) => switch x { | A => 1 | B => 2 }",
+            false,
+        ),
+        ("type t = private int => int\nlet f = (x: t) => x(1)", false),
+        (
+            "type t = private {a: int, b: int}\nlet f = (x: t) => {let {a} = x; a}",
+            true,
+        ),
+        (
+            "type t = private (int, int)\nlet f = (x: t) => {let (a, _) = x; a}",
+            false,
+        ),
+    ] {
+        assert_eq!(build.accepts("Case", text), accepted, "{text}");
+    }
+}
+
 /// The opens and flags a file sets for itself, and those of the build.
 #[test]
 fn a_unit_is_checked_with_its_opens() {
