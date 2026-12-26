@@ -1,0 +1,9 @@
+Warning number 102
+  /.../fixtures/Cross_exported_comparison/Lib.res:3:1-43
+
+  1 │ let first = 1
+  2 │ 
+  3 │ external equal: ('a, 'a) => bool = "%equal"
+  4 │ 
+
+  Polymorphic comparison introduced (maybe unsafe)

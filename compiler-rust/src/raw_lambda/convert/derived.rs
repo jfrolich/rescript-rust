@@ -350,7 +350,7 @@ impl<S: Steps> Lowering<'_, S> {
                         self.table.resolved(obligation).instance(),
                         self.env,
                         desc.val_type,
-                        Some(loc),
+                        Some(super::PrimitiveLoc::Use(loc)),
                     ),
                     _ => {
                         let path = self.table.resolved(obligation).path();

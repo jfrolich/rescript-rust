@@ -225,7 +225,7 @@ fn translate_type_declaration_params<'a>(
                 let typed_param = |desc, type_ref| TypedCoreType {
                     ctyp_desc: desc,
                     ctyp_type: type_ref,
-                    ctyp_env: EnvRef(0),
+                    ctyp_env: EnvRef::NONE,
                     ctyp_loc: core_type.ptyp_loc,
                     ctyp_attributes: core_type.ptyp_attributes.clone(),
                 };
@@ -1232,7 +1232,7 @@ pub(crate) fn include_external_as_value<'a>(
         mod_desc: ModuleExprDesc::Tmod_structure(Structure {
             str_items: tctx.typed.push_structure_items(vec![item]),
             str_type: signature,
-            str_final_env: EnvRef(0),
+            str_final_env: EnvRef::NONE,
         }),
         mod_loc: loc,
         mod_type: structure_mty.clone(),
@@ -1261,7 +1261,7 @@ pub(crate) fn include_external_as_value<'a>(
     Ok(StructureItem {
         str_desc: include,
         str_loc: loc,
-        str_env: EnvRef(0),
+        str_env: EnvRef::NONE,
     })
 }
 
@@ -3578,7 +3578,7 @@ fn build_spread_constructor(
                     .map(|&texpr| TypedCoreType {
                         ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                         ctyp_type: texpr,
-                        ctyp_env: EnvRef(0),
+                        ctyp_env: EnvRef::NONE,
                         ctyp_loc: source_cd_loc,
                         ctyp_attributes: decl_attrs_to_parser_attrs(
                             arena,
@@ -3640,7 +3640,7 @@ fn build_spread_constructor(
                             ld_type: ta.push_core_type(TypedCoreType {
                                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                                 ctyp_type: l.ld_type,
-                                ctyp_env: EnvRef(0),
+                                ctyp_env: EnvRef::NONE,
                                 ctyp_loc: label_loc,
                                 ctyp_attributes: Attributes::new(),
                             }),
@@ -3681,7 +3681,7 @@ fn build_spread_constructor(
     let spread_cd_res = source_cstr.cd_res.map(|ty| TypedCoreType {
         ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
         ctyp_type: ty,
-        ctyp_env: EnvRef(0),
+        ctyp_env: EnvRef::NONE,
         ctyp_loc: source_cd_loc,
         ctyp_attributes: Attributes::new(),
     });
@@ -12951,7 +12951,7 @@ fn transl_signature_items<'a>(
 
         let typed_item = TypedSignatureItem {
             sig_desc: desc,
-            sig_env: EnvRef(0),
+            sig_env: EnvRef::NONE,
             sig_loc: loc,
         };
         typed_items.push(typed_item);
@@ -13064,7 +13064,7 @@ fn type_structure_unscoped<'a>(
     let structure = Structure {
         str_items: tctx.typed.push_structure_items(typed_items),
         str_type: sig_items,
-        str_final_env: EnvRef(0),
+        str_final_env: EnvRef::NONE,
     };
 
     Ok((structure, current_env))
@@ -13210,7 +13210,7 @@ pub fn check_nongen_schemes(
 /// only when one constructor is a rebind. Cost: O(constructors) to look for a
 /// rebind; for one, a `store_typed_env` (one table lookup, and one `Env`
 /// clone the first time this environment is stored). Without a rebind it
-/// is `EnvRef(0)`, the placeholder every other item carries.
+/// is `EnvRef::NONE`, the placeholder every other item carries.
 fn extension_item_env<'c>(
     tctx: &TypeCheckContext<'_>,
     env: &Env,
@@ -13221,7 +13221,7 @@ fn extension_item_env<'c>(
     }) {
         tctx.type_ctx.store_typed_env(env)
     } else {
-        EnvRef(0)
+        EnvRef::NONE
     }
 }
 
@@ -14036,7 +14036,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![],
                 env.clone(),
@@ -14051,7 +14051,7 @@ fn type_structure_item<'a>(
                     StructureItem {
                         str_desc: StructureItemDesc::Tstr_derived(*idx),
                         str_loc: loc,
-                        str_env: EnvRef(0),
+                        str_env: EnvRef::NONE,
                     },
                     discharged.sig_items,
                     discharged.env,
@@ -14109,7 +14109,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 sig_items,
                 new_env,
@@ -14221,7 +14221,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![sig_item],
                 new_env,
@@ -14467,7 +14467,7 @@ fn type_structure_item<'a>(
                                 TypedCoreType {
                                     ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                                     ctyp_type: type_ref,
-                                    ctyp_env: EnvRef(0),
+                                    ctyp_env: EnvRef::NONE,
                                     ctyp_loc: core_type.ptyp_loc,
                                     ctyp_attributes: core_type.ptyp_attributes.clone(),
                                 },
@@ -14487,7 +14487,7 @@ fn type_structure_item<'a>(
                                 TypedCoreType {
                                     ctyp_desc: TypedCoreTypeDesc::Ttyp_var(Some(name.to_string())),
                                     ctyp_type: type_ref,
-                                    ctyp_env: EnvRef(0),
+                                    ctyp_env: EnvRef::NONE,
                                     ctyp_loc: core_type.ptyp_loc,
                                     ctyp_attributes: core_type.ptyp_attributes.clone(),
                                 },
@@ -15886,7 +15886,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 item_sig,
                 new_env,
@@ -16027,7 +16027,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 item_sig,
                 new_env,
@@ -16210,7 +16210,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 item_sig,
                 new_env,
@@ -16262,7 +16262,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![crate::types::decl::SignatureItem::SigModtype(
                     mtd_id, decl_mtd,
@@ -16364,7 +16364,7 @@ fn type_structure_item<'a>(
                     // typemod.ml:1603 `str_loc = pstr.pstr_loc` for every item;
                     // `type_open` keeps `popen_loc` for its own warnings.
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![],
                 new_env,
@@ -16589,7 +16589,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 item_sig,
                 new_env,
@@ -16605,7 +16605,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![],
                 env.clone(),
@@ -16826,7 +16826,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                             TypedCoreType {
                                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                                 ctyp_type: type_ref,
-                                ctyp_env: EnvRef(0),
+                                ctyp_env: EnvRef::NONE,
                                 ctyp_loc: core_type.ptyp_loc,
                                 ctyp_attributes: core_type.ptyp_attributes.clone(),
                             },
@@ -16846,7 +16846,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                             TypedCoreType {
                                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(Some(name.to_string())),
                                 ctyp_type: type_ref,
-                                ctyp_env: EnvRef(0),
+                                ctyp_env: EnvRef::NONE,
                                 ctyp_loc: core_type.ptyp_loc,
                                 ctyp_attributes: core_type.ptyp_attributes.clone(),
                             },
