@@ -16916,7 +16916,9 @@ units fall back for a library that is curried or has other names; the census of 
 
 ### 10.27 R6f as designed: interfaces, inclusion, private and re-exported types
 
-Replaces 6.9 (f). Decisions are numbered from 260. Nothing is built and no figure is measured. Files without a directory are in
+Replaces 6.9 (f). Decisions are numbered from 260. Built: the comparison of values and types, private rows included, and the end of a unit
+with an interface. Not built: modules and exceptions, the printed text of its warning 3, the coercion's way to the lowering (264; such a unit keeps the old road, `Missing::Interface`),
+re-exports and private types (268, 269). No figure is measured. Files without a directory are in
 compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc/include.rs`; arms in `decl.rs`, `unit.rs`, `walk/structure.rs`.
 
 260. **One comparison, three callers.** `Includes::include(have, want)` compares two structures: a unit with its interface, a module inside
@@ -16964,7 +16966,7 @@ compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc
       published, and the implementation publishes nothing.
 265. **The end of a unit with an interface** (typemod.ml:1831-1856). `check_js_names` and `check_nongen_schemes` are NOT asked of the implementation. The inclusion
     runs in place of `Scopes::mark_exported`, before the delayed checks: a match on a weak variable is checked with the type the interface gives it.
-    `Unit::has_interface` becomes `interface: Option<Arc<Segment>>`; it is entered with `Scopes::add_unit` past the hidden name and is not logged as read.
+    The interface is read with `UnitSource::interface`, past the rule that hides a unit from itself, and is not logged as read. A unit whose interface is not found declines.
     A unit without an interface keeps today's end, without a comparison: its signature is included in itself but for one case, a `t#row` in a value (R6b).
 266. **Marks.** A pair marks the implementation's value, type or module as used, before it is compared (1217-1236 of env.ml). Constructors are
     marked when both sides are variants: POSITIVE when the implementation's type is private or the interface's is public, else PRIVATIZE. So an abstract type warns 37 for each
@@ -17029,5 +17031,5 @@ POSITIVE; hidden values not counted in a unit, or counted in a module; the delay
 **Shown by** pairs of files: the interface is the printed type of the implementation, then changed in one place, half of them wrong, with a third unit that uses the exports. Compared with today's
 checker and OCaml: verdict, place, warnings, the coercion, the JavaScript in both module formats, and the interface's `.cmi` node for node.
 
-**Unsure.** (1) Whether the order of the binders is that of OCaml's signature for every pattern of a `let`: position and publication have to use one order. (2) Whether anything reads the
+**Unsure.** (1) Answered: the order of the binders is that of OCaml's signature, in a unit and in a module (`the_binders_of_a_module_are_in_the_order_of_its_signature`); `...rest` in a record pattern, which declines, would not be. (2) Whether anything reads the
 units an interface names as read by its implementation (165); the comparison under `both` decides. (3) Answered by 297: R6d takes neither ALIAS rows nor a form of its own.

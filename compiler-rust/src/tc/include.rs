@@ -1,7 +1,7 @@
 //! The inclusion of one signature in another (`Includemod`, `Includecore`;
 //! CHECKER_REWRITE.md 10.27): whether a structure has what a published
 //! signature asks for, and where each runtime item of that signature is found
-//! in it. Built so far: values and types (`same_declaration`). An item of any other
+//! in it. Built so far: values, externals and types (`same_declaration`). An item of any other
 //! kind declines.
 //!
 //! The types of the wanted signature stand for those of the structure: before
