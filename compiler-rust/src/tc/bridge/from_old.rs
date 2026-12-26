@@ -191,6 +191,7 @@ pub(crate) fn hold_segment(
 pub(crate) fn check_published(
     unit: &std::sync::Arc<crate::cmi::portable_types::PortablePersStruct>,
     checked: Option<&Segment>,
+    values: Option<&str>,
 ) -> Result<(), String> {
     // Reference printing must not fill caches or overlays in the compiling
     // worker's context. This reader borrows the same immutable world.
@@ -216,6 +217,12 @@ pub(crate) fn check_published(
         let new = crate::tc::canonical::exact_signature(checked);
         compare_text(&unit.ps_name, "new checker", &today, &new)?;
         log::debug!(target: "rescript_checker", "tc-published {}", unit.ps_name);
+    } else if let Some(values) = values {
+        // Of a unit whose modules cannot be published yet; see `tc::nested_values` for
+        // what removes it. Its types, attributes and places are not compared.
+        let today = crate::tc::nested_values::values_of_segment(&segment);
+        compare_text(&unit.ps_name, "values of the new checker", &today, values)?;
+        log::debug!(target: "rescript_checker", "tc-values-compared {}", unit.ps_name);
     }
     log::debug!(target: "rescript_checker", "tc-segment-canonical {}", unit.ps_name);
     Ok(())
@@ -1758,8 +1765,8 @@ external \"==": ('a, 'a) => bool = "%equal"
             assert!(Arc::ptr_eq(segment, &results[0].0));
             assert!(Arc::ptr_eq(restored, &results[0].1));
         }
-        check_published(&used, None).expect("cached conversions match the old text");
-        check_published(&used, None).expect("repeated requests reuse both conversions");
+        check_published(&used, None, None).expect("cached conversions match the old text");
+        check_published(&used, None, None).expect("repeated requests reuse both conversions");
         assert_eq!(world.conversion_counts(&used), [1, 1]);
         assert_eq!(world.conversion_counts(&unused), [0, 0]);
     }
@@ -1967,7 +1974,7 @@ module Nested = {
             None,
         )
         .expect("compiles");
-        check_published(&result.pers_struct.expect("published signature"), None)
+        check_published(&result.pers_struct.expect("published signature"), None, None)
             .expect("constraint parameter names match");
     }
 
@@ -1997,7 +2004,7 @@ module Nested = {
                 None,
             )
             .expect("compiles");
-            if let Err(error) = check_published(&result.pers_struct.expect("published signature"), None) {
+            if let Err(error) = check_published(&result.pers_struct.expect("published signature"), None, None) {
                 mismatches.push(format!("{source}: {error}"));
             }
         }
@@ -2031,7 +2038,7 @@ module Nested = {
         )
         .expect("compiles");
         let unit = result.pers_struct.expect("published signature");
-        check_published(&unit, None).expect("both printers agree");
+        check_published(&unit, None, None).expect("both printers agree");
         let ctx = crate::types::context::TypeContext::new(std::sync::Arc::new(
             crate::context::IdGenerator::new(),
         ));
@@ -2061,7 +2068,7 @@ module Nested = {
         )
         .expect("compiles");
         let unit = result.pers_struct.expect("the published signature");
-        check_published(&unit, None).expect("independent canonical parity");
+        check_published(&unit, None, None).expect("independent canonical parity");
         unit.with_shared_graph(|published| {
             let segment = from_old(Input {
                 graph: &published.graph,

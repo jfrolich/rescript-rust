@@ -63,6 +63,11 @@ fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
     (!parser.has_errors()).then(|| (parser.into_arena(), structure))
 }
 
+/// Whether the text parses.
+pub(super) fn is_program(text: &str) -> bool {
+    parse(text).is_some()
+}
+
 /// A location as a report writes it.
 pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));

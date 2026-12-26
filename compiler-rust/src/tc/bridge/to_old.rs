@@ -4296,7 +4296,7 @@ mod round_trip {
             )
             .unwrap_or_else(|error| panic!("seed {seed}: {error}\nSOURCE:\n{source}"));
             let unit = result.pers_struct.expect("generated published signature");
-            super::super::from_old::check_published(&unit, None)
+            super::super::from_old::check_published(&unit, None, None)
                 .unwrap_or_else(|error| panic!("seed {seed}: {error}\nSOURCE:\n{source}"));
         }
     }

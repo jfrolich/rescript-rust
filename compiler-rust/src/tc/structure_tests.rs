@@ -5,9 +5,10 @@
 use super::bridge::rows::missing;
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
 use super::report_tests::{new_reports, todays_reports};
+use super::structure_oracle::generate;
 use super::unit::Worker;
 use super::walk::ErrorKind;
-use super::walk_oracle::{Ways, new_values, old_values};
+use super::walk_oracle::{Ways, new_values, old_values, old_values_in};
 use super::{Declined, Stop, steps};
 use crate::driver::{CompilerOptions, compile_source_in_process};
 
@@ -45,6 +46,70 @@ fn new(side: &mut NewSide, text: &str) -> Result<(), Stop> {
         .map(drop)
 }
 
+/// What differs between the checkers in a unit both accept: the types of the values,
+/// those of its modules too, then the warnings with their places and texts.
+fn difference(library: &Library, side: &mut NewSide, text: &str) -> Option<String> {
+    let old = old_values_in(&library.registry, &[], text);
+    let new = new_values(side, text, Ways::default());
+    if old != new {
+        return Some(format!("{text}\n  today {old:?}\n  new   {new:?}"));
+    }
+    let old = todays_reports(library, &[], text);
+    let new = new_reports(side, &[], text);
+    (old != new).then(|| format!("{text}\n  today {old:#?}\n  new   {new:#?}"))
+}
+
+/// Generated units ([`generate`]), or those of the file `TC_TEXT`, which `////`
+/// separates: the verdict, and [`difference`] where both accept.
+#[test]
+fn generated_units_of_modules_agree() {
+    let texts: Vec<String> = match std::env::var("TC_TEXT") {
+        Ok(file) => {
+            let file = std::fs::read_to_string(file).expect("the file of TC_TEXT");
+            let texts = file.split("////").skip(1);
+            texts
+                .map(|text| text.split_once('\n').expect("a name first").1.to_string())
+                .collect()
+        }
+        Err(_) => (0..3_000).map(generate).collect(),
+    };
+    // The units his programs name are the ones of `member_tests`.
+    let library = match std::env::var("TC_TEXT") {
+        Ok(_) => super::member_oracle::whole_library(),
+        Err(_) => Library::new(&[]),
+    };
+    let mut side = library.worker();
+    let (mut accepted, mut refused, mut declined, mut unparsed) = (0, 0, 0, 0);
+    let mut wrong = Vec::new();
+    for text in &texts {
+        if !super::member_tests::is_program(text) {
+            unparsed += 1;
+            continue;
+        }
+        let (old, new) = (today(&library, text), new(&mut side, text));
+        match (old, new) {
+            (_, Err(Stop::Declined(_))) => declined += 1,
+            (false, Err(Stop::Error)) => refused += 1,
+            (true, Ok(())) => {
+                accepted += 1;
+                wrong.extend(difference(&library, &mut side, text));
+            }
+            (old, new) => wrong.push(format!("{text}\n  today {old}, new {new:?}")),
+        }
+    }
+    println!(
+        "{} units: {accepted} accepted and compared, {refused} refused, {declined} declined, {unparsed} no program; {} differ",
+        texts.len(),
+        wrong.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong[..wrong.len().min(8)].join("\n\n")
+    );
+    assert!(accepted * 5 > texts.len(), "{accepted} accepted");
+}
+
 /// Whether each program is accepted, by its text and by both checkers.
 fn judged(programs: &[(&str, bool)], before: &str) {
     let library = Library::new(&[("Dep", DEP)]);
@@ -58,6 +123,8 @@ fn judged(programs: &[(&str, bool)], before: &str) {
             wrong.push(format!(
                 "{program}\n  expected {accepted}, today {old}, new {new:?}"
             ));
+        } else if accepted && let Some(difference) = difference(&library, &mut side, &text) {
+            wrong.push(difference);
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));

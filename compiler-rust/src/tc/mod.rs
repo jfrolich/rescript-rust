@@ -196,6 +196,7 @@ pub(crate) mod exhaust;
 pub(crate) mod module;
 pub mod warnings;
 mod report;
+pub(crate) mod nested_values;
 mod generalize;
 pub mod unit;
 // R6g: derived items (CHECKER_REWRITE.md 10.26). What it leaves is read by the
@@ -284,3 +285,5 @@ mod r6e_tests;
 mod report_tests;
 #[cfg(test)]
 mod structure_tests;
+#[cfg(test)]
+mod structure_oracle;
