@@ -1510,7 +1510,8 @@ pub fn effect_value_location(b: &mut Bir, value: NodeId) {
 /// J-M14, O:339 push_effect_expression (js_output.ml:64): nothing for a
 /// strictly pure value, else one statement of the whole value. A sequence is
 /// split by the flatten pass, after the rules of `if` have read it as one
-/// statement. An assignment keeps the location of its unit pair.
+/// statement. The location of a pair of a store and `undefined` goes with the
+/// pair ([`effect_value_location`] is for a store compiled for its effect).
 #[cfg(test)]
 pub fn jm14_push_effect_expression(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
     jm14_effect_expression(b, value, &mut |statement| statements.push(statement));
@@ -1521,7 +1522,6 @@ pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(
     if super::facts::strictly_pure(b, value) {
         return discard_pure_effect(b, value);
     }
-    effect_value_location(b, value);
     jm14_s_exp(b, value, sink);
 }
 /// J-M14, O:368 push_s_exp: only numbers/undefined and trivial comma arms drop.

@@ -173,11 +173,13 @@ macro_rules! pooled_table {
 
 pooled_table!((), VISIT_SET_POOL);
 pooled_table!(TypeExprRef, REF_TABLE_POOL);
+pooled_table!(bool, FLAG_TABLE_POOL);
 
 /// Drop this thread's pooled visit tables.
 pub(crate) fn release_thread_pools() {
     VISIT_SET_POOL.with(|pool| pool.borrow_mut().clear());
     REF_TABLE_POOL.with(|pool| pool.borrow_mut().clear());
+    FLAG_TABLE_POOL.with(|pool| pool.borrow_mut().clear());
 }
 
 /// A cleared table borrowed from the thread's pool, returned on drop.
@@ -227,6 +229,11 @@ pub(crate) fn visit_set() -> Pooled<TypeVisitSet> {
 
 /// A pooled, empty map from type nodes to type nodes (copy memo tables).
 pub(crate) fn ref_table() -> Pooled<TypeNodeTable<TypeExprRef>> {
+    Pooled::take()
+}
+
+/// A pooled, empty map from type nodes to a flag.
+pub(crate) fn flag_table() -> Pooled<TypeNodeTable<bool>> {
     Pooled::take()
 }
 

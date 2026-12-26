@@ -965,13 +965,17 @@ impl<'a> Walker<'a> {
     /// `Ppat_construct` (1606-1611): the types of the member's arguments pushed on
     /// `WalkState::values`, its result unified with `expected`. One instance of
     /// the member and one unification; O(1) for a constant constructor whose type
-    /// is written there. Answers the type, the member's own when `expected` is
+    /// is written there and which states no result. Answers the type, the member's own when `expected` is
     /// `Ty(NONE)`.
     pub fn construct_types(&mut self, member: u32, expected: Ty) -> Result<Ty, Clash> {
         let row = self.decls.members[member as usize];
         let count = (row.flags >> MEMBER_ARGS_SHIFT) as usize;
         let own = self.annot.c.g.nodes[row.result.0 as usize].a;
-        if count == 0 && expected.0 != NONE && self.is_constructor(own, expected) {
+        if count == 0
+            && row.flags & MEMBER_RESULT == 0
+            && expected.0 != NONE
+            && self.is_constructor(own, expected)
+        {
             return Ok(expected);
         }
         let mut copies = std::mem::take(&mut self.decls.uses.copies);
@@ -1050,7 +1054,7 @@ impl<'a> Walker<'a> {
         let member = self.constructor(lid, expected, PATTERN, loc)?;
         let flags = self.decls.members[member as usize].flags;
         if flags & MEMBER_RESULT != 0 {
-            return Err(Stop::Declined(Declined::GadtConstructor));
+            return Err(Stop::Declined(Declined::GadtMatch));
         }
         let arity = (flags >> MEMBER_ARGS_SHIFT) as usize;
         let written = arena.pat_list(arguments.txt);

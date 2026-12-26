@@ -241,6 +241,16 @@ fn latin1_dump(bytes: Vec<u8>) -> String {
 pub type WarningLocations =
     std::sync::Arc<dyn Fn() -> Option<crate::parse_arena::ParseArena> + Send + Sync>;
 
+/// Whether `loc`, of a located compile, is a declaration of a unit that was
+/// checked without locations: it names a file but no position. Cost: O(1).
+fn is_unlocated_declaration(arena: &ParseArena, loc: LocIdx) -> bool {
+    if !arena.stores_locations() {
+        return false;
+    }
+    let start = arena.loc_start(loc);
+    start.line == 0 && !matches!(arena.get_string(start.file_name), "" | "_none_")
+}
+
 /// Place the warnings of a location-free compile in a located parse of the
 /// same source (`warning_locations` of the syntax that was checked),
 /// replacing each warning's location identity with the matching location
@@ -826,6 +836,10 @@ pub struct CompilerOptions {
     /// locations (the same frontend included). Warnings are then placed in
     /// that parse instead of compiling the unit a second time.
     pub warning_locations: Option<WarningLocations>,
+    /// The interfaces of other units may have been checked without locations,
+    /// and the build can check them again with locations. A warning at a
+    /// declaration of one of them then returns [`LocationRetry::Diagnostic`].
+    pub unlocated_interfaces: bool,
     /// Warning enable/disable specs from `-w` flags.
     pub warning_specs: Vec<String>,
     /// Warning-as-error specs from `-warn-error` flags.
@@ -1104,6 +1118,7 @@ impl Default for CompilerOptions {
             open_modules: Vec::new(),
             collect_unit_reads: false,
             warning_locations: None,
+            unlocated_interfaces: false,
             warning_specs: Vec::new(),
             warning_error_specs: Vec::new(),
             source_filename: None,
@@ -5167,6 +5182,8 @@ fn format_variance((co, cn, inj): (bool, bool, bool)) -> String {
     output
 }
 
+/// `Bad_variance` (typedecl.ml:2307-2342): one filled box, whose lines break
+/// only where the next words do not fit.
 fn format_bad_variance_report(
     arena: &ParseArena,
     source: &str,
@@ -5176,33 +5193,46 @@ fn format_bad_variance_report(
     actual: (bool, bool, bool),
     expected: (bool, bool, bool),
 ) -> String {
-    let message = match param_index {
-        -1 => format!(
-            "In this definition, a type variable has a variance that\nis not reflected by its occurrence in type parameters.\nIt was expected to be {}, but it is {}.",
-            format_variance(expected),
-            format_variance(actual),
+    let (first, second, subject) = match param_index {
+        -1 => (
+            "In this definition, a type variable has a variance that",
+            "is not reflected by its occurrence in type parameters.",
+            Some("It".to_string()),
         ),
-        -2 => "In this definition, a type variable cannot be deduced\nfrom the type parameters."
-            .to_string(),
-        -3 => format!(
-            "In this definition, a type variable has a variance that\ncannot be deduced from the type parameters.\nIt was expected to be {}, but it is {}.",
-            format_variance(expected),
-            format_variance(actual),
+        -2 => (
+            "In this definition, a type variable cannot be deduced",
+            "from the type parameters.",
+            None,
         ),
-        _ => {
-            let param_index = param_index as usize;
-            format!(
-                "In this definition, expected parameter variances are not satisfied.\nThe {}{} type parameter was expected to be {},\nbut it is {}.",
-                param_index,
-                variance_suffix(param_index),
-                format_variance(expected),
-                format_variance(actual),
-            )
-        }
+        -3 => (
+            "In this definition, a type variable has a variance that",
+            "cannot be deduced from the type parameters.",
+            Some("It".to_string()),
+        ),
+        n => (
+            "In this definition, expected parameter",
+            "variances are not satisfied.",
+            Some(format!("The {n}{} type parameter", variance_suffix(n as usize))),
+        ),
     };
-    format_compiler_error_report(arena, source, filename, loc, &message)
+    let message = type_clash::render_error_message(|ppf| {
+        ppf.open_box(crate::parser::formatter::BoxKind::Box, 0);
+        ppf.str(first);
+        ppf.space();
+        ppf.str(second);
+        if let Some(subject) = subject {
+            ppf.space();
+            ppf.str(&format!("{subject} was expected to be {},", format_variance(expected)));
+            ppf.space();
+            ppf.str(&format!("but it is {}.", format_variance(actual)));
+        }
+        ppf.close_box();
+    });
+    format_compiler_error_report_formatted(arena, source, filename, loc, &message)
 }
 
+/// The report of a warning. Its location can be in another file, whose text
+/// is then read, as OCaml does (location.ml:143): an external's declaration.
 fn format_compiler_warning_report(
     arena: &ParseArena,
     source: &str,
@@ -5211,6 +5241,15 @@ fn format_compiler_warning_report(
 ) -> String {
     let start_pos = arena.loc_start(warning.loc);
     let end_pos = arena.loc_end(warning.loc);
+    let loc_file = arena.get_string(start_pos.file_name);
+    let foreign = !matches!(loc_file, "" | "_none_") && loc_file != filename;
+    let foreign_source = foreign.then(|| std::fs::read(loc_file).ok()).flatten();
+    let foreign_source = foreign_source.map(crate::source_text::latin1_bytes_to_string);
+    let (filename, source) = if foreign {
+        (loc_file, foreign_source.as_deref())
+    } else {
+        (filename, Some(source))
+    };
     let mut output = String::new();
     code_frame::mark_color_setup();
 
@@ -5233,12 +5272,15 @@ fn format_compiler_warning_report(
         output.push_str("\n\n");
         // OCaml `Location.print ~message_kind`: `Code_frame.print ~is_warning`
         // is false for a warning configured as an error (location.ml:143-155).
-        output.push_str(&if warning.is_error {
-            code_frame::print(source, start_pos, end_pos)
-        } else {
-            code_frame::print_warning(source, start_pos, end_pos)
-        });
-        output.push('\n');
+        // A file that cannot be read has no frame.
+        if let Some(source) = source {
+            output.push_str(&if warning.is_error {
+                code_frame::print(source, start_pos, end_pos)
+            } else {
+                code_frame::print_warning(source, start_pos, end_pos)
+            });
+            output.push('\n');
+        }
     }
 
     let indent_after_blank = !matches!(
@@ -5323,6 +5365,26 @@ fn format_type_warnings(
         output.push_str(&crate::source_text::decode_internal_utf8_runs(&report));
     }
     output
+}
+
+/// The files other than `filename` in which `warnings` are reported, each once.
+/// Cost: O(1) a warning, and O(such files) for one in another file.
+fn other_warned_files(
+    arena: &ParseArena,
+    filename: &str,
+    warnings: &[TypeCoreWarning],
+) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for warning in warnings {
+        let file = arena.get_string(arena.loc_start(warning.loc).file_name);
+        if !matches!(file, "" | "_none_")
+            && file != filename
+            && !files.iter().any(|known| known == file)
+        {
+            files.push(file.to_string());
+        }
+    }
+    files
 }
 
 /// The source text an in-process compile reports diagnostics against. Like
@@ -6970,7 +7032,7 @@ fn compile_source_to_js_with_options_inner(
         .into());
     }
 
-    if has_resi {
+    let interface_inclusion = if has_resi {
         check_compunit_inclusion_for_errors(
             &mut tctx,
             &env,
@@ -6979,8 +7041,10 @@ fn compile_source_to_js_with_options_inner(
             &|| source.to_string(),
             filename,
             current_unit_name.as_deref(),
-        )?;
-    }
+        )?
+    } else {
+        None
+    };
 
     // OCaml compiler/ml/typemod.ml:1755-1758 reads the compiled interface
     // through Env.read_signature; persistent Env errors raised there abort
@@ -7165,16 +7229,11 @@ fn compile_source_to_js_with_options_inner(
     let lambda_start_stamp = synchronize_lambda_start_stamp(type_ctx);
 
     let unit_name = options.current_unit_name().unwrap_or_default();
-    let implementation_coercion = inferred_implementation_coercion.unwrap_or_else(|| {
-        compute_raw_implementation_coercion(
-            &mut tctx,
-            type_ctx,
-            &env,
-            &typed_structure,
-            options,
-            has_resi,
-        )
-    });
+    let implementation_coercion = implementation_coercion(
+        &mut tctx,
+        inferred_implementation_coercion,
+        interface_inclusion,
+    );
     let raw_arena = crate::raw_lambda::RawArena::for_typed_exprs(tctx.typed.expr_count());
     let mut raw_converter =
         crate::raw_lambda::convert::RawLambdaConverter::with_start_stamp_and_unit_name(
@@ -7443,188 +7502,22 @@ fn compile_source_to_js_with_options_inner(
     result
 }
 
-/// Build a structural module coercion by matching interface items to implementation
-/// positions by name, without type-checking. Used as a fallback when `compunit`
-/// fails due to type representation differences (e.g., OCaml CMI stamps vs Rust stamps).
-///
-/// This matches OCaml's `Tcoerce_structure` behavior: for each runtime component
-/// in the interface signature, find its runtime position in the implementation
-/// signature and emit a `(pos, Tcoerce_none)` entry. Items in the implementation
-/// that don't appear in the interface are excluded from the export block.
-fn build_name_based_coercion(
-    impl_sig: &crate::types::decl::Signature,
-    intf_sig: &crate::types::decl::Signature,
-    env: crate::types::typedtree::EnvRef,
+/// The coercion Translmod uses: to the inferred signature, or to the
+/// interface, whose inclusion warnings are reported here. Neither when the
+/// interface was not found. An implementation that does not match has been
+/// refused before.
+fn implementation_coercion(
+    tctx: &mut TypeCheckContext<'_>,
+    inferred: Option<crate::types::typedtree::ModuleCoercion>,
+    inclusion: Option<CompunitInclusion>,
 ) -> crate::types::typedtree::ModuleCoercion {
-    use crate::types::decl::{AliasPresence, ModuleType, SignatureItem, ValueKind};
-    use crate::types::includemod::is_runtime_component;
-    use crate::types::typedtree::{EnvRef, ModuleCoercion, PrimitiveCoercion};
-
-    fn module_type_coercion(
-        impl_mty: &ModuleType,
-        intf_mty: &ModuleType,
-        env: EnvRef,
-    ) -> ModuleCoercion {
-        match (impl_mty, intf_mty) {
-            (
-                ModuleType::MtyAlias(pres_impl, impl_path),
-                ModuleType::MtyAlias(pres_sig, intf_path),
-            ) => {
-                // OCaml `try_modtypes` first compares normalized alias paths,
-                // then only emits `Tcoerce_alias` for absent implementation
-                // aliases matched against present interface aliases
-                // (compiler/ml/includemod.ml:209-228). Same absent aliases are
-                // runtime-empty on both sides, so the fallback must keep them
-                // identity instead of materializing the target module.
-                if impl_path.same(intf_path)
-                    && matches!(pres_impl, AliasPresence::MtaAbsent)
-                    && matches!(pres_sig, AliasPresence::MtaPresent)
-                {
-                    ModuleCoercion::Tcoerce_alias(
-                        EnvRef(0),
-                        **impl_path,
-                        Box::new(ModuleCoercion::Tcoerce_none),
-                    )
-                } else {
-                    ModuleCoercion::Tcoerce_none
-                }
-            }
-            (ModuleType::MtyAlias(AliasPresence::MtaAbsent, impl_path), _) => {
-                // OCaml wraps an absent implementation alias when the
-                // interface expects an expanded module type
-                // (compiler/ml/includemod.ml:230-241). This name-based
-                // fallback cannot safely expand the target after the real
-                // inclusion check failed, so preserve the existing alias
-                // coercion at the same boundary.
-                ModuleCoercion::Tcoerce_alias(
-                    EnvRef(0),
-                    **impl_path,
-                    Box::new(ModuleCoercion::Tcoerce_none),
-                )
-            }
-            (ModuleType::MtySignature(impl_sig), ModuleType::MtySignature(intf_sig)) => {
-                // OCaml recurses into submodule signatures when building
-                // structural coercions (compiler/ml/includemod.ml:253-292,
-                // 329-342), so an interface can hide fields inside an exported
-                // module without leaking the implementation block shape.
-                build_name_based_coercion(impl_sig, intf_sig, env)
-            }
-            (
-                ModuleType::MtyFunctor {
-                    result: impl_result,
-                    ..
-                },
-                ModuleType::MtyFunctor {
-                    result: intf_result,
-                    ..
-                },
-            ) => {
-                let result = module_type_coercion(impl_result, intf_result, env);
-                if matches!(result, ModuleCoercion::Tcoerce_none) {
-                    ModuleCoercion::Tcoerce_none
-                } else {
-                    // OCaml represents functor inclusion as a result coercion
-                    // over the applied body (compiler/ml/includemod.ml:144-166;
-                    // compiler/ml/translmod.ml:160-168). This fallback is used
-                    // only after the real inclusion check failed, so keep the
-                    // argument side identity and preserve the observable result
-                    // export shape.
-                    ModuleCoercion::Tcoerce_functor(
-                        Box::new(ModuleCoercion::Tcoerce_none),
-                        Box::new(result),
-                    )
-                }
-            }
-            _ => ModuleCoercion::Tcoerce_none,
+    match (inferred, inclusion) {
+        (Some(coercion), _) => coercion,
+        (None, Some(inclusion)) => {
+            report_compunit_inclusion_warnings(tctx, inclusion.warnings);
+            inclusion.coercion
         }
-    }
-
-    // Build name → runtime_position map from the implementation signature.
-    // OCaml indexes every implementation component with the current runtime
-    // position, then advances only for runtime components. That lets primitive
-    // implementations satisfy regular interface values via Tcoerce_primitive.
-    // See compiler/ml/includemod.ml:313-342 and 381-390.
-    let mut impl_name_to_component: ahash::AHashMap<&str, (usize, &SignatureItem)> =
-        ahash::AHashMap::new();
-    let mut runtime_pos = 0usize;
-    for item in impl_sig {
-        match item {
-            SignatureItem::SigValue(id, _)
-            | SignatureItem::SigModule(id, _, _)
-            | SignatureItem::SigTypext(id, _, _) => {
-                impl_name_to_component.insert(id.name(), (runtime_pos, item));
-            }
-            _ => {}
-        }
-        if is_runtime_component(item) {
-            runtime_pos += 1;
-        }
-    }
-    let len_impl = runtime_pos;
-
-    // Build coercions and runtime_fields from the interface signature.
-    // For each runtime component in the interface, look up its position in the impl.
-    let mut coercions: Vec<(usize, ModuleCoercion)> = Vec::new();
-    let mut runtime_fields: Vec<String> = Vec::new();
-
-    for item in intf_sig {
-        if !is_runtime_component(item) {
-            continue;
-        }
-        let name = match item {
-            SignatureItem::SigValue(id, _)
-            | SignatureItem::SigModule(id, _, _)
-            | SignatureItem::SigTypext(id, _, _) => id.name(),
-            _ => continue,
-        };
-        if let Some(&(pos, impl_item)) = impl_name_to_component.get(name) {
-            let coercion = match (item, impl_item) {
-                (
-                    SignatureItem::SigValue(_, sig_desc),
-                    SignatureItem::SigValue(impl_id, impl_desc),
-                ) if !matches!(sig_desc.val_kind, ValueKind::ValPrim(_)) => {
-                    match &impl_desc.val_kind {
-                        ValueKind::ValPrim(prim) => {
-                            // Mirrors compiler/ml/includecore.ml:52-63:
-                            // Val_prim implementation + regular interface
-                            // value is exported by a primitive coercion.
-                            ModuleCoercion::Tcoerce_primitive(PrimitiveCoercion {
-                                pc_desc: (**prim).clone(),
-                                pc_type: sig_desc.val_type,
-                                pc_env: env,
-                                pc_loc: impl_desc.val_loc,
-                                pc_id: *impl_id,
-                            })
-                        }
-                        ValueKind::ValReg => ModuleCoercion::Tcoerce_none,
-                    }
-                }
-                (
-                    SignatureItem::SigModule(_, sig_md, _),
-                    SignatureItem::SigModule(_, impl_md, _),
-                ) => module_type_coercion(&impl_md.md_type, &sig_md.md_type, env),
-                _ => ModuleCoercion::Tcoerce_none,
-            };
-            coercions.push((pos, coercion));
-            runtime_fields.push(name.to_string());
-        }
-    }
-
-    let len_sig = coercions.len();
-
-    // Check if this is already an identity coercion (same items in same order)
-    let is_identity = len_impl == len_sig
-        && coercions
-            .iter()
-            .enumerate()
-            .all(|(expected_pos, (actual_pos, coercion))| {
-                *actual_pos == expected_pos && matches!(coercion, ModuleCoercion::Tcoerce_none)
-            });
-
-    if is_identity {
-        ModuleCoercion::Tcoerce_none
-    } else {
-        ModuleCoercion::Tcoerce_structure(coercions, Vec::new(), runtime_fields)
+        (None, None) => crate::types::typedtree::ModuleCoercion::Tcoerce_none,
     }
 }
 
@@ -7910,62 +7803,6 @@ fn interface_unit_name(unit_name: Option<&str>, source_file: &str) -> String {
         .filter(|name| !name.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| module_name_from_source_filename(source_file))
-}
-
-fn compute_raw_implementation_coercion(
-    tctx: &mut TypeCheckContext<'_>,
-    type_ctx: &TypeContext,
-    env: &Env,
-    typed_structure: &crate::types::typedtree::Structure,
-    options: &CompilerOptions,
-    has_resi: bool,
-) -> crate::types::typedtree::ModuleCoercion {
-    let Some(source_file) = &options.source_filename else {
-        return crate::types::typedtree::ModuleCoercion::Tcoerce_none;
-    };
-    if !source_file.ends_with(".res") {
-        return crate::types::typedtree::ModuleCoercion::Tcoerce_none;
-    }
-
-    let impl_sig = &typed_structure.str_type;
-    if !has_resi {
-        // The no-interface coercion is computed at the Typemod boundary before
-        // signature normalization and passed through to Lambda translation.
-        return crate::types::typedtree::ModuleCoercion::Tcoerce_none;
-    }
-
-    let module_name = interface_unit_name(options.current_unit_name().as_deref(), source_file);
-    if module_name.is_empty() {
-        return crate::types::typedtree::ModuleCoercion::Tcoerce_none;
-    }
-    let Some(pers) = &mut tctx.persistent_env else {
-        return crate::types::typedtree::ModuleCoercion::Tcoerce_none;
-    };
-    load_interface_unit(pers, source_file, &module_name, type_ctx);
-    let target_sig = match pers.read_raw_sig_shared(&module_name, type_ctx) {
-        Some(sig) => sig,
-        None => return crate::types::typedtree::ModuleCoercion::Tcoerce_none,
-    };
-
-    let mut inclusion_warnings = Vec::new();
-    let inclusion_result = crate::types::includemod::compunit_with_warnings(
-        type_ctx,
-        env,
-        source_file,
-        impl_sig,
-        "(inferred signature)",
-        target_sig.as_ref(),
-        &mut inclusion_warnings,
-    );
-    report_compunit_inclusion_warnings(tctx, inclusion_warnings);
-
-    // If compunit fails, fall back to a name-based structural coercion that at
-    // least filters the export block to the interface's exported items, so
-    // functors and other implementation-only items stay out of the module
-    // export block.
-    inclusion_result.unwrap_or_else(|_| {
-        build_name_based_coercion(impl_sig, &target_sig, type_ctx.store_typed_env(env))
-    })
 }
 
 /// Make the unit's own interface loadable: add the source directory to the
@@ -9585,6 +9422,9 @@ pub struct InProcessPreJsCompileResult {
     pub dumps: Vec<(DumpKind, String)>,
     /// The warning reports the file compile prints to stderr.
     pub warnings: String,
+    /// The other files that `warnings` gives places in: the reports are out of
+    /// date when one of them changes.
+    pub warned_files: Vec<String>,
     /// GenType's part of the compile, applied after the JavaScript is
     /// written (`apply_gentype_outcome`).
     pub gentype: Option<crate::gentype::main::Outcome>,
@@ -11683,24 +11523,11 @@ fn compile_until_js(
         lam_locs,
     ) = match crate::timing::measure(crate::timing::Phase::Lambda, || {
         let _phase = info_span!("compiler.raw_lambda").entered();
-        // The interface check above already computed the coercion; report
-        // its inclusion warnings where the coercion is used, as before.
-        let implementation_coercion = match (inferred_implementation_coercion, interface_inclusion)
-        {
-            (Some(coercion), _) => coercion,
-            (None, Some(inclusion)) => {
-                report_compunit_inclusion_warnings(&mut tctx, inclusion.warnings);
-                inclusion.coercion
-            }
-            (None, None) => compute_raw_implementation_coercion(
-                &mut tctx,
-                type_ctx,
-                &env,
-                &typed_structure,
-                options,
-                has_interface,
-            ),
-        };
+        let implementation_coercion = implementation_coercion(
+            &mut tctx,
+            inferred_implementation_coercion,
+            interface_inclusion,
+        );
         let raw_arena = crate::raw_lambda::RawArena::for_typed_exprs(tctx.typed.expr_count());
         let mut raw_converter =
             crate::raw_lambda::convert::RawLambdaConverter::with_start_stamp_and_unit_name(
@@ -11809,6 +11636,12 @@ fn compile_until_js(
             return Err(LocationRetry::Warning.into());
         }
     }
+    // The declaration of another unit's external, for warning 102.
+    if options.unlocated_interfaces
+        && raw_warnings.iter().any(|warning| is_unlocated_declaration(arena, warning.loc))
+    {
+        return Err(LocationRetry::Diagnostic.into());
+    }
     // Warnings of a location-free compile were placed in a located parse.
     let warning_arena = located_warnings.as_ref().unwrap_or(arena);
 
@@ -11855,6 +11688,7 @@ fn compile_until_js(
         filename,
         &raw_warnings,
     ));
+    let warned_files = other_warned_files(warning_arena, filename, &raw_warnings);
     // lam_compile_main.ml:420 `Warnings.check_fatal ()`: a warning configured
     // as an error fails the compilation after its reports.
     if type_warnings_have_errors(&tctx.warnings) || type_warnings_have_errors(&raw_warnings) {
@@ -11957,6 +11791,7 @@ fn compile_until_js(
         lambda_sexp,
         dumps,
         warnings,
+        warned_files,
         gentype,
         unit_reads,
         loaded_units: tctx
@@ -12487,7 +12322,7 @@ pub fn typecheck_preprocessed_signature_in_process(
     let typed_module_type = crate::types::typedtree::ModuleType {
         mty_desc: crate::types::typedtree::ModuleTypeDesc::Tmty_signature(typed_signature),
         mty_type: crate::types::decl::ModuleType::MtySignature(std::sync::Arc::new(decl_signature)),
-        mty_env: crate::types::typedtree::EnvRef(0),
+        mty_env: crate::types::typedtree::EnvRef::NONE,
         mty_loc: crate::parse_arena::LocIdx(0),
         mty_attributes: crate::parser::ast::Attributes::new(),
     };
@@ -13852,6 +13687,25 @@ let f = (x: {head}<int>) => switch x {{ | Mine => 1 | _ => 2 }} }}"
         }
     }
 
+    /// The variant that `M.c` constrains its parameter to is named
+    /// `M.c<itself>`, and OCaml prints the missing argument without its loops
+    /// marked (typecore.ml:897-907): its compiler does not end, so the text is
+    /// our own.
+    #[test]
+    fn a_missing_argument_that_contains_itself_prints_its_loop() {
+        assert_eq!(
+            refusal(
+                "module M = {type c<'a> = 'a constraint 'a = [#a]}\n\
+                 external x: M.c<[#a]> => M.c<[#a]> = \"x\"\n\
+                 let y: M.c<[#a]> = x\n"
+            ),
+            (
+                "3:20".to_string(),
+                "This call is missing an argument of type M.c<(M.c<'a> as 'a)>".to_string()
+            )
+        );
+    }
+
     /// The same with a cycle longer than any fixed number of heads.
     #[test]
     fn a_cycle_through_a_constraint_and_many_aliases_is_refused() {
@@ -14179,17 +14033,11 @@ let f = (x: {head}<int>) => switch x {{ | Mine => 1 | _ => 2 }} }}"
         assert!(outcome.notes.is_empty() && !outcome.needs_locations);
     }
 
-    use super::build_name_based_coercion;
     use super::extract_file_directives_from_structure;
     use super::normalize_load_path_entry;
     use super::TreeReader;
     use crate::ident::Ident;
     use crate::parser::{Parser, module};
-    use crate::types::decl::{
-        AliasPresence, ModuleDeclaration, ModuleType, RecStatus, SignatureItem,
-    };
-    use crate::types::path::Path as TypePath;
-    use crate::types::typedtree::ModuleCoercion;
     use std::path::PathBuf;
 
     #[test]
@@ -14229,26 +14077,6 @@ let f = (x: {head}<int>) => switch x {{ | Mine => 1 | _ => 2 }} }}"
         assert_eq!(normalized, PathBuf::from("/repo/tests/tests/src"));
         let normalized = normalize_load_path_entry(std::path::Path::new("."), None, Some(cwd));
         assert_eq!(normalized, PathBuf::from("/repo/tests/tests/lib/rescript"));
-    }
-
-    #[test]
-    fn name_based_coercion_keeps_same_absent_module_alias_identity() {
-        let module_id = Ident::create_local("Alias");
-        let target_id = Ident::create_persistent("Alias_Target");
-        let md = ModuleDeclaration {
-            md_type: ModuleType::MtyAlias(
-                AliasPresence::MtaAbsent,
-                std::sync::Arc::new(TypePath::pident(target_id)),
-            ),
-            md_attributes: vec![],
-            md_loc: crate::types::DeclLoc::none(),
-            md_path: None,
-        };
-        let sig = vec![SignatureItem::SigModule(module_id, md, RecStatus::TrecNot)];
-
-        let coercion = build_name_based_coercion(&sig, &sig, crate::types::typedtree::EnvRef(0));
-
-        assert!(matches!(coercion, ModuleCoercion::Tcoerce_none));
     }
 
     #[test]

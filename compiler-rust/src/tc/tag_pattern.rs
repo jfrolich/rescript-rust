@@ -18,7 +18,7 @@ use super::pattern::{
 use super::rows::{
     FieldRef, FieldRepr, Opened, RES_ABSENT, RES_PRESENT, RowSlot, cell_repr, either_flags, field_repr, ref_node,
 };
-use super::scope::{WarningKind, PATTERN};
+use super::scope::{Key, Namespace, WarningKind, PATTERN};
 use super::segment::{
     EXTENDED, ExtraDescriptor, Range as Slots, RowFieldKind, RowFieldRow, VariantRow,
 };
@@ -26,9 +26,12 @@ use super::template::RELATIVE;
 use super::unify::{Checker, Clash};
 use super::walk::{ErrorKind, Walker};
 use super::{Declined, Stop};
+use crate::intern::StrIdx;
 use crate::parse_arena::{LidentIdx, ParseArena, PatIdx, PatList};
 use crate::parser::ast::{Label, Loc, PatternDesc};
+use crate::parser::longident::Longident;
 use crate::types::typecore::{int32_literal_fits_ocaml, is_valid_hash_number};
+use smallvec::SmallVec;
 use std::ops::Range;
 
 /// A tag of a pattern, a row of `Pats::tags`: 16 bytes.
@@ -1021,7 +1024,7 @@ impl<'a> Walker<'a> {
         let member = self.constructor_named(spread.name, expected, PATTERN, loc)?;
         let flags = self.decls.members[member as usize].flags;
         if flags & MEMBER_RESULT != 0 {
-            return Err(Stop::Declined(Declined::GadtConstructor));
+            return Err(Stop::Declined(Declined::GadtMatch));
         }
         let arity = (flags >> MEMBER_ARGS_SHIFT) as usize;
         if spread.constant && arity != 0 {
@@ -1060,6 +1063,47 @@ impl<'a> Walker<'a> {
             return (matched, Taken::Whole);
         }
         (self.annot.c.duplicate_type(matched), Taken::Opened)
+    }
+
+    /// `contains_gadt` (compiler/ml/typecore.ml:2372-2388) of names without a path:
+    /// some constructor in scope with a name written in `pattern` states its result,
+    /// also when another is chosen. A `let` with one is a `switch` (2675-2699).
+    ///
+    /// 1 step a pattern and a candidate of its name. (R6c)
+    pub fn names_stated(&mut self, pattern: PatIdx) -> bool {
+        let arena = self.annot.arena;
+        let names = std::cell::RefCell::new(SmallVec::<[StrIdx; 2]>::new());
+        let mut work = std::mem::take(&mut self.w.pats.work);
+        any_pattern(arena, std::iter::once(pattern), &mut work, |pattern| {
+            if let PatternDesc::Ppat_construct(lid, _) = pattern
+                && let Longident::Lident(name) = arena.get_longident(lid.txt)
+            {
+                names.borrow_mut().push(*name);
+            }
+            false
+        });
+        self.w.pats.work = work;
+        names.into_inner().into_iter().any(|name| {
+            let name = self
+                .annot
+                .st
+                .strs
+                .name(arena, &mut self.annot.scopes.names, name);
+            let key = Key::new(name, Namespace::Constructor);
+            let mut candidates = self.annot.scopes.candidates_of(None, key);
+            while let Some(found) = self.annot.scopes.next_candidate(&mut candidates) {
+                // An exception states none, and one that cannot be read is met
+                // again where it is chosen.
+                let member = self
+                    .resolve(found)
+                    .and_then(|(owner, position)| self.member(owner, position));
+                if member.is_ok_and(|at| self.decls.members[at as usize].flags & MEMBER_RESULT != 0)
+                {
+                    return true;
+                }
+            }
+            false
+        })
     }
 
     /// One type for all of `patterns` where OCaml takes one each (4850): when two
@@ -1227,7 +1271,7 @@ impl<'a> Walker<'a> {
 /// Whether `is` holds of any of `patterns` or of a pattern in one, as
 /// `contains_polymorphic_variant` (2375-2385) asks of a tag. `work` is scratch,
 /// empty before and after. 1 step a pattern up to the first.
-fn any_pattern(
+pub(super) fn any_pattern(
     arena: &ParseArena,
     patterns: impl Iterator<Item = PatIdx>,
     work: &mut Vec<u32>,

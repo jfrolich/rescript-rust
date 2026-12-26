@@ -27,10 +27,12 @@ fn ends_in_module_export(a: &JsArena, mut expr: Expr) -> bool {
 pub(crate) fn push_unit_value(j: &mut JsArena, block: &mut Block, mut expr: Expr) {
     if ends_in_module_export(j, expr) {
         while let ExprKind::Seq(left, right) = j.ek(expr) {
+            let left = effect_value_without_unit(j, left);
             push_effect_expression(j, block, left);
             expr = right;
         }
     } else {
+        let expr = effect_value_without_unit(j, expr);
         push_effect_expression(j, block, expr);
     }
 }
@@ -38,12 +40,14 @@ pub(crate) fn push_unit_value(j: &mut JsArena, block: &mut Block, mut expr: Expr
 /// js_output.ml:64 `block_with_opt_expr`: the statement of a value used for
 /// its effect, or nothing for a pure one. The value stays whole: purity is
 /// not asked of the operands of a sequence, and `js_pass_flatten` splits it
-/// after `S.if_` has seen one statement. O(nodes of the value).
+/// after `S.if_` has seen one statement. A store that was compiled as a value
+/// is a pair with `undefined`, and its location goes with the pair
+/// (js_stmt_make.ml:47): [`effect_value_without_unit`] is for a store that is
+/// compiled for its effect. O(nodes of the value).
 pub(crate) fn push_effect_expression(j: &mut JsArena, block: &mut Block, expr: Expr) {
     if expression_has_no_side_effects(j, expr) {
         return;
     }
-    let expr = effect_value_without_unit(j, expr);
     push_s_exp(j, block, expr);
 }
 

@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/unpack_in_functor_nested_type.res[0m:[2m6:14-24[0m
+
+  4 [2m│[0m }
+  5 [2m│[0m module F = (P: {let p: module(M.Nested)}) => {
+  [1;31m6[0m [2m│[0m   module R = [1;31munpack(P.p)[0m
+  7 [2m│[0m }
+  8 [2m│[0m 
+
+  This expression creates fresh types.
+  It is not allowed inside applicative functors.

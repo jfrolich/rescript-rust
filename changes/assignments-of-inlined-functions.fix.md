@@ -1,0 +1,1 @@
+- A function marked `@inline` that updates a `ref` can be called several times from another module compiled with `-bs-cross-module-opt`: each call now updates its own variable. Before, the second call could update the variable of the first, which gave wrong values or a loop that never ended. The OCaml compiler has the same fault.

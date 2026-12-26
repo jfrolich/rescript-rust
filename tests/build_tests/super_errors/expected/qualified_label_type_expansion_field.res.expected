@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/qualified_label_type_expansion_field.res[0m:[2m4:22-24[0m
+
+  2 [2m│[0m type e0 = r0
+  3 [2m│[0m module O = {type r8 = {k: int}}
+  [1;31m4[0m [2m│[0m let y = (x: e0) => x.[1;31mO.k[0m
+  5 [2m│[0m 
+
+  The field O.k belongs to the record type O.r8
+  but a field was expected belonging to the record type e0 = r0
