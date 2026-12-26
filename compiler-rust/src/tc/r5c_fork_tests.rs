@@ -19,7 +19,7 @@ use crate::cmi::portable_types::{
     remap_signature_refs, signature_fingerprint,
 };
 use crate::context::IdGenerator;
-use crate::driver::checker_probe::{compiled, last, read};
+use crate::driver::checker_probe::{Answer, compiled, last, read};
 use crate::driver::{
     CheckerChoice, CompilerOptions, compile_source_in_process,
     typecheck_interface_source_in_process,
@@ -163,6 +163,11 @@ fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOp
         collect_unit_reads: true,
         open_modules: opens.iter().map(|name| name.to_string()).collect(),
         warning_specs: vec![warnings.to_string()],
+        // Of a package, as the units it uses (`Library::new`).
+        package_name: Some("case".into()),
+        // Without it an import has no path, and the printer leaves it out.
+        source_filename: Some("Case.res".into()),
+        output_module_format: Some(ModuleFormat::EsModule),
         ..Default::default()
     }
 }
@@ -176,30 +181,46 @@ enum Road {
     Unlinked,
 }
 
-/// The unit has one outcome on both roads. Which was taken.
+/// What a unit has on both roads.
+struct Same {
+    road: Road,
+    /// What the new checker answered.
+    answer: Option<Answer>,
+    /// The text of its error, `None` when it compiled.
+    error: Option<String>,
+}
+
+/// The road of a unit that has one outcome on both and is meant to compile, or to end with
+/// an error that has `expected` in it.
 fn compared(
     registry: &ModuleRegistry,
-    opens: &[&str],
-    warnings: &str,
+    options: CompilerOptions,
     interface: bool,
     text: &str,
-) -> Road {
-    let options = options(CheckerChoice::Old, opens, warnings);
-    match both(registry, options, interface, text) {
-        Ok(road) => road,
-        Err(difference) => panic!("{difference}"),
+    expected: Option<&str>,
+) -> Result<Road, String> {
+    let Same { road, error, .. } = both(registry, options, interface, text)?;
+    match (&error, expected) {
+        (None, None) => Ok(road),
+        (Some(error), Some(expected)) if error.contains(expected) => Ok(road),
+        _ => Err(format!(
+            "{text}\n--- interface: {interface}, expected {expected:?}, both roads\n{error:?}"
+        )),
     }
 }
 
-/// The same, or what differs. The parameters of a type in an interface are links on
-/// today's road, which its fingerprint counts as nodes; the new road publishes none
-/// (decision 163). The fingerprint of such a unit is compared with the links followed.
+/// The same, or what differs. Two equal errors are the same, so the caller asks whether
+/// it compiled.
+///
+/// The parameters of a type in an interface are links on today's road, which its
+/// fingerprint counts as nodes; the new road publishes none (decision 163). The
+/// fingerprint of such a unit is compared with the links followed.
 fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
     text: &str,
-) -> Result<Road, String> {
+) -> Result<Same, String> {
     options.checker = CheckerChoice::Old;
     let mut old = outcome(registry, &options, interface, text);
     let _ = (compiled(), last());
@@ -215,10 +236,20 @@ fn both(
         road = Road::Unlinked;
     }
     let (old, new) = (old.map(|old| old.0), new.map(|new| new.0));
-    match old == new {
-        true => Ok(road),
-        false => Err(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}")),
+    if old != new {
+        return Err(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}"));
     }
+    Ok(Same {
+        road,
+        answer: last(),
+        error: new.err(),
+    })
+}
+
+/// All that differ are told at once.
+fn none_differs(wrong: &[String]) {
+    let count = wrong.len();
+    assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
 }
 
 /// Every one of `texts` with values goes by the new road, in both kinds of module, and
@@ -230,7 +261,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
             for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
                 let mut options = options(CheckerChoice::Old, opens, "-a");
                 options.output_module_format = Some(format);
-                match both(&library.registry, options, false, text) {
+                match compared(&library.registry, options, false, text, None) {
                     Ok(Road::New) => {}
                     Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
                     Err(difference) => wrong.push(difference),
@@ -238,8 +269,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
             }
         }
     }
-    let count = wrong.len();
-    assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
+    none_differs(&wrong);
 }
 
 /// What the typed tree has no form for yet: polymorphic variants, objects, coercions and
@@ -268,8 +298,11 @@ fn a_unit_with_a_row_goes_by_the_old_road() {
         "let f = (x: Far.t) => x",
     ];
     for text in texts {
-        let road = compared(&library.registry, &[], "-a", false, text);
-        assert!(road == Road::Old, "{text}");
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, options, false, text, None) {
+            Ok(road) => assert!(road == Road::Old, "{text}"),
+            Err(difference) => panic!("{difference}"),
+        }
     }
 }
 
@@ -289,20 +322,36 @@ fn a_unit_of_declarations_compiles_as_todays() {
         ("rings", &generate_ring),
         ("signs", &generate_signs),
     ];
-    let mut all_unlinked = 0;
+    let (mut all_unlinked, mut wrong) = (0, Vec::new());
     for (class, make) in classes {
-        let (mut taken, mut unlinked) = (0, 0);
+        let (mut taken, mut unlinked, mut refused) = (0, 0, 0);
         for seed in 0..200 {
             let text = decl_oracle::source(&make(seed));
             let interface = seed % 2 == 1;
-            let road = compared(&registry, &[], "-a", interface, &text);
-            taken += usize::from(road != Road::Old);
-            unlinked += usize::from(road == Road::Unlinked);
+            let options = options(CheckerChoice::Old, &[], "-a");
+            match both(&registry, options, interface, &text) {
+                Ok(Same {
+                    answer: Some(Ok(Ok(()))),
+                    error: Some(error),
+                    ..
+                }) => wrong.push(format!(
+                    "{text}\n--- accepted, and does not compile\n{error}"
+                )),
+                Ok(Same { road, error, .. }) => {
+                    taken += usize::from(road != Road::Old);
+                    unlinked += usize::from(road == Road::Unlinked);
+                    refused += usize::from(error.is_some());
+                }
+                Err(difference) => wrong.push(difference),
+            }
         }
-        println!("{class}: {taken} of 200 by the new road, {unlinked} with links followed");
-        assert!(taken >= 20, "{class}: {taken}");
+        println!(
+            "{class}: {taken} of 200 by the new road, {unlinked} with links followed, {refused} refused"
+        );
+        assert!(taken >= 60 && refused >= 20, "{class}: {taken}, {refused}");
         all_unlinked += unlinked;
     }
+    none_differs(&wrong);
     // Every other unit has exactly the fingerprint of today's.
     println!("with links followed: {all_unlinked}");
     assert!((250..=320).contains(&all_unlinked), "{all_unlinked}");
@@ -375,6 +424,18 @@ fn an_expression_compiles_as_todays() {
     ]);
     let opens = [&["Pervasives"][..], &["Pervasives", "Low"][..]];
     compile_as_todays(&library, &opens, EXPRESSIONS);
+    // What is compared has the import of a unit it uses.
+    for (format, import) in [
+        (ModuleFormat::EsModule, "import * as Low from"),
+        (ModuleFormat::CommonJs, "let Low = require("),
+    ] {
+        let mut options = options(CheckerChoice::New, opens[0], "-a");
+        options.output_module_format = Some(format);
+        let unit = outcome(&library.registry, &options, false, "let y = Low.M.two(1)");
+        assert!(compiled(), "by the old road");
+        let javascript = unit.expect("compiles").0.javascript;
+        assert!(javascript.contains(import), "{javascript}");
+    }
 }
 
 /// Parameters with defaults, whose variable `<l>Opt` nobody wrote: where its number stands
@@ -432,20 +493,23 @@ fn a_written_unit_compiles_as_todays() {
         ),
         ("Mid", "module L = Low\nmodule K = Low.M"),
     ]);
-    let (mut old_road, mut unlinked) = (Vec::new(), 0);
+    let (mut old_road, mut unlinked, mut wrong) = (Vec::new(), 0, Vec::new());
     let both = WRITTEN
         .iter()
         .flat_map(|text| [(false, text), (true, text)]);
     let units = both.chain(INTERFACES.iter().map(|text| (true, text)));
     for (interface, text) in units {
         for opens in [&[][..], &["Low"][..]] {
-            match compared(&library.registry, opens, "-a", interface, text) {
-                Road::Old => old_road.push((interface, *text)),
-                Road::New => {}
-                Road::Unlinked => unlinked += 1,
+            let options = options(CheckerChoice::Old, opens, "-a");
+            match compared(&library.registry, options, interface, text, None) {
+                Ok(Road::Old) => old_road.push((interface, *text)),
+                Ok(Road::New) => {}
+                Ok(Road::Unlinked) => unlinked += 1,
+                Err(difference) => wrong.push(difference),
             }
         }
     }
+    none_differs(&wrong);
     println!("{old_road:#?}\nwith links followed: {unlinked}");
     assert!((8..=14).contains(&unlinked), "{unlinked}");
     // A repeated manifest is another slice's (`Declined::Reexport`).
@@ -454,6 +518,20 @@ fn a_written_unit_compiles_as_todays() {
         "{old_road:#?}"
     );
 }
+
+/// Those of [`PROGRAMS`] that the lowering refuses: their externals have names it does not
+/// know, which the reports they are made for do not read.
+const REFUSED: [(&str, &str); 3] = [
+    ("let a = Old.e(1)", "Unknown builtin primitive \"%a\""),
+    (
+        "@deprecated external own",
+        "Unknown builtin primitive \"%a\"",
+    ),
+    (
+        "let f = () => {hide.w = 1}",
+        "using unrecognized primitive %b",
+    ),
+];
 
 /// A unit of the new road is read by the next one as the checker published it: nothing is
 /// converted (decision 163). One that reads it by the old road gets the same.
@@ -558,29 +636,47 @@ fn the_tree_gets_the_store_of_the_thread() {
 /// A unit with a warning is today's, and its text is printed once (decision 162).
 #[test]
 fn a_unit_with_a_warning_takes_the_old_road() {
-    let library = Library::new(&[("Old", OLD)]);
+    let library = Library::new(&[("Old", OLD), ("Too", "module O = Old")]);
+    let (mut wrong, mut refused) = (Vec::new(), 0);
     for &(text, count) in PROGRAMS {
-        let road = compared(&library.registry, &["Old"], RAISED, false, text);
-        assert!(count == 0 || road == Road::Old, "{text}");
+        let options = options(CheckerChoice::Old, &["Old"], RAISED);
+        let expected = REFUSED.iter().find(|(start, _)| text.starts_with(start));
+        let expected = expected.map(|(_, error)| *error);
+        refused += usize::from(expected.is_some());
+        match compared(&library.registry, options, false, text, expected) {
+            Ok(road) => assert!(count == 0 || road == Road::Old, "{text}"),
+            Err(difference) => wrong.push(difference),
+        }
     }
+    none_differs(&wrong);
+    assert_eq!(refused, REFUSED.len());
 }
 
 /// A unit that is refused, and one that is declined: today's text, and nothing before.
 #[test]
 fn a_unit_that_is_not_accepted_takes_the_old_road() {
     let library = Library::new(&[]);
-    for text in [
-        "type t = no",
-        "type t = int\ntype t = int",
-        "module M = {type t = int}",
-        "type t = private int",
-        "external f: No.t = \"%a\"",
+    let mut wrong = Vec::new();
+    for (text, expected) in [
+        ("type t = no", Some("`no`, can't be found")),
+        (
+            "type t = int\ntype t = int",
+            Some("Multiple definition of the type name t"),
+        ),
+        ("module M = {type t = int}", None),
+        ("type t = private int", None),
+        (
+            "external f: No.t = \"%a\"",
+            Some("The module or file No can't be found."),
+        ),
     ] {
-        assert!(
-            compared(&library.registry, &[], "-a", false, text) == Road::Old,
-            "{text}"
-        );
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, options, false, text, expected) {
+            Ok(road) => assert!(road == Road::Old, "{text}"),
+            Err(difference) => wrong.push(difference),
+        }
     }
+    none_differs(&wrong);
 }
 
 /// The steps of a whole compile are linear in the unit.
