@@ -470,9 +470,6 @@ pub struct WalkState {
     /// The unit has something no publication is built for: a module, or a type
     /// spelled through one.
     pub unpublished: bool,
-    /// The unit has a module, an alias or an `open`, in an expression too: no typed
-    /// tree is built from its rows (`bridge::rows::has_tree`).
-    pub modules: bool,
     /// The values the items of the unit itself bound, in order.
     pub exports: Vec<Binder>,
     /// The bindings of items that are `@deprecated`, in order.
@@ -568,7 +565,6 @@ impl WalkState {
             fixed_rows,
             leaving: _,
             unpublished,
-            modules,
             // `Checker::subtype` empties it.
             coercion: _,
             exports,
@@ -612,7 +608,6 @@ impl WalkState {
         extensions.clear();
         fixed_rows.clear();
         *unpublished = false;
-        *modules = false;
         exports.clear();
         deprecated.clear();
         arities.clear();

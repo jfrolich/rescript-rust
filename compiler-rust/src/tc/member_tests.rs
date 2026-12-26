@@ -306,7 +306,12 @@ impl Both {
     /// Both answers when they differ. Which types are one node counts: what a type
     /// is called goes to the others of its node (`type il = list<int>`; `let g = (y:
     /// il) => f(y)` is `il => il` or `il => list<int>` by the nodes of `f`).
-    pub(super) fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
+    pub(super) fn differ(
+        &mut self,
+        text: &str,
+        opens: &[String],
+        ways: Ways,
+    ) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
         (old != new).then_some((old, new))
     }
@@ -1280,6 +1285,14 @@ let f = x => switch x { | A => 1 | _ => 2 }",
             "let f = Priv.P1
 let g = Priv.Z",
             "41 2:9-14",
+        ),
+        // Not at the rebinding of line 3.
+        (
+            "type t = E(int)
+exception E(int)
+exception F = E
+let a = E(1)",
+            "41 4:9",
         ),
         (
             r#"type t = | @deprecated("no") A | @deprecated("not me") B(int) | C

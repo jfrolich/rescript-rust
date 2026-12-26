@@ -286,7 +286,6 @@ fn warnings_in(side: &mut NewSide, text: &str) -> Vec<(u32, String)> {
     let number = |warning: &Warning| match warning.kind {
         WarningKind::DeprecatedMember => Some(3),
         WarningKind::NonreturningStatement => Some(21),
-        WarningKind::AmbiguousName => Some(41),
         WarningKind::FragileLiteral => Some(52),
         WarningKind::Unused => match scopes.binders.kind[warning.a as usize] {
             BinderKind::Index => Some(35),
@@ -602,7 +601,7 @@ fn the_errors_of_exceptions_have_ocamls_place() {
     }
 }
 
-/// Warnings 3, 41 and 52 where OCaml raises them, then 38 of the exceptions that no
+/// Warnings 3 and 52 where OCaml raises them, then 38 of the exceptions that no
 /// `exception` item of the unit declares. A rebinding builds the exception it names
 /// and is not told that it is deprecated.
 #[test]
@@ -619,11 +618,6 @@ fn exceptions_warn_where_ocaml_does() {
         (
             "exception E(int)\nexception F = E\nlet a = F(1)\nlet f = x => switch x { | F(i) => i | E(i) => i | _ => 0 }\nlet b = E(1)",
             &[][..],
-        ),
-        (
-            // One name of two types, which is ambiguous but for a rebinding.
-            "type t = E(int)\nexception E(int)\nexception F = E\nlet a = E(1)",
-            &[(41, "E")][..],
         ),
         (
             "let f = x => { exception E(int, string); switch x { | E(i, _) => i | _ => 0 } }\nlet a = f(Not_found)",
@@ -1980,6 +1974,60 @@ fn bindings_that_expand_the_same_abbreviations_are_linear() {
     linear("ten steps, no argument", |n| unit(n, 10, false), 5_000);
     linear("one step, an argument", |n| unit(n, 1, true), 1_000);
     linear("ten steps, an argument", |n| unit(n, 10, true), 5_000);
+}
+
+/// [`bindings_that_expand_the_same_abbreviations_are_linear`] for the parameters of a
+/// function, which are one node at every use: a memo that was kept would answer.
+#[test]
+fn uses_of_one_node_expand_it_again_in_each_binding() {
+    fn unit(n: usize, depth: usize, parameter: bool) -> String {
+        let (formal, actual, end) = match parameter {
+            true => ("<'a>", "<int>", ("array<'a>", "array<int>")),
+            false => ("", "", ("int", "int")),
+        };
+        let mut text = String::new();
+        for at in 0..10 {
+            text += &format!("type t{at}_0{formal} = {}\n", end.0);
+            for link in 1..depth {
+                text += &format!("type t{at}_{link}{formal} = t{at}_{}{formal}\n", link - 1);
+            }
+        }
+        let taken: String = (0..10)
+            .map(|at| format!("p{at}: t{at}_{}{actual}, ", depth - 1))
+            .collect();
+        let uses: String = (0..10).map(|at| format!("(p{at}: {}), ", end.1)).collect();
+        text += &format!("let f = ({taken}) => {{\n");
+        for at in 0..n {
+            text += &format!("let v{at} = ({uses})\n");
+        }
+        text + "1}"
+    }
+    linear("one step, no argument", |n| unit(n, 1, false), 1_000);
+    linear("ten steps, no argument", |n| unit(n, 10, false), 5_000);
+    linear("one step, an argument", |n| unit(n, 1, true), 1_000);
+    linear("ten steps, an argument", |n| unit(n, 10, true), 5_000);
+}
+
+/// `unify_exp_types_through_private` (compiler/ml/typecore.ml:464-480): the elements of a
+/// private abbreviation of an iterable. Wrong body: it is not expanded.
+#[test]
+fn a_loop_goes_over_a_private_iterable() {
+    let library = Library::new(&[
+        ("Primitive_promise", PROMISES),
+        (
+            "Dep",
+            "type it = private iterable<int>\ntype ait = private asyncIterable<int>",
+        ),
+    ]);
+    let mut side = library.worker();
+    for text in [
+        "let f = (a: Dep.it) => for x of a { let _ = [x, 1] }",
+        "let f = async (a: Dep.ait) => for await x of a { let _ = [x, 1] }",
+    ] {
+        let old = old_values_in(&library.registry, &[], text);
+        assert!(matches!(old, Verdict::Accepted(_)), "{text}");
+        assert_eq!(new_values(&mut side, text, WAYS[0]), old, "{text}");
+    }
 }
 
 #[test]
