@@ -434,7 +434,8 @@ fn exceptions_of_another_unit() {
 /// Each case of a match has an instance of its own of what is matched
 /// (compiler/ml/typecore.ml:4850), so an annotation, a constructor or a field in
 /// one names nothing in the types of another. The answers are OCaml's. Wrong bodies:
-/// `Walker::take_once` that does not ask for annotations, or not for constructors.
+/// `Walker::take_once` that does not ask for annotations, for constructors, or for
+/// variables below an or-pattern.
 #[test]
 fn a_case_names_nothing_in_the_others() {
     let mut both = Both::new();
@@ -465,6 +466,8 @@ fn a_case_names_nothing_in_the_others() {
         (r#"switch [Some((1, "b"))] { | [Some((_: couple) | (_, "q"))] => 7 | [Some(('a', _))] => 1 | [Some((x, _))] => x | _ => 2 }"#, "int"),
         (r#"switch [Shapes.P((1, "b"))] { | [Within.P(_)] => Shapes.P((1, "b")) | [x, Over.P(_)] => x | _ => Shapes.P((1, "b")) }"#, "Over.pairs"),
         (r#"switch [{Shapes.x: 1, y: ""}] { | [{Within.x: 1}] => {Shapes.x: 1, y: ""} | [x, {Over.x: 1}] => x | _ => {Shapes.x: 1, y: ""} }"#, "Over.r4"),
+        // An or-pattern that binds a variable makes two parts one.
+        (r#"{let q: ((int, text), (int, other)) = ((1, ""), (1, "")); switch q { | (x, _) | (_, x) if false => "" | ((_, y), _) => y | _ => "" }}"#, "text"),
         // A guard and a body come after the types of all cases are one.
         (r#"switch (1, "b") { | c if {let _: couple = c; false} => {let (a, _): (num, text) = c; let _ = a; 7} | (2, _) => 1 | (x, _) => x }"#, "int"),
     ] {
@@ -472,6 +475,38 @@ fn a_case_names_nothing_in_the_others() {
         let expected = Answer::Values(format!("value v: &0({answer})"));
         assert_eq!(both.today(&text, &[]), expected, "{text}");
         assert_eq!(both.new_answer(&text, &[], Ways::default()), expected, "{text}");
+    }
+}
+
+/// The same of open rows: a tag is refused where the cases are unified, not at the tag.
+/// The places are OCaml's. Wrong body: `Walker::take_once` that does not ask for
+/// variables below an or-pattern.
+#[test]
+fn an_or_pattern_joins_nothing_in_the_other_cases() {
+    let mut both = Both::new();
+    for (text, place) in [
+        ("switch q { | (x, _) | (_, x) if false => 1 | (_, #a) => 2 | _ => 3 }", "2:54-60"),
+        ("switch q { | (_ as x, _) | (_, _ as x) if false => 1 | (_, #a) => 2 | _ => 3 }", "2:64-70"),
+        ("switch q { | ((x, _) | (_, x)) as z if false => 1 | (_, #a) => 2 | _ => 3 }", "2:61-67"),
+        (
+            "switch (q, q) { | ((x, _) | (_, x), (y, _) | (_, y)) if false => 1 | ((_, #a), _) => 2 | _ => 3 }",
+            "2:78-89",
+        ),
+        (
+            "switch (q, q) { | ((x, _), _) | (_, (_, x)) if false => 1 | (_, (_, #a)) => 2 | _ => 3 }",
+            "2:69-80",
+        ),
+        ("switch q { | ((_, _) | (_, _)) as z if false => 1 | (_, #a) => 2 | _ => 3 }", ""),
+        ("switch q { | ((#a(_) | #c) as x, _) if false => 1 | (_, #a) => 2 | _ => 3 }", ""),
+    ] {
+        let text = format!("let q: ([> #a(int)], [> #b]) = (#a(1), #b)\nlet v = {text}");
+        let today = both.today(&text, &[]);
+        let refused = match &today {
+            Answer::Refused(report) => report.place.as_str(),
+            _ => "",
+        };
+        assert_eq!(refused, place, "{text}: {today:?}");
+        assert_eq!(both.new_answer(&text, &[], Ways::default()), today, "{text}");
     }
 }
 
