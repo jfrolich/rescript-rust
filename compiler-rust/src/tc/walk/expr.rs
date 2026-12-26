@@ -636,11 +636,12 @@ impl<'a> Walker<'a> {
     /// option. `types` is the slot of the first one's type. The first of those that can
     /// fail in `Rows::partial`, or [`NONE`]. 1 step a parameter and
     /// [`Walker::check_cases`].
-    fn check_parameters(
+    pub(super) fn check_parameters(
         &mut self,
         node: ExprIdx,
         params: &[FunParam],
         types: usize,
+        stated: bool,
     ) -> Result<u32, Stop> {
         let mut partial = NONE;
         for (at, param) in params.iter().enumerate() {
@@ -655,7 +656,12 @@ impl<'a> Walker<'a> {
                 loc: self.w.pats.locs[pat as usize],
             });
             let ty = Ty(self.w.values[types + at]);
-            if self.check_cases(node, ty, first..first + 1, true)? == Partial::Partial {
+            let cases = first..first + 1;
+            let total = match stated {
+                true => self.check_stated_cases(node, ty, cases, true)?,
+                false => self.check_cases(node, ty, cases, true)?,
+            };
+            if total == Partial::Partial {
                 partial = partial.min(self.w.rows.partial.len() as u32);
                 self.w.rows.partial.push(param.p_pat);
             }
@@ -689,9 +695,12 @@ impl<'a> Walker<'a> {
         let stated = self.is_stated_function(self.w.frames.len() - 1);
         let (partial, body) = if stated {
             let body = arena.nary_fun_body(fun);
-            (NONE, self.leave_stated_function(frame.node, body)?)
+            self.leave_stated_function(frame.node, body, &params, types)?
         } else {
-            (self.check_parameters(frame.node, &params, types)?, child.ty)
+            (
+                self.check_parameters(frame.node, &params, types, false)?,
+                child.ty,
+            )
         };
         let ty = match self.w.values[base] {
             NONE => {

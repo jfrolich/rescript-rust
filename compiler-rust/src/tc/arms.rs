@@ -73,6 +73,11 @@ impl Arms {
         self.open || self.rows.is_empty()
     }
 
+    /// O(1): whether the unit has no match on a GADT so far.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// O(1): forget the unit; no pool is freed.
     pub fn reset(&mut self) {
         let Arms {
@@ -117,6 +122,12 @@ impl Checker {
     pub fn arm_level(&self) -> u32 {
         let members = &self.g.members;
         members.scopes[members.scope() as usize].level
+    }
+
+    /// Whether the current scope of instances is one at `level`. O(1).
+    pub fn in_scope_of(&self, level: u32) -> bool {
+        let members = &self.g.members;
+        members.scope() != super::graph::NONE && self.arm_level() == level
     }
 
     /// Whether an arm is open, so that a pattern may add to it. O(1).

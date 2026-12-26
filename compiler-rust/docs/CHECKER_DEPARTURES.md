@@ -30384,6 +30384,18 @@ does not come to the dict pattern, both give the example:
   constructors. What stands below that constructor, and what a missing case has, OCaml
   reports again without a place, and so do both checkers. So is a literal of an
   exception (warning 52).
+- **N-5, a `let` whose missing case has a GADT.** Both checkers here accept and warn:
+
+  ```rescript
+  type rec t2<_, _> = AA: t2<int, int> | BB: t2<string, string>
+  type plain<'a> = L | M('a)
+  let f = (type b, q: plain<t2<b, b>>) => { let L = q; 1 }
+  ```
+
+  OCaml types the missing case `M(AA)`, whose second equation asks for the instances of
+  the match, and asserts that there are some (`add_gadt_instances`, env.ml:1464). A
+  `switch` has them (`init_env`, typecore.ml:4819), and warns `M(AA)`; a `let` that is no
+  match has not. The answer here is that of the `switch`. 6 of 9,500 generated programs.
 
 ## O — a match the compiler takes for complete
 

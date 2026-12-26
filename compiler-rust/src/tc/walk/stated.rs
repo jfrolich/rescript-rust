@@ -5,7 +5,7 @@ use super::super::Stop;
 use super::super::arms::ArmId;
 use super::super::decl::variable;
 use super::super::declarations::Declarations;
-use super::super::exhaust;
+use super::super::exhaust::{self, Partial};
 use super::super::expand::PLAIN_PARAMS;
 use super::super::foreign::declined;
 use super::super::graph::{NONE, Ty, VAR};
@@ -15,11 +15,11 @@ use super::super::pattern::constructor;
 use super::super::scope::{BinderKind, Key, Namespace, ResolvedKind};
 use super::super::tag_pattern::{Taken, any_pattern};
 use super::super::unify::Clash;
-use super::cases::{FIRST, POOLED, RESULT, Run};
+use super::cases::{FIRST, MATCHED, POOLED, RESULT, Run};
 use super::typetexp::AnnotState;
 use super::{Scheme, UNUSED, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx, PatIdx};
-use crate::parser::ast::{Case, PatternDesc};
+use crate::parser::ast::{Case, FunParam, PatternDesc};
 use crate::parser::longident::Longident;
 use crate::types::typecore::collect_lident_idents_in_expression;
 use smallvec::SmallVec;
@@ -356,13 +356,15 @@ impl Walker<'_> {
         open.body
     }
 
-    /// `type_function` after its body (4193-4248), without the checks of its parameters:
-    /// as [`Walker::leave_stated`]. The type of its result.
+    /// `type_function` after its body (4193-4248): as [`Walker::leave_stated`], with
+    /// `Walker::check_parameters` in between. Its answer, and the type of the result.
     pub(super) fn leave_stated_function(
         &mut self,
         node: ExprIdx,
         body: ExprIdx,
-    ) -> Result<Ty, Stop> {
+        params: &[FunParam],
+        types: usize,
+    ) -> Result<(u32, Ty), Stop> {
         let typed = self.w.stated.last().expect("an open function").body;
         let typed = self.annot.c.copy_in(typed);
         let open = self.w.stated.pop().expect("an open function");
@@ -371,8 +373,9 @@ impl Walker<'_> {
         self.restore_values(open.values);
         let expected = self.annot.c.copy_in(open.result);
         self.unify_exp(body, typed, expected)?;
+        let partial = self.check_parameters(node, params, types, true)?;
         self.leave_match_scope(node, open)?;
-        Ok(open.result)
+        Ok((partial, open.result))
     }
 
     /// The level and the arm of a match are left, and its type is brought to the level
@@ -444,13 +447,17 @@ impl Walker<'_> {
     /// `type_cases` after the bodies (4900-4936), at the match: every body's type is
     /// unified with one instance of the match's, and then that type is brought to the
     /// level around the match, which an existential of it is not.
+    ///
+    /// In between, whether the cases are all, and with `checked` whether each is needed:
+    /// `Walker::check_stated_cases`.
     pub(super) fn leave_stated(
         &mut self,
         node: ExprIdx,
         cases: &[Case],
         run: Run,
         slots: usize,
-    ) -> Result<(), Stop> {
+        checked: bool,
+    ) -> Result<Partial, Stop> {
         let arena = self.annot.arena;
         let open = self.w.stated.pop().expect("an open match");
         self.annot.c.go_to(open.base);
@@ -465,7 +472,18 @@ impl Walker<'_> {
             let body = Ty(self.w.values[open.bodies as usize + at]);
             self.unify_exp(case.pc_rhs, body, expected)?;
         }
-        self.leave_match_scope(node, StatedMatch { result, ..open })
+        let rows = self.w.values[slots + FIRST]..self.w.values[slots + POOLED];
+        let matched = Ty(self.w.values[slots + MATCHED]);
+        let mut partial = Partial::Total;
+        if run == Run::Exceptions {
+            if checked {
+                self.delay_check(matched, rows);
+            }
+        } else if checked || self.guarded(cases, run) {
+            partial = self.check_stated_cases(node, matched, rows, checked)?;
+        }
+        self.leave_match_scope(node, StatedMatch { result, ..open })?;
+        Ok(partial)
     }
 
     /// `unify_head_only` (1285-1294): `expected` with the head of the result that

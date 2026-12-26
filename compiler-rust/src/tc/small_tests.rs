@@ -1860,14 +1860,14 @@ fn a_case_typed_again_warns_again() {
             item: crate::tc::unit::Item::Nothing,
         };
         let expected = walker.w.pats.rows[case.pat as usize].ty;
-        let expected = walker.instance_of(expected);
+        let mut expected = walker.instance_of(expected);
         let mode = PossibleMode::SplitOr;
         // The root is the pattern under its `as`, as the check makes it.
         let mut pat = case.pat;
         while walker.w.pats.rows[pat as usize].kind == PatKind::Alias {
             pat = walker.w.pats.rows[pat as usize].first;
         }
-        let possible = walker.possible(pat, expected, 5, mode);
+        let possible = walker.possible(pat, &mut expected, 0, 5, mode);
         assert!(matches!(possible, Ok(Some(_))), "{text}: {possible:?}");
         let found: Vec<(u32, &str)> = side
             .worker

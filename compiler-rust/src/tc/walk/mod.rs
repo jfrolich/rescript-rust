@@ -42,7 +42,7 @@ use typetexp::Annot;
 mod apply;
 mod asynchronous;
 mod bind;
-mod cases;
+pub(super) mod cases;
 mod coerce;
 mod construct;
 mod exception;

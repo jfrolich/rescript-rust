@@ -41,7 +41,7 @@ pub struct Case {
 }
 
 /// A match whose [`check_unused`] waits for the end of the unit
-/// (`add_delayed_check`, compiler/ml/typecore.ml:4918-4928): 16 bytes, a row of
+/// (`add_delayed_check`, compiler/ml/typecore.ml:4918-4928): 20 bytes, a row of
 /// `WalkState::delayed`. `Scopes::arm_match` gives it its place among the
 /// unused binders, which decides the order of the warnings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +54,8 @@ pub struct DelayedMatch {
     /// Where it stands: its patterns are typed under the equations of this arm (`env`,
     /// compiler/ml/typecore.ml:4925-4931). (R6c)
     pub arm: ArmId,
+    /// The level it was typed at, that of the existential types of its patterns.
+    pub level: u32,
 }
 
 /// `Typedtree.partial`.
@@ -97,7 +99,8 @@ fn partial(
     cases: Range<u32>,
     hint: Option<&str>,
 ) -> Result<Partial, Stop> {
-    check(w, ty, cases, |checks, host, cases| {
+    let level = w.annot.c.g.level;
+    check(w, ty, level, cases, |checks, host, cases| {
         checks.partial(host, loc, cases, hint)
     })
 }
@@ -109,7 +112,7 @@ fn partial(
 /// The steps of `Exhaust::close_variants`.
 pub fn close_variants(w: &mut Walker<'_>, cases: Range<u32>) -> Result<(), Stop> {
     // No counterexample is typed, so no type is asked for.
-    check(w, Ty(NONE), cases, |checks, host, cases| {
+    check(w, Ty(NONE), 0, cases, |checks, host, cases| {
         checks.close_variants(host, cases);
         Ok(())
     })
@@ -120,8 +123,8 @@ pub fn close_variants(w: &mut Walker<'_>, cases: Range<u32>) -> Result<(), Stop>
 /// delayed checks: warnings 11, 12 and 57. (R5b-4)
 ///
 /// The steps of `Exhaust::unused` and `Exhaust::ambiguous`.
-pub fn check_unused(w: &mut Walker<'_>, ty: Ty, cases: Range<u32>) -> Result<(), Stop> {
-    check(w, ty, cases, |checks, host, cases| {
+pub fn check_unused(w: &mut Walker<'_>, ty: Ty, level: u32, cases: Range<u32>) -> Result<(), Stop> {
+    check(w, ty, level, cases, |checks, host, cases| {
         checks.unused(host, cases)?;
         checks.ambiguous(host, cases);
         Ok(())
@@ -153,7 +156,12 @@ pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
             w.annot.c.go_to(row.arm);
             // 4926: before the unused cases of the same match.
             w.check_absent(w.w.cases[row.first as usize])?;
-            check_unused(w, row.ty, row.first..row.first + row.len)?;
+            // OCaml's level is above every name by then (`init_def`, typecore.ml:4038), so
+            // that a new variable can be a locally abstract type.
+            let level = std::mem::replace(&mut w.annot.c.g.level, row.level);
+            let checked = check_unused(w, row.ty, row.level, row.first..row.first + row.len);
+            w.annot.c.g.level = level;
+            checked?;
         } else {
             w.check_ignored(entry & !ARMED_IGNORED);
         }
@@ -167,13 +175,14 @@ pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
 fn check<T>(
     w: &mut Walker<'_>,
     ty: Ty,
+    level: u32,
     range: Range<u32>,
     checks: impl FnOnce(&mut Exhaust, &mut Asked<'_, '_>, &[Case]) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
     let mut tables = w.w.exhaust.take().unwrap_or_default();
     // No case is added while one match is checked.
     let cases = std::mem::take(&mut w.w.cases);
-    let mut host = Asked::new(w, ty);
+    let mut host = Asked::new(w, ty, level);
     let range = range.start as usize..range.end as usize;
     let result = checks(&mut tables, &mut host, &cases[range]);
     let stopped = host.stopped.get();
@@ -192,7 +201,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<Case>(), 12);
-        assert_eq!(std::mem::size_of::<DelayedMatch>(), 16);
+        assert_eq!(std::mem::size_of::<DelayedMatch>(), 20);
         assert_eq!(std::mem::size_of::<Partial>(), 1);
         assert_eq!(std::mem::size_of::<Result<Partial, Stop>>(), 2);
     }

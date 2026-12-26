@@ -20,8 +20,9 @@ use super::pattern::{
     constructor,
 };
 use super::scope::WarningKind;
-use super::unify::Clash;
+use super::unify::{CaseMark, Clash};
 use super::walk::Walker;
+use super::walk::cases::copied_type;
 use super::{Declined, Stop};
 
 const ARRAY: u32 = predefined_index("array");
@@ -106,6 +107,9 @@ struct Choice {
     goal: u32,
     typed: u32,
     level: u32,
+    /// The equations and existentials of the attempt, [`Checker::case_mark`]; `None`
+    /// when it had no arm. (R6c)
+    arm: Option<CaseMark>,
     /// The lengths of the pools.
     goals: u32,
     done: u32,
@@ -192,6 +196,14 @@ struct At {
     typed: u32,
     /// The pattern of the case that is checked, [`NONE`] for a missing case.
     case: u32,
+    /// The level of the match.
+    level: u32,
+    /// The type matched.
+    matched: Ty,
+    /// The attempt has to begin again with a copy of it: it is of a level around the
+    /// match, where no equation of the match may be used, and a constructor states its
+    /// result.
+    again: bool,
 }
 
 impl<'a> Walker<'a> {
@@ -214,13 +226,37 @@ impl<'a> Walker<'a> {
     /// of its type; as many times as OCaml tries the parts of the or-patterns it
     /// splits, which is at most the product of those side by side. No function
     /// here calls itself.
+    ///
+    /// OCaml checks a copy of the type matched (4908-4913). `expected` can be the type
+    /// itself, when it has no variable; it becomes a copy when that matters. (R6c)
     pub fn possible(
         &mut self,
         pat: u32,
-        expected: Ty,
+        expected: &mut Ty,
+        level: u32,
         explode: u32,
         mode: PossibleMode,
     ) -> Result<Option<u32>, Stop> {
+        let warnings = self.annot.scopes.warnings.len();
+        let (found, again) = self.attempt(pat, *expected, level, explode, mode)?;
+        if !again {
+            return Ok(found);
+        }
+        self.annot.scopes.warnings.truncate(warnings);
+        *expected = copied_type(self.annot.c, *expected);
+        let (found, _) = self.attempt(pat, *expected, level, explode, mode)?;
+        Ok(found)
+    }
+
+    /// One attempt of [`Walker::possible`], and whether it has to be made again.
+    fn attempt(
+        &mut self,
+        pat: u32,
+        expected: Ty,
+        level_of_match: u32,
+        explode: u32,
+        mode: PossibleMode,
+    ) -> Result<(Option<u32>, bool), Stop> {
         let passive = std::mem::replace(&mut self.annot.c.extras.passive_variants, true);
         let level = self.annot.c.g.level;
         let mut at = At {
@@ -230,6 +266,9 @@ impl<'a> Walker<'a> {
                 PossibleMode::Normal => NONE,
                 PossibleMode::SplitOr => pat,
             },
+            level: level_of_match,
+            matched: expected,
+            again: false,
         };
         // What the whole call unifies is undone (1938, 1940).
         self.choose(NONE, &at);
@@ -246,13 +285,17 @@ impl<'a> Walker<'a> {
             next: NONE,
         });
         let result = self.reach(&mut at);
+        // The speculation began in the arm around it.
+        if self.annot.c.in_arm() {
+            self.annot.c.drop_arm();
+        }
         while let Some(choice) = self.w.possible.choices.pop() {
             self.annot.c.restore(choice.token);
         }
         self.annot.c.g.level = level;
         self.annot.c.extras.passive_variants = passive;
         self.w.possible.reset();
-        Ok(result?.then_some(at.typed))
+        Ok((result?.then_some(at.typed), at.again))
     }
 
     /// The loop of [`Walker::possible`]: whether the last goal was reached; then
@@ -266,7 +309,7 @@ impl<'a> Walker<'a> {
             match self.step(goal, at)? {
                 Outcome::On => {}
                 Outcome::Fail => {
-                    if !self.go_back(at) {
+                    if at.again || !self.go_back(at) {
                         return Ok(false);
                     }
                 }
@@ -289,6 +332,7 @@ impl<'a> Walker<'a> {
             goal,
             typed: at.typed,
             level: self.annot.c.g.level,
+            arm: self.annot.c.in_arm().then(|| self.annot.c.case_mark()),
             goals: self.w.possible.goals.len() as u32,
             done: self.w.possible.done.len() as u32,
             vars: self.w.possible.vars.len() as u32,
@@ -301,6 +345,13 @@ impl<'a> Walker<'a> {
     /// Undo the newest choice: pools cut back, types restored. O(what is undone).
     fn undo(&mut self) -> Option<(u32, u32)> {
         let choice = self.w.possible.choices.pop()?;
+        // `set_state` (1303-1305) before `backtrack`.
+        if self.annot.c.in_arm() {
+            match choice.arm {
+                Some(mark) => self.annot.c.leave_case(mark),
+                None => self.annot.c.drop_arm(),
+            }
+        }
         self.annot.c.restore(choice.token);
         self.annot.c.g.level = choice.level;
         let possible = &mut self.w.possible;
@@ -530,6 +581,16 @@ impl<'a> Walker<'a> {
             PatKind::Tuple | PatKind::Array | PatKind::Construct => {
                 let slots = self.w.values.len();
                 let level = self.annot.c.g.level;
+                let stated = row.kind == PatKind::Construct
+                    && self.decls.members[row.a as usize].flags & MEMBER_RESULT != 0;
+                // 1553: an or-pattern with one is split.
+                if stated && goal.mode == Mode::InsideOr {
+                    return Ok(Outcome::Drop);
+                }
+                if stated && self.node_of(at.matched).level < at.level {
+                    at.again = true;
+                    return Ok(Outcome::Fail);
+                }
                 let typed = match row.kind {
                     PatKind::Tuple => self.tuple_types(len, ty, level),
                     PatKind::Array => match self.element_type(ARRAY, ty, level) {
@@ -540,11 +601,12 @@ impl<'a> Walker<'a> {
                         Err(clash) => Err(clash),
                     },
                     _ => {
-                        if self.decls.members[row.a as usize].flags & MEMBER_RESULT != 0 {
-                            return Err(Stop::Declined(Declined::GadtMatch));
-                        }
                         self.warn_again(row.a, &[first, len], at.case == goal.a);
-                        self.construct_types(row.a, ty).map(|_ty| ())
+                        if stated {
+                            self.stated_again(row.a, ty, at.level)
+                        } else {
+                            self.construct_types(row.a, ty).map(|_ty| ())
+                        }
                     }
                 };
                 if typed.is_ok() {
@@ -660,6 +722,21 @@ impl<'a> Walker<'a> {
                 Ok(Outcome::On)
             }
         }
+    }
+
+    /// A constructor that states its result (1561-1599), in the arm of the attempt, which
+    /// begins with the first one. OCaml gives every match that is checked the scope of one
+    /// (`init_env`, 4817-4825); a match on a GADT has it already. (R6c)
+    fn stated_again(&mut self, member: u32, ty: Ty, level: u32) -> Result<(), Clash> {
+        let c = &mut *self.annot.c;
+        if !c.in_arm() {
+            c.begin_arm();
+            if !c.in_scope_of(level) {
+                c.enter_instance_scope(level);
+            }
+        }
+        self.stated_head(member, ty)?;
+        self.stated_types(member, ty, false)
     }
 
     /// The pattern `Conv.conv` makes of `pat`: the one under any `as`. 1 step an
@@ -808,7 +885,7 @@ impl<'a> Walker<'a> {
     /// a tuple. `None` leaves it as it is.
     ///
     /// A variant of which every constructor says its result (2 or more) is an
-    /// or-pattern of them: those are R6c's and decline.
+    /// or-pattern of them (`orify_many`). (R6c)
     ///
     /// O(members) and no step; the members of a type of another unit are
     /// translated.
@@ -839,14 +916,18 @@ impl<'a> Walker<'a> {
                         // `List.for_all (cd_res <> None)`.
                         for position in 0..run.len {
                             let member = match self.member(node.a, position) {
-                                Err(Stop::Declined(Declined::InlineRecord)) => return Ok(None),
+                                Err(Stop::Declined(Declined::InlineRecord))
+                                    if !self.decls.row_of(node.a).states_results() =>
+                                {
+                                    return Ok(None);
+                                }
                                 member => member?,
                             };
                             if self.decls.members[member as usize].flags & MEMBER_RESULT == 0 {
                                 return Ok(None);
                             }
                         }
-                        return Err(Stop::Declined(Declined::GadtMatch));
+                        return self.any_of(node.a, run.len).map(Some);
                     }
                     RECORD => (PatKind::Record, NONE, run.len),
                     _ => return Ok(None),
@@ -881,6 +962,43 @@ impl<'a> Walker<'a> {
             ..any
         };
         Ok(Some((self.w.pats.push(row, NONE), false)))
+    }
+
+    /// The or-pattern of the `count` constructors of the type `owner`, each of `_`s, the
+    /// first outermost. `count` members, no step.
+    fn any_of(&mut self, owner: u32, count: u32) -> Result<(u32, bool), Stop> {
+        let row = |kind, len, a, first| Pat {
+            kind,
+            flags: 0,
+            len,
+            a,
+            first,
+            ty: Ty(NONE),
+        };
+        let any = self.w.pats.push(row(PatKind::Any, 0, NONE, NONE), NONE);
+        let mut whole = NONE;
+        for position in (0..count).rev() {
+            let member = self.member(owner, position)?;
+            let arity = self.decls.members[member as usize].flags >> MEMBER_ARGS_SHIFT;
+            let lists = &mut self.w.pats.lists;
+            if arity >= u32::from(LONG) {
+                lists.push(arity);
+            }
+            let first = if arity == 0 { NONE } else { lists.len() as u32 };
+            lists.extend(std::iter::repeat_n(any, arity as usize));
+            let len = arity.min(u32::from(LONG)) as u16;
+            let one = row(PatKind::Construct, len, member, first);
+            let one = self.w.pats.push(one, NONE);
+            whole = match whole {
+                NONE => one,
+                others => {
+                    let first = self.w.pats.lists.len() as u32;
+                    self.w.pats.lists.extend_from_slice(&[one, others]);
+                    self.w.pats.push(row(PatKind::Or, 2, NONE, first), NONE)
+                }
+            };
+        }
+        Ok((whole, true))
     }
 }
 

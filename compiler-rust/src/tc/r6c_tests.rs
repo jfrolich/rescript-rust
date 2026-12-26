@@ -5,6 +5,7 @@
 use super::arms::ArmId;
 use super::decl::DeclErrorKind;
 use super::decl_oracle::{Library, NewSide, Rng, Verdict, parsed, unit_of};
+use super::exhaust::check::Found;
 use super::member_oracle::PROMISES;
 use super::r6b_tests::{as_ocaml, as_ocaml_in};
 use super::r6e_tests::{Says, compiled};
@@ -2156,4 +2157,219 @@ fn a_spread_of_one_constructor_is_where_it_is_written() {
         assert_eq!(found.collect::<Vec<_>>(), [(3, 3, column)], "{text}");
         side.reset();
     }
+}
+
+/// The types of [`WITNESSES`].
+const WITNESSED: &str = "type rec t2<_, _> = AA: t2<int, int> | AB: t2<int, string> | BA: t2<string, int> | BB: t2<string, string> | E('x): t2<'x, 'x>\n\
+    type rec nat<_> = Zero: nat<zero> | Succ(nat<'n>): nat<succ<'n>> and zero = Z0 and succ<'n> = S0('n)\n\
+    type rec vec<_, _> = Nil: vec<'a, zero> | Cons('a, vec<'a, 'n>): vec<'a, succ<'n>>\n\
+    type rec ty<_> = Int: ty<int> | Str: ty<string> | Arr(ty<'a>): ty<array<'a>> | Pair(ty<'a>, ty<'b>): ty<('a, 'b)> | Fun(ty<'a>, ty<'b>): ty<'a => 'b>\n\
+    type rec one<_> = One(int): one<int>\n\
+    type rec any = Any(ty<'a>, 'a): any\n\
+    type rec part<_> = PI(int): part<int> | PA('a): part<'a>\n\
+    type plain<'a> = L | M('a) | N('a, int)\n\
+    type rcd<'a> = {u: 'a, v: int}\n\
+    ";
+
+/// Matches whose missing and unused cases depend on what the constructors state, and
+/// OCaml's warnings 8, 11, 12 and 56: number, column and the case that is missing.
+const WITNESSES: &[(&str, &str)] = &[
+    (
+        "let f = (type a b, L: plain<any>) => 1",
+        "8:9:| M(Any(Int, _))",
+    ),
+    ("let f = (type a b, L: plain<t2<a, b>>) => 1", "8:9:| M(AA)"),
+    (
+        "let f = (type a b, L: plain<nat<zero>>) => 1",
+        "8:9:| M(Zero)",
+    ),
+    (
+        "let f = (type a b, None: option<one<a>>) => 1",
+        "8:9:| Some(One(_))",
+    ),
+    (
+        "let f = (type a b, None: option<part<a>>) => 1",
+        "8:9:| Some(PI(_))",
+    ),
+    (
+        "let f = (type a b, None: option<vec<a, b>>) => 1",
+        "8:9:| Some(Nil)",
+    ),
+    ("let f = (type a b, Int: ty<b>) => 1", "8:9:| Str"),
+    ("let f = (type a b, Str: ty<a>) => 1", "8:9:| Int"),
+    ("let f = (type a b, AA: t2<a, a>) => 1", "8:9:| BB"),
+    ("let f = (type a b, BB: t2<b, a>) => 1", "8:9:| AA"),
+    ("let f = (type a b, AA: t2<a, b>) => 1", "8:9:| AB"),
+    ("let f = (type a b, BA: t2<b, a>) => 1", "8:9:| AA"),
+    ("let f = (type a b, BB: t2<b, b>) => 1", "8:9:| AA"),
+    ("let f = (type a b, BA: t2<a, b>) => 1", "8:9:| AA"),
+    (
+        "let f = (type a b, q: (any, t2<b, string>), r: vec<a, zero>) => switch (r, q) { | (Nil, _) => switch q { | (Any(Int, _), AB) => 0 | (Any(_, _), BB) => 1 } | _ => 9 }",
+        "8:95:| (Any(Int, _), E(_)) ; 56:158:",
+    ),
+    ("let f = (type a b, Zero: nat<a>) => 1", "8:9:| Succ(Zero)"),
+    ("let f = (type a b, E(_): t2<a, a>) => 1", "8:9:| AA"),
+    ("let f = (type a b, One(1): one<a>) => 1", "8:9:| One(0)"),
+    ("let f = (type a b, BA: t2<b, int>) => 1", "8:9:| AA"),
+    ("let f = (type a b, AA: t2<b, int>) => 1", "8:9:| BA"),
+    ("let f = (type a b, E(_): t2<b, a>) => 1", "8:9:| AA"),
+    (
+        "let f = (type a b, q: ty<b>) => switch q { | Int => 0 | Str => 1 }",
+        "8:33:| Arr(_)",
+    ),
+    (
+        "let f = (type a b, q: ty<a>) => switch q { | Int => 0 | Str => 1 }",
+        "8:33:| Arr(_)",
+    ),
+    (
+        "let f = (type a b, q: t2<b, a>) => switch q { | BB => 0 | AA => 1 }",
+        "8:36:| AB",
+    ),
+    (
+        "let f = (type a b, q: t2<b, a>) => switch q { | AA => 0 | AB => 1 }",
+        "8:36:| BA",
+    ),
+    (
+        "let f = (type a b, q: t2<a, b>) => switch q { | AB => 0 | AA => 1 }",
+        "8:36:| BA",
+    ),
+    (
+        "let f = (type a b, q: t2<b, a>) => switch q { | BB => 0 | BA => 1 }",
+        "8:36:| AA",
+    ),
+    (
+        "let f = (type a b, q: t2<b, a>) => switch q { | AA => 0 | BB => 1 }",
+        "8:36:| AB",
+    ),
+    (
+        "let f = (type a b, q: t2<a, b>) => switch q { | BB => 0 | AB => 1 }",
+        "8:36:| AA",
+    ),
+    (
+        "let f = (type a b, q: plain<t2<string, int>>) => { let L = q; 1 }",
+        "8:56:| M(BA)",
+    ),
+    (
+        "let f = (type a b, q: option<rcd<part<int>>>) => { let None = q; 1 }",
+        "8:56:| Some({u: PI(_), v: _, _})",
+    ),
+    (
+        "let f = (type a b, q: option<ty<zero>>) => switch q { | None => 0 | _ => 1 }",
+        "56:69:",
+    ),
+    (
+        "let f = (type a b, q: rcd<option<t2<b, string>>>) => { let {u: None} = q; 1 }",
+        "8:56:| {u: Some(AB), _}",
+    ),
+    (
+        "let f = (type a b, q: option<option<nat<a>>>) => { let None = q and y = 1; y }",
+        "8:56:| Some(_)",
+    ),
+    (
+        "let f = (type a b, q: plain<t2<string, int>>) => { let N(_, 1) = q and y = 1; y }",
+        "8:56:| L",
+    ),
+    ("let f = (type a b, Any((_ | _), _): any) => 1", "12:29:"),
+    (
+        "let f = (type a b, Fun((_ | _), _): ty<a>) => 1",
+        "8:9:| Int ; 12:29:",
+    ),
+    (
+        "let f = (type a b, {u: (_ | _)}: rcd<one<a>>) => 1",
+        "12:29:",
+    ),
+    (
+        "let f = (type a b, Some((_ | _)): option<int>) => 1",
+        "8:9:| None ; 12:30:",
+    ),
+    (
+        "let f = (type a b, {u: (_ | _)}: rcd<one<int>>) => 1",
+        "12:29:",
+    ),
+    (
+        "let f = (type a b, Nil: vec<a, b>) => 1",
+        "8:9:| Cons(_, Nil)",
+    ),
+    (
+        "let f = (type a b, Nil: vec<int, b>) => 1",
+        "8:9:| Cons(_, Nil)",
+    ),
+    (
+        "let f = (type a b, Cons(_, Nil): vec<a, b>) => 1",
+        "8:9:| Cons(_, Cons(_, Nil))",
+    ),
+    (
+        "let f = (type a b, Cons(_, Nil): vec<int, b>) => 1",
+        "8:9:| Cons(_, Cons(_, Nil))",
+    ),
+    (
+        "let f = (type a b, Cons(_, Nil): vec<a, succ<a>>) => 1",
+        "8:9:| Cons(_, Cons(S0(_), Nil))",
+    ),
+    (
+        "let f = (type a b, q: int) => switch q { | 1 => 0 | _ => 1 }",
+        "",
+    ),
+    (
+        "let f = (type a b, q: bool) => switch q { | false => 0 | true => 1 }",
+        "",
+    ),
+    (
+        "let f = (type a b, q: bool) => switch q { | true => 0 | false => 1 }",
+        "",
+    ),
+    (
+        "let f = (type a b, q: part<a>) => switch q { | PI(1) => 0 | _ => 1 }",
+        "",
+    ),
+    (
+        "let f = (type a b, q: rcd<bool>) => switch q { | {u: (true | _)} => 0 }",
+        "",
+    ),
+    (
+        "let f = (type a b, q: nat<a>) => switch q { | Succ(_) => 0 | Zero => 1 }",
+        "",
+    ),
+];
+
+/// The warnings of a match as [`WITNESSES`] has them.
+fn match_warnings(side: &mut NewSide, text: &str) -> String {
+    let (arena, structure) = parsed(text);
+    let unit = unit_of(&arena, &structure);
+    let checked = side.worker.walk(&unit, &mut side.units);
+    assert!(checked.is_ok(), "{text}: {checked:?}");
+    let worker = &side.worker;
+    let rows = worker.scopes.warnings.iter().filter_map(|row| {
+        if row.kind != WarningKind::Match {
+            return None;
+        }
+        let (number, case) = match &worker.w.found[row.a as usize] {
+            Found::Partial(case) => (8, case.split_whitespace().collect::<Vec<_>>().join(" ")),
+            Found::AllGuarded => (8, "guarded".to_string()),
+            Found::UnusedMatch(_) => (11, String::new()),
+            Found::UnusedPattern(_) => (12, String::new()),
+            Found::Unreachable => (56, String::new()),
+            Found::Ambiguous(_) => (57, String::new()),
+            Found::Fragile(_) => return None,
+        };
+        let start = arena.to_location(LocIdx(row.loc)).loc_start;
+        Some(format!("{number}:{}:{case}", start.cnum - start.bol + 1))
+    });
+    let rows = rows.collect::<Vec<_>>().join(" ; ");
+    side.reset();
+    rows
+}
+
+#[test]
+fn missing_and_unused_cases_are_ocamls() {
+    let mut side = NewSide::new();
+    side.worker.w.stated_matches = true;
+    let mut wrong = Vec::new();
+    for &(program, ocaml) in WITNESSES {
+        let here = match_warnings(&mut side, &format!("{MATCHED}{WITNESSED}{program}\n"));
+        if here != ocaml {
+            wrong.push(format!("OCaml {ocaml}, here {here}: {program}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

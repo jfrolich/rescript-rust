@@ -1,11 +1,11 @@
 //! `switch` and `try` (CHECKER_REWRITE.md 10.22, decisions 82, 101, 132 and 133).
 //! (R5b-2, R5b-6)
 
-use super::super::outside::Declines;
 use super::super::Stop;
 use super::super::decl::{EXN, predefined_index};
 use super::super::exhaust::{self, Case, DelayedMatch, Partial};
 use super::super::graph::{GENERIC, NONE, Ty};
+use super::super::outside::Declines;
 use super::super::pattern::{constructor, is_var};
 use super::super::scope::{BinderKind, USED, environment_of};
 use super::super::tag_pattern::Taken;
@@ -22,7 +22,7 @@ const BOOL: u32 = predefined_index("bool");
 /// The flags of the answer so far.
 const FLAGS: usize = 0;
 /// The type of what is matched by the run, generalized.
-const MATCHED: usize = 1;
+pub(super) const MATCHED: usize = 1;
 /// The type of the bodies: the expected one, else the first body's.
 pub(super) const RESULT: usize = 2;
 /// The `ExprRow::resolved` of the node: [`switch_row`].
@@ -480,7 +480,7 @@ impl<'a> Walker<'a> {
 
     /// Whether the first case of the run has a guard. As
     /// [`Walker::one_variable`].
-    fn guarded(&self, cases: &[ast::Case], run: Run) -> bool {
+    pub(super) fn guarded(&self, cases: &[ast::Case], run: Run) -> bool {
         let arena = self.annot.arena;
         let mut run = cases
             .iter()
@@ -559,8 +559,8 @@ impl<'a> Walker<'a> {
         let checked = !self.one_variable(cases, run);
         let handlers = frame.kind == FrameKind::Try;
         if frame.state & STATED != 0 {
-            self.leave_stated(node, cases, run, base)?;
-            self.w.values[base + ROW] = first;
+            let partial = self.leave_stated(node, cases, run, base, checked)?;
+            self.w.values[base + ROW] = switch_row(first, partial);
         } else if handlers || run == Run::Exceptions {
             if checked {
                 self.delay_check(matched, first..end);
@@ -620,6 +620,35 @@ impl<'a> Walker<'a> {
             return Ok(Partial::Total);
         }
         self.annot.c.g.begin_def();
+        let partial = self.check_cases_here(node, ty, cases, delayed)?;
+        self.annot.c.g.end_def();
+        Ok(partial)
+    }
+
+    /// [`Walker::check_cases`] of a match on a GADT, which has its level already.
+    pub(super) fn check_stated_cases(
+        &mut self,
+        node: ExprIdx,
+        ty: Ty,
+        cases: Range<u32>,
+        delayed: bool,
+    ) -> Result<Partial, Stop> {
+        if let [only] = self.w.cases[cases.start as usize..cases.end as usize]
+            && only.guard == NONE
+            && self.matches_all(only.pat)
+        {
+            return Ok(Partial::Total);
+        }
+        self.check_cases_here(node, ty, cases, delayed)
+    }
+
+    fn check_cases_here(
+        &mut self,
+        node: ExprIdx,
+        ty: Ty,
+        cases: Range<u32>,
+        delayed: bool,
+    ) -> Result<Partial, Stop> {
         let ty = self.checked_type(self.w.cases[cases.start as usize].pat, ty);
         let ty = kept_type(self.annot.c, ty);
         let loc = self.location(node);
@@ -627,19 +656,19 @@ impl<'a> Walker<'a> {
         if delayed {
             self.delay_check(ty, cases);
         }
-        self.annot.c.g.end_def();
         Ok(partial)
     }
 
     /// Whether every case of a match is needed is asked at the end of the unit
     /// (`Delayed_checks`, 4925-4931). O(1).
-    fn delay_check(&mut self, ty: Ty, cases: Range<u32>) {
+    pub(super) fn delay_check(&mut self, ty: Ty, cases: Range<u32>) {
         let row = self.w.delayed.len() as u32;
         self.w.delayed.push(DelayedMatch {
             ty,
             first: cases.start,
             len: cases.end - cases.start,
             arm: self.annot.c.arms.current,
+            level: self.annot.c.g.level,
         });
         self.annot.scopes.arm_match(row);
     }
@@ -652,9 +681,15 @@ impl<'a> Walker<'a> {
 /// again. No memorized expansion is forgotten: OCaml only copies here, so the graph's own
 /// walks are used and not the checker's. The walks over the type.
 fn kept_type(c: &mut Checker, ty: Ty) -> Ty {
-    if c.g.speculation_depth == 0 && c.closed_schema([ty]) {
+    if c.g.speculation_depth == 0 && c.arms.is_empty() && c.closed_schema([ty]) {
         return ty;
     }
+    copied_type(c, ty)
+}
+
+/// A copy of `ty` as it is now at the current level, its variables too. The walks over the
+/// type.
+pub fn copied_type(c: &mut Checker, ty: Ty) -> Ty {
     let token = c.g.speculate();
     let level = std::mem::replace(&mut c.g.level, 0);
     c.g.generalize(ty);

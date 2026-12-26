@@ -31,6 +31,9 @@ pub(super) struct Asked<'w, 'a> {
     pub walker: &'w mut Walker<'a>,
     /// The type of what is matched.
     pub ty: Ty,
+    /// The level of the match (`lev`, compiler/ml/typecore.ml:4906): that of the
+    /// existential types a counterexample makes.
+    level: u32,
     /// The texts of constants that are in no pattern of the match. Their
     /// indices count down from [`NONE`], which is the empty text of a literal
     /// the parser could not read.
@@ -41,10 +44,11 @@ pub(super) struct Asked<'w, 'a> {
 }
 
 impl<'w, 'a> Asked<'w, 'a> {
-    pub fn new(walker: &'w mut Walker<'a>, ty: Ty) -> Self {
+    pub fn new(walker: &'w mut Walker<'a>, ty: Ty, level: u32) -> Self {
         Asked {
             walker,
             ty,
+            level,
             made: Vec::new(),
             stopped: Cell::new(None),
         }
@@ -299,7 +303,11 @@ impl Host for Asked<'_, '_> {
     ) -> Result<Option<u32>, Stop> {
         match self.stopped.get() {
             Some(stop) => Err(stop),
-            None => self.walker.possible(pat, self.ty, explode, mode),
+            None => {
+                let level = self.level;
+                self.walker
+                    .possible(pat, &mut self.ty, level, explode, mode)
+            }
         }
     }
     fn print(&mut self, pat: u32) -> String {
