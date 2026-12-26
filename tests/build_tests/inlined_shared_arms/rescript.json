@@ -1,0 +1,9 @@
+{
+  "name": "inlined_shared_arms",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  }
+}
