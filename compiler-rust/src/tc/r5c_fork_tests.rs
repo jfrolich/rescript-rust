@@ -588,11 +588,11 @@ fn an_external_of_another_unit_compiles_as_todays() {
         ("Mid", "module L = Low\nmodule K = Low.M"),
     ]);
     let written = [
-        "let x = {L}same(1)\nlet f = {L}same\nlet y = {L}less(1, 2)\nlet z = {L}less(\"a\", \"b\")\nlet l = {L}less",
-        "let x = {L}v\nlet f = x => {L}done(x)\nlet g = {L}done\nlet h = x => {L}also(x)\nlet i = {L}i\nlet () = {L}also(1)",
-        "let x = {L}f(1)\nlet y = {L}f(~a=2, 3)\nlet f = {L}f(~a=1, ...)\nlet g = {L}f\nlet z = {L}g(x, 1)\nlet s = (o, t) => {L}f(~a=?o, t)\nlet q = () => {L}q(x, z)",
-        "let x = {L}j([\"a\"])\nlet f = y => {L}j(y)\nlet o = {L}n(1)\nlet g = {L}n",
-        "let x = {K}near(1)\nlet f = {K}near\nlet y = {K}id({K}one)\nlet a = [{K}one, {K}one]",
+        "let r_x = {L}same(1)\nlet r_f = {L}same\nlet r_y = {L}less(1, 2)\nlet r_z = {L}less(\"a\", \"b\")\nlet r_l = {L}less",
+        "let r_x = {L}v\nlet r_f = x => {L}done(x)\nlet r_g = {L}done\nlet r_h = x => {L}also(x)\nlet r_i = {L}i\nlet () = {L}also(1)",
+        "let r_x = {L}f(1)\nlet r_y = {L}f(~a=2, 3)\nlet r_f = {L}f(~a=1, ...)\nlet r_g = {L}f\nlet r_z = {L}g(r_x, 1)\nlet r_s = (o, t) => {L}f(~a=?o, t)\nlet r_q = () => {L}q(r_x, r_z)",
+        "let r_x = {L}j([\"a\"])\nlet r_f = y => {L}j(y)\nlet r_o = {L}n(1)\nlet r_g = {L}n",
+        "let r_x = {K}near(1)\nlet r_f = {K}near\nlet r_y = {K}id({K}one)\nlet r_a = [{K}one, {K}one]",
     ];
     for (opens, unit, module) in [
         (&["Pervasives"][..], "Low.", "Low.M."),

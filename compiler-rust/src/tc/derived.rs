@@ -32,8 +32,8 @@ const RESULT: u32 = predefined_index("result");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct ObligationRow {
-    /// The `Resolved` of a value, the member of a label or a constructor, the
-    /// type index of a type; [`NONE`] for the others.
+    /// Of a value as `ExprRow::resolved` of an identifier, the member of a label or a
+    /// constructor, the type index of a type; [`NONE`] for the others.
     pub resolved: u32,
     /// The instance of a value's type; the record of a label; the result of a
     /// constructor.
@@ -552,7 +552,7 @@ impl<'a> Walker<'a> {
         })
     }
 
-    /// Whether a value found is an external. O(1).
+    /// Whether a value that [`Walker::used_value`] found is an external. O(1).
     fn is_external(&self, item: Resolved) -> bool {
         let scopes = &*self.annot.scopes;
         match item.kind() {
@@ -560,7 +560,8 @@ impl<'a> Walker<'a> {
                 scopes.binders.kind[binder.0 as usize] == BinderKind::External
             }
             ResolvedKind::Import(row) => {
-                let (unit, value) = scopes.imported_value(row);
+                let member = self.annot.st.foreign.values[row as usize].member;
+                let (unit, value) = scopes.imported_value(member);
                 let segment = &scopes.units[unit as usize].segment;
                 segment.signature.values[value as usize].primitive != NONE
             }

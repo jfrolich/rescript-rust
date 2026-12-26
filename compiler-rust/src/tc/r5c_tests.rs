@@ -262,8 +262,8 @@ fn written_types_print_as_todays() {
 }
 
 /// The values of other units a unit uses: the path each is found by, a component with its
-/// place among the items of its module that exist at run time, -1 for an external and after
-/// an alias.
+/// place among the items of its module that exist at run time, -1 for an external and for
+/// a module found behind an alias, whose path is another's once the alias is followed.
 #[test]
 fn a_value_of_another_unit_has_the_path_it_is_found_by() {
     let library = Library::new(&[
@@ -299,15 +299,15 @@ fn a_value_of_another_unit_has_the_path_it_is_found_by() {
         "Low, N 2, y 1",
         "Low, e -1",
         "Low, N 2, g -1",
-        "Mid, K -1, y 1",
-        "Mid, L -1, b 3",
-        "Mid, L -1, N -1, x 0",
+        "Mid, K 1, y 1",
+        "Mid, L 2, b 3",
+        "Mid, L 2, N -1, x 0",
         "Mid, z 0",
     ];
     assert_eq!(walked(&mut side, &[], text, paths).unwrap(), expected);
     let opens = ["Mid.K".to_string()];
     let opened = walked(&mut side, &opens, "let u = (x, Low.N.x)", paths);
-    assert_eq!(opened.unwrap(), ["Mid, K -1, x 0", "Low, N 2, x 0"]);
+    assert_eq!(opened.unwrap(), ["Mid, K 1, x 0", "Low, N 2, x 0"]);
 }
 
 /// Two uses of one node stay one node, two nodes of one type stay two, and a cycle

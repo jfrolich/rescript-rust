@@ -705,8 +705,8 @@ impl Publisher {
     }
 
     /// Those of the module that `signature` of `unit` is the structure of, as `spelling`
-    /// has it. The place of a module after an alias is not known: its path is another's
-    /// once the alias is followed. 1 step a module.
+    /// has it. A module found behind an alias has no known place: its path is another's
+    /// once the alias is followed. The alias itself has its own. 1 step a module.
     fn module_components<'s>(
         &mut self,
         scopes: &'s Scopes,
@@ -1513,6 +1513,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<ModulePlace>(), 12);
+        assert_eq!(std::mem::size_of::<ModulePlace>(), 16);
+        assert_eq!(std::mem::size_of::<ValuePlace>(), 8);
     }
 }
