@@ -22748,7 +22748,7 @@ impl Env {
                     // As `module_components_cache_key`: a head that is no unit
                     // and names no module here has nothing to be kept under.
                     let cache_key = match access_path_hint.head_opt() {
-                        Some(id) if id.is_persistent() || id.stamp() == 0 => Some(None),
+                        Some(id) if id.is_persistent() => Some(None),
                         Some(id) => self.module_binding(id).map(Some),
                         None => None,
                     }
@@ -23067,10 +23067,7 @@ impl Env {
                     // env.ml:865-882: only a persistent identifier names a
                     // unit. One that a unit binds may have a unit's name
                     // (`module A` in unit `A`).
-                    if let Some(pers) = pers_env
-                        .as_mut()
-                        .filter(|_| id.is_persistent() || id.stamp() == 0)
-                    {
+                    if let Some(pers) = pers_env.as_mut().filter(|_| id.is_persistent()) {
                         // OCaml compiler/ml/env.ml:1435-1446 `scrape_alias`
                         // resolves Mty_alias through `find_module`; for
                         // persistent Pidents, env.ml:872-875 returns an
@@ -23755,7 +23752,7 @@ fn path_non_apply_root_is_persistent(path: &Path) -> bool {
 }
 
 fn path_non_apply_root_is_persistent_or_global(path: &Path) -> bool {
-    path_non_apply_root_ident(path).is_some_and(|id| id.is_persistent() || id.stamp() == 0)
+    path_non_apply_root_ident(path).is_some_and(|id| id.is_persistent())
 }
 
 fn is_local_module_access_path(path: &Path) -> bool {
@@ -26111,7 +26108,7 @@ pub(crate) fn module_components_cache_key(
         return None;
     }
     let id = module_path.head();
-    let head = if id.is_persistent() || id.stamp() == 0 {
+    let head = if id.is_persistent() {
         None
     } else {
         Some(env.module_binding(id)?)
@@ -27918,7 +27915,7 @@ fn build_module_signature_for_path(
                 // env.ml:865-882: only a persistent ident names a unit; a
                 // local ident (e.g. the type of an inline record path
                 // `variant.Two`) is just not a module.
-                .filter(|_| id.is_persistent() || id.stamp() == 0)
+                .filter(|_| id.is_persistent())
             {
                 if let Some(ps) = pers.find_pers_struct(id.name(), ctx) {
                     let access_path = Path::pident(Ident::create_persistent(id.name()));

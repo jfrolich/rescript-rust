@@ -1967,20 +1967,55 @@ fn aliased_module_path(
     let mut at = None;
     while let ModuleType::MtyAlias(_, target) = &declared.md_type {
         let target = **target;
-        let PathView::Pdot(parent, name, _) = target.view() else {
-            return None;
-        };
-        let (_, _, next) = super::typecore::lookup_module_in_resolved_path(
-            parent,
-            name.as_str(),
-            env,
-            pers_env,
-            ctx,
-        )?;
         at = Some(target);
-        declared = std::borrow::Cow::Owned(next);
+        declared = match target.view() {
+            PathView::Pident(id) if id.is_persistent() => break,
+            PathView::Pident(_) => {
+                std::borrow::Cow::Owned(env.lookup_module(&target).ok()?.into_owned())
+            }
+            PathView::Pdot(parent, name, _) => {
+                let (_, _, next) = super::typecore::lookup_module_in_resolved_path(
+                    parent,
+                    name.as_str(),
+                    env,
+                    pers_env,
+                    ctx,
+                )?;
+                std::borrow::Cow::Owned(next)
+            }
+            PathView::Papply(..) => return None,
+        };
     }
     at.filter(Path::has_persistent_head)
+}
+
+/// The unit `mty` stands for, by its own name or through aliases bound under an
+/// identifier: `List` for the last one of `module A = List`, `module B = A`.
+/// `find_module` ends at the unit from each of them (compiler/ml/env.ml:865-882).
+///
+/// The components of `mty` are asked for once it is bound, so its aliases end.
+///
+/// Cost: one lookup an alias of the chain.
+fn aliased_unit(mty: &ModuleType, env: &super::env::Env) -> Option<Ident> {
+    let mut target = match mty {
+        ModuleType::MtyIdent(path) => match path.view() {
+            PathView::Pident(id) if id.is_persistent() => return Some(*id),
+            _ => return None,
+        },
+        ModuleType::MtyAlias(_, target) => **target,
+        _ => return None,
+    };
+    loop {
+        match target.view() {
+            PathView::Pident(id) if id.is_persistent() => return Some(*id),
+            PathView::Pident(_) => {}
+            _ => return None,
+        }
+        target = match &env.lookup_module(&target).ok()?.md_type {
+            ModuleType::MtyAlias(_, next) => **next,
+            _ => return None,
+        };
+    }
 }
 
 fn build_local_module_components(
@@ -1999,9 +2034,7 @@ fn build_local_module_components(
         .map(|parent| (parent.path(), parent.signature().as_slice()));
     let source_prefix = stored.source_prefix.get();
     if ctx.persistent_env_is_in_process()
-        && let Some(alias_path) = md.md_type.ident_or_alias_path()
-        && let PathView::Pident(alias_id) = alias_path.view()
-        && alias_id.is_persistent()
+        && let Some(alias_id) = aliased_unit(&md.md_type, env)
     {
         let ps = {
             let pers = pers_env.as_mut()?;
