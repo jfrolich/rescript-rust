@@ -405,6 +405,152 @@ pub(super) const TYPES: &[(&str, &str, &str)] = &[
         "type u = int\ntype t = A(string)",
         "MemberType { have: 0 }",
     ),
+    // Private rows (compiler/ml/includecore.ml:88-155).
+    ("type t = private [> #a]", "type t = [#a | #b]", ""),
+    ("type t = private [> #a]", "type t = [#b]", "Manifest"),
+    ("type t = private [> #a]", "type t = [#a]", ""),
+    ("type t = private [> #a]", "type t = private [> #a]", ""),
+    (
+        "type t = private [> #a]",
+        "type t = private [> #a | #b]",
+        "",
+    ),
+    (
+        "type t = private [> #a | #b]",
+        "type t = private [> #a]",
+        "Manifest",
+    ),
+    ("type t = private [< #a | #b]", "type t = [#a]", ""),
+    ("type t = private [< #a | #b]", "type t = [#c]", "Manifest"),
+    (
+        "type t = private [< #a | #b]",
+        "type t = [#a | #b | #c]",
+        "Manifest",
+    ),
+    ("type t = private [< #a | #b > #a]", "type t = [#a]", ""),
+    (
+        "type t = private [< #a | #b > #a]",
+        "type t = [#b]",
+        "Manifest",
+    ),
+    (
+        "type t = private [> #a(int)]",
+        "type t = [#a(int) | #b]",
+        "",
+    ),
+    (
+        "type t = private [> #a(int)]",
+        "type t = [#a(string)]",
+        "Manifest",
+    ),
+    ("type t = private [> #a(int)]", "type t = [#a]", "Manifest"),
+    (
+        "type t<'x> = private [> #a('x)]",
+        "type t<'y> = [#a('y) | #b]",
+        "",
+    ),
+    (
+        "type t<'x, 'y> = private [> #a('x)]",
+        "type t<'y, 'x> = [#a('x)]",
+        "Manifest",
+    ),
+    (
+        "type t = private {..\"a\": int}",
+        "type t = {\"a\": int, \"b\": string}",
+        "",
+    ),
+    (
+        "type t = private {..\"a\": int}",
+        "type t = {\"b\": string}",
+        "Manifest",
+    ),
+    (
+        "type t = private {..\"a\": int}",
+        "type t = {\"a\": string}",
+        "Manifest",
+    ),
+    (
+        "type t = private {..\"a\": int}",
+        "type t = private {..\"a\": int, \"c\": int}",
+        "",
+    ),
+    ("type t = private {..}", "type t = {\"a\": int}", ""),
+    (
+        "type t = private {..@set \"a\": int}",
+        "type t = {\"a\": int}",
+        "Manifest",
+    ),
+    (
+        "type t = private {..\"a\": int}",
+        "type t = {@set \"a\": int}",
+        "",
+    ),
+    (
+        "type t = private {..@set \"a\": int}",
+        "type t = {@set \"a\": int}",
+        "",
+    ),
+    ("type t", "type t = private [> #a]", ""),
+    ("type t = [#a]", "type t = private [> #a]", "Privacy"),
+    (
+        "type t = private [#a]",
+        "type t = private [> #a]",
+        "Manifest",
+    ),
+    ("type t = private [#a | #b]", "type t = [#a | #b]", ""),
+    (
+        "type t = private [> #a]",
+        "type u = [#a | #b]\ntype t = u",
+        "",
+    ),
+    ("type t = private [> #a]", "type t = int", "Manifest"),
+    ("type t = private [> #a]", "type t", "Manifest"),
+    (
+        "type t = private [> #a]\ntype u = t",
+        "type t = [#a]\ntype u = t",
+        "",
+    ),
+    (
+        "type t = private [> #a]\ntype u = t",
+        "type t = [#a]\ntype u = [#a]",
+        "",
+    ),
+    (
+        "type t = private [> #a]\ntype u = A(t)",
+        "type t = [#a | #b]\ntype u = A([#a | #b])",
+        "",
+    ),
+    (
+        "type rec t = private [> #a(t)]",
+        "type rec t = [#a(t) | #b]",
+        "",
+    ),
+    ("type t = private [> #a]", "type t<'a> = [#a]", "Arity"),
+    (
+        "type t = private [< #a(int) | #b]",
+        "type t = [#a(int)]",
+        "",
+    ),
+    (
+        "type t = private [< #a(int) | #b]",
+        "type t = private [< #a(int) | #b]",
+        "",
+    ),
+    (
+        "type t = private [< #a(int) | #b]",
+        "type t = private [< #a(int)]",
+        "",
+    ),
+    (
+        "type t = private [> #a]\ntype v = private [> #a]",
+        "type t = private [> #a]\ntype v = t",
+        "",
+    ),
+    (
+        "type t = private [> #a]\ntype v = t",
+        "type t = private [> #a]\ntype v = private [> #a]",
+        "Privacy",
+    ),
 ];
 
 /// The differences between two declarations, in OCaml's order.

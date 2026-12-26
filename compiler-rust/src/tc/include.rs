@@ -266,15 +266,22 @@ impl Includes {
                 }
             };
             let name = segment.text(pools.identifiers[row.ident as usize].name);
-            // The `t#row` of a private row (compiler/ml/includemod.ml:343-350).
-            if namespace == Namespace::Type && name.ends_with("#row") {
-                return Err(Stop::Declined(Declined::PrivateRow));
-            }
+            // The `t#row` of a private row is found in the structure's `t`, and is not
+            // reported: `t` is (compiler/ml/includemod.ml:343-350).
+            let row_of = match namespace == Namespace::Type
+                && segment.type_declarations[row.declaration as usize].manifest == NONE
+            {
+                true => name.strip_suffix("#row"),
+                false => None,
+            };
+            let name = row_of.unwrap_or(name);
             let name = tables.scopes.names.intern(name);
             let key = Key::new(name, namespace);
             let Some(binder) = tables.scopes.declared_in(have, key) else {
-                missing += 1;
-                first = first.min(item);
+                if row_of.is_none() {
+                    missing += 1;
+                    first = first.min(item);
+                }
                 continue;
             };
             if namespace == Namespace::Type {

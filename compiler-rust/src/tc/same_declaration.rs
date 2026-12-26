@@ -13,21 +13,23 @@ use std::collections::HashMap;
 
 use super::decl::{
     ABSTRACT, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
-    MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
-    own_type,
+    MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, PRIVATE, RECORD, RECORD_ARRAY,
+    VARIANT, own_type,
 };
 use super::decl_properties::{INJECTIVE, INV, NEG, POS};
 use super::expand::{ExpandMode, MAY_NEG, MAY_POS};
 use super::foreign::{Origin, is_deprecated};
-use super::graph::{NONE, Ty, VAR};
+use super::graph::{CONSTR, NONE, Node, Ty, VAR};
 use super::include::Tables;
 use super::name_table::Name;
+use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
 use super::scope::{Binder, POSITIVE, PRIVATIZE, WarningKind};
 use super::segment::{
     ConstructorArgumentsRow, ConstructorRow, DECL_IMMEDIATE, DECL_PRIVATE, DECL_UNBOXED,
-    DeclarationKind, LiteralRow, RecordRepresentationRow, RuntimeConstructorRow, Segment, ShapeRow,
-    TypeDecl,
+    DeclarationKind, EXTENDED, ExtraDescriptor, LiteralRow, RecordRepresentationRow, RowFieldKind,
+    RuntimeConstructorRow, Segment, ShapeRow, TypeDecl,
 };
+use super::unify::Checker;
 use super::{Declined, Stop};
 
 /// One way in which two declarations differ (`type_mismatch`), in the order OCaml
@@ -150,6 +152,56 @@ impl Want<'_> {
             _ => false,
         }
     }
+}
+
+/// A tag of a variant as it is now, and where its types are.
+struct Tag {
+    name: u32,
+    kind: RowFieldKind,
+    types: std::ops::Range<usize>,
+}
+
+/// `row_repr` of the variant `node`: its tags by the number of their names, whether it
+/// is closed, and `row_more`. The types go to `types`. 1 step a tag, and the sort.
+fn tags_of(c: &mut Checker, mut node: Node, types: &mut Vec<Ty>) -> (Vec<Tag>, bool, Ty) {
+    let mut tags = Vec::new();
+    let (mut closed, mut more) = (false, Ty(NONE));
+    while node.head & EXTENDED != 0
+        && let ExtraDescriptor::Variant(row) = c.extras.descriptors[node.a as usize]
+    {
+        let row = c.extras.variants[row as usize];
+        for at in row.fields.start..row.fields.start + row.fields.len {
+            #[cfg(test)]
+            super::steps::tick();
+            let field = c.extras.row_fields[at as usize];
+            let now = field_repr(&c.g, node.b, node.arity(), field);
+            let first = types.len();
+            match now.kind {
+                RowFieldKind::Present if now.first.0 != NONE => types.push(now.first),
+                RowFieldKind::Present | RowFieldKind::Absent => {}
+                RowFieldKind::Either { .. } => {
+                    field_types(&c.g, node.b, node.arity(), field, types);
+                }
+            }
+            tags.push(Tag {
+                name: field.name,
+                kind: now.kind,
+                types: first..types.len(),
+            });
+        }
+        closed = row.closed;
+        more = c.g.repr(c.g.lists[(node.b + row.more) as usize]);
+        node = c.g.nodes[more.0 as usize];
+    }
+    tags.sort_by_key(|tag| tag.name);
+    (tags, closed, more)
+}
+
+/// Whether the row that ends in `rest`, a representative, ends in a variable, a type or
+/// nothing: all but a universal variable. O(1).
+fn ends(c: &Checker, rest: Ty) -> bool {
+    let rest = c.g.nodes[rest.0 as usize];
+    c.is_nil(rest) || rest.head & EXTENDED == 0 && matches!(rest.tag(), VAR | CONSTR)
 }
 
 impl Declarations {
@@ -383,9 +435,12 @@ impl Declarations {
             return (!same).then_some(Difference::Manifest);
         }
         // `check_super` (156-166): against a private manifest, that of the unit is
-        // expanded until the two are equal, through private types too. A private
-        // row (`type_manifest`, 88-155) has declined with its `t#row`.
-        self.right.push(self.wanted[usize::from(own.arity)]);
+        // expanded until the two are equal, through private types too.
+        let manifest = self.wanted[usize::from(own.arity)];
+        if let Some(same) = self.private_row(tables, own.manifest, manifest) {
+            return (!same).then_some(Difference::Manifest);
+        }
+        self.right.push(manifest);
         self.left.push(own.manifest);
         loop {
             #[cfg(test)]
@@ -406,6 +461,123 @@ impl Declarations {
                 _ => return Some(Difference::Manifest),
             }
         }
+    }
+
+    /// `type_manifest` (88-155) against a private row, one that ends in the `t#row` of
+    /// a type of the structure: whether `have` has what `want` says of it. `None`: no
+    /// such pair. The parameters stand in `left` and `right`, and stay there when the
+    /// answer is `None`.
+    ///
+    /// Cost: three expansions, two calls of `Checker::equal`, 1 step a tag or field and
+    /// their sort.
+    fn private_row(&mut self, tables: &mut Tables<'_>, have: Ty, want: Ty) -> Option<bool> {
+        let c = &mut *tables.c;
+        let left = c.expand_head(have, ExpandMode::Safe).ok()?;
+        let right = c.expand_head(want, ExpandMode::Safe).ok()?;
+        let more = c.row_rest(right)?;
+        let end = c.g.nodes[more.0 as usize];
+        if end.tag() != CONSTR || tables.decls.row_of(end.a).kind == NOT_LOCAL {
+            return None;
+        }
+        let row = c.expand_head(more, ExpandMode::Safe).ok()?;
+        c.row_rest(row)?;
+        let nodes = [left, right].map(|ty| {
+            let ty = c.g.repr(ty);
+            c.g.nodes[ty.0 as usize]
+        });
+        let variants = nodes.map(|node| c.is_variant(node));
+        let objects = nodes.map(|node| c.field_descriptor(node) == ExtraDescriptor::Object);
+        if variants != [true; 2] && objects != [true; 2] {
+            return None;
+        }
+        self.left.push(have);
+        self.right.push(more);
+        let same = self.equal(tables);
+        self.left.pop();
+        self.right.pop();
+        Some(
+            same && match variants[0] {
+                true => self.private_variant(tables, nodes),
+                false => self.private_object(tables, nodes),
+            },
+        )
+    }
+
+    /// The tags of two variants of [`Declarations::private_row`] (94-129).
+    fn private_variant(&mut self, tables: &mut Tables<'_>, [have, want]: [Node; 2]) -> bool {
+        let c = &mut *tables.c;
+        let mut types = Vec::new();
+        let (tags1, closed1, more) = tags_of(c, have, &mut types);
+        let (tags2, closed2, _) = tags_of(c, want, &mut types);
+        if !ends(c, more) {
+            return false;
+        }
+        let (mut at, mut paired) = (0, 0);
+        for tag in &tags2 {
+            #[cfg(test)]
+            super::steps::tick();
+            while tags1.get(at).is_some_and(|have| have.name < tag.name) {
+                at += 1;
+            }
+            let Some(have) = tags1.get(at).filter(|have| have.name == tag.name) else {
+                if tag.kind == RowFieldKind::Present {
+                    return false;
+                }
+                continue;
+            };
+            let (left, right) = (&types[have.types.clone()], &types[tag.types.clone()]);
+            let same_number = left.len() == right.len();
+            let agree = match (have.kind, tag.kind) {
+                (RowFieldKind::Absent, RowFieldKind::Present) => false,
+                (RowFieldKind::Absent, _) => continue,
+                (RowFieldKind::Present, RowFieldKind::Present) => same_number,
+                (RowFieldKind::Present, RowFieldKind::Either { constant, .. }) => {
+                    constant == left.is_empty() && same_number
+                }
+                (
+                    RowFieldKind::Either { constant: c1, .. },
+                    RowFieldKind::Either { constant: c2, .. },
+                ) => c1 == c2 && same_number,
+                (_, RowFieldKind::Absent) | (RowFieldKind::Either { .. }, _) => false,
+            };
+            if !agree {
+                return false;
+            }
+            paired += 1;
+            self.left.extend_from_slice(left);
+            self.right.extend_from_slice(right);
+        }
+        // What only the structure's has fits an open row, or is absent.
+        let kept = tags1.iter().filter(|tag| tag.kind != RowFieldKind::Absent);
+        (!closed2 || closed1 && kept.count() == paired) && self.equal(tables)
+    }
+
+    /// The fields of two objects of [`Declarations::private_row`] (130-155): each one
+    /// wanted is there, and can be written when that is wanted.
+    fn private_object(&mut self, tables: &mut Tables<'_>, [have, want]: [Node; 2]) -> bool {
+        let c = &mut *tables.c;
+        let (mut owned, mut asked) = (Vec::new(), Vec::new());
+        c.flatten_fields(c.g.lists[want.b as usize], &mut asked);
+        let rest = c.flatten_fields(c.g.lists[have.b as usize], &mut owned);
+        if !ends(c, rest) {
+            return false;
+        }
+        let mutable = |field: u32| cell_mutable(&c.g, cell_repr(&c.g, c.cell_of(Ty(field))));
+        // Both are sorted by the text of their names.
+        let mut owned = owned.iter();
+        for field in &asked {
+            #[cfg(test)]
+            super::steps::tick();
+            let Some(own) = owned.find(|own| own.name == field.name) else {
+                return false;
+            };
+            if mutable(field.at) && !mutable(own.at) {
+                return false;
+            }
+            self.left.push(own.ty);
+            self.right.push(field.ty);
+        }
+        self.equal(tables)
     }
 
     /// Each constructor of the type is used (`Env.mark_constructor_used`). 1 step each.
