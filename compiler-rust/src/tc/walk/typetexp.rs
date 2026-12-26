@@ -9,6 +9,7 @@
 //! no recursion: a node is entered once and left once, children in source
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
+use super::super::abstract_names::AbstractNames;
 use super::super::outside::Declines;
 use super::super::expand::PLAIN_PARAMS;
 use super::super::decl_constraints::same_head;
@@ -108,6 +109,9 @@ pub struct TypeVars {
     /// [`TypeVars::reset`]; 1 before the first item (ctype.ml:120), which
     /// is what a reset at level 0 gives. (R5a-2)
     pub global_level: u32,
+    /// The names given to the types that patterns of the item make
+    /// (`reset_reified_var_counter`, compiler/ml/typetexp.ml:215). (R6c)
+    pub abstract_names: AbstractNames,
 }
 
 impl Default for TypeVars {
@@ -123,6 +127,7 @@ impl Default for TypeVars {
             univars: Vec::new(),
             univar_heads: Vec::new(),
             global_level: 1,
+            abstract_names: AbstractNames::default(),
         }
     }
 }
@@ -182,6 +187,7 @@ impl TypeVars {
     pub fn reset(&mut self, level: u32) {
         self.forget_declared(false);
         self.forget_used();
+        self.abstract_names.reset();
         self.global_level = level + 1;
     }
 

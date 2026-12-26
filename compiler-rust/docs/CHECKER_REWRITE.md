@@ -17535,6 +17535,7 @@ and a cheap `instance_level`.
     - `Decls::stated`: a bit a name, set when a declaration with a result is entered or a unit that publishes one is read (one flag in its header, then its constructors once). Only a name with the bit asks `next_candidate`.
     - The walk over the patterns (`any_pattern`, 1 step a pattern) is made only when a name other than `Unknown` has the bit, or when the unit writes a constructor pattern `Unknown`: one bit of the parse arena, set where
       the parser makes the node. `Unknown` is predefined and always in scope, so a variant of the user with a constructor of that name is a match with GADTs in OCaml too. 14 units of the application have one.
+    - *As built so far:* the bit is `Scopes::may_state_result`, of the worker and never taken back; an item of a unit that is a constructor or an exception sets it when the unit is first read. Asked by a `let` only; a match asks with 360.
 360. **`type_cases` with GADTs**, in this order; without them it stays as built.
     1. `duplicate_type` of the matched and of the result type (4801-4805). The types of the values that the bodies use are copied as well (`duplicate_ident_types`, 2424). Here `Walker::value` copies one at its first use in the match, kept by binder.
        No program is known yet that shows that copy; if the generator of slice 3 finds none, it is not built and this says so.
@@ -17555,8 +17556,11 @@ and a cheap `instance_level`.
 362. **Names** (`get_new_abstract_name`, ctype.ml:905-929). `$a` for a variable `'a`, else `$Constructor`; `$'a` or `$` from `reify`; then numbered, passing over names already given. Two dense tables by name, a counter and a
     generation, cleared in O(1) by a new generation where `reset_type_variables` stands: a declaration and each item of a structure (typecore.ml:5173, 5185; typedecl.ml:316, 420, 1802, 1899, 2013). An attempt that is undone gives no name back, so
     the attempts of the exhaustiveness check count: `possible` must make as many as OCaml. The text of a later message in the same item shows it. The constructor of an existential is one word in its row, for the hint of printtyp.ml:1324.
+    *As built* (`tc/abstract_names.rs`): `TypeVars::reset` empties it, which stands at each `reset_type_variables`.
 363. **`LocalDecls` for real.** `fresh_abstract` pushes a row of `Decls`. `compare` reads both member runs in declaration order (`mcomp_type_decl`, ctype.ml:2011-2078); members of another unit are translated at that moment. Both are passed as
     arguments of the pattern unification: the boxed `Checker::locals` that is taken out and put back is gone (`tc/outside.rs`, 299). O(members) a pair, and a pair once (`compatible`).
+    *As built* (`tc/declarations.rs`): `Declarations` implements `Outside` over the scopes, declarations, annotations and units. `compare` reads names, numbers and flags of a pair of members before it pushes their types, as any difference is one clash. An inline record of another unit declines.
+    36 pairs of declarations have OCaml's verdict, for two modules and for a module and the unit itself.
 364. **Rows.** Equations with row types, `mcomp` of rows and objects, rows that `reify` fixes and rows in instance sets run on programs for the first time. The hand-made graphs of 8.12 and 8.13 stay; programs come from
     `gadt_case_closes_row`, `pattern_equation_private_row` and `gadt_instance_row_accepted`. `pressure_variants` is asked at the base (4857), not in an arm. This brings the program 10.22 asks for, two variants over one row variable read by a `duplicate_type`.
 365. **`let` and parameters.** A `let` of one binding, not recursive and without annotation, whose pattern contains a GADT is a match with one case (2675-2699): `Cases::Let`, which records use already, with function-style messages and the attributes of the binding on the pattern.
