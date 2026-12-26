@@ -11,7 +11,7 @@
 //! parameters stands for what it meets first, and has to be equal to what it
 //! meets again. No instance is made and nothing is bound.
 
-use super::Stop;
+use super::{Declined, Stop};
 use super::decl::{DeclErrorKind, Decls, capture_manifest, shape_of_params, variable};
 use super::expand::{ABBREV, ExpandMode, PLAIN_PARAMS, PRIVATE};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Ty, VAR};
@@ -47,6 +47,10 @@ pub struct Constraints {
     escaped: bool,
     /// The declarations of the group whose parameters were settled.
     settled: Vec<u32>,
+    /// A parameter or an argument is an object or a variant, which
+    /// [`Decls::matches_params`] does not compare: a use that fails there may be
+    /// an instance.
+    unplaced: Option<Declined>,
 }
 
 impl Constraints {
@@ -70,6 +74,7 @@ impl Constraints {
             univars,
             escaped,
             settled,
+            unplaced,
         } = self;
         uses.clear();
         work.clear();
@@ -78,6 +83,7 @@ impl Constraints {
         univars.clear();
         *escaped = false;
         settled.clear();
+        *unplaced = None;
     }
 }
 
@@ -196,9 +202,13 @@ impl Decls {
         // `backtrack` of each `matches` (compiler/ml/ctype.ml:3174): an
         // expansion of a declaration of the group unifies.
         let token = annot.c.g.speculate();
+        self.constraints.unplaced = None;
         let failed = self.constraints_of_group(annot, group);
         annot.c.restore(token);
         annot.c.cleanup_abbrev();
+        if let Some(reason) = self.constraints.unplaced {
+            return Err(Stop::Declined(reason));
+        }
         match failed {
             Some(ConstrainedUse { ty, loc }) => {
                 let kind = DeclErrorKind::ConstraintFailed;
@@ -299,7 +309,7 @@ impl Decls {
                 continue;
             }
             let node = annot.c.g.nodes[ty.0 as usize];
-            if is_polymorphic(annot.c, node) {
+            if binds_variables(annot.c, node) {
                 let univars = &mut self.constraints.univars;
                 univars.clear();
                 let body = annot.c.instance_poly(false, false, ty, univars);
@@ -403,6 +413,11 @@ impl Decls {
                 self.constraints.pairs.push([argument, param]);
                 continue;
             }
+            let unplaced = annot.c.unplaced(right).or(annot.c.unplaced(left));
+            if unplaced.is_some() {
+                self.constraints.unplaced = unplaced;
+                return false;
+            }
             if !same_head(annot.c, left, right) {
                 return false;
             }
@@ -443,8 +458,8 @@ fn expanded(c: &mut Checker, argument: Ty, param: Ty) -> Option<[Ty; 2]> {
 
 /// Whether two types that are no variables have one constructor, or are
 /// tuples of one length, or arrows of one length whose labels match. 1 step
-/// a parameter of an arrow. The nodes of a constraint are those an annotation
-/// makes, which are no others yet: a row or a package declines.
+/// a parameter of an arrow. Not asked of an object or a variant, whose parts
+/// have no place of their own (`Checker::unplaced`).
 pub(super) fn same_head(c: &Checker, left: Node, right: Node) -> bool {
     let kind = |node: Node| (node.tag(), node.arity(), node.head & EXTENDED);
     if kind(left) != kind(right) {
@@ -495,6 +510,13 @@ pub(super) fn declared_instance(annot: &mut Annot<'_>, type_index: u32) -> Ty {
 /// O(1): the node is a polymorphic type (`Tpoly`).
 pub(super) fn is_polymorphic(c: &Checker, node: Node) -> bool {
     node.head & EXTENDED != 0 && c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly
+}
+
+/// O(1): the node is a polymorphic type with a variable of its own. A field of
+/// an object is one without, and what is in it is itself its instance: a copy
+/// at each would cost the depth of nested objects squared.
+pub(super) fn binds_variables(c: &Checker, node: Node) -> bool {
+    node.arity() > 1 && is_polymorphic(c, node)
 }
 
 #[cfg(test)]

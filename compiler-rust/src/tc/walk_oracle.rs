@@ -12,7 +12,7 @@ use super::decl_oracle::{
 };
 use super::graph::Ty;
 use super::scope::Key;
-use super::unit::{Opens, Unit};
+use super::unit::{Opens, Unit, exported};
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::fmt::Write;
 
@@ -1188,7 +1188,7 @@ pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> 
         Ok(()) => {
             let mut lines = Vec::new();
             for at in 0..side.worker.w.exports.len() {
-                let Some(binder) = side.worker.exported(at) else {
+                let Some(binder) = exported(&side.worker.scopes, side.worker.w.exports[at]) else {
                     continue;
                 };
                 let binders = &side.worker.scopes.binders;

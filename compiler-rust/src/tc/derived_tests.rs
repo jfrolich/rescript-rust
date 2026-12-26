@@ -7,9 +7,10 @@ use super::decl_oracle::{
 use super::report_tests::{RAISED, reports_of, todays_reports_with};
 use super::unit::{Opens, Unit};
 use super::walk_oracle::{Ways, new_values_of, values_of};
-use super::{Stop, steps};
+use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::{DECLARATIONS, FAILING, LIBRARY, RECORD_LIBRARY};
 use crate::binary_ast::derive::plan::ObligationIdx;
+use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, DerivedPath, run_implementation_frontend};
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::{StructureItem, StructureItemDesc};
@@ -221,12 +222,47 @@ fn a_record_and_a_variant_have_the_types_of_their_general_form() {
         "@spice type t = {a: JSON.t, b: array<int>}",
         "@spice type j = JSON.t",
         "@spice type rows = array<Owner.n>",
+        "@spice type rows = option<array<Owner.n>>",
         "@spice type t = {a: Owner.n, b: option<Owner.j>}",
     ] {
         around.agrees(&mut sides.0, text);
         tagged.agrees(&mut sides.1, text);
         let (general, _) = tagged.new_checker(&mut sides.1, text, false);
         assert!(general.is_ok(), "{text}: {general:?}");
+    }
+}
+
+/// A derived item is one of its module: a member of it, and no value of the unit
+/// around it.
+/// The derive leaves a module in an expression as it is, so there is none in one.
+#[test]
+fn a_derived_item_in_a_module_is_a_member_of_it() {
+    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let mut side = around.library.worker();
+    let inside = "@spice type t = {x: int}";
+    for (text, accepted) in [
+        (
+            format!("module M = {{\n{inside}\n}}\nlet f = M.t_encode\nlet g = M.t_decode"),
+            true,
+        ),
+        (
+            format!("module M = {{\n{inside}\n}}\nlet f = t_encode"),
+            false,
+        ),
+    ] {
+        assert_eq!(around.today(&text).is_ok(), accepted, "{text}");
+        let (arena, structure) = front(&text, true);
+        assert!(arena.plans().item_count() > 0, "{text}: no plan");
+        let unit = Unit {
+            opens: Opens {
+                nopervasives: true,
+                modules: &around.opens,
+            },
+            ..unit_of(&arena, &structure)
+        };
+        let checked = side.worker.check_unit(&unit, &mut side.units).map(drop);
+        let expected = if accepted { Ok(()) } else { Err(Stop::Error) };
+        assert_eq!(checked, expected, "{text}");
     }
 }
 
@@ -273,6 +309,362 @@ fn a_plan_that_does_not_hold_asks_for_the_general_form() {
             expected,
             "after {text}"
         );
+    }
+}
+
+const HOLDS: Result<(), Stop> = Ok(());
+const GENERAL: Result<(), Stop> = Err(Stop::General);
+
+/// What a unit declares itself before a derived item, which names the library by its
+/// written path: the unit's first lines, the item, and what the new checker answers from
+/// its plan. A value of another type is used as it is, by the general form too.
+const REPLACED: &[(&str, &str, Result<(), Stop>)] = &[
+    // The library's own values, in a module of the unit, by an alias and by an `open`.
+    (
+        "module Spice = {let intToJson = Spice.intToJson}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = Spice",
+        "@spice type t = {x: int, y?: string}",
+        HOLDS,
+    ),
+    (
+        "module Spice = Lib.Spice\nmodule JSON = Lib.JSON",
+        "@spice type t = A | B(int)",
+        HOLDS,
+    ),
+    ("open Lib", "@spice type t = {x: int}", HOLDS),
+    (
+        "module Own = {module Spice = Spice}\nopen Own",
+        "@spice type t = {x: int}",
+        HOLDS,
+    ),
+    (
+        "module Own = {module JSON = JSON\nmodule Array = Array}\nopen Own",
+        "@spice type t = A | B(int)",
+        HOLDS,
+    ),
+    // One replaced: another arity, a label, too general, another argument or result, none.
+    (
+        "module Spice = {let intToJson = (_: int, _: int) => JSON.Null}",
+        "@spice.encode type t = int",
+        GENERAL,
+    ),
+    (
+        "module Spice = {let intToJson = (~v: int) => {let _ = v\nJSON.Null}}",
+        "@spice.encode type t = int",
+        GENERAL,
+    ),
+    (
+        "module Spice = {let intToJson = (_: int) => (_: int) => JSON.Null}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = {let intToJson = _ => JSON.Null}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = {let intToJson = (_: string) => JSON.Null}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = {let intToJson = (_: int) => 1}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = {external intToJson: int => JSON.t = \"%raw\"}",
+        "@spice.encode type t = int",
+        GENERAL,
+    ),
+    (
+        "module Spice = {let stringToJson = 1}",
+        "@spice.encode type t = int",
+        GENERAL,
+    ),
+    (
+        "module Spice = {let intToJson = Spice.intToJson\nlet arrayToJson = (f: 'a => JSON.t) => (_: array<'a>) => {let _ = f\nJSON.Null}}",
+        "@spice.encode type t = array<int>",
+        GENERAL,
+    ),
+    (
+        "module Own = {module Spice = {let intToJson = (_: int) => 1}}\nopen Own",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Own = {module Spice = {let intToJson = Spice.intToJson}}\nopen Own",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    // The JSON type: another one, one with a parameter, without a constructor, private.
+    (
+        "module JSON = {type rec t = Null | Object(dict<t>) | String(string)}",
+        "@spice.encode type t = {x: int}",
+        GENERAL,
+    ),
+    (
+        "module JSON = {type t<'a> = Object(dict<'a>)}",
+        "@spice.encode type t = {x: int}",
+        GENERAL,
+    ),
+    (
+        "module JSON = {type t = JSON.t}",
+        "@spice.encode type t = {x: int}",
+        GENERAL,
+    ),
+    (
+        "module JSON = {type t = JSON.t}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module JSON = {type t = int}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module JSON = {type t = int}\nmodule Spice = {let intToJson = (v: int) => v}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module JSON = {type rec t = private Object(dict<t>) | Null}",
+        "@spice.encode type t = {x: int}",
+        Err(Stop::Declined(Declined::PrivateType)),
+    ),
+    // What a record and a variant read.
+    (
+        "module Array = {let length = 1}",
+        "@spice.decode type t = A(int) | B",
+        GENERAL,
+    ),
+    (
+        "module Array = {let length = (_: array<int>) => 1}",
+        "@spice.decode type t = A(int) | B",
+        GENERAL,
+    ),
+    (
+        "module Option = {let map = 1\nlet getOr = 2}",
+        "@spice.decode type t = {@spice.default(0) x: int}",
+        GENERAL,
+    ),
+    (
+        "module Dict = {let get = (_: int) => 1}",
+        "@spice.decode type t = {x: int}",
+        GENERAL,
+    ),
+    // A constructor and a type of the unit itself.
+    (
+        "type result<'a, 'b> = int",
+        "@spice.decode type t = {x: int}",
+        HOLDS,
+    ),
+];
+
+/// A plan that holds in such a unit gives the types and the warnings of the general form
+/// in today's checker; one that does not asks for the general form.
+#[test]
+fn a_unit_that_replaces_a_part_of_the_library() {
+    let library = tagged_library();
+    let mut wrong = Vec::new();
+    for library in [RECORD_LIBRARY, &library] {
+        let around = Around::new(&[("Lib", library)]);
+        let mut side = around.library.worker();
+        for (own, item, expected) in REPLACED {
+            let text = format!("{own}\n{item}");
+            // The new checker names a type by the path below `Own`; it publishes no such unit.
+            let today = around.today(&text).map(|values| values.replace("Own.", ""));
+            let (plan, items) = around.new_checker(&mut side, &text, true);
+            let (general, _) = around.new_checker(&mut side, &text, false);
+            let right = match &plan {
+                Ok(values) => today.as_ref() == Ok(values),
+                Err(Stop::General | Stop::Declined(_)) => true,
+                Err(Stop::Error) => false,
+            };
+            let same = match &general {
+                Err(Stop::Declined(_)) => true,
+                Ok(values) => today.as_ref() == Ok(values),
+                Err(_) => today.is_err(),
+            };
+            if items == 0
+                || !right
+                || !same
+                || plan.as_ref().map(|_| ()) != expected.as_ref().map(|_| ())
+            {
+                wrong.push(format!(
+                    "{text}\n  plan {plan:?}\n  general {general:?}\n  today {today:?}"
+                ));
+            }
+            if plan.is_ok() && today.is_ok() {
+                let options = CompilerOptions {
+                    warning_specs: vec![RAISED.to_string()],
+                    ..options(&around.opens, false)
+                };
+                let (arena, structure) = front(&text, true);
+                let unit = Unit {
+                    opens: Opens {
+                        nopervasives: true,
+                        modules: &around.opens,
+                    },
+                    ..unit_of(&arena, &structure)
+                };
+                let new = reports_of(&mut side, &unit, &text);
+                let old = todays_reports_with(&around.library, &options, &text);
+                if new != old {
+                    wrong.push(format!("{text}\n  warnings {new:?}\n  today {old:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Each condition of an obligation: a unit that is opened last, a unit, and the
+/// obligation that does not hold. Without the condition a later one fails, or none.
+const CONDITIONS: &[(&str, &str, &str)] = &[
+    (
+        "module JSON = {type t<'a> = Object(dict<'a>)}",
+        "@spice.encode type t = {x: int}",
+        "type _.t",
+    ),
+    (
+        "module JSON = {type rec t = Object(dict<t>): t | Null: t}",
+        "@spice.encode type t = {x: int}",
+        "constructor _.Object",
+    ),
+    (
+        "module JSON = {type rec t = private Object(dict<t>) | Null}",
+        "@spice.encode type t = {x: int}",
+        "constructor _.Object",
+    ),
+    (
+        "module Spice = {include Spice; external intToJson: int => JSON.t = \"%raw\"}",
+        "@spice.encode type t = array<int>",
+        "value _.intToJson",
+    ),
+    (
+        "module Spice = {
+          include Spice
+          external error: (~path: string=?, string, JSON.t) => result<'a> = \"%array_unsafe_set\"
+        }",
+        "@spice.decode type t = {x: int}",
+        "value _.error",
+    ),
+    // A value of any type: inference makes the arrow where it is applied.
+    (
+        "module Spice = {include Spice; let intToJson = %raw(`1`)}",
+        "@spice.encode type t = int",
+        "value _.intToJson",
+    ),
+    (
+        // An error of another type, which every value of the body agrees on.
+        "module Spice = {
+          include Spice
+          let intFromJson = (_: JSON.t) => Error(1)
+          let error = (~path=?, _: string, _: JSON.t) => {
+            let _: option<string> = path
+            Error(1)
+          }
+        }",
+        "@spice.decode type t = {x: int}",
+        "type _.decodeError",
+    ),
+    // `Ok` of another type, where nothing else says that the result is `result`.
+    (
+        "type mine<'a, 'b> = Ok('a) | Error('b)
+        module Spice = {
+          include Spice
+          let rec error = (~path=?, message: string, value: JSON.t) => error(~path?, message, value)
+        }",
+        "@spice.decode type t = A | B",
+        "constructor Ok",
+    ),
+    // A codec of another type than the field's.
+    (
+        "",
+        "type w = int
+let w_encodeJson = Spice.stringToJson
+let w_encode = Spice.stringToJson
+let w_decode = Spice.stringFromJson
+@spice.encode type t = {a: w}",
+        "label a",
+    ),
+    (
+        "",
+        "type w = int
+let w_decode = Spice.stringFromJson
+@spice.decode type t = {a: w}",
+        "label a",
+    ),
+];
+
+#[test]
+fn every_condition_of_an_obligation_is_asked() {
+    let mut wrong = Vec::new();
+    for &(unit, text, expected) in CONDITIONS {
+        let unit = format!("open Lib\n{unit}");
+        let around = Around::new(&[("Lib", RECORD_LIBRARY), ("Last", &unit)]);
+        let mut side = around.library.worker();
+        let (answer, _) = around.new_checker(&mut side, text, true);
+        let last = side.worker.w.derived.last;
+        let at = last.map_or("nothing".into(), |last| named(&front(text, true).0, last));
+        if answer != Err(Stop::General) || at != expected {
+            wrong.push(format!(
+                "{unit}\n{text}\n  {expected}, not {at}: {answer:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// A private type of the unit is matched on by its encoder and built by its decoder, so
+/// today's checker accepts the first and refuses the second. The new checker knows no
+/// private type yet; when it does, the first is accepted here too and the second falls
+/// back.
+#[test]
+fn a_codec_of_a_private_type_waits_for_private_types() {
+    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let mut side = around.library.worker();
+    for body in ["A(int) | B", "{a: int}"] {
+        for (derive, accepted) in [("@spice.encode", true), ("@spice.decode", false)] {
+            let text = format!("{derive} type t = private {body}");
+            assert_eq!(around.today(&text).is_ok(), accepted, "{text}");
+            let (answer, items) = around.new_checker(&mut side, &text, true);
+            assert_eq!(items, 1, "{text}");
+            assert_eq!(answer, Err(Stop::Declined(Declined::PrivateType)), "{text}");
+        }
+    }
+}
+
+/// Two candidates of a name are a warning when 41 is on, which only the general form
+/// says; when it is off the plan holds.
+#[test]
+fn two_candidates_fall_back_when_they_are_a_warning() {
+    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let text = "type other = {x: int}\n@spice.decode type t = {x: int}";
+    let (arena, structure) = front(text, true);
+    let mut on = WarningConfig::new();
+    on.parse("+41").unwrap();
+    let mut off = WarningConfig::new();
+    off.parse("-41").unwrap();
+    for (warnings, expected) in [(&on, Err(Stop::General)), (&off, Ok(()))] {
+        let unit = Unit {
+            opens: Opens {
+                nopervasives: true,
+                modules: &around.opens,
+            },
+            warnings,
+            ..unit_of(&arena, &structure)
+        };
+        let mut side = around.library.worker();
+        let answer = side.worker.check_unit(&unit, &mut side.units).map(|_| ());
+        assert_eq!(answer, expected);
     }
 }
 
