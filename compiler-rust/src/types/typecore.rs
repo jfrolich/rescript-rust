@@ -26084,30 +26084,26 @@ fn path_cache_key(path: &Path) -> Option<String> {
 
 /// The key of the components of `module_path` as looked up in `env`; `None`
 /// when they are not kept: below a functor application, and for a head that
-/// names no module here. One probe of the environment for a local head.
+/// names no module here. The components of an application are kept with the
+/// functor's (`fcomp_cache`, compiler/ml/env.ml:1744-1756), so its key has the
+/// binding of the functor's head and any argument. Linear in the path, and one
+/// probe of the environment for a local head.
 pub(crate) fn module_components_cache_key(
     module_path: &Path,
     env: &Env,
 ) -> Option<crate::types::context::QualifiedModuleComponentsCacheKey> {
-    if matches!(module_path.view(), PathView::Papply(_, _)) {
-        // OCaml compiler/ml/env.ml:1744-1756 caches
-        // `components_of_functor_appl` per argument path in `fcomp_cache`.
-        // A Papply has no stable flattened head, but the full path is still
-        // the cache identity; the cache belongs to the functor components, so
-        // cloned Rust Env values must not allocate a second application view.
-        return Some(
-            crate::types::context::QualifiedModuleComponentsCacheKey::new(
-                *module_path,
-                None,
-            ),
-        );
-    }
     // Match `Path.flatten` in compiler/ml/path.ml:63-69: dotted paths whose
     // parent is a functor application have no single stable cache head.
-    if module_path.has_apply_prefix() {
+    if !matches!(module_path.view(), PathView::Papply(..)) && module_path.has_apply_prefix() {
         return None;
     }
-    let id = module_path.head();
+    let mut functor = module_path;
+    let id = loop {
+        match functor.view() {
+            PathView::Pident(id) => break id,
+            PathView::Pdot(parent, _, _) | PathView::Papply(parent, _) => functor = parent,
+        }
+    };
     let head = if id.is_persistent() {
         None
     } else {

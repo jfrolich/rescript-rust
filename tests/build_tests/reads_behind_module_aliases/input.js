@@ -1,0 +1,57 @@
+// @ts-check
+
+// Units that reach a module of `Low` through aliases of other units: a change
+// of `Low` must check them again, although the units between do not change.
+
+import * as assert from "node:assert/strict";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { setup } from "#dev/process";
+
+const { execBuild, execBuildOrThrow, execClean } = setup(import.meta.dirname);
+
+const low = path.join(import.meta.dirname, "src", "Low.res");
+const before = await fs.readFile(low, "utf8");
+const calls = [
+  "Included",
+  "Named",
+  "NamedInOpen",
+  "Applied",
+  "Nested",
+  "NestedInOpen",
+];
+/** @param {string} unit */
+const js = unit =>
+  fs.readFile(
+    path.join(import.meta.dirname, "lib", "es6", "src", `${unit}.mjs`),
+    "utf8",
+  );
+const coerced = path.join(import.meta.dirname, "src", "Coerced.res");
+const coercedText = await fs.readFile(coerced, "utf8");
+
+try {
+  await execClean();
+  await execBuildOrThrow();
+  for (const unit of calls) {
+    assert.match(await js(unit), /\.f\(1, 2\)/, unit);
+  }
+
+  // The order of the arguments is that of the declaration.
+  await fs.writeFile(low, before.replace("(~a, ~b)", "(~b, ~a)"));
+  const refused = await execBuild();
+  assert.notEqual(refused.status, 0, "the coercion no longer fits");
+  assert.match(refused.stdout + refused.stderr, /Coerced\.res/);
+
+  await fs.writeFile(
+    coerced,
+    coercedText.replace("(~a: int, ~b: int)", "(~b: int, ~a: int)"),
+  );
+  await execBuildOrThrow();
+  for (const unit of calls) {
+    assert.match(await js(unit), /\.f\(2, 1\)/, unit);
+  }
+} finally {
+  await fs.writeFile(low, before);
+  await fs.writeFile(coerced, coercedText);
+}
+await execClean();
