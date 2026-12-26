@@ -353,7 +353,7 @@ fn declaring_is_linear() {
             steps::scope(|| side.check_only(&text))
         };
         let (small, large) = (count(1_000), count(10_000));
-        println!("{} {small} {large}", &shape(1));
+        println!("{} {small} {large}", shape(1));
         assert!(large <= small * 21 / 2, "{small} {large}: {}", shape(1));
     }
 }
