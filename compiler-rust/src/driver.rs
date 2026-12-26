@@ -10779,6 +10779,9 @@ where
             continue;
         }
         if let Some(offered) = &offered
+            // A refusal of a unit whose items are typed is of what `finish` asks of it: its
+            // interface, its names, its weak variables. It is compared after that.
+            && !(typed.is_ok() && matches!(offered, Ok(Err(crate::tc::Stop::Error))))
             && let Err(difference) = verdicts_agree(options.checker, filename, offered, typed.is_ok())
         {
             return (type_ctx, Err(anyhow::Error::msg(difference)));
@@ -10793,6 +10796,12 @@ where
                 });
         }
         let output = finish(&type_ctx, tctx, typed, syntax, &mut reports);
+        if output.is_ok()
+            && let Some(offered) = &offered
+            && let Err(difference) = verdicts_agree(options.checker, filename, offered, true)
+        {
+            return (type_ctx, Err(anyhow::Error::msg(difference)));
+        }
         // Location retries request another parse, not an explanation of this
         // check. Leave its reports and counters private; the located compile
         // will explain any actual failure on its own syntax.
