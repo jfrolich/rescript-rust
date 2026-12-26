@@ -1496,16 +1496,233 @@ const BINDINGS: &[(&str, Option<&str>)] = &[
     ),
 ];
 
-/// A `let` of one binding is a match, any other refuses an existential; the parameters of
-/// a function share a scope, and each sees the equations of those before it.
-#[test]
-fn bindings_and_parameters_have_ocamls_verdict() {
+/// Rows and objects in a match, each after [`MATCHED`], as [`BINDINGS`].
+const ROWS: &[(&str, Option<&str>)] = &[
+    (
+        "type rec v<_> = A: v<[#a]> | B: v<[#a | #b]>\nlet f = (type t, x: v<t>, y: t): int => switch x { | A => switch y { | #a => 1 } | B => switch y { | #a => 1 | #b => 2 } }",
+        None,
+    ),
+    (
+        "type rec v<_> = A: v<[#a]> | B: v<[#a | #b]>\nlet f = (type t, x: v<t>): t => switch x { | A => #a | B => #b }",
+        None,
+    ),
+    (
+        "type rec v<_> = A: v<[#a]> | B: v<[#a | #b]>\nlet f = (type t, x: v<t>): t => switch x { | A => #b | B => #b }",
+        Some("2:51"),
+    ),
+    (
+        "type rec v<_> = A: v<[#a]> | B: v<[#a | #b]>\nlet f = (type t, x: v<t>, y: t): int => switch (x, y) { | (A, #a) => 1 | (B, #b) => 2 | (B, #a) => 3 }",
+        None,
+    ),
+    (
+        "type rec v<_> = A: v<[#a]> | B: v<[#a | #b]>\nlet f = (type t, x: v<t>, y: t): int => switch (x, y) { | (A, #b) => 1 | _ => 2 }",
+        Some("2:63"),
+    ),
+    (
+        "let f = (e: eq<[#a], [#a | #b]>) => switch e { | Refl => 1 }",
+        Some("1:50"),
+    ),
+    (
+        "let f = (e: eq<[#a], [#b]>) => switch e { | Refl => 1 }",
+        Some("1:45"),
+    ),
+    (
+        "let f = (e: eq<[> #a], [#a | #b]>) => switch e { | Refl => 1 }",
+        None,
+    ),
+    (
+        "let f = (e: eq<[> #a], [> #b]>) => switch e { | Refl => 1 }",
+        None,
+    ),
+    (
+        "let f = (e: eq<[< #a | #b], [#a | #b]>) => switch e { | Refl => 1 }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<[#x(a)], [#x(int)]>, y: a): int => switch e { | Refl => y }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<[#x(a) | #y], [#x(int) | #y]>, y: a): int => switch e { | Refl => y }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<[#x(a)], [#x(int) | #y]>, y: a): int => switch e { | Refl => y }",
+        Some("1:77"),
+    ),
+    (
+        "let f = (type a, e: eq<[> #x(a)], [> #x(int)]>, y: a): int => switch e { | Refl => y }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, [#a | #b]>, y: a) => switch e { | Refl => switch y { | #a => 1 | #b => 2 } }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, [#a | #b]>, y: a) => switch e { | Refl => switch y { | #a => 1 | _ => 2 } }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, [> #a]>, y: a) => switch e { | Refl => switch y { | #a => 1 | _ => 2 } }",
+        Some("1:58"),
+    ),
+    (
+        "let f = (type a, e: eq<a, [< #a | #b]>, y: a) => switch e { | Refl => 1 }",
+        Some("1:63"),
+    ),
+    (
+        "let f = (type a, e: eq<a, {\"x\": int}>, y: a) => switch e { | Refl => y[\"x\"] }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<{\"x\": a}, {\"x\": int}>, y: a): int => switch e { | Refl => y }",
+        None,
+    ),
+    (
+        "let f = (e: eq<{\"x\": int}, {\"x\": string}>) => switch e { | Refl => 1 }",
+        Some("1:60"),
+    ),
+    (
+        "let f = (e: eq<{\"x\": int}, {\"y\": int}>) => switch e { | Refl => 1 }",
+        Some("1:57"),
+    ),
+    (
+        "let f = (e: eq<{\"x\": int}, {\"x\": int, \"y\": int}>) => switch e { | Refl => 1 }",
+        Some("1:67"),
+    ),
+    (
+        "let f = (e: eq<{.. \"x\": int}, {\"x\": int, \"y\": int}>) => switch e { | Refl => 1 }",
+        None,
+    ),
+    (
+        "let f = (x, y) => switch (x, y) { | (I(_), #a) => 1 | (I(_), #b) => 2 }",
+        None,
+    ),
+    (
+        "let f = (type a, x: g<a>, y) => switch (x, y) { | (I(_), #a) => 1 | (S(_), #b) => 2 }",
+        None,
+    ),
+    (
+        "let f = (type a, x: g<a>, y) => switch (x, y) { | (I(_), #a) => 1 | (S(_), #b) => 2 | (_, _) => 3 }",
+        None,
+    ),
+    (
+        "let f = (type a, x: g<a>, y) => switch (x, y) { | (I(_), #a(1)) => 1 | (S(_), #a(_)) => 2 | (_, #b) => 3 }",
+        None,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a) => switch (x, #p(y)) { | (I(_), #p(1)) => 1 | (S(_), #p(\"\")) => 2 | _ => 3 }",
+        None,
+    ),
+    (
+        "let f = (type a, x: g<a>) => switch x { | I(_) => #a | S(_) => #b }",
+        None,
+    ),
+    (
+        "let f = (type a, x: g<a>): [> #a] => switch x { | I(_) => #a | S(_) => #b }",
+        None,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a) => switch x { | I(_) => #i(y) | S(_) => #o }",
+        None,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a) => switch x { | I(n) => #i(n) | S(_) => #o }",
+        None,
+    ),
+    (
+        "type rec o<_> = O('a, [#t('a)]): o<int>\nlet f = x => switch x { | O(_, #t(_)) => 1 }",
+        None,
+    ),
+    (
+        "type rec o<_> = O('a, [#t('a)]): o<int>\nlet f = x => switch x { | O(_, #t(v)) => v }",
+        Some("2:42"),
+    ),
+    (
+        "type rec o<_> = O([> #a] as 'r): o<'r>\nlet f = x => switch x { | O(v) => v }",
+        None,
+    ),
+    (
+        "type rec o<_> = O([> #a] as 'r): o<int>\nlet f = x => switch x { | O(#a) => 1 | O(_) => 2 }",
+        None,
+    ),
+    (
+        "type rec o<_> = O([> #a] as 'r): o<int>\nlet f = x => switch x { | O(v) => v }",
+        Some("2:35"),
+    ),
+    (
+        "type rec o<_> = O([> #a] as 'r, 'r => int): o<int>\nlet f = x => switch x { | O(v, h) => h(v) }",
+        None,
+    ),
+    (
+        "type rec o<_> = O([> #a] as 'r, 'r => int): o<int>\nlet f = x => switch x { | O(_, h) => h(#a) }",
+        None,
+    ),
+    (
+        "type rec o<_> = O([> #a] as 'r, 'r => int): o<int>\nlet f = x => switch x { | O(_, h) => h(#b) }",
+        Some("2:40"),
+    ),
+    (
+        "type rec o<_> = O({.. \"x\": int}): o<int>\nlet f = x => switch x { | O(v) => v[\"x\"] }",
+        None,
+    ),
+    (
+        "type rec o<_> = O({.. \"x\": int}): o<int>\nlet f = x => switch x { | O(v) => v }",
+        Some("2:35"),
+    ),
+    (
+        "type rec o<_> = O({.. \"x\": int}): o<{\"x\": int}>\nlet f = (x: o<{\"x\": int, \"y\": int}>) => switch x { | O(v) => v[\"y\"] }",
+        Some("2:54"),
+    ),
+    (
+        "type p = private [> #a]\nlet f = (e: eq<p, [#a | #b]>) => switch e { | Refl => 1 }",
+        None,
+    ),
+    (
+        "type p = private [> #a]\nlet f = (e: eq<p, [#b]>) => switch e { | Refl => 1 }",
+        Some("2:42"),
+    ),
+    (
+        "type t2<'a> = [#p('a) | #q('a)]\nlet f = (type a, x: g<a>, y: t2<a>) => switch (x, y) { | (I(_), #p(1)) => 1 | (S(_), #q(\"\")) => 2 | _ => 3 }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, y: [#t(a)]): [#t(b)] => switch e { | Refl => y }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, y: {\"x\": a}): {\"x\": b} => switch e { | Refl => y }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<[#t(a)], [#t(b)]>, y: a): b => switch e { | Refl => y }",
+        None,
+    ),
+    (
+        "let f = (type a, e: eq<a, [#t(a)]>) => switch e { | Refl => 1 }",
+        None,
+    ),
+    (
+        "let f = (x: g<int>, y: [> #a]) => switch (x, y) { | (I(_), #a) => 1 | (I(_), _) => 2 }",
+        None,
+    ),
+    ("let f = (#a, I(n)) => n", None),
+    ("let f = (I(n), #a | #b) => n", None),
+    (
+        "let f = (type a, I(_): g<a>, #a(y): [#a(a)]): int => y",
+        None,
+    ),
+];
+
+/// Each program after [`MATCHED`] has OCaml's verdict, the place of its error and, when it
+/// is accepted, today's types ([`match_says`]).
+fn programs_have_ocamls_places(programs: &[(&str, Option<&str>)]) -> NewSide {
     let library = Library::new(&[]);
     let mut side = library.worker();
     side.worker.w.stated_matches = true;
     let mut wrong = Vec::new();
     let before = MATCHED.matches('\n').count() as i32;
-    for &(text, ocaml) in BINDINGS {
+    for &(text, ocaml) in programs {
         let says = match_says(&library, &mut side, &format!("{MATCHED}{text}\n"));
         let says = says.map(|error| {
             error.map(|place| {
@@ -1518,6 +1735,19 @@ fn bindings_and_parameters_have_ocamls_verdict() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    side
+}
+
+#[test]
+fn rows_and_objects_have_ocamls_verdict() {
+    programs_have_ocamls_places(ROWS);
+}
+
+/// A `let` of one binding is a match, any other refuses an existential; the parameters of
+/// a function share a scope, and each sees the equations of those before it.
+#[test]
+fn bindings_and_parameters_have_ocamls_verdict() {
+    let mut side = programs_have_ocamls_places(BINDINGS);
     // OCaml accepts it, and today's checker stops with an internal error (`lower_args`).
     let text = "let f = (~d=1, K(v, h)) => add(h(v), d)";
     let checked = side.check(&format!("{MATCHED}{text}\n"));

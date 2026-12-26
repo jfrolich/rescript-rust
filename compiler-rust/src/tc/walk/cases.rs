@@ -639,6 +639,7 @@ impl<'a> Walker<'a> {
             ty,
             first: cases.start,
             len: cases.end - cases.start,
+            arm: self.annot.c.arms.current,
         });
         self.annot.scopes.arm_match(row);
     }

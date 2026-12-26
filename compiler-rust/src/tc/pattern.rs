@@ -199,6 +199,9 @@ pub struct Pats {
     /// The tags of the patterns, a parent before the tags below it and those in
     /// the order written: `iter_pattern`'s.
     pub tags: Vec<TagPattern>,
+    /// Of the tag patterns in an arm of a match with GADTs: the row, and the variant its
+    /// type is in that arm, the rows ascending ([`Pats::variant`]). (R6c)
+    pub variants: Vec<(u32, Ty)>,
     /// The matches whose patterns name a tag, by their first pattern, ascending.
     pub tagged: Vec<Tagged>,
     pub indexes: RowIndexes,
@@ -242,6 +245,19 @@ impl Pats {
         }
     }
 
+    /// The type of the tag pattern `row`, a variant where the walk stands: OCaml expands
+    /// it in the environment of the pattern (`row_of_pat`,
+    /// compiler/ml/parmatch.ml:905), and only there `t` may be `[#a]`. One load in a unit
+    /// without such an arm, else O(log rows).
+    pub fn variant(&self, row: u32) -> Ty {
+        if !self.variants.is_empty()
+            && let Ok(at) = self.variants.binary_search_by_key(&row, |&(row, _)| row)
+        {
+            return self.variants[at].1;
+        }
+        self.rows[row as usize].ty
+    }
+
     /// Amortized O(1), no step: a row and its location.
     pub fn push(&mut self, pat: Pat, loc: u32) -> u32 {
         let at = self.rows.len() as u32;
@@ -258,6 +274,7 @@ impl Pats {
             locs,
             constants,
             tags,
+            variants,
             tagged,
             indexes,
             types,
@@ -276,6 +293,7 @@ impl Pats {
         locs.clear();
         constants.clear();
         tags.clear();
+        variants.clear();
         tagged.clear();
         indexes.reset();
         types.clear();

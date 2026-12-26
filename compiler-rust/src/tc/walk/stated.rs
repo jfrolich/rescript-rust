@@ -193,7 +193,9 @@ impl Walker<'_> {
             };
             self.begin_patterns();
             let mark = self.w.variables.len() as u32;
+            let made = (self.w.pats.rows.len(), self.w.pats.tags.len());
             let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
+            self.keep_variants(made.0, made.1);
             self.arm_variables(mark);
             self.w.values.push(self.w.variables.len() as u32);
             self.w.cases.push(exhaust::Case {
@@ -329,6 +331,7 @@ impl Walker<'_> {
         };
         let mark = self.w.variables.len() as u32;
         let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
+        self.keep_variants(rows, tags as usize);
         let arm = self.annot.c.end_arm();
         self.annot.c.go_to(before);
         self.close_tags_of(pat, tags..self.w.pats.tags.len() as u32)?;

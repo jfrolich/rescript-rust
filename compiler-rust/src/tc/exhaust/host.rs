@@ -99,11 +99,11 @@ impl Types for Asked<'_, '_> {
         self.walker.arity_in(self.run(owner), position)
     }
     fn row(&mut self, node: Node, out: &mut Vec<Tag>) -> RowIs {
-        let ty = self.walker.w.pats.rows[node.source as usize].ty;
+        let ty = self.walker.w.pats.variant(node.source);
         self.walker.annot.c.tags_of(ty, out)
     }
     fn close(&mut self, node: Node) {
-        let ty = self.walker.w.pats.rows[node.source as usize].ty;
+        let ty = self.walker.w.pats.variant(node.source);
         self.walker.annot.c.close_variant(&mut Declines, ty);
     }
 }

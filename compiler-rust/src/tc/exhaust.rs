@@ -15,6 +15,7 @@ mod matrix_tests;
 
 use self::check::Exhaust;
 use self::host::Asked;
+use super::arms::ArmId;
 use super::Stop;
 use super::decl::predefined_index;
 use super::graph::{NONE, Ty};
@@ -40,7 +41,7 @@ pub struct Case {
 }
 
 /// A match whose [`check_unused`] waits for the end of the unit
-/// (`add_delayed_check`, compiler/ml/typecore.ml:4918-4928): 12 bytes, a row of
+/// (`add_delayed_check`, compiler/ml/typecore.ml:4918-4928): 16 bytes, a row of
 /// `WalkState::delayed`. `Scopes::arm_match` gives it its place among the
 /// unused binders, which decides the order of the warnings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +51,9 @@ pub struct DelayedMatch {
     /// Its cases, a run of `WalkState::cases`.
     pub first: u32,
     pub len: u32,
+    /// Where it stands: its patterns are typed under the equations of this arm (`env`,
+    /// compiler/ml/typecore.ml:4925-4931). (R6c)
+    pub arm: ArmId,
 }
 
 /// `Typedtree.partial`.
@@ -146,6 +150,7 @@ pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
         super::steps::tick();
         if entry & ARMED_MATCH != 0 {
             let row = w.w.delayed[(entry & !ARMED_MATCH) as usize];
+            w.annot.c.go_to(row.arm);
             // 4926: before the unused cases of the same match.
             w.check_absent(w.w.cases[row.first as usize])?;
             check_unused(w, row.ty, row.first..row.first + row.len)?;
@@ -153,6 +158,7 @@ pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
             w.check_ignored(entry & !ARMED_IGNORED);
         }
     }
+    w.annot.c.go_to(ArmId::UNIT);
     w.annot.scopes.warning_sets.current = 0;
     Ok(())
 }
@@ -186,7 +192,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<Case>(), 12);
-        assert_eq!(std::mem::size_of::<DelayedMatch>(), 12);
+        assert_eq!(std::mem::size_of::<DelayedMatch>(), 16);
         assert_eq!(std::mem::size_of::<Partial>(), 1);
         assert_eq!(std::mem::size_of::<Result<Partial, Stop>>(), 2);
     }

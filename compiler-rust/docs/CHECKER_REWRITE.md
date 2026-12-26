@@ -17568,6 +17568,8 @@ and a cheap `instance_level`.
     36 pairs of declarations have OCaml's verdict, for two modules and for a module and the unit itself.
 364. **Rows.** Equations with row types, `mcomp` of rows and objects, rows that `reify` fixes and rows in instance sets run on programs for the first time. The hand-made graphs of 8.12 and 8.13 stay; programs come from
     `gadt_case_closes_row`, `pattern_equation_private_row` and `gadt_instance_row_accepted`. `pressure_variants` is asked at the base (4857), not in an arm. This brings the program 10.22 asks for, two variants over one row variable read by a `duplicate_type`.
+    *As built*: OCaml expands the type of a tag pattern in the environment of the pattern (`row_of_pat`, parmatch.ml:905), and a type can be a variant in its arm only. So the variant is written down while the arm is open (`Pats::variants`), and tags are closed at the match as they are elsewhere.
+    The check for unused cases of a match inside an arm runs at the end of the unit under the equations of that arm (`DelayedMatch::arm`).
 365. **`let` and parameters.** A `let` of one binding, not recursive and without annotation, whose pattern contains a GADT is a match with one case (2675-2699): `Cases::Let`, which records use already, with function-style messages and the attributes of the binding on the pattern.
     Two bindings with `and`, `let rec`, and a `let` of a structure are not, and refuse an existential.
     A function has one scope for all parameters and ONE arm that grows from parameter to parameter (4034-4100): a default and a later pattern see the equations of the earlier ones. The checks of each parameter run at the base (4196-4231).

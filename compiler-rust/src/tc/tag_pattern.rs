@@ -1157,6 +1157,31 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The open arm is left: the variants that the types of its tag patterns are in it, for
+    /// the rows from `rows` and the tags from `tags` on. Nothing without a tag; else 1 step
+    /// a row and a tag and two head expansions a tag. (R6c)
+    pub fn keep_variants(&mut self, rows: usize, tags: usize) {
+        if tags == self.w.pats.tags.len() {
+            return;
+        }
+        for at in tags..self.w.pats.tags.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let ty = self.w.pats.tags[at].ty;
+            let variant = self.annot.c.variant_of(ty).expect("the type of a tag");
+            self.w.pats.tags[at].ty = variant;
+        }
+        for at in rows..self.w.pats.rows.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let Pat { kind, ty, .. } = self.w.pats.rows[at];
+            if kind == PatKind::Variant {
+                let variant = self.annot.c.variant_of(ty).expect("the type of a tag");
+                self.w.pats.variants.push((at as u32, variant));
+            }
+        }
+    }
+
     /// `pressure_variants` and `finalize_variant` (4070-4073, 4866-4869) for the
     /// patterns of `cases`, whose tags are the rows `tags` of `Pats::tags`: the types are closed where the patterns leave nothing out, then every
     /// tag named is there. O(1) without a tag.
