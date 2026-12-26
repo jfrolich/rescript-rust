@@ -50,7 +50,9 @@ pub enum Declined {
     /// The unit has an interface it must be included in; every item of it is
     /// built. (R6f)
     Interface,
-    GadtConstructor,
+    /// A match with a pattern that names a constructor which states its result, and
+    /// an exception that does, `exception E('a): exn`, wherever it is named. (R6c)
+    GadtMatch,
     PrivateRow,
     ExtensibleType,
     Unboxed,
@@ -280,6 +282,8 @@ mod r6b_tests;
 mod r5a9_tests;
 #[cfg(test)]
 mod r6e_tests;
+#[cfg(all(test, debug_assertions))]
+mod r6c_tests;
 #[cfg(test)]
 mod report_tests;
 #[cfg(test)]

@@ -540,7 +540,7 @@ impl<'a> Walker<'a> {
                     },
                     _ => {
                         if self.decls.members[row.a as usize].flags & MEMBER_RESULT != 0 {
-                            return Err(Stop::Declined(Declined::GadtConstructor));
+                            return Err(Stop::Declined(Declined::GadtMatch));
                         }
                         self.warn_again(row.a, &[first, len], at.case == goal.a);
                         self.construct_types(row.a, ty).map(|_ty| ())
@@ -832,18 +832,16 @@ impl<'a> Walker<'a> {
                     }
                     VARIANT => {
                         // `List.for_all (cd_res <> None)`.
-                        let member = self.member(node.a, 0);
-                        match member {
-                            Err(Stop::Declined(Declined::InlineRecord)) => return Ok(None),
-                            Err(stop) => return Err(stop),
-                            Ok(member) => {
-                                let flags = self.decls.members[member as usize].flags;
-                                if flags & MEMBER_RESULT != 0 {
-                                    return Err(Stop::Declined(Declined::GadtConstructor));
-                                }
+                        for position in 0..run.len {
+                            let member = match self.member(node.a, position) {
+                                Err(Stop::Declined(Declined::InlineRecord)) => return Ok(None),
+                                member => member?,
+                            };
+                            if self.decls.members[member as usize].flags & MEMBER_RESULT == 0 {
                                 return Ok(None);
                             }
                         }
+                        return Err(Stop::Declined(Declined::GadtMatch));
                     }
                     RECORD => (PatKind::Record, NONE, run.len),
                     _ => return Ok(None),

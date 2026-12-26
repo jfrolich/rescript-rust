@@ -16948,3 +16948,217 @@ obligation.
 today's checker prints it; the printed types decide. (2) Whether `Walker::label` and today's `label_access` agree when the
 type of the record is only a variable: both take the first candidate, but the warning differs (223). (3) How many
 units fall back for a library that is curried or has other names; the census of the application had none.
+
+### 10.29 R6c as designed: GADTs and newtypes
+
+Replaces 6.9 (c). Decisions are numbered from 350. Nothing is built and no step count is measured. Files without a directory are in compiler/ml.
+186 small programs were put to OCaml and to today's checker: the two agree on every one, in verdict, message and warnings. So today's
+checker is a second oracle for texts, except for matches of more than 334 arms with existentials, where it stops (last paragraph).
+
+**What there is.** The kernel has pattern mode, `add_gadt_equation`, `reify`, `mcomp`, instance sets and the table of sites (8.9, 8.11), tested on built graphs.
+The matrix has `exhaust_gadt` with its limit of 1,000 calls. Missing: the declaration, the walk, an environment that can be entered again, a supplier of `LocalDecls`,
+and a cheap `instance_level`.
+
+**Declarations and construction**
+
+350. **A stated result.** `pcd_res` is translated after the arguments; both share one new set of type variables (`make_constructor`, typedecl.ml:307-333), which also begins the names of 362 anew. `Member::result` is then a
+    type of its own instead of the declaration's, with `MEMBER_RESULT`. A new list on the member holds the *existentials*: variables of the arguments that the result does not have (datarepr.ml:55-66),
+    in the order first written, since they are numbered in that order. `C: t`, with a result and no variables, is generalized too (`cstr_generalized`).
+    - Errors: `Nonrec_gadt` at the constructor (76), `Constraint_failed` at the result when its head is not the type being declared (322-330: `type c<'a> = C(int): array<int>`), warning 62 at the first
+      constraint (470-474). It is given before the names of constructors are checked (10.15).
+    - Variance is `compute_variance_gadt` (1284-1312): the arguments of the result stand for the parameters. `Varying_anonymous` when a parameter with `+` or `-` shares a variable with another argument or is no variable.
+      Free variables of all arguments are marked once with the argument they came from: O(result), where OCaml appends lists.
+    - Publication has the result and the existentials' count in the constructor's row; the reader (10.14) rebuilds the list from the types.
+351. **Building one** is what `Walker::construct` does today with the declining test removed: the existentials are ordinary variables of the instance (`instance_constructor` without `in_pattern`).
+
+**Newtypes**
+
+352. **`type_newtype`** (3838-3884). Enter: a variable `ty` at the outer level, one level, an abstract type with `NEWTYPE` and level `(level, level)`, a binder and a new environment number.
+    Leave: the type of the body is copied (`Subst.type_expr`), the constructor of this type index in the copy is linked to `ty`, the level is left. The names of one list nest, the first outermost.
+    - The copy and `replace` are one walk: `Checker::without_type(root, index, ty)`, a copy session whose arm for that index answers `ty`. O(type of the body).
+    - Slots of the frame `Newtype`, one a name: the type index and `ty`. Nothing on the native stack for `(type a b c ..)`.
+    - `let f: type a. t` (`value_constraint`) is the same frame inside a polymorphic binding: the annotation gives the scheme as written (R5b, decision 82), the body is checked with the names as newtypes.
+353. **`Unknown` and newtypes in declarations.** `find_newtype_level` and `is_newtype` read the row, as built. An existential, a reified type and a newtype are one kind of row; `instantiable` (8.9) needs no other test.
+
+**The environment of an arm**
+
+354. **An environment is a row in a tree, and one function moves between rows.** OCaml types all patterns, then unifies them twice, then types the bodies, then at the end of the unit the unused cases, each in the
+    environment of the arm (4843-4934). It keeps persistent maps. The kernel can only cut equations off, so each arm could be used once.
+
+    ```rust
+    // src/tc/arms.rs
+    #[derive(Clone, Copy, PartialEq, Eq)] pub struct ArmId(u32);   // 0: the unit, no equation
+    #[repr(C)] pub struct Arm {                                    // 24
+        pub parent: ArmId, pub depth: u32,
+        pub first: u32, pub len: u32,                              // of Checker::equations
+        pub environment: u32,                                      // for set_env; the parent's when `len` is 0
+        pub scope: u32,                                            // innermost instance scope, with LOCAL as its high bit
+    }
+    /// `other`: the row that is NOT in the table. In force it is the one from before, else the one of the equation.
+    #[repr(C)] pub struct Equation { pub type_index: u32, pub manifest: u32, pub newtype: u32, pub flags: u32 } // 16
+    impl Checker {
+        pub fn begin_arm(&mut self);                    // child of the current arm, open: equations go to it
+        pub fn end_arm(&mut self) -> ArmId;             // closed for good
+        pub fn go_to(&mut self, arm: ArmId);            // leaves to the common ancestor, enters down
+        pub fn drop_arm(&mut self);                     // an attempt failed: the open arm and its equations are cut
+    }
+    ```
+
+    `go_to` swaps `other` with the table's row, equations in order going down and in reverse going up. Its cost is the equations and arms on the way, not those of the unit. A match with `n` arms moves at most
+    four times between siblings, so 1,000 arms with one equation each cost about 8,000 swaps, 10,000 arms ten times that.
+    `equations` is a pool of the unit from now on. `CaseMark`, `case_mark`, `leave_case` and `cut_equations` go.
+355. **Memos.** Each arm with an equation has an environment number of its own, from `Scopes::last_environment`, and `go_to` calls `set_env`: a type means something else there, so what was memorized is dropped
+    (`check_abbrev_env`, ctype.ml:1163). A scope opened inside the arm numbers from there on as today.
+356. **Where the walk stands.** `go_to` is called only by `match_patterns`, `enter_case`, the leaving of a case, `leave_switch`, `parameter`, `possible` and the delayed list. `leave_switch` ends where it began: a debug assertion. An error
+    ends the unit, and `Checker::reset` sets the arm to 0 after putting the table back.
+    A speculation keeps the arm it began in (`Speculation` gets one word); `restore` goes there first, then undoes the graph. Three can hold a match inside: a polymorphic field typed again (decision 85), `for..of`, and the attempts of `possible`.
+
+**Instance sets without a scan**
+
+357. **Membership is kept by node, not by set.** Today's checker reads the instances of a match for each question, and the kernel still reads every member of each open scope: with `n` uses in one arm both are n*n. Instead:
+
+    ```rust
+    pub instance_heads: Vec<u32>,              // by node, empty until the first member: newest InstanceMember or NONE
+    #[repr(C)] pub struct InstanceMember { pub scope: u32, pub next: u32 }   // 8: scopes descending, each once
+    pub instance_trail: Vec<(Ty, u32)>,        // the head before, while a speculation is open
+    ```
+
+    - `instance_level(ty)` is the level of the first entry whose scope is open. Scopes open and close as a stack and an inner one has the higher level, so the first is the greatest, which is what the search from the innermost
+      outwards finds (env.ml:1314-1323). Entries of closed scopes in front are taken off when met: each once, so O(1) amortized.
+    - *Links.* OCaml asks whether a member's REPRESENTATIVE is the type (`Type_set.exists`). So a link of a member gives its entries to the target: a merge of two sorted lists, each at most as long as the open GADT matches are deep.
+      The 56 callers of `Graph::link` do not change. Its slow arm is taken when `speculation_depth != 0`; that word gets a high bit for "a member exists", so a unit without one runs the same instructions.
+    - `add_instance_chain` asks for the entry of its scope and stops at the first node that has it, without marking the set.
+    - `join_copies` walks the copied part once more, from the root along the forwarding rows of the session, instead of all members: O(copied nodes), only when a member exists.
+    - `instance_marks` and `InstanceScope::head` go; the undo is the trail's length in the token.
+358. **A scope is one match** (4817-4826), not one arm, and it closes when the match is left. The delayed check of unused cases uses OCaml's old scope once more; here it opens a new one at the same level. Reason: it asks with copies
+    made by `Subst.for_saving` (4908-4913) and with instances of equations, so no node it reads can be an old member.
+    **Levels.** `lev` is one level and what is below it the next. OCaml raises the clock by 1,000 between them so that stamps of existentials fit (4821-4824), but the level of an existential is `newtype_level`, not its stamp
+    (ctype.ml:562-569), and no rule reads the distance. 1,002 existentials in one pattern and 1,001 arms are accepted by OCaml, so there is no limit here.
+
+**Matches**
+
+359. **Which match is one with GADTs** (`contains_gadt`, 2372-2388) is asked of the syntax, before anything is typed: SOME constructor in scope with the name written states its result, also when another is chosen. The answer changes levels and the order of
+    unifications, so the question stays by name.
+    - `Decls::stated`: a bit a name, set when a declaration with a result is entered or a unit that publishes one is read (one flag in its header, then its constructors once). Only a name with the bit asks `next_candidate`.
+    - The walk over the patterns (`any_pattern`, 1 step a pattern) is made only when a name other than `Unknown` has the bit, or when the unit writes a constructor pattern `Unknown`: one bit of the parse arena, set where
+      the parser makes the node. `Unknown` is predefined and always in scope, so a variant of the user with a constructor of that name is a match with GADTs in OCaml too. 14 units of the application have one.
+360. **`type_cases` with GADTs**, in this order; without them it stays as built.
+    1. `duplicate_type` of the matched and of the result type (4801-4805). The types of the values that the bodies use are copied as well (`duplicate_ident_types`, 2424). Here `Walker::value` copies one at its first use in the match, kept by binder.
+       No program is known yet that shows that copy; if the generator of slice 3 finds none, it is not built and this says so.
+    2. The scope and two levels; `propagate` is always true.
+    3. A pattern: `begin_arm`, an instance of the matched type, `Walker::pattern`, `end_arm`, `go_to(base)`. `take_once` is not used: each arm refines an instance of its own.
+    4. Each pattern's type with one new variable, in the arm's environment and in plain mode; tags closed at the base; forced annotations; each again with an instance of the matched type, in the arm's environment.
+    5. Bodies in the arm's environment. An arm that contains a GADT constructor gets its own copy of the result type (4880-4883).
+    6. At the base: every body's type with one instance of the result, in order, `unify_exp` at the body (4900-4902).
+    7. The check of missing cases; the delayed one; then the result's instance with a variable of the outer level (4934-4936), which is what refuses an escaping existential at the whole match.
+    `Case` stays 12 bytes: the arms of a match are consecutive, and the frame has the first.
+361. **A constructor in a pattern** (1555-1600). For a generalized one, in this order:
+    - its own candidates must not be reached through the type alone: `Unqualified_gadt_pattern`, "must be written with its module prefix" (1541-1550);
+    - inside an or-pattern being typed whole, while checking: `Need_backtrack`, the or-pattern is split instead (1555);
+    - existentials in a `let` that is no match: `Unexpected_existential` (1561);
+    - **the head first** (`unify_head_only`, 1285): the expected type with the result's head over new variables, in plain mode. This refuses `x: a` and an abstract `M.t`. O(parameters of the type);
+    - the instance with existentials as new abstract types, then `unify_pattern` of its result with the expected type; plain unification inside an or-pattern or in such a `let` (1596-1598).
+    `instance_constructor(Some(..))` gets the abstract types in the forwarding rows before the copy begins: one session, as in OCaml, and no second one.
+362. **Names** (`get_new_abstract_name`, ctype.ml:905-929). `$a` for a variable `'a`, else `$Constructor`; `$'a` or `$` from `reify`; then numbered, passing over names already given. Two dense tables by name, a counter and a
+    generation, cleared in O(1) by a new generation where `reset_type_variables` stands: a declaration and each item of a structure (typecore.ml:5173, 5185; typedecl.ml:316, 420, 1802, 1899, 2013). An attempt that is undone gives no name back, so
+    the attempts of the exhaustiveness check count: `possible` must make as many as OCaml. The text of a later message in the same item shows it. The constructor of an existential is one word in its row, for the hint of printtyp.ml:1324.
+363. **`LocalDecls` for real.** `fresh_abstract` pushes a row of `Decls`. `compare` reads both member runs in declaration order (`mcomp_type_decl`, ctype.ml:2011-2078); members of another unit are translated at that moment. Both are passed as
+    arguments of the pattern unification: the boxed `Checker::locals` that is taken out and put back goes. O(members) a pair, and a pair once (`compatible`).
+364. **Rows.** Equations with row types, `mcomp` of rows and objects, rows that `reify` fixes and rows in instance sets run on programs for the first time. The hand-made graphs of 8.12 and 8.13 stay; programs come from
+    `gadt_case_closes_row`, `pattern_equation_private_row` and `gadt_instance_row_accepted`. `pressure_variants` is asked at the base (4857), not in an arm. This brings the program 10.22 asks for, two variants over one row variable read by a `duplicate_type`.
+365. **`let` and parameters.** A `let` of one binding, not recursive and without annotation, whose pattern contains a GADT is a match with one case (2675-2699): `Cases::Let`, which records use already, with function-style messages and the attributes of the binding on the pattern.
+    Two bindings with `and`, `let rec`, and a `let` of a structure are not, and refuse an existential.
+    A function has one scope for all parameters and ONE arm that grows from parameter to parameter (4034-4100): a default and a later pattern see the equations of the earlier ones. The checks of each parameter run at the base (4196-4231).
+366. **`separate`** (3987, 4305, 4706): with `LOCAL` set, the committed arrow, a label and a constructor are typed one or two levels up, generalized in structure and instantiated, so that an ambiguous instance of the expected type does not reach the
+    arguments. One test of `Checker::gadt` at each. The levels are the table of decision 82 with three rows more. Where OCaml writes `instance env`, the walk calls `copy_in`; the 61 sites are listed in 8.11.
+367. **Undoing in the check.** `partial_pred` restores graph, level and environment (1925-1941). `Choice` keeps the length of the open arm's equations and `LOCAL`, 8 bytes more; taking a choice back cuts to them. `possible` begins an arm under the match's base and always drops it.
+    `_` against a variant whose constructors all state a result is split into them (parmatch.ml:1000-1030) while `explode` is above 0: `pattern_of_type` answers an or-pattern of the constructors.
+368. **Exhaustiveness** needs no new matrix. `exhaust_gadt` proposes, `possible` disposes, and the limit of 1,000 calls stays, with OCaml's way of counting them: past it a branch finds nothing. The counterexample is found again by name with a separator, as built: the two warnings in
+    which OCaml confuses `C2` with `C28` are K-2 of CHECKER_DEPARTURES.md. `(However, ..)`, warnings 11, 12 and 56 come as built.
+    Cost: one attempt a proposed value and one a case. An attempt that splits `_` over `c` constructors makes up to `c` instances, so `n` cases with a `_` cost n*c, as in OCaml. Measured before anything is done about it.
+369. **The delayed checks** go to the arm around their match with `go_to`. They run in the order of the source, inner before outer, so all of them together walk the tree once: O(arms), not O(depth) a match.
+370. **The bridge.** Specializations are decided after the check, from a type and an environment (`is_base_type`, `type_cannot_contain_undefined`): `max(y, z)` under `a = string` is `Primitive_string.max`. The builder has one environment a
+    unit. It gets one an arm that has equations, made from the arm's rows, and gives it to the expressions and patterns of the arm. The arm of a node is known from its case; no node gets a word.
+    Readers inside the checker (unified operators, `Some` of what may be `undefined`) already ask while the walk stands in the arm.
+
+**What declines.** `GadtConstructor` ended with slice 1, `Newtype` ends with slice 2. From slice 1 to 4 a match declines as `GadtMatch`: a pattern that CHOOSES a constructor with `MEMBER_RESULT`, the predefined
+`Unknown` too, and a `let` of one binding with a name of 359 (`Walker::names_stated`; a name with a path only when such a constructor is chosen). A `switch` in which such a name is another type's constructor does not decline.
+That is no reduction of 359: 48 pairs of programs were put to OCaml, each with a constructor `Unknown` and with one of a name nothing else has: levels (a `ref` around the match, a polymorphic scrutinee or result), copies (weak
+variables, rows in the result), order (clashes between three arms, with and without an expected type, between patterns), warnings 8, 11 and 27, and parameters. Verdict, place and text are the same in 46. The two others are a `let`:
+its body is typed before its pattern, and warning 8 stands at the whole `let`.
+
+| Owner line | Answer |
+|---|---|
+| `Varying_anonymous`, variance of a stated result (10.13, 10.17) | 350 |
+| `reset_reified_var_counter` (10.13, 25) | 362 |
+| a pattern on `Unknown` (10.15, 40) | 359, 361 |
+| levels with local constraints (82) | 366 |
+| schemes with a member, `instance env`, scopes, `add_local_type` (what R5b was owed) | 354 to 358, 366 |
+| a `let` with a GADT is a `switch` | 365 |
+| the head first, `unify_head_only` | 361 |
+| rows: fixed by `reify`, `mcomp`, instance sets, levels of a match (10.22) | 364 |
+| `_` split over constructors that all state a result (`possible.rs`) | 367 |
+| `new_environment` "O(1) no walk for a local constraint" (`scope.rs`) | 355 |
+| `check_manifest_annotation` (10.13, 7) | not a GADT rule: it reads a runtime attribute, so it is R6e's with `RuntimeAnnotation` |
+| GADT rows under a record rest | slice 5: `record_rest_gadt_test`, `record_rest_gadt_escape` and their generator are its tests |
+
+**Slices.** Each is pushed by itself; the order is that of what it frees.
+
+| Slice | Contents | Fixtures and units freed | Size |
+|---|---|---|---|
+| 1 | 350, 351, `GadtMatch` | no unit of `tests/tests` alone: of the 15 that declined 9 stop at a newtype now, the others at `Expression`, `Module`, `InlineRecord` and `Raw`; every unit of the application stopped by a GADT, but two of its three kinds are `@unboxed` and wait for R6e | small |
+| 2 | 352, 353 | `refutable_param_test`, `typeof_test`, and what hides behind `Exception` and `ModuleType` | small |
+| 3a | 354 to 358 in the kernel: arms and membership, no user but the tests | none | middle |
+| 3b | 359 to 366 | none, still `GadtMatch` at the end of a match | large; does not fit with 3a |
+| 4 | 367 to 370 | the units of `tests/tests` that match on a GADT | middle |
+| 5 | the error fixtures, record rests | texts and places of the `gadt_*` fixtures of super_errors | small |
+
+The application, by a text search: 3 types with stated results (5 files with copies), all of them only built, never matched; two functions with `(type a)`, one `type a b.` whose other part is a `module(..)` (R6d). So slices 1 and 2 with R6e and R6d are all it needs; 3 to 5
+are for the contract and for `tests/tests`. If the application's road is what counts, 3 to 5 can come after everything else in 6.9.
+
+**Costs to be tested**, steps at 1,000 and 10,000, linear unless said:
+
+| Case | Bound |
+|---|---|
+| `n` arms with an equation each; the same in two nested matches of `n` arms | arms + equations |
+| `n` uses of `y: a` as `int` in one arm | uses (n*n today in both) |
+| `n` existentials in one pattern; one in each of `n` arms | existentials |
+| `n` links into one member; a member linked `n` deep | links |
+| `d` nested matches with one type in all | `d` a use at the innermost: the merge, d*d in all; stated, not hidden |
+| `n` delayed matches inside one arm | arms on the way |
+| `n` pairs of data types in `mcomp` | members, a pair once |
+| a unit without a GADT | the same steps as before, and the instruction count of CI within its limit |
+
+**Oracles.** (1) The 186 programs as a table in `r6c_tests.rs`: verdict, kind and place, warnings. (2) A generator: 1 to 4 types with 1 to 5 constructors, results of base types, tuples, functions, rows, abstract types and newtypes; matches nested to depth 3;
+bodies that use refined values through `if`, `switch`, `try`, `let`, fields and calls; one mutation each. Half must be accepted. Verdict, place and text against OCaml, 3,000 a slice. (3) `differential.rs`: instance sets by node against the list they replace,
+kept as a test oracle, on random links, additions, scopes and restores. (4) In check mode the JavaScript of the units freed.
+
+**Wrong bodies**, each to fail a test:
+
+| Wrong | Caught by |
+|---|---|
+| `go_to` puts equations back in the order written | two equations on one type through a second newtype, then a sibling arm |
+| no new environment number for an arm | `y: a` expanded in arm 1, read in arm 2 |
+| a restore that leaves the arm | a match in a polymorphic field typed again, then `y` after it |
+| a link that forgets entries | `if true {y} else {1}` with the type linked before the test: must be ambiguous |
+| a closed scope still counts | the same `int` node used after the match |
+| the first entry taken without asking for open | the same, in the enclosing arm |
+| `unify_head_only` left out | `(x: a) => switch x { \| I(_) => 1 \| _ => 2 }` accepted |
+| result types unified arm by arm | the place of the clash between arms 1 and 3 |
+| names reset by an undone attempt | `$a1` in the message after an incomplete match |
+| the existentials' order | `E('b, 'a, 'a => int)` with both named in one message |
+| `pattern_of_type` left as `_` | warning 8 for `(S(_), I(_))`, which is impossible |
+| delayed check at the unit's environment | warning 56 of an inner match in an arm with `a = int` |
+| `contains_gadt` by the chosen constructor | a match on `n = A(int) \| C` beside a GADT with `A`: levels |
+
+**Asked already, answers to keep** (OCaml): `x: a` on GADT constructors is refused, and so is an abstract type of a module; `I(_) | S(_)` on `g<a>` is refused in one arm; an or-pattern of two existential constructors is refused, `$a` against `$a1`; `type t`, `type u` abstract
+in the unit give no equation, two abstract types of modules do, and the one declared later becomes the earlier, on whichever side it stands, as with two newtypes; `eq<a, (a, int)>`, `eq<a, dict<int>>` and `eq<list<a>, list<int>>` are accepted, `eq<M.t<a>, M.t<int>>` for an abstract `M.t` gives nothing for `a`; an equation contradicted by a second match is a clash that prints `a (defined as int)`.
+
+**To be asked first**, before the slice named: which program shows `duplicate_ident_types` (3b); which clash is reported when two arms and the expected type disagree, with a GADT name only in the second pattern (3b); `mcomp` of two records of two units that differ in
+one `mutable` (3b); names after an attempt that failed inside an or-pattern (4); warning 56 of a match inside a local module inside an arm (4).
+
+**Unsure.** (1) Whether an equation's row is written by nobody else while it is out of force: `TypeInfo::flags` could be filled late for a type of another unit; the swap would lose it. *Answered:* `Equation` keeps only what the equation writes, `manifest`, `newtype` and the bits
+`ABBREV | NEWTYPE`, 16 bytes; `go_to` swaps those and every other bit stays on the row, so a late writer is right in every arm. The manifest itself is never late: the call that makes the row of a type of another unit fills it before the type is in a node. (2) Whether decision 358 holds for a delayed check whose matched type
+is a variable that was linked later: `for_saving` copies it, but no program was tried. (3) The cost of a match on a user's `Unknown`, which becomes one with GADTs.
+
+**A fault of today's checker, seen on the way, not repaired here:** V-1 of CHECKER_DEPARTURES.md. The new checker has no such distance (358).

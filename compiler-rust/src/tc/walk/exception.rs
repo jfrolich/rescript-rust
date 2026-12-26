@@ -16,7 +16,7 @@ impl<'a> Walker<'a> {
     /// `transl_exception` (compiler/ml/typedecl.ml:1898-1918) without the binding:
     /// the member row of the exception. The type variables named before are
     /// forgotten (1899), and the ones its arguments name must be known, so `'a` and
-    /// `_` are errors there. An inline record declines (R6e).
+    /// `_` are errors there. An inline record declines (R6e), and a stated result (R6c).
     ///
     /// Cost: 1 step an argument, its annotation's and its generalization; of
     /// `exception F = E` [`Walker::rebound`].
@@ -33,7 +33,7 @@ impl<'a> Walker<'a> {
                 return Ok(exception);
             }
             ExtensionConstructorKind::Pext_decl(_, Some(_)) => {
-                return Err(Stop::Declined(Declined::GadtConstructor));
+                return Err(Stop::Declined(Declined::GadtMatch));
             }
             ExtensionConstructorKind::Pext_decl(ConstructorArguments::Pcstr_record(_), None) => {
                 return Err(Stop::Declined(Declined::InlineRecord));

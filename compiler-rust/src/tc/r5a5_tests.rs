@@ -286,8 +286,6 @@ fn what_is_not_built_declines_under_its_name() {
     use Declined::*;
     let mut side = NewSide::new();
     for (body, reason) in [
-        ("A | B: t", GadtConstructor),
-        ("A | B(int): t", GadtConstructor),
         ("A | @as(\"b\") B", VariantRuntime),
         ("A | @as(1) B(int)", VariantRuntime),
         ("A | @tag(\"b\") B(int)", VariantRuntime),
