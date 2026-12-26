@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 use super::name_table::{Name, NameTable};
 use super::segment::{
-    AttributePayloadRow, EXTENSION_PAYLOAD, ExportItem, ExportKind, Segment, SemanticStringValue,
+    AttributePayloadRow, DeclarationKind, EXTENSION_PAYLOAD, ExportItem, ExportKind, Segment, SemanticStringValue,
 };
 use super::warnings::{UNSET, WarningSets};
 
@@ -377,6 +377,9 @@ pub const OPEN_USED: u32 = 1;
 /// `Open::flags` bit: `open!`; the layer reports no shadowing
 /// (compiler/ml/env.ml:1884, `ovf = Fresh`).
 pub const OPEN_OVERRIDE: u32 = 2;
+/// `Open::flags` bit: the module is of a unit with a type that repeats another
+/// ([`UnitSlot::repeats`]). (R6f)
+pub const OPEN_REPEATS: u32 = 4;
 
 /// One `open`: 20 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,7 +394,7 @@ pub struct Open {
     pub root: u32,
     /// First [`ShadowNote`] of this open, or [`NONE`].
     pub shadowed: u32,
-    /// [`OPEN_USED`], [`OPEN_OVERRIDE`].
+    /// [`OPEN_USED`], [`OPEN_OVERRIDE`], [`OPEN_REPEATS`].
     pub flags: u32,
     /// The opened path, a row of `Scopes::paths`, or [`NONE`]: what a warning
     /// says before a name found through the open.
@@ -523,6 +526,9 @@ pub struct UnitSlot {
     /// First of the unit's `SignaturePools::strings.len()` slots in
     /// `Scopes::segment_names`.
     pub strings: u32,
+    /// Whether one of its types repeats the members of another (`type t = M.t = ..`).
+    /// (R6f)
+    pub repeats: bool,
 }
 
 /// The [`Name`] of each string of the segments a worker has read: 4 bytes a
@@ -1149,11 +1155,15 @@ impl Scopes {
         });
         scope.opens = index;
         self.new_environment();
+        let repeats = table.0 & IMPORTED != 0 && {
+            let unit = self.imported_tables[(table.0 & !IMPORTED) as usize].unit;
+            self.units[unit as usize].repeats
+        };
         self.opens.push(Open {
             loc,
             root,
             shadowed: NONE,
-            flags,
+            flags: flags | if repeats { OPEN_REPEATS } else { 0 },
             path: NONE,
         });
         index
@@ -1492,11 +1502,16 @@ impl Scopes {
         let slots = self.table_index.len() + segment.children.len();
         self.table_index.resize(slots, NONE);
         let strings = self.segment_names.add(&segment);
+        let repeats = segment
+            .type_declarations
+            .iter()
+            .any(|row| row.manifest != NONE && row.kind != DeclarationKind::Abstract);
         self.units.push(UnitSlot {
             segment,
             name,
             tables,
             strings,
+            repeats,
         });
         self.grow_unit_heads(name);
         self.known_units[name.0 as usize] = unit;

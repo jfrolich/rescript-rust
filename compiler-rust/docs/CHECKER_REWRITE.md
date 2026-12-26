@@ -17080,8 +17080,8 @@ units fall back for a library that is curried or has other names; the census of 
 
 ### 10.27 R6f as designed: interfaces, inclusion, private and re-exported types
 
-Replaces 6.9 (f). Decisions are numbered from 260. Built: the comparison of values, types and exceptions, private rows included, the end of a unit
-with an interface, and its coercion for the lowering (264). Not built: modules, the printed text of its warning 3 (such a unit keeps the old road). No figure is measured. Files without a directory are in
+Replaces 6.9 (f). Decisions are numbered from 260. Built: the comparison of values, types and exceptions, the end of a unit
+with an interface, its coercion for the lowering (264), private types and re-exports, those of GADTs too. Not built: modules, the printed text of its warning 3 (such a unit keeps the old road). No figure is measured. Files without a directory are in
 compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc/include.rs`; arms in `decl.rs`, `unit.rs`, `walk/structure.rs`.
 
 260. **One comparison, three callers.** `Includes::include(have, want)` compares two structures: a unit with its interface, a module inside
@@ -17144,7 +17144,10 @@ compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc
     names of labels, `@tag`, `@unboxed`; `Decls::has_shape` asks what an annotation of the interface wants of the unit's own type.
 268. **Re-exports.** The manifest's HEAD as written is looked up, not expanded: `Z.v = A` for an abbreviation `v` of `X.t` is refused, "kinds differ". The arguments
     must be the parameters, in order. The declaration is asked with `equality`, which marks the constructors of both. Its own type is not substituted: it has the manifest, expands to
-    the other type, private or not, and `type rec t = private X.t = A | B(t)` is accepted. Built: `Declarations::reexport`, asked by `Walker::type_item` after the group; the manifest of a data type is an abbreviation for the kernel (`ABBREV | DATATYPE`).
+    the other type, private or not, and `type rec t = X.t = private A | B(t)` is accepted. Built: `Declarations::reexport`, asked by `Walker::type_item` after the group; the manifest of a data type is an abbreviation for the kernel (`ABBREV | DATATYPE`).
+    A member of a KNOWN type is the innermost in scope of that type or of one that repeats it (`disambiguate_by_type`, typecore.ml:1011): after `open! Mid`, where `v = Far.t = private A`,
+    `let x: Far.t = A` is refused. So `Walker::of_type` walks the candidates, but only of a type the unit repeats (`Members::repeated`) or below an open of a unit
+    that repeats one (`UnitSlot::repeats`, `OPEN_REPEATS`); every other member is still found by position.
 269. **Private types that are no row.** The kernel has them (`expand::PRIVATE`, `ExpandMode::Opt`). Built: the bit in `Decls::enter`, and `PRIVATE` in place of `ABBREV` in its `TypeInfo` (`decl::expansion_flag`); decision 56's variance from
     the source instead of by hand; well-foundedness through the manifest as for a public one; building a private constructor or record is an error, matching and reading are not; writing a
     mutable field is warning 111. A manifest against a private one of the interface is expanded step by step, privately, until it is equal (`check_super`, includecore.ml:156-166).

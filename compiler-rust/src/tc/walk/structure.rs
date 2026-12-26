@@ -370,6 +370,9 @@ impl<'a> Walker<'a> {
         let same = repeated.reexport(&mut tables, type_index);
         self.w.repeated = repeated;
         if same? {
+            let c = &mut *self.annot.c;
+            let end = c.types.end_of(&mut c.g, type_index);
+            self.decls.uses.repeat(end);
             return Ok(());
         }
         let loc = self.decls.rows[type_index as usize].loc;
