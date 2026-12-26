@@ -184,7 +184,8 @@ jobs:
         run: |
           bench=$(find compiler-rust/target/release -name 'tc_units-*' -type f -perm -u+x | xargs ls -t | head -1)
           calls=$(printf 'calls:%s:1000 ' name plain generic labels labels-exchanged \
-            optional-given optional-left-out partial operator operators-nested)
+            optional-given optional-left-out partial operator operators-nested \
+            module-name local-alias unit unit-first unit-alias unit-alias-first unit-alias-nested)
           # shellcheck disable=SC2086 # one word a kind of call
           python3 scripts/tc_meter.py "$bench" 1000 10000 over:10000 $calls --work-dir "$RUNNER_TEMP/meter" --summary "$GITHUB_STEP_SUMMARY"
           for checker in old new; do
