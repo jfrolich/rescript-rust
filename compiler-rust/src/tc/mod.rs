@@ -53,8 +53,7 @@ pub enum Declined {
     /// (`Walker::resume_operator`).
     CalleeRule,
     /// The unit has an interface it must be included in; every item of it is
-    /// built. (R6f) Whoever takes this away: the inclusion of a type whose
-    /// constructors state their result is not reviewed.
+    /// built. (R6f)
     Interface,
     /// A match with a pattern that names a constructor which states its result, and
     /// an exception that does, `exception E('a): exn`, wherever it is named. (R6c)
@@ -66,12 +65,6 @@ pub enum Declined {
     InlineRecord,
     RecordSpread,
     VariantSpread,
-    /// `type t = M.t = A | B`. (R6f) Whoever takes this away: that of a type whose
-    /// constructors state their result is not reviewed.
-    Reexport,
-    /// Whoever takes this away: a private type whose constructors state their result
-    /// is not reviewed.
-    PrivateType,
     ObjectType,
     PolyVariantType,
     PolyType,
@@ -193,6 +186,12 @@ pub(crate) mod decl_runtime;
 pub(crate) mod walk;
 #[allow(dead_code)]
 pub(crate) mod foreign;
+// R6f: inclusion (CHECKER_REWRITE.md 10.27). Called by the tests only until the end
+// of a unit asks for it.
+#[allow(dead_code)]
+pub(crate) mod include;
+#[allow(dead_code)]
+pub(crate) mod same_declaration;
 // R5b: expressions, patterns, structures (CHECKER_REWRITE.md 10.22). The
 // allowance is for what a later slice reads first; the slice that owns a file
 // takes it off.
@@ -307,6 +306,8 @@ mod r6e_tests;
 mod r6c_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod include_tests;
 #[cfg(test)]
 mod r6e_annotation_tests;
 #[cfg(test)]
