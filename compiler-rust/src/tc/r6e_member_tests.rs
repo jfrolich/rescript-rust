@@ -236,6 +236,13 @@ const RECORD_SPREADS: &[(&str, Ocaml)] = &[
 ];
 
 const VARIANT_SPREADS: &[(&str, Ocaml)] = &[
+    // The names clash, their values at run time do not.
+    (
+        "type a = | @as(\"p\") A\ntype b = | @as(\"q\") A\ntype c = | ...a | ...b",
+        Refuses,
+    ),
+    ("type a = | @as(\"p\") A\ntype c = | ...a | A", Refuses),
+    ("type a = | @as(\"p\") A\ntype c = | A | ...a", Refuses),
     (
         "type a = A | B(int)\ntype b = | ...a | C\nlet v: b = A\nlet w: b = B(1)\nlet f = (v: b) => switch v { | A => 0 | B(x) => x | C => 1 }",
         Accepts,
@@ -989,7 +996,7 @@ type p = private {x: int}
 let make = () => 1
 "#;
 
-fn registry_of(dep: &str) -> ModuleRegistry {
+pub(super) fn registry_of(dep: &str) -> ModuleRegistry {
     let mut registry = ModuleRegistry::new();
     let options = CompilerOptions {
         nopervasives: true,
