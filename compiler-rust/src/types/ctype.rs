@@ -7937,7 +7937,16 @@ fn subst_with_memo(
     let mut unify_state = UnifyState::for_expansion(env);
     let unified = unify_var(ctx, &mut unify_state, body0, fresh_body)
         // 7. Unify params with args (OCaml: List.iter2 (!unify' env) params' args)
-        .and_then(|()| unify_params(ctx, &mut unify_state, &fresh_params, args, clash));
+        .and_then(|()| {
+            unify_params(
+                ctx,
+                &mut unify_state,
+                &fresh_params,
+                args,
+                (ty, fresh_body),
+                clash,
+            )
+        });
 
     // 8. Restore typing level after all substitutions/unifications.
     ctx.set_current_level(old_level);
@@ -7965,21 +7974,51 @@ pub(crate) enum Clash {
 }
 
 /// The parameters of an instance of an abbreviation, each unified with its
-/// argument in order. 1 `unify_var` a parameter.
+/// argument in order. `expansion` is the abbreviation's use and the instance
+/// of its body. 1 `unify_var` a parameter.
 fn unify_params(
     ctx: &TypeContext,
     state: &mut UnifyState,
     params: &[TypeExprRef],
     args: crate::types::type_expr::TypeSlice<'_>,
+    expansion: (TypeExprRef, TypeExprRef),
     clash: Clash,
 ) -> TypeResult<()> {
     for (at, (&param, arg)) in params.iter().zip(args.iter()).enumerate() {
         if !btype::is_tvar(ctx, ctx.repr(param)) {
-            return unify_constrained_params(ctx, state, &params[at..], args, clash);
+            return unify_constrained_params(ctx, state, (params, at), args, expansion, clash);
         }
         unify_var(ctx, state, param, arg)?;
     }
     Ok(())
+}
+
+/// `Datarepr.set_row_name` (datarepr.ml:299-309), which names the variant an
+/// abbreviation of a module's components is for, where it shows: when a
+/// constraint makes a parameter that variant (`type c<'a> = 'a constraint
+/// 'a = [#a]`). `variant` is then one of `params`, an instance of the
+/// parameters, and an argument unified with it prints as the abbreviation
+/// `path`. Anywhere else the abbreviation is a constructor and prints by its
+/// own path. A type of the scope has no name for its variant, as in OCaml.
+///
+/// Cost: O(parameters).
+pub(crate) fn name_constrained_variant(
+    ctx: &TypeContext,
+    path: &Path,
+    variant: TypeExprRef,
+    params: &[TypeExprRef],
+) {
+    let variant = ctx.repr(variant);
+    let TypeDesc::Tvariant(row) = ctx.get_desc(variant).into_desc() else {
+        return;
+    };
+    let row = ctx.row_desc(row);
+    if !matches!(path.view(), PathView::Pdot(..)) || !btype::static_row(ctx, &row) {
+        return;
+    }
+    let mut row = btype::row_repr(ctx, &row);
+    row.row_name = Some((*path, params.to_vec()));
+    ctx.set_desc(variant, TypeDesc::Tvariant(ctx.new_row_desc(row)));
 }
 
 /// The parameters of an abbreviation from the first that is no variable on,
@@ -7993,13 +8032,19 @@ fn unify_params(
 fn unify_constrained_params(
     ctx: &TypeContext,
     state: &mut UnifyState,
-    params: &[TypeExprRef],
+    (all, first): (&[TypeExprRef], usize),
     args: crate::types::type_expr::TypeSlice<'_>,
+    expansion: (TypeExprRef, TypeExprRef),
     clash: Clash,
 ) -> TypeResult<()> {
     let snapshot = (clash == Clash::Undo).then(|| ctx.snapshot_type_state());
-    let first = args.len() - params.len();
-    let unified = params
+    let (ty, body) = expansion;
+    if all.iter().any(|&param| ctx.repr(param) == ctx.repr(body))
+        && let TypeDesc::Tconstr { path, .. } = ctx.get_desc(ctx.repr(ty)).into_desc()
+    {
+        name_constrained_variant(ctx, &path, body, all);
+    }
+    let unified = all[first..]
         .iter()
         .zip(args.iter().skip(first))
         .try_for_each(|(&param, arg)| unify_var(ctx, state, param, arg));
@@ -11994,11 +12039,11 @@ pub(crate) fn check_gadt_results(
 
 /// `compute_variance_decl env true` (typedecl.ml:1319-1358) without its
 /// result: whether the variances of `decl` in `env` are what `required`
-/// asks, a (positive, negative, injective) a parameter. The caller has
-/// asked [`check_gadt_results`]. Cost: for a declaration whose parameters
-/// are variables without a sign, and that has no GADT result, one test a
-/// parameter, since nothing can fail; else a variance walk of its body and
-/// [`check_variance_type`].
+/// asks, a (positive, negative, injective) a parameter: the manifest first,
+/// then each constructor, its result before its fields. Cost: for a declaration
+/// whose parameters are variables without a sign, and that has no GADT result,
+/// one test a parameter, since nothing can fail; else a variance walk of its
+/// body and [`check_variance_type`].
 pub(crate) fn check_variance_decl(
     ctx: &TypeContext,
     env: &Env,
@@ -12034,6 +12079,9 @@ pub(crate) fn check_variance_decl(
             for constructor in constructors {
                 let fields = constructor_fields(&constructor.cd_args);
                 let result = gadt_result_params(ctx, constructor.cd_res);
+                if let Some(params) = &result {
+                    check_gadt_result(ctx, params, required)?;
+                }
                 check_variance_type(
                     ctx,
                     env,
@@ -14276,7 +14324,13 @@ pub fn copy_type_deep(
         }
         TypeDesc::Tsubst(target) => copy_type_deep(ctx, *target, cache),
         TypeDesc::Tlink(target) => copy_type_deep(ctx, *target, cache),
-        TypeDesc::Tnil | TypeDesc::Tunivar(..) => ty, // Return as-is
+        TypeDesc::Tunivar(..) => ty,
+        // Copied: unifying two rows links the `Tnil` that ends them.
+        TypeDesc::Tnil => {
+            let copied = ctx.new_type(TypeDesc::Tnil);
+            cache.insert(ty, copied);
+            copied
+        }
         TypeDesc::Tpackage { path, lids, args } => {
             let new_args: Vec<_> = ctx
                 .type_list(args)
@@ -14533,8 +14587,13 @@ fn subst_identity_copy_rec(
             seen.insert(ty, copied);
             copied
         }
-        TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => {
-            ty
+        TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) => ty,
+        // Copied too: unifying two rows links the `Tnil` that ends them
+        // (ctype.ml `unify_row`), which must leave the source's own.
+        TypeDesc::Tnil => {
+            let copied = ctx.new_generic_type(TypeDesc::Tnil);
+            seen.insert(ty, copied);
+            copied
         }
         _ => {
             // OCaml Subst.typexp creates a generic-level stub (`newgenvar`) for
@@ -15663,42 +15722,17 @@ fn nondep_type_rec(
     let new_desc = match &desc {
         TypeDesc::Tconstr { path, args, .. } => {
             if path.is_free(mid) {
-                let normalized_path = env.normalize_path_prefix(ctx, path);
-                if normalized_path != *path && !normalized_path.is_free(mid) {
-                    // OCaml `nondep_type_rec` expands parameter-dependent
-                    // constructors with `expand_abbrev` (compiler/ml/ctype.ml:4319-4324).
-                    // When the dependency goes through a module alias, Env
-                    // first normalizes that alias path (compiler/ml/env.ml:912-914),
-                    // e.g. `C.Key.t` -> `DB__Section_Type.Key.t`.
-                    let new_args: Option<Vec<_>> = ctx
-                        .type_list(args)
-                        .iter()
-                        .map(|a| nondep_type_rec(ctx, env, mid, a, cache))
-                        .collect();
-                    let result = ctx.new_generic_constr(normalized_path, new_args?);
-                    ctx.set_desc(stub, TypeDesc::Tlink(result));
-                    cache.insert(ty, result);
-                    return Some(result);
-                }
                 // `expand_abbrev env (newty2 ty.level ty.desc)`
-                // (compiler/ml/ctype.ml:4428-4437).
+                // (compiler/ml/ctype.ml:4428-4437): one step, which for an
+                // abstract type of a module alias is the type of the module
+                // it is an alias of.
                 let copy = ctx.new_type(desc);
                 ctx.set_level(copy, ctx.get_level(ty));
-                let expanded = try_expand_head(ctx, env, copy);
-                match expanded {
-                    Some(expanded) => {
-                        let expanded = ctx.repr(expanded);
-                        // Recurse on expansion (OCaml wraps in Tlink)
-                        let result = nondep_type_rec(ctx, env, mid, expanded, cache)?;
-                        ctx.set_desc(stub, TypeDesc::Tlink(result));
-                        cache.insert(ty, result);
-                        return Some(result);
-                    }
-                    None => {
-                        // Cannot expand — dependency cannot be eliminated
-                        return None;
-                    }
-                }
+                let expanded = try_expand_head(ctx, env, copy)?;
+                let result = nondep_type_rec(ctx, env, mid, expanded, cache)?;
+                ctx.set_desc(stub, TypeDesc::Tlink(result));
+                cache.insert(ty, result);
+                return Some(result);
             } else {
                 let new_args: Option<Vec<_>> = ctx
                     .type_list(args)

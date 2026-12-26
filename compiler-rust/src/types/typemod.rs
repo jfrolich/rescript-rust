@@ -1390,15 +1390,6 @@ pub(crate) enum PathNames {
     ModuleType,
 }
 
-/// Which path-bearing type nodes `rewrite_type_paths_in_place` rewrites,
-/// besides `Tconstr` and `Tpackage` paths (always rewritten).
-#[derive(Clone, Copy)]
-pub(crate) struct TypePathRewriteSites {
-    /// Rewrite a `Tvariant` row's `row_name` path and visit its arguments
-    /// (before `row_more`), as `Subst.typexp` does (compiler/ml/subst.ml:226-231).
-    pub(crate) row_name: bool,
-}
-
 /// Rewrite type paths in place over the graph rooted at `ty_ref`.
 ///
 /// `rewrite` returns `Some(new_path)` to replace a path, and is told what the
@@ -1407,7 +1398,6 @@ pub(crate) struct TypePathRewriteSites {
 pub(crate) fn rewrite_type_paths_in_place(
     ctx: &crate::types::context::TypeContext,
     ty_ref: TypeExprRef,
-    sites: TypePathRewriteSites,
     visited: &mut HashSet<TypeExprRef>,
     rewrite: &mut impl FnMut(&Path, PathNames) -> Option<Path>,
 ) {
@@ -1434,59 +1424,58 @@ pub(crate) fn rewrite_type_paths_in_place(
                 );
             }
             for arg in ctx.type_list(args).iter() {
-                rewrite_type_paths_in_place(ctx, arg, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, arg, visited, rewrite);
             }
         }
         TypeDesc::Tarrow { args, ret } => {
             for arg in ctx.type_args(args).iter() {
-                rewrite_type_paths_in_place(ctx, arg.typ, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, arg.typ, visited, rewrite);
             }
-            rewrite_type_paths_in_place(ctx, *ret, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *ret, visited, rewrite);
         }
         TypeDesc::Ttuple(types) => {
             for ty in ctx.type_list(types).iter() {
-                rewrite_type_paths_in_place(ctx, ty, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, ty, visited, rewrite);
             }
         }
         TypeDesc::Tlink(ty) | TypeDesc::Tsubst(ty) => {
-            rewrite_type_paths_in_place(ctx, *ty, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
         }
         TypeDesc::Tpoly { body, vars } => {
-            rewrite_type_paths_in_place(ctx, *body, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *body, visited, rewrite);
             for var in ctx.type_list(vars).iter() {
-                rewrite_type_paths_in_place(ctx, var, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, var, visited, rewrite);
             }
         }
         TypeDesc::Tobject { fields, .. } => {
-            rewrite_type_paths_in_place(ctx, *fields, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *fields, visited, rewrite);
         }
         TypeDesc::Tfield { typ, rest, .. } => {
-            rewrite_type_paths_in_place(ctx, *typ, sites, visited, rewrite);
-            rewrite_type_paths_in_place(ctx, *rest, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *typ, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *rest, visited, rewrite);
         }
         TypeDesc::Tvariant(row) => {
             let row = &ctx.row_desc(row);
-            if sites.row_name
-                && let Some((name_path, name_args)) = &row.row_name
-            {
+            // subst.ml:226-231: the name of the row, then its arguments.
+            if let Some((name_path, name_args)) = &row.row_name {
                 if let Some(rewritten) = rewrite(name_path, PathNames::Type) {
                     let mut new_row = row.clone();
                     new_row.row_name = Some((rewritten, name_args.clone()));
                     ctx.set_desc(ty_ref, TypeDesc::Tvariant(ctx.new_row_desc(new_row)));
                 }
                 for arg in name_args {
-                    rewrite_type_paths_in_place(ctx, *arg, sites, visited, rewrite);
+                    rewrite_type_paths_in_place(ctx, *arg, visited, rewrite);
                 }
             }
-            rewrite_type_paths_in_place(ctx, row.row_more, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, row.row_more, visited, rewrite);
             for (_, field) in &row.row_fields {
                 match field {
                     RowField::Rpresent(Some(ty)) => {
-                        rewrite_type_paths_in_place(ctx, *ty, sites, visited, rewrite);
+                        rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
                     }
                     RowField::Reither { types, .. } => {
                         for ty in types {
-                            rewrite_type_paths_in_place(ctx, *ty, sites, visited, rewrite);
+                            rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
                         }
                     }
                     _ => {}
@@ -1505,7 +1494,7 @@ pub(crate) fn rewrite_type_paths_in_place(
                 );
             }
             for arg in ctx.type_list(args).iter() {
-                rewrite_type_paths_in_place(ctx, arg, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, arg, visited, rewrite);
             }
         }
         TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => {}
@@ -7739,10 +7728,9 @@ fn transl_with_constraint<'a>(
         .iter()
         .map(|(_, variance)| parser_variance_requirement(*variance))
         .collect();
-    crate::types::ctype::check_gadt_results(ctx, &typed.typ_type, &required)
-        .and_then(|()| {
-            crate::types::ctype::check_variance_decl(ctx, env, &typed.typ_type, &required)
-        })
+    // A group asks the GADT results of all its declarations first, in the round
+    // that checks nothing else (typedecl.ml:1398); here there is one round.
+    crate::types::ctype::check_variance_decl(ctx, env, &typed.typ_type, &required)
         .map_err(|error| variance_error(sdecl.ptype_loc, error))?;
     let type_variance =
         crate::types::ctype::compute_variance_decl(ctx, env, &typed.typ_type, &required);
@@ -10705,44 +10693,54 @@ fn structure_has_dotted_alias_child_modules(ta: &TypedArena, structure: &Structu
 // Module Expression Type Checking
 // ============================================================================
 
-fn module_type_contains_type(env: &Env, mty: &crate::types::decl::ModuleType) -> bool {
-    match mty {
-        crate::types::decl::ModuleType::MtyIdent(path) => env
-            .lookup_modtype(path)
-            .ok()
-            .and_then(|mtd| mtd.mtd_type.as_ref())
-            .is_none_or(|mty| module_type_contains_type(env, mty)),
-        crate::types::decl::ModuleType::MtySignature(sig) => sig
-            .iter()
-            .any(|item| signature_item_contains_type(env, item)),
-        crate::types::decl::ModuleType::MtyFunctor { result, .. } => {
-            module_type_contains_type(env, result)
+/// `Mtype.contains_type` (compiler/ml/mtype.ml:229-265): whether a module of
+/// type `mty` has a type of its own, which an applicative functor would make
+/// anew at each application. An abstract or unknown module type counts.
+///
+/// Cost: one step an item, down to the first such type, and one lookup a
+/// module type name. No recursion in the module depth.
+fn module_type_contains_type(
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    ctx: &crate::types::context::TypeContext,
+    mty: &crate::types::decl::ModuleType,
+) -> bool {
+    use crate::types::decl::{
+        ConstructorArguments, ModuleType as DeclMty, SignatureItem as SigItem, TypeKind,
+    };
+    let mut work = vec![mty.clone()];
+    while let Some(mty) = work.pop() {
+        match mty {
+            DeclMty::MtyIdent(path) => match find_modtype_expansion(&path, env, pers_env, ctx) {
+                Some(expansion) => work.push(expansion),
+                None => return true,
+            },
+            DeclMty::MtySignature(sig) => {
+                for item in sig.iter() {
+                    match item {
+                        SigItem::SigType(_, decl, _)
+                            if decl.type_manifest.is_none()
+                                || (matches!(decl.type_kind, TypeKind::TypeAbstract)
+                                    && decl.type_private == crate::types::PrivateFlag::Private) =>
+                        {
+                            return true;
+                        }
+                        SigItem::SigTypext(_, ext, _)
+                            if matches!(ext.ext_args, ConstructorArguments::CstrRecord(_)) =>
+                        {
+                            return true;
+                        }
+                        SigItem::SigModtype(..) => return true,
+                        SigItem::SigModule(_, module, _) => work.push(module.md_type.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            DeclMty::MtyFunctor { result, .. } => work.push(*result),
+            DeclMty::MtyAlias(..) => {}
         }
-        crate::types::decl::ModuleType::MtyAlias(_, _) => false,
     }
-}
-
-fn signature_item_contains_type(env: &Env, item: &crate::types::decl::SignatureItem) -> bool {
-    match item {
-        crate::types::decl::SignatureItem::SigType(_, decl, _) => {
-            decl.type_manifest.is_none()
-                || (matches!(decl.type_kind, crate::types::decl::TypeKind::TypeAbstract)
-                    && matches!(decl.type_private, crate::types::PrivateFlag::Private))
-        }
-        crate::types::decl::SignatureItem::SigModtype(_, _) => true,
-        crate::types::decl::SignatureItem::SigTypext(_, ext, _) => {
-            matches!(
-                ext.ext_args,
-                crate::types::decl::ConstructorArguments::CstrRecord(_)
-            )
-        }
-        crate::types::decl::SignatureItem::SigModule(_, md, _) => {
-            module_type_contains_type(env, &md.md_type)
-        }
-        crate::types::decl::SignatureItem::SigValue(_, _)
-        | crate::types::decl::SignatureItem::SigClass
-        | crate::types::decl::SignatureItem::SigClassType => false,
-    }
+    false
 }
 
 fn type_var_report_name(name: Option<&str>) -> String {
@@ -11695,13 +11693,15 @@ fn type_module_expr_with_alias_inner<'a>(
 
             // Type check the functor body with the extended environment
             let body = arena.get_mod_expr(*body_idx);
-            let previous_applicative_functor_body_depth = tctx.applicative_functor_body_depth;
-            if typed_param_type.is_some() {
-                tctx.applicative_functor_body_depth += 1;
-            }
+            // typemod.ml:1319-1322: the body of a generative functor may make
+            // types, also inside another functor.
+            let around = std::mem::replace(
+                &mut tctx.in_applicative_functor_body,
+                typed_param_type.is_some(),
+            );
             let typed_body_result =
                 type_module_expr_with_alias(tctx, &functor_env, arena, body, false, sttn);
-            tctx.applicative_functor_body_depth = previous_applicative_functor_body_depth;
+            tctx.in_applicative_functor_body = around;
             let typed_body = typed_body_result?;
             let functor_mty = crate::types::decl::ModuleType::MtyFunctor {
                 param: param_id,
@@ -11776,8 +11776,13 @@ fn type_module_expr_with_alias_inner<'a>(
                     param_type: None,
                     ..
                 }
-            ) && tctx.applicative_functor_body_depth > 0
-                && module_type_contains_type(env, &typed_functor.mod_type)
+            ) && tctx.in_applicative_functor_body
+                && module_type_contains_type(
+                    env,
+                    &mut tctx.persistent_env,
+                    tctx.type_ctx,
+                    &typed_functor.mod_type,
+                )
             {
                 return Err(TypeModError::NotAllowedInFunctorBody { loc });
             }
@@ -11952,8 +11957,13 @@ fn type_module_expr_with_alias_inner<'a>(
                     return Err(TypeModError::NotAPackedModule { loc, ty: expanded });
                 }
             };
-            if tctx.applicative_functor_body_depth > 0
-                && module_type_contains_type(env, &unpack_mty)
+            if tctx.in_applicative_functor_body
+                && module_type_contains_type(
+                    env,
+                    &mut tctx.persistent_env,
+                    tctx.type_ctx,
+                    &unpack_mty,
+                )
             {
                 return Err(TypeModError::NotAllowedInFunctorBody { loc });
             }
@@ -12126,7 +12136,10 @@ pub fn type_module_expr<'a>(
     type_module_expr_with_alias(tctx, env, arena, mod_expr, false, true)
 }
 
-/// Type check a module expression with explicit alias-preservation mode.
+/// Type check the module of an expression (`Typecore.type_module`) or of
+/// `module type of`, keeping an alias or not. It is no functor's body, also
+/// inside one, so it may make types (`type_module true false None`,
+/// typemod.ml:1719-1720, 1814).
 pub fn type_module_expr_with_alias_mode<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -12134,7 +12147,10 @@ pub fn type_module_expr_with_alias_mode<'a>(
     mod_expr: &ParsedModuleExpr,
     alias: bool,
 ) -> TypeModResult<ModuleExpr> {
-    type_module_expr_with_alias(tctx, env, arena, mod_expr, alias, true)
+    let around = std::mem::take(&mut tctx.in_applicative_functor_body);
+    let typed = type_module_expr_with_alias(tctx, env, arena, mod_expr, alias, true);
+    tctx.in_applicative_functor_body = around;
+    typed
 }
 
 /// Failure path of OCaml `type_open_` (compiler/ml/typemod.ml:88-95) once every
@@ -12202,7 +12218,8 @@ fn type_module_type_of_expr_raw<'a>(
                 type_module_type_of_ident(tctx, env, arena, mod_expr, lid)
             })
         }
-        _ => type_module_expr(tctx, env, arena, mod_expr),
+        // typemod.ml:1720, 1756: the module is no functor's body.
+        _ => type_module_expr_with_alias_mode(tctx, env, arena, mod_expr, false),
     }
 }
 

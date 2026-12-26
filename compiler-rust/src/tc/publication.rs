@@ -1044,8 +1044,13 @@ pub(super) fn publish_unit(
                 for &ty in &decls.types[member.types()] {
                     root(&mut source.c.g, out, ty);
                 }
+                let types = tail(out.w.root_count() as usize, first);
+                let result = match member.stated() {
+                    Some(at) => root(&mut source.c.g, out, decls.types[at]),
+                    None => NONE,
+                };
                 let text = source.scopes.names.text(member.name);
-                (text, tail(out.w.root_count() as usize, first), member.flags)
+                (text, types, result, member.flags)
             });
             publisher.fill(&mut filled, Of::Declaration, &mut source, &mut out);
             out.w.close_scheme(roots);
@@ -1172,14 +1177,15 @@ struct Declaration<'a> {
 
 impl Declaration<'_> {
     /// Its rows and the exports of its members; `member` gives a member's
-    /// name, the roots of its types and its flags. 1 step a member, plus the
+    /// name, the roots of its types and of the result it states, and its flags. 1
+    /// step a member, plus the
     /// attributes. The row of `type_declarations`.
     fn write<'n>(
         &self,
         out: &mut Out<'_>,
         variances: &[u8],
         member_len: u32,
-        mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, Range, u32),
+        mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, Range, u32, u32),
     ) -> u32 {
         let Declaration { decl, tree, .. } = *self;
         let variance = out.w.rows.variance.len() as u32;
@@ -1194,7 +1200,7 @@ impl Declaration<'_> {
                 for (at, label) in labels.iter().enumerate() {
                     #[cfg(test)]
                     super::steps::tick();
-                    let (name, roots, flags) = member(out, at);
+                    let (name, roots, _, flags) = member(out, at);
                     let mutable = flags & MEMBER_MUTABLE != 0;
                     let optional = flags & MEMBER_OPTIONAL != 0;
                     let row = LabelRow {
@@ -1228,7 +1234,7 @@ impl Declaration<'_> {
                 for (at, constructor) in constructors.iter().enumerate() {
                     #[cfg(test)]
                     super::steps::tick();
-                    let (name, roots, _) = member(out, at);
+                    let (name, roots, result, _) = member(out, at);
                     let text = out.w.string(name);
                     let literal = push(&mut out.w.rows.literals, LiteralRow::String(text));
                     out.w.rows.runtime_constructors.push(if roots.len == 0 {
@@ -1248,7 +1254,7 @@ impl Declaration<'_> {
                         ident: out.binder(name, self.first_member + at as u32, NONE),
                         runtime_tag: NONE,
                         arguments: push(&mut out.w.rows.constructor_arguments, arguments),
-                        result: NONE,
+                        result,
                         attributes: out.attributes(&constructor.pcd_attributes),
                         loc: out.loc(constructor.pcd_loc.0),
                     };
