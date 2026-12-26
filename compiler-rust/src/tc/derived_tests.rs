@@ -219,6 +219,8 @@ fn a_record_and_a_variant_have_the_types_of_their_general_form() {
         "@spice type a = {x: int}\n@spice.encode type b = {x: int, y: string}",
         "@spice type t = A | B(int) | C(string, array<int>)",
         "@spice type a = A(int)\n@spice type b = A(string) | B(a)",
+        // An inline record is one argument, and its labels are found by its type.
+        "@spice type t = A({x: int, y?: string}) | B | C({x: array<int>})",
         "@spice type t = {a: JSON.t, b: array<int>}",
         "@spice type j = JSON.t",
         "@spice type rows = array<Owner.n>",
