@@ -1018,7 +1018,7 @@ impl Decls {
     pub(super) fn rebuild_parts(&mut self, c: &Checker, index: u32) -> Result<(), Stop> {
         self.grow_tables(c);
         self.checks.order.clear();
-        if c.types.info(index).flags & ABBREV != 0 {
+        if c.types.info(index).flags & (ABBREV | PRIVATE) != 0 {
             self.checks.parts_of[index as usize] = [NONE, 0];
             self.checks.order.push(index);
         }
@@ -1532,7 +1532,7 @@ impl Decls {
             super::steps::tick();
             let info = &mut c.types.rows[type_index as usize];
             if self.checks.stuck.binary_search(&info.manifest).is_ok() {
-                info.flags &= !ABBREV;
+                info.flags &= !(ABBREV | PRIVATE);
             }
         }
     }
@@ -1547,7 +1547,7 @@ impl Decls {
             #[cfg(test)]
             super::steps::tick();
             let info = c.types.info(type_index);
-            if info.flags & ABBREV == 0 || info.reserved & PLAIN_PARAMS != 0 {
+            if info.flags & (ABBREV | PRIVATE) == 0 || info.reserved & PLAIN_PARAMS != 0 {
                 continue;
             }
             for at in 0..u32::from(info.arity) {

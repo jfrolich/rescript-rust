@@ -2254,7 +2254,7 @@ pub(crate) struct Library {
 /// A unit of a package with JavaScript, which a unit of another package can import: one of
 /// no package has to be a file, and the compile of a unit that uses it ends without
 /// JavaScript.
-fn in_package(info: InMemoryModuleInfo) -> InMemoryModuleInfo {
+pub fn in_package(info: InMemoryModuleInfo) -> InMemoryModuleInfo {
     let output = |module_system| CmjPackageInfo {
         module_system,
         path: ".".into(),
@@ -2480,7 +2480,8 @@ impl NewSide {
             instance.push(node(manifest.body));
             assert_eq!(
                 self.print(&instance, Nodes::Instance),
-                self.print(&roots, Nodes::Instance)
+                // Without the members of a type that repeats another.
+                self.print(&roots[..=arity], Nodes::Instance)
             );
         }
         for member in &members {

@@ -63,8 +63,6 @@ pub enum Declined {
     InlineRecord,
     RecordSpread,
     VariantSpread,
-    Reexport,
-    PrivateType,
     ObjectType,
     PolyVariantType,
     PolyType,
@@ -189,6 +187,12 @@ pub(crate) mod decl_runtime;
 pub(crate) mod walk;
 #[allow(dead_code)]
 pub(crate) mod foreign;
+// R6f: inclusion (CHECKER_REWRITE.md 10.27). Called by the tests only until the end
+// of a unit asks for it.
+#[allow(dead_code)]
+pub(crate) mod include;
+#[allow(dead_code)]
+pub(crate) mod same_declaration;
 // R5b: expressions, patterns, structures (CHECKER_REWRITE.md 10.22). The
 // allowance is for what a later slice reads first; the slice that owns a file
 // takes it off.
@@ -299,6 +303,8 @@ mod r6e_tests;
 mod r6c_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod include_tests;
 #[cfg(test)]
 mod r6e_annotation_tests;
 #[cfg(test)]

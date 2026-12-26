@@ -112,7 +112,7 @@ fn generated_faults_and_one_member_cycles_are_refused() {
 }
 
 /// Which error OCaml has for a cycle, at which declaration, and the type it
-/// names. The last has none.
+/// names. Those without an error OCaml accepts.
 const CYCLES: &[(&str, u32, &str)] = &[
     ("type rec t = t", 1, "The type abbreviation t is cyclic"),
     (
@@ -201,6 +201,57 @@ const CYCLES: &[(&str, u32, &str)] = &[
         "type rec t = [#A(array<u>)] and u = v and v = array<u>",
         1,
         "The definition of t contains a cycle: u",
+    ),
+    // A private abbreviation is walked like another.
+    (
+        "type rec t = private t",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = private array<t>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = private u and u = private t",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec t = private array<u> and u = option<t>",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec r = {x: t} and t = private array<t>",
+        21,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec r = {x: array<t>} and t = private u and u = private array<t>",
+        1,
+        "The definition of r contains a cycle: t",
+    ),
+    (
+        "type rec v = private A(u) and u = array<w> and w = private u",
+        1,
+        "The definition of v contains a cycle: w",
+    ),
+    (
+        "type rec t<'a> = private array<t<array<'a>>>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t<'a> = private {x: t<array<'a>>}",
+        0,
+        "",
+    ),
+    (
+        "type rec t<'a> = private array<u<'a>> and u<'a> = {x: t<array<'a>>}",
+        0,
+        "",
     ),
     ("type rec t = [#A(t)]", 0, ""),
 ];
