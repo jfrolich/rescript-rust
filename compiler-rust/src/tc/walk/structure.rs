@@ -555,6 +555,13 @@ impl<'a> Walker<'a> {
             return Err(Stop::Declined(Declined::RepeatedField));
         }
         let built = built_module(self.annot.arena, parts.1).map_err(Stop::Declined)?;
+        // The body meets a type from outside whatever is expected (`type_exp`,
+        // compiler/ml/typecore.ml:2574): a type of the module that would leave is a clash
+        // where it arises, and an abbreviation of it is expanded there.
+        let walk = match walk.expected {
+            Ty(NONE) => walk.expect(super::super::decl::variable(&mut self.annot.c.g)),
+            _ => walk,
+        };
         self.push_frame(node, FrameKind::LetModule, walk);
         let vars = &mut self.annot.st.vars;
         let slots = [self.annot.c.g.level, vars.global_level, vars.narrow()];
@@ -589,8 +596,9 @@ impl<'a> Walker<'a> {
         self.child(parts.2, walk.expect(walk.expected))
     }
 
-    /// The module or the body of a `let module` is done. A type of the module in the
-    /// body's is `Scoping_let_module` (3748).
+    /// The module or the body of a `let module` is done. A type of the module that would
+    /// leave has met the type from outside in the body: `Scoping_let_module` (3748) is
+    /// for an expected type that is generic, which no caller gives.
     pub(super) fn resume_let_module(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
         let open = self.w.frames[frame];
         if open.state == 0 {

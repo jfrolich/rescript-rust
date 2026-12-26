@@ -15879,7 +15879,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     nothing of `M` is read, but a missing unit or member is an error at the alias. Every module of the path is marked. `N` and `M` name the same
     declarations: `let f = (a: N.t): M.t => a` is accepted; `t` is printed `N.t`. A type of THIS unit through an alias gets an
     `expand::ALIAS` row under its `Spelling`, as one of another unit has, when it has no manifest or its manifest names no type of the aliased module. Any other keeps
-    `AliasedLocalType` (R6d), which so covers only `module M = {type t; type u = t}`, `N.u`. An alias of an alias is followed by `Scopes::module_shape`.
+    `AliasedLocalType` (R6d step 1 builds it). Corrected: that is every VALUE and every written type through an alias of a module of this unit, `N.x` with `x: int` too; constructors and labels through it are checked. It was meant to cover only `module M = {type t; type u = t}`, `N.u`. An alias of an alias is followed by `Scopes::module_shape`.
 114. **An open** (85-111; env.ml:1922): the path is used, its shape asked, `Scopes::open` with the current mark. It is armed for 33 when it is not `open!`, its
     place is not ghost, and one of 33, 44, 45 is on, under the attributes of the open itself. If none is on it has no slot: `OPEN_OVERRIDE`, never reported.
     - *44 and 45 have the set of the USE, not of the open*: `@warning("-44") open M` with `x` used below still warns; `@warning("-44") x` below `open M` does not.
@@ -15943,7 +15943,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     with a type of the module, of a module inside it, through an alias, through an open, through an abbreviation that expands to an outer type, and through one that expands to a type of the module.
     At least a third of its programs must be refused by OCaml, counted by the run, which fails below that.
 120. **`Pexp_letmodule`** (compiler/ml/typecore.ml:3729): `begin_def`; the module; the body at the level the module ended with; back to the entry level; the body's type lowered to it. Here the
-    outside always may have variables, so every type declared inside has a scope from the start. A type that leaves is refused by that lowering (`Scoping_let_module`), or at the inner node when
+    outside always may have variables, so every type declared inside has a scope from the start. A type that leaves is a clash at the inner node where it arises, since the body is always given a type from outside, a new variable when none is expected (corrected; `Scoping_let_module` is for a generic expected type, which nobody gives), and an abbreviation of the module is expanded there, once a place, so OCaml has two nodes in `{module M = {type b = a}; (x: M.b) => x}`. So too when
     the expected type or a variable from outside meets it first: `let f = x => {module M = {type t = A; let y = x == A}; 1}` is a clash at `A`. An abbreviation that expands to an outer type may leave.
     A variable the module leaves weak follows 119 here too (corrected): `M`'s identifier is made after its body, so `{module M = {type t = A; let r = ref(None)}; M.r := Some(M.A)}` is refused, and a type of an earlier local module fills it.
 121. **`narrow` and `widen`** (typetexp.ml:218): the items of the structure each start with no type variable (`reset_type_variables`), and after the module `'a` is what it was. `TypeVars::narrow`

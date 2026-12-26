@@ -3,10 +3,11 @@
 //! Each verdict of the tables was OCaml's too.
 
 use super::bridge::rows::missing;
-use super::decl_oracle::{Library, NewSide, Published, parsed, unit_of};
+use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
 use super::report_tests::{new_reports, todays_reports};
 use super::unit::Worker;
 use super::walk::ErrorKind;
+use super::walk_oracle::{Ways, new_values, old_values};
 use super::{Declined, Stop, steps};
 use crate::driver::{CompilerOptions, compile_source_in_process};
 
@@ -541,10 +542,61 @@ fn the_errors_of_modules() {
             ErrorKind::JsNameClash,
             "\\\"$$delete\"",
         ),
+        // A type that leaves, at the places OCaml gives.
         (
             "let f = () => {module M = {type t = A}\nM.A}",
-            ErrorKind::ScopingLetModule,
-            "module M = {type t = A}\nM.A",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = D | A}\n(M.D: M.t)}",
+            ErrorKind::ExprTypeClash,
+            "M.D: M.t",
+        ),
+        (
+            "let v = ({module M = {type t = D | A}\n(M.D: M.t)}, 1)",
+            ErrorKind::ExprTypeClash,
+            "M.D: M.t",
+        ),
+        (
+            "let f = () => {module M = {type t = D | A}\n{module N = {let y = 1}\n(M.D: M.t)}}",
+            ErrorKind::ExprTypeClash,
+            "M.D: M.t",
+        ),
+        (
+            "let v = {module M = {type t = A}\n[M.A]}",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = A}\n(1, M.A)}",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = A}\nx => {let y = 1\nM.A}}",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = A}\nlet y = M.A\ny}",
+            ErrorKind::ExprTypeClash,
+            "y",
+        ),
+        (
+            "let v = {module M = {type t = A}\nif true {M.A} else {M.A}}",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = {a: int}}\n{M.a: 1}}",
+            ErrorKind::ExprTypeClash,
+            "{M.a: 1}",
+        ),
+        (
+            "let v = {module M = {type t = A\nlet f = () => A}\nM.f()}",
+            ErrorKind::ExprTypeClash,
+            "M.f()",
         ),
     ] {
         let (arena, structure) = parsed(text);
@@ -556,6 +608,31 @@ fn the_errors_of_modules() {
         let at = super::r5a2b_tests::text_at(&arena, text, error.loc);
         assert_eq!(at, place, "{text}");
         worker.reset();
+    }
+}
+
+/// Which types of a value are one node when an abbreviation of a local module is
+/// expanded: as in OCaml's `.cmi`, which has the texts below.
+#[test]
+fn an_abbreviation_that_leaves_is_expanded_at_each_place() {
+    let mut side = NewSide::new();
+    for (text, values) in [
+        (
+            "type a = int\nlet v = {module M = {type b = a}\n((x: M.b) => x)}",
+            "value v: &0((&1(a)) => &2(a))",
+        ),
+        (
+            "type a = int\nlet v = {module M = {type b = a\nlet i = (x: b) => x}\nM.i}",
+            "value v: &0((&1(a)) => @1)",
+        ),
+        (
+            "let v = {module M = {type b = int}\n((x: M.b) => x)}",
+            "value v: &0((&1(int)) => &2(int))",
+        ),
+    ] {
+        assert_eq!(old_values(text), Verdict::Accepted(values.into()), "{text}");
+        let new = new_values(&mut side, text, Ways::default());
+        assert_eq!(new, Verdict::Accepted(values.into()), "{text}");
     }
 }
 
