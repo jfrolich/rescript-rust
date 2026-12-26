@@ -978,6 +978,8 @@ pub struct TypeContext {
     /// A unification failed on the success path without its snapshot: the
     /// unit must be checked again in the explaining mode.
     unexplained_unify_failure: Cell<bool>,
+    /// What a comparison of package types raised: an error of the unit.
+    package_type_error: Cell<Option<super::typemod::PackageTypeError>>,
 
     /// Cached value of `RESCRIPT_COMPILER_COUNTERS` for hot-path probes.
     compiler_counters_enabled: bool,
@@ -1486,6 +1488,7 @@ impl TypeContext {
             mutation_logging: TrailLogging::default(),
             explain_mode: Cell::new(CheckMode::Explain),
             unexplained_unify_failure: Cell::new(false),
+            package_type_error: Cell::new(None),
             compiler_counters_enabled: crate::perf_counters::context_enabled(),
             attempt_counters: ContextCounters::default(),
             // Index 0 is reserved as canonical Mnil; index 1 is the dedicated
@@ -1697,6 +1700,31 @@ impl TypeContext {
     #[cold]
     pub(crate) fn note_unexplained_unify_failure(&self) {
         self.unexplained_unify_failure.set(true);
+    }
+
+    /// A comparison of two package types met one that stands for no module
+    /// type. OCaml raises there, past the comparison and whatever asked for it;
+    /// the first such error is the unit's. O(1).
+    #[cold]
+    pub(crate) fn raise_package_type_error(&self, error: super::typemod::PackageTypeError) {
+        if self.package_type_error.get().is_none() {
+            self.package_type_error.set(Some(error));
+        }
+    }
+
+    /// The error of [`Self::raise_package_type_error`], if any. O(1).
+    pub(crate) fn package_type_error(&self) -> Option<super::typemod::PackageTypeError> {
+        self.package_type_error.get()
+    }
+
+    /// Run a check whose exceptions OCaml catches, all of them
+    /// (`try … with _`): what it raises is not the unit's error. O(1) beside
+    /// the check.
+    pub(crate) fn catching_package_type_errors<R>(&self, check: impl FnOnce() -> R) -> R {
+        let before = self.package_type_error.get();
+        let result = check();
+        self.package_type_error.set(before);
+        result
     }
 
     /// Test observation only: the live journal entries owned by this context.

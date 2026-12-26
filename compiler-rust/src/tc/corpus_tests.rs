@@ -13,6 +13,7 @@ use super::name_table::Name;
 use super::names::ModuleShape;
 use super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind};
 use super::unit::scan_group;
+use super::walk::typetexp::arrow_params;
 use super::{Declined, Stop};
 use crate::binary_ast::ppx;
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
@@ -466,7 +467,9 @@ impl Walk<'_> {
             | CoreTypeDesc::Ptyp_package(_)
             | CoreTypeDesc::Ptyp_extension(_) => {}
             CoreTypeDesc::Ptyp_arrow(arrow) => {
-                self.names(arrow.0.typ, out);
+                arrow_params(arena, &arrow.0)
+                    .iter()
+                    .for_each(|param| self.names(param.typ, out));
                 self.names(arrow.1, out);
             }
             CoreTypeDesc::Ptyp_tuple(list) => {
