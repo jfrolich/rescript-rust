@@ -16949,9 +16949,8 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - *How the kernel reaches `included`* (it replaces the handle of 8.6's decision 129): what a relation asks of the declarations is an ARGUMENT, `out: &mut dyn Outside`: the questions about packages, and R6c's `compare` and `fresh_abstract` (10.29, 363).
       One implementer holds the scopes, declarations, annotations, schemes and units, and can be made from `decl.rs` too; the checker is handed to it. `NoOutside`, for tests, panics with the name of the method. `Checker::packages` and `Checker::locals` go.
       The comparison stands where OCaml's does.
-    - *Which functions get it is open.* A first count, 40 calls outside the kernel and 24 in it, left out that an expansion unifies too, the parameters of an abbreviation without `PLAIN_PARAMS` with its arguments (ctype.ml:1130), and so does all that expands: by name 211 calls
-      in the kernel and 88 outside, `lower`, `occur` and `expand_head` among them. It is reached: `type t<'a> = array<'a> constraint 'a = module(S)`, `(x: t<module(S2)>): array<module(S)> => x` is accepted. The candidate: only the relations get the argument. In an expansion
-      a pair of packages is answered yes when the use is known to be an instance of its declaration (an annotation unified it, 10.21; a unification keeps it one), and declines in an open group, where that is not known yet. To be shown before it is built: that no other expansion is of an unchecked use.
+    - *Only the relations get it.* A first count, 40 calls outside the kernel and 24 in it, left out that an expansion unifies too, the parameters of an abbreviation without `PLAIN_PARAMS` with its arguments (ctype.ml:1130), and so does all that expands: by name 211 calls
+      in the kernel and 88 outside, `lower`, `occur` and `expand_head` among them. It is reached: `type t<'a> = array<'a> constraint 'a = module(S)`, `(x: t<module(S2)>): array<module(S)> => x` is accepted. So only the relations get the argument, and an expansion answers for itself (below).
     - *A table of verdicts, by the two normal paths, which an expansion would read, is not enough*: the verdict is no fact of the two paths. Put to OCaml:
 
       | Module types | Accepted | Refused |
@@ -16961,7 +16960,9 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
       | two abstract ones of a functor's parameter, both `S` in the argument | after the application, by the paths of the argument | in the body |
 
       The key would need the constraints and the equations in force, and a constraint is a type that can still be linked.
-    - *What an expansion answers instead* (R6c's condition): it runs its unification with an implementer of its own, which says yes to a pair of packages of a use known to be an instance, and for every other question sets the word and clashes. So it never goes on in silence. The word is then a field of the
+    - *What an expansion answers instead* (R6c's condition): it runs its unification with an implementer of its own, which for every question sets the word and clashes, for a pair of packages too.
+      A yes for a use known to be an instance is added only when a counter finds a unit that needs it, and with the proof that no other expansion is of an unchecked use. A text search finds no constraint with a package in `tests/tests` and the runtime. The test has the pair in the arguments:
+      `type t<'a, 'b> = ('a, 'b) constraint 'b = array<'a>`, `t<module(S), array<module(S2)>>` is accepted by OCaml, with `N` for `S2` refused; both must take the old road. So it never goes on in silence. The word is then a field of the
       checker, as the expansion has nothing else, and the only one.
     - *A decline in a relation* is a word of the checker, outside of what a `reset` of a relation clears, the first `Declined`, written by the implementer; the relation then ends as a clash. No undo log has it, so `restore` leaves it. `Worker::walk` reads it at its end, before the answer, `Ok` or any `Stop`, and publication at its own end.
       So nobody who catches a clash has to know of it: whatever he concludes is dropped with the unit, warnings too.
