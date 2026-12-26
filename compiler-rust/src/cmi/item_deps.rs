@@ -9,9 +9,9 @@
 //! the declarations of what it read (reading `N.f : M.t => unit` also reads
 //! `M.t`, and `M.t`'s manifest and constructors in turn) and over module
 //! aliases (`NS.Child.x` reads `Child`'s `x`). A use of a whole module
-//! (`open`, `include`, a module alias or functor argument) reads every item
-//! (`*`). The dependent then has to be recompiled only when the digest of an
-//! item it read changed.
+//! reads every item (`*`), and what the aliases among them stand for unless
+//! the module is only opened (see [`ModuleUse`]). The dependent then has to
+//! be recompiled only when the digest of an item it read changed.
 
 use crate::types::path::PathView;
 use std::collections::BTreeMap;
@@ -126,6 +126,23 @@ pub type ResolvedReads = ahash::AHashMap<Name, ahash::AHashSet<ItemKey>>;
 /// The path segments of a read; most paths have few.
 pub type Segs = SmallVec<[Name; 3]>;
 
+/// How a module is used that is read as a whole. No later use of a module is
+/// recorded by a path from its unit once the module has a name in the reading
+/// unit or is a part of a type, so every use is [`ModuleUse::Taken`] unless
+/// it is known to be an open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum ModuleUse {
+    /// Included, given a name, coerced, packed, a functor or its argument, or
+    /// named in a type: everything the module stands for is read, through the
+    /// aliases in it and theirs, in any number of units.
+    #[default]
+    Taken,
+    /// Opened: names come into scope, and each use of one has its full path
+    /// from the unit, which is a read of its own. The items are read, as an
+    /// open can shadow; what aliases among them stand for is not.
+    Opened,
+}
+
 /// A reference to something in a unit: `unit.segs`, where the last segment
 /// is of `kind`. Empty `segs` is the unit itself, as a whole module.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -136,6 +153,8 @@ pub struct UnitRead {
     pub segs: Segs,
     /// The namespace of the last segment.
     pub kind: Kind,
+    /// How the module is used, when the last segment is one.
+    pub module_use: ModuleUse,
 }
 
 /// The root of a dotted path and its segments, `None` under a functor
@@ -155,22 +174,29 @@ fn flatten_names(path: Path, segs: &mut Segs) -> Option<&'static crate::ident::I
 /// The read a path denotes. Paths rooted at a persistent unit read that unit;
 /// with `own_unit`, paths rooted at a local identifier are read in it (used
 /// for the declarations of a unit's own signature). Functor applications
-/// read the functor and the argument as whole modules.
-pub fn read_of_path(path: &Path, kind: Kind, own_unit: Option<Name>, out: &mut Vec<UnitRead>) {
+/// take the functor and the argument as whole modules, whatever is done with
+/// the result.
+pub fn read_of_path(
+    path: &Path,
+    kind: Kind,
+    module_use: ModuleUse,
+    own_unit: Option<Name>,
+    out: &mut Vec<UnitRead>,
+) {
     // Without `own_unit` only paths with a persistent root read anything.
     if own_unit.is_none() && !has_persistent_head(path) {
         return;
     }
     if let PathView::Papply(f, x) = path.view() {
-        read_of_path(f, Kind::Module, own_unit, out);
-        read_of_path(x, Kind::Module, own_unit, out);
+        read_of_path(f, Kind::Module, ModuleUse::Taken, own_unit, out);
+        read_of_path(x, Kind::Module, ModuleUse::Taken, own_unit, out);
         return;
     }
     let mut segs = Segs::new();
     let Some(root) = flatten_names(*path, &mut segs) else {
         // A dotted path under a functor application.
         for head in path.heads() {
-            read_of_path(&Path::pident(*head), Kind::Module, own_unit, out);
+            read_of_path(&Path::pident(*head), Kind::Module, ModuleUse::Taken, own_unit, out);
         }
         return;
     };
@@ -179,10 +205,11 @@ pub fn read_of_path(path: &Path, kind: Kind, own_unit: Option<Name>, out: &mut V
             unit: root.name_atom(),
             segs,
             kind,
+            module_use,
         });
     } else if let Some(unit) = own_unit {
         segs.insert(0, root.name_atom());
-        out.push(UnitRead { unit, segs, kind });
+        out.push(UnitRead { unit, segs, kind, module_use });
     }
 }
 
@@ -276,7 +303,7 @@ struct RefWalker<'a, G: super::graph_hash::TypeGraph> {
 impl<G: super::graph_hash::TypeGraph> RefWalker<'_, G> {
     fn path(&mut self, path: &Path, kind: Kind) {
         let start = self.out.len();
-        read_of_path(path, kind, Some(self.unit), &mut self.out);
+        read_of_path(path, kind, ModuleUse::Taken, Some(self.unit), &mut self.out);
         let own_keys = self.own_keys;
         let unit = self.unit;
         let mut index = start;
@@ -521,7 +548,7 @@ pub fn item_declaration_hashes<G: super::graph_hash::TypeGraph>(
 }
 
 fn sort_refs(refs: &mut Vec<UnitRead>) {
-    refs.sort_by(|a, b| (a.unit, &a.segs, a.kind).cmp(&(b.unit, &b.segs, b.kind)));
+    refs.sort_by(|a, b| (a.unit, &a.segs, a.kind, a.module_use).cmp(&(b.unit, &b.segs, b.kind, b.module_use)));
     refs.dedup();
 }
 
@@ -551,13 +578,14 @@ fn signature_refs_graph<G: super::graph_hash::TypeGraph>(unit: Name, graph: &G, 
             continue;
         };
         walker.epoch += 1;
-        // A top-level module alias reads its target only through a path
-        // into it (see `aliases`); its digest covers the target's name.
+        // A top-level module alias reads its target through a path into it or
+        // when the unit is taken (see `aliases`); its digest covers the
+        // target's name.
         if let SignatureItem::SigModule(_, md, _) = item
             && let ModuleType::MtyAlias(_, target) = &md.md_type
         {
             let mut targets = Vec::new();
-            read_of_path(target, Kind::Module, Some(unit), &mut targets);
+            read_of_path(target, Kind::Module, ModuleUse::Taken, Some(unit), &mut targets);
             aliases.entry(key).or_default().extend(targets);
         } else {
             walker.item(item);
@@ -585,6 +613,7 @@ pub fn with_lambda_units(refs: &UnitRefs, unit: Name, source: &dyn UnitSource) -
             unit: lambda_unit,
             segs: Segs::new(),
             kind: Kind::Module,
+            module_use: ModuleUse::Taken,
         }));
         sort_refs(item_refs);
     }
@@ -605,6 +634,9 @@ pub trait UnitSource {
 
 /// Resolve `initial` reads to the items read in each unit, closed over the
 /// declarations of the items read and over module aliases.
+/// Cost: each distinct read once, with the references of the item it reads;
+/// a unit read as a whole gives the references of all its items once, and
+/// once more its aliases when it is taken.
 pub fn resolve_reads(
     initial: impl IntoIterator<Item = UnitRead>,
     source: &dyn UnitSource,
@@ -645,6 +677,11 @@ pub fn resolve_reads(
                     work.extend(item_refs.iter().cloned());
                 }
             }
+            // The targets are taken too: so are all targets of `aliases`.
+            match read.module_use {
+                ModuleUse::Taken => work.extend(refs.aliases.values().flatten().cloned()),
+                ModuleUse::Opened => {}
+            }
         } else {
             let rest = &read.segs[1..];
             let kind = if rest.is_empty() {
@@ -665,6 +702,7 @@ pub fn resolve_reads(
                     let mut target = target.clone();
                     target.segs.extend(rest.iter().copied());
                     target.kind = read.kind;
+                    target.module_use = read.module_use;
                     work.push(target);
                 }
             }
@@ -718,7 +756,12 @@ mod tests {
             unit: Name::new(unit),
             segs: segs.iter().map(|seg| Name::new(seg)).collect(),
             kind,
+            module_use: ModuleUse::Taken,
         }
+    }
+
+    fn opened(unit: &str, segs: &[&str]) -> UnitRead {
+        UnitRead { module_use: ModuleUse::Opened, ..read(unit, segs, Kind::Module) }
     }
 
     fn unit(
@@ -793,6 +836,10 @@ mod tests {
                 },
             ),
         ];
+        publish(signature, &ctx)
+    }
+
+    fn publish(signature: Signature, ctx: &crate::types::TypeContext) -> PortablePersStruct {
         super::super::portable_types::serialize_pers_struct(
             &super::super::persistent_env::PersStruct {
                 ps_name: "Unit".to_string(),
@@ -804,9 +851,43 @@ mod tests {
                 ps_alias_rewrites: Default::default(),
                 ps_view: Default::default(),
             },
-            &ctx,
+            ctx,
             None,
         )
+    }
+
+    /// `module Sub = {module K = Low}`, read by a plain path: the unit read is
+    /// `Low`, with what the aliases in it stand for.
+    #[test]
+    fn an_alias_nested_in_a_module_takes_its_target() {
+        use crate::ident::Ident;
+        use crate::types::decl::{AliasPresence, ModuleDeclaration, RecStatus};
+        let ctx = crate::types::TypeContext::new(Arc::new(crate::context::IdGenerator::new()));
+        let module = |name, md_type| {
+            let declaration = ModuleDeclaration {
+                md_type,
+                md_attributes: vec![],
+                md_loc: crate::types::DeclLoc::none(),
+                md_path: None,
+            };
+            SignatureItem::SigModule(Ident::create_local(name), declaration, RecStatus::TrecNot)
+        };
+        let low = Path::pident(Ident::create_persistent("Low"));
+        let alias = module("K", ModuleType::MtyAlias(AliasPresence::MtaPresent, Arc::new(low)));
+        let sub = module("Sub", ModuleType::MtySignature(Arc::new(vec![alias])));
+        let published = publish(vec![sub], &ctx);
+
+        let mut source = Units::default();
+        source.units.insert(Name::new("Unit"), published.summary().refs.clone());
+        source.units.insert(
+            Name::new("Low"),
+            unit(&[(Kind::Module, "Z", vec![])], &[("Z", read("Deep", &["M"], Kind::Module))]),
+        );
+        source.units.insert(Name::new("Deep"), unit(&[(Kind::Module, "M", vec![])], &[]));
+        assert_eq!(
+            resolved(vec![read("Unit", &["Sub", "K", "Z", "two"], Kind::Value)], &source),
+            ["Deep.@", "Deep.m:M", "Low.*", "Low.@", "Unit.@", "Unit.m:Sub"]
+        );
     }
 
     #[test]
@@ -1015,5 +1096,51 @@ mod tests {
             resolved(vec![read("NS", &["Child"], Kind::Module)], &source),
             ["B.@", "B.t:t", "Child.*", "Child.@", "D.@", "D.t:t", "NS.@", "NS.m:Child", "Unknown.*", "Unknown.@"]
         );
+    }
+
+    /// `Mid` with `K = Low.M`, `J = Low` and `Top` with `Q = Mid`; `Low.R`
+    /// stands for a module of a fourth unit.
+    #[test]
+    fn a_taken_module_reads_what_its_aliases_stand_for() {
+        let module = |name| (Kind::Module, name, vec![]);
+        let mut source = Units::default();
+        for (name, items, aliases) in [
+            ("Low", vec![module("M"), module("R"), (Kind::Value, "v", vec![])], vec![("R", read("Deep", &["D"], Kind::Module))]),
+            ("Deep", vec![module("D")], vec![]),
+            ("Mid", vec![module("K"), module("J")], vec![("K", read("Low", &["M"], Kind::Module)), ("J", read("Low", &[], Kind::Module))]),
+            ("Top", vec![module("Q")], vec![("Q", read("Mid", &[], Kind::Module))]),
+        ] {
+            source.units.insert(Name::new(name), unit(&items, &aliases));
+        }
+        let everything = ["Deep.@", "Deep.m:D", "Low.*", "Low.@", "Low.m:M", "Mid.*", "Mid.@"];
+        assert_eq!(resolved(vec![read("Mid", &[], Kind::Module)], &source), everything);
+        // Through one more unit, and through a path that ends in an alias.
+        assert_eq!(
+            resolved(vec![read("Top", &["Q"], Kind::Module)], &source),
+            [&everything[..], &["Top.@", "Top.m:Q"]].concat()
+        );
+        // An open reads the items of the module it names and no more, also
+        // where an alias leads to it. A use beside it is not made smaller.
+        assert_eq!(resolved(vec![opened("Mid", &[])], &source), ["Mid.*", "Mid.@"]);
+        assert_eq!(resolved(vec![opened("Top", &["Q"])], &source), ["Mid.*", "Mid.@", "Top.@", "Top.m:Q"]);
+        for reads in [[opened("Mid", &[]), read("Mid", &[], Kind::Module)], [read("Mid", &[], Kind::Module), opened("Mid", &[])]] {
+            assert_eq!(resolved(reads.to_vec(), &source), everything);
+        }
+    }
+
+    /// Aliases that lead back to where they start.
+    #[test]
+    fn aliases_in_a_circle_are_followed_once() {
+        let mut source = Units::default();
+        for (name, target) in [("A", "B"), ("B", "A")] {
+            source.units.insert(
+                Name::new(name),
+                unit(&[(Kind::Module, "K", vec![])], &[("K", read(target, &["K"], Kind::Module))]),
+            );
+        }
+        for start in [read("A", &[], Kind::Module), read("A", &["K", "x"], Kind::Value)] {
+            let all = resolved(vec![start], &source);
+            assert!(all.contains(&"A.m:K".to_string()) && all.contains(&"B.m:K".to_string()), "{all:?}");
+        }
     }
 }
