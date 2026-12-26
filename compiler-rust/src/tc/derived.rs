@@ -10,6 +10,7 @@ use super::Stop;
 use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_RESULT, predefined_index, variable};
 use super::expand::ExpandMode;
 use super::graph::{ARROW, CONSTR, Graph, NONE, Node, Param, TUPLE, Ty};
+use super::members::Chosen;
 use super::pattern::{constructor, literal};
 use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, POSITIVE, Resolved, ResolvedKind};
 use super::unify::Clash;
@@ -237,16 +238,6 @@ fn predefined(ty: Predef) -> u32 {
     }
 }
 
-/// The record whose labels are being established: they are consecutive
-/// obligations, all of its labels, in order.
-#[derive(Clone, Copy)]
-struct Record {
-    owner: u32,
-    /// The position the next one has.
-    next: u32,
-    len: u32,
-}
-
 /// An obligation that needs a type of another shape.
 fn general<T>(_: Clash) -> Result<T, Stop> {
     Err(Stop::General)
@@ -306,7 +297,7 @@ impl<'a> Walker<'a> {
             let binder = scopes.binders.push(key, scheme, loc, BinderKind::Let);
             scopes.bind(binder);
             if self.in_unit() {
-                self.w.exports.push(binder);
+                self.export(binder);
             }
             self.w.derived.bindings[item.bindings.start as usize + at] = binder;
         }
@@ -325,7 +316,6 @@ impl<'a> Walker<'a> {
         let vars = &mut self.w.derived.vars;
         vars.clear();
         vars.resize(binding.vars as usize, Ty(NONE));
-        let mut record: Option<Record> = None;
         for at in binding.obligations.range() {
             let idx = ObligationIdx(at as u32);
             let obligation = plans.obligation(idx);
@@ -333,25 +323,8 @@ impl<'a> Walker<'a> {
             {
                 self.w.derived.last = Some(idx);
             }
-            let in_record = matches!(
-                obligation,
-                Obligation::Label {
-                    usage: LabelUse::Construct | LabelUse::Pattern | LabelUse::ConstructInline,
-                    ..
-                }
-            );
-            if !in_record
-                && record
-                    .take()
-                    .is_some_and(|record| record.next != record.len)
-            {
-                return Err(Stop::General);
-            }
-            let row = self.obligation(binding, idx, obligation, &mut record)?;
+            let row = self.obligation(binding, idx, obligation)?;
             self.w.derived.obligations[at] = row;
-        }
-        if record.is_some_and(|record| record.next != record.len) {
-            return Err(Stop::General);
         }
         match binding.ty {
             TypeSource::Stated(skeleton) => Ok(self.skeleton(skeleton)),
@@ -363,16 +336,14 @@ impl<'a> Walker<'a> {
     }
 
     /// The function that is left of the value of `obligation` once `applied`
-    /// arguments are given: it must have one parameter more. One head expansion and
-    /// one node.
+    /// arguments are given: it has one parameter more, as its obligation asked. One head
+    /// expansion and one node.
     fn applied(&mut self, obligation: ObligationIdx, applied: u32) -> Result<Ty, Stop> {
         let instance = self.w.derived.obligations[obligation.index()].ty;
         let c = &mut *self.annot.c;
         let head = c.expand_head(instance, ExpandMode::Safe).or_else(general)?;
         let node = c.g.nodes[head.0 as usize];
-        if node.head != ARROW | (applied + 1) << 8 {
-            return Err(Stop::General);
-        }
+        debug_assert_eq!(node.head, ARROW | (applied + 1) << 8);
         let ty = c.g.params[(node.b + applied) as usize].ty;
         let b = c.g.params.len() as u32;
         c.g.params.push(Param {
@@ -427,7 +398,6 @@ impl<'a> Walker<'a> {
         binding: &Binding,
         idx: ObligationIdx,
         obligation: Obligation,
-        record: &mut Option<Record>,
     ) -> Result<ObligationRow, Stop> {
         let arena = self.annot.arena;
         match obligation {
@@ -445,11 +415,8 @@ impl<'a> Walker<'a> {
             } => {
                 let path = arena.get_longident(name);
                 let (_, ty) = self.annot.find_type(path, name_loc.0)?;
-                let types = &self.annot.c.types;
-                // A skeleton applies it without a look at its parameters.
-                if types.info(ty).arity != arity
-                    || (0..arity.into()).any(|at| types.constrained(ty, at))
-                {
+                debug_assert_eq!(arity, 0, "a plan names no type with parameters");
+                if self.annot.c.types.info(ty).arity != arity {
                     return Err(Stop::General);
                 }
                 if var != NO_VAR {
@@ -489,7 +456,7 @@ impl<'a> Walker<'a> {
                 name,
                 skeleton,
                 usage,
-            } => self.label_obligation(name, skeleton, usage, record),
+            } => self.label_obligation(name, skeleton, usage),
             Obligation::Constructor {
                 name,
                 skeleton,
@@ -576,7 +543,6 @@ impl<'a> Walker<'a> {
         name: LidentIdx,
         skeleton: SkeletonIdx,
         usage: LabelUse,
-        record: &mut Option<Record>,
     ) -> Result<ObligationRow, Stop> {
         let arena = self.annot.arena;
         self.skeletons(skeleton, 2);
@@ -591,27 +557,23 @@ impl<'a> Walker<'a> {
         };
         let lid = Loc { txt: name, loc };
         let member = match usage {
-            LabelUse::Access | LabelUse::AccessDummy | LabelUse::Update => {
-                self.accessed(&lid, whole)?.0
-            }
             // The labels of an inline record are in no scope: they are found by
             // its type, which the constructor before them gave.
-            LabelUse::Pattern | LabelUse::ConstructInline => {
-                let (member, _) = self.accessed(&lid, whole)?;
-                self.label_of_record(member, record)?;
-                member
-            }
+            LabelUse::Access
+            | LabelUse::AccessDummy
+            | LabelUse::Update
+            | LabelUse::Pattern
+            | LabelUse::ConstructInline => self.accessed(&lid, whole)?.0,
             // `disambiguate_record_elem_list` (compiler/ml/typecore.ml:1132) takes
             // these when the first candidate of each name is a label of the one record.
+            // The plan has every label of the declaration before the item, in order,
+            // and one variable for their record.
             LabelUse::Construct => {
-                let (owner, position) =
-                    self.first_member(name, Namespace::Label, arena.none_loc())?;
-                if self.members_of(owner).private {
+                let chosen = self.first_member(name, Namespace::Label, arena.none_loc())?;
+                if self.members_of(chosen.owner).private {
                     return Err(Stop::General);
                 }
-                let member = self.member(owner, position)?;
-                self.label_of_record(member, record)?;
-                member
+                self.member(chosen.owner, chosen.position)?
             }
         };
         let (own, result) = self.plain_label(member);
@@ -626,23 +588,6 @@ impl<'a> Walker<'a> {
         })
     }
 
-    /// `member` is the next label of the record being established, or the first of
-    /// one. O(1).
-    fn label_of_record(&mut self, member: u32, record: &mut Option<Record>) -> Result<(), Stop> {
-        let (owner, position) = self.owner(member);
-        let len = self.members_of(owner).len;
-        let record = record.get_or_insert(Record {
-            owner,
-            next: 0,
-            len,
-        });
-        if record.owner != owner || record.next != position {
-            return Err(Stop::General);
-        }
-        record.next += 1;
-        Ok(())
-    }
-
     /// The first candidate of a name alone, with its uses: its type and its position
     /// there. When there are several and warning 41 is on, only the general form
     /// says it. `Walker::first`, and one candidate more then.
@@ -651,7 +596,7 @@ impl<'a> Walker<'a> {
         name: LidentIdx,
         namespace: Namespace,
         loc: LocIdx,
-    ) -> Result<(u32, u32), Stop> {
+    ) -> Result<Chosen, Stop> {
         let Longident::Lident(text) = self.annot.arena.get_longident(name) else {
             return Err(Stop::General);
         };
@@ -666,7 +611,7 @@ impl<'a> Walker<'a> {
             }
         }
         self.annot.st.modules.clear();
-        self.first(key, None, loc.0)
+        self.first(key, None, loc.0, false)
     }
 
     /// A constructor with `arity` arguments, whose types and result are on
@@ -685,17 +630,16 @@ impl<'a> Walker<'a> {
             // The skeletons of a declaration's constructors share their result, so
             // one of another type fails below.
             Owner::Option | Owner::Result | Owner::Declared => {
-                let (owner, position) =
-                    self.first_member(lid.txt, Namespace::Constructor, lid.loc)?;
+                let chosen = self.first_member(lid.txt, Namespace::Constructor, lid.loc)?;
                 let stated = match of {
                     Owner::Option => OPTION,
                     Owner::Result => RESULT,
-                    Owner::Declared | Owner::Type => owner,
+                    Owner::Declared | Owner::Type => chosen.owner,
                 };
-                if owner != stated {
+                if chosen.owner != stated {
                     return Err(Stop::General);
                 }
-                self.used_constructor(owner, position, usage, lid.loc.0)?
+                self.used_constructor(chosen, usage, lid.loc.0)?
             }
             Owner::Type => self.constructor(lid, result, usage, lid.loc.0)?,
         };

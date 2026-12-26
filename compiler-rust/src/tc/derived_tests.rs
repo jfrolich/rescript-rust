@@ -10,6 +10,7 @@ use super::walk_oracle::{Ways, new_values_of, values_of};
 use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::{DECLARATIONS, FAILING, LIBRARY, RECORD_LIBRARY};
 use crate::binary_ast::derive::plan::ObligationIdx;
+use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, DerivedPath, run_implementation_frontend};
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::{StructureItem, StructureItemDesc};
@@ -221,6 +222,7 @@ fn a_record_and_a_variant_have_the_types_of_their_general_form() {
         "@spice type t = {a: JSON.t, b: array<int>}",
         "@spice type j = JSON.t",
         "@spice type rows = array<Owner.n>",
+        "@spice type rows = option<array<Owner.n>>",
         "@spice type t = {a: Owner.n, b: option<Owner.j>}",
     ] {
         around.agrees(&mut sides.0, text);
@@ -521,6 +523,149 @@ fn a_unit_that_replaces_a_part_of_the_library() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Each condition of an obligation: a unit that is opened last, a unit, and the
+/// obligation that does not hold. Without the condition a later one fails, or none.
+const CONDITIONS: &[(&str, &str, &str)] = &[
+    (
+        "module JSON = {type t<'a> = Object(dict<'a>)}",
+        "@spice.encode type t = {x: int}",
+        "type _.t",
+    ),
+    (
+        "module JSON = {type rec t = Object(dict<t>): t | Null: t}",
+        "@spice.encode type t = {x: int}",
+        "constructor _.Object",
+    ),
+    (
+        "module JSON = {type rec t = private Object(dict<t>) | Null}",
+        "@spice.encode type t = {x: int}",
+        "constructor _.Object",
+    ),
+    (
+        "module Spice = {include Spice; external intToJson: int => JSON.t = \"%raw\"}",
+        "@spice.encode type t = array<int>",
+        "value _.intToJson",
+    ),
+    (
+        "module Spice = {
+          include Spice
+          external error: (~path: string=?, string, JSON.t) => result<'a> = \"%array_unsafe_set\"
+        }",
+        "@spice.decode type t = {x: int}",
+        "value _.error",
+    ),
+    // A value of any type: inference makes the arrow where it is applied.
+    (
+        "module Spice = {include Spice; let intToJson = %raw(`1`)}",
+        "@spice.encode type t = int",
+        "value _.intToJson",
+    ),
+    (
+        // An error of another type, which every value of the body agrees on.
+        "module Spice = {
+          include Spice
+          let intFromJson = (_: JSON.t) => Error(1)
+          let error = (~path=?, _: string, _: JSON.t) => {
+            let _: option<string> = path
+            Error(1)
+          }
+        }",
+        "@spice.decode type t = {x: int}",
+        "type _.decodeError",
+    ),
+    // `Ok` of another type, where nothing else says that the result is `result`.
+    (
+        "type mine<'a, 'b> = Ok('a) | Error('b)
+        module Spice = {
+          include Spice
+          let rec error = (~path=?, message: string, value: JSON.t) => error(~path?, message, value)
+        }",
+        "@spice.decode type t = A | B",
+        "constructor Ok",
+    ),
+    // A codec of another type than the field's.
+    (
+        "",
+        "type w = int
+let w_encodeJson = Spice.stringToJson
+let w_encode = Spice.stringToJson
+let w_decode = Spice.stringFromJson
+@spice.encode type t = {a: w}",
+        "label a",
+    ),
+    (
+        "",
+        "type w = int
+let w_decode = Spice.stringFromJson
+@spice.decode type t = {a: w}",
+        "label a",
+    ),
+];
+
+#[test]
+fn every_condition_of_an_obligation_is_asked() {
+    let mut wrong = Vec::new();
+    for &(unit, text, expected) in CONDITIONS {
+        let unit = format!("open Lib\n{unit}");
+        let around = Around::new(&[("Lib", RECORD_LIBRARY), ("Last", &unit)]);
+        let mut side = around.library.worker();
+        let (answer, _) = around.new_checker(&mut side, text, true);
+        let last = side.worker.w.derived.last;
+        let at = last.map_or("nothing".into(), |last| named(&front(text, true).0, last));
+        if answer != Err(Stop::General) || at != expected {
+            wrong.push(format!(
+                "{unit}\n{text}\n  {expected}, not {at}: {answer:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// A private type of the unit is matched on by its encoder and built by its decoder, so
+/// today's checker accepts the first and refuses the second. The new checker knows no
+/// private type yet; when it does, the first is accepted here too and the second falls
+/// back.
+#[test]
+fn a_codec_of_a_private_type_waits_for_private_types() {
+    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let mut side = around.library.worker();
+    for body in ["A(int) | B", "{a: int}"] {
+        for (derive, accepted) in [("@spice.encode", true), ("@spice.decode", false)] {
+            let text = format!("{derive} type t = private {body}");
+            assert_eq!(around.today(&text).is_ok(), accepted, "{text}");
+            let (answer, items) = around.new_checker(&mut side, &text, true);
+            assert_eq!(items, 1, "{text}");
+            assert_eq!(answer, Err(Stop::Declined(Declined::PrivateType)), "{text}");
+        }
+    }
+}
+
+/// Two candidates of a name are a warning when 41 is on, which only the general form
+/// says; when it is off the plan holds.
+#[test]
+fn two_candidates_fall_back_when_they_are_a_warning() {
+    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let text = "type other = {x: int}\n@spice.decode type t = {x: int}";
+    let (arena, structure) = front(text, true);
+    let mut on = WarningConfig::new();
+    on.parse("+41").unwrap();
+    let mut off = WarningConfig::new();
+    off.parse("-41").unwrap();
+    for (warnings, expected) in [(&on, Err(Stop::General)), (&off, Ok(()))] {
+        let unit = Unit {
+            opens: Opens {
+                nopervasives: true,
+                modules: &around.opens,
+            },
+            warnings,
+            ..unit_of(&arena, &structure)
+        };
+        let mut side = around.library.worker();
+        let answer = side.worker.check_unit(&unit, &mut side.units).map(|_| ());
+        assert_eq!(answer, expected);
+    }
 }
 
 /// Something deprecated that only an obligation uses is reported as in the general

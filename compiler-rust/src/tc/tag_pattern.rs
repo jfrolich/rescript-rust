@@ -18,7 +18,7 @@ use super::pattern::{
 use super::rows::{
     FieldRef, FieldRepr, Opened, RES_ABSENT, RES_PRESENT, RowSlot, cell_repr, either_flags, field_repr, ref_node,
 };
-use super::scope::{WarningKind, PATTERN};
+use super::scope::{Key, Namespace, WarningKind, PATTERN};
 use super::segment::{
     EXTENDED, ExtraDescriptor, Range as Slots, RowFieldKind, RowFieldRow, VariantRow,
 };
@@ -26,9 +26,12 @@ use super::template::RELATIVE;
 use super::unify::{Checker, Clash};
 use super::walk::{ErrorKind, Walker};
 use super::{Declined, Stop};
+use crate::intern::StrIdx;
 use crate::parse_arena::{LidentIdx, ParseArena, PatIdx, PatList};
 use crate::parser::ast::{Label, Loc, PatternDesc};
+use crate::parser::longident::Longident;
 use crate::types::typecore::{int32_literal_fits_ocaml, is_valid_hash_number};
+use smallvec::SmallVec;
 use std::ops::Range;
 
 /// A tag of a pattern, a row of `Pats::tags`: 16 bytes.
@@ -669,7 +672,8 @@ impl Checker {
     /// that the expansion does not have can differ (`type t<'a> = [#p(int)]`); of one
     /// with a constraint a part can, so that such a type is expanded.
     ///
-    /// One unification an argument, where OCaml unifies the expansions.
+    /// One unification an argument, where OCaml unifies the expansions, after its look
+    /// at the environment (compiler/ml/ctype.ml:1163).
     pub fn unify_uses(&mut self, left: Ty, right: Ty) -> bool {
         if self.gadt != 0 {
             return false;
@@ -686,6 +690,7 @@ impl Checker {
         {
             return false;
         }
+        self.check_env();
         let trace = self.trace.len();
         let token = self.g.speculate();
         for at in 0..left.arity() {
@@ -711,11 +716,14 @@ impl Checker {
 
     /// What two instances of `ty` can differ in: with nothing, one is as good as
     /// many. A universal variable, a package and the rest of an object count as
-    /// types. 1 step a node, up to the first variable.
-    fn varies(&mut self, ty: Ty) -> Varies {
+    /// types. And whether unifying two of them looks at the environment
+    /// (`Checker::check_env`): a generic constructor with arguments, which each instance
+    /// has a node of its own for. 1 step a node, up to the first variable.
+    fn varies(&mut self, ty: Ty) -> (Varies, bool) {
         let generation = self.fresh_marks();
         let base = self.g.work.len();
         let mut varies = Varies::Nothing;
+        let mut looks = false;
         self.g.work.push(ty);
         while self.g.work.len() > base {
             let ty = self.g.work.pop().expect("above the base");
@@ -726,6 +734,7 @@ impl Checker {
             #[cfg(test)]
             super::steps::tick();
             let node = self.g.nodes[ty.0 as usize];
+            looks |= node.level == GENERIC && node.tag() == CONSTR && node.arity() != 0;
             let extra = (node.head & EXTENDED != 0).then(|| self.extras.descriptors[node.a as usize]);
             match extra {
                 Some(ExtraDescriptor::Variant(_)) => {
@@ -748,7 +757,7 @@ impl Checker {
                     if node.tag() != VAR => {}
                 _ => {
                     self.g.work.truncate(base);
-                    return Varies::Types;
+                    return (Varies::Types, looks);
                 }
             }
             let mut at = 0;
@@ -757,7 +766,7 @@ impl Checker {
                 at += 1;
             }
         }
-        varies
+        (varies, looks)
     }
 
     /// Four generations of marks: what is known of a row, by its node.
@@ -970,7 +979,6 @@ impl<'a> Walker<'a> {
         lid: &Loc<LidentIdx>,
         expected: Ty,
     ) -> Result<(u32, Ty), Stop> {
-        self.w.rows.formless = true;
         let loc = lid.loc.0;
         let path = self.annot.arena.get_longident(lid.txt);
         let (_, owner) = self.annot.find_type(path, loc)?;
@@ -1016,7 +1024,7 @@ impl<'a> Walker<'a> {
         let member = self.constructor_named(spread.name, expected, PATTERN, loc)?;
         let flags = self.decls.members[member as usize].flags;
         if flags & MEMBER_RESULT != 0 {
-            return Err(Stop::Declined(Declined::GadtConstructor));
+            return Err(Stop::Declined(Declined::GadtMatch));
         }
         let arity = (flags >> MEMBER_ARGS_SHIFT) as usize;
         if spread.constant && arity != 0 {
@@ -1057,6 +1065,47 @@ impl<'a> Walker<'a> {
         (self.annot.c.duplicate_type(matched), Taken::Opened)
     }
 
+    /// `contains_gadt` (compiler/ml/typecore.ml:2372-2388) of names without a path:
+    /// some constructor in scope with a name written in `pattern` states its result,
+    /// also when another is chosen. A `let` with one is a `switch` (2675-2699).
+    ///
+    /// 1 step a pattern and a candidate of its name. (R6c)
+    pub fn names_stated(&mut self, pattern: PatIdx) -> bool {
+        let arena = self.annot.arena;
+        let names = std::cell::RefCell::new(SmallVec::<[StrIdx; 2]>::new());
+        let mut work = std::mem::take(&mut self.w.pats.work);
+        any_pattern(arena, std::iter::once(pattern), &mut work, |pattern| {
+            if let PatternDesc::Ppat_construct(lid, _) = pattern
+                && let Longident::Lident(name) = arena.get_longident(lid.txt)
+            {
+                names.borrow_mut().push(*name);
+            }
+            false
+        });
+        self.w.pats.work = work;
+        names.into_inner().into_iter().any(|name| {
+            let name = self
+                .annot
+                .st
+                .strs
+                .name(arena, &mut self.annot.scopes.names, name);
+            let key = Key::new(name, Namespace::Constructor);
+            let mut candidates = self.annot.scopes.candidates_of(None, key);
+            while let Some(found) = self.annot.scopes.next_candidate(&mut candidates) {
+                // An exception states none, and one that cannot be read is met
+                // again where it is chosen.
+                let member = self
+                    .resolve(found)
+                    .and_then(|(owner, position)| self.member(owner, position));
+                if member.is_ok_and(|at| self.decls.members[at as usize].flags & MEMBER_RESULT != 0)
+                {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
     /// One type for all of `patterns` where OCaml takes one each (4850): when two
     /// instances can differ in nothing, or in the tags their rows gain and no tag
     /// has an argument. They are made one after the patterns are typed (4860-4869).
@@ -1068,24 +1117,28 @@ impl<'a> Walker<'a> {
     /// type of `A` is, which is then of `w`. In the instance of the first case it
     /// would be of `u`, and the match accepted.
     ///
+    /// With it, whether OCaml's unification of two of them looks at the environment:
+    /// `Walker::match_patterns` does that where it leaves the unification out.
+    ///
     /// `Checker::varies`, and 1 step a pattern when rows are open.
     pub fn take_once(
         &mut self,
         patterns: impl Iterator<Item = PatIdx>,
         matched: Ty,
         taken: Taken,
-    ) -> Option<Ty> {
+    ) -> Option<(Ty, bool)> {
         let argument = |pattern: &PatternDesc| match pattern {
             PatternDesc::Ppat_variant(tag) => !tag.1.txt.is_empty(),
             PatternDesc::Ppat_type(_) => true,
             _ => false,
         };
-        let one = match self.annot.c.varies(matched) {
+        let (varies, looks) = self.annot.c.varies(matched);
+        let one = match varies {
             Varies::Nothing => true,
             Varies::Rows => !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, argument),
             Varies::Types => false,
         };
-        one.then(|| self.take(matched, taken))
+        one.then(|| (self.take(matched, taken), looks))
     }
 
     /// The type one pattern is typed against (4058, 4850).
@@ -1218,7 +1271,7 @@ impl<'a> Walker<'a> {
 /// Whether `is` holds of any of `patterns` or of a pattern in one, as
 /// `contains_polymorphic_variant` (2375-2385) asks of a tag. `work` is scratch,
 /// empty before and after. 1 step a pattern up to the first.
-fn any_pattern(
+pub(super) fn any_pattern(
     arena: &ParseArena,
     patterns: impl Iterator<Item = PatIdx>,
     work: &mut Vec<u32>,

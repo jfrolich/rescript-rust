@@ -106,6 +106,7 @@ fi
 ./compile/32-identity-of-a-failed-build.sh &&
 ./compile/15-no-new-files.sh &&
 ./compile/16-snapshots-unchanged.sh &&
+./compile/33-warning-place-in-another-file.sh &&
 
 # GenType tests
 ./gentype/01-gentype-project-root.sh &&
@@ -133,6 +134,8 @@ fi
 ./watch/10-watch-recovers-new-dependency-config.sh &&
 ./watch/31-watch-recompiles-readers-only.sh &&
 ./watch/32-watch-unit-changes-road.sh &&
+./watch/33-watch-gentype-road.sh &&
+./watch/34-watch-gentype-dependency.sh &&
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&

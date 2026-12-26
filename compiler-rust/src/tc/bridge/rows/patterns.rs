@@ -3,8 +3,9 @@
 //! field and the binders, which the parse tree has not.
 
 use super::super::super::graph::NONE;
-use super::super::super::pattern::{FIELD_OPTIONAL, Pat, PatConstant, PatKind};
+use super::super::super::pattern::{FIELD_OPTIONAL, Pat, PatConstant};
 use super::super::super::scope::Binder;
+use super::super::forms::{self, PatForm, asked};
 use super::builder::{Builder, noloc};
 use crate::parse_arena::{LocIdx, Located};
 use crate::parser::ast::ClosedFlag;
@@ -56,21 +57,20 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
 
     /// How many patterns are below one, and the words each has in the list. O(1).
     fn parts(&self, pat: Pat) -> (usize, usize) {
-        match pat.kind {
-            PatKind::Any | PatKind::Var | PatKind::Constant | PatKind::Interval => (0, 1),
-            PatKind::Alias => (1, 1),
-            PatKind::Tuple | PatKind::Construct | PatKind::Array | PatKind::Or => {
+        match asked(forms::pattern(pat)) {
+            PatForm::Any | PatForm::Variable | PatForm::Constant | PatForm::Interval => (0, 1),
+            PatForm::Alias => (1, 1),
+            PatForm::Tuple | PatForm::Construct | PatForm::Array | PatForm::Or => {
                 (self.held.w.pats.children(pat).1, 1)
             }
-            PatKind::Record => (self.held.w.pats.children(pat).1, 2),
-            PatKind::Dict => (self.held.w.pats.children(pat).1, 3),
-            PatKind::Variant => unreachable!("a unit with a polymorphic variant declines"),
+            PatForm::Record => (self.held.w.pats.children(pat).1, 2),
+            PatForm::Dict => (self.held.w.pats.children(pat).1, 3),
         }
     }
 
     /// The pool row of child `at`. O(1).
     fn part(&self, pat: Pat, at: usize) -> u32 {
-        if pat.kind == PatKind::Alias {
+        if matches!(asked(forms::pattern(pat)), PatForm::Alias) {
             return pat.first;
         }
         let (_, words) = self.parts(pat);
@@ -82,9 +82,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     fn pattern_desc(&mut self, pat: Pat, children: &[TPatIdx]) -> PatternDesc {
         #[cfg(test)]
         children.iter().for_each(|_| crate::tc::steps::tick());
-        match pat.kind {
-            PatKind::Any => PatternDesc::Tpat_any,
-            PatKind::Var | PatKind::Alias => {
+        match asked(forms::pattern(pat)) {
+            PatForm::Any => PatternDesc::Tpat_any,
+            PatForm::Variable | PatForm::Alias => {
                 let ident = self.types.ident(Binder(pat.a));
                 let name = Located {
                     txt: ident.name().to_string(),
@@ -95,20 +95,20 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     children => PatternDesc::Tpat_alias(children[0], ident, name),
                 }
             }
-            PatKind::Constant => PatternDesc::Tpat_constant(self.pattern_constant(pat.a)),
-            PatKind::Interval => {
+            PatForm::Constant => PatternDesc::Tpat_constant(self.pattern_constant(pat.a)),
+            PatForm::Interval => {
                 let bound = |at| IntervalBound::from_constant(self.pattern_constant(at));
                 PatternDesc::Tpat_interval(bound(pat.a), bound(pat.first))
             }
-            PatKind::Tuple => PatternDesc::Tpat_tuple(self.typed.push_pattern_list(children)),
-            PatKind::Array => PatternDesc::Tpat_array(self.typed.push_pattern_list(children)),
-            PatKind::Construct => {
+            PatForm::Tuple => PatternDesc::Tpat_tuple(self.typed.push_pattern_list(children)),
+            PatForm::Array => PatternDesc::Tpat_array(self.typed.push_pattern_list(children)),
+            PatForm::Construct => {
                 let constructor = self.constructor(pat.a);
                 let list = self.typed.push_pattern_list(children);
                 // The lowering copies the name written and reads nothing of it.
                 PatternDesc::Tpat_construct(noloc(self.parsed.none_lid()), constructor, list)
             }
-            PatKind::Record => {
+            PatForm::Record => {
                 let (first, _) = self.held.w.pats.children(pat);
                 let mut fields = Vec::with_capacity(children.len());
                 for (at, &child) in children.iter().enumerate() {
@@ -119,7 +119,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 }
                 PatternDesc::Tpat_record(fields, ClosedFlag::Open, None)
             }
-            PatKind::Dict => {
+            PatForm::Dict => {
                 let (first, _) = self.held.w.pats.children(pat);
                 let mut entries = Vec::with_capacity(children.len());
                 for (at, &child) in children.iter().enumerate() {
@@ -133,8 +133,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 }
                 PatternDesc::Tpat_dict(entries)
             }
-            PatKind::Or => PatternDesc::Tpat_or(children[0], children[1], None),
-            PatKind::Variant => unreachable!("a unit with a polymorphic variant declines"),
+            PatForm::Or => PatternDesc::Tpat_or(children[0], children[1], None),
         }
     }
 

@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_parameter_variant_name.res[0m:[2m3:50[0m
+
+  1 [2m│[0m // The constraint makes `'a` the variant `c` stands for, which has its n
+    [2m│[0m ame.
+  2 [2m│[0m module M = {type c<'a, 'b> = 'a constraint 'a = [#p('b) | #q]}
+  [1;31m3[0m [2m│[0m let f = (p: M.c<[#p(int) | #q], int>): string => [1;31mp[0m
+  4 [2m│[0m 
+
+  This has type: [1;31mM.c<(M.c<'a, int> as 'a), int>[0m
+  But it's expected to have type: [1;33mstring[0m

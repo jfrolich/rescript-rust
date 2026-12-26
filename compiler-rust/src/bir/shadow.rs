@@ -398,6 +398,7 @@ struct InlineHost<'a, 'r> {
     resolver: &'a mut crate::lambda::lam_pass_remove_alias::ExternalInlineResolver<'r>,
     globals: Vec<crate::ident::Ident>,
     foreign: Vec<crate::ident::Ident>,
+    labels: std::collections::BTreeMap<u32, u32>,
 }
 impl super::engine::Host for InlineHost<'_, '_> {
     fn external_function(
@@ -413,7 +414,7 @@ impl super::engine::Host for InlineHost<'_, '_> {
         };
         let mut arena = LamArena::new();
         let root = arena.import(&function);
-        super::bridge::import_fragment(bir, &mut self.globals, &mut self.foreign, &arena, root)
+        super::bridge::import_fragment(bir, &mut self.globals, &mut self.foreign, &mut self.labels, &arena, root)
             .map(Some)
     }
 }
@@ -736,6 +737,7 @@ pub(crate) fn run_alias(
         resolver: external_inline,
         globals: imported.globals().to_vec(),
         foreign: Vec::new(),
+        labels: Default::default(),
     };
     let root_node = imported.root;
     let (stats, facts) = {
@@ -775,6 +777,7 @@ pub(crate) fn run_alias(
             return Ok(Err((reason.0, Some(facts))));
         }
     }
+    imported.labels.extend(host.labels);
     for &(fresh, source) in &stats.labels {
         imported.register_label(fresh, source);
     }

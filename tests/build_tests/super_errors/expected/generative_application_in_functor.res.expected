@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/generative_application_in_functor.res[0m:[2m6:14-16[0m
+
+  4 [2m│[0m }
+  5 [2m│[0m module H = (P: {let n: int}) => {
+  [1;31m6[0m [2m│[0m   module L = [1;31mG()[0m
+  7 [2m│[0m   let f = P.n
+  8 [2m│[0m }
+
+  This expression creates fresh types.
+  It is not allowed inside applicative functors.

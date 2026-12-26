@@ -24,7 +24,7 @@ fi
 
 if [[ $# -ne 0 ]]; then
     echo "Usage: $0 [--printer legacy|oxc] [--record]" >&2
-    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, and Tella." >&2
+    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, dependency-types, and Tella." >&2
     exit 2
 fi
 
@@ -546,6 +546,24 @@ run_suite() {
     remove_candidates "$candidates_file"
     echo ""
 
+    # By the new type checker first, whose output only is compared; what follows is today's.
+    local new_metrics="$temp_dir/metrics-new.env" new_differs=0
+    if run_build "$suite_name: building actual outputs with the new type checker" "$suite_cache/errors/rust-build-new.log" bash -c '
+        set -e
+        cd "$0"
+        "$1" clean
+        RESCRIPT_CHECKER=new "$1" build
+    ' "$project_dir" "$REWATCH_BIN"; then
+        compare_outputs "$suite_name" "$project_dir" "$candidates_file" "$manifest_file" "$suite_cache/new-checker" "$new_metrics"
+        # shellcheck disable=SC1090
+        new_differs=$(source "$new_metrics"; echo $((CHANGED_COUNT + MISSING_COUNT + EXTRA_COUNT)))
+        echo "New type checker: $new_differs generated files differ (diffs in $suite_cache/new-checker/diffs)"
+        [[ "$new_differs" -eq 0 ]] || sed -n '1,20p' "$suite_cache/new-checker/failures.txt" | sed 's/^/  - /'
+    else
+        new_differs=1
+    fi
+    remove_candidates "$candidates_file"
+
     if ! run_build "$suite_name: building actual outputs with Rust in-process compiler" "$suite_cache/errors/rust-build.log" bash -c '
         set -e
         cd "$0"
@@ -590,7 +608,7 @@ run_suite() {
         sed -n '1,20p' "$FAILURE_FILE" | sed 's/^/  - /'
     fi
 
-    if [[ "$CHANGED_COUNT" -eq 0 && "$MISSING_COUNT" -eq 0 && "$EXTRA_COUNT" -eq 0 && "$rust_typecheck" == "$ocaml_typecheck" ]]; then
+    if [[ "$CHANGED_COUNT" -eq 0 && "$MISSING_COUNT" -eq 0 && "$EXTRA_COUNT" -eq 0 && "$new_differs" -eq 0 && "$rust_typecheck" == "$ocaml_typecheck" ]]; then
         passed_suites=$((passed_suites + 1))
     else
         failed_suites=$((failed_suites + 1))
@@ -604,13 +622,28 @@ setup_cache
 
 echo -e "${BOLD}GenType Output Parity${RESET}"
 echo "============================================"
-echo "This script always runs all three GenType generated-output suites."
+echo "This script always runs every GenType generated-output suite."
 echo "Rust target:    $RUST_TARGET"
 echo "Rewatch target: $REWATCH_TARGET"
 echo "Cache:          $CACHE_DIR"
 
 run_suite "typescript-react-example" "$PROJECT_ROOT/tests/gentype_tests/typescript-react-example"
 run_suite "stdlib-no-shims" "$PROJECT_ROOT/tests/gentype_tests/stdlib-no-shims"
+# Imports of the types of dependencies. No one writes the files they name, so there is no
+# TypeScript check of it.
+run_suite "dependency-types" "$PROJECT_ROOT/tests/gentype_tests/dependency-types"
+total_suites=$((total_suites + 1))
+if REWATCH_EXECUTABLE="$REWATCH_BIN" bash "$PROJECT_ROOT/rewatch/tests/watch/33-watch-gentype-road.sh"; then
+    passed_suites=$((passed_suites + 1))
+else
+    failed_suites=$((failed_suites + 1))
+fi
+total_suites=$((total_suites + 1))
+if REWATCH_EXECUTABLE="$REWATCH_BIN" bash "$PROJECT_ROOT/rewatch/tests/watch/34-watch-gentype-dependency.sh"; then
+    passed_suites=$((passed_suites + 1))
+else
+    failed_suites=$((failed_suites + 1))
+fi
 if [[ "$WITHOUT_TELLA" == "1" ]]; then
     echo -e "${YELLOW}Skipping the Tella suite (GENTYPE_PARITY_WITHOUT_TELLA=1)${RESET}"
 else

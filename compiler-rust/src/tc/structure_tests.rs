@@ -2,7 +2,7 @@
 //! 10.22, decisions 110 to 122): the verdict and the warnings of today's checker.
 //! Each verdict of the tables was OCaml's too.
 
-use super::bridge::rows::has_tree;
+use super::bridge::rows::missing;
 use super::decl_oracle::{Library, NewSide, Published, parsed, unit_of};
 use super::report_tests::{new_reports, todays_reports};
 use super::unit::Worker;
@@ -113,6 +113,16 @@ fn structures_aliases_and_opens() {
                 false,
             ),
             ("let default = 1\nlet \\\"$$default\" = 2", true),
+            // Of a unit that has no module.
+            ("let delete = 1\nlet \\\"$$delete\" = 2", false),
+            ("let \\\"a-b\" = 1\nlet \\\"a$b\" = 2", false),
+            ("let \\\"a-b\" = 1\nlet \\\"a-b\" = 2", true),
+            ("let (\\\"a-b\", y) = (1, 2)\nlet \\\"a$b\" = y", false),
+            // An exception and a value of one name, in a unit without a module.
+            ("exception E\nlet \\\"E\" = 1", false),
+            ("let \\\"E\" = 1\nexception E", false),
+            ("exception F\nexception E = F\nlet \\\"E\" = 1", false),
+            ("exception E\nlet e = 1", true),
             // Aliases.
             ("module N = Dep\nlet x: int = N.v", true),
             (
@@ -156,6 +166,93 @@ fn structures_aliases_and_opens() {
             // An expression that is an item of a module.
             ("module M = {let f = x => x\nf(1)}", true),
             ("module M = {nope}", false),
+        ],
+        "",
+    );
+}
+
+/// Exceptions, and the loop around a module. Wrong bodies: one list of names for the
+/// exceptions of a unit and its modules; a structure with an exception that is not
+/// expansive; one with a second name of an exception that is. (R5b-6)
+#[test]
+fn exceptions_and_loops_around_structures() {
+    judged(
+        &[
+            (
+                "module M = {exception E(int)}\nlet a = M.E(1)\nlet f = x => switch x {| M.E(i) => i | _ => 0}",
+                true,
+            ),
+            ("module M = {exception E\nexception E}", false),
+            (
+                "exception E\nmodule M = {exception E(int)\nlet a = E(1)}\nlet b = E",
+                true,
+            ),
+            (
+                "module M = {exception E(int)}\nexception F = M.E\nlet a = F(1)",
+                true,
+            ),
+            ("module M = {exception E(int)}\nopen M\nlet a = E(1)", true),
+            (
+                "module M = {exception E(int)}\nopen M\nlet a = E(\"\")",
+                false,
+            ),
+            (
+                "module M = {exception E(int)}\nmodule N = M\nlet f = x => switch x {| N.E(i) => i | _ => 0}",
+                true,
+            ),
+            (
+                "let f = () => {module M = {exception E(int)}\nM.E(1)}",
+                true,
+            ),
+            // Declared, one makes the structure expansive; bound again it does not.
+            (
+                "let f = {module M = {exception E}\nx => x}\nlet a = f(1)\nlet b = f(\"\")",
+                false,
+            ),
+            (
+                "let f = {module M = {module N = {exception E}}\nx => x}\nlet a = f(1)\nlet b = f(\"\")",
+                false,
+            ),
+            (
+                "let f = {module M = {exception E = Not_found}\nx => x}\nlet a = f(1)\nlet b = f(\"\")",
+                true,
+            ),
+            ("module M = {exception E\nlet \\\"E\" = 1}", false),
+            (
+                "module M = {type t = A\nexception E(t)}\nlet a = M.E(M.A)",
+                true,
+            ),
+            (
+                "let f = () => {module M = {type t = A\nexception E(t)\nlet e = E(A)}\nM.e}",
+                true,
+            ),
+            (
+                "open Dep\nexception B(string)\nlet x = B(\"\")\nlet y: t = B(1)",
+                true,
+            ),
+            (
+                "module M = {type t = E\nexception E(int)}\nlet a = M.E(1)\nlet b: M.t = M.E",
+                true,
+            ),
+            (
+                "module M = {exception E(int)\ntype t = E}\nlet f = x => switch x {| M.E => 1}\nlet g = (x: exn) => switch x {| M.E(i) => i | _ => 0}",
+                true,
+            ),
+            (
+                "let rec f = x => {module M = {exception E(int)}\nf(x)}",
+                true,
+            ),
+            ("module M = {exception E = Nope}", false),
+            // A loop goes on in a module in it, and ends at a function.
+            (
+                "let f = () => while true {module M = {let x = {break}}\n()}",
+                true,
+            ),
+            ("module M = {let x = {break}}", false),
+            (
+                "let f = () => while true {module M = {let x = () => {break}}\n()}",
+                false,
+            ),
         ],
         "",
     );
@@ -373,6 +470,11 @@ fn the_warnings_of_modules_and_opens() {
         "%%private(let a = 1)\nlet b = a",
         "module N = Dep",
         "let f = () => {module N = Dep\n1}",
+        // Exceptions.
+        "module M = {exception E\nlet f = () => {exception F\n1}}",
+        "let f = () => {module M = {exception E\nexception F}\nM.F}",
+        "let f = () => {module M = {exception E(int)}\nx => switch x {| M.E(i) => i | _ => 0}}",
+        "module M = {@deprecated(\"no\") exception E}\nlet a = M.E",
         "open Dep",
         "open! Dep",
         "open Dep\nlet a = v",
@@ -426,6 +528,11 @@ fn the_errors_of_modules() {
             "module M = {type t = nope and t = int}",
             ErrorKind::RepeatedName,
             "t",
+        ),
+        (
+            "module M = {exception E\nexception E(nope)}",
+            ErrorKind::RepeatedExtension,
+            "E",
         ),
         ("module N = Dep.Nope", ErrorKind::UnboundModule, "Dep.Nope"),
         ("open Dep.Nope", ErrorKind::UnboundModule, "Dep.Nope"),
@@ -499,6 +606,11 @@ fn what_is_published() {
         ("module M = {let x = 1}\nlet y = 1", false),
         ("%%private(let x = 1)", false),
         ("let f = () => {module N = Dep\n1}", false),
+        // The exception of a local module is no item of the unit.
+        (
+            "type a = int\nlet f = () => {module M = {exception E}\nM.E}\nexception E(int)",
+            true,
+        ),
         (
             "type a = int\nlet f = () => {module M = {type t = A\nlet x = 1}\nM.x}\ntype b = string",
             true,
@@ -510,7 +622,7 @@ fn what_is_published() {
         let unit = unit_of(&arena, &structure);
         let NewSide { worker, units, .. } = &mut side;
         let mut checked = worker.check_unit(&unit, units).expect(text);
-        assert!(checked.w.modules && !has_tree(&checked, &unit), "{text}");
+        assert!(missing(&checked, &unit).is_some(), "{text}");
         let segment = checked.publish(&unit, None).map(|segment| {
             let items = &segment.signature.ordered_items;
             items.len()

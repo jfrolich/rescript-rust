@@ -786,18 +786,22 @@ fn generate_decoder(
         }
     };
 
-    // [(name, decoded)] for every JSON name a case reads, its aliases too.
-    let mut units = Vec::new();
-    for case in &cases {
-        if matches!(case.payload, CasePayload::Unit) {
-            for name in std::iter::once(&case.name).chain(case.aliases.iter()) {
-                units.push((name.clone(), ok_construct_none(case, arena)));
+    // [(name, decoded)] for every JSON name a unit case reads, its aliases too: made for
+    // each place that reads them, on nodes of its own.
+    let units = |arena: &mut ParseArena| {
+        let mut units = Vec::new();
+        for case in &cases {
+            if matches!(case.payload, CasePayload::Unit) {
+                for name in std::iter::once(&case.name).chain(case.aliases.iter()) {
+                    units.push((name.clone(), ok_construct_none(case, arena)));
+                }
             }
         }
-    }
+        units
+    };
     // As serde: a bare string naming a constructor with a payload is an
     // error, not the `@spice.other` constructor.
-    let mut names = units.clone();
+    let mut names = units(arena);
     if other.is_some() {
         for case in &cases {
             if !matches!(case.payload, CasePayload::Unit) {
@@ -836,45 +840,45 @@ fn generate_decoder(
         None => {
             let mut with_payload = Vec::new();
             for case in &cases {
-                let decoded = match &case.payload {
-                    // serde also reads a unit variant written as a map.
-                    CasePayload::Unit => {
-                        let null_pat = json_pattern(arena, "Null", None);
-                        let ok = ok_construct_none(case, arena);
-                        let payload = ident(arena, "payload");
-                        let error = spice_error(arena, "Expected null", payload);
-                        let match_cases = vec![
-                            super::case(null_pat, ok, arena),
-                            super::case(pat_any(arena), error, arena),
-                        ];
-                        let payload = ident(arena, "payload");
-                        expr_match(payload, match_cases, arena)
-                    }
-                    CasePayload::Args(args) => decode_args(settings, case, args, arena)?,
-                    CasePayload::Record(fields) => {
-                        let object_pat = {
-                            let dict = pat_var_dummy(arena, "dict");
-                            json_pattern(arena, "Object", Some(dict))
-                        };
-                        let record = records_generate_inline_decoder_expr(
-                            settings,
-                            fields,
-                            case.constructor,
-                            arena,
-                        )?;
-                        let payload = ident(arena, "payload");
-                        let error = spice_error(arena, "Not an object", payload);
-                        let match_cases = vec![
-                            super::case(object_pat, record, arena),
-                            super::case(pat_any(arena), error, arena),
-                        ];
-                        let payload = ident(arena, "payload");
-                        expr_match(payload, match_cases, arena)
-                    }
-                };
                 for name in std::iter::once(&case.name).chain(case.aliases.iter()) {
-                    let prefix = format!(".{name}");
-                    with_payload.push((name.clone(), with_path(&prefix, decoded.clone(), arena)));
+                    let decoded = match &case.payload {
+                        // serde also reads a unit variant written as a map.
+                        CasePayload::Unit => {
+                            let null_pat = json_pattern(arena, "Null", None);
+                            let ok = ok_construct_none(case, arena);
+                            let payload = ident(arena, "payload");
+                            let error = spice_error(arena, "Expected null", payload);
+                            let match_cases = vec![
+                                super::case(null_pat, ok, arena),
+                                super::case(pat_any(arena), error, arena),
+                            ];
+                            let payload = ident(arena, "payload");
+                            expr_match(payload, match_cases, arena)
+                        }
+                        CasePayload::Args(args) => decode_args(settings, case, args, arena)?,
+                        CasePayload::Record(fields) => {
+                            let object_pat = {
+                                let dict = pat_var_dummy(arena, "dict");
+                                json_pattern(arena, "Object", Some(dict))
+                            };
+                            let record = records_generate_inline_decoder_expr(
+                                settings,
+                                fields,
+                                case.constructor,
+                                arena,
+                            )?;
+                            let payload = ident(arena, "payload");
+                            let error = spice_error(arena, "Not an object", payload);
+                            let match_cases = vec![
+                                super::case(object_pat, record, arena),
+                                super::case(pat_any(arena), error, arena),
+                            ];
+                            let payload = ident(arena, "payload");
+                            expr_match(payload, match_cases, arena)
+                        }
+                    };
+                    let decoded = with_path(&format!(".{name}"), decoded, arena);
+                    with_payload.push((name.clone(), decoded));
                 }
             }
             let otherwise = unknown_key(arena);
@@ -938,7 +942,7 @@ fn generate_decoder(
                     }
                 }
             }
-            let mut by_names = units.clone();
+            let mut by_names = units(arena);
             by_names.extend(records);
             let otherwise = invalid(arena);
             let by_name = decode_by_name(by_names, otherwise, arena);
@@ -1187,7 +1191,7 @@ pub(super) fn polyvariant_case(
 }
 
 /// `Array.getUnsafe json_arr 0`.
-fn json_arr_head(arena: &mut ParseArena) -> Expression {
+pub(super) fn json_arr_head(arena: &mut ParseArena) -> Expression {
     let get = expr_ident_path(arena, &["Array", "getUnsafe"]);
     let json_arr = ident(arena, "json_arr");
     let zero = expr_constant(Constant::Integer(arena.intern_string("0"), None), arena);
@@ -1210,13 +1214,13 @@ fn legacy_other_default(message: &str, value: Expression, arena: &mut ParseArena
 }
 
 /// The cases for the `@spice.alias` names of a constructor: the
-/// constructor's own legacy case under another name.
+/// constructor's own legacy case under another name, which `case` makes anew for each.
 fn alias_cases(
-    case: &Case,
+    case: impl Fn(&mut ParseArena) -> SpiceResult<Case>,
     aliases: &[String],
     constructors: &[String],
     arena: &mut ParseArena,
-) -> Vec<Case> {
+) -> SpiceResult<Vec<Case>> {
     aliases
         .iter()
         .filter(|alias| !constructors.contains(alias))
@@ -1232,12 +1236,10 @@ fn alias_cases(
                 let loc = arena.none_loc();
                 pat_construct_with_loc(lid, Some(pattern), loc, arena)
             };
-            Case {
-                pc_bar: None,
+            Ok(Case {
                 pc_lhs: arena.push_pat(lhs),
-                pc_guard: case.pc_guard,
-                pc_rhs: case.pc_rhs,
-            }
+                ..case(arena)?
+            })
         })
         .collect()
 }
@@ -1255,14 +1257,13 @@ pub(super) fn variants_legacy_decoder(
     let mut cases = Vec::new();
     let mut other = None;
     for decl in parsed {
-        let case = variants_generate_decoder_case(settings, decl, arena)?;
+        let case = |arena: &mut ParseArena| variants_generate_decoder_case(settings, decl, arena);
+        cases.push(case(arena)?);
         let (aliases, is_other, _) = flags_of_attributes(&decl.constr_decl.pcd_attributes, arena)?;
         if is_other && other.is_none() {
             other = Some(decl.name);
         }
-        let aliases = alias_cases(&case, &aliases, &constructors, arena);
-        cases.push(case);
-        cases.extend(aliases);
+        cases.extend(alias_cases(case, &aliases, &constructors, arena)?);
     }
     let default = match other {
         // A constructor added later, whatever its arguments, so a reader
@@ -1292,7 +1293,10 @@ pub(super) fn polyvariants_legacy_decoder(
     let mut cases = Vec::new();
     let mut other = None;
     for row in parsed {
-        let case = polyvars_generate_decoder_case(settings, &row.row_field, arena)?;
+        let case = |arena: &mut ParseArena| {
+            polyvars_generate_decoder_case(settings, &row.row_field, arena)
+        };
+        cases.push(case(arena)?);
         let RowField::Rtag(_, attrs, _, _) = &row.row_field else {
             return Err("This syntax is not yet implemented by spice".to_string());
         };
@@ -1300,9 +1304,7 @@ pub(super) fn polyvariants_legacy_decoder(
         if is_other && other.is_none() {
             other = Some(row.name.clone());
         }
-        let aliases = alias_cases(&case, &aliases, &constructors, arena);
-        cases.push(case);
-        cases.extend(aliases);
+        cases.extend(alias_cases(case, &aliases, &constructors, arena)?);
     }
     let default = match other {
         Some(name) => {

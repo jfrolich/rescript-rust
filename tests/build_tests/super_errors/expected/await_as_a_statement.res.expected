@@ -1,0 +1,59 @@
+
+  [1;33mWarning number 21[0m
+  [36m/.../fixtures/await_as_a_statement.res[0m:[2m5:9-24[0m
+
+  3 [2m│[0m // an `if`, whose first branch is that of `true`.
+  4 [2m│[0m let first = async () => {
+  [1;33m5[0m [2m│[0m   await [1;33mthrow(Not_found)[0m
+  6 [2m│[0m   1
+  7 [2m│[0m }
+
+  This statement does not continue execution; following code is unreachable.
+
+
+  [1;33mWarning number 21[0m
+  [36m/.../fixtures/await_as_a_statement.res[0m:[2m10:16-31[0m
+
+   8 [2m│[0m 
+   9 [2m│[0m let nested = async () => {
+  [1;33m10[0m [2m│[0m   await (await [1;33mthrow(Not_found)[0m)
+  11 [2m│[0m   1
+  12 [2m│[0m }
+
+  This statement does not continue execution; following code is unreachable.
+
+
+  [1;33mWarning number 21[0m
+  [36m/.../fixtures/await_as_a_statement.res[0m:[2m17:13-34[0m
+
+  15 [2m┆[0m switch b {
+  16 [2m┆[0m | false => throw(Failure("false"))
+  [1;33m17[0m [2m┆[0m | true => [1;33mthrow(Failure("true"))[0m
+  18 [2m┆[0m }
+  19 [2m┆[0m 1
+
+  This statement does not continue execution; following code is unreachable.
+
+
+  [1;33mWarning number 21[0m
+  [36m/.../fixtures/await_as_a_statement.res[0m:[2m24:13-34[0m
+
+  22 [2m│[0m let trueFirst = b => {
+  23 [2m│[0m   switch b {
+  [1;33m24[0m [2m│[0m   | true => [1;33mthrow(Failure("true"))[0m
+  25 [2m│[0m   | false => throw(Failure("false"))
+  26 [2m│[0m   }
+
+  This statement does not continue execution; following code is unreachable.
+
+
+  [1;33mWarning number 21[0m
+  [36m/.../fixtures/await_as_a_statement.res[0m:[2m33:19-34[0m
+
+  31 [2m┆[0m switch b {
+  32 [2m┆[0m | false => throw(Not_found)
+  [1;33m33[0m [2m┆[0m | true => await [1;33mthrow(Not_found)[0m
+  34 [2m┆[0m }
+  35 [2m┆[0m 1
+
+  This statement does not continue execution; following code is unreachable.

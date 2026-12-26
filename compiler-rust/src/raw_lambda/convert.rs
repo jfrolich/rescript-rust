@@ -243,6 +243,15 @@ pub(crate) fn primitive_reads_syntax(name: &str) -> bool {
         || matches!(name, "%import" | "#import" | "%raw" | "#raw_expr" | "#raw_stmt")
 }
 
+/// Where a warning about a primitive is reported.
+#[derive(Clone, Copy)]
+enum PrimitiveLoc {
+    /// At the expression that uses it.
+    Use(LocIdx),
+    /// At the external's declaration, for one exported through a signature.
+    Declaration(crate::types::DeclLoc),
+}
+
 /// What the choice of a primitive reads of the arguments it is applied to
 /// ([`RawLambdaConverter::translate_primitive_application_raw`]).
 #[derive(Clone, Copy)]
@@ -688,6 +697,16 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         if self.diagnostic.is_none() {
             self.diagnostic = Some(RawLambdaDiagnostic { loc, message });
         }
+    }
+
+    /// The index of a declaration's location, which may be in another file.
+    /// Cost: one location pushed; called for a warning, and for an external exported
+    /// through a signature.
+    fn declaration_loc(&self, loc: crate::types::DeclLoc) -> LocIdx {
+        self.arena
+            .push_typecheck_location(&self.type_ctx.resolve_loc(loc), &|name| {
+                self.type_ctx.resolve_cmi_longident_component(name)
+            })
     }
 
     fn report_warning(&mut self, loc: LocIdx, warning: Warning) {
@@ -1883,16 +1902,26 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     /// Translcore.transl_primitive for a coercion (translmod.ml:105 and 320),
     /// in the environment of the inclusion: the type of `pc` can name an
     /// abbreviation that only a submodule or a functor argument declares.
+    /// The node and a warning are at the declaration of the external, which may be
+    /// in another file.
     fn transl_primitive_raw(
         &mut self,
         pc: &crate::types::typedtree::PrimitiveCoercion,
     ) -> RawLambda {
-        let loc = SrcLoc::from(self.type_ctx.resolve_loc(pc.pc_loc));
+        let loc = SrcLoc::from(self.declaration_loc(pc.pc_loc));
         let env = self
             .type_ctx
             .get_typed_env(pc.pc_env)
             .expect("the environment of an inclusion");
-        self.translate_primitive_raw_in_env(loc, &pc.pc_desc, pc.pc_type, &env, pc.pc_type, None)
+        let warn_loc = Some(PrimitiveLoc::Declaration(pc.pc_loc));
+        self.translate_primitive_raw_in_env(
+            loc,
+            &pc.pc_desc,
+            pc.pc_type,
+            &env,
+            pc.pc_type,
+            warn_loc,
+        )
     }
 
     fn specialize_primitive_raw_with_env(
@@ -2391,7 +2420,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
 
     fn report_polymorphic_comparison_warning(
         &mut self,
-        loc: LocIdx,
+        loc: PrimitiveLoc,
         primitive: &Primitive,
         args: &[RawLambda],
     ) {
@@ -2405,7 +2434,15 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             | Primitive::Pobjorder
             | Primitive::Pobjmin
             | Primitive::Pobjmax => {
-                self.report_warning(loc, Warning::BsPolymorphicComparison);
+                let warning = Warning::BsPolymorphicComparison;
+                if !self.warning_config.is_active(&warning) {
+                    return;
+                }
+                let loc = match loc {
+                    PrimitiveLoc::Use(loc) => loc,
+                    PrimitiveLoc::Declaration(loc) => self.declaration_loc(loc),
+                };
+                self.report_warning(loc, warning);
             }
             _ => {}
         }
@@ -3882,9 +3919,11 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 let field_ids = fields.iter().cloned().collect::<HashSet<_>>();
                 // OCaml matching: Tcoerce_primitive entries generate wrapper functions
                 // directly (not via field lookup), while other coercions use get_field(pos).
+                // From the last field to the first, the order of the warnings
+                // (`List.fold_right`, translmod.ml:314).
                 let mut block_fields = Vec::new();
                 let mut export_ids = Vec::new();
-                for ((pos, field_cc), _name) in positions.iter().zip(runtime_fields.iter()) {
+                for ((pos, field_cc), _name) in positions.iter().zip(runtime_fields.iter()).rev() {
                     match field_cc {
                         ModuleCoercion::Tcoerce_primitive(pc) => {
                             // OCaml: transl_primitive p.pc_loc p.pc_desc p.pc_env p.pc_type
@@ -3932,6 +3971,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                         }
                     }
                 }
+                block_fields.reverse();
+                export_ids.reverse();
                 let tag = if is_top_level {
                     TagInfo::ModuleExport(export_ids)
                 } else {
@@ -4985,7 +5026,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 ValueKind::ValPrim(prim) => {
                     // translcore.ml `transl_primitive` warns about a
                     // polymorphic comparison used as a value.
-                    let warn_loc = Some(expr.exp_loc);
+                    let warn_loc = Some(PrimitiveLoc::Use(expr.exp_loc));
                     if let Some(env) = self.env_for_expr(expr) {
                         self.translate_primitive_raw_in_env(
                             SrcLoc::from(expr.exp_loc),
@@ -6033,7 +6074,11 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 _ => self.transl_external_application(loc, env, prim, declared_type, arg_lams),
             },
             Some(primitive) => {
-                self.report_polymorphic_comparison_warning(loc_idx, &primitive, &arg_lams);
+                self.report_polymorphic_comparison_warning(
+                    PrimitiveLoc::Use(loc_idx),
+                    &primitive,
+                    &arg_lams,
+                );
                 self.mk_builtin(primitive, arg_lams, loc)
             }
         }
@@ -6267,7 +6312,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         ty: TypeExprRef,
         env: &crate::types::env::Env,
         val_type: TypeExprRef,
-        warn_loc: Option<LocIdx>,
+        warn_loc: Option<PrimitiveLoc>,
     ) -> RawLambda {
         let rb = self.b;
         let raw_name = Self::raw_primitive_name(&prim.prim_name);

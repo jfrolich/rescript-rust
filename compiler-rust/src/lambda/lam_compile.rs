@@ -40,6 +40,7 @@ use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_closure::is_closed_with_map;
 use crate::lambda::lam_compat::{ArmConstructor, LetKind, SetFieldDbgInfo};
 use crate::lambda::lam_compile_context::ExternalArityInfo;
+use crate::lambda::lam_compile_main::ExportValues;
 use crate::lambda::lam_constant::{Constant, PointerInfo};
 use crate::lambda::lam_pass_collect::{KnownArities, Query, get_arity};
 use crate::lambda::lam_primitive::{Cst, Mutable, Primitive};
@@ -345,6 +346,9 @@ pub(crate) struct StaticJumpHandler {
     pub(crate) exit_id: Ident,
     pub(crate) exit_code: i32,
     pub(crate) bindings: Vec<Ident>,
+    /// Whether the body of the catch is being compiled. Its handler is
+    /// outside it: an exit there with this label is that of another copy.
+    pub(crate) in_body: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -943,13 +947,25 @@ impl LambdaCompiler {
             &simplified.arena,
             simplified.lam,
         );
-        self.cmj_export_arities = {
+        let exports = ExportValues::of(&simplified.arena, simplified.lam);
+        self.cmj_export_arities = exports.as_ref().map_or_else(Default::default, |exports| {
             let asked = std::cell::RefCell::new(&mut self.asked);
             let resolver = self.module_path_resolver.as_ref();
             crate::lambda::lam_compile_main::cmj_export_arities(
                 &simplified,
+                exports,
                 &mut ModuleArities { resolver, asked: &asked },
             )
+        });
+        self.cmj_export_constants = exports.as_ref().map_or_else(Default::default, |exports| {
+            collect_cmj_export_constants_from_simplified_lambda(&simplified.arena, exports)
+        });
+        self.cmj_export_lambdas = match &exports {
+            Some(exports) if self.cross_module_inline => crate::lambda::CmjExportLambdas::export(
+                collect_cmj_export_lambdas_from_simplified_lambda(&simplified.arena, exports),
+                &self.lam_locs,
+            ),
+            _ => Default::default(),
         };
         let crate::lambda::lam_compile_main::Simplified {
             arena: mut a,
@@ -957,15 +973,6 @@ impl LambdaCompiler {
             meta,
         } = simplified;
         self.ident_tbl = meta.ident_tbl;
-        self.cmj_export_constants = collect_cmj_export_constants_from_simplified_lambda(&a, root);
-        self.cmj_export_lambdas = if self.cross_module_inline {
-            crate::lambda::CmjExportLambdas::export(
-                collect_cmj_export_lambdas_from_simplified_lambda(&a, root),
-                &self.lam_locs,
-            )
-        } else {
-            Default::default()
-        };
         let root = drop_toplevel_pure_sequence_heads(&mut a, root);
         self.compile_simplified::<CHECK>(a, root, possible_required_modules)
     }
@@ -1226,6 +1233,19 @@ impl LambdaCompiler {
         self.diagnostic.get_or_insert((*loc, error));
     }
 
+    /// `with_source_loc appinfo.ap_loc` (lam_compile.ml:495): the position of
+    /// an application, for its call only. What is left of an inlined function
+    /// has none from it. Cost: O(1).
+    fn locate_call(&mut self, a: &LamArena, call: Expr, info: ApplyId) -> Expr {
+        if self.j.expr_loc(call).is_some() {
+            return call;
+        }
+        let loc = self.source_loc(&a.apply_payload(info).info.loc);
+        self.j.with_expr_loc(call, loc)
+    }
+
+    /// An application in an expression. Cost: its parts, and for a function of
+    /// another module that is inlined, one copy of its body.
     fn compile_apply_call(
         &mut self,
         a: &mut LamArena,
@@ -1233,21 +1253,7 @@ impl LambdaCompiler {
         args: LamList,
         info: ApplyId,
     ) -> Compiled {
-        let mut compiled = self.compile_apply_call_inner(a, func, args);
-        if self.j.expr_loc(compiled.expr).is_none() {
-            let loc = self.source_loc(&a.apply_payload(info).info.loc);
-            compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
-        }
-        compiled
-    }
-
-    fn compile_apply_call_inner(
-        &mut self,
-        a: &mut LamArena,
-        func: Lam,
-        args: LamList,
-    ) -> Compiled {
-        if let Some(compiled) = self.compile_external_field_apply(a, func, args) {
+        if let Some(compiled) = self.compile_external_field_apply(a, func, args, info) {
             return compiled;
         }
 
@@ -1260,14 +1266,15 @@ impl LambdaCompiler {
         let (func_expr, compiled_args) = values.split_first().expect("compiled callee");
         let func_expr = *func_expr;
 
+        let call = JE::call(
+            func_expr,
+            compiled_args,
+            call_info,
+            &mut self.j,
+        );
         Compiled {
             prelude,
-            expr: JE::call(
-                func_expr,
-                compiled_args,
-                call_info,
-                &mut self.j,
-            ),
+            expr: self.locate_call(a, call, info),
             finished: OutputFinished::False,
         }
     }
@@ -1359,6 +1366,7 @@ impl LambdaCompiler {
         a: &mut LamArena,
         func: Lam,
         args: LamList,
+        info: ApplyId,
     ) -> Option<Compiled> {
         let (module, field_name) = self.module_field_apply_target(a, func)?;
 
@@ -1404,7 +1412,7 @@ impl LambdaCompiler {
         let expr = JE::call(func, &compiled_args, call_info, &mut self.j);
         Some(Compiled {
             prelude,
-            expr,
+            expr: self.locate_call(a, expr, info),
             finished: OutputFinished::False,
         })
     }
@@ -1575,12 +1583,7 @@ impl LambdaCompiler {
                 finished: OutputFinished::False,
             },
             Node::Apply { func, args, info } => {
-                let mut compiled = self.compile_apply_call(a, func, args, info);
-                if self.j.expr_loc(compiled.expr).is_none() {
-                    let loc = self.source_loc(&a.apply_payload(info).info.loc);
-                    compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
-                }
-                compiled
+                self.compile_apply_call(a, func, args, info)
             }
             Node::Function { body, info } => {
                 let f = a.func_payload(info);
@@ -3009,12 +3012,7 @@ impl LambdaCompiler {
                 recursive.append(&self.j, body)
             }
             Node::Apply { func, args, info } => {
-                let mut compiled = self.compile_apply_call(a, func, args, info);
-                // lam_compile.ml:1606-1609: `with_source_loc ap_loc (E.call ...)`.
-                if self.j.expr_loc(compiled.expr).is_none() {
-                    let loc = self.source_loc(&a.apply_payload(info).info.loc);
-                    compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
-                }
+                let compiled = self.compile_apply_call(a, func, args, info);
                 return_compiled(&mut self.j, compiled)
             }
             Node::If { cond, then_, else_ } => {
@@ -3168,7 +3166,7 @@ impl LambdaCompiler {
             .static_jump_handlers
             .iter()
             .rev()
-            .find(|handler| handler.label == label)?
+            .find(|handler| handler.in_body && handler.label == label)?
             .clone();
         if handler.bindings.len() != a.list_len(args) {
             return None;
@@ -3317,6 +3315,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_tail_loop_return_output(a, body, tail_loop);
+                this.leave_staticcatch_bodies(1);
                 let cont = BranchCont::TailLoopReturn(tail_loop);
                 let handler_block = this.compile_switch_branch(a, cont, handler);
                 (body_output, handler_block)
@@ -3346,6 +3345,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_return_output(a, body);
+                this.leave_staticcatch_bodies(1);
                 let handler_block = this.compile_switch_branch(a, BranchCont::Return, handler);
                 (body_output, handler_block)
             });
@@ -3376,6 +3376,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_effect_block_output(a, body);
+                this.leave_staticcatch_bodies(1);
                 let handler_block = this.compile_switch_branch(a, BranchCont::Effect, handler);
                 (body_output, handler_block)
             });
@@ -3407,6 +3408,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_assign_to_target_output(a, result, body);
+                this.leave_staticcatch_bodies(1);
                 let handler_block =
                     this.compile_switch_branch(a, BranchCont::Assign(result), handler);
                 (body_output, handler_block)
@@ -4425,7 +4427,6 @@ impl LambdaCompiler {
 
         let mut block = cond_compiled.prelude;
         block.extend(self.compile_test_assignment_block(
-            result,
             cond_compiled.expr,
             then_block,
             else_block,
@@ -4433,25 +4434,16 @@ impl LambdaCompiler {
         block
     }
 
+    /// `S.if_ cond then_ ~else_` (js_stmt_make.ml:245) of two branches that
+    /// assign one variable: a constant condition is one of the branches as it
+    /// is, with the location its statement carries. Cost: that of `JS::if_`.
     pub(crate) fn compile_test_assignment_block(
         &mut self,
-        result: &Ident,
         cond: Expr,
         then_block: Block,
         else_block: Block,
     ) -> Block {
-        let (cond, then_block, else_block) =
-            normalize_if_assignment_merge_order(&self.j, cond, then_block, else_block);
-        match (
-            self.single_result_assignment(result, &then_block),
-            self.single_result_assignment(result, &else_block),
-        ) {
-            (Some(then_expr), Some(else_expr)) => {
-                let value = JE::cond(cond, then_expr, else_expr, &mut self.j);
-                vec![self.result_assignment(result, value)]
-            }
-            _ => vec![JS::if_(cond, &then_block, &else_block, &mut self.j)],
-        }
+        vec![JS::if_(cond, &then_block, &else_block, &mut self.j)]
     }
 
     /// `S.if_ ~declaration:(kind, id)` (js_stmt_make.ml:245-333) of two
@@ -5290,6 +5282,7 @@ impl LambdaCompiler {
             exit_id: *exit_id,
             exit_code,
             bindings: bindings.to_vec(),
+            in_body: true,
         });
         let result = f(self);
         self.static_jump_handlers.pop();
@@ -5427,16 +5420,32 @@ impl LambdaCompiler {
                 ));
             }
         }
-        for (i, handler) in handlers.iter().enumerate() {
+        // The innermost last, where an exit looks first: copies of one catch
+        // have the same label, and OCaml takes the outermost
+        // (lam_compile_context.ml:116-121).
+        for (i, handler) in handlers.iter().enumerate().rev() {
             let exit_code = first_code + i32::try_from(i).expect("exit handler index fits in i32");
             self.static_jump_handlers.push(StaticJumpHandler {
                 label: handler.label,
                 exit_id,
                 exit_code,
                 bindings: handler.bindings.clone(),
+                in_body: true,
             });
         }
         (exit_id, first_code, block)
+    }
+
+    /// The bodies of the last `count` catches entered are compiled, their
+    /// handlers are next. The entries stay, because OCaml counts them for the
+    /// numbers of the catches in the handlers; it also resolves exits to them
+    /// (lam_compile.ml:1063-1101), which with two copies of a catch is the
+    /// wrong copy. O(`count`).
+    fn leave_staticcatch_bodies(&mut self, count: usize) {
+        let first = self.static_jump_handlers.len() - count;
+        for handler in &mut self.static_jump_handlers[first..] {
+            handler.in_body = false;
+        }
     }
 
     fn pop_multi_staticcatch_handlers(&mut self, count: usize) {
@@ -5457,6 +5466,7 @@ impl LambdaCompiler {
         first_code: i32,
         mut cont: BranchCont<'_>,
     ) -> Vec<(i32, BlockOutput, bool, Lam)> {
+        self.leave_staticcatch_bodies(handlers.len());
         let cases = handlers
             .iter()
             .enumerate()
@@ -6103,30 +6113,13 @@ pub(crate) fn collect_possible_required_modules_for_lambda(lam: &Lambda) -> AHas
     seen
 }
 
-/// The value an export argument denotes: the bound value of a top-level
-/// variable, else the argument itself.
-fn export_binding_value(a: &LamArena, bindings: &[(Ident, Lam)], arg: Lam) -> Lam {
-    match a.as_var(arg) {
-        Some(id) => bindings
-            .iter()
-            .rev()
-            .find_map(|(binding, value)| binding.same(&id).then_some(*value))
-            .unwrap_or(arg),
-        None => arg,
-    }
-}
-
+/// One step per export.
 fn collect_cmj_export_constants_from_simplified_lambda(
     a: &LamArena,
-    lam: Lam,
+    exports: &ExportValues<'_>,
 ) -> AHashMap<String, CmjExportConstant> {
-    let mut bindings = Vec::new();
-    let Some((exports, args)) = collect_toplevel_export_bindings(a, lam, &mut bindings) else {
-        return AHashMap::new();
-    };
     let mut constants = AHashMap::new();
-    for (export, arg) in exports.iter().zip(args) {
-        let value = export_binding_value(a, &bindings, *arg);
+    for (export, &value) in exports.ids.iter().zip(&exports.values) {
         if let Some(constant) = cmj_export_constant_from_lambda(a, value) {
             constants.insert(export.name().to_string(), constant);
         }
@@ -6142,15 +6135,10 @@ fn collect_cmj_export_constants_from_simplified_lambda(
 /// stores recursive Lambda, so the selected values are exported as trees.
 fn collect_cmj_export_lambdas_from_simplified_lambda(
     a: &LamArena,
-    lam: Lam,
+    exports: &ExportValues<'_>,
 ) -> AHashMap<String, Lambda> {
-    let mut bindings = Vec::new();
-    let Some((exports, args)) = collect_toplevel_export_bindings(a, lam, &mut bindings) else {
-        return AHashMap::new();
-    };
     let mut lambdas = AHashMap::new();
-    for (export, arg) in exports.iter().zip(args) {
-        let value = export_binding_value(a, &bindings, *arg);
+    for (export, &value) in exports.ids.iter().zip(&exports.values) {
         if cmj_export_constant_from_lambda(a, value).is_some()
             || !lam_analysis::safe_to_inline(a, value)
         {
@@ -6180,28 +6168,6 @@ fn collect_cmj_export_lambdas_from_simplified_lambda(
         }
     }
     lambdas
-}
-
-fn collect_toplevel_export_bindings<'a>(
-    a: &'a LamArena,
-    lam: Lam,
-    bindings: &mut Vec<(Ident, Lam)>,
-) -> Option<(&'a [Ident], &'a [Lam])> {
-    match a.view(lam) {
-        View::Let(_, id, value, body) => {
-            bindings.push((id, value));
-            collect_toplevel_export_bindings(a, body, bindings)
-        }
-        View::LetRec(ids, values, body) => {
-            bindings.extend(ids.iter().copied().zip(values.iter().copied()));
-            collect_toplevel_export_bindings(a, body, bindings)
-        }
-        View::Sequence(_, right) => collect_toplevel_export_bindings(a, right, bindings),
-        View::Prim(Primitive::Pmakeblock(TagInfo::ModuleExport(exports), _), args, _) => {
-            Some((&exports[..], args))
-        }
-        _ => None,
-    }
 }
 
 fn cmj_export_constant_from_lambda(a: &LamArena, lam: Lam) -> Option<CmjExportConstant> {

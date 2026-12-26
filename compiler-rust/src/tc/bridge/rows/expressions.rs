@@ -6,6 +6,7 @@ use super::super::super::graph::NONE;
 use super::super::super::pattern::literal;
 use super::super::super::scope::Resolved;
 use super::super::super::walk::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
+use super::super::forms::{self, Form, asked};
 use super::builder::{Builder, noloc};
 use crate::parse_arena::{ExprIdx, LocIdx};
 use crate::parser::ast::{self, ExpressionDesc as Parsed, FunParam, PexpFun, RecFlag};
@@ -78,21 +79,22 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     /// The children of `node`, in the order [`Builder::close`] takes them. O(children).
     fn open(&mut self, node: ExprIdx) {
         let parsed = self.parsed;
-        match &parsed.get_expanded_expr(node).pexp_desc {
-            Parsed::Pexp_ident(_) | Parsed::Pexp_constant(_) => {}
-            Parsed::Pexp_braces(braces) => self.child(braces.expr),
-            Parsed::Pexp_constraint(parts) => self.child(parts.0),
-            Parsed::Pexp_let((_, bindings, below)) => {
-                let bindings = parsed.vb_list(*bindings);
+        let expression = parsed.get_expanded_expr(node);
+        match asked(forms::expression(parsed, &expression.pexp_desc)) {
+            Form::Ident(_) | Form::Constant(_) => {}
+            Form::Braces(braces) => self.child(braces.expr),
+            Form::Constraint(inner) => self.child(inner),
+            Form::Let(_, bindings, below) => {
+                let bindings = parsed.vb_list(bindings);
                 self.children(bindings.iter().map(|binding| binding.pvb_expr));
-                self.child(*below);
+                self.child(below);
             }
-            Parsed::Pexp_fun(fun) => {
+            Form::Function(fun) => {
                 let params = parsed.nary_fun_params(fun);
                 self.children(params.iter().filter_map(|param| param.p_default));
                 self.child(parsed.nary_fun_body(fun));
             }
-            Parsed::Pexp_apply(apply) => {
+            Form::Apply(apply) => {
                 self.child(apply.funct);
                 let args = parsed.apply_args(apply.args);
                 match self.call(node) {
@@ -108,39 +110,37 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     }
                 }
             }
-            Parsed::Pexp_ifthenelse(parts) => {
-                self.children([parts.0, parts.1]);
-                self.children(parts.2);
+            Form::If(condition, yes, no) => {
+                self.children([condition, yes]);
+                self.children(no);
             }
-            Parsed::Pexp_ternary(parts) => self.children([parts.0, parts.1, parts.2]),
-            Parsed::Pexp_match((matched, cases)) => {
-                self.child(*matched);
-                if let Some((yes, no)) = boolean_match_arms(parsed, *cases) {
+            Form::Match(matched, cases) => {
+                self.child(matched);
+                if let Some((yes, no)) = boolean_match_arms(parsed, cases) {
                     return self.children([yes, no]);
                 }
-                for case in parsed.case_list(*cases) {
+                for case in parsed.case_list(cases) {
                     self.children(case.pc_guard);
                     self.child(case.pc_rhs);
                 }
             }
-            Parsed::Pexp_construct(_, parts) => {
+            Form::Construct(_, parts) => {
                 let (parts, _) = self.arguments(node, parsed.expr_list(parts.txt));
                 self.children(parts.iter().copied());
             }
-            Parsed::Pexp_record((fields, spread)) => {
-                self.children(*spread);
-                let fields = parsed.expr_field_list(*fields);
+            Form::Record(fields, spread) => {
+                self.children(spread);
+                let fields = parsed.expr_field_list(fields);
                 for at in 0..fields.len() {
                     let (_, place) = self.written(node, at);
                     self.child(fields[place].expr);
                 }
             }
-            Parsed::Pexp_field(record, _) => self.child(*record),
-            Parsed::Pexp_setfield(set) => self.children([set.0, set.2]),
-            Parsed::Pexp_tuple(parts) | Parsed::Pexp_array(parts) => {
-                self.children(parsed.expr_list(*parts).iter().copied());
+            Form::Field(record, _) => self.child(record),
+            Form::SetField(record, _, value) => self.children([record, value]),
+            Form::Tuple(parts) | Form::Array(parts) => {
+                self.children(parsed.expr_list(parts).iter().copied());
             }
-            other => unreachable!("the walk declines {other:?}"),
         }
     }
 
@@ -152,10 +152,10 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         let row = self.held.w.rows.expr(node);
         let ty = self.types.convert(row.ty);
         let mut attributes = expression.pexp_attributes.clone();
-        let desc = match &expression.pexp_desc {
+        let desc = match asked(forms::expression(parsed, &expression.pexp_desc)) {
             // Both are the expression in them (compiler/ml/typecore.ml:2627, 3561). The
             // annotation goes to `exp_extra`, which the lowering does not read.
-            Parsed::Pexp_braces(_) => {
+            Form::Braces(_) => {
                 if !attributes.is_empty() {
                     let inner = self.typed.expr(made[0]).clone();
                     attributes.extend(self.typed.exp_attributes(&inner).iter().cloned());
@@ -164,22 +164,22 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 }
                 return made[0];
             }
-            Parsed::Pexp_constraint(_) => {
+            Form::Constraint(_) => {
                 self.typed.expr_mut(made[0]).exp_type = ty;
                 return made[0];
             }
-            Parsed::Pexp_ident(lid) => {
+            Form::Ident(lid) => {
                 let (path, value) = self.value(Resolved(row.resolved), lid.txt);
-                ExpressionDesc::Texp_ident(path, *lid, value)
+                ExpressionDesc::Texp_ident(path, lid, value)
             }
-            Parsed::Pexp_constant(constant) => {
-                let Ok((_, constant)) = literal(parsed, *constant) else {
+            Form::Constant(constant) => {
+                let Ok((_, constant)) = literal(parsed, constant) else {
                     unreachable!("the walk refused the literal");
                 };
                 ExpressionDesc::Texp_constant(self.constant(constant))
             }
-            Parsed::Pexp_let((recursive, bindings, _)) => {
-                if let Some(binding) = single_record_binding(parsed, *recursive, *bindings) {
+            Form::Let(recursive, bindings, _) => {
+                if let Some(binding) = single_record_binding(parsed, recursive, bindings) {
                     // compiler/frontend/bs_builtin_ppx.ml:373-400.
                     attributes.extend(binding.pvb_attributes.iter().cloned());
                     let root = self.root(binding.pvb_pat);
@@ -192,13 +192,13 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     let partial = partial(row.resolved & PARTIAL != 0);
                     ExpressionDesc::Texp_match(made[0], cases, TCaseList::EMPTY, partial)
                 } else {
-                    let written = parsed.vb_list(*bindings);
+                    let written = parsed.vb_list(bindings);
                     let bindings = self.bindings(written, &made[..written.len()]);
-                    ExpressionDesc::Texp_let(*recursive, bindings, made[written.len()])
+                    ExpressionDesc::Texp_let(recursive, bindings, made[written.len()])
                 }
             }
-            Parsed::Pexp_fun(fun) => self.function(expression.pexp_loc, fun, row.resolved, made),
-            Parsed::Pexp_apply(apply) => ExpressionDesc::Texp_apply {
+            Form::Function(fun) => self.function(expression.pexp_loc, fun, row.resolved, made),
+            Form::Apply(apply) => ExpressionDesc::Texp_apply {
                 funct: made[0],
                 args: match self.call(node) {
                     Some(call) => self.moved_arguments(call, &made[1..]),
@@ -214,14 +214,12 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 partial: apply.partial,
                 transformed_jsx: apply.transformed_jsx,
             },
-            Parsed::Pexp_ifthenelse(_) | Parsed::Pexp_ternary(_) => {
-                ExpressionDesc::Texp_ifthenelse(made[0], made[1], made.get(2).copied())
-            }
-            Parsed::Pexp_match((_, cases)) if boolean_match_arms(parsed, *cases).is_some() => {
+            Form::If(..) => ExpressionDesc::Texp_ifthenelse(made[0], made[1], made.get(2).copied()),
+            Form::Match(_, cases) if boolean_match_arms(parsed, cases).is_some() => {
                 ExpressionDesc::Texp_ifthenelse(made[0], made[1], Some(made[2]))
             }
-            Parsed::Pexp_match((_, cases)) => {
-                let written = parsed.case_list(*cases);
+            Form::Match(_, cases) => {
+                let written = parsed.case_list(cases);
                 let mut cases = Vec::with_capacity(written.len());
                 let mut rest = made[1..].iter().copied();
                 for case in written {
@@ -236,7 +234,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 let partial = partial(row.resolved & PARTIAL != 0);
                 ExpressionDesc::Texp_match(made[0], cases, TCaseList::EMPTY, partial)
             }
-            Parsed::Pexp_construct(lid, parts) => {
+            Form::Construct(lid, parts) => {
                 let (_, tuple) = self.arguments(node, parsed.expr_list(parts.txt));
                 let args = if tuple {
                     let types = made.iter().map(|&part| self.typed.expr(part).exp_type);
@@ -248,27 +246,26 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 } else {
                     self.typed.push_expr_list(made)
                 };
-                ExpressionDesc::Texp_construct(*lid, self.constructor(row.resolved), args)
+                ExpressionDesc::Texp_construct(lid, self.constructor(row.resolved), args)
             }
-            Parsed::Pexp_record((fields, spread)) => {
+            Form::Record(fields, spread) => {
                 if let Some(spread) = spread {
                     // OCaml's own shadowing (compiler/ml/typecore.ml:3107-3180): the
                     // attributes are those of what is spread.
-                    let spread = parsed.get_expanded_expr(*spread);
+                    let spread = parsed.get_expanded_expr(spread);
                     attributes = spread.pexp_attributes.clone();
                 }
-                self.record(node, row.resolved, *fields, spread.is_some(), made)
+                self.record(node, row.resolved, fields, spread.is_some(), made)
             }
-            Parsed::Pexp_field(_, lid) => {
-                ExpressionDesc::Texp_field(made[0], *lid, self.label(row.resolved))
+            Form::Field(_, lid) => {
+                ExpressionDesc::Texp_field(made[0], lid, self.label(row.resolved))
             }
-            Parsed::Pexp_setfield(set) => {
+            Form::SetField(_, lid, _) => {
                 let label = self.label(row.resolved);
-                ExpressionDesc::Texp_setfield(made[0], set.1, label, made[1])
+                ExpressionDesc::Texp_setfield(made[0], lid, label, made[1])
             }
-            Parsed::Pexp_tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
-            Parsed::Pexp_array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
-            other => unreachable!("the walk declines {other:?}"),
+            Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
+            Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
         };
         let typed = Expression::new(desc, expression.pexp_loc, ty, self.env);
         let typed = self.typed.with_exp_attributes(typed, attributes);

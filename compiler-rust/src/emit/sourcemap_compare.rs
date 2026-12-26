@@ -430,6 +430,13 @@ fn the_comparison_sees_every_kind_of_difference() {
         (0, 1),
         "no parenthesis at all"
     );
+    // Two before one token, and no parenthesis between them.
+    let spaced = shift("  x << y;\n", "AAAA,EAAC");
+    assert_eq!(
+        counts(&spaced, "  x << y;\n", "AAAA"),
+        (0, 1),
+        "two that no parenthesis keeps apart are not joined"
+    );
     // `(b) => b` for `b => b`: ours has a parenthesis more, and none is joined.
     let arrow = shift("b => b;\n", "AAAA,KAAC");
     assert_eq!(
