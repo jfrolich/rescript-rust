@@ -318,7 +318,8 @@ impl ForeignTypes {
     }
 
     /// Forget the unit: the entries it wrote, by its own list, and the list.
-    /// O(types entered + exceptions named + values used + what `instances` has), 1 step each, and the paths read; no pool is freed. `bases`, `slots` and
+    /// O(types entered + exceptions named + values used + what `instances` has and
+    /// paths read), 1 step each; no pool is freed. `bases`, `slots` and
     /// `predefined` are the worker's, `forward` is dated by `generation`,
     /// which only grows. The pattern names every field.
     pub fn reset(&mut self) {
@@ -356,6 +357,8 @@ impl ForeignTypes {
             }
         }
         for at in paths.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
             path_types[at as usize] = NONE;
         }
         for at in stand_ins.drain(..) {
@@ -378,6 +381,7 @@ impl ForeignTypes {
     pub fn live(&self) -> usize {
         let named = |slots: &[u32]| slots.iter().filter(|&&slot| slot != NONE).count();
         named(&self.slots)
+            + named(&self.path_types)
             + named(&self.value_slots)
             + self.instances.live()
             + self.exception_rows.len()
@@ -1078,7 +1082,8 @@ impl ForeignTypes {
     ///
     /// Cost: 1 step for a path this unit has read when `origin` has no instance:
     /// what it names is then decided by the row alone (R5b-1, CHECKER_REWRITE.md
-    /// 10.22). Else [`ForeignTypes::walk_named`].
+    /// 10.22). Else [`ForeignTypes::walk_named`]. The first time a worker asks for a
+    /// unit, an entry for each of its `paths` rows is filled with `NONE`.
     fn named_in(
         &mut self,
         c: &mut Checker,
@@ -1360,16 +1365,18 @@ fn shared_node(segment: &Segment, parent: Option<u32>, ty: Ty) -> Ty {
 mod bases {
     use super::NONE;
 
-    /// By unit of the worker: the first of its entries in `ForeignTypes::slots`, or
-    /// `NONE` while no unit this worker checked entered a type of it, by whatever
-    /// spelling. The field is this module's, so that nobody counts from an
-    /// absent base: `NONE + 11` is entry 10, the one of another declaration.
+    /// By unit of the worker: the first of its entries in `ForeignTypes::slots`, one a
+    /// declaration, or in `ForeignTypes::path_types`, one a `paths` row. `NONE` while
+    /// no unit this worker checked needed one, by whatever spelling. The field
+    /// is this module's, so that nobody counts from an absent base: `NONE + 11` is
+    /// entry 10, the one of another declaration.
     #[derive(Default)]
     pub(super) struct Bases(Vec<u32>);
 
     impl Bases {
-        /// The entry of a declaration, or `None` while its unit has none. O(1):
-        /// one load and its bounds test.
+        /// The entry of a declaration or a path, or `None` while its unit has none.
+        /// O(1): one load and its bounds test. A row past the unit's last would be
+        /// an entry of another unit: the callers read theirs from its segment.
         #[inline]
         pub(super) fn entry(&self, unit: u32, declaration: u32) -> Option<u32> {
             let base = self.0.get(unit as usize).copied().unwrap_or(NONE);
