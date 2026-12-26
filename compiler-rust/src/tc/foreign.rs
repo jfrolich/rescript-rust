@@ -1413,7 +1413,8 @@ fn static_variant(c: &mut Checker, body: Ty) -> Option<Ty> {
 /// on the name:
 ///
 /// - the variant is a parameter (`type c<'a> = 'a constraint 'a = [#b]`): every argument
-///   takes the name;
+///   takes the name. Such a declaration declines earlier today, as a variant below a
+///   constraint (`Decls::class_of`);
 /// - the variant drops a parameter (`type tag<'a> = [#T(int)]`), or one is no variable, of
 ///   which it can drop a part: the arguments of a name are children of the variant
 ///   (`iter_row`, compiler/ml/btype.ml:229-241), so an expansion keeps a weak variable.

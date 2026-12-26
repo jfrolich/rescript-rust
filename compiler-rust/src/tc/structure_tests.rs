@@ -1137,24 +1137,17 @@ fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
         ));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    // A variant below a constraint declines in the unit itself, so its name is not asked
+    // for there. (R6b)
     for program in [
         "module D = {type c<'a> = 'a constraint 'a = [#b]}\nlet a: D.c<[#b]> = #b",
         "module D = {type c<'a> = 'a constraint 'a = [#b]\nlet a: c<[#b]> = #b}",
+        "module D = {type l<'a> = array<'a> constraint 'a = [#b]}\nlet a: D.l<[#b]> = [#b]",
+        "type c<'a> = 'a constraint 'a = [#b]\nlet a: c<[#b]> = #b",
     ] {
         assert!(today(&library, program), "{program}");
-        let declined = Err(Stop::Declined(Declined::NamedVariant));
+        let declined = Err(Stop::Declined(Declined::PolyVariantType));
         assert_eq!(new(&mut side, program), declined, "{program}");
-    }
-    // The unit's own type names nothing, and one of a module that is no parameter is taken.
-    for program in [
-        "type c<'a> = 'a constraint 'a = [#b]\nlet a: c<[#b]> = #b",
-        "module D = {type l<'a> = array<'a> constraint 'a = [#b]}\nlet a: D.l<[#b]> = [#b]",
-    ] {
-        assert_eq!(
-            difference(&library, &mut side, program, &mut LetThrough::default()),
-            None
-        );
-        assert_eq!(new(&mut side, program), Ok(()), "{program}");
     }
 }
 
@@ -1181,9 +1174,15 @@ fn a_variant_that_drops_a_parameter_keeps_its_argument() {
         let program = format!("{DROPS}\nlet v = {name}()");
         assert_eq!(new(&mut side, &program), own, "{program}");
     }
-    let program = format!("module M = {{{DROPS}}}\nlet v = M.tag()");
     let declined = Err(Stop::Declined(Declined::NamedVariant));
-    assert_eq!(new(&mut side, &program), declined);
+    for program in [
+        "module M = {type t<'a> = [#T(int)]}",
+        "module M = {type t<'a, 'b> = [#T('b)]}",
+        "module M = {type t<'a> = [#T('b)] constraint 'a = ('b, 'c)}",
+        "module M = {type t<'a> = [#T(int)] constraint 'a = array<'b>}",
+    ] {
+        assert_eq!(new(&mut side, program), declined, "{program}");
+    }
     // Nothing is dropped: no reason to decline.
     let program = "module M = {type t = [#a | #b]\ntype u<'a> = [#T('a)]}\nlet a: M.t = #a\nlet b: M.u<int> = #T(1)";
     assert_eq!(new(&mut side, program), Ok(()));
