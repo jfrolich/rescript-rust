@@ -15,7 +15,7 @@
 use std::cmp::Ordering;
 
 use super::decl::predefined_index;
-use super::expand::{DATATYPE, ExpandMode};
+use super::expand::{DATATYPE, ExpandMode, link_node};
 use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, Ty, VAR};
 use super::rows::{RES_ABSENT, RES_PRESENT, cell_mutable, cell_repr, each_field_types, either_flags, field_repr};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind, VariantRow};
@@ -115,6 +115,25 @@ impl Checker {
         let result = self.moregen(inst_nongen, pattern, subject);
         self.g.level = level;
         result
+    }
+
+    /// A copy of `root` ([`Checker::duplicate_type`]) with the variable `variables[i]`
+    /// for every use of the type `first + i`, which has no parameters: the end of
+    /// `type_newtype` (compiler/ml/typecore.ml:3865-3878). A variable of `root` is
+    /// shared, so that one that was given the type refuses it when it is lowered.
+    ///
+    /// Cost: the copy, and one load a node it made. (R6c)
+    pub fn without_types(&mut self, root: Ty, first: u32, variables: &[u32]) -> Ty {
+        let made = self.g.nodes.len();
+        let copied = self.duplicate_type(root);
+        for node in &mut self.g.nodes[made..] {
+            if node.tag() == CONSTR
+                && let Some(&variable) = variables.get(node.a.wrapping_sub(first) as usize)
+            {
+                *node = link_node(*node, Ty(variable));
+            }
+        }
+        copied
     }
 
     /// `duplicate_type ty` (compiler/ml/ctype.ml:496, `Subst.type_expr

@@ -1306,7 +1306,6 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = _ => assert(c)", Declined::Try),
         ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
         ("let a = (1 :> float)", Declined::Coercion),
-        ("let a = (type t, x) => x", Declined::Newtype),
         ("let a = x => {module N = M(M)\nx}", Declined::Module),
         ("module N = M(M)", Declined::Module),
         ("let a = %ext", Declined::ExtensionItem),
@@ -1315,7 +1314,6 @@ fn a_construct_that_is_not_built_declines() {
             Declined::WarningAttribute,
         ),
         ("@warning(\"-3\") let a = 1", Declined::WarningAttribute),
-        ("let a: type t. t => t = x => x", Declined::Newtype),
         ("let a = x => {x; x}", Declined::Expression),
         ("let a = x => if x { (1 :> float) } else { 2. }", Declined::Coercion),
     ] {

@@ -12,7 +12,7 @@ use super::super::scope::{Binder, BinderKind, Key, Namespace, RECURSIVE, Resolve
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{
-    ErrorKind, Flow, FrameKind, JSX_COMPONENT, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker,
+    ErrorKind, Flow, FrameKind, JSX_COMPONENT, NEWTYPES_ENTERED, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker,
     rules,
 };
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx, PatIdx};
@@ -375,8 +375,9 @@ impl<'a> Walker<'a> {
         if fun.is_async {
             return Err(Stop::Declined(Declined::Async));
         }
-        if !arena.nary_fun_newtypes(fun).is_empty() {
-            return Err(Stop::Declined(Declined::Newtype));
+        let newtypes = arena.nary_fun_newtypes(fun);
+        if walk.flags & NEWTYPES_ENTERED == 0 && !newtypes.is_empty() {
+            return self.enter_function_newtypes(node, newtypes, walk);
         }
         // Owned, and so allocated, for a function the parser did not group: the
         // `_` of a call, or a tree read back from a ppx.

@@ -44,6 +44,7 @@ mod cases;
 mod coerce;
 mod construct;
 mod expr;
+mod newtype;
 mod object;
 mod operators;
 mod record;
@@ -70,6 +71,9 @@ pub const FUNCTION_MATCH: u32 = 8;
 pub const STATEMENT: u32 = 16;
 /// [`Walk::flags`]: the component of a JSX element (`context = JsxComponent`).
 pub const JSX_COMPONENT: u32 = 32;
+/// [`Walk::flags`]: a function whose locally abstract types are in scope already
+/// ([`FrameKind::Newtype`]). (R6c)
+pub const NEWTYPES_ENTERED: u32 = 64;
 
 /// What a node is walked with: 12 bytes, by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +163,8 @@ pub enum FrameKind {
     LetModule,
     /// A local `open`.
     Open,
+    /// The scope of the locally abstract types of a function or of a `let`. (R6c)
+    Newtype,
 }
 
 /// A construct whose children are being typed: 28 bytes.
@@ -609,7 +615,8 @@ impl<'a> Walker<'a> {
                 | FrameKind::Structure
                 | FrameKind::Bindings
                 | FrameKind::LetModule
-                | FrameKind::Open => {}
+                | FrameKind::Open
+                | FrameKind::Newtype => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -801,7 +808,9 @@ impl<'a> Walker<'a> {
                 };
                 return self.enter_coercion(node, source, target, walk);
             }
-            ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
+            ExpressionDesc::Pexp_newtype(parts) => {
+                return Ok(self.enter_newtype(node, parts, walk));
+            }
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
             ExpressionDesc::Pexp_letmodule(parts) => {
                 return self.enter_let_module(node, parts, walk);
@@ -842,6 +851,7 @@ impl<'a> Walker<'a> {
             FrameKind::Bindings => self.resume_bindings(frame, child),
             FrameKind::LetModule => self.resume_let_module(frame, child),
             FrameKind::Open => Ok(self.resume_open(child)),
+            FrameKind::Newtype => self.resume_newtype(child),
         }
     }
 

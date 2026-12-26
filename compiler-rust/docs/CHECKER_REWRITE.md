@@ -16944,8 +16944,11 @@ and a cheap `instance_level`.
 
 352. **`type_newtype`** (3838-3884). Enter: a variable `ty` at the outer level, one level, an abstract type with `NEWTYPE` and level `(level, level)`, a binder and a new environment number.
     Leave: the type of the body is copied (`Subst.type_expr`), the constructor of this type index in the copy is linked to `ty`, the level is left. The names of one list nest, the first outermost.
-    - The copy and `replace` are one walk: `Checker::without_type(root, index, ty)`, a copy session whose arm for that index answers `ty`. O(type of the body).
-    - Slots of the frame `Newtype`, one a name: the type index and `ty`. Nothing on the native stack for `(type a b c ..)`.
+    - `Checker::without_types(root, first, variables)`: `Checker::duplicate_type`, then one pass over the nodes it made. One copy for all names of a list, whose type indices follow each other: O(type of the body + names), where
+      OCaml copies once a name. An inner copy leaves nothing else for the next: only the levels of the inner variables differ, and unifying the whole with what is expected lowers them.
+    - Slots of the frame `Newtype`: the first type index, then one variable a name. Nothing on the native stack for `(type a b c ..)`.
+    - Warning 34 for a name not used, at the function or the binding (`Env.enter_type`, env.ml:1958). Uses are counted by name and place (1562-1576): `(type a a, x: a)` has no warning.
+    - Still `Declined::Newtype`: a `let` whose type has a variable of the same name as one of its names (`Variable_in_scope`), an error today's checker reports.
     - `let f: type a. t` (`value_constraint`) is the same frame inside a polymorphic binding: the annotation gives the scheme as written (R5b, decision 82), the body is checked with the names as newtypes.
 353. **`Unknown` and newtypes in declarations.** `find_newtype_level` and `is_newtype` read the row, as built. An existential, a reified type and a newtype are one kind of row; `instantiable` (8.9) needs no other test.
 

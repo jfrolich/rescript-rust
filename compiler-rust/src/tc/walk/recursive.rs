@@ -9,6 +9,7 @@ use super::super::pattern::{PatKind, REST, constructor};
 use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind, WarningKind};
 use super::super::unit::{Item, Items};
 use super::super::{Declined, Stop};
+use super::bind::constrained;
 use super::typetexp::arrow_params;
 use super::{COPIED, ErrorKind, UNUSED, Walker, rules};
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, ModExprIdx, ParseArena, PatIdx};
@@ -196,7 +197,8 @@ impl<'a> Walker<'a> {
                 ty = self.instance_poly(false, poly);
             }
             let approximate = self.approximate(binding.pvb_expr)?;
-            self.unify_pat(binding.pvb_pat, ty, approximate)?;
+            let (pattern, _) = constrained(self.annot.arena, binding);
+            self.unify_pat(pattern, ty, approximate)?;
             self.w.values.truncate(mark);
         }
         Ok(())
@@ -576,7 +578,7 @@ impl<'a> Walker<'a> {
         bindings: &[ValueBinding],
     ) -> Result<(), Stop> {
         for binding in bindings {
-            let pat = self.w.rows.pats[binding.pvb_pat.0 as usize].pat;
+            let pat = self.binding_pattern(binding);
             let row = self.w.pats.rows[pat as usize];
             let fine = match row.kind {
                 PatKind::Var => true,
@@ -589,6 +591,12 @@ impl<'a> Walker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The typed pattern of a binding. O(1).
+    fn binding_pattern(&self, binding: &ValueBinding) -> u32 {
+        let (pattern, _) = constrained(self.annot.arena, binding);
+        self.w.rows.pats[pattern.0 as usize].pat
     }
 
     // ----- Rec_check -----
@@ -609,13 +617,14 @@ impl<'a> Walker<'a> {
             if !marked {
                 marked = true;
                 for binding in bindings {
-                    let pat = self.w.rows.pats[binding.pvb_pat.0 as usize].pat;
+                    let pat = self.binding_pattern(binding);
                     self.bind_access(pat, UNGUARDED);
                 }
             }
             let access = self.uses_in(binding.pvb_expr)?;
             if access >= UNGUARDED || access != NOT_USED && self.is_dynamic(binding.pvb_expr) {
-                let loc = self.typed_location(binding.pvb_expr);
+                let (_, body) = constrained(self.annot.arena, binding);
+                let loc = self.typed_location(body);
                 return Err(self.refuse(ErrorKind::RecursiveValue, loc, NONE));
             }
         }
@@ -946,7 +955,7 @@ impl<'a> Walker<'a> {
                 let mut all = NOT_USED;
                 for (at, binding) in bindings.iter().enumerate() {
                     let mut access = self.w.recursion.found[first + at];
-                    let pat = self.w.rows.pats[binding.pvb_pat.0 as usize].pat;
+                    let pat = self.binding_pattern(binding);
                     if *recursive == RecFlag::Nonrecursive {
                         if !self.matches_all(pat) {
                             access = Context::INSPECT.apply(access);
@@ -957,7 +966,7 @@ impl<'a> Walker<'a> {
                 }
                 if *recursive == RecFlag::Recursive {
                     for binding in bindings {
-                        let pat = self.w.rows.pats[binding.pvb_pat.0 as usize].pat;
+                        let pat = self.binding_pattern(binding);
                         self.bind_access(pat, all);
                     }
                 }

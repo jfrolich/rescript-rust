@@ -884,7 +884,7 @@ fn given_back((before, call): (&str, &str)) -> [(String, Option<String>); 2] {
 
 /// OCaml's verdict, error and place, and today's types, with and without a
 /// variable for each type nothing is known of.
-fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
+pub(super) fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
     let mut worker = NewSide::new();
     for &(text, error) in programs {
         let today = old_values(text);

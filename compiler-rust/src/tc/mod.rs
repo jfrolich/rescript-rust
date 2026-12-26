@@ -36,7 +36,7 @@ pub enum Declined {
     Try,
     /// `(e :> t)`. (R6b)
     Coercion,
-    /// `(type t) => ..`. (R6c)
+    /// `let f: type a. 'a => a`: one name for a type and a variable. (R6c)
     Newtype,
     /// `module(M)`, built or matched. (R6d)
     Pack,

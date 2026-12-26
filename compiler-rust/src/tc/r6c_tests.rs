@@ -1,11 +1,15 @@
 //! Tests of R6c (CHECKER_REWRITE 10.29). Slice 1: constructors that state their
-//! result, declared and built. Under `both` the driver compares the verdicts of the
+//! result, declared and built. Slice 2: locally abstract types. Under `both` the driver compares the verdicts of the
 //! two checkers and what they publish, whole; the answers written here are OCaml's.
 
 use super::decl::DeclErrorKind;
-use super::decl_oracle::{NewSide, Rng};
+use super::decl_oracle::{NewSide, Rng, Verdict};
+use super::r6b_tests::as_ocaml;
 use super::r6e_tests::{Says, compiled};
 use super::scope::WarningKind;
+use super::walk::ErrorKind;
+use super::walk_oracle::{WAYS, new_values, old_values};
+use super::walk_tests::linear;
 use super::{Declined, Stop, steps};
 use crate::cmi::persistent_env::ModuleRegistry;
 use crate::parse_arena::LocIdx;
@@ -356,4 +360,306 @@ fn declaring_is_linear() {
         println!("{} {small} {large}", shape(1));
         assert!(large <= small * 21 / 2, "{small} {large}: {}", shape(1));
     }
+}
+
+const CLASH: ErrorKind = ErrorKind::ExprTypeClash;
+
+/// OCaml's error and its place.
+const NEWTYPES: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    (
+        "let f = (type a, x: a) => x\nlet y = (f(1), f(\"s\"))",
+        None,
+    ),
+    (
+        "let f = (type a b, x: a, y: b) => (y, x)\nlet z = f(1, \"s\")",
+        None,
+    ),
+    (
+        "let f = (type a, x: a, y: a) => [x, y]\nlet z = f(1, \"s\")",
+        Some((CLASH, "2:14-16")),
+    ),
+    ("let f = (type a, x: a): a => x", None),
+    ("let f = (type a, x: a): int => x", Some((CLASH, "1:32"))),
+    (
+        "let f: type a. a => a = x => x\nlet y = (f(1), f(\"s\"))",
+        None,
+    ),
+    ("let f: type a. a => int = x => x", Some((CLASH, "1:32"))),
+    (
+        "let f: type a b. (a, b) => (b, a) = (x, y) => (y, x)\nlet z = f(1, \"s\")",
+        None,
+    ),
+    (
+        "let rec f: type a. (a, int) => a = (x, n) => { let _ = f(\"s\", n); f(x, n) }",
+        None,
+    ),
+    (
+        "let rec f: type a. a => int = x => g(x) and g: type b. b => int = y => f(y)",
+        None,
+    ),
+    ("let rec x: type a. a => a = y => x(y)", None),
+    ("let rec f = (type a, x: a) => f(x)", Some((CLASH, "1:33"))),
+    // The function has the type of the caller only outside the names.
+    (
+        "let g = (type a, h: a => a, x: a) => h(x)\nlet z = g(x => x, 2)",
+        None,
+    ),
+    ("let g: (int => int) = (type a, x: a) => x", None),
+    (
+        "let g: (int => string) = (type a, x: a) => x",
+        Some((CLASH, "1:26-44")),
+    ),
+    (
+        "let ap = (f, x) => f(x)\nlet z = ap((type a, x: a) => x, 1)",
+        None,
+    ),
+    // Names in names: beside, below, the same.
+    (
+        "let f = (type a, x: a) => (type b, y: b) => (x, y)\nlet z = f(1)(\"s\")",
+        None,
+    ),
+    (
+        "let f = (type a, x: a) => (type a, y: a) => (x, y)\nlet z = f(1)(\"s\")",
+        None,
+    ),
+    ("let f = (type a a, x: a) => x\nlet z = f(1)", None),
+    ("let f: type a a. a => a = x => x", None),
+    (
+        "type a = int\nlet f = (type a, x: a) => x\nlet z: a = f(1)",
+        None,
+    ),
+    ("let f: type a. a => a = (type b, x: b) => x", None),
+    (
+        "let f = (type a, x: a) => { let k: type b. b => (a, b) = y => (x, y); (k(1), k(\"\")) }",
+        None,
+    ),
+    // A variable from outside.
+    (
+        "let h = x => { let f = (type a, y: a) => (x, y); (f(1), f(\"s\")) }",
+        None,
+    ),
+    (
+        "let h = x => { let f = (type a, y: a) => { let _ = [x, y]; y }; f(1) }",
+        Some((CLASH, "1:56")),
+    ),
+    (
+        "let f = (type a, x: a, y: 'b) => { let _ = [y, x]; y }",
+        Some((CLASH, "1:48")),
+    ),
+    ("let f = (type a, x: a, g: 'b => a) => (x, g)", None),
+    (
+        "let f = x => { let g: type a. a => 'c = _ => x; g(1) }",
+        None,
+    ),
+    // Below other types.
+    (
+        "let f = (type a, x: option<a>) => switch x { | Some(y) => [y] | None => [] }\nlet z = f(Some(1))",
+        None,
+    ),
+    (
+        "let f = (type a, x: a, y: [#A(a) | #B]) => switch y { | #A(z) => z | #B => x }\nlet z = f(1, #A(2))",
+        None,
+    ),
+    (
+        "let f = (type a, x: {\"p\": a}) => x[\"p\"]\nlet z = f({\"p\": 1})",
+        None,
+    ),
+    (
+        "type t<'a> = {x: 'a}\nlet f: type a. t<a> => a = r => r.x\nlet z = (f({x: 1}), f({x: \"\"}))",
+        None,
+    ),
+    (
+        "let f = (type a, x: a) => { let g = y => (y, x); (g(1), g(\"s\")) }",
+        None,
+    ),
+    // Parameters that may be left out.
+    (
+        "let f = (type a, ~x: a, ~y: option<a>=?) => (x, y)\nlet z = f(~x=1)",
+        None,
+    ),
+    (
+        "let f = (type a, ~x: a, ~y=x) => (x, y)\nlet z = f(~x=1, ~y=2)",
+        None,
+    ),
+    // The bindings.
+    (
+        "let f: type a. a => a = x => x and g: type b. b => b = y => y\nlet z = (f(1), g(\"s\"))",
+        None,
+    ),
+    (
+        "let v: type a. option<a> = None\nlet z: (option<int>, option<string>) = (v, v)",
+        None,
+    ),
+    (
+        "let v: type a. array<a> = []",
+        Some((ErrorKind::LessGeneral, "1:1-28")),
+    ),
+    (
+        "module M = { let f: type a. a => a = x => x }\nlet z = (M.f(1), M.f(\"s\"))",
+        None,
+    ),
+    ("let _ = (type a, x: a) => x", None),
+];
+
+#[test]
+fn newtypes_have_ocamls_verdict_and_todays_types() {
+    as_ocaml(NEWTYPES);
+}
+
+/// Warning 34 at the function or at the binding; one for a name given twice.
+#[test]
+fn an_unused_newtype_warns() {
+    let mut side = NewSide::new();
+    for (text, places) in [
+        ("let f = (type a, x: int) => x", &["1:9"][..]),
+        ("let g: type b. int => int = x => x", &["1:1"]),
+        ("let h = (type c d, x: c) => x", &["1:9"]),
+        ("let h = (type a b a, x: b) => x", &["1:9"]),
+        ("let h = (type a b, x: int) => x", &["1:9", "1:9"]),
+        ("let f = (type a a, x: a) => x", &[]),
+        ("let f: type _a. int => int = x => x", &[]),
+        ("let f: type a. a => a = x => x", &[]),
+    ] {
+        let (checked, arena) = side.check_with_arena(text);
+        checked.expect(text);
+        let scopes = &side.worker.scopes;
+        let found = scopes.warnings.iter().map(|warning| {
+            let number = scopes.warning_number(warning.kind, warning.a, warning.b);
+            assert_eq!(number, 34, "{text}");
+            let start = arena.to_location(LocIdx(warning.loc)).loc_start;
+            format!("{}:{}", start.line, start.cnum - start.bol + 1)
+        });
+        let found: Vec<String> = found.collect();
+        assert_eq!(found, places, "{text}");
+        side.reset();
+    }
+}
+
+/// A type whose parts are the names `a` to `c` in scope, variables and constants.
+fn part(rng: &mut Rng, names: &[&str], depth: u32) -> String {
+    let below = |rng: &mut Rng| part(rng, names, depth.saturating_sub(1));
+    match rng.below(if depth == 0 { 6 } else { 12 }) {
+        at @ 0..=3 if !names.is_empty() => names[at as usize % names.len()].to_string(),
+        0..=3 => "'v".to_string(),
+        4 => "int".to_string(),
+        5 => "'v".to_string(),
+        6 => format!("array<{}>", below(rng)),
+        7 => format!("({}, {})", below(rng), below(rng)),
+        8 => format!("({} => {})", below(rng), below(rng)),
+        9 => format!("option<{}>", below(rng)),
+        10 => format!("{{\"p\": {}}}", below(rng)),
+        _ => format!("[#A({}) | #B]", below(rng)),
+    }
+}
+
+/// An expression over the `count` variables `x0`, ...
+fn body(rng: &mut Rng, names: &mut Vec<&'static str>, count: usize, depth: u32) -> String {
+    let var = |rng: &mut Rng| format!("x{}", rng.below(count as u64));
+    if depth == 0 {
+        return var(rng);
+    }
+    match rng.below(9) {
+        0 | 1 => var(rng),
+        2 => format!("({}, {})", body(rng, names, count, depth - 1), var(rng)),
+        3 => format!("[{}, {}]", var(rng), body(rng, names, count, depth - 1)),
+        4 => format!("({}: {})", var(rng), part(rng, names, 1)),
+        5 => format!("{}({})", var(rng), var(rng)),
+        6 => {
+            let inner = function(rng, names, count, depth - 1);
+            format!(
+                "{{let x{count} = {inner}; {}}}",
+                body(rng, names, count + 1, depth - 1)
+            )
+        }
+        7 => {
+            names.push("c");
+            let ty = format!("c => {}", part(rng, names, 1));
+            let made = body(rng, names, count + 1, depth - 1);
+            names.pop();
+            let rest = body(rng, names, count + 1, depth - 1);
+            format!("{{let x{count}: type c. {ty} = x{count} => {made}; {rest}}}")
+        }
+        _ => function(rng, names, count, depth - 1),
+    }
+}
+
+/// `(type .., x: t) => e`, whose parameter is `x<count>`.
+fn function(rng: &mut Rng, names: &mut Vec<&'static str>, count: usize, depth: u32) -> String {
+    let before = names.len();
+    names.extend([&["a", "b"][..], &["a"], &["b"], &[]][rng.below(4) as usize]);
+    let list = match names[before..].join(" ") {
+        list if list.is_empty() => list,
+        list => format!("type {list}, "),
+    };
+    let ty = part(rng, names, 1);
+    let made = body(rng, names, count + 1, depth);
+    names.truncate(before);
+    format!("({list}x{count}: {ty}) => {made}")
+}
+
+/// Generated functions and bindings with names, names in names and variables of
+/// outside in them, against today's checker: the verdict and the type.
+#[test]
+fn generated_newtypes_agree_with_todays_checker() {
+    let mut worker = NewSide::new();
+    let (mut accepted, mut refused) = (0, 0);
+    for seed in 0..6_000 {
+        let rng = &mut Rng(seed);
+        let made = function(rng, &mut Vec::new(), 0, 3);
+        let text = format!("let f = {made}\nlet g = f\n");
+        let today = old_values(&text);
+        for ways in WAYS {
+            let new = new_values(&mut worker, &text, ways);
+            assert_eq!(new, today, "{text}");
+        }
+        match today {
+            Verdict::Accepted(_) => accepted += 1,
+            _ => refused += 1,
+        }
+    }
+    println!("accepted {accepted}, refused {refused}");
+    assert!(
+        accepted >= 1_000 && refused >= 1_000,
+        "{accepted} {refused}"
+    );
+}
+
+/// Names of one list, which one copy takes out of the type, and of a `let`; a type
+/// with one name in many places; functions beside one another.
+#[test]
+fn newtypes_are_linear() {
+    let list = |n: usize, sep: &str, one: &dyn Fn(usize) -> String| {
+        (0..n).map(one).collect::<Vec<_>>().join(sep)
+    };
+    linear(
+        "names of a function",
+        |n| {
+            let names = list(n, " ", &|at| format!("a{at}"));
+            let params = list(n, ", ", &|at| format!("x{at}: a{at}"));
+            format!("let f = (type {names}, {params}) => x0")
+        },
+        60,
+    );
+    linear(
+        "names of a let",
+        |n| {
+            let names = list(n, " ", &|at| format!("a{at}"));
+            let types = list(n, ", ", &|at| format!("a{at}"));
+            format!("let f: type {names}. (({types})) => int = _ => 1")
+        },
+        80,
+    );
+    linear(
+        "uses of a name",
+        |n| {
+            let types = list(n, ", ", &|_| "a".to_string());
+            format!("let f = (type a, x: ({types})) => x")
+        },
+        60,
+    );
+    linear(
+        "functions with names",
+        |n| list(n, "\n", &|at| format!("let f{at} = (type a, x: a) => x")),
+        80,
+    );
 }

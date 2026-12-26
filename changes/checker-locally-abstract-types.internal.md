@@ -1,0 +1,1 @@
+- Check locally abstract types (`(type a, x: a) => ..` and `let f: type a. t = ..`) in the new type checker.

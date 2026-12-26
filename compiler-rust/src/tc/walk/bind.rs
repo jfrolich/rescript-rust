@@ -8,7 +8,7 @@ use super::super::scope::BinderKind;
 use super::super::unit::Item;
 use super::super::{Declined, Stop};
 use super::{DeprecatedLet, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
-use crate::parse_arena::ExprIdx;
+use crate::parse_arena::{ExprIdx, ParseArena, PatIdx};
 use crate::parser::ast::{ExpressionDesc, RecFlag, ValueBinding};
 use smallvec::SmallVec;
 use std::ops::Range;
@@ -25,6 +25,15 @@ enum Owner {
     Unit(u32),
     /// An item of a module.
     Module,
+}
+
+/// The pattern and the body of a binding as they are typed: of `let p: type a. t = e`
+/// they are `(p: 'a. t)` and `(type a, (e: t))`, both at the binding
+/// (compiler/ml/typecore.ml:4948-4960, 5081-5091). One lookup. (R6c)
+pub(super) fn constrained(arena: &ParseArena, binding: &ValueBinding) -> (PatIdx, ExprIdx) {
+    let constraint = arena.value_constraint(binding.pvb_pat);
+    let parts = constraint.and_then(|made| made.pvc_pattern.zip(made.pvc_expression));
+    parts.unwrap_or((binding.pvb_pat, binding.pvb_expr))
 }
 
 impl<'a> Walker<'a> {
@@ -51,7 +60,8 @@ impl<'a> Walker<'a> {
             self.begin_body(self.w.values[base + 2]);
         }
         let ty = self.body_type(base, 0);
-        Ok(self.child(bindings[0].pvb_expr, walk.expect(ty)))
+        let (_, body) = constrained(self.annot.arena, &bindings[0]);
+        Ok(self.child(body, walk.expect(ty)))
     }
 
     /// A binding's body or the expression below is typed.
@@ -86,11 +96,13 @@ impl<'a> Walker<'a> {
                 self.begin_body(self.w.values[base + 3 + at]);
             }
             let ty = self.body_type(base, at + 1);
-            return Ok(self.child(next.pvb_expr, open.walk.expect(ty)));
+            let (_, body) = constrained(self.annot.arena, next);
+            return Ok(self.child(body, open.walk.expect(ty)));
         }
         let variables = self.w.values[base];
         if recursive {
-            self.end_group(variables, bindings[0].pvb_pat);
+            let (pattern, _) = constrained(self.annot.arena, &bindings[0]);
+            self.end_group(variables, pattern);
         }
         self.check_bindings(base, bindings.len())?;
         let flags = self.close_bindings(base, bindings.len());
@@ -131,7 +143,8 @@ impl<'a> Walker<'a> {
             self.begin_body(self.w.values[base + 2]);
         }
         let ty = self.body_type(base, 0);
-        Ok(self.child(bindings[0].pvb_expr, walk.expect(ty)))
+        let (_, body) = constrained(self.annot.arena, &bindings[0]);
+        Ok(self.child(body, walk.expect(ty)))
     }
 
     /// The body of a binding of an item is typed.
@@ -149,11 +162,13 @@ impl<'a> Walker<'a> {
                 self.begin_body(self.w.values[base + 3 + at]);
             }
             let ty = self.body_type(base, at + 1);
-            return Ok(self.child(next.pvb_expr, open.walk.expect(ty)));
+            let (_, body) = constrained(self.annot.arena, next);
+            return Ok(self.child(body, open.walk.expect(ty)));
         }
         let variables = self.w.values[base];
         if recursive {
-            self.end_group(variables, bindings[0].pvb_pat);
+            let (pattern, _) = constrained(self.annot.arena, &bindings[0]);
+            self.end_group(variables, pattern);
         }
         self.check_bindings(base, bindings.len())?;
         let flags = self.close_bindings(base, bindings.len());
@@ -224,17 +239,27 @@ impl<'a> Walker<'a> {
             if binding.pvb_jsx_component.is_some() {
                 return Err(Stop::Declined(Declined::Jsx));
             }
-            if self.annot.arena.value_constraint(binding.pvb_pat).is_some() {
+            // `Variable_in_scope` (compiler/ml/ast_helper.ml:74-78).
+            let arena = self.annot.arena;
+            if arena
+                .value_constraint_varify_error(binding.pvb_pat)
+                .is_some()
+            {
                 return Err(Stop::Declined(Declined::Newtype));
             }
+            let (pattern, _) = constrained(arena, binding);
             let ty = match recursive {
                 RecFlag::Recursive => variable(&mut self.annot.c.g),
                 RecFlag::Nonrecursive => Ty(NONE),
             };
             let again = recursive == RecFlag::Recursive && self.w.again_at != NONE;
-            let before = if again { self.named_before(binding.pvb_pat) } else { None };
+            let before = if again {
+                self.named_before(pattern)
+            } else {
+                None
+            };
             let tags = self.w.pats.tags.len() as u32;
-            let pat = self.pattern(binding.pvb_pat, ty, BinderKind::Let)?;
+            let pat = self.pattern(pattern, ty, BinderKind::Let)?;
             let tags = tags..self.w.pats.tags.len() as u32;
             if !tags.is_empty() {
                 named.push((pat, tags));
@@ -306,7 +331,8 @@ impl<'a> Walker<'a> {
             }
             let vars = base + 2 + bindings.len();
             if !self.stay_general(vars) {
-                let loc = self.typed_location(binding.pvb_expr);
+                let (_, body) = constrained(self.annot.arena, binding);
+                let loc = self.typed_location(body);
                 return Err(self.refuse(ErrorKind::LessGeneral, loc, NONE));
             }
             self.w.values.truncate(vars);
