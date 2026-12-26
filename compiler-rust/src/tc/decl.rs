@@ -1925,7 +1925,6 @@ impl Decls {
             }
         }
         if braces {
-            self.close_gaps(first..first + constructors.len() as u32);
         }
         Ok(())
     }
@@ -2063,7 +2062,6 @@ impl Decls {
                 }
             }
         }
-        self.close_gaps(first..first + len);
         Ok(())
     }
 
@@ -2210,28 +2208,6 @@ impl Decls {
                 (1, 1 << MEMBER_ARGS_SHIFT)
             }
         })
-    }
-
-    /// The types of the constructors `members` stand one after the other again: a
-    /// spread of a record of another unit filled its labels between them. Nothing
-    /// when none did, else 1 step a type.
-    fn close_gaps(&mut self, members: std::ops::Range<u32>) {
-        let rows = &self.members[members.start as usize..members.end as usize];
-        if rows
-            .windows(2)
-            .all(|pair| pair[0].end() == pair[1].types as usize)
-        {
-            return;
-        }
-        for member in members {
-            let row = self.members[member as usize];
-            self.members[member as usize].types = self.types.len() as u32;
-            for at in row.types().start..row.end() {
-                #[cfg(test)]
-                super::steps::tick();
-                self.types.push(self.types[at]);
-            }
-        }
     }
 
     /// The inline record of the constructor `member` becomes a type, whose labels are
@@ -2908,7 +2884,8 @@ impl Decls {
 
     /// O(1): the range of the types of every member of a declaration in
     /// [`Decls::types`], stated results too: they are translated one after the
-    /// other.
+    /// other. The labels of another unit's record, filled when a constructor spreads
+    /// it, can stand between; they are generic, and no use of this range minds them.
     pub(super) fn types_of(&self, row: DeclRow) -> std::ops::Range<usize> {
         if row.member_len == 0 {
             return 0..0;

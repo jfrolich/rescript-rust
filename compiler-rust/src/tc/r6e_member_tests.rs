@@ -1199,6 +1199,24 @@ fn an_object_type_of_another_unit_is_an_object() {
     );
 }
 
+/// The labels of another unit's record are filled between the constructors that are
+/// being declared, when one of them spreads it.
+#[test]
+fn a_constructor_spreads_a_record_of_another_unit() {
+    const DEP: &str = "type r<'a> = {a: 'a, f: 'a => int, @as(\"q\") g?: array<'a>}";
+    for program in [
+        "type t<'x> = B('x) | A({...Dep.r<int>, y: 'x}) | C(int)\nlet f = (v: t<string>) => switch v { | A({a, y}) => (a, y) | B(y) => (1, y) | C(a) => (a, \"\") }",
+        "type t<+'x> = B('x) | A({...Dep.r<int>, y: 'x}) | C(int)",
+        "type t<-'x> = B('x => int) | A({...Dep.r<int>, y: 'x => int}) | C(int)",
+        "type rec t<'x> = B('x) | A({...Dep.r<t<int>>, y: 'x}) | C(int)",
+        "type rec t<+'x> = B('x) | A({...Dep.r<int>, y: 'x}) | C(int) and u<+'x> = {t: t<'x>}",
+        "type rec t = B(int): t | A({...Dep.r<int>, y: int}): t | C(int): t",
+    ] {
+        // Each fills them for itself.
+        answers(&registry_of(DEP), &[(program, Accepts)]);
+    }
+}
+
 #[test]
 fn an_inline_record_has_the_parameters_and_the_privacy_of_its_type() {
     for private in [false, true] {
