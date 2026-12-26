@@ -93,7 +93,7 @@ impl<'a> Walker<'a> {
     pub(in crate::tc) fn export(&mut self, binder: Binder) {
         let scopes = &self.annot.scopes;
         let name = Key(scopes.binders.key[binder.0 as usize]).name();
-        self.w.odd_names |= !scopes.names.is_plain(name);
+        self.w.compare_js_names |= !scopes.names.is_plain(name);
         self.w.exports.push(binder);
     }
 
@@ -114,7 +114,6 @@ impl<'a> Walker<'a> {
         let weak = std::mem::replace(&mut self.w.weak, false);
         let outer = self.w.structures.last().is_some_and(|open| open.scoped);
         if node != NONE {
-            self.w.modules = true;
             self.annot.c.g.begin_def();
         }
         let names = self.annot.scopes.enter_structure();
@@ -355,6 +354,7 @@ impl<'a> Walker<'a> {
         }
         if self.in_unit() {
             self.w.unpublished = true;
+            self.w.compare_js_names = true;
         }
         match built_module(self.annot.arena, binding.pmb_expr).map_err(Stop::Declined)? {
             Built::Path(lid) => {
@@ -409,7 +409,6 @@ impl<'a> Walker<'a> {
         lid: &Loc<LidentIdx>,
     ) -> Result<(), Stop> {
         self.w.unpublished = true;
-        self.w.modules = true;
         let item = self.module_row(name, loc, attributes);
         self.spell_module(lid)?;
         let AnnotState { path, modules, .. } = &mut *self.annot.st;
@@ -463,7 +462,6 @@ impl<'a> Walker<'a> {
         hides: OverrideFlag,
         loc: u32,
     ) -> Result<(), Stop> {
-        self.w.modules = true;
         self.spell_module(lid)?;
         let report = hides == OverrideFlag::Fresh && !self.annot.arena.loc_ghost(LocIdx(loc));
         let AnnotState {

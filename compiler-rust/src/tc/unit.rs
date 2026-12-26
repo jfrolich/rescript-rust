@@ -627,7 +627,7 @@ impl Worker {
         // for the same name only (`module::tests::plain_names_stay_apart`), and so it does
         // when `default` stays. An exception has to be asked for once it is built: it and
         // a value can both be `E`.
-        let clash = match self.w.modules || self.w.odd_names {
+        let clash = match self.w.compare_js_names {
             true => self.w.js_names.clash(&mut self.scopes, names.log, true),
             false => None,
         };

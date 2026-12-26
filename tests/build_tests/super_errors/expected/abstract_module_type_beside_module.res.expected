@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/abstract_module_type_beside_module.res[0m:[2m11:11-15[0m
+
+   9 [2m│[0m }
+  10 [2m│[0m module F = (P: X) => {
+  [1;31m11[0m [2m│[0m   let y = [1;31mP.N.v[0m
+  12 [2m│[0m }
+  13 [2m│[0m 
+
+  The value v can't be found in P.N

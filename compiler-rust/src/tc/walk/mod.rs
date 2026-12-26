@@ -390,14 +390,11 @@ pub struct WalkState {
     /// The unit has something no publication is built for: a module, or a type
     /// spelled through one.
     pub unpublished: bool,
-    /// The unit has a module, an alias or an `open`, in an expression too: no typed
-    /// tree is built from its rows (`bridge::rows::has_tree`).
-    pub modules: bool,
-    /// The unit exports a value whose name is not [`NameTable::is_plain`], which can
-    /// be another's in JavaScript.
+    /// Two exports of the unit could have one name in JavaScript: it has a module, or a
+    /// value whose name is not [`NameTable::is_plain`].
     ///
     /// [`NameTable::is_plain`]: super::name_table::NameTable::is_plain
-    pub odd_names: bool,
+    pub compare_js_names: bool,
     /// The values the items of the unit itself bound, in order.
     pub exports: Vec<Binder>,
     /// The bindings of items that are `@deprecated`, in order.
@@ -492,8 +489,7 @@ impl WalkState {
             fixed_rows,
             leaving: _,
             unpublished,
-            modules,
-            odd_names,
+            compare_js_names,
             // `Checker::subtype` empties it.
             coercion: _,
             exports,
@@ -536,8 +532,7 @@ impl WalkState {
         item_ends.clear();
         fixed_rows.clear();
         *unpublished = false;
-        *modules = false;
-        *odd_names = false;
+        *compare_js_names = false;
         exports.clear();
         deprecated.clear();
         arities.clear();

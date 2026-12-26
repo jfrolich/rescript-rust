@@ -15845,8 +15845,8 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     A `let module` declines (`RepeatedField`) where the value of a polymorphic field may be typed twice, and (`Module`) in a `let rec` when its module evaluates something: `Rec_check` asks for the use of the whole of `M` at `M.x`.
 111. **What a structure leaves.** Its bindings live in one scope. At its end, in this order: `check_js_names` over its values,
     extensions and modules, in one list and in source order (1310; at the top `default` keeps its name, below it does not), `Scopes::seal`
-    from the mark, `Scopes::leave`. A unit without a module or an `open` is asked only when it exports a value whose name is more than letters, digits and `_`
-    (`WalkState::odd_names`): no two others are one in JavaScript. The slice that builds exceptions has to ask then too, since a value can be named `\"E"`. Then the enclosing item pushes a `Module` binder with the table, arms warning 60, binds it. Binders and type
+    from the mark, `Scopes::leave`. A unit without a module of its own is asked only when it exports a value whose name is more than letters, digits and `_`
+    (`WalkState::compare_js_names`): no two others are one in JavaScript. The slice that builds exceptions has to ask then too, since a value can be named `\"E"`. Then the enclosing item pushes a `Module` binder with the table, arms warning 60, binds it. Binders and type
     indices of the inside stay valid, so a use through `M.x` is the binder itself. The module of a declaration is one word of
     `DeclRow`, a row of (parent, binder): the path printed and published (10.23) follows it. Nothing is copied: `prefix_idents` (env.ml:1506) has no counterpart.
 112. **A name once a structure** (612-645) needs no table: a type or module of the name is a repetition when `Scopes::head` of its key is
@@ -16412,8 +16412,9 @@ offer_unit_to_checker
     `check_nongen_schemes`, the usage checks, and freezing the signature.
 
     *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
-    construct the new checker covers, and an interface. `rows::has_tree` leaves a unit
-    with a derived item (231), and one with a module, an alias or an `open`, to the old road. An external of a relative path is an `include`
+    construct the new checker covers, and an interface. `rows::missing` leaves a unit
+    with a derived item (231), and one with a module, an alias or an `open`, to the old
+    road. An external of a relative path is an `include`
     (182), which both roads make by `typemod::include_external_as_value`. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
     today's road. A reader on the new road gets the segment itself, with the digest a converted one
@@ -16450,10 +16451,23 @@ offer_unit_to_checker
     does: without it warning 8 of a `let` lacks its hint about `let?`.
     Test: one unit for each kind of warning, under `new`: the old road takes it and today's
     text is printed once.
-    Nor does a unit with a polymorphic variant, an object, a coercion or a pattern `...t` (R6b):
-    `bridge/rows` and `bridge/types` have no form for them yet, and `has_tree` says no when a descriptor
-    of the unit's types is one of a row or an object, or `Rows::formless` is set. Whoever writes those
-    forms takes both conditions out. `t#row` needs a path through the unit there, as in the publication.
+    *A form without a tree* takes the old road, and never stops the bridge. `bridge/forms.rs` says of
+    each kind of expression, pattern, type descriptor and item whether it has one, or which
+    `Missing` it is; no match there has an arm for the rest. The builders match on what it
+    returns and not on the syntax, so a new kind does not compile until it is given an answer, and
+    one that is said to have a tree does not until the builders make it. `rows::missing` asks it of every
+    item, every node the walk left, every pattern and every descriptor of the unit, before `publish`;
+    the driver logs the answer as `tc-kept`. So whoever teaches the checker a form does nothing here,
+    and whoever builds its tree moves one line from `Missing` to a form.
+
+    The compiler does not see a new meaning of a node that has a tree already. Three of those
+    are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a mark
+    of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not, has no tree), and a
+    new field of `PexpFun`. A member or a declaration with a new representation is not: for that
+    the JavaScript is compared with the OCaml compiler's (`scripts/tc_coverage.py`).
+
+    Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
+    (R6b), and derived items (231). `t#row` needs a path through the unit, as in the publication.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
     is given, through today's constructor of `PortablePersStruct`; so the
     fingerprint, the hashes by item and `published_digest` are the same functions over
