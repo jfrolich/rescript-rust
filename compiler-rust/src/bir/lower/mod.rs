@@ -645,6 +645,12 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     labels: label::Schedule,
     try_form_reads: usize,
     catch_work: Vec<NodeId>,
+    /// The label in Lambda of each catch that has another one here, because
+    /// inlining or the lowering copied it with its label (`Imported::labels`).
+    source_labels: std::collections::BTreeMap<u32, u32>,
+    /// By the catch that has the label of the Lambda as its own: whether a
+    /// catch of that label is in the chain being flattened.
+    pending: Vec<bool>,
     /// `HAS_EXIT` reads that decided a flattening or a form.
     catch_flag_reads: usize,
     /// Handler nodes read to find the label of an exit (4.1 step 1).
@@ -657,7 +663,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// N1: C:481 new, with the implementation `js` of the interface. Transfer cold pools, while source hot nodes/list operands
     /// remain readable. Variables retain source identities, never global stamps.
     /// Cost: O(N + V + F + G) initialization for source nodes, variables, function headers
-    /// and globals, plus untagged::prepare and variant::prepare metadata work. Reserves
+    /// and globals, plus untagged::prepare and variant::import_switches metadata work. Reserves
     /// output node/list/switch domains from imported counts; moves cold pools rather than
     /// cloning them.
     fn with(mut input: super::bridge::Imported, mut js: B) -> Self {
@@ -741,7 +747,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             .map(|i| input.arena.vars.order(VarId(i as u32)))
             .max().unwrap_or(0).checked_add(1).expect("identifier order capacity");
         let (untagged_storage, untagged_dispatch) = untagged::prepare(&mut arena);
-        let named_metadata = variant::prepare(&mut arena);
+        let mut named_metadata = variant::Metadata::default();
+        variant::import_switches(&mut arena, &mut named_metadata);
         let needs_hashes = switch_arms != 0 || !arena.pools.catches.is_empty();
         Self {
             js,
@@ -817,6 +824,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             labels: label::Schedule::with_source_capacity(source_nodes),
             try_form_reads: 0,
             catch_work: Vec::new(),
+            source_labels: input.labels,
+            pending: Vec::new(),
             catch_flag_reads: 0,
             catch_walk_steps: 0,
             exported: input.exports,

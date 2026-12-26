@@ -36,7 +36,7 @@ pub struct Imported {
     /// `LamArena::joined_statements`.
     pub(super) joined_statements: u32,
     /// The legacy name of each static label a round created.
-    labels: std::collections::BTreeMap<u32, u32>,
+    pub(super) labels: std::collections::BTreeMap<u32, u32>,
     #[cfg(test)]
     identifier_lookups: usize,
 }
@@ -653,12 +653,13 @@ fn import_unit(arena: &LamArena, root: Lam, mut importer: Importer) -> Result<Im
 /// arena that already holds a unit. Its identifiers get fresh variables,
 /// appended to `foreign` in allocation order; `globals` is the unit's module
 /// table, extended in step with the arena's imports. The fragment is a
-/// detached tree, its labels are its own ([`Importer::enter`]). Cost: one step per
-/// node made.
+/// detached tree, its labels are its own ([`Importer::enter`]); what they are in
+/// Lambda is added to `labels`. Cost: one step per node made.
 pub(super) fn import_fragment(
     bir: &mut Bir,
     globals: &mut Vec<Ident>,
     foreign: &mut Vec<Ident>,
+    labels: &mut std::collections::BTreeMap<u32, u32>,
     arena: &LamArena,
     root: Lam,
 ) -> Result<NodeId, Unsupported> {
@@ -674,6 +675,7 @@ pub(super) fn import_fragment(
     *bir = importer.bir;
     *globals = importer.globals;
     foreign.extend(importer.idents);
+    labels.extend(importer.labels);
     result
 }
 

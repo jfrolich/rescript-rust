@@ -956,3 +956,61 @@ fn js_pipeline_keeps_single_case_staticcatch_unit_handler_as_fallthrough_guard()
         "unexpected explicit else around the final JS pipeline output:\n{rendered}"
     );
 }
+
+/// Two copies of a catch with one label, one directly in the other: an exit
+/// belongs to the inner one. OCaml takes the outer one
+/// (lam_compile_context.ml:116-121).
+#[test]
+fn an_exit_in_a_flattened_catch_belongs_to_the_innermost_copy() {
+    let mut compiler = LambdaCompiler::new();
+    let cond = Ident::create_local("cond");
+    let inner = Ident::create_local("inner");
+    let outer = Ident::create_local("outer");
+    let block = compiler.compile_return_block_lam(&Lambda::LstaticCatch(
+        Box::new(Lambda::LstaticCatch(
+            Box::new(Lambda::if_(
+                Lambda::var(cond),
+                Lambda::static_raise(1, vec![]),
+                Lambda::const_(Constant::int(7)),
+            )),
+            (1, vec![]),
+            Box::new(Lambda::var(inner)),
+        )),
+        (1, vec![]),
+        Box::new(Lambda::var(outer)),
+    ));
+    let rendered = print_stmts(&compiler.j, &block);
+    let code = rendered.split("exit = ").nth(2).and_then(|rest| rest.chars().next());
+    let case = rendered.find(&format!("case {} :", code.expect("an exit"))).expect("its case");
+    let returned = rendered[case..].split("return ").nth(1).expect("the handler");
+    assert!(returned.starts_with("inner;"), "{rendered}");
+}
+
+/// The handler of a copy is outside its catch: an exit in it with the same
+/// label belongs to the copy around it.
+#[test]
+fn an_exit_in_a_handler_belongs_to_the_copy_around_it() {
+    let mut compiler = LambdaCompiler::new();
+    let first = Ident::create_local("first");
+    let second = Ident::create_local("second");
+    let outer_exit = Ident::create_local("outerExit");
+    let inner = Lambda::LstaticCatch(
+        Box::new(Lambda::if_(
+            Lambda::var(first),
+            Lambda::static_raise(1, vec![]),
+            Lambda::const_(Constant::int(7)),
+        )),
+        (1, vec![]),
+        Box::new(Lambda::if_(
+            Lambda::var(second),
+            Lambda::static_raise(1, vec![]),
+            Lambda::const_(Constant::int(8)),
+        )),
+    );
+    let block = compiler.with_static_jump_handler(1, &outer_exit, &[], |compiler| {
+        compiler.compile_return_block_lam(&inner)
+    });
+    let rendered = print_stmts(&compiler.j, &block);
+    assert_eq!(rendered.matches("outerExit = 1").count(), 1, "{rendered}");
+    assert_eq!(rendered.matches("exit = 2").count(), 1, "{rendered}");
+}

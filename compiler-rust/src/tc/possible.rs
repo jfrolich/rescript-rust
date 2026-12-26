@@ -10,18 +10,22 @@
 
 use super::decl::{
     MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_OPTIONAL, MEMBER_RESULT, MEMBER_WARNS, RECORD,
-    VARIANT,
+    VARIANT, predefined_index, variable,
 };
 use super::exhaust::matrix::SOME_OTHER_TAG;
 use super::graph::{CONSTR, GENERIC, NONE, Speculation, TUPLE, Ty, VAR};
 use super::pattern::{
-    FIELD_OPTIONAL, IMPLICIT_OPTION, LONG, Pat, PatConstant, PatKind, PossibleMode, REST, TAGGED,
-    constant_index,
+    FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, REST, TAGGED, constant_index,
+    constructor,
 };
 use super::scope::WarningKind;
 use super::unify::Clash;
 use super::walk::Walker;
 use super::{Declined, Stop};
+
+const ARRAY: u32 = predefined_index("array");
+const DICT: u32 = predefined_index("dict");
+const OPTION: u32 = predefined_index("option");
 
 /// `mode` of `type_pat` (compiler/ml/typecore.ml:1295-1300).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +54,8 @@ enum Step {
     /// The label at `a` of `Pats::lists`, two words: its record against `b`, a type,
     /// then its pattern.
     Field,
-    /// The record `b`, a type, against `ty`: after the fields.
-    Record,
+    /// The record or dict `b`, a type, against `ty`: after its parts.
+    Whole,
     /// A part of the or-pattern was typed whole: its [`Part`] is closed.
     Leave,
     /// The first part of the or-pattern `a` is done: type the second.
@@ -360,7 +364,7 @@ impl<'a> Walker<'a> {
                 Ok(Outcome::On)
             }
             Step::Label => Ok(self.label_done(goal)),
-            Step::Record => Ok(self.annot.c.unify(Ty(goal.b), goal.ty).into()),
+            Step::Whole => Ok(self.annot.c.unify(Ty(goal.b), goal.ty).into()),
             Step::Leave => {
                 self.w.possible.parts.pop();
                 Ok(Outcome::On)
@@ -386,17 +390,7 @@ impl<'a> Walker<'a> {
         {
             return part;
         }
-        let first = self.w.pats.lists.len() as u32;
-        self.w.pats.lists.push(part);
-        let some = Pat {
-            kind: PatKind::Construct,
-            flags: IMPLICIT_OPTION,
-            len: 1,
-            a: self.some_member(),
-            first,
-            ty: Ty(NONE),
-        };
-        self.w.pats.push(some, NONE)
+        self.implicit_some(part, Ty(NONE), NONE)
     }
 
     /// Put the goal of typing `pat` against `ty` first, with `goal`'s mode and
@@ -437,7 +431,11 @@ impl<'a> Walker<'a> {
         let pats = &mut self.w.pats;
         let row = pats.rows[pat as usize];
         let (first, len) = pats.children(row);
-        let words = if row.kind == PatKind::Record { 2 } else { 1 };
+        let words = match row.kind {
+            PatKind::Record => 2,
+            PatKind::Dict => 3,
+            _ => 1,
+        };
         if row.len == LONG {
             pats.lists.push(len as u32);
         }
@@ -533,7 +531,7 @@ impl<'a> Walker<'a> {
                 let level = self.annot.c.g.level;
                 let typed = match row.kind {
                     PatKind::Tuple => self.tuple_types(len, ty, level),
-                    PatKind::Array => match self.element_type(ty, level) {
+                    PatKind::Array => match self.element_type(ARRAY, ty, level) {
                         Ok(element) => {
                             self.w.values.resize(slots + len, element.0);
                             Ok(())
@@ -572,7 +570,7 @@ impl<'a> Walker<'a> {
                 };
                 let record = match known {
                     true => ty,
-                    false => super::decl::variable(&mut self.annot.c.g),
+                    false => variable(&mut self.annot.c.g),
                 };
                 at.goal = self.w.possible.goal(Goal {
                     step: Step::Row,
@@ -580,7 +578,7 @@ impl<'a> Walker<'a> {
                     ..goal
                 });
                 at.goal = self.w.possible.goal(Goal {
-                    step: Step::Record,
+                    step: Step::Whole,
                     b: record.0,
                     next: at.goal,
                     ..goal
@@ -603,7 +601,7 @@ impl<'a> Walker<'a> {
             PatKind::Variant => {
                 let mut payload = match len {
                     0 => Ty(NONE),
-                    _ => super::decl::variable(&mut self.annot.c.g),
+                    _ => variable(&mut self.annot.c.g),
                 };
                 let indexes = &mut self.w.pats.indexes;
                 // `Parmatch.some_other_tag` is of every row (1645).
@@ -627,7 +625,49 @@ impl<'a> Walker<'a> {
                 }
                 Ok(Outcome::On)
             }
-            PatKind::Dict => Err(Stop::Declined(Declined::Dict)),
+            PatKind::Dict => {
+                // 1677-1692. The keys differ: those of a counterexample are the
+                // labels of the match.
+                let value = variable(&mut self.annot.c.g);
+                let option = constructor(&mut self.annot.c.g, OPTION, &[value]);
+                let dict = constructor(&mut self.annot.c.g, DICT, &[value]);
+                for (step, b) in [(Step::Row, NONE), (Step::Whole, dict.0)] {
+                    at.goal = self.w.possible.goal(Goal {
+                        step,
+                        b,
+                        next: at.goal,
+                        ..goal
+                    });
+                }
+                for entry in (0..len).rev() {
+                    let word = first + 3 * entry;
+                    let [optional, part] =
+                        [self.w.pats.lists[word + 1], self.w.pats.lists[word + 2]];
+                    // `is_from_parmatch` (1326): only a constructor is known to
+                    // be the option itself.
+                    let kind = self.w.pats.rows[self.converted(part) as usize].kind;
+                    let part = match optional == 0 && kind != PatKind::Construct {
+                        true => self.implicit_some(part, option, NONE),
+                        false => part,
+                    };
+                    self.type_next(part, option, below, at);
+                }
+                Ok(Outcome::On)
+            }
+        }
+    }
+
+    /// The pattern `Conv.conv` makes of `pat`: the one under any `as`. 1 step an
+    /// `as`.
+    fn converted(&self, mut pat: u32) -> u32 {
+        loop {
+            let row = self.w.pats.rows[pat as usize];
+            if row.kind != PatKind::Alias {
+                return pat;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            pat = row.first;
         }
     }
 

@@ -669,7 +669,8 @@ impl Checker {
     /// that the expansion does not have can differ (`type t<'a> = [#p(int)]`); of one
     /// with a constraint a part can, so that such a type is expanded.
     ///
-    /// One unification an argument, where OCaml unifies the expansions.
+    /// One unification an argument, where OCaml unifies the expansions, after its look
+    /// at the environment (compiler/ml/ctype.ml:1163).
     pub fn unify_uses(&mut self, left: Ty, right: Ty) -> bool {
         if self.gadt != 0 {
             return false;
@@ -686,6 +687,7 @@ impl Checker {
         {
             return false;
         }
+        self.check_env();
         let trace = self.trace.len();
         let token = self.g.speculate();
         for at in 0..left.arity() {
@@ -711,11 +713,14 @@ impl Checker {
 
     /// What two instances of `ty` can differ in: with nothing, one is as good as
     /// many. A universal variable, a package and the rest of an object count as
-    /// types. 1 step a node, up to the first variable.
-    fn varies(&mut self, ty: Ty) -> Varies {
+    /// types. And whether unifying two of them looks at the environment
+    /// (`Checker::check_env`): a generic constructor with arguments, which each instance
+    /// has a node of its own for. 1 step a node, up to the first variable.
+    fn varies(&mut self, ty: Ty) -> (Varies, bool) {
         let generation = self.fresh_marks();
         let base = self.g.work.len();
         let mut varies = Varies::Nothing;
+        let mut looks = false;
         self.g.work.push(ty);
         while self.g.work.len() > base {
             let ty = self.g.work.pop().expect("above the base");
@@ -726,6 +731,7 @@ impl Checker {
             #[cfg(test)]
             super::steps::tick();
             let node = self.g.nodes[ty.0 as usize];
+            looks |= node.level == GENERIC && node.tag() == CONSTR && node.arity() != 0;
             let extra = (node.head & EXTENDED != 0).then(|| self.extras.descriptors[node.a as usize]);
             match extra {
                 Some(ExtraDescriptor::Variant(_)) => {
@@ -748,7 +754,7 @@ impl Checker {
                     if node.tag() != VAR => {}
                 _ => {
                     self.g.work.truncate(base);
-                    return Varies::Types;
+                    return (Varies::Types, looks);
                 }
             }
             let mut at = 0;
@@ -757,7 +763,7 @@ impl Checker {
                 at += 1;
             }
         }
-        varies
+        (varies, looks)
     }
 
     /// Four generations of marks: what is known of a row, by its node.
@@ -1067,24 +1073,28 @@ impl<'a> Walker<'a> {
     /// type of `A` is, which is then of `w`. In the instance of the first case it
     /// would be of `u`, and the match accepted.
     ///
+    /// With it, whether OCaml's unification of two of them looks at the environment:
+    /// `Walker::match_patterns` does that where it leaves the unification out.
+    ///
     /// `Checker::varies`, and 1 step a pattern when rows are open.
     pub fn take_once(
         &mut self,
         patterns: impl Iterator<Item = PatIdx>,
         matched: Ty,
         taken: Taken,
-    ) -> Option<Ty> {
+    ) -> Option<(Ty, bool)> {
         let argument = |pattern: &PatternDesc| match pattern {
             PatternDesc::Ppat_variant(tag) => !tag.1.txt.is_empty(),
             PatternDesc::Ppat_type(_) => true,
             _ => false,
         };
-        let one = match self.annot.c.varies(matched) {
+        let (varies, looks) = self.annot.c.varies(matched);
+        let one = match varies {
             Varies::Nothing => true,
             Varies::Rows => !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, argument),
             Varies::Types => false,
         };
-        one.then(|| self.take(matched, taken))
+        one.then(|| (self.take(matched, taken), looks))
     }
 
     /// The type one pattern is typed against (4058, 4850).

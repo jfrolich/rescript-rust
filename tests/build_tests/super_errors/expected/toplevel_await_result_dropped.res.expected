@@ -1,0 +1,16 @@
+
+  [1;31mWarning number 109[0m (configured as error) 
+  [36m/.../fixtures/toplevel_await_result_dropped.res[0m:[2m3:7[0m
+
+  1 [2m│[0m let p = (async () => 1)()
+  2 [2m│[0m 
+  [1;31m3[0m [2m│[0m await [1;31mp[0m
+  4 [2m│[0m 
+
+  This function call is at the top level and is expected to return `unit`. But it's returning `int`.
+
+  In ReScript, anything at the top level must evaluate to `unit`. You can fix this by assigning the expression to a value, or piping it into the `ignore` function.
+
+  Possible solutions:
+  - Assigning to a value that is then ignored: `let _ = yourFunctionCall()`
+  - Piping into the built-in ignore function to ignore the result: `yourFunctionCall()->ignore`

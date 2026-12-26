@@ -10,15 +10,15 @@ use super::super::module::{ModuleItem, Structure};
 use super::super::names::{ModuleShape, PathError, PathErrorKind};
 use super::super::report::read_module_deprecation;
 use super::super::scope::{BinderKind, Key, Namespace, WarningKind};
-use super::super::unit::{Built, Group, Item, built_module, scan_group};
+use super::super::unit::{Built, Group, Item, Items, built_module, scan_group};
 use super::super::{Declined, Stop, foreign};
 use super::expr::UNIT;
 use super::typetexp::AnnotState;
 use super::{ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, ModExprIdx};
 use crate::parser::ast::{
-    Attributes, ExpressionDesc, Loc, ModuleBinding, OpenDescription, OverrideFlag, StringLoc,
-    TypeDeclaration,
+    Attributes, ExpressionDesc, ExtensionConstructor, ExtensionConstructorKind, Loc, ModuleBinding,
+    OpenDescription, OverrideFlag, StringLoc, TypeDeclaration,
 };
 
 /// What the frame of a structure asked for.
@@ -173,6 +173,7 @@ impl<'a> Walker<'a> {
                     self.module_item(binding)?;
                 }
                 Item::Open(open) => self.open_item(open)?,
+                Item::Exception(declared) => self.exception_of_structure(declared)?,
                 Item::Nothing => {}
                 Item::Declined(reason) => return Err(Stop::Declined(reason)),
             }
@@ -322,6 +323,30 @@ impl<'a> Walker<'a> {
             first,
             structure: open.node,
         });
+        Ok(())
+    }
+
+    /// `Pstr_exception` (compiler/ml/typemod.ml:1541): a name once a structure among its
+    /// exceptions, asked before the arguments are read, then
+    /// [`Walker::exception_item`]. A structure that declares one is expansive, one that
+    /// binds it again is not (compiler/ml/typecore.ml:2153). (R5b-6)
+    fn exception_of_structure(&mut self, declared: &ExtensionConstructor) -> Result<(), Stop> {
+        let open = *self.w.structures.last().expect("an item is checked");
+        let name = self.name(declared.pext_name.txt);
+        let key = Key::new(name, Namespace::Extension);
+        if self.annot.scopes.declared_in(open.names, key).is_some() {
+            let loc = declared.pext_name.loc.0;
+            return Err(self.refuse(ErrorKind::RepeatedExtension, loc, name.0));
+        }
+        let items = self.unit.inside(self.annot.arena, open.node);
+        let binder = self.exception_item(declared, matches!(items, Items::Implementation(_)))?;
+        if self.in_unit() {
+            self.w.extensions.push(binder);
+        }
+        if let ExtensionConstructorKind::Pext_decl(..) = declared.pext_kind {
+            let open = self.w.structures.last_mut().expect("an item is checked");
+            open.flags = 0;
+        }
         Ok(())
     }
 

@@ -1,0 +1,9 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/awaited_object_without_field.res[0m:[2m1:50[0m
+
+  [1;31m1[0m [2m│[0m let f = async (p: promise<{"a": int}>) => (await [1;31mp[0m)["b"] + 1
+  2 [2m│[0m 
+
+  This expression has type {"a": int}
+  It has no field b

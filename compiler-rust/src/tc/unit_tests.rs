@@ -4,6 +4,7 @@
 //! `corpus_tests`), which check through the same function.
 
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
+use super::scope::{ARMED_MATCH, ARMED_OPEN, BinderKind};
 use super::steps;
 use super::unit::{Group, Items, Opens, Unit, Worker, scan_unit};
 use super::{Declined, Stop};
@@ -52,7 +53,15 @@ const BOTH: &[(&str, Says)] = &[
     ),
     ("type tNN += CNN", Scan(Declined::ExtensibleType)),
     ("type tNN = ..", Scan(Declined::ExtensibleType)),
-    ("exception ENN", Scan(Declined::Exception)),
+    ("exception ENN", Nothing),
+    ("exception ENN(int, string)", Nothing),
+    ("exception ENN = Failure", Nothing),
+    (
+        "exception ENN({f: int})",
+        Walk(Stop::Declined(Declined::InlineRecord)),
+    ),
+    ("@deprecated exception ENN", Nothing),
+    ("exception ENN = Some", Walk(Stop::Error)),
     ("module type SNN = {}", Scan(Declined::ModuleType)),
     ("open MNN", Walk(Stop::Error)),
     ("%%ext", Scan(Declined::ExtensionItem)),
@@ -211,6 +220,25 @@ fn every_kind_of_item_has_its_answer() {
             };
             assert_eq!(result, expected, "{text}");
         }
+    }
+}
+
+/// Warning 38 asks about an exception of an implementation, not of an interface
+/// (compiler/ml/env.ml:1853-1869). Wrong body: both.
+#[test]
+fn an_exception_of_an_interface_is_not_asked_about() {
+    let mut worker = Worker::new();
+    for (interface, expected) in [(false, 1), (true, 0)] {
+        let (arena, file) = File::parse("exception E", interface);
+        let answer = worker.walk(&file.unit(&arena), &mut Published::default());
+        assert_eq!(answer, Ok(()));
+        let scopes = &worker.scopes;
+        let exceptions = scopes.armed.iter().filter(|&&entry| {
+            entry & (ARMED_MATCH | ARMED_OPEN) == 0
+                && scopes.binders.kind[entry as usize] == BinderKind::Extension
+        });
+        assert_eq!(exceptions.count(), expected, "interface: {interface}");
+        worker.reset();
     }
 }
 
@@ -874,7 +902,7 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         "type a = Dep.u\ntype b = (a, module(S))",
         "type t = int\n%%ext",
         "let id = x => x\nlet a = {let b = id(1); (y, z) => id(z(b, y))}\nlet w = id(id)",
-        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, dict{\"o\": x})}",
+        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, {module N = M(M); x})}",
         "type r = {f: int, g: string}\nlet a = r => switch r { | {f, g: _} => (f, r.g) | _ => (Missing, 1) }",
         "let a = x => {let y = {f: x}; switch y.f { | Dep.A(z) | Dep.B(z) => [z, Dep.A(1)] }}",
         "type p = private [> #a(int)]\nlet a = x => (x[\"o\"], #b(x))\nlet b = ({\"o\": 1, \"p\": #a} :> {\"o\": int})",
