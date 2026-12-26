@@ -1028,11 +1028,11 @@ impl QualifiedModuleComponents {
     /// what is bound around the module, too. Cost: one clone of `env`, two
     /// words and a reference count.
     pub(crate) fn in_environment(self, env: &super::env::Env) -> Self {
-        if let ChildComponentScanState::Pending(cursor) =
-            &mut *self.tables.child_component_scan.borrow_mut()
-        {
-            debug_assert!(cursor.next_index == 0, "a child was asked for before");
-            cursor.working_env = Some(env.clone());
+        match &mut *self.tables.child_component_scan.borrow_mut() {
+            ChildComponentScanState::Pending(cursor) if cursor.next_index == 0 => {
+                cursor.working_env = Some(env.clone());
+            }
+            _ => unreachable!("a child was asked for before"),
         }
         self
     }

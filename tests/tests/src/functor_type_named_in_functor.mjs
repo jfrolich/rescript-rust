@@ -77,6 +77,29 @@ let AppliedDeep = {
 
 let Three = Impl(Arg);
 
+let Applied$1 = {
+  Make: Impl
+};
+
+let i$2 = [v];
+
+let Sub$2 = {
+  i: i$2
+};
+
+let Again = {
+  made: 1,
+  Sub: Sub$2
+};
+
+let Shadowed_made = 1;
+
+let Shadowed = {
+  Applied: Applied$1,
+  Again: Again,
+  made: Shadowed_made
+};
+
 export {
   Impl,
   H,
@@ -89,5 +112,6 @@ export {
   same,
   AppliedDeep,
   Three,
+  Shadowed,
 }
 /* Three Not a pure module */

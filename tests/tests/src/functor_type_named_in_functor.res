@@ -51,3 +51,13 @@ let same = (x: One.u) => (x :> int)
 
 module AppliedDeep = Deep(Arg, ())
 module Three = AppliedDeep.In.Make(Arg)
+
+// Another functor type of the same name, where the functor is applied.
+module Shadowed = {
+  module type F = (X: S) => {
+    type u = private string
+  }
+  module Applied = H({})
+  module Again = Applied.Make(Arg)
+  let made = (Again.made :> int)
+}
