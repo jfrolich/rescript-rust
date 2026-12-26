@@ -15252,7 +15252,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
 | an inline record that escapes | typecore.ml:2646 | R6e |
-| `{x, ...rest}` in a pattern | typecore.ml:1702-1771 | declines (`RecordRest`); no slice has it yet |
+| `{x, ...rest}` in a pattern | typecore.ml:1702-1771 | built, decisions 340-347; typed again in a counterexample: 345, not built |
 
 **What an undone attempt leaves.** `Checker::restore` puts back what was written to a
 node, and forgets the memorized expansions when something was. No pool is cut: a node
@@ -15801,6 +15801,7 @@ Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
 | `B((a, b))` is `B(a, b)` | 1318 | both, both ways | `B(_, _, _)` |
 | duplicate label after the types | 1201 | | `{a: 1, a: "", b: 1}` is a type clash |
 | R6c OWNS: the head of a GADT pattern first (`unify_head_only`) | 1285, 1565 | `(type a, x: g<a>) => switch x { \| I(_) => 1 .. }` | the same with `x: a`, or an abstract `M.t`. Today's checker never had it |
+| R6c OWNS: a rest under an equation (decision 346) | typecore_record_rest.ml:136 | `(type b, e: eq<b, string>, x: pair<int, b>) => switch e { \| Refl => {let {left: _, ...right<b> as r} = x; (r.right, r.right ++ "!")} }` | the rest returned from the case at the equation's type |
 
 **Errors and warnings.** Kind and place of every error above are compared with OCaml; the text of a clash is R8c's.
 Warnings 9, 23, 28, 41, 52, 111 here. 40 and 42 do not exist in this compiler (compiler/ext/warnings.ml).
@@ -15822,6 +15823,46 @@ and or-patterns, left and right, in both drivers; one use, and n uses, of a type
 this one, in scope and not; n types with one label, the label used n times with a known type, the one
 declared first as the one declared last: linear, where OCaml walks the candidates by age.
 The bytes of a type of thousands of constructors of which few are used are measured too.
+
+#### The rest of a record pattern as built: `{a, ...R.t<..> as rest}`
+
+`src/tc/rest.rs`, `rest_tests.rs`. Line numbers are compiler/ml/typecore_record_rest.ml's.
+
+340. **Place.** `Walker::next_field` calls `record_rest` once, after the last field: a label written twice,
+     then the record with the expected type (typecore.ml:1753), then the rest. With a rest there is no
+     warning 9 (1746). A record without one pays the test whether it has one.
+341. **Order of the errors, and their places** (L: the name of the type; P: the pattern; R: the whole rest). No
+     annotation, or none of the form `T<..>`: R. Then at L: the type, the number of its arguments, private, its
+     parameters with the arguments, private again behind an abbreviation, no record, unboxed, stored as an array. The source:
+     unboxed or mutable, P. A field both written and in the rest: R. A field in neither: R. Then a field of the
+     rest at a time, at L: not in the source, another runtime name, another type.
+342. **The type is a generic node** `T<args>` (`newgenty`, 136) and its arguments keep their level, so each use
+     copies the node and shares the arguments. `let {b: _, ...g as r} = {b: None, c: None}` gives an `r` for
+     `g<option<int>>` and for `g<option<string>>`; a parameter that no field uses is one weak variable. What
+     is unified with a field's record is a node of the current level over the same arguments.
+     The rest's type is not the type of a pattern (typecore.ml:5144), so a `let` does not generalize an argument
+     that no field uses, also when the right side is a value. At the end of an item such an argument goes to the
+     level of the unit, as `Ctype.init_def` between the items of a structure does (typemod.ml:1696): a later
+     `let` cannot generalize it. Inside a function it can.
+     The names a `let` exports are in the order of `bound_idents` (typedtree.ml:494-513): the rest before the
+     names in the fields of its record, all others as they are typed. Its place is kept before the first field.
+343. **An unknown source** (`x => {let {...n as r} = x; ..}`) is unified with the rest's type, at L, and the rest's
+     declaration is the source. A source that is a variant stops OCaml with an assertion (87); here it is the error for an
+     annotation of another form, at P, as in today's checker.
+344. **Fields go by position in the source**, found by name through the index of 97: a binary search a field where
+     OCaml walks a list. Two spellings of a type have rows of their own, so rows are never compared. Two
+     polymorphic fields are unified as such, without an instance.
+345. **Typed again in a counterexample: designed, not built.** OCaml types the rest again against `T<_, ..>`
+     (parmatch.ml:1960), which can make a case impossible, and says warning 112 again, at the name. Until then the
+     binder is kept and nothing else is asked, and a unit with a warning 112 declines (`RestOverlap`).
+     `T` will be the type itself; OCaml looks its name up again.
+346. **GADT rows.** A GADT constructor in a pattern declines, so no rest is typed under an equation yet. Nothing here is
+     special to them. HANDED TO R6c: `record_rest_gadt_test.res` (accepted) and
+     `super_errors/record_rest_gadt_escape.res` (refused) must give OCaml's answer once the constructor is taken. Without 342
+     the first is refused at its second use of the rest.
+347. **What declines** does so for its own reason: `@as` on a field, `@unboxed` and inline records of this unit (R6e). From
+     another unit the first two are read here. Owed to R6e with inline records: the tag is one more of the labels
+     the rest leaves out (108-117), which `bridge/rows/patterns.rs` fills from the fields written.
 
 #### R5b-5 as designed: structures, aliases, opens, local modules, warnings, `@deprecated`
 

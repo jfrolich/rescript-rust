@@ -558,6 +558,8 @@ pub enum WarningKind {
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
     PrivateMutation,
+    /// Warning 112, at the `...rest`. `a`: its run in `Pats::overlaps`.
+    RestOverlap,
     /// Warning 30, two declarations of a group with a member of one name. `a`:
     /// its row in `Decls::warnings`.
     DuplicateMember,

@@ -1066,10 +1066,20 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 34] = [
+pub(crate) const KINDS: [(&str, &str); 44] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
+    ("must have the form: ...Type.t", "rest form"),
+    ("requires a type annotation. Use", "rest without type"),
+    ("cannot be used as a record rest", "rest no record"),
+    ("both the explicit pattern and the rest", "rest overlap"),
+    ("not part of the rest type", "rest missing"),
+    ("has runtime representation", "rest name"),
+    ("does not exist in the source record", "rest extra"),
+    ("cannot be used with unboxed record", "rest unboxed"),
+    ("The rest of a record pattern cannot", "rest array"),
+    ("cannot be used on records with mutable", "rest mutable"),
     ("is not a variant type", "no variant"),
     ("is not a subtype of", "subtype"),
     ("must occur on both sides", "or-pattern"),

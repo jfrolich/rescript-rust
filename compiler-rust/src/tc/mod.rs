@@ -15,8 +15,9 @@ pub enum Declined {
     Arity,
     /// An expression that stands alone, a default, a sequence. (R5b-1)
     Expression,
-    /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
-    RecordRest,
+    /// Warning 112, a field both matched with `?` and in the rest of its record:
+    /// OCaml gives it again in a counterexample. (Decision 345, the second commit)
+    RestOverlap,
     /// The value of a polymorphic field that would be typed again too often
     /// (`walk::record::Repeats`).
     RepeatedField,
@@ -171,6 +172,7 @@ pub mod canonical;
 pub mod expand;
 pub mod partial;
 pub mod relate;
+mod rest;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
 pub mod rows;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
@@ -245,6 +247,8 @@ mod walk_tests;
 mod member_oracle;
 #[cfg(test)]
 mod member_tests;
+#[cfg(test)]
+mod rest_tests;
 #[cfg(test)]
 mod driver_tests;
 // The bridge from a checked unit to today's lowering. (R5c)

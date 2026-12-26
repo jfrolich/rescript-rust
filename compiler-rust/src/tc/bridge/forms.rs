@@ -5,7 +5,7 @@
 //! the types has to say here whether it has a tree, and one said to have a tree does not
 //! compile until the builders make it. A form without one sends the unit by the old road.
 
-use super::super::pattern::{IMPLICIT_OPTION, Pat, PatKind};
+use super::super::pattern::{IMPLICIT_OPTION, Pat, PatKind, REST};
 use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
 use crate::parse_arena::{
@@ -35,8 +35,6 @@ pub(crate) enum Missing {
     Coercion,
     /// A pattern `...t` or `#...t`.
     PatternSpread,
-    /// `...rest` in a record pattern.
-    RecordRest,
     /// A pattern on an extensible type.
     ExtensionPattern,
     /// A mark on a pattern that [`pattern`] does not know.
@@ -175,21 +173,22 @@ pub(in crate::tc) enum PatForm {
 }
 
 /// The marks of a pattern (`Pat::flags`) the tree has no node for, and why.
-const MARKS: [(u8, Missing); 5] = {
-    use super::super::pattern::{EXTENSION, FROM_SPREAD, REST, TAGGED, TYPE_SPREAD};
+const MARKS: [(u8, Missing); 4] = {
+    use super::super::pattern::{EXTENSION, FROM_SPREAD, TAGGED, TYPE_SPREAD};
     [
         (FROM_SPREAD, Missing::PatternSpread),
         (TYPE_SPREAD, Missing::PatternSpread),
         (TAGGED, Missing::PolyVariant),
-        (REST, Missing::RecordRest),
         (EXTENSION, Missing::ExtensionPattern),
     ]
 };
 
-/// O(1). Of the marks only the implicit `Some` has a tree: its row is the constructor's.
+/// O(1). Of the marks two have a tree: the implicit `Some`, whose row is the constructor's,
+/// and the `...rest` of a record, which the record's node has.
 /// Any other bit, one this file does not know as well, has none.
 pub(in crate::tc) fn pattern(pat: Pat) -> Result<PatForm, Missing> {
-    let marks = pat.flags & !IMPLICIT_OPTION;
+    let with_tree = IMPLICIT_OPTION | if pat.kind == PatKind::Record { REST } else { 0 };
+    let marks = pat.flags & !with_tree;
     if marks != 0 {
         let known = MARKS.iter().find(|mark| marks & mark.0 != 0);
         return Err(known.map_or(Missing::PatternMark, |mark| mark.1));

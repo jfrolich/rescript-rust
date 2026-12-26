@@ -880,7 +880,7 @@ tests/tests Reexport tests/tests/src/record_label_of_a_52_alias_chain.res
 tests/tests RecordAttribute tests/tests/src/record_name_test.res
 tests/tests Reexport tests/tests/src/record_reexport_alias_test.res
 tests/tests InlineRecord tests/tests/src/record_regression.res
-tests/tests RecordRest tests/tests/src/record_rest_abbreviation_test.res
+tests/tests Expression tests/tests/src/record_rest_abbreviation_test.res
 tests/tests Newtype tests/tests/src/record_rest_gadt_test.res
 tests/tests RecordAttribute tests/tests/src/record_rest_test.res
 tests/tests RecordSpread tests/tests/src/record_spread_cmi_labels_test.res

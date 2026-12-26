@@ -17,7 +17,7 @@ tests/tests Async 11
 tests/tests Coercion 2
 tests/tests Dict 11
 tests/tests Exception 45
-tests/tests Expression 173
+tests/tests Expression 174
 tests/tests ExtensibleType 5
 tests/tests FunctorApplication 1
 tests/tests Include 40
@@ -33,7 +33,6 @@ tests/tests PolyVariantType 1
 tests/tests PrivateType 4
 tests/tests Raw 17
 tests/tests RecordAttribute 7
-tests/tests RecordRest 1
 tests/tests RecordSpread 5
 tests/tests RecursiveModule 8
 tests/tests Reexport 4

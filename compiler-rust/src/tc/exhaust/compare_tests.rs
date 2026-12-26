@@ -544,8 +544,8 @@ fn an_untagged_variant_declines() {
 
 /// A counterexample keeps the `...rest` of the record it was made after, through
 /// the typing of it too. The text is OCaml's for
-/// `(x: r) => switch x { | {a: 1, ...s as rest} => 0 }`. The walk declines such a
-/// pattern yet (`Declined::RecordRest`), so its rows are made here.
+/// `(x: r) => switch x { | {a: 1, ...s as rest} => 0 }`. Its rows are made
+/// here, so that nothing else is in the pool.
 #[test]
 fn a_counterexample_keeps_the_rest_of_a_record() {
     with_stack(rest);

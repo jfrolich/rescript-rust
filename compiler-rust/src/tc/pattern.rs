@@ -9,6 +9,7 @@ use super::decl::{
 use super::decl_constraints::is_polymorphic;
 use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
+use super::rest::Matched;
 use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, WarningKind};
 use super::segment::EXTENDED;
 use super::tag_pattern::{RowIndexes, TagPattern, Tagged};
@@ -56,7 +57,7 @@ pub enum PatKind {
     Variant,
     /// `first`: two words a field, by position in the declaration: the
     /// member with [`FIELD_OPTIONAL`], and the pattern. With [`REST`] one
-    /// more word at the end, the binder of the rest.
+    /// more word at the end, the binder of the rest, which is `a` too.
     Record,
     /// `first`: the elements, one word each.
     Array,
@@ -211,6 +212,14 @@ pub struct Pats {
     /// variables have binders, which are armed.
     again: bool,
     frames: Vec<PatFrame>,
+    /// The record patterns with a `...rest`: the row and the binder of the rest, in the
+    /// order of the rows.
+    pub rests: Vec<[u32; 2]>,
+    /// The place in `WalkState::variables` kept for the rest of each open record
+    /// pattern of a `let` ([`Walker::keep_rest`]), the innermost last.
+    kept: Vec<u32>,
+    /// What rows of `WarningKind::RestOverlap` say: a count and that many names.
+    pub overlaps: Vec<u32>,
     /// Scratch of [`Walker::as_type`]: patterns to look at, and in order.
     pub work: Vec<u32>,
     order: Vec<u32>,
@@ -251,6 +260,9 @@ impl Pats {
             left: _,
             again,
             frames,
+            rests,
+            kept,
+            overlaps,
             work,
             order,
         } = self;
@@ -264,6 +276,9 @@ impl Pats {
         types.clear();
         *again = false;
         frames.clear();
+        rests.clear();
+        kept.clear();
+        overlaps.clear();
         work.clear();
         order.clear();
     }
@@ -448,12 +463,12 @@ impl<'a> Walker<'a> {
                 return self.enter_construct_pattern(node, expected, loc);
             }
             PatternDesc::Ppat_record(record) => {
-                if record.2.is_some() {
-                    return Err(Stop::Declined(Declined::RecordRest));
-                }
                 self.w.pats.frames.push(frame);
+                if record.2.is_some() && binds == BinderKind::Let {
+                    self.keep_rest();
+                }
                 let fields = arena.pat_field_list(record.0);
-                return self.enter_record_pattern(fields, expected, loc);
+                return self.enter_record_pattern(fields, expected, loc, binds);
             }
             PatternDesc::Ppat_variant(tag) => {
                 self.w.pats.frames.push(frame);
@@ -509,7 +524,7 @@ impl<'a> Walker<'a> {
                 self.leave_pattern();
                 Ok(self.typed(frame.node, PatKind::Or, NONE, first, 2, frame.expected))
             }
-            PatternDesc::Ppat_record(..) => self.resume_record_pattern(at, part),
+            PatternDesc::Ppat_record(..) => self.resume_record_pattern(at, part, binds),
             PatternDesc::Ppat_constraint(parts) => Ok(self.resume_annotated(frame, parts.0, part)),
             _ => {
                 let named = matches!(
@@ -1093,6 +1108,7 @@ impl<'a> Walker<'a> {
         fields: &'a [PatternRecordField],
         expected: Ty,
         loc: u32,
+        binds: BinderKind,
     ) -> Result<PatFlow, Stop> {
         if !fields.is_empty() {
             self.no_record_on_dict(expected, loc)?;
@@ -1113,7 +1129,25 @@ impl<'a> Walker<'a> {
                 self.w.values[at] |= FIELD_OPTIONAL;
             }
         }
-        self.next_field(fields, loc)
+        self.next_field(fields, loc, binds)
+    }
+
+    /// The names of a `let` are in the order of `Typedtree.bound_idents`
+    /// (compiler/ml/typedtree.ml:494-513), which its unit and its module export them
+    /// in. That is the order they are typed in, but for the rest of a record: it is
+    /// typed after the fields and comes before their names. So its place is kept
+    /// before the first field. The variables of a case stay in the order typed. O(1).
+    fn keep_rest(&mut self) {
+        self.w.pats.kept.push(self.w.variables.len() as u32);
+        self.w.variables.push(Binder(NONE));
+        self.w.pats.types.push(Ty(NONE));
+    }
+
+    /// The rest is typed, the last variable: it goes to the place kept. O(1).
+    fn place_rest(&mut self) {
+        let at = self.w.pats.kept.pop().expect("a place is kept") as usize;
+        self.w.variables.swap_remove(at);
+        self.w.pats.types.swap_remove(at);
     }
 
     /// The first slot of the fields of the innermost frame. O(1).
@@ -1186,7 +1220,12 @@ impl<'a> Walker<'a> {
     }
 
     /// The field of the innermost frame's state, or the record's row (1713-1771).
-    fn next_field(&mut self, fields: &'a [PatternRecordField], loc: u32) -> Result<PatFlow, Stop> {
+    fn next_field(
+        &mut self,
+        fields: &'a [PatternRecordField],
+        loc: u32,
+        binds: BinderKind,
+    ) -> Result<PatFlow, Stop> {
         let arena = self.annot.arena;
         let frame = *self.w.pats.frames.last().expect("a frame is open");
         let (base, state) = (frame.base as usize, frame.state as usize);
@@ -1236,16 +1275,52 @@ impl<'a> Walker<'a> {
             .c
             .unify(record, frame.expected)
             .map_err(|_clash| self.pattern_clash(loc))?;
-        let first = self.fields(base + RECORD_FIELDS, state);
+        let PatternDesc::Ppat_record(written) = &arena.get_pat(frame.node).ppat_desc else {
+            unreachable!("a record");
+        };
+        let (mut flags, mut binder) = (0, NONE);
+        if let Some(rest) = &written.2 {
+            let matched = Matched {
+                node: frame.node,
+                loc,
+                record,
+                slots: base + RECORD_FIELDS,
+                count: state,
+            };
+            (flags, binder) = (REST, self.record_rest(rest, matched, binds)?.0);
+            if binds == BinderKind::Let {
+                self.place_rest();
+            }
+        }
+        let mut first = self.fields(base + RECORD_FIELDS, state);
+        if flags & REST != 0 {
+            if first == NONE {
+                first = self.w.pats.lists.len() as u32;
+            }
+            self.w.pats.lists.push(binder);
+        }
         self.leave_pattern();
-        let pat = self.row(PatKind::Record, 0, NONE, first, state, frame.expected, loc);
+        let pat = self.row(
+            PatKind::Record,
+            flags,
+            binder,
+            first,
+            state,
+            frame.expected,
+            loc,
+        );
+        if flags & REST != 0 {
+            self.w.pats.rests.push([pat, binder]);
+        }
         Ok(self.written(frame.node, pat, frame.expected, NONE))
     }
 
-    /// Whether a record pattern is written without `_`. O(1).
+    /// Whether a record pattern is written without `_` and `...rest` (1746). O(1).
     fn is_closed(&self, node: PatIdx) -> bool {
         match &self.annot.arena.get_pat(node).ppat_desc {
-            PatternDesc::Ppat_record(record) => record.1 == ClosedFlag::Closed,
+            PatternDesc::Ppat_record(record) => {
+                record.1 == ClosedFlag::Closed && record.2.is_none()
+            }
             _ => false,
         }
     }
@@ -1285,7 +1360,12 @@ impl<'a> Walker<'a> {
     }
 
     /// The pattern of a field is typed.
-    fn resume_record_pattern(&mut self, at: usize, part: u32) -> Result<PatFlow, Stop> {
+    fn resume_record_pattern(
+        &mut self,
+        at: usize,
+        part: u32,
+        binds: BinderKind,
+    ) -> Result<PatFlow, Stop> {
         let arena = self.annot.arena;
         let frame = self.w.pats.frames[at];
         let pattern = arena.get_pat(frame.node);
@@ -1315,7 +1395,7 @@ impl<'a> Walker<'a> {
             part
         };
         self.w.pats.frames[at].state += 1;
-        self.next_field(fields, pattern.ppat_loc.0)
+        self.next_field(fields, pattern.ppat_loc.0, binds)
     }
 
     /// The member of the predefined `Some`. O(1).
@@ -1698,7 +1778,7 @@ impl<'a> Walker<'a> {
     /// part of an or-pattern it is the binder the left part made; when `node`
     /// was typed before, the one it got then, with the new type.
     /// Amortized O(1), 1 step for a binder made.
-    fn variable(
+    pub(super) fn variable(
         &mut self,
         node: PatIdx,
         name: &StringLoc,
