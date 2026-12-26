@@ -21,6 +21,7 @@ pub(crate) mod equal;
 pub mod op;
 pub mod printer;
 pub mod program_printer;
+pub(crate) mod scope;
 pub mod source_map;
 #[cfg(test)]
 pub(crate) mod test_util;
