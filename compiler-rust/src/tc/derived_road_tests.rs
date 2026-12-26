@@ -196,10 +196,13 @@ fn a_type_that_only_a_plan_names_is_read() {
         ..deriving(CheckerChoice::Old)
     };
     let text = "@spice.decode type t = {x: int}";
-    match both(&library.registry, options, false, text) {
+    match both(&library.registry, options.clone(), false, text) {
         Ok(Same { road, error, answer }) => assert_eq!((road, error), (Road::New, None), "{answer:?}"),
         Err(difference) => panic!("{difference}"),
     }
+    // `both` compared the reads; here is that this one is among them.
+    compile_source_in_process(text, "Case.res", "Case", &options, &library.registry, false, None)
+        .unwrap();
     let reads = format!("{:?}", read().1);
     assert!(reads.contains("Last") && reads.contains("decodeError"), "{reads}");
 }
