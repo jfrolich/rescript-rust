@@ -228,7 +228,8 @@ fn answers_are_those_of_all_values() {
         for q in 0..n {
             let mut rows = vec![];
             m.minimal_before(&mut T, &cases, q, &mut rows);
-            let each = m.minimal_before_each(&mut T, &cases, q);
+            let mut each = vec![];
+            m.minimal_before_each(&mut T, &cases, q, &mut each);
             assert_eq!(rows, each, "round {round} case {q}: mins before, type {t}");
             let before = (0..q).filter(|&i| !guard[i]).fold(0, |s, i| s | sets[i]);
             let used = sets[q] & !before != 0;

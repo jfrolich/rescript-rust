@@ -3037,7 +3037,10 @@ impl Matrix {
     /// again. Here a case that another before it, or a later one before `case`,
     /// covers is marked once, in `Classes::covered`: what covers it matches all it
     /// does, so it is compatible with `case` whenever that one is, and would go each
-    /// time. Of equal cases the first stays.
+    /// time. Of equal cases the first stays. The last case is not marked: none asks.
+    ///
+    /// With a tag that is absent this does not hold (`#a` covers `_`, which covers the
+    /// absent `#b`, which `#a` does not), so such a match goes OCaml's way.
     ///
     /// A step for each case before it that counts or for each candidate,
     /// whichever are fewer, and those of [`Matrix::relate`]: one question a case not
@@ -3049,6 +3052,10 @@ impl Matrix {
         case: usize,
         out: &mut Vec<u32>,
     ) {
+        if self.any_empty {
+            self.minimal_before_each(types, cases, case, out);
+            return;
+        }
         self.gather_before(case);
         let mut set = std::mem::take(&mut self.set);
         set.retain(|&other| {
@@ -3064,7 +3071,10 @@ impl Matrix {
         });
         set.sort_unstable_by_key(|&other| std::cmp::Reverse(other));
         out.extend(set.iter().map(|&other| cases[other as usize]));
-        if self.classes.counting.binary_search(&(case as u32)).is_ok() {
+        let counting = &self.classes.counting;
+        if counting.last() != Some(&(case as u32))
+            && counting.binary_search(&(case as u32)).is_ok()
+        {
             self.mark_covered(types, cases, case, &set);
         }
         self.set = set;
@@ -3072,6 +3082,11 @@ impl Matrix {
 
     /// `case` counts for those after it: mark it when one of `before`, those
     /// before it that are compatible with it, covers it, else those of them it covers.
+    ///
+    /// No case of `before` covers another one of them. So when `case` covers two, none
+    /// covers `case`: it would cover both. That is not asked then: of a tag and a `_` the
+    /// question reads the row of the type.
+    ///
     /// A step for each, and those of [`Matrix::relate`], at most twice.
     fn mark_covered(
         &mut self,
@@ -3080,19 +3095,26 @@ impl Matrix {
         case: usize,
         before: &[u32],
     ) {
-        for &other in before {
-            #[cfg(test)]
-            steps::tick();
-            if self.relate(types, Relation::Covers, cases[other as usize], cases[case]) {
-                self.classes.covered[case] = true;
-                return;
-            }
-        }
+        let mut covered = 0;
         for &other in before {
             #[cfg(test)]
             steps::tick();
             if self.relate(types, Relation::Covers, cases[case], cases[other as usize]) {
                 self.classes.covered[other as usize] = true;
+                covered += 1;
+            }
+        }
+        if covered > 1 {
+            return;
+        }
+        for &other in before {
+            #[cfg(test)]
+            steps::tick();
+            if self.relate(types, Relation::Covers, cases[other as usize], cases[case]) {
+                // Of equal ones the first stays.
+                self.classes.covered[other as usize] = false;
+                self.classes.covered[case] = true;
+                return;
             }
         }
     }
@@ -3121,14 +3143,14 @@ impl Matrix {
     }
 
     /// What [`Matrix::minimal_before`] answers, as OCaml finds it: the covered ones are
-    /// looked for among the compatible ones of each case.
-    #[cfg(test)]
+    /// looked for among the compatible ones of each case, by [`Matrix::minimize`].
     pub fn minimal_before_each(
         &mut self,
         types: &mut impl Types,
         cases: &[u32],
         case: usize,
-    ) -> Vec<u32> {
+        out: &mut Vec<u32>,
+    ) {
         self.gather_before(case);
         let mut set = std::mem::take(&mut self.set);
         set.retain(|&other| {
@@ -3144,7 +3166,7 @@ impl Matrix {
         set.sort_unstable_by_key(|&other| std::cmp::Reverse(other));
         self.set = set;
         self.minimize(types, cases);
-        self.set.iter().map(|&case| cases[case as usize]).collect()
+        out.extend(self.set.iter().map(|&case| cases[case as usize]));
     }
 
     /// `every_satisfiables` of a case against `rows`: nothing when it is of

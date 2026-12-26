@@ -15598,7 +15598,10 @@ and those that stay above it. The tree costs each case's own parts once.
   (2425) looks for the ones that cover each other among those, for every case again.
   `minimal_before` marks a covered case once. What covers it matches all it does, so it is
   compatible with a later case whenever the covered one is. `minimal_before_each` is
-  OCaml's way, for the tests.
+  OCaml's way, for the tests and for a match with an absent tag, where covering is not
+  transitive. A case that covers two before it is not asked for its own cover, and the last
+  case not at all: of a tag and a `_` that question reads the whole row, so `#a | #b .. | _`
+  would cost the square (`a_match_reads_the_row_once`).
 - *Three products beside it*: a guarded `_` asks every case before it that counts;
   a literal under an untagged payload looks through the constructors of the types around it
   (`Exhaust::shadowing`); and `Grouping::Covered`, the variables of one guarded case, looks
