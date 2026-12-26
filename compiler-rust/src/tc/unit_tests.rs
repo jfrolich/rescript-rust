@@ -76,7 +76,8 @@ const BOTH: &[(&str, Says)] = &[
     ("type tNN = {f: {g: int}}", Scan(Declined::InlineRecord)),
     ("type tNN = A({x: int})", Scan(Declined::InlineRecord)),
     ("type tNN = A | ...int", Scan(Declined::VariantSpread)),
-    ("type tNN = | A: tNN", Scan(Declined::GadtConstructor)),
+    ("type tNN = | A: tNN", Walk(Stop::Error)),
+    ("type rec tNN = | A: tNN", Checked),
     ("@unboxed type tNN = A(int)", Scan(Declined::Unboxed)),
     (
         "@tag(\"k\") type tNN = A(int)",

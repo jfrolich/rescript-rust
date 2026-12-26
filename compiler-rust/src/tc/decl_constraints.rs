@@ -286,6 +286,9 @@ impl Decls {
                             member(self, annot, argument);
                         }
                     }
+                    if let Some(result) = constructor.pcd_res {
+                        member(self, annot, result);
+                    }
                 }
             }
             TypeKind::Ptype_abstract | TypeKind::Ptype_open => {}
