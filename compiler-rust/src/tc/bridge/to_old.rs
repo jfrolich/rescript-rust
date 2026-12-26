@@ -88,8 +88,7 @@ use crate::types::type_expr::{
     RowFieldRef, TypeArg, TypeArgLabel, TypeArgList, TypeDesc, TypeExprRef, TypeRefList,
 };
 use crate::types::variant_runtime::{
-    Block, Configuration, ConstructorCase, ConstructorReference, Layout, LayoutRef, LiteralTag, Tag,
-    TaggedBlock,
+    Block, Configuration, ConstructorCase, ConstructorReference, Layout, LayoutRef, Tag, TaggedBlock,
 };
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
@@ -1836,7 +1835,7 @@ mod tests {
     use crate::tc::steps;
     use crate::types::shared_store::SharedTypePool;
     use crate::types::variant_runtime::{
-        BlockType, ClassBlocks, ClassName, Instance, ShapeAllocation, ValueShape,
+        BlockType, ClassBlocks, ClassName, Instance, LiteralTag, ShapeAllocation, ValueShape,
     };
 
     const N: u32 = 10_000;

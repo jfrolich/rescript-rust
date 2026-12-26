@@ -1147,9 +1147,9 @@ fn repeated_types_compile_as_todays() {
         "type v = Far.v = A | B(int)\nlet x = B(1)\nlet f = (y: Far.v) => switch y { | A => x | B(_) => A }",
         "type r<'a> = Far.r<'a> = {a: 'a, mutable b?: int}\nlet f = (x: Far.r<int>) => x.a\nlet y = f({a: 1})",
         "type v = Far.v = private A | B(int)\nlet f = (x: v) => switch x { | A => 0 | B(n) => n }",
-        "type u = K | L(u)\ntype v = u = K | L(u)\nlet f = (x: v): u => L(x)\nlet y = f(K)",
+        "type rec u = K | L(u)\ntype v = u = K | L(u)\nlet f = (x: v): u => L(x)\nlet y = f(K)",
         "type rec g<'a> = Far.g<'a> = N(int): g<int> | M: g<string>\nlet x = N(1)",
-        "type rec t = private u = A | B(t) and u = A | B(u)\nlet f = x => switch x { | A => 0 | B(_) => 1 }",
+        "type rec t = u = private A | B(t) and u = A | B(u)\nlet f = x => switch x { | A => 0 | B(_) => 1 }",
     ];
     compile_as_todays(&library, &[&[]], &texts);
 }

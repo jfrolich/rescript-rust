@@ -878,20 +878,20 @@ fn private_and_repeated_types_are_linear() {
                     format!("{own}{at} = {other}A{at} | B{at}({own}{})", next(at, n))
                 })
             };
-            all("u", "") + &all("t", &format!("{private}u# = "))
+            all("u", "") + &all("t", &format!("u# = {private}"))
         };
         linear("repeated types", repeated, true, 200);
     }
 }
 
-/// `type rec t = private X.t = A | B(t)`, a thousand times over: each repeats the one
+/// `type rec t = X.t = private A | B(t)`, a thousand times over: each repeats the one
 /// before. OCaml compares two of its members by their expansions, which are as long.
 #[test]
 fn a_chain_of_repeated_private_types_ends() {
     let steps_at = |n: usize| {
         let mut text = "type rec t0 = A | B(t0)\n".to_string();
         for at in 1..=n {
-            text += &format!("type rec t{at} = private t{} = A | B(t{at})\n", at - 1);
+            text += &format!("type rec t{at} = t{} = private A | B(t{at})\n", at - 1);
         }
         let (arena, structure) = parsed(&text);
         let mut side = NewSide::new();

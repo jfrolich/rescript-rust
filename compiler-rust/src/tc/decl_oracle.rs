@@ -2471,7 +2471,8 @@ impl NewSide {
             instance.push(node(manifest.body));
             assert_eq!(
                 self.print(&instance, Nodes::Instance),
-                self.print(&roots, Nodes::Instance)
+                // Without the members of a type that repeats another.
+                self.print(&roots[..=arity], Nodes::Instance)
             );
         }
         for member in &members {

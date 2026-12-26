@@ -17,7 +17,7 @@ use super::Stop;
 use super::decl::{
     ABSTRACT, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
     MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, OPEN, PRIVATE, RECORD, RECORD_ARRAY,
-    STATED, VARIANT, own_type,
+    STATED, VARIANT, own_type, predefined_index,
 };
 use super::decl_properties::{INJECTIVE, INV, NEG, POS};
 use super::expand::{ExpandMode, MAY_NEG, MAY_POS};
@@ -236,6 +236,10 @@ impl Shape {
                 self.tag_name.clone_from(&layout.matching_facts.tag_name);
                 self.cases.extend(layout.constructors.iter().map(case_of));
             }
+        } else {
+            // The one predefined type that is (compiler/ml/predef.ml:365).
+            const UNKNOWN: u32 = predefined_index("unknown");
+            self.unboxed = type_index == UNKNOWN;
         }
         self.arity = usize::from(row.arity);
         self.manifest = row.manifest;
@@ -708,7 +712,9 @@ impl Declarations {
         if have.unboxed != want.unboxed && !wanted_abstract {
             return Ok(Some(Difference::Unboxed));
         }
-        if have.tag_name != want.tag_name && !wanted_abstract {
+        // An abstract type of the interface has no tag, and does not hide one
+        // (compiler/ml/includecore.ml:601-618).
+        if have.tag_name != want.tag_name {
             return Ok(Some(Difference::TagName));
         }
         match (own_kind, wanted_kind) {

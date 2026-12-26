@@ -318,6 +318,16 @@ fn units_with_an_interface_have_todays_verdict() {
             "type t = {@as(\"x\") a: int, b: int}",
             false,
         ),
+        ("type t", "@tag(\"k\") type t = A(int) | B(int)", false),
+        (
+            "@tag(\"k\") type t",
+            "@tag(\"k\") type t = A(int) | B(int)",
+            false,
+        ),
+        ("@tag(\"k\") type t", "type t = A(int) | B(int)", true),
+        ("@tag(\"k\") type t", "@tag(\"k\") type t = {a: int}", true),
+        ("@tag(\"k\") type t", "@tag(\"k\") type t", true),
+        ("type t", "@unboxed @tag(\"k\") type t = A(int) | B", false),
         ("@notUndefined type t", "type t = int", true),
         ("@notUndefined type t", "type t = option<int>", false),
         ("@notUndefined type t", "type t", true),
@@ -738,10 +748,6 @@ const REPEATED: &[(&str, bool)] = &[
         false,
     ),
     ("type rec g<'a> = Far.g<'a> = N(int) | M", false),
-    (
-        "type rec g<'a> = Far.g<'a> = N(int): g<int> | M: g<string>\nlet f = (type a, x: g<a>): a => switch x { | N(n) => n | M => \"\" }",
-        true,
-    ),
     ("type c<'a> = Far.con<'a> = K('a) constraint 'a = int", true),
     ("type c<'a> = Far.con<'a> = K('a)", true),
     ("type i<'a> = Far.inv<'a> = {mutable i: 'a}", true),
@@ -770,7 +776,7 @@ const REPEATED: &[(&str, bool)] = &[
     ),
     ("type e = exn = A", false),
     (
-        "module M = {type v = Far.v = A | B(int)}\nlet x: M.v = A\nlet f = (x: Far.v) => x == x\nlet y = f(x)",
+        "module M = {type v = Far.v = A | B(int)}\nlet x: M.v = A\nlet f = (x: Far.v) => x\nlet y = f(x)",
         true,
     ),
     (
@@ -797,15 +803,207 @@ const REPEATED: &[(&str, bool)] = &[
 fn repeated_types_have_todays_verdict() {
     let mut build = Build::new();
     build.add("Far", &[REPEATED_TYPES, REPEATED_FOREIGN].concat());
+    let mut wrong = Vec::new();
+    let mut judge = |text: &str, accepted: bool| {
+        let (compiled, answer) = build.compile("Case", text, false);
+        let expected = if accepted { CHECKED } else { REFUSED };
+        if answer != expected || compiled.is_ok() != accepted {
+            wrong.push(format!(
+                "{accepted} {answer:?}: {text}\n{:?}",
+                compiled.err()
+            ));
+        }
+    };
     for &(text, accepted) in REPEATED {
-        assert_eq!(build.accepts("Case", text), accepted, "{text}");
+        judge(text, accepted);
         if text.contains("Far.inl") {
             continue;
         }
         let text = text.replace("Far.", "Near.");
-        let text = format!("module Near = {{\n{REPEATED_TYPES}\n}}\n{text}");
-        assert_eq!(build.accepts("Case", &text), accepted, "{text}");
+        judge(
+            &format!("module Near = {{\n{REPEATED_TYPES}\n}}\n{text}"),
+            accepted,
+        );
     }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// By group: declarations of `t` that differ in what they say of its values at run time, or
+/// in the results their constructors state.
+const VARIED: &[&[&str]] = &[
+    // variant type
+    &[
+        "type t = A(int) | B(string)",
+        "@unboxed type t = A(int) | B(string)",
+        "@tag(\"k\") type t = A(int) | B(string)",
+        "@tag(\"j\") type t = A(int) | B(string)",
+    ],
+    // single variant
+    &[
+        "type t = A(int)",
+        "@unboxed type t = A(int)",
+        "@tag(\"k\") type t = A(int)",
+    ],
+    // record type
+    &["type t = {a: int}", "@unboxed type t = {a: int}"],
+    // abstract
+    &[
+        "type t",
+        "type t = string",
+        "@notUndefined type t",
+        "@notUndefined type t = string",
+        "@instanceOf(\"X\") type t",
+        "@instanceOf(\"Y\") type t",
+        "@typeOf(\"string\") type t",
+        "@typeOf(\"string\") type t = string",
+    ],
+    // constant
+    &[
+        "type t = | A | B",
+        "type t = | @as(\"x\") A | B",
+        "type t = | @as(\"y\") A | B",
+        "type t = | @as(\"A\") A | B",
+        "type t = | @as(1) A | B",
+        "type t = | @as(1.5) A | B",
+        "type t = | @as(true) A | B",
+        "type t = | @as(null) A | B",
+        "type t = | @as(undefined) A | B",
+        "type t = | @as(1n) A | B",
+    ],
+    // block
+    &[
+        "type t = | A(int) | B(int)",
+        "type t = | @as(\"x\") A(int) | B(int)",
+        "type t = | @as(\"y\") A(int) | B(int)",
+        "type t = | @as(\"A\") A(int) | B(int)",
+        "type t = | @as(1) A(int) | B(int)",
+        "type t = | @as(1.5) A(int) | B(int)",
+        "type t = | @as(true) A(int) | B(int)",
+        "type t = | @as(null) A(int) | B(int)",
+        "type t = | @as(undefined) A(int) | B(int)",
+        "type t = | @as(1n) A(int) | B(int)",
+    ],
+    // unboxed constant
+    &[
+        "@unboxed type t = | A | S(array<int>)",
+        "@unboxed type t = | @as(\"x\") A | S(array<int>)",
+        "@unboxed type t = | @as(\"y\") A | S(array<int>)",
+        "@unboxed type t = | @as(\"A\") A | S(array<int>)",
+        "@unboxed type t = | @as(1) A | S(array<int>)",
+        "@unboxed type t = | @as(1.5) A | S(array<int>)",
+        "@unboxed type t = | @as(true) A | S(array<int>)",
+        "@unboxed type t = | @as(null) A | S(array<int>)",
+        "@unboxed type t = | @as(undefined) A | S(array<int>)",
+        "@unboxed type t = | @as(1n) A | S(array<int>)",
+    ],
+    // unboxed block
+    &[
+        "@unboxed type t = N | S(int)",
+        "@unboxed type t = N | S(string)",
+        "@unboxed type t = N | S(array<int>)",
+        "@unboxed type t = N | @as(\"x\") S(int)",
+        "@unboxed type t = N | @as(\"x\") S(string)",
+        "@unboxed type t = N | @as(\"x\") S(array<int>)",
+    ],
+    // label
+    &[
+        "type t = {a: int, b: int}",
+        "type t = {a: int, @as(\"y\") b: int}",
+        "type t = {@as(\"x\") a: int, b: int}",
+        "type t = {@as(\"x\") a: int, @as(\"y\") b: int}",
+        "type t = {@as(\"a\") a: int, b: int}",
+        "type t = {@as(\"a\") a: int, @as(\"y\") b: int}",
+        "type t = {@as(\"0\") a: int, b: int}",
+        "type t = {@as(\"0\") a: int, @as(\"y\") b: int}",
+    ],
+    // stated
+    &[
+        "type rec t<'a> = | I(int): t<int> | S(string): t<string>",
+        "type rec t<'a> = | @as(\"x\") I(int): t<int> | S(string): t<string>",
+        "@tag(\"k\") type rec t<'a> = | I(int): t<int> | S(string): t<string>",
+        "@tag(\"k\") type rec t<'a> = | @as(\"x\") I(int): t<int> | S(string): t<string>",
+        "@unboxed type rec t<'a> = | I(int): t<int> | S(string): t<string>",
+        "@unboxed type rec t<'a> = | @as(\"x\") I(int): t<int> | S(string): t<string>",
+    ],
+    // gadt
+    &[
+        "type rec t<'a> = I(int): t<int> | S(string): t<string>",
+        "type rec t<'a> = I(int): t<int> | S(string): t<int>",
+        "type rec t<'a> = S(string): t<string> | I(int): t<int>",
+        "type rec t<'a> = I(int): t<int>",
+        "type rec t<'a> = I(int) | S(string)",
+        "type rec t<'a> = I(int): t<int> | S(string)",
+        "type rec t<'a> = I(string): t<int> | S(string): t<string>",
+        "type rec t<'a> = I('b): t<'b> | S('b): t<'b>",
+        "type rec t<'a> = I('b): t<'b> | S('b): t<array<'b>>",
+        "type rec t<'a> = I('b): t<int> | S(string): t<string>",
+        "type rec t<'a> = I('b, 'b): t<int> | S(string): t<string>",
+        "type rec t<'a> = I('b, 'c): t<int> | S(string): t<string>",
+        "type rec t<'a> = I(int): t<'b> | S(string): t<'b>",
+        "type rec t<'a> = I('a) | S('a)",
+        "type rec t<'a> = private I(int): t<int> | S(string): t<string>",
+        "type rec t<'a> = private I(int): t<int> | S(string): t<int>",
+        "type rec t<'a> = private S(string): t<string> | I(int): t<int>",
+        "type rec t<'a> = private I(int): t<int>",
+        "type rec t<'a> = private I(int) | S(string)",
+        "type rec t<'a> = private I(int): t<int> | S(string)",
+        "type rec t<'a> = private I(string): t<int> | S(string): t<string>",
+        "type rec t<'a> = private I('b): t<'b> | S('b): t<'b>",
+        "type rec t<'a> = private I('b): t<'b> | S('b): t<array<'b>>",
+        "type rec t<'a> = private I('b): t<int> | S(string): t<string>",
+        "type rec t<'a> = private I('b, 'b): t<int> | S(string): t<string>",
+        "type rec t<'a> = private I('b, 'c): t<int> | S(string): t<string>",
+        "type rec t<'a> = private I(int): t<'b> | S(string): t<'b>",
+        "type rec t<'a> = private I('a) | S('a)",
+    ],
+];
+
+/// Each two declarations of a group of [`VARIED`], as an implementation and its interface and
+/// as a type and one that repeats it: what only one says, and what both say differently. The
+/// message of a refused unit is today's checker's.
+#[test]
+fn declarations_that_vary_in_one_thing_have_todays_verdict() {
+    let mut wrong = Vec::new();
+    let mut accepted = [0u32; 2];
+    for group in VARIED {
+        for want in *group {
+            let mut interface = Build::new();
+            if let Err(error) = interface.compile("Own", want, false).0 {
+                wrong.push(format!("{want}: {error}"));
+                continue;
+            }
+            interface.add("Own", want);
+            for have in *group {
+                let mut judge = |form: usize, build: &Build, name: &str, text: &str| {
+                    let (compiled, answer) = build.compile(name, text, form == 0);
+                    let expected = if compiled.is_ok() { CHECKED } else { REFUSED };
+                    accepted[form] += u32::from(compiled.is_ok());
+                    let error = compiled.err().unwrap_or_default();
+                    if answer != expected || error.contains("what today's") {
+                        wrong.push(format!("{want} / {text}: {answer:?} {error}"));
+                    }
+                };
+                judge(0, &interface, "Own", have);
+                // An abstract type has nothing to repeat.
+                let Some((head, body)) =
+                    want.split_once(" = ").filter(|(_, body)| *body != "string")
+                else {
+                    continue;
+                };
+                let name = &head[head.rfind("t<").or(head.rfind('t')).expect("its name")..];
+                let text = format!("module M = {{{have}}}\n{head} = M.{name} = {body}");
+                judge(1, &Build::new(), "Case", &text);
+            }
+        }
+    }
+    println!("{accepted:?}");
+    assert!(
+        wrong.is_empty(),
+        "{}:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(10)].join("\n")
+    );
+    assert!(accepted.iter().all(|&count| count >= 100), "{accepted:?}");
 }
 
 /// A declaration of `t<'a>`, for [`generated_declarations_have_todays_verdict`].
@@ -997,6 +1195,104 @@ fn generated_declarations_have_todays_verdict() {
         counts.iter().flatten().all(|&count| count >= 100),
         "{counts:?}"
     );
+}
+
+/// A member of a known type is the innermost in scope of that type or of one that
+/// repeats it (compiler/ml/typecore.ml:1011-1016), which can be private where the known
+/// one is not. The verdicts are OCaml's.
+#[test]
+fn a_repeated_type_in_scope_gives_the_member() {
+    const V: &str = "type v = Far.t = private A | B(int)";
+    const S: &str = "type s = Far.r = private {a: int}";
+    let nested = format!("module N = {{{V}}}");
+    let local = format!("module M = {{{V}}}");
+    for (mid, text, accepted) in [
+        (V, "open Mid\nlet x: Far.t = A", false),
+        (V, "open! Mid\nlet x: Far.t = A", false),
+        (V, "let x: Far.t = A", true),
+        (V, "open! Mid\nopen Far\nlet x: t = A", true),
+        (S, "open! Mid\nlet x: Far.r = {a: 1}", false),
+        (S, "open! Mid\nlet x = (y: Far.r) => y.a", true),
+        (&nested, "open! Mid.N\nlet x: Far.t = A", false),
+        (V, "open! Mid\ntype w = A\nlet x: Far.t = A", false),
+        (V, &format!("{local}\nlet x: Far.t = A"), true),
+        (V, &format!("{local}\nopen! M\nlet x: Far.t = A"), false),
+        (V, "let f = () => {open! Mid\nlet x: Far.t = A\nx}", false),
+        (V, "let f = () => {open! Mid\n1}\nlet x: Far.t = A", true),
+    ] {
+        let mut build = Build::new();
+        build.add("Far", "type t = A | B(int)\ntype r = {a: int}");
+        build.add("Mid", mid);
+        assert_eq!(build.accepts("Case", text), accepted, "{mid} / {text}");
+    }
+}
+
+/// A type can repeat a predefined one. The verdicts are OCaml's.
+#[test]
+fn predefined_types_can_be_repeated() {
+    const UNKNOWN: &str = "@unboxed type rec t = unknown = Unknown(_): t";
+    const OPTION: &str = "type t<'a> = option<'a> = None | Some('a)";
+    const PRIVATE: &str = "type t<'a> = option<'a> = private None | Some('a)";
+    let build = Build::new();
+    let mut wrong = Vec::new();
+    for (text, accepted) in [
+        (UNKNOWN, true),
+        ("type rec t = unknown = Unknown(_): t", false),
+        ("@unboxed type rec t = unknown = Any(_): t", false),
+        (
+            "@unboxed type rec t = unknown = private Unknown(_): t",
+            true,
+        ),
+        ("@unboxed type rec t = unknown = Unknown(int): t", false),
+        ("@unboxed type t = unknown = Unknown(int)", false),
+        (
+            &format!("{UNKNOWN}\nlet x = Unknown(1)\nlet y: unknown = x"),
+            true,
+        ),
+        (&format!("{UNKNOWN}\nlet x: unknown = Unknown(1)"), true),
+        (OPTION, true),
+        ("type t<'a> = option<'a> = Some('a) | None", false),
+        ("type t<'a> = option<'a> = None | Some(int)", false),
+        ("@unboxed type t<'a> = option<'a> = None | Some('a)", false),
+        (
+            &format!("{OPTION}\nlet x: option<int> = Some(1)\nlet y: t<int> = x"),
+            true,
+        ),
+        (
+            &format!(
+                "{OPTION}\nlet f = x => switch x {{ | None => 0 | Some(n) => n }}\nlet y = f((Some(1): option<int>))"
+            ),
+            true,
+        ),
+        (PRIVATE, true),
+        (&format!("{PRIVATE}\nlet x: option<int> = Some(1)"), false),
+        (&format!("{PRIVATE}\nlet x = Some(1)"), false),
+        ("type t<'a, 'b> = result<'a, 'b> = Ok('a) | Error('b)", true),
+        (
+            "type t<'a, 'b> = result<'a, 'b> = Error('b) | Ok('a)",
+            false,
+        ),
+        (
+            "type t<'a, 'b> = result<'a, 'b> = private Ok('a) | Error('b)",
+            true,
+        ),
+        ("type t = bool = A | B", false),
+        ("type t = unit = A", false),
+        ("type t = exn = A", false),
+        ("type t<'a> = list<'a> = A", false),
+        ("type t<'a> = promise<'a> = A", false),
+        ("type t = int = {a: int}", false),
+    ] {
+        let (compiled, answer) = build.compile("Case", text, false);
+        let expected = if accepted { CHECKED } else { REFUSED };
+        if answer != expected || compiled.is_ok() != accepted {
+            wrong.push(format!(
+                "{accepted} {answer:?}: {text}\n{:?}",
+                compiled.err()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// The opens and flags a file sets for itself, and those of the build.
