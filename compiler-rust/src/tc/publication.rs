@@ -183,6 +183,9 @@ pub struct Publisher {
     tag_types: Vec<Ty>,
     /// One a publication: which rows of `places` are of this one.
     generation: u32,
+    /// A type of the publication has a variable that is not generic: see
+    /// [`Publisher::make_generic`].
+    weak: bool,
 }
 
 impl Publisher {
@@ -190,6 +193,7 @@ impl Publisher {
     /// `modules` modules named through an alias. One fill of each table.
     fn start(&mut self, nodes: usize, types: usize, modules: usize) {
         self.queue.clear();
+        self.weak = false;
         for (table, len) in [(&mut self.paths, types), (&mut self.spelled, modules)] {
             table.clear();
             table.resize(len, NONE);
@@ -228,6 +232,7 @@ impl Publisher {
             let mut node = worker.c.g.nodes[source.0 as usize];
             match node.tag() {
                 VAR => {
+                    self.weak |= node.level != GENERIC;
                     node.a = out.name(worker.scopes, node.a);
                     node.b = 0;
                 }
@@ -297,6 +302,23 @@ impl Publisher {
                 tag => unreachable!("a representative node of tag {tag}"),
             }
             out.graph.nodes[self.forward[source.0 as usize].0 as usize] = node;
+        }
+    }
+
+    /// A unit is accepted with a variable that is not generic where an expansion drops
+    /// it (`closed_schema`, compiler/ml/ctype.ml:4281-4314), and saved it is generic, as
+    /// every node is (`newpersty`, compiler/ml/subst.ml:116-119). A reader takes a
+    /// variable from a template, and a template stops at a node that is not generic, so
+    /// the nodes above it have to be generic too. Nothing for a unit without such a
+    /// variable; else 1 step a node, and `publish` captures what two items share in each.
+    fn make_generic(&self, out: &mut Graph) {
+        if !self.weak {
+            return;
+        }
+        for node in &mut out.nodes {
+            #[cfg(test)]
+            super::steps::tick();
+            node.level = GENERIC;
         }
     }
 
@@ -1183,6 +1205,7 @@ pub(super) fn publish_unit(
     }
     let items = tail(out.w.rows.ordered_items.len(), 0);
     out.w.rows.signatures.push(items);
+    publisher.make_generic(&mut out.graph);
     out.w.finish(out.graph, row, NO_DIGEST)
 }
 

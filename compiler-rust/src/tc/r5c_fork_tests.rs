@@ -866,6 +866,66 @@ const REFUSED: [(&str, &str); 3] = [
     ),
 ];
 
+/// Three units, each compiled on its road and read by those after it: the fingerprint and
+/// the JavaScript of each. What the new road published is read without a conversion.
+fn chain(texts: &[(&str, &str); 3], roads: [CheckerChoice; 3]) -> Vec<(u64, String)> {
+    let mut registry = ModuleRegistry::new();
+    let mut units = Vec::new();
+    for ((name, text), road) in texts.iter().zip(roads) {
+        let file = format!("{name}.res");
+        let mut options = options(road, &[], "-a");
+        // Without a package for both, an import is an error; without the file, no import
+        // is written.
+        options.package_name = Some("chain".to_string());
+        options.source_filename = Some(file.clone());
+        options.output_module_format = Some(ModuleFormat::EsModule);
+        let _ = compiled();
+        let done = compile_source_in_process(text, &file, name, &options, &registry, false, None);
+        let done = done.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(compiled(), road == CheckerChoice::New, "{name}");
+        let unit = done.pers_struct.expect("published");
+        let output = CmjPackageInfo {
+            module_system: CmjPackageModuleSystem::EsModule,
+            path: ".".to_string(),
+            suffix: ".mjs".to_string(),
+        };
+        let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false)
+            .with_package("chain".to_string(), "".into(), None)
+            .with_package_outputs(vec![output]);
+        registry.register_module_arc(name, unit.clone(), info);
+        units.push((unit, done.js_output));
+    }
+    let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+    for ((unit, _), road) in units.iter().zip(roads) {
+        if road == CheckerChoice::New {
+            assert_eq!(
+                ctx.world().conversion_counts(unit)[0],
+                0,
+                "{}",
+                unit.ps_name
+            );
+        }
+        // Held once: what a reader gets is the checker's.
+        let held = published_segment(unit, &ctx).unwrap();
+        assert!(Arc::ptr_eq(&held, &published_segment(unit, &ctx).unwrap()));
+    }
+    let of = |(unit, js): (Arc<_>, String)| {
+        let unit: Arc<crate::cmi::portable_types::PortablePersStruct> = unit;
+        (unit.fingerprint, js)
+    };
+    units.into_iter().map(of).collect()
+}
+
+/// [`chain`] on today's road, which every mixture of the two roads agrees with.
+fn chains_agree(texts: &[(&str, &str); 3]) -> Vec<(u64, String)> {
+    use CheckerChoice::{New, Old};
+    let old = chain(texts, [Old; 3]);
+    for roads in [[New; 3], [New, Old, New], [Old, New, Old], [Old, New, New]] {
+        assert_eq!(chain(texts, roads), old, "{texts:?}");
+    }
+    old
+}
+
 /// A unit of the new road is read by the next one as the checker published it: nothing is
 /// converted (decision 163). One that reads it by the old road gets the same.
 #[test]
@@ -884,65 +944,41 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
             "let g = (x: Second.w) => switch x { | A => Second.c.x | B({x}) => First.f({x: x}) }",
         ),
     ];
-    let mut fingerprints = Vec::new();
-    for roads in [[CheckerChoice::New; 3], [CheckerChoice::Old; 3], {
-        use CheckerChoice::{New, Old};
-        [New, Old, New]
-    }] {
-        let mut registry = ModuleRegistry::new();
-        let mut units = Vec::new();
-        for ((name, text), road) in texts.iter().zip(roads) {
-            let file = format!("{name}.res");
-            let mut options = options(road, &[], "-a");
-            // Without a package for both, an import is an error; without the file, no import
-            // is written.
-            options.package_name = Some("chain".to_string());
-            options.source_filename = Some(file.clone());
-            options.output_module_format = Some(ModuleFormat::EsModule);
-            let _ = compiled();
-            let done =
-                compile_source_in_process(text, &file, name, &options, &registry, false, None);
-            let done = done.unwrap_or_else(|error| panic!("{name}: {error}"));
-            assert_eq!(compiled(), road == CheckerChoice::New, "{name}");
-            let unit = done.pers_struct.expect("published");
-            let output = CmjPackageInfo {
-                module_system: CmjPackageModuleSystem::EsModule,
-                path: ".".to_string(),
-                suffix: ".mjs".to_string(),
-            };
-            let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false)
-                .with_package("chain".to_string(), "".into(), None)
-                .with_package_outputs(vec![output]);
-            registry.register_module_arc(name, unit.clone(), info);
-            units.push((unit, done.js_output));
-        }
-        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
-        for ((unit, _), road) in units.iter().zip(roads) {
-            if road == CheckerChoice::New {
-                assert_eq!(
-                    ctx.world().conversion_counts(unit)[0],
-                    0,
-                    "{}",
-                    unit.ps_name
-                );
-            }
-            // Held once: what a reader gets is the checker's.
-            let held = published_segment(unit, &ctx).unwrap();
-            assert!(Arc::ptr_eq(&held, &published_segment(unit, &ctx).unwrap()));
-        }
-        let of = |(unit, js): (Arc<_>, String)| {
-            let unit: Arc<crate::cmi::portable_types::PortablePersStruct> = unit;
-            (unit.fingerprint, js)
-        };
-        fingerprints.push(units.into_iter().map(of).collect::<Vec<_>>());
-    }
-    let imports = &fingerprints[1][2].1;
+    let old = chains_agree(&texts);
+    let imports = &old[2].1;
     assert!(
         imports.contains("import * as First from") && imports.contains("import * as Second from"),
         "{imports}"
     );
-    assert_eq!(fingerprints[0], fingerprints[1]);
-    assert_eq!(fingerprints[2], fingerprints[1]);
+}
+
+/// A variable that is not generic, where an expansion drops it: the unit is accepted, and
+/// its reader gets a generic one (`newpersty`, compiler/ml/subst.ml:116-119).
+#[test]
+fn a_variable_an_expansion_drops_is_published_generic() {
+    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []\ntype rec k<_> = K(int): k<drop<'c>>\nlet one = () => 1\ntype box<'a> = {mutable v: array<'a>}\nlet box = (): box<'a> => {v: []}\nlet put = (b: box<'a>, x: 'a) => b.v = [x]\nlet str = (x: box<array<drop<string>>>) => x";
+    for (case, reader) in [
+        ("let v = Far.mk()", "let w = Case.v"),
+        (
+            "let v = Far.mk()\nlet u = (v, [v], 1)\nlet n = [1]",
+            "let w = (Case.v, Case.u, Case.n)\nlet x = Case.u",
+        ),
+        (
+            "let (a, b) = Far.two()\nlet f = (x, y) => (x, y, a)",
+            "let w = (Case.a, Case.b)\nlet x = Case.f(1, \"a\")",
+        ),
+        ("let k = Far.kept()", "let w = [Case.k, [1]]"),
+        // The result a constructor states; of a literal it would be generalized.
+        ("let v = Far.K(Far.one())", "let w = Case.v"),
+        // The variable of `r` is of the unit before the type is, so the `array` that takes
+        // its place, above the dropped variable, is not generic either.
+        (
+            "let r = Far.box()\nlet s = Far.put(r, Far.mk())\nlet q = [r]",
+            "let u = Far.str(Case.r)\nlet w = (Case.r, Case.q)",
+        ),
+    ] {
+        chains_agree(&[("Far", far), ("Case", case), ("Use", reader)]);
+    }
 }
 
 /// The context of the tree gets the store of the thread, with what the units before opened
