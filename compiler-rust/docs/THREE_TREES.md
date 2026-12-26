@@ -9830,6 +9830,11 @@ but for the three cases at the end of 8
     generated program K10915 OCaml prints a conditional in place where the text
     here is `exit = 1` and the same conditional as the handler below.
 
+    An exit can also lose its catch in OCaml: `count` does not enter the handler
+    of a copy without exits, and another copy keeps that handler. The exit in it
+    is never reached; OCaml stops ("Not_found", `lam_compile_context.ml:133`),
+    here it is `()`.
+
     ```rescript
     @val external ext: 'a => int = "ext"
     @inline

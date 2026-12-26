@@ -37,3 +37,13 @@ assert.equal(main.direct(1, none), 2400);
 assert.equal(main.direct(none, 1), 2400);
 assert.equal(main.direct(1, 1), 7);
 assert.equal(main.directValue(1, none), 2410);
+
+// last(p, on): the large arm for `p` twice, the first case, the arm for `p + 1`.
+assert.deepEqual(main.last(1, false), [650, 650, 3, 1310]);
+assert.deepEqual(main.last(1, true), [650, 650, 3, 1310]);
+
+// The new lowering prints the same.
+await execClean();
+await execBuildOrThrow([], {
+  env: { ...process.env, RESCRIPT_BACKEND: "check" },
+});
