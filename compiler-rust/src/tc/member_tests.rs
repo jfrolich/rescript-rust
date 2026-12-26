@@ -432,11 +432,11 @@ fn exceptions_of_another_unit() {
 }
 
 /// Each case of a match has an instance of its own of what is matched
-/// (compiler/ml/typecore.ml:4850), so an annotation in one names nothing in the types
-/// of another. The answers are OCaml's. Wrong body: `Walker::take_once` that does not
-/// ask for annotations.
+/// (compiler/ml/typecore.ml:4850), so an annotation, a constructor or a field in
+/// one names nothing in the types of another. The answers are OCaml's. Wrong bodies:
+/// `Walker::take_once` that does not ask for annotations, or not for constructors.
 #[test]
-fn an_annotated_case_names_nothing_in_the_others() {
+fn a_case_names_nothing_in_the_others() {
     let mut both = Both::new();
     let types = "type couple = (int, string)\ntype num = int\ntype text = string\n\
                  type other = string\ntype row = {n: int, s: string}\ntype il = list<int>";
@@ -461,6 +461,12 @@ fn an_annotated_case_names_nothing_in_the_others() {
         (r#"switch 1 { | (_: num) => 1 | 'a' => 1 | x => x }"#, "num"),
         (r#"switch 1 { | 'a' => 1 | (_: num) => 1 | x => x }"#, "char"),
         (r#"(c: couple) => switch c { | ('a', _) => 1 | (x, _) => x }"#, "(&1(couple)) => &2(char)"),
+        (r#"switch ((1, "b"), 1) { | (((_: couple) as z), 1) | (z, 2) => {let (a, _) = z; a} | (('a', _), _) => 1 | ((x, _), _) => x }"#, "int"),
+        (r#"switch [Some((1, "b"))] { | [Some((_: couple) | (_, "q"))] => 7 | [Some(('a', _))] => 1 | [Some((x, _))] => x | _ => 2 }"#, "int"),
+        (r#"switch [Shapes.P((1, "b"))] { | [Within.P(_)] => Shapes.P((1, "b")) | [x, Over.P(_)] => x | _ => Shapes.P((1, "b")) }"#, "Over.pairs"),
+        (r#"switch [{Shapes.x: 1, y: ""}] { | [{Within.x: 1}] => {Shapes.x: 1, y: ""} | [x, {Over.x: 1}] => x | _ => {Shapes.x: 1, y: ""} }"#, "Over.r4"),
+        // A guard and a body come after the types of all cases are one.
+        (r#"switch (1, "b") { | c if {let _: couple = c; false} => {let (a, _): (num, text) = c; let _ = a; 7} | (2, _) => 1 | (x, _) => x }"#, "int"),
     ] {
         let text = format!("{types}\nlet v = {text}");
         let expected = Answer::Values(format!("value v: &0({answer})"));

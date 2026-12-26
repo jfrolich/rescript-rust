@@ -1111,10 +1111,12 @@ impl<'a> Walker<'a> {
     /// has an argument. They are made one after the patterns are typed (4860-4869).
     /// `None`: one each.
     ///
-    /// Also one each when a pattern has an annotation or a `...t`: it links the
-    /// instance to a name, and with it what later cases take from it. In
+    /// Also one each when a pattern can name a type: that links the instance to the
+    /// name, and what later cases take from it. In
     /// `switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }` the `x`
     /// is an `int`; of the instance that is `couple`'s, `'a'` would make it a `char`.
+    /// A constructor or a field names the type of its path, which can be a second one
+    /// of the same type, and a constant its own.
     ///
     /// Else a pattern would see what the cases before it say of its type. With
     /// `type u = A | B`, `type w = A | C` and `t<'a> = [#p('a) | #q('a)]` the cases
@@ -1134,9 +1136,24 @@ impl<'a> Walker<'a> {
     ) -> Option<(Ty, bool)> {
         let (varies, looks) = self.annot.c.varies(matched);
         let differs = |pattern: &PatternDesc| match pattern {
-            PatternDesc::Ppat_constraint(_) | PatternDesc::Ppat_type(_) => true,
+            PatternDesc::Ppat_any
+            | PatternDesc::Ppat_var(_)
+            | PatternDesc::Ppat_alias(..)
+            | PatternDesc::Ppat_tuple(_)
+            | PatternDesc::Ppat_array(_)
+            | PatternDesc::Ppat_or(..) => false,
             PatternDesc::Ppat_variant(tag) => varies == Varies::Rows && !tag.1.txt.is_empty(),
-            _ => false,
+            PatternDesc::Ppat_constant(_)
+            | PatternDesc::Ppat_interval(_)
+            | PatternDesc::Ppat_construct(..)
+            | PatternDesc::Ppat_record(_)
+            | PatternDesc::Ppat_dict(_)
+            | PatternDesc::Ppat_constraint(_)
+            | PatternDesc::Ppat_type(_)
+            | PatternDesc::Ppat_variant_spread(_)
+            | PatternDesc::Ppat_unpack(_)
+            | PatternDesc::Ppat_exception(_)
+            | PatternDesc::Ppat_extension(_) => true,
         };
         let one = varies != Varies::Types
             && !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, differs);
