@@ -1214,6 +1214,9 @@ pub fn resolve_active_features(
 ) -> Result<AHashSet<String>> {
     let mut closure: AHashSet<String> = AHashSet::new();
 
+    // Sorted: the first cycle found is the error.
+    let mut requested: Vec<&String> = requested.iter().collect();
+    requested.sort_unstable();
     for feature in requested {
         expand_feature(feature, features_map, &mut closure, &mut Vec::new())?;
     }

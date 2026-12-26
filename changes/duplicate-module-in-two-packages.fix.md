@@ -1,0 +1,2 @@
+- Build system: refuse two files with one module name also when they are in two packages without a namespace and have the same path in each, and a file named as another package's namespace. The build took one of them, and not the same one every time. A project that relied on that choice no longer builds: rename one of the files, or give one of the packages a namespace.
+- Build system: name the right packages in the `Duplicate module name` error, and report the same one of several configuration errors every time.

@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use rescript_compiler::gentype::module_resolver::{
     Dependency as GentypeDependency, DependencyModule, ListDependencies,
 };
+use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 use std::error;
 use std::fmt;
@@ -766,10 +767,16 @@ fn extend_with_children(
     mut build: AHashMap<String, Package>,
     prod: bool,
 ) -> Result<AHashMap<String, Package>> {
-    for (_key, package) in build.iter_mut() {
+    // In the order of the names: the first folder that cannot be read is the
+    // error.
+    let mut packages: Vec<_> = build.iter_mut().collect();
+    packages.sort_unstable_by_key(|(name, _)| *name);
+    for (_key, package) in packages {
         let _span = info_span!("build.load_package_sources", package = %package.name).entered();
         let mut map: AHashMap<PathBuf, SourceFileMeta> = AHashMap::new();
-        let sources: Vec<config::PackageSource> = package.source_folders.iter().cloned().collect();
+        let mut sources: Vec<config::PackageSource> = package.source_folders.iter().cloned().collect();
+        // A file two folders list is what the later says: the inner folder.
+        sources.sort_by(|a, b| (&a.dir, a.is_type_dev()).cmp(&(&b.dir, b.is_type_dev())));
         let source_maps = sources
             .par_iter()
             .map(|source| {
@@ -1009,7 +1016,7 @@ fn compute_active_features(
 ) -> Result<AHashMap<String, AHashSet<String>>> {
     let mut result: AHashMap<String, AHashSet<String>> = AHashMap::new();
 
-    for (package_name, package) in packages {
+    for (package_name, package) in by_name(packages) {
         let request = if package.is_root {
             match cli_features {
                 None => FeatureRequest::All,
@@ -1158,9 +1165,90 @@ fn create_dir(path: &Path) -> Result<()> {
     helpers::create_path(path).map_err(|e| anyhow!("Could not create {}: {e}", path.display()))
 }
 
+/// The packages in the order of their names: what a build reports, or
+/// chooses, must not follow the order of the hash map.
+fn by_name(packages: &AHashMap<String, Package>) -> Vec<(&String, &Package)> {
+    let mut packages: Vec<_> = packages.iter().collect();
+    packages.sort_unstable_by_key(|(name, _)| *name);
+    packages
+}
+
+/// The files that name one module twice, found while the packages are parsed:
+/// each entry is a module name and a file that has it.
+#[derive(Default)]
+struct DuplicateModules(Vec<(String, PathBuf)>);
+
+impl DuplicateModules {
+    /// `existing` has the name `module_name` that `file` has too. O(packages), for an
+    /// error only.
+    fn add(
+        &mut self,
+        packages: &AHashMap<String, Package>,
+        module_name: &str,
+        existing: &Module,
+        file: PathBuf,
+    ) {
+        // Not by key: the map has a package under the name its dependents use,
+        // which its package.json can contradict.
+        let package = packages
+            .values()
+            .find(|package| package.name == existing.package_name)
+            .expect("a module's package is one of the packages");
+        let existing = match &existing.source_type {
+            SourceType::SourceFile(source_file) => package.path.join(&source_file.implementation.path),
+            SourceType::MlMap(_) => namespace_file(package),
+        };
+        self.0.push((module_name.to_string(), existing));
+        self.0.push((module_name.to_string(), file));
+    }
+
+    /// The first module by name with its first two files by path, whatever
+    /// order they were found in. `root` is the directory paths are shown from.
+    fn error(mut self, root: &Path) -> Option<anyhow::Error> {
+        self.0.sort();
+        self.0.dedup();
+        let [(module_name, first), (_, second)] = self.0.get(..2)? else {
+            return None;
+        };
+        // Package paths are canonical.
+        let root = root
+            .canonicalize()
+            .map(StrippedVerbatimPath::to_stripped_verbatim_path)
+            .unwrap_or_else(|_| root.to_path_buf());
+        let display = |path: &Path| path.strip_prefix(&root).unwrap_or(path).display().to_string();
+        let is_source = |path: &Path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(helpers::is_source_file)
+        };
+        let advice = if is_source(first) && is_source(second) {
+            "Rename one of these files."
+        } else {
+            "A namespace is a module too: change it, or rename the file."
+        };
+        Some(anyhow!(
+            "Duplicate module name: {module_name}. Found in {} and {}. {advice}",
+            display(first),
+            display(second),
+        ))
+    }
+}
+
+/// The configuration that gives a package its namespace.
+fn namespace_file(package: &Package) -> PathBuf {
+    match package.config.path.file_name() {
+        Some(name) => package.path.join(name),
+        None => package.path.clone(),
+    }
+}
+
+/// Fill the modules of `build_state` from the sources of `packages`. A module
+/// name belongs to one file of one package, or to one namespace: any other
+/// file with it is an error.
 fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String, Package>) -> Result<()> {
     let package_specs = build_state.get_root_config().get_package_specs();
-    for (package_name, package) in packages.iter() {
+    let mut duplicates = DuplicateModules::default();
+    for (package_name, package) in by_name(packages) {
         debug!("Parsing package: {package_name}");
         if let Some(package_modules) = &package.modules {
             build_state.module_names.extend(package_modules.iter().cloned())
@@ -1252,23 +1340,31 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
                 })
                 .collect::<AHashSet<String>>();
 
-            build_state.insert_module(
-                &helpers::file_path_to_module_name(&mlmap, &packages::Namespace::NoNamespace),
-                Module {
-                    deps_dirty: false,
-                    source_type: SourceType::MlMap(MlMap { parse_dirty: false }),
-                    deps,
-                    dependents: AHashSet::new(),
-                    package_name: package.name.to_owned(),
-                    compile_dirty: false,
-                    // Not sure if this is correct
-                    is_type_dev: false,
-                },
-            );
+            let module_name = helpers::file_path_to_module_name(&mlmap, &packages::Namespace::NoNamespace);
+            if let Some(existing) = build_state.modules.get(&module_name) {
+                duplicates.add(packages, &module_name, existing, namespace_file(package));
+            } else {
+                build_state.insert_module(
+                    &module_name,
+                    Module {
+                        deps_dirty: false,
+                        source_type: SourceType::MlMap(MlMap { parse_dirty: false }),
+                        deps,
+                        dependents: AHashSet::new(),
+                        package_name: package.name.to_owned(),
+                        compile_dirty: false,
+                        // Not sure if this is correct
+                        is_type_dev: false,
+                    },
+                );
+            }
         }
 
         debug!("Building source file-tree for package: {}", package.name);
         if let Some(source_files) = &package.source_files {
+            // Reported after the loop, in the order of the paths.
+            let mut mismatched_interfaces = Vec::new();
+            let mut skipped_interfaces = Vec::new();
             for (file, metadata) in source_files.iter() {
                 let namespace = package.namespace.to_owned();
 
@@ -1276,21 +1372,19 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
                 let module_name = helpers::file_path_to_module_name(file, &namespace);
 
                 if helpers::is_implementation_file(extension) {
-                    // Store duplicate paths in an Option so we can build the error after the entry borrow ends.
-                    let mut duplicate_paths: Option<(PathBuf, PathBuf)> = None;
                     match build_state.modules.entry(module_name.to_string()) {
                         Entry::Occupied(mut entry) => {
                             let module = entry.get_mut();
-                            if let SourceType::SourceFile(ref mut source_file) = module.source_type {
-                                if &source_file.implementation.path != file {
-                                    duplicate_paths = Some((
-                                        Path::new(&package.path).join(&source_file.implementation.path),
-                                        Path::new(&package.path).join(file),
-                                    ));
+                            match &mut module.source_type {
+                                // Its interface was met before it.
+                                SourceType::SourceFile(source_file)
+                                    if module.package_name == package.name
+                                        && &source_file.implementation.path == file =>
+                                {
+                                    source_file.implementation.last_modified = metadata.modified;
+                                    source_file.implementation.parse_dirty = true;
                                 }
-                                source_file.implementation.path = file.to_owned();
-                                source_file.implementation.last_modified = metadata.modified;
-                                source_file.implementation.parse_dirty = true;
+                                _ => duplicates.add(packages, &module_name, module, package.path.join(file)),
                             }
                         }
                         Entry::Vacant(entry) => {
@@ -1316,22 +1410,6 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
                             });
                         }
                     }
-                    if let Some((existing_path, duplicate_path)) = duplicate_paths {
-                        let root_path = build_state.get_root_config().path.clone();
-                        let root = root_path.parent().map(PathBuf::from).unwrap_or(root_path);
-                        let existing_display = existing_path.strip_prefix(&root).unwrap_or(&existing_path);
-                        let duplicate_display = duplicate_path.strip_prefix(&root).unwrap_or(&duplicate_path);
-                        let mut first = existing_display.to_string_lossy().to_string();
-                        let mut second = duplicate_display.to_string_lossy().to_string();
-                        if second < first {
-                            std::mem::swap(&mut first, &mut second);
-                        }
-                        return Err(anyhow!(
-                            "Duplicate module name: {module_name}. Found in {} and {}. Rename one of these files.",
-                            first,
-                            second
-                        ));
-                    }
                 } else {
                     // remove last character of string: resi -> res
                     let mut implementation_filename = file.to_owned();
@@ -1342,31 +1420,30 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
                     };
                     match source_files.get(&implementation_filename) {
                         None => {
-                            if let Some(implementation_path) = source_files.keys().find(|path| {
-                                let extension = path.extension().and_then(|ext| ext.to_str());
-                                matches!(extension, Some(ext) if helpers::is_implementation_file(ext))
-                                    && helpers::file_path_to_module_name(path, &namespace) == module_name
-                            }) {
-                                let implementation_display =
-                                    implementation_path.to_string_lossy().to_string();
-                                let interface_display = file.to_string_lossy().to_string();
-                                return Err(anyhow!(
-                                    "Implementation and interface have different path names or different cases: `{}` vs `{}`",
-                                    implementation_display,
-                                    interface_display
-                                ));
+                            let implementation = source_files
+                                .keys()
+                                .filter(|path| {
+                                    let extension = path.extension().and_then(|ext| ext.to_str());
+                                    matches!(extension, Some(ext) if helpers::is_implementation_file(ext))
+                                        && helpers::file_path_to_module_name(path, &namespace) == module_name
+                                })
+                                .min();
+                            match implementation {
+                                Some(implementation) => mismatched_interfaces.push((implementation, file)),
+                                None => skipped_interfaces.push(file),
                             }
-                            eprintln!(
-                                "warning: no implementation file found for interface file (skipping): {}",
-                                file.to_string_lossy()
-                            )
                         }
                         Some(_) => {
                             build_state
                                 .modules
                                 .entry(module_name.to_string())
                                 .and_modify(|module| {
-                                    if let SourceType::SourceFile(ref mut source_file) = module.source_type {
+                                    // Not on another file's module: that file
+                                    // and the implementation are duplicates.
+                                    if let SourceType::SourceFile(ref mut source_file) = module.source_type
+                                        && module.package_name == package.name
+                                        && source_file.implementation.path == implementation_filename
+                                    {
                                         source_file.interface = Some(Interface {
                                             path: file.to_owned(),
                                             parse_state: ParseState::Pending,
@@ -1409,10 +1486,26 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
                     }
                 }
             }
+            skipped_interfaces.sort();
+            for file in skipped_interfaces {
+                eprintln!(
+                    "warning: no implementation file found for interface file (skipping): {}",
+                    file.to_string_lossy()
+                );
+            }
+            if let Some((implementation, interface)) = mismatched_interfaces.into_iter().min() {
+                return Err(anyhow!(
+                    "Implementation and interface have different path names or different cases: `{}` vs `{}`",
+                    implementation.to_string_lossy(),
+                    interface.to_string_lossy()
+                ));
+            }
         }
     }
 
-    Ok(())
+    duplicates
+        .error(build_state.project_context.get_root_path())
+        .map_or(Ok(()), Err)
 }
 
 fn get_unallowed_dependents(
@@ -1439,7 +1532,7 @@ struct UnallowedDependency {
 }
 
 pub fn validate_packages_dependencies(packages: &AHashMap<String, Package>) -> bool {
-    let mut detected_unallowed_dependencies: AHashMap<String, UnallowedDependency> = AHashMap::new();
+    let mut detected_unallowed_dependencies: BTreeMap<String, UnallowedDependency> = BTreeMap::new();
 
     for (package_name, package) in packages {
         let dependencies = &package.config.get_dependency_names();

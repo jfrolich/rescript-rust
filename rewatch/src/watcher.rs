@@ -172,7 +172,10 @@ fn compute_watch_paths(build_state: &BuildCommandState, root: &Path) -> Vec<(Pat
             .or_insert(mode);
     };
 
-    for (_, package) in build_state.build_state.packages.iter() {
+    // In the order of the names, for the warnings.
+    let mut packages: Vec<_> = build_state.build_state.packages.iter().collect();
+    packages.sort_unstable_by_key(|(name, _)| *name);
+    for (_, package) in packages {
         if !package.is_local_dep && package.name != "@rescript/belt" {
             continue;
         }
