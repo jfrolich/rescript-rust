@@ -781,7 +781,7 @@ mod tests {
     #[test]
     fn a_label_counts_once_for_the_numbers_of_the_catches_inside() {
         use crate::lambda::LamLoc;
-        for case in 0..6 {
+        for case in 0..8 {
             let mut a = LamArena::new();
             let effects: Vec<Lam> = (20..28).map(|i| effect(&mut a, i)).collect();
             // `catch (if x then exit <label> else <other>) with (<label>) <effect>`.
@@ -809,14 +809,32 @@ mod tests {
                     a.seq_raw(used, after)
                 }
                 // Two copies beside each other, and a catch in a handler.
-                _ => {
+                4 | 5 => {
                     let first = nested(&mut a, 1, effects[2], plain);
                     let after = nested(&mut a, 4, effects[4], effects[5]);
                     a.seq_raw(first, after)
                 }
+                // A function with a catch, then a copy with a catch inside: the
+                // function's labels are left with it, those around it are not.
+                6 => {
+                    let function = a.function_(0, &[], plain, Default::default(), LamLoc::NONE);
+                    let used = a.prim_raw(P::PinitMod, &[function], LamLoc::NONE);
+                    let deep = nested(&mut a, 5, effects[2], effects[3]);
+                    let deep = a.seq_raw(deep, effects[4]);
+                    let copy = nested(&mut a, 1, deep, effects[5]);
+                    a.seq_raw(used, copy)
+                }
+                // Two copies beside each other, the second with a catch inside:
+                // the label of the first is left before the second is entered.
+                _ => {
+                    let deep = nested(&mut a, 5, effects[2], effects[3]);
+                    let deep = a.seq_raw(deep, effects[4]);
+                    let second = nested(&mut a, 3, deep, effects[5]);
+                    a.seq_raw(plain, second)
+                }
             };
             let body = a.seq_raw(inside, out);
-            let root = if case % 2 == 0 {
+            let root = if case % 2 == 0 && case != 6 {
                 let inner = a.static_catch(body, 1, &[], effects[6]);
                 a.static_catch(inner, 1, &[], effects[7])
             } else {
