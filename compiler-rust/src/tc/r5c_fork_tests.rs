@@ -604,6 +604,64 @@ fn a_written_unit_compiles_as_todays() {
     );
 }
 
+/// A type that only a constraint of another unit names is published as the component table
+/// gives it: through the alias the constrained type is reached by when the alias's module
+/// has it, else by its own path. The paths are those of the OCaml compiler's `.cmi`.
+#[test]
+fn a_type_a_constraint_names_is_published_by_the_path_of_its_type() {
+    let library = Library::new(&[
+        (
+            "Low",
+            "type base = A | B\ntype s<'ty> constraint 'ty = base",
+        ),
+        ("Mid", "module L = Low"),
+        ("Far", "module N = Mid.L\nmodule M = Mid"),
+        ("Third", "type t = X | Y"),
+        (
+            "Other",
+            "type s<'ty> constraint 'ty = Third.t\nmodule T = Third\ntype u<'ty> constraint 'ty = T.t",
+        ),
+        (
+            "Nest",
+            "type outer = O\nmodule In = {\n  type base = A | B\n  type s<'ty> constraint 'ty = base\n  type o<'ty> constraint 'ty = outer\n}\ntype d<'ty> constraint 'ty = In.base",
+        ),
+        (
+            "Up",
+            "module O = Other\nmodule L = Nest\nmodule I = Nest.In",
+        ),
+    ]);
+    let mut wrong = Vec::new();
+    for (path, argument) in [
+        ("Low.s", "Low.base"),
+        ("Mid.L.s", "Mid.L.base"),
+        ("Far.N.s", "Far.N.base"),
+        ("Far.M.L.s", "Far.M.L.base"),
+        ("Up.O.s", "Third.t"),
+        ("Up.O.u", "Up.O.T.t"),
+        ("Up.L.In.s", "Up.L.In.base"),
+        ("Up.L.In.o", "Nest.outer"),
+        ("Up.L.d", "Up.L.In.base"),
+        ("Up.I.s", "Up.I.base"),
+        ("Up.I.o", "Nest.outer"),
+    ] {
+        let text = format!("@val external f: int => {path}<'a> = \"f\"");
+        for interface in [false, true] {
+            let mut options = options(CheckerChoice::Old, &[], "-a");
+            match compared(&library.registry, options.clone(), interface, &text, None) {
+                Ok(Road::Old) => wrong.push(format!("{text}\n--- by the old road")),
+                Ok(_) => {}
+                Err(difference) => wrong.push(difference),
+            }
+            options.checker = CheckerChoice::New;
+            let (outcome, _) = outcome(&library.registry, &options, interface, &text).unwrap();
+            if !outcome.signature.contains(&format!("{path}<{argument}>")) {
+                wrong.push(format!("{text}\n--- not {argument}\n{}", outcome.signature));
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
 /// Those of [`PROGRAMS`] that the lowering refuses: their externals have names it does not
 /// know, which the reports they are made for do not read.
 const REFUSED: [(&str, &str); 3] = [
