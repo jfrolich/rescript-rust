@@ -3850,9 +3850,17 @@ impl TypeContext {
         &self,
         build: impl FnOnce(super::decl::LabelArrayRef) -> Vec<super::decl::LabelDescription>,
     ) -> Vec<super::decl::LabelDescription> {
+        self.alloc_label_family(build).to_vec()
+    }
+
+    /// [`Self::alloc_label_array`], returning the stored array itself: no copy.
+    pub(crate) fn alloc_label_family(
+        &self,
+        build: impl FnOnce(super::decl::LabelArrayRef) -> Vec<super::decl::LabelDescription>,
+    ) -> Arc<Vec<super::decl::LabelDescription>> {
         let lbl_all = self.next_label_family();
-        let labels = build(lbl_all);
-        let pushed = self.push_label_family(Arc::new(labels.clone()));
+        let labels = Arc::new(build(lbl_all));
+        let pushed = self.push_label_family(labels.clone());
         debug_assert_eq!(pushed, lbl_all);
         labels
     }

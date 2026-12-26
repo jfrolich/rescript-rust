@@ -535,7 +535,8 @@ fn a_member_has_the_description_of_its_row() {
     assert!(compared[0] >= 1_000 && compared[1] >= 1_000, "{compared:?}");
 }
 
-/// The members of a type are described once, whoever asks.
+/// The members of a type are described once, whoever asks; of a record, only the labels
+/// asked for are copied.
 #[test]
 fn descriptions_are_linear() {
     for (n, record) in [
@@ -562,7 +563,12 @@ fn descriptions_are_linear() {
             with_environment(side, unit, &registry, |side, ctx, env, _| {
                 let path = Types::new(&mut side.worker, ctx).path(owner);
                 let mut descriptions = Descriptions::new(ctx, env, count);
-                steps::scope(|| {
+                let one = steps::scope(|| match record {
+                    true => drop(descriptions.label(owner, path, n / 2).clone()),
+                    false => drop(descriptions.constructor(owner, path, n / 2).clone()),
+                });
+                assert_eq!(one, u64::from(n) + u64::from(record));
+                one + steps::scope(|| {
                     for position in (0..n).chain(0..n) {
                         match record {
                             true => drop(descriptions.label(owner, path, position).clone()),
@@ -572,7 +578,7 @@ fn descriptions_are_linear() {
                 })
             })
         });
-        assert_eq!(steps, Ok(u64::from(n)));
+        assert_eq!(steps, Ok(u64::from(n) * (1 + u64::from(record))));
     }
 }
 
