@@ -18412,7 +18412,12 @@ let f = switch x {
                 );
                 typecheck_result(&source.replace("LETS", &lets).replace("BODY", body))
             };
-            for body in ["h(v)", "{let q = [v]\nignore(q)\n\"\"}", "{let c = {contents: v}\nh(c.contents)}"] {
+            for body in [
+                "h(v)",
+                "{let q = [v]\nignore(q)\n\"\"}",
+                "{let c = {contents: v}\nh(c.contents)}",
+                "{let c = {contents: None}\nc.contents = Some(v)\n\"\"}",
+            ] {
                 program(body).unwrap_or_else(|error| panic!("{params}, {body}: {error:?}"));
             }
             assert!(program("v").is_err(), "{params}: the existential left its case");

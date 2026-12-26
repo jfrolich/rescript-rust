@@ -761,6 +761,8 @@ fn get_level_in_env(ctx: &TypeContext, env: &Env, path: &Path) -> i32 {
     // an existential, which has no other declaration. Its level is the one its
     // match opened; the stamp grows with every binder of the patterns, past
     // the 1000 levels above it.
+    // A stamp here refuses valid programs and accepts no other: the match opens
+    // at the current stamp, so it is above, and callers ask `level < answer`.
     if let Some(decl) = env.find_local_constraint(path) {
         return decl.type_newtype_level.map_or_else(|| path.binding_time(), |(level, _)| level);
     }
