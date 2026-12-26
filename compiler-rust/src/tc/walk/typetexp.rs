@@ -325,6 +325,9 @@ pub struct AnnotState {
     /// The [`Name`] of `option`, which the type of an optional field is found
     /// by ([`Annot::transl_optional`]). (R5b-2)
     pub option_name: u32,
+    /// The [`Name`] of `Primitive_promise`, which `async` and `await` look up.
+    /// (R5b-6)
+    pub promise_unit: u32,
     /// The declared parameters that are no distinct variables. Here and not
     /// in `decl::Decls`, whose functions hold it mutably while they call the
     /// annotation walk.
@@ -355,7 +358,7 @@ impl AnnotState {
     /// Forget the unit: the rows of its annotations, the two stacks, the
     /// declared parameters of its types (no predefined type has a row: all
     /// have `PLAIN_PARAMS`), its strings and the variables of its last item.
-    /// `option`, `option_name` and `underscore` are the worker's. The pattern names every
+    /// `option`, `option_name`, `promise_unit` and `underscore` are the worker's. The pattern names every
     /// field. O(1) a pool plus [`TypeVars::reset`] and
     /// [`ForeignTypes::reset`]. (R5a-3)
     pub fn reset(&mut self) {
@@ -369,6 +372,7 @@ impl AnnotState {
             option: _,
             underscore: _,
             option_name: _,
+            promise_unit: _,
             declared,
             foreign,
             path,

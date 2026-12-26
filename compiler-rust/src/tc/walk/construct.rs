@@ -1,5 +1,5 @@
-//! Tuples, arrays and constructors (CHECKER_REWRITE.md 10.22, decisions 82 and
-//! 94). What each asks of its type is shared with the patterns
+//! Tuples, arrays, constructors, dicts and literals with spreads
+//! (CHECKER_REWRITE.md 10.22, decisions 82, 94 and 135). What each asks of its type is shared with the patterns
 //! (`super::super::pattern`). (R5b-2)
 
 use super::super::decl::{MEMBER_ARGS_SHIFT, predefined_index};
@@ -9,9 +9,11 @@ use super::super::scope::POSITIVE;
 use super::super::Stop;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
-use crate::parser::ast::ExpressionDesc;
+use crate::parser::ast::{DictEntry, ExpressionDesc, SpreadElement, SpreadKind};
 
 const ARRAY: u32 = predefined_index("array");
+const DICT: u32 = predefined_index("dict");
+const LIST: u32 = predefined_index("list");
 
 /// The slots of a frame before those of its parts: the flags of the answer so
 /// far; the member of a constructor; the node's type, or [`NONE`] when it is
@@ -44,28 +46,103 @@ impl<'a> Walker<'a> {
     }
 
     /// `Pexp_array` (3228-3246). The elements are typed in order, each against the
-    /// type of all. An array is expansive, an empty one too (2112). Cost:
-    /// `Walker::element_type`, or two nodes when no type is expected.
+    /// type of all. Cost: [`Walker::enter_container`].
     pub(super) fn enter_array(
         &mut self,
         node: ExprIdx,
         parts: &'a [ExprIdx],
         walk: Walk,
     ) -> Result<Flow, Stop> {
+        let (_, element) = self.enter_container(node, ARRAY, walk)?;
+        let slots = self.w.values.len();
+        self.w.values.resize(slots + parts.len(), element.0);
+        self.next_expression()
+    }
+
+    /// The frame of a literal of a `container` (`array`, `list` or `dict`), its
+    /// parts not yet: the type of the literal and that of the elements. It is
+    /// expansive, an empty one too (2112, 2134). Cost: `Walker::element_type`, or
+    /// two nodes when no type is expected.
+    fn enter_container(
+        &mut self,
+        node: ExprIdx,
+        container: u32,
+        walk: Walk,
+    ) -> Result<(Ty, Ty), Stop> {
         self.push_frame(node, FrameKind::Parts, walk);
         let (ty, element) = if walk.expected.0 == NONE {
             let g = &mut self.annot.c.g;
             let element = super::super::decl::variable(g);
-            (constructor(g, ARRAY, &[element]), element)
+            (constructor(g, container, &[element]), element)
         } else {
             let element = self
-                .element_type(walk.expected, GENERIC)
+                .element_type(container, walk.expected, GENERIC)
                 .map_err(|_clash| self.clash(node))?;
             (walk.expected, element)
         };
         self.w.values.extend_from_slice(&[0, NONE, ty.0, NONE]);
-        let slots = self.w.values.len();
-        self.w.values.resize(slots + parts.len(), element.0);
+        Ok((ty, element))
+    }
+
+    /// The type a spread in such a literal must have: `container<element>`, one of its
+    /// own for each (`container_type`, 3271 and 3284; `dict_type`, 3247), so that none has
+    /// the name of another's or of the expected type. One node.
+    fn spread_type(&mut self, container: u32, element: Ty, walk: Walk) -> Ty {
+        let g = &mut self.annot.c.g;
+        let spread = constructor(g, container, &[element]);
+        if walk.expected.0 != NONE {
+            g.nodes[spread.0 as usize].level = GENERIC;
+        }
+        spread
+    }
+
+    /// `Pexp_dict` (3246-3267): an entry is an element, a spread a `dict`, in the
+    /// order written. Keys may be repeated. Cost: [`Walker::enter_container`], one
+    /// node a spread, and O(entries), no step. (R5b-6)
+    pub(super) fn enter_dict(
+        &mut self,
+        node: ExprIdx,
+        entries: &'a [DictEntry],
+        walk: Walk,
+    ) -> Result<Flow, Stop> {
+        self.w.rows.unbridged = true;
+        let types = self.enter_container(node, DICT, walk)?;
+        for entry in entries {
+            let ty = match entry {
+                DictEntry::Pdict_entry(..) => types.1,
+                DictEntry::Pdict_spread(_) => self.spread_type(DICT, types.1, walk),
+            };
+            self.w.values.push(ty.0);
+        }
+        self.next_expression()
+    }
+
+    /// `Pexp_spread` (3268-3290). OCaml types the literals and the chains of `::` its
+    /// items are grouped into (compiler/ml/ast_spread.ml:47), whose places are
+    /// ghosts and which cannot fail themselves: what is left is an item against the
+    /// type of the elements and a spread against the container, in the order written.
+    /// Cost: [`Walker::enter_container`], one node a spread, and O(elements), no step.
+    /// (R5b-6)
+    pub(super) fn enter_spread(
+        &mut self,
+        node: ExprIdx,
+        kind: SpreadKind,
+        elements: &'a [SpreadElement],
+        walk: Walk,
+    ) -> Result<Flow, Stop> {
+        self.w.rows.unbridged = true;
+        let container = match kind {
+            SpreadKind::Spread_array => ARRAY,
+            SpreadKind::Spread_list => LIST,
+        };
+        let types = self.enter_container(node, container, walk)?;
+        for element in elements {
+            let ty = match element {
+                SpreadElement::Pspread_item(_) => types.1,
+                SpreadElement::Pspread(_) => self.spread_type(container, types.1, walk),
+            };
+            self.w.values.push(ty.0);
+        }
         self.next_expression()
     }
 
@@ -127,20 +204,27 @@ impl<'a> Walker<'a> {
         let slots = base + PARTS;
         let count = self.w.values.len() - slots;
         if state < count {
-            let written = match &arena.get_expanded_expr(frame.node).pexp_desc {
-                ExpressionDesc::Pexp_tuple(parts) | ExpressionDesc::Pexp_array(parts) => {
-                    arena.expr_list(*parts)
-                }
-                ExpressionDesc::Pexp_construct(_, parts) => arena.expr_list(parts.txt),
-                ExpressionDesc::Pexp_variant(tag) => arena.expr_list(tag.1.txt),
-                _ => unreachable!("an expression with a list of parts"),
-            };
-            let part = match written {
+            // `C((a, b))` of a constructor with two arguments has the parts of the tuple.
+            let argument = |written: &[ExprIdx]| match written {
                 [one] if count > 1 => match &arena.get_expanded_expr(*one).pexp_desc {
                     ExpressionDesc::Pexp_tuple(parts) => arena.expr_list(*parts)[state],
                     _ => unreachable!("the arguments were counted"),
                 },
                 written => written[state],
+            };
+            let part = match &arena.get_expanded_expr(frame.node).pexp_desc {
+                ExpressionDesc::Pexp_tuple(parts) | ExpressionDesc::Pexp_array(parts) => {
+                    arena.expr_list(*parts)[state]
+                }
+                ExpressionDesc::Pexp_construct(_, parts) => argument(arena.expr_list(parts.txt)),
+                ExpressionDesc::Pexp_variant(tag) => argument(arena.expr_list(tag.1.txt)),
+                ExpressionDesc::Pexp_dict(entries) => match &entries[state] {
+                    DictEntry::Pdict_entry(_, value) | DictEntry::Pdict_spread(value) => *value,
+                },
+                ExpressionDesc::Pexp_spread(_, elements) => {
+                    arena.spread_element_list(*elements)[state].expr()
+                }
+                _ => unreachable!("an expression with a list of parts"),
             };
             let ty = Ty(self.w.values[slots + state]);
             return Ok(self.child(part, frame.walk.expect(ty)));

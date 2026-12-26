@@ -4,18 +4,18 @@
 //! other units, translated one at a time. (R5b-2)
 
 use super::decl::{
-    Decls, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL,
-    OPEN, RECORD, VARIANT,
+    Decls, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow,
+    NOT_LOCAL, OPEN, RECORD, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
-use super::foreign::Named;
+use super::foreign::{ForeignException, Named};
 use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
 use super::pattern::FIELD_OPTIONAL;
 use super::scope::{
-    Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
-    UNIT_MASK, WarningKind,
+    Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, POSITIVE, Resolved,
+    ResolvedKind, TableId, UNIT_MASK, WarningKind,
 };
 use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
@@ -57,12 +57,28 @@ pub struct Run {
     pub unboxed: bool,
 }
 
+/// The constructor a written name stands for: 12 bytes. (R5b-6)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    pub owner: u32,
+    pub position: u32,
+    /// Its binder when this unit declares it or it is predefined, else
+    /// [`NONE`]: where its use is marked.
+    binder: u32,
+}
+
 impl Run {
-    /// The row of the member at `position` in `Decls::members`. O(1). A type
-    /// without members has none: its `first` is no row to count from.
+    /// The row of the member at `position` in `Decls::members`. O(1).
     fn at(self, position: u32) -> u32 {
-        assert!(position < self.len, "a member of the type");
+        assert!(self.has(position), "a member of the type");
         self.first + position
+    }
+
+    /// Whether the type has a member at `position`. O(1). A type without members has
+    /// none: its `first` is no row to count from. The exceptions are not one run,
+    /// so `exn` has no length, and it counts from row 0.
+    fn has(self, position: u32) -> bool {
+        position < self.len || self.kind == OPEN
     }
 }
 
@@ -435,6 +451,10 @@ impl<'a> Walker<'a> {
         let run = self.members_of(owner);
         let at = run.at(position);
         if self.decls.members[at as usize].name.0 == NONE {
+            if run.kind == OPEN {
+                self.fill_exception(at)?;
+                return Ok(at);
+            }
             let annot = &mut self.annot;
             let AnnotState {
                 declared, foreign, ..
@@ -457,13 +477,43 @@ impl<'a> Walker<'a> {
         Ok(at)
     }
 
+    /// The row of an exception of another unit, `at`, which so far names its place
+    /// in `ForeignTypes::exceptions`, is written: `ForeignTypes::exception_member`.
+    fn fill_exception(&mut self, at: u32) -> Result<(), Stop> {
+        let annot = &mut self.annot;
+        let AnnotState {
+            declared, foreign, ..
+        } = &mut *annot.st;
+        let row = self.decls.members[at as usize];
+        let exception = foreign.exceptions[row.types as usize];
+        let types = &mut self.decls.types;
+        let (name, types, flags) = foreign
+            .exception_member(
+                annot.c,
+                declared,
+                annot.scopes,
+                annot.units,
+                exception,
+                row.flags,
+                types,
+            )
+            .map_err(Stop::Declined)?;
+        self.decls.members[at as usize] = MemberRow {
+            name,
+            types,
+            flags,
+            ..row
+        };
+        Ok(())
+    }
+
     /// The type a member belongs to, and its position there. O(1).
     pub fn owner(&mut self, member: u32) -> (u32, u32) {
         let result = self.decls.members[member as usize].result;
         let owner = self.node_of(result).a;
         let run = self.members_of(owner);
         let position = member.wrapping_sub(run.first);
-        assert!(position < run.len, "a member of its result");
+        assert!(run.has(position), "a member of its result");
         (owner, position)
     }
 
@@ -714,7 +764,8 @@ impl<'a> Walker<'a> {
     /// The type and the position of what a candidate names, the type entered
     /// in the unit with the spelling it is reached by: a member read through a
     /// module alias belongs to the alias's type (`Mid.B.A` is a `Mid.B.t`). An
-    /// exception declines. (R5b-6)
+    /// exception is a member of `exn` at the position of its row; that of one of
+    /// another unit is filled when it is chosen, by [`Walker::member`]. (R5b-6)
     ///
     /// O(1) for a member of the unit, else a binary search of the unit's
     /// declarations, `ForeignTypes::module_spelling` and
@@ -729,10 +780,14 @@ impl<'a> Walker<'a> {
                         let member = annot.scopes.binders.payload[at];
                         Ok(self.owner(member))
                     }
-                    BinderKind::Extension => Err(Stop::Declined(Declined::Exception)),
+                    BinderKind::Extension | BinderKind::ExtensionName => {
+                        let binder = self.extension_binder(found.item);
+                        Ok((EXN, self.annot.scopes.binders.payload[binder as usize]))
+                    }
                     BinderKind::Let
                     | BinderKind::Variable
                     | BinderKind::Alias
+                    | BinderKind::Index
                     | BinderKind::External
                     | BinderKind::RelativeExternal
                     | BinderKind::Type
@@ -747,7 +802,33 @@ impl<'a> Walker<'a> {
                 let (segment, item) = annot.scopes.item(row);
                 let member = item.payload;
                 if member & EXTENSION_PAYLOAD != 0 {
-                    return Err(Stop::Declined(Declined::Exception));
+                    let extension = member & !EXTENSION_PAYLOAD;
+                    let row = segment.signature.extensions[extension as usize];
+                    if !row.exception {
+                        return Err(Stop::Declined(Declined::ExtensibleType));
+                    }
+                    let name = item.name;
+                    let AnnotState {
+                        foreign, modules, ..
+                    } = &mut *annot.st;
+                    let spelling =
+                        foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
+                    let exception = ForeignException {
+                        unit,
+                        extension,
+                        spelling,
+                    };
+                    let members = &mut self.decls.members;
+                    let (row, new) = foreign.exception(exception, members.len() as u32);
+                    if new {
+                        members.push(MemberRow {
+                            result: Ty(self.decls.exn),
+                            types: foreign.exceptions.len() as u32 - 1,
+                            flags: name,
+                            ..UNFILLED
+                        });
+                    }
+                    return Ok((EXN, row));
                 }
                 // The runs of the declarations are in their order; one without
                 // members starts where the next one does and comes before it.
@@ -774,6 +855,19 @@ impl<'a> Walker<'a> {
                 Ok((owner, member - first))
             }
             ResolvedKind::Unit(_) => unreachable!("{NOT_A_MEMBER}"),
+        }
+    }
+
+    /// The binder of the extension constructor `item` is, or [`NONE`]. O(1).
+    fn extension_binder(&self, item: Resolved) -> u32 {
+        let ResolvedKind::Binder(binder) = item.kind() else {
+            return NONE;
+        };
+        let binders = &self.annot.scopes.binders;
+        match binders.kind[binder.0 as usize] {
+            BinderKind::Extension => binder.0,
+            BinderKind::ExtensionName => binders.payload[binder.0 as usize],
+            _ => NONE,
         }
     }
 
@@ -887,6 +981,45 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// [`Walker::of_type`] for an extensible type, which knows none of its
+    /// constructors: the innermost in scope that belongs to it
+    /// (`disambiguate_by_type`, 1011-1016), or the one of the module. They are
+    /// walked under a key of their own, so no variant with a constructor of the name
+    /// is met; what an open hides is asked of the name itself.
+    ///
+    /// 1 step an extension constructor of the name up to the answer, which is the
+    /// first while `exn` is the one such type.
+    fn of_open_type(
+        &mut self,
+        key: Key,
+        table: Option<TableId>,
+        known: Concrete,
+        loc: u32,
+    ) -> Result<Chosen, Stop> {
+        let extension = Key::new(key.name(), Namespace::Extension);
+        let mut candidates = self.annot.scopes.candidates_of(table, extension);
+        while let Some(candidate) = self.annot.scopes.next_candidate(&mut candidates) {
+            let (owner, position) = self.resolve(candidate)?;
+            if self.same_type(known.declaration, owner) {
+                self.use_member(candidate, key, owner, loc)?;
+                return Ok(Chosen {
+                    owner,
+                    position,
+                    binder: self.extension_binder(candidate.item),
+                });
+            }
+        }
+        self.use_type(known.declaration);
+        // `lookup_from_type` (978-990) for a name, then 1040-1061 for a path.
+        let Some(table) = table else {
+            return Err(self.refuse(ErrorKind::WrongName, loc, key.0));
+        };
+        Err(match self.annot.scopes.search(table, key) {
+            None => self.unbound(key, loc),
+            Some(_) => self.refuse(ErrorKind::NameTypeMismatch, loc, key.0),
+        })
+    }
+
     /// `unbound_constructor_error`, `unbound_label_error`. O(1).
     #[cold]
     fn unbound(&mut self, key: Key, loc: u32) -> Stop {
@@ -950,8 +1083,7 @@ impl<'a> Walker<'a> {
         };
         Ok(match known {
             Some(known) => match self.members_of(known.declaration).kind {
-                VARIANT => Some(known),
-                OPEN => return Err(Stop::Declined(Declined::ExtensibleType)),
+                VARIANT | OPEN => Some(known),
                 _ => None,
             },
             None => None,
@@ -972,27 +1104,30 @@ impl<'a> Walker<'a> {
         [written, loc]: [u32; 2],
     ) -> Result<u32, Stop> {
         let key = Key::new(name, Namespace::Constructor);
-        let (owner, position) = match known {
-            Some(known) => self.of_type(key, table, known, written)?,
-            None => self.first(key, table, written)?,
+        let chosen = match known {
+            Some(known) if self.members_of(known.declaration).kind == OPEN => {
+                self.of_open_type(key, table, known, written)?
+            }
+            Some(known) => {
+                let (owner, position) = self.of_type(key, table, known, written)?;
+                self.chosen(owner, position, NONE)
+            }
+            None => {
+                let warns = self.annot.scopes.warning_sets.on(41);
+                self.first(key, table, written, warns)?
+            }
         };
-        self.used_constructor(owner, position, usage, loc)
+        self.used_constructor(chosen, usage, loc)
     }
 
     /// The constructor chosen: its use and, at `loc`, its deprecation
     /// ([`Walker::constructor`]). [`Walker::member`] and at most 1 step.
-    pub fn used_constructor(
-        &mut self,
-        owner: u32,
-        position: u32,
-        usage: u8,
-        loc: u32,
-    ) -> Result<u32, Stop> {
-        let member = self.member(owner, position)?;
-        if let Some(&[_, first]) = self.decls.uses.binders.get(owner as usize)
-            && first != NONE
-        {
-            self.annot.scopes.mark(Binder(first + position), usage);
+    pub fn used_constructor(&mut self, chosen: Chosen, usage: u8, loc: u32) -> Result<u32, Stop> {
+        let owner = chosen.owner;
+        let member = self.member(owner, chosen.position)?;
+        self.w.rows.unbridged |= owner == EXN;
+        if chosen.binder != NONE {
+            self.annot.scopes.mark(Binder(chosen.binder), usage);
         }
         self.warn_deprecated(member, owner, loc);
         Ok(member)
@@ -1007,26 +1142,60 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// `Typetexp.find_constructor` (compiler/ml/typetexp.ml:109) of a rebinding: the
+    /// first constructor of the name, used and marked as built. It is not
+    /// reported as deprecated, and nothing is ambiguous. (R5b-6)
+    pub fn first_constructor(&mut self, lid: &Loc<LidentIdx>) -> Result<Chosen, Stop> {
+        let path = self.annot.arena.get_longident(lid.txt);
+        let (name, table) = self.member_path(path, None, lid.loc.0)?;
+        let key = Key::new(name, Namespace::Constructor);
+        let chosen = self.first(key, table, lid.loc.0, false)?;
+        if chosen.binder != NONE {
+            self.annot.scopes.mark(Binder(chosen.binder), POSITIVE);
+        }
+        Ok(chosen)
+    }
+
+    /// The constructor of `owner` at `position`, whose binder is `extension` for one
+    /// of an extensible type; that of a variant follows from its place. O(1).
+    fn chosen(&self, owner: u32, position: u32, extension: u32) -> Chosen {
+        let binder = if owner == EXN {
+            extension
+        } else {
+            match self.decls.uses.binders.get(owner as usize) {
+                Some(&[_, first]) if first != NONE => first + position,
+                Some(_) | None => NONE,
+            }
+        };
+        Chosen {
+            owner,
+            position,
+            binder,
+        }
+    }
+
     /// `disambiguate` without a known type (1018-1030) and no other labels to
-    /// go by.
+    /// go by. `warns`: that it is ambiguous is said.
     pub fn first(
         &mut self,
         key: Key,
         table: Option<TableId>,
         loc: u32,
-    ) -> Result<(u32, u32), Stop> {
+        warns: bool,
+    ) -> Result<Chosen, Stop> {
         let mut candidates = self.annot.scopes.candidates_of(table, key);
         let Some(found) = self.annot.scopes.next_candidate(&mut candidates) else {
             return Err(self.unbound(key, loc));
         };
         let (owner, position) = self.resolve(found)?;
-        if self.annot.scopes.warning_sets.on(41) {
+        if warns {
             self.collect(found, &mut candidates);
             let row = self.other_types(owner, 0, false, Fit::No)?;
             self.warn_ambiguous(&[key.name()], row, loc, false);
         }
         self.use_member(found, key, owner, loc)?;
-        Ok((owner, position))
+        let extension = self.extension_binder(found.item);
+        Ok(self.chosen(owner, position, extension))
     }
 
     /// `ambiguous_types` (compiler/ml/typecore.ml:996-1003): the types of the
@@ -1272,7 +1441,11 @@ impl<'a> Walker<'a> {
         let key = Key::new(name, Namespace::Label);
         let (owner, position) = match known {
             Some(known) => self.of_type(key, table, known, lid.loc.0)?,
-            None => self.first(key, table, lid.loc.0)?,
+            None => {
+                let warns = self.annot.scopes.warning_sets.on(41);
+                let first = self.first(key, table, lid.loc.0, warns)?;
+                (first.owner, first.position)
+            }
         };
         Ok((self.member(owner, position)?, known.is_some()))
     }
