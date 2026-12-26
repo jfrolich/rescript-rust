@@ -16,6 +16,39 @@ const CONSTRUCTORS: [&str; 4] = ["A", "B", "D", "E"];
 /// What the units with a cell start with.
 const CELL: &str = "type cell<'a> = {mutable contents: 'a}\nexternal ref: 'a => cell<'a> = \"%makeref\"\ntype opt<'a> = N | S('a)\n";
 
+/// The unit `Dep` of the generated units that name another one: types, constructors with
+/// the names of the unit's own, values that name them, and an alias.
+pub(super) const LIBRARY: &str = "type t0 = A | B\ntype t1 = int\ntype d<'a> = L | K('a)\ntype ab = d<t0>\nlet v0 = A\nlet v1: ab = L\nmodule M1 = {type t2 = D | E\nlet v2 = D}\nmodule M2 = M1";
+
+/// [`LIBRARY`] as the generator knows it, its types numbered from 1,000 on.
+fn library() -> Names {
+    fn named(pairs: &[(&str, u32)]) -> BTreeMap<String, u32> {
+        let pairs = pairs.iter();
+        pairs.map(|&(name, id)| (name.to_string(), id)).collect()
+    }
+    let inner = Rc::new(Names {
+        values: named(&[("v2", 1)]),
+        types: named(&[("t2", 1_002)]),
+        constructors: named(&[("D", 1_002), ("E", 1_002)]),
+        ..Names::default()
+    });
+    // The type of a value read through an alias in another unit is named by that alias in
+    // OCaml and here (`M2.t2`), and by the module itself in today's checker.
+    let alias = Rc::new(Names {
+        values: BTreeMap::new(),
+        ..Names::clone(&inner)
+    });
+    Names {
+        values: named(&[("v0", 1), ("v1", 1)]),
+        types: named(&[("t0", 1_000), ("t1", 1_001), ("ab", 1_003)]),
+        constructors: named(&[("A", 1_000), ("B", 1_000), ("L", 1_003)]),
+        modules: [("M1", &inner), ("M2", &alias)]
+            .map(|(name, module)| (name.to_string(), module.clone()))
+            .into(),
+        ..Names::default()
+    }
+}
+
 /// What is in scope, or in a module. A type is told from others by a number, which its
 /// constructors have too.
 #[derive(Clone, Default)]
@@ -381,7 +414,12 @@ pub(super) fn generate(seed: u64) -> String {
     };
     let mut own = Names::default();
     let count = 4 + generator.rng.below(8);
-    let items = generator.items(&Names::default(), &mut own, 0, count);
+    let mut outer = Names::default();
+    if generator.one(2) {
+        let library = Rc::new(library());
+        outer.modules.insert("Dep".to_string(), library);
+    }
+    let items = generator.items(&outer, &mut own, 0, count);
     let before = if generator.cell { CELL } else { "" };
     format!("{before}{items}")
 }
