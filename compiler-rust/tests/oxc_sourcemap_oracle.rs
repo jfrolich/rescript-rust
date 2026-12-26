@@ -22,7 +22,7 @@ use std::{
 /// which `oxc_codegen` leaves out are one, the outermost (THREE_TREES 11.4,
 /// "T6y"). An exact figure, so that none is lost unseen: when a source of a
 /// corpus is added or changed, look at what the test prints and put it here.
-const JOINED: [(&str, usize); 3] = [("runtime", 12), ("source_map", 0), ("tests/tests", 20)];
+const JOINED: [(&str, usize); 3] = [("runtime", 12), ("source_map", 0), ("tests/tests", 22)];
 
 /// The outputs per corpus that hold raw JavaScript, of which the text is
 /// compared by the rule for raw pieces (`text_oracle`) and the mappings as those
