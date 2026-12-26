@@ -345,7 +345,7 @@ fn unit(rng: &mut Rng) -> (String, Place) {
     }
 }
 
-/// 2,000 groups, against today's checker: the verdict, and all that is published
+/// 3,000 groups, against today's checker: the verdict, and all that is published
 /// (variances, immediacy, arguments and results). About a quarter have a constraint in
 /// the group: a build declines exactly those, and the verdict of the checks, which
 /// tests alone ask for, is compared.
@@ -355,7 +355,7 @@ fn generated_groups_agree_with_todays_checker() {
     let mut side = NewSide::new();
     // By place of the constrained type, and there: accepted, refused.
     let mut verdicts = [[0; 2]; 3];
-    for seed in 0..2_000 {
+    for seed in 0..3_000 {
         let (text, place) = unit(&mut Rng(seed));
         let accepted = match (place, compiled(&registry, &text)) {
             (Place::Group, Says::Declined(Declined::ConstrainedRecursion)) => {
@@ -376,10 +376,14 @@ fn generated_groups_agree_with_todays_checker() {
     }
     println!("by place, accepted and refused: {verdicts:?}");
     let [declined, plain, before] = verdicts;
-    assert!(declined.iter().sum::<usize>() <= 600, "{verdicts:?}");
+    assert!(declined.iter().sum::<usize>() <= 900, "{verdicts:?}");
     for compared in [plain, before] {
         assert!(compared.iter().all(|&count| count >= 100), "{verdicts:?}");
     }
+    assert!(
+        (0..2).all(|at| plain[at] + before[at] >= 300),
+        "{verdicts:?}"
+    );
 }
 
 /// Constructors, arguments of a result, existentials, and a sign with as many other
