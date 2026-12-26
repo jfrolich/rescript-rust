@@ -5,7 +5,6 @@
 //! statement into another whole ([`Builder::nested`]): its statements are read,
 //! and move only where one before them goes or a guard comes.
 //! Nothing here recurses.
-#![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 use super::builder::{Builder, J, Kind, List, Row, S, block_at, flag, recycle};
 use super::builder_program::Case;
 use super::builder_shape::Scalar;
@@ -16,34 +15,40 @@ use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN};
 use oxc_syntax::node::NodeId;
 
-/// The branches [`Builder::if_head`] works on: lists in flight here, runs of
-/// its statement stack in the lowering, where a branch that is kept stays
-/// where it was lowered.
+/// The branches [`if_head`] works on, with the builder and what the rules ask:
+/// lists in flight here, runs of its statement stack in the lowering, where a
+/// branch that is kept stays where it was lowered. The lowering's functions on a
+/// run take the whole of its implementation, so the builder is lent per call.
 pub(crate) trait Runs<'a> {
     /// A branch.
     type Run: Copy;
+    type Ground<'g>: Ground
+    where
+        Self: 'g;
+    /// The builder and the lowering's tables. O(1).
+    fn lend(&mut self) -> (&mut Builder<'a>, Self::Ground<'_>);
     /// `run` without its empty blocks.
-    fn trim(&mut self, b: &mut Builder<'a>, run: Self::Run) -> Self::Run;
+    fn trim(&mut self, run: Self::Run) -> Self::Run;
     /// A branch without a statement. O(1).
     fn empty(&mut self) -> Self::Run;
     /// The row of the last statement. O(1).
-    fn last(&mut self, b: &Builder<'a>, run: Self::Run) -> Option<Row>;
+    fn last(&mut self, run: Self::Run) -> Option<Row>;
     /// The row of the statement of a branch that has one. O(1).
-    fn only(&mut self, b: &Builder<'a>, run: Self::Run) -> Option<Row>;
+    fn only(&mut self, run: Self::Run) -> Option<Row>;
     /// Release the statements of `run`.
-    fn release(&mut self, b: &mut Builder<'a>, run: Self::Run, ground: &mut impl Ground);
+    fn release(&mut self, run: Self::Run);
     /// The statements of `run` as a list. One move per statement.
-    fn take(&mut self, b: &mut Builder<'a>, run: Self::Run) -> List;
+    fn take(&mut self, run: Self::Run) -> List;
 }
 
-/// What [`Builder::if_head`] leaves: a statement, and the branch after it,
+/// What [`if_head`] leaves: a statement, and the branch after it,
 /// which was not moved.
 pub(crate) struct IfHead<'a, R> {
     pub statement: Option<S<'a>>,
     pub tail: R,
 }
 
-/// The test and the branches [`Builder::if_head`] leaves undecided.
+/// The test and the branches [`if_head`] leaves undecided.
 type Undecided<'a, R> = (J<'a>, R, R);
 
 /// Two lists that are compared, from the first pair not looked at yet on. With
@@ -53,26 +58,36 @@ type Undecided<'a, R> = (J<'a>, R, R);
 struct Lined(List, List);
 
 /// The branches of [`Builder::if_rule`].
-struct Lists;
-impl<'a> Runs<'a> for Lists {
+struct Lists<'l, 'a, G> {
+    b: &'l mut Builder<'a>,
+    ground: &'l mut G,
+}
+impl<'a, G: Ground> Runs<'a> for Lists<'_, 'a, G> {
     type Run = List;
+    type Ground<'g>
+        = &'g mut G
+    where
+        Self: 'g;
+    fn lend(&mut self) -> (&mut Builder<'a>, &mut G) {
+        (self.b, self.ground)
+    }
     /// One step per statement; those behind an empty block move up.
-    fn trim(&mut self, b: &mut Builder<'a>, list: List) -> List {
-        b.trim(list)
+    fn trim(&mut self, list: List) -> List {
+        self.b.trim(list)
     }
     fn empty(&mut self) -> List {
         List::EMPTY
     }
-    fn last(&mut self, b: &Builder<'a>, list: List) -> Option<Row> {
-        b.last_row(list)
+    fn last(&mut self, list: List) -> Option<Row> {
+        self.b.last_row(list)
     }
-    fn only(&mut self, b: &Builder<'a>, list: List) -> Option<Row> {
-        (list.len() == 1).then(|| b.row_at(list, 0))
+    fn only(&mut self, list: List) -> Option<Row> {
+        (list.len() == 1).then(|| self.b.row_at(list, 0))
     }
-    fn release(&mut self, b: &mut Builder<'a>, list: List, ground: &mut impl Ground) {
-        b.release_list(list, |given| ground.released(given));
+    fn release(&mut self, list: List) {
+        self.b.release_list(list, |given| self.ground.released(given));
     }
-    fn take(&mut self, _: &mut Builder<'a>, list: List) -> List {
+    fn take(&mut self, list: List) -> List {
         list
     }
 }
@@ -87,13 +102,109 @@ fn label(node: &BreakStatement<'_>) -> Option<NodeId> {
     node.label.as_ref().map(|label| label.node_id.get())
 }
 
+/// Whether J-S4 takes a switch on `row` away: a text where the keys are
+/// strings, else an integer. O(1).
+pub(crate) fn is_known(row: Row, string: bool) -> bool {
+    if string { row.kind == Kind::Str } else { row.int().is_some() }
+}
+
+/// The arms of J-S3 (`js_stmt_make.ml:240`, `if_`) that read no more of a
+/// branch than its first and last statement: a known test, a negation, a
+/// branch without a statement, two `return`s, and a branch that leaves, which
+/// becomes a guard before the other. `None` when none of them applies, and
+/// then `test`, `then` and `otherwise` are what is left to decide.
+///
+/// One turn per `!` taken away. The branch kept is not read, but for its
+/// empty blocks ([`Runs::trim`]).
+pub(crate) fn if_head<'a, R: Runs<'a>>(
+    runs: &mut R,
+    test: J<'a>,
+    then: R::Run,
+    otherwise: R::Run,
+) -> Result<IfHead<'a, R::Run>, Undecided<'a, R::Run>> {
+    let (then, otherwise) = (runs.trim(then), runs.trim(otherwise));
+    if_ends(runs, test, then, otherwise, None)
+}
+
+/// [`if_head`] of two branches without empty blocks. `flags` holds
+/// those of their statements, when they are known: a guard is made of one of
+/// them without a look at it. One turn per `!` taken away.
+fn if_ends<'a, R: Runs<'a>>(
+    runs: &mut R,
+    mut test: J<'a>,
+    mut then: R::Run,
+    mut otherwise: R::Run,
+    flags: Option<u16>,
+) -> Result<IfHead<'a, R::Run>, Undecided<'a, R::Run>> {
+    loop {
+        runs.lend().0.steps += 1;
+        let (first, last) = (runs.last(then), runs.last(otherwise));
+        if test.row.kind == Kind::Bool {
+            let (kept, dropped) = if test.row.aux == 1 { (then, otherwise) } else { (otherwise, then) };
+            let (b, mut ground) = runs.lend();
+            b.drop_value(test, &mut ground);
+            drop(ground);
+            runs.release(dropped);
+            let statement = runs.last(kept).is_none().then(|| runs.lend().0.block(List::EMPTY));
+            return Ok(IfHead { statement, tail: kept });
+        }
+        if last.is_some() && test.row.kind == Kind::Not {
+            test = runs.lend().0.under_not(test.expr);
+            std::mem::swap(&mut then, &mut otherwise);
+            continue;
+        }
+        let Some(first) = first else {
+            if last.is_some() {
+                test = runs.lend().0.not_rule(test);
+                std::mem::swap(&mut then, &mut otherwise);
+                continue;
+            }
+            // `PURE` is written again as the `STRICT` of `effect_rule`.
+            let (b, mut ground) = runs.lend();
+            let statement = if test.row.has(flag::PURE) {
+                b.drop_value(test, &mut ground);
+                b.block(List::EMPTY)
+            } else {
+                b.exp_rule(test, &mut ground)
+            };
+            return Ok(IfHead { statement: Some(statement), tail: then });
+        };
+        let returns = |row: Option<Row>| row.is_some_and(|row| row.kind == Kind::Return);
+        let (statement, tail) = if returns(runs.only(otherwise)) {
+            if returns(runs.only(then)) {
+                let [yes, no] = [then, otherwise].map(|run| {
+                    let list = runs.take(run);
+                    runs.lend().0.value_of(list)
+                });
+                let (b, mut ground) = runs.lend();
+                let value = b.cond_rule(test, yes, no, &mut ground);
+                let statement = b.return_(value);
+                drop(ground);
+                (statement, runs.empty())
+            } else {
+                let test = runs.lend().0.not_rule(test);
+                let guard = runs.take(otherwise);
+                (runs.lend().0.if_known(test, guard, List::EMPTY, flags), then)
+            }
+        } else if leaves(first) {
+            let guard = runs.take(then);
+            (runs.lend().0.if_known(test, guard, List::EMPTY, flags), otherwise)
+        } else {
+            return Err((test, then, otherwise));
+        };
+        return Ok(IfHead { statement: Some(statement), tail });
+    }
+}
+
+
 impl<'a> Builder<'a> {
     /// List `index` of `stmt`, which has it, where it is. O(1).
     fn list_in(&self, stmt: &Statement<'a>, index: usize) -> List {
         self.nested_at(block_at(stmt, index).expect("a list of the statement"))
     }
 
-    fn is_empty_block(&self, statement: &S<'a>) -> bool {
+    /// Whether `statement` is a block without a statement. O(1).
+    pub fn is_empty_block(&self, statement: &S<'a>) -> bool {
         statement.row.kind == Kind::Block && self.list_in(&statement.stmt, 0).is_empty()
     }
 
@@ -157,37 +268,13 @@ impl<'a> Builder<'a> {
         statement
     }
 
-    /// J-S5 (`js_output.ml:77`, `unnest_block`): the statements of a block that is
-    /// alone in `list`. One step per such block.
-    pub fn unnest_rule(&mut self, mut list: List) -> List {
-        while list.len() == 1 && self.row_at(list, 0).kind == Kind::Block {
-            let mut block = self.take(list, 0);
-            list = self.take_body(&mut block, 0);
-        }
-        list
-    }
-
     /// J-S4 (`js_stmt_make.ml:78` and `:132`, `int_switch` and `string_switch`): a
-    /// switch on a literal is the statements of its clause, or of the default,
-    /// without the `break` they end in. Else [`Builder::switch`]. One step per
-    /// clause up to the one found, and those of the releases. Panics on a literal
-    /// that has no clause in a switch without a default.
-    pub fn switch_rule<'t>(
-        &mut self,
-        scrutinee: J<'a>,
-        cases: impl ExactSizeIterator<Item = Case<'t>> + Clone,
-        actions: List,
-        header: u32,
-        string: bool,
-        ground: &mut impl Ground,
-    ) -> S<'a> {
-        let row = scrutinee.row;
-        let is_known = if string { row.kind == Kind::Str } else { row.int().is_some() };
-        if !is_known {
-            return self.switch(scrutinee, cases, actions, header, string);
-        }
+    /// switch on a literal ([`is_known`]) is the statements of its clause, or of
+    /// the default. This is the index of the clause the literal `row` takes,
+    /// `text` the text of an id. One step per clause up to
+    /// it. Panics when there is none and no default.
+    pub fn clause_of<'t, 's>(&mut self, row: Row, cases: impl Iterator<Item = Case<'t>>, text: impl Fn(u32) -> &'s str) -> usize {
         let mut default = None;
-        let mut found = None;
         for (index, case) in cases.enumerate() {
             self.steps += 1;
             let is_it = match case.test {
@@ -196,15 +283,21 @@ impl<'a> Builder<'a> {
                     false
                 }
                 Some(Scalar::Int(key)) => row.int().is_some_and(|value| i64::from(value) == key),
-                Some(Scalar::String(key)) => row.kind == Kind::Str && ground.text(row.payload) == key,
+                Some(Scalar::String(key)) => row.kind == Kind::Str && text(row.payload) == key,
                 Some(_) => false,
             };
             if is_it {
-                found = Some(index);
-                break;
+                return index;
             }
         }
-        let found = found.or(default).expect("a literal that no clause of its switch is for");
+        default.expect("a literal that no clause of its switch is for")
+    }
+
+    /// J-S4 with the clause [`Builder::clause_of`] gives: the statements of the
+    /// clause `found` of `actions`, for the switch on the literal `scrutinee`,
+    /// without the `break` they end in. One step
+    /// per block taken away, and those of the releases.
+    pub fn take_clause(&mut self, scrutinee: J<'a>, actions: List, found: usize, ground: &mut impl Ground) -> S<'a> {
         self.drop_value(scrutinee, ground);
         let mut kept = self.take(actions, found);
         for index in (0..actions.len()).filter(|index| *index != found) {
@@ -240,92 +333,6 @@ impl<'a> Builder<'a> {
         list.part(0, kept)
     }
 
-    /// The arms of J-S3 (`js_stmt_make.ml:240`, `if_`) that read no more of a
-    /// branch than its first and last statement: a known test, a negation, a
-    /// branch without a statement, two `return`s, and a branch that leaves, which
-    /// becomes a guard before the other. `None` when none of them applies, and
-    /// then `test`, `then` and `otherwise` are what is left to decide.
-    ///
-    /// One turn per `!` taken away. The branch kept is not read, but for its
-    /// empty blocks ([`Runs::trim`]).
-    pub fn if_head<R: Runs<'a>>(
-        &mut self,
-        runs: &mut R,
-        test: J<'a>,
-        then: R::Run,
-        otherwise: R::Run,
-        ground: &mut impl Ground,
-    ) -> Result<IfHead<'a, R::Run>, Undecided<'a, R::Run>> {
-        let (then, otherwise) = (runs.trim(self, then), runs.trim(self, otherwise));
-        self.if_ends(runs, test, then, otherwise, None, ground)
-    }
-
-    /// [`Builder::if_head`] of two branches without empty blocks. `flags` holds
-    /// those of their statements, when they are known: a guard is made of one of
-    /// them without a look at it. One turn per `!` taken away.
-    fn if_ends<R: Runs<'a>>(
-        &mut self,
-        runs: &mut R,
-        mut test: J<'a>,
-        mut then: R::Run,
-        mut otherwise: R::Run,
-        flags: Option<u16>,
-        ground: &mut impl Ground,
-    ) -> Result<IfHead<'a, R::Run>, Undecided<'a, R::Run>> {
-        loop {
-            self.steps += 1;
-            let (first, last) = (runs.last(self, then), runs.last(self, otherwise));
-            if test.row.kind == Kind::Bool {
-                let (kept, dropped) = if test.row.aux == 1 { (then, otherwise) } else { (otherwise, then) };
-                self.drop_value(test, ground);
-                runs.release(self, dropped, ground);
-                let statement = runs.last(self, kept).is_none().then(|| self.block(List::EMPTY));
-                return Ok(IfHead { statement, tail: kept });
-            }
-            if last.is_some() && test.row.kind == Kind::Not {
-                test = self.under_not(test.expr);
-                std::mem::swap(&mut then, &mut otherwise);
-                continue;
-            }
-            let Some(first) = first else {
-                if last.is_some() {
-                    test = self.not_rule(test);
-                    std::mem::swap(&mut then, &mut otherwise);
-                    continue;
-                }
-                // `PURE` is written again as the `STRICT` of `effect_rule`.
-                let statement = if test.row.has(flag::PURE) {
-                    self.drop_value(test, ground);
-                    self.block(List::EMPTY)
-                } else {
-                    self.exp_rule(test, ground)
-                };
-                return Ok(IfHead { statement: Some(statement), tail: then });
-            };
-            let returns = |row: Option<Row>| row.is_some_and(|row| row.kind == Kind::Return);
-            let (statement, tail) = if returns(runs.only(self, otherwise)) {
-                if returns(runs.only(self, then)) {
-                    let [yes, no] = [then, otherwise].map(|run| {
-                        let list = runs.take(self, run);
-                        self.value_of(list)
-                    });
-                    let value = self.cond_rule(test, yes, no, ground);
-                    (self.return_(value), runs.empty())
-                } else {
-                    let test = self.not_rule(test);
-                    let guard = runs.take(self, otherwise);
-                    (self.if_known(test, guard, List::EMPTY, flags), then)
-                }
-            } else if leaves(first) {
-                let guard = runs.take(self, then);
-                (self.if_known(test, guard, List::EMPTY, flags), otherwise)
-            } else {
-                return Err((test, then, otherwise));
-            };
-            return Ok(IfHead { statement: Some(statement), tail });
-        }
-    }
-
     /// [`Builder::if_`], with the flags of the statements of both lists when they
     /// are known.
     fn if_known(&mut self, test: J<'a>, then: List, otherwise: List, flags: Option<u16>) -> S<'a> {
@@ -335,7 +342,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// [`Builder::if_head`] on lists in flight.
+    /// [`if_head`] on lists in flight.
     #[cfg(test)]
     pub fn if_head_of_lists(
         &mut self,
@@ -344,7 +351,7 @@ impl<'a> Builder<'a> {
         otherwise: List,
         ground: &mut impl Ground,
     ) -> Result<IfHead<'a, List>, Undecided<'a, List>> {
-        self.if_head(&mut Lists, test, then, otherwise, ground)
+        if_head(&mut Lists { b: self, ground }, test, then, otherwise)
     }
 
     /// The value of the only statement of `list`.
@@ -365,7 +372,7 @@ impl<'a> Builder<'a> {
         // Those of the statements of both branches, once an inner `if` told them.
         let mut flags = None;
         loop {
-            (test, then, otherwise) = match self.if_ends(&mut Lists, test, then, otherwise, flags, ground) {
+            (test, then, otherwise) = match if_ends(&mut Lists { b: &mut *self, ground: &mut *ground }, test, then, otherwise, flags) {
                 Ok(IfHead { statement: Some(statement), tail }) if tail.is_empty() => return statement,
                 Ok(IfHead { statement: Some(statement), tail }) => {
                     let mark = self.stage_mark();
