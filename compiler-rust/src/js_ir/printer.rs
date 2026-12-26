@@ -4228,6 +4228,12 @@ mod tests {
             assert_eq!([name("y$1", 13), name("y$2", 14), name("y", 15)], ["y$1", "y$2$1", "y$4"]);
         });
         assert_eq!(printer.ident_name(&ident("x", 20)).as_str(), "x$2");
+        // `x$1/3` was printed `x$1$1`: a function that knows only that one has
+        // `x$1` free.
+        printer.with_reserved_ident_scope(&[ident("x$1", 3)], |inner| {
+            let mut name = |name, stamp| inner.ident_name(&ident(name, stamp)).to_string();
+            assert_eq!([name("x", 21), name("x", 22)], ["x", "x$1"]);
+        });
     }
 
     /// Stamp 0 has one name in a scope and those that inherit it.
