@@ -929,6 +929,7 @@ impl ForeignTypes {
             let flags = &mut c.types.rows[row.type_index as usize].flags;
             *flags = *flags & !PRIVATE | ABBREV;
         }
+        name_constrained_variant(c, row.type_index, body, &self.params);
         let manifest = capture_manifest(c, &self.params, body, NONE);
         c.types.rows[row.type_index as usize].manifest = manifest;
         Ok(())
@@ -1238,6 +1239,69 @@ impl ForeignTypes {
         });
         Ok(c.extras.variants.len() as u32 - 1)
     }
+}
+
+/// `Datarepr.set_row_name` (compiler/ml/datarepr.ml:299-309), which names the variant a
+/// type of a module's components stands for after the type (compiler/ml/env.ml:1670).
+/// It shows where a constraint makes a parameter that variant, `type c<'a> = 'a
+/// constraint 'a = [#b]`: an argument is unified with it and is `c<..>` from then on.
+/// Elsewhere a type is a constructor and has its own path. The nodes are generic and new.
+///
+/// Cost: 1 step a parameter; for such a variant 1 a tag, a slot and a parameter.
+fn name_constrained_variant(c: &mut Checker, type_index: u32, body: Ty, params: &[Ty]) {
+    let body = c.g.repr(body);
+    let mut is_param = false;
+    for &param in params {
+        #[cfg(test)]
+        super::steps::tick();
+        is_param |= c.g.repr(param) == body;
+    }
+    let node = c.g.nodes[body.0 as usize];
+    if !is_param || node.head & EXTENDED == 0 {
+        return;
+    }
+    let ExtraDescriptor::Variant(row) = c.extras.descriptors[node.a as usize] else {
+        return;
+    };
+    let row = c.extras.variants[row as usize];
+    // `static_row` (compiler/ml/btype.ml). A published variant is one row, and one
+    // without an `Either` tag has no slot for a reference.
+    let fields = row.fields.start as usize..(row.fields.start + row.fields.len) as usize;
+    let mut fixed = row.closed;
+    for field in &c.extras.row_fields[fields] {
+        #[cfg(test)]
+        super::steps::tick();
+        fixed &= !matches!(field.kind, RowFieldKind::Either { .. });
+    }
+    if !fixed {
+        return;
+    }
+    let b = c.g.lists.len() as u32;
+    // The types of the tags, `more`, then the arguments of the name.
+    for at in node.b..=node.b + row.more {
+        #[cfg(test)]
+        super::steps::tick();
+        let slot = c.g.lists[at as usize];
+        c.g.lists.push(slot);
+    }
+    c.g.lists.extend_from_slice(params);
+    let len = params.len() as u32;
+    c.extras.variants.push(VariantRow {
+        name: type_index,
+        name_arguments: Range {
+            start: row.more + 1,
+            len,
+        },
+        ..row
+    });
+    let named = c.extras.variants.len() as u32 - 1;
+    c.extras.descriptors.push(ExtraDescriptor::Variant(named));
+    c.g.nodes[body.0 as usize] = Node {
+        head: TUPLE | EXTENDED | (row.more + 1 + len) << 8,
+        a: c.extras.descriptors.len() as u32 - 1,
+        b,
+        ..node
+    };
 }
 
 /// A child of a node, as [`ForeignTypes::reference`] takes it: a node of a

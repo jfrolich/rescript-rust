@@ -12,7 +12,7 @@ use super::decl_oracle::{
     todays_exact, unit_of,
 };
 use super::expand::MEMO_PRIVATE;
-use super::graph::CONSTR;
+use super::graph::{CONSTR, NONE};
 use super::r5a2b_tests::{LIBRARY, generate_named, text_at};
 use super::report_tests::{place, said};
 use super::scope::WarningKind;
@@ -864,6 +864,51 @@ fn a_use_of_a_deprecated_item_publishes_todays_text() {
         let old = todays_exact(&library.registry, &opening(&opens), text).expect(text);
         assert_same_text(text, &old, &new);
     }
+}
+
+/// A variant that a constraint makes a parameter is named after the type of the other unit
+/// (`Datarepr.set_row_name`), through an alias by the alias: so OCaml's `.cmi`, and the
+/// type a third unit is told.
+#[test]
+fn a_constrained_variant_is_named_after_its_type() {
+    let library = Library::new(&[(
+        "Dep",
+        "type c<'a> = 'a constraint 'a = [#b]\ntype d<'a, 'b> = 'a constraint 'a = [#b(int) | #c('b)]\n\
+         type open_<'a> = 'a constraint 'a = [> #b]\ntype list_<'a> = array<'a> constraint 'a = [#b]\n\
+         module In = {type c<'a> = 'a constraint 'a = [#b]}",
+    )]);
+    let mut side = library.worker();
+    for (text, named) in [
+        ("external x: Dep.c<[#b]> = \"%x\"", true),
+        ("external x: Dep.In.c<[#b]> = \"%x\"", true),
+        (
+            "module L = Dep\nexternal x: L.c<[#b]> = \"%x\"\nlet y: L.c<[#b]> = #b",
+            true,
+        ),
+        (
+            "module L = Dep.In\nexternal x: L.c<[#b]> = \"%x\"\nexternal y: Dep.In.c<[#b]> = \"%y\"",
+            true,
+        ),
+        (
+            "external x: Dep.d<[#b(int) | #c(string)], string> = \"%x\"",
+            true,
+        ),
+        (
+            "let f = (x: Dep.c<'a>) => x\nlet g = (x: Dep.c<[#b]>) => [x, #b]",
+            true,
+        ),
+        ("external x: Dep.open_<[#b]> = \"%x\"", false),
+        ("external x: Dep.list_<[#b]> = \"%x\"", false),
+    ] {
+        let new = published(&mut side, text).unwrap_or_else(|stop| panic!("{text}\n{stop:?}"));
+        let old = todays_answer(&library.registry, text).expect(text);
+        assert_same_text(text, &old, &new);
+        let rows = &new.signature.variants;
+        assert_eq!(rows.iter().any(|row| row.name != NONE), named, "{text}");
+    }
+    // In a declaration of this unit it is declined for the variant below it.
+    let declined = published(&mut side, "type t = Dep.c<[#b]>").map(drop);
+    assert_eq!(declined, Err(Stop::Declined(Declined::PolyVariantType)));
 }
 
 /// A `let` that is `@deprecated` says nothing in its own unit and warns in every
