@@ -17,21 +17,8 @@ function F(X) {
   };
 }
 
-let Make = {
-  v: "own"
-};
-
-let Impl = {
-  Make: Make
-};
-
-let Around = {
-  Impl: Impl
-};
-
 export {
   In,
   F,
-  Around,
 }
 /* No side effect */

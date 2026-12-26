@@ -8,11 +8,8 @@ let Nested = {
 
 let A = Open_alias_source;
 
-let Impl = Open_alias_source.Around.Impl;
-
 export {
   A,
   Nested,
-  Impl,
 }
 /* No side effect */
