@@ -92,13 +92,12 @@ impl Builder<'_, '_> {
     ) -> TypedCoreTypeDesc {
         let parsed = self.parsed;
         let text = |name: StrIdx| parsed.get_string(name).to_string();
-        let mut last = |count: usize| made.split_off(made.len() - count);
         match asked(written(desc)) {
             Written::Variable(name) => TypedCoreTypeDesc::Ttyp_var(name.map(text)),
             Written::Arrow(params, _) => {
                 let params = arrow_params(parsed, params);
-                let mut types = last(params.len() + 1);
-                let result = types.pop().expect("the result");
+                let result = made.pop().expect("the result");
+                let types = made.drain(made.len() - params.len()..);
                 let args = params.iter().zip(types).map(|(param, typ)| ArrowArg {
                     attrs: param.attrs.clone(),
                     lbl: convert_arg_label_for_ctx(&param.lbl, parsed, self.ctx),
@@ -108,23 +107,30 @@ impl Builder<'_, '_> {
                 TypedCoreTypeDesc::Ttyp_arrow(args.collect(), result)
             }
             Written::Tuple(parts) => {
-                let types = last(parsed.type_list(parts).len());
-                TypedCoreTypeDesc::Ttyp_tuple(self.typed.push_core_type_list(&types))
+                let first = made.len() - parsed.type_list(parts).len();
+                let types = self.typed.push_core_type_list(&made[first..]);
+                made.truncate(first);
+                TypedCoreTypeDesc::Ttyp_tuple(types)
             }
             Written::Constructor(lid, parts) => {
                 // One `_` that stands for several arguments (typetexp.ml:360-365) is
                 // refused in a declaration, but for the open row of a private type,
                 // which has no tree.
-                let types = last(parsed.type_list(parts).len());
+                let first = made.len() - parsed.type_list(parts).len();
+                let types = self.typed.push_core_type_list(&made[first..]);
+                made.truncate(first);
                 let type_index = self.held.annotations[node.0 as usize].type_index;
                 debug_assert_ne!(type_index, NONE);
                 let path = self.types.path(type_index);
-                TypedCoreTypeDesc::Ttyp_constr(path, lid, self.typed.push_core_type_list(&types))
+                TypedCoreTypeDesc::Ttyp_constr(path, lid, types)
             }
-            Written::Alias(_, name) => TypedCoreTypeDesc::Ttyp_alias(last(1)[0], name.to_string()),
+            Written::Alias(_, name) => {
+                let body = made.pop().expect("the body");
+                TypedCoreTypeDesc::Ttyp_alias(body, name.to_string())
+            }
             Written::Poly(names, _) => {
                 let names = names.iter().map(|name| text(name.txt)).collect();
-                TypedCoreTypeDesc::Ttyp_poly(names, last(1)[0])
+                TypedCoreTypeDesc::Ttyp_poly(names, made.pop().expect("the body"))
             }
         }
     }
