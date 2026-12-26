@@ -9005,8 +9005,8 @@ implementations up to the last use of the interface and gives
 **Decision 7: the first refusal is kept.** `Oxc::refused` holds the first
 `Unsupported`; the call that met it returns what it was given, and the unit ends
 with `Err` and that reason, which a test reports as its failure. After part V2
-what can refuse is a source location `oxc_codegen` has no token for (T6y) and raw
-JavaScript where it cannot stand.
+what can refuse is raw JavaScript where it cannot stand, and a source map with more
+rows than a span can number (T6y).
 *Rejected.* `Result` in the interface: every call of the lowering would test it.
 A panic: check mode has to count the units given up and go on.
 
@@ -9025,9 +9025,10 @@ were drafted; each is a fact the row's constructor has.
 - The payload of a bigint is the `StrId` of its digits, zero today:
   `Js::bigint` reads it.
 - `Js::located` and `Js::location` are asked in units without a source map too.
-  The span of a located node is the index of its location in a table of `Oxc`,
-  and the builder refuses one it cannot print only in a unit that has a source
-  map.
+  A located node holds the lowering's handle (`Builder::locate`, "T6y as built"),
+  which `Js::location` gives back. The map is made from the table of the unit's
+  locations as it is after the lowering, which adds those of what it inlines from
+  other modules.
 
 *Rejected.* The member in `fact` and the site found by a search: a site is asked
 for once per reference.
@@ -10060,7 +10061,7 @@ too: `%unsafe_to_method` keeps the unit parameter (`raw_lambda/convert.rs`,
   the one `finish_of` gives. A label is an id: `Js` gives its `StrId`.
   `jsx_element` is `jsx` with an `Element` made from the `JsxHeader`.
   `Js::jsx_head` still needs the owner column. `Js` has no span: `locate` and
-  `locate_statement` take one and refuse what has no token. `Js::raw` makes a
+  `locate_statement` take a `LamLoc`. `Js::raw` makes a
   variable for the piece (`new_var_id`), which the replay does not name; a
   variable that is printed without a name fails an assertion of `print`.
 

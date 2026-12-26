@@ -4029,7 +4029,7 @@ fn compile_module_in_process_to_js_boundary(
         .unwrap()
         .remove(module_name);
     build_command_state.unit_reads.lock().unwrap().remove(module_name);
-    build_command_state.warned_files.lock().unwrap().remove(module_name);
+    build_command_state.pointed_files.lock().unwrap().remove(module_name);
     let _span = info_span!(
         "compiler.in_process_module",
         module = %module_name,
@@ -4315,9 +4315,8 @@ fn compile_module_in_process_to_js_boundary(
             }
             build_command_state.record_loaded_units(module_name, loaded_units, reads);
             if !result.warned_files.is_empty() {
-                let files = result.warned_files.drain(..).map(PathBuf::from).collect();
-                let mut warned_files = build_command_state.warned_files.lock().unwrap();
-                warned_files.insert(module_name.to_string(), files);
+                let files = result.warned_files.drain(..).map(PathBuf::from);
+                build_command_state.add_pointed_files(module_name, files);
             }
             result.warnings.insert_str(0, &interface_warnings);
             if let Some(dump) = &build_command_state.dump {
@@ -4612,11 +4611,14 @@ fn finish_in_process_js_inner(
     });
 
     if registry_only {
+        super::incremental::keep_pointed_files(build_command_state, &module_name);
         return Ok(InProcessModuleResult {
             warning,
             registry_updates,
         });
     }
+    let mapped_files = compile_result.mapped_files.drain(..).map(PathBuf::from);
+    build_command_state.add_pointed_files(&module_name, mapped_files);
 
     // A configured JS suffix can share the genType path. That write can
     // invalidate the discovery snapshot, so preserve the ordinary probe.

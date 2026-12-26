@@ -9121,7 +9121,7 @@ fn push_config_run_warnings(
 /// `iter_on_config_str`: only the first `@@config` among the leading
 /// attributes is processed (compiler/frontend/ast_config.ml:55-65).
 fn first_config_attribute_of_structure<'s>(
-    structure: &'s Structure,
+    structure: &'s [crate::parser::ast::StructureItem],
     arena: &ParseArena,
 ) -> Option<&'s crate::parser::ast::Attribute> {
     for item in structure {
@@ -9137,7 +9137,7 @@ fn first_config_attribute_of_structure<'s>(
 
 /// `iter_on_config_sig` (compiler/frontend/ast_config.ml:72-81).
 fn first_config_attribute_of_signature<'s>(
-    signature: &'s Signature,
+    signature: &'s [crate::parser::ast::SignatureItem],
     arena: &ParseArena,
 ) -> Option<&'s crate::parser::ast::Attribute> {
     for item in signature {
@@ -9181,7 +9181,7 @@ fn validate_file_config_from_signature(
 
 /// Extract `@@config({flags: [...]})` overrides from a parsed structure.
 pub fn extract_file_config_from_structure(
-    structure: &Structure,
+    structure: &[crate::parser::ast::StructureItem],
     arena: &crate::parse_arena::ParseArena,
 ) -> FileConfigOverrides {
     process_file_config(
@@ -9196,7 +9196,7 @@ pub fn extract_file_config_from_structure(
 
 /// Extract `@@config({flags: [...]})` overrides from a parsed signature.
 pub fn extract_file_config_from_signature(
-    signature: &Signature,
+    signature: &[crate::parser::ast::SignatureItem],
     arena: &crate::parse_arena::ParseArena,
 ) -> FileConfigOverrides {
     process_file_config(
@@ -9360,6 +9360,9 @@ pub struct InProcessCompileResult {
     pub js_output: String,
     /// The JavaScript for each configured output path.
     pub js_outputs: Vec<JsOutput>,
+    /// The other files that the source maps of `js_outputs` may give positions in;
+    /// none without a source map.
+    pub mapped_files: Vec<String>,
     /// The unit's typed signature.
     pub signature: crate::types::decl::Signature,
     /// The unit's interface, published to the modules that depend on it.
@@ -12018,6 +12021,14 @@ fn finish_from_js_boundary(
             )?;
         }
     }
+    let mapped_files = match rendered_programs.first() {
+        Some((_, _, _, lam_locs))
+            if options.source_map != crate::js_ir::source_map::SourceMapMode::None =>
+        {
+            lam_locs.other_files(options.source_filename.as_deref())
+        }
+        _ => Vec::new(),
+    };
     let census_print_start = crate::derived_census::start(pre_js.derived_census.is_some());
     let (js, js_outputs) = crate::timing::measure(crate::timing::Phase::Codegen, || {
         let _phase = info_span!(
@@ -12084,6 +12095,7 @@ fn finish_from_js_boundary(
     Ok(InProcessCompileResult {
         js_output: js,
         js_outputs,
+        mapped_files,
         signature: pre_js.signature,
         pers_struct: pre_js.pers_struct,
         is_pure,
