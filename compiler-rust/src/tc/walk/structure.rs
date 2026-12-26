@@ -493,7 +493,7 @@ impl<'a> Walker<'a> {
 
     /// `type_open_` (compiler/ml/typemod.ml:85-111) in the current scope; `loc` is
     /// that of the whole open. The cost of `Scopes::use_module`,
-    /// `ForeignTypes::module_spelling` and `Scopes::open_module`.
+    /// `ForeignTypes::module_instance` and `Scopes::open_module`.
     fn open_module(
         &mut self,
         lid: &Loc<LidentIdx>,
@@ -513,7 +513,7 @@ impl<'a> Walker<'a> {
         let opened = scopes
             .use_module(path, lid.loc.0, modules, units)
             .and_then(|_| {
-                let root = foreign.module_spelling(scopes, units, modules, NONE);
+                let root = foreign.module_instance(scopes, units, modules, NONE);
                 scopes.open_module(modules, loc, root, report, units)
             });
         match opened {

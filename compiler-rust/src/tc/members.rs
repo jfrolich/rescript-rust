@@ -797,7 +797,7 @@ impl<'a> Walker<'a> {
     /// another unit is filled when it is chosen, by [`Walker::member`]. (R5b-6)
     ///
     /// O(1) for a member of the unit, else a binary search of the unit's
-    /// declarations, `ForeignTypes::module_spelling` and
+    /// declarations, `ForeignTypes::module_instance` and
     /// `ForeignTypes::enter`.
     pub(super) fn resolve(&mut self, found: Found) -> Result<(u32, u32), Stop> {
         let annot = &mut self.annot;
@@ -840,12 +840,12 @@ impl<'a> Walker<'a> {
                     let AnnotState {
                         foreign, modules, ..
                     } = &mut *annot.st;
-                    let spelling =
-                        foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
+                    let instance =
+                        foreign.module_instance(annot.scopes, annot.units, modules, found.layer);
                     let exception = ForeignException {
                         unit,
                         extension,
-                        spelling,
+                        instance,
                     };
                     let members = &mut self.decls.members;
                     let (row, new) = foreign.exception(exception, members.len() as u32);
@@ -872,11 +872,11 @@ impl<'a> Walker<'a> {
                     modules,
                     ..
                 } = &mut *annot.st;
-                let spelling =
-                    foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
+                let instance =
+                    foreign.module_instance(annot.scopes, annot.units, modules, found.layer);
                 let named = Named {
                     target: TypeTarget::Declared { unit, declaration },
-                    spelling,
+                    instance,
                 };
                 let owner = foreign
                     .enter(annot.c, declared, annot.scopes, annot.units, named)
@@ -909,7 +909,7 @@ impl<'a> Walker<'a> {
     /// written type do: OCaml names its type by the alias (`M3.t`), and [`Walker::resolve`]
     /// answers the type of the module itself. An exception without arguments names no
     /// type but `exn`. To be removed when a type of the unit has a
-    /// row under a `Spelling` (R6d step 1, part 2; decision 113).
+    /// row under an `Instance` (R6d step 1, part 2; decision 113).
     fn use_member(&mut self, found: Found, key: Key, owner: u32, loc: u32) -> Result<(), Stop> {
         let exception = self.extension_binder(found.item);
         let annot = &mut self.annot;
@@ -923,8 +923,8 @@ impl<'a> Walker<'a> {
             let AnnotState {
                 foreign, modules, ..
             } = &mut *annot.st;
-            let spelling = foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
-            if spelling != NONE {
+            let instance = foreign.module_instance(annot.scopes, annot.units, modules, found.layer);
+            if instance != NONE {
                 return Err(Stop::Declined(Declined::AliasedLocalType));
             }
         }

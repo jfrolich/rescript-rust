@@ -624,43 +624,47 @@ pub(super) fn foreign_path(
     let row = foreign_row(st, type_index).expect("a type of another unit");
     let unit = &scopes.units[row.unit as usize];
     let mut out = String::new();
-    if row.spelling == NONE {
+    if row.instance == NONE {
         out.push_str(scopes.names.text(unit.name));
         write_declared(&mut out, &unit.segment, ExportKind::Type, row.declaration);
         return out;
     }
-    // The spelled modules, innermost first.
-    let (mut chain, mut at) = (Vec::new(), row.spelling);
+    // The modules of the path, innermost first.
+    let instances = &st.foreign.instances;
+    let (mut chain, mut at) = (
+        Vec::new(),
+        instances.instances[row.instance as usize].module,
+    );
     while at != NONE {
-        let spelling = st.foreign.spellings[at as usize];
-        chain.push(spelling);
-        at = spelling.parent;
+        let module = instances.modules[at as usize];
+        chain.push(module);
+        at = module.parent;
     }
-    for spelling in chain.into_iter().rev() {
-        if spelling.unit == NONE {
+    for module in chain.into_iter().rev() {
+        if module.unit == NONE {
             // Below an alias its name, else the path it has in the unit.
-            if spelling.parent != NONE {
-                let key = Key(scopes.binders.key[spelling.item as usize]);
+            if module.parent != NONE {
+                let key = Key(scopes.binders.key[module.item as usize]);
                 out.push('.');
                 out.push_str(scopes.names.text(key.name()));
                 continue;
             }
-            let known = modules.iter().find(|module| module.0 == spelling.item);
+            let known = modules.iter().find(|known| known.0 == module.item);
             match known {
                 Some((_, path)) => out.push_str(path),
                 None => {
-                    let key = Key(scopes.binders.key[spelling.item as usize]);
+                    let key = Key(scopes.binders.key[module.item as usize]);
                     out.push_str(scopes.names.text(key.name()));
                 }
             }
             continue;
         }
-        let unit = &scopes.units[spelling.unit as usize];
-        if spelling.parent == NONE {
+        let unit = &scopes.units[module.unit as usize];
+        if module.parent == NONE {
             out.push_str(scopes.names.text(unit.name));
-            write_declared(&mut out, &unit.segment, ExportKind::Module, spelling.item);
+            write_declared(&mut out, &unit.segment, ExportKind::Module, module.item);
         } else {
-            write_item(&mut out, &unit.segment, ExportKind::Module, spelling.item);
+            write_item(&mut out, &unit.segment, ExportKind::Module, module.item);
         }
     }
     write_item(&mut out, &unit.segment, ExportKind::Type, row.declaration);

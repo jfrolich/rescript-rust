@@ -871,7 +871,7 @@ impl Worker {
         } = &mut self.st;
         let path = self.scopes.path_row(modules, found);
         modules.push(found);
-        let root = foreign.module_spelling(&mut self.scopes, source, modules, NONE);
+        let root = foreign.module_instance(&mut self.scopes, source, modules, NONE);
         match self
             .scopes
             .module_shape(found.item, source)

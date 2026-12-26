@@ -862,7 +862,7 @@ fn kept(worker: &Worker) -> Vec<usize> {
         decls.first_label.len(),
         st.rows.len(),
         st.foreign.rows.len(),
-        st.foreign.spellings.len(),
+        st.foreign.instances.instances.len(),
         w.rows.exprs.len(),
         w.rows.pats.len(),
         w.pats.rows.len(),

@@ -13,7 +13,8 @@
 //! [`ForeignTypes::slots`] has one entry for each such row, which holds the
 //! type's index in this unit or `NONE`.
 //!
-//! A path through a module alias is a SPELLING, with a row of its own, because
+//! A path through a module alias is a SPELLING, an instance of the module
+//! (`instance::Instances`), whose types have rows of their own, because
 //! OCaml keeps the path written and prints it (`expand_abbrev_gen`,
 //! compiler/ml/ctype.ml:1208-1213; `scrape_alias` and `prefix_idents`,
 //! compiler/ml/env.ml:1487-1555). Of a type without a manifest, or with a
@@ -38,8 +39,9 @@ use super::decl::{
 };
 use super::expand::{ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVATE, TypeInfo};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
+use super::instance::{Given, Instances};
 use super::name_table::Name;
-use super::names::{ModuleShape, ModuleStep, PathErrorKind, PathWalk, READ, TypeTarget};
+use super::names::{ModuleShape, PathErrorKind, PathWalk, READ, TypeTarget};
 use super::rows::cell_node;
 use super::scope::{Found, Scopes, UnitSource};
 use super::segment::{
@@ -52,25 +54,6 @@ use super::unify::Checker;
 use crate::fast_hash::AHashMap;
 use bases::Bases;
 
-/// A module as a path through an alias spells it: 16 bytes. A chain through
-/// `parent`, from which the path can be printed; the modules of this unit
-/// around a first alias of its own are not in it (CHECKER_REWRITE 10.18, F4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct Spelling {
-    /// The spelling before it, or `NONE` when no alias comes before it: the
-    /// path is then the module's own in its unit.
-    pub parent: u32,
-    /// The unit that declares the module, `NONE` for this one.
-    pub unit: u32,
-    /// Its `signature.modules` row, or its binder.
-    pub item: u32,
-    /// The signature that lists its members, in the unit that declares THEM
-    /// (`ForeignType::unit` of its types); `NONE` until a type is read from
-    /// it.
-    pub signature: u32,
-}
-
 /// `module N = M` of this unit: 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -81,14 +64,6 @@ struct Alias {
     /// leave is expanded to what `M` calls it. 0 while nothing can be older than `N`.
     scope: u32,
 }
-
-/// The bit of a key's high half that says a unit and not a spelling.
-const ROOT_UNIT: u32 = 1 << 31;
-/// The bit of a key's low half that says a type and not a module.
-const TYPE_KEY: u32 = 1 << 31;
-/// The bit of a key's low half that says a value, a row of
-/// `Scopes::imported_members`.
-const VALUE_KEY: u32 = 1 << 30;
 
 /// The parameters of the types without `expand::PLAIN_PARAMS`: as they are
 /// declared, generic nodes. Read by an annotation that names such a type
@@ -246,7 +221,7 @@ impl DeclaredParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Named {
     pub target: TypeTarget,
-    pub spelling: u32,
+    pub instance: u32,
 }
 
 /// A type of another unit that this unit has a row for: 16 bytes, in the
@@ -262,7 +237,7 @@ pub struct ForeignType {
     pub declaration: u32,
     pub type_index: u32,
     /// The spelling of its module, `NONE` for the declaration row.
-    pub spelling: u32,
+    pub instance: u32,
 }
 
 /// An exception of another unit that this unit names: 12 bytes. Two are the
@@ -276,7 +251,7 @@ pub struct ForeignException {
     /// A row of its segment's `extensions`.
     pub extension: u32,
     /// The spelling of its module, [`NONE`] without an alias on the way.
-    pub spelling: u32,
+    pub instance: u32,
 }
 
 /// Where a published type is read from: its unit, and the spelling of the
@@ -287,18 +262,7 @@ pub struct Origin {
     /// An index of `Scopes::units`.
     pub unit: u32,
     /// `NONE` when no alias is on the way.
-    pub spelling: u32,
-}
-
-/// A value of another unit that this unit uses: 12 bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-struct ForeignValue {
-    /// A row of `Scopes::imported_members`.
-    member: u32,
-    spelling: u32,
-    /// What the walk keeps for it, `WalkState::schemes`.
-    scheme: u32,
+    pub instance: u32,
 }
 
 /// The table of a worker: which declarations of the units it knows this unit
@@ -318,8 +282,8 @@ pub struct ForeignTypes {
     /// row of `WalkState::schemes`, or `NONE`; one beyond the end has none. The
     /// entries are the worker's, what they hold is the unit's, as in `slots`.
     value_slots: Vec<u32>,
-    /// The values used in this unit.
-    values: Vec<ForeignValue>,
+    /// The rows of `value_slots` this unit wrote.
+    values: Vec<u32>,
     /// By [`Name`]: the type index of a predefined type, or `NONE`; a name
     /// beyond the end is none. Written once, by
     /// [`ForeignTypes::set_predefined`].
@@ -335,20 +299,13 @@ pub struct ForeignTypes {
     work: Vec<u32>,
     /// Scratch of the same: the parameters of the declaration.
     params: Vec<Ty>,
-    /// The modules this unit spelled through an alias.
-    pub spellings: Vec<Spelling>,
+    /// The modules this unit named through an alias, and what it read from them.
+    pub instances: Instances,
     /// The aliases of modules this unit declares, by binder.
     aliases: Vec<Alias>,
-    /// By [`module_key`] of a module: its spelling; by spelling and
-    /// declaration, with [`TYPE_KEY`]: the type index; by spelling and member,
-    /// with [`VALUE_KEY`]: the scheme. A hash
-    /// map because no dense index of such pairs exists. Asked once a
-    /// component of a path that has an alias and never by an expansion. Its
-    /// keys are those of `spellings`, `rows` and `values`, which empty it.
-    spelled: AHashMap<u64, u32>,
     /// The exceptions of other units this unit names, in the order met, and by
     /// exception its row in `Decls::members`. A hash map for the reason of
-    /// `spelled`; asked once an exception written. (R5b-6)
+    /// `instances`; asked once an exception written. (R5b-6)
     pub exceptions: Vec<ForeignException>,
     exception_rows: AHashMap<ForeignException, u32>,
     /// Scratch of `Scopes::published_type`.
@@ -357,7 +314,7 @@ pub struct ForeignTypes {
 
 impl ForeignTypes {
     /// Forget the unit: the entries it wrote, by its own list, and the list.
-    /// O(types entered + values used + modules spelled), 1 step each; no pool is freed. `bases`, `slots` and
+    /// O(types entered + exceptions named + values used + what `instances` has), 1 step each; no pool is freed. `bases`, `slots` and
     /// `predefined` are the worker's, `forward` is dated by `generation`,
     /// which only grows. The pattern names every field.
     pub fn reset(&mut self) {
@@ -372,9 +329,8 @@ impl ForeignTypes {
             generation: _,
             work,
             params,
-            spellings,
+            instances,
             aliases,
-            spelled,
             exceptions,
             exception_rows,
             walk: _,
@@ -388,28 +344,17 @@ impl ForeignTypes {
         for row in rows.drain(..) {
             #[cfg(test)]
             super::steps::tick();
-            if row.spelling == NONE {
+            if row.instance == NONE {
                 let at = bases.entry(row.unit, row.declaration);
                 slots[at.expect("a row has an entry") as usize] = NONE;
-            } else {
-                spelled.remove(&key(row.spelling, row.declaration | TYPE_KEY));
             }
         }
-        for row in values.drain(..) {
+        for member in values.drain(..) {
             #[cfg(test)]
             super::steps::tick();
-            if row.spelling == NONE {
-                value_slots[row.member as usize] = NONE;
-            } else {
-                spelled.remove(&key(row.spelling, row.member | VALUE_KEY));
-            }
+            value_slots[member as usize] = NONE;
         }
-        for row in spellings.drain(..) {
-            #[cfg(test)]
-            super::steps::tick();
-            spelled.remove(&module_key(row.parent, row.unit, row.item));
-        }
-        debug_assert!(spelled.is_empty(), "the lists have every key");
+        instances.reset();
         work.clear();
         params.clear();
     }
@@ -420,40 +365,33 @@ impl ForeignTypes {
         let named = |slots: &[u32]| slots.iter().filter(|&&slot| slot != NONE).count();
         named(&self.slots)
             + named(&self.value_slots)
-            + self.spelled.len()
+            + self.instances.live()
             + self.exception_rows.len()
     }
 
     /// What [`ForeignTypes::set_value`] kept for a value, or `NONE`. O(1): one
-    /// load, or one probe of `spelled` for a path through an alias.
+    /// load, or one probe of `instances` for a path through an alias.
     #[inline]
-    pub fn known_value(&self, member: u32, spelling: u32) -> u32 {
-        let known = if spelling == NONE {
-            self.value_slots.get(member as usize)
-        } else {
-            self.spelled.get(&key(spelling, member | VALUE_KEY))
-        };
+    pub fn known_value(&self, member: u32, instance: u32) -> u32 {
+        if instance != NONE {
+            return self.instances.scheme(instance, member);
+        }
+        let known = self.value_slots.get(member as usize);
         known.copied().unwrap_or(NONE)
     }
 
     /// Amortized O(1): `scheme` is kept for a value that had none.
-    pub fn set_value(&mut self, member: u32, spelling: u32, scheme: u32) {
-        debug_assert!(member < VALUE_KEY);
-        if spelling == NONE {
-            let at = member as usize;
-            if at >= self.value_slots.len() {
-                self.value_slots.resize(at + 1, NONE);
-            }
-            self.value_slots[at] = scheme;
-        } else {
-            self.spelled
-                .insert(key(spelling, member | VALUE_KEY), scheme);
+    pub fn set_value(&mut self, member: u32, instance: u32, scheme: u32) {
+        if instance != NONE {
+            self.instances.set_scheme(instance, member, scheme);
+            return;
         }
-        self.values.push(ForeignValue {
-            member,
-            spelling,
-            scheme,
-        });
+        let at = member as usize;
+        if at >= self.value_slots.len() {
+            self.value_slots.resize(at + 1, NONE);
+        }
+        self.value_slots[at] = scheme;
+        self.values.push(member);
     }
 
     /// The type of a value, row `value` of the `values` of `origin`'s unit, as
@@ -503,14 +441,17 @@ impl ForeignTypes {
     }
 
     /// The type index of what has a row in this unit, or `NONE`. O(1): two
-    /// loads and their bounds tests, no step; one probe of `spelled` for a
+    /// loads and their bounds tests, no step; one probe of `instances` for a
     /// path through an alias.
     pub fn known(&self, named: Named) -> u32 {
         match named.target {
             TypeTarget::Predefined(name) => self.predefined(name),
-            TypeTarget::Declared { declaration, .. } if named.spelling != NONE => {
-                let key = key(named.spelling, declaration | TYPE_KEY);
-                self.spelled.get(&key).copied().unwrap_or(NONE)
+            TypeTarget::Declared { declaration, .. } if named.instance != NONE => {
+                match self.instances.given(named.instance, declaration) {
+                    None => NONE,
+                    Some(Given::Type(type_index)) => type_index,
+                    Some(Given::Inline(_)) => unreachable!("an alias has every type"),
+                }
             }
             TypeTarget::Declared { unit, declaration } => {
                 let at = self.bases.entry(unit, declaration);
@@ -529,7 +470,7 @@ impl ForeignTypes {
     /// now on, with the types spelled through them, unless they had one: `Walker::close_weak`.
     ///
     /// Cost: 1 step an alias of the module, and when it has one 1 step a type of other
-    /// units the unit has and [`ForeignTypes::scope_of`] of its spelling.
+    /// units the unit has and [`ForeignTypes::scope_of`] of its instance.
     pub fn scope_aliases(&mut self, c: &mut Checker, first: u32, scope: u32) {
         let from = self.aliases.partition_point(|alias| alias.binder < first);
         for alias in &mut self.aliases[from..] {
@@ -546,19 +487,21 @@ impl ForeignTypes {
             #[cfg(test)]
             super::steps::tick();
             let row = self.rows[at];
-            self.set_scope(c, row.type_index, row.spelling);
+            self.set_scope(c, row.type_index, row.instance);
         }
     }
 
-    /// The scope of a type spelled `spelling`: that of the alias its path starts with, 0
+    /// The scope of a type read from `instance`: that of the alias its path starts with, 0
     /// for one of another unit. 1 step a module of the path from the alias on, and one
     /// binary search of the aliases.
-    fn scope_of(&self, spelling: u32) -> u32 {
-        let mut first = self.spellings[spelling as usize];
+    fn scope_of(&self, instance: u32) -> u32 {
+        let modules = &self.instances.modules;
+        let module = self.instances.instances[instance as usize].module;
+        let mut first = modules[module as usize];
         while first.parent != NONE {
             #[cfg(test)]
             super::steps::tick();
-            first = self.spellings[first.parent as usize];
+            first = modules[first.parent as usize];
         }
         if first.unit != NONE {
             return 0;
@@ -570,42 +513,18 @@ impl ForeignTypes {
         self.aliases[at].scope
     }
 
-    /// Give the type `type_index`, spelled `spelling`, its scope when it has none.
+    /// Give the type `type_index`, read from `instance`, its scope when it has none.
     /// [`ForeignTypes::scope_of`], and nothing in a unit without an alias.
-    fn set_scope(&self, c: &mut Checker, type_index: u32, spelling: u32) {
-        if spelling == NONE || self.aliases.is_empty() {
+    fn set_scope(&self, c: &mut Checker, type_index: u32, instance: u32) {
+        if instance == NONE || self.aliases.is_empty() {
             return;
         }
-        let scope = self.scope_of(spelling);
+        let scope = self.scope_of(instance);
         let row = &mut c.types.rows[type_index as usize];
         if scope != 0 && row.scope == 0 {
             row.scope = scope;
             c.types.scoped += 1;
         }
-    }
-
-    /// The spelling after one more module: `parent` itself (`NONE`) while no
-    /// module on the way was an alias. 1 step and one probe of `spelled` from
-    /// the first alias on, nothing before it.
-    fn spell(&mut self, parent: u32, step: ModuleStep) -> u32 {
-        if parent == NONE && !step.alias {
-            return NONE;
-        }
-        #[cfg(test)]
-        super::steps::tick();
-        let spellings = &mut self.spellings;
-        *self
-            .spelled
-            .entry(module_key(parent, step.unit, step.item))
-            .or_insert_with(|| {
-                spellings.push(Spelling {
-                    parent,
-                    unit: step.unit,
-                    item: step.item,
-                    signature: NONE,
-                });
-                spellings.len() as u32 - 1
-            })
     }
 
     /// The spelling of the last of `modules`, the modules of a path in order
@@ -615,9 +534,9 @@ impl ForeignTypes {
     /// found through. `open` is that of the last component when `modules` is
     /// empty, as a type's own layer.
     ///
-    /// Cost: a load a module, [`ForeignTypes::spell`] from the first alias
+    /// Cost: a load a module, [`Instances::enter`] from the first alias
     /// on, and once a spelling one `Scopes::module_shape`.
-    pub fn module_spelling(
+    pub fn module_instance(
         &mut self,
         scopes: &mut Scopes,
         source: &mut dyn UnitSource,
@@ -625,23 +544,28 @@ impl ForeignTypes {
         open: u32,
     ) -> u32 {
         let layer = modules.first().map_or(open, |module| module.layer);
-        let mut spelling = match layer {
+        let mut instance = match layer {
             NONE => NONE,
             layer => scopes.opens[layer as usize].root,
         };
         for module in modules {
             if let Some(step) = scopes.module_step(module.item) {
-                spelling = self.spell(spelling, step);
+                instance = self.instances.enter(instance, step);
             }
         }
-        if spelling != NONE
-            && self.spellings[spelling as usize].signature == NONE
+        if instance != NONE
+            && self.instances.signature(instance) == NONE
             && let Some(module) = modules.last()
             && let Ok(ModuleShape::Structure(table)) = scopes.module_shape(module.item, source)
         {
-            self.spellings[spelling as usize].signature = scopes.signature_of(table);
+            let unit = scopes.unit_of(table);
+            let signature = match unit {
+                NONE => table.0,
+                _ => scopes.signature_of(table),
+            };
+            self.instances.read(instance, unit, signature);
         }
-        spelling
+        instance
     }
 
     /// The type index of a type, entered in this unit when it has none: its
@@ -826,7 +750,7 @@ impl ForeignTypes {
         };
         let origin = Origin {
             unit: row.unit,
-            spelling: row.spelling,
+            instance: row.instance,
         };
         self.drain(c, scopes, source, origin, template)?;
         let result = match stated.0 {
@@ -921,7 +845,7 @@ impl ForeignTypes {
             }
             let origin = Origin {
                 unit: exception.unit,
-                spelling: exception.spelling,
+                instance: exception.instance,
             };
             self.drain(c, scopes, source, origin, template)?;
         }
@@ -934,7 +858,7 @@ impl ForeignTypes {
     /// predefined name this compiler does not have.
     ///
     /// Cost: 1 step a new row, at most two of them (a spelling and its
-    /// declaration), and 1 a parameter; for a spelling [`ForeignTypes::set_scope`].
+    /// declaration), and 1 a parameter; for an instance [`ForeignTypes::set_scope`].
     fn row(&mut self, c: &mut Checker, scopes: &mut Scopes, named: Named) -> Result<u32, Declined> {
         let known = self.known(named);
         if known != NONE {
@@ -946,29 +870,29 @@ impl ForeignTypes {
         let segment = scopes.units[unit as usize].segment.clone();
         let decl = segment.type_declarations[declaration as usize];
         let slot = self.slot(unit, segment.type_declarations.len(), declaration);
-        let type_index = if named.spelling == NONE || keeps_its_manifest(decl) {
+        let type_index = if named.instance == NONE || keeps_its_manifest(decl) {
             scopes.read_unit(unit, READ);
             declaration_row(c, &segment, decl)
         } else {
             let own = Named {
-                spelling: NONE,
+                instance: NONE,
                 ..named
             };
             let target = self.row(c, scopes, own)?;
             alias_row(c, target)
         };
-        if named.spelling == NONE {
+        if named.instance == NONE {
             self.slots[slot] = type_index;
         } else {
-            let key = key(named.spelling, declaration | TYPE_KEY);
-            self.spelled.insert(key, type_index);
+            let given = Given::Type(type_index);
+            self.instances.give(named.instance, declaration, given);
         }
-        self.set_scope(c, type_index, named.spelling);
+        self.set_scope(c, type_index, named.instance);
         self.rows.push(ForeignType {
             unit,
             declaration,
             type_index,
-            spelling: named.spelling,
+            instance: named.instance,
         });
         Ok(type_index)
     }
@@ -1018,7 +942,7 @@ impl ForeignTypes {
         // The row of a spelling is an alias unless it is an abbreviation: its manifest is
         // made. Its parameters are its own, since what a constraint names has the spelling
         // too (`Subst.type_declaration` of the components, compiler/ml/env.ml:1656-1669).
-        let written = match row.spelling == NONE || keeps_its_manifest(decl) {
+        let written = match row.instance == NONE || keeps_its_manifest(decl) {
             true => decl.manifest,
             false => NONE,
         };
@@ -1044,7 +968,7 @@ impl ForeignTypes {
         };
         let origin = Origin {
             unit: row.unit,
-            spelling: row.spelling,
+            instance: row.instance,
         };
         self.drain(c, scopes, source, origin, template)?;
         if !plain {
@@ -1145,7 +1069,7 @@ impl ForeignTypes {
     /// the spelling of `origin` before it, any other is as published
     /// (`prefix_idents`, compiler/ml/env.ml:1506-1555: what an outer
     /// signature declares was given its unit's path before). Its cost is
-    /// `Scopes::published_type`, [`ForeignTypes::spell`] a module from the
+    /// `Scopes::published_type`, [`Instances::enter`] a module from the
     /// first alias on, and [`ForeignTypes::row`].
     fn named_in(
         &mut self,
@@ -1155,30 +1079,30 @@ impl ForeignTypes {
         origin: Origin,
         path: u32,
     ) -> Result<u32, Declined> {
-        let route = match origin.spelling {
-            NONE => NONE,
-            spelling => self.spellings[spelling as usize].signature,
-        };
+        let route = self.instances.signature(origin.instance);
         let found = scopes
             .published_type(origin.unit, path, route, &mut self.walk, source)
             .map_err(|error| declined(error.kind))?;
-        let mut spelling = if found.from_route {
-            origin.spelling
+        let mut instance = if found.from_route {
+            origin.instance
         } else {
             NONE
         };
         for at in 0..self.walk.steps.len() {
-            spelling = self.spell(spelling, self.walk.steps[at]);
+            instance = self.instances.enter(instance, self.walk.steps[at]);
         }
-        if spelling != NONE && self.spellings[spelling as usize].signature == NONE {
-            self.spellings[spelling as usize].signature = found.signature;
+        if instance != NONE
+            && self.instances.signature(instance) == NONE
+            && let TypeTarget::Declared { unit, .. } = found.target
+        {
+            self.instances.read(instance, unit, found.signature);
         }
         self.row(
             c,
             scopes,
             Named {
                 target: found.target,
-                spelling,
+                instance,
             },
         )
     }
@@ -1440,22 +1364,6 @@ pub(super) fn attribute_flag(name: &str) -> u32 {
     }
 }
 
-/// O(1): the key of a pair of `ForeignTypes::spelled`.
-fn key(parent: u32, item: u32) -> u64 {
-    u64::from(parent) << 32 | u64::from(item)
-}
-
-/// O(1): the key of a module: below a spelling its row alone, which is one of
-/// the unit whose signature the spelling lists; else its unit and row, or for
-/// a module of this unit `NONE` and its binder.
-fn module_key(parent: u32, unit: u32, item: u32) -> u64 {
-    match (parent, unit) {
-        (NONE, NONE) => key(NONE, item),
-        (NONE, unit) => key(ROOT_UNIT | unit, item),
-        (parent, _) => key(parent, item),
-    }
-}
-
 /// Whether a declaration read through a module alias keeps its manifest:
 /// `strengthen` gives every other one, a type without a manifest and a
 /// private one that is no record and no variant, the declaration itself as a
@@ -1594,9 +1502,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<ForeignType>(), 16);
-        assert_eq!(std::mem::size_of::<Spelling>(), 16);
         assert_eq!(std::mem::size_of::<Alias>(), 8);
-        assert_eq!(std::mem::size_of::<ForeignValue>(), 12);
         assert_eq!(std::mem::size_of::<Origin>(), 8);
         assert_eq!(std::mem::size_of::<Named>(), 16);
         assert_eq!(std::mem::size_of::<Pattern>(), 16);

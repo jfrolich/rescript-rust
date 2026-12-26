@@ -9,7 +9,8 @@ ten and by the lines, is what the check calls execute a line. The peak memory is
 that of the run of one round less that of a run of none, without Valgrind.
 SOURCE is a number of lines to generate, `over:LINES` for a unit that uses another,
 `calls:KIND:LINES` for lines that are one kind of call each (`CALLS` of the bench), or a
-file that names no other unit. Each gets rows of its own; `--together` is one table of all.
+file that names no other unit. A source a checker does not accept has no row, and the
+run fails after the others. Each gets rows of its own; `--together` is one table of all.
 The two do not do the same work: benches/tc_units.rs says what differs.
 """
 import argparse
@@ -23,12 +24,19 @@ ROUNDS = 10
 TOTAL = re.compile(r"I\s+refs:\s+([\d,]+)")
 
 
+class Refused(Exception):
+    """A checker did not accept a source, so it has no cost."""
+
+
 def instructions(bench, checker, rounds, sources, out_file):
-    """The instructions of one run, and its lines."""
+    """The instructions of one run, and its lines. `Refused` for a unit it does not accept."""
     run = subprocess.run(
         ["valgrind", "--tool=cachegrind", "--cache-sim=no", f"--cachegrind-out-file={out_file}",
          bench, checker, str(rounds), *sources],
         capture_output=True, text=True, timeout=900)
+    if "does not accept unit" in run.stderr:
+        said = [line for line in run.stderr.splitlines() if line.startswith("Declined(")]
+        raise Refused(f"{checker} does not accept {' '.join(sources)}: {' '.join(said) or 'an error'}")
     found = TOTAL.search(run.stderr)
     if run.returncode or not found:
         raise RuntimeError(f"{checker} failed:\n{run.stderr[-2000:]}")
@@ -56,13 +64,18 @@ def main():
     args.work_dir.mkdir(parents=True, exist_ok=True)
     text = "| Source | lines | checker | instructions a line | peak memory of a check, MB |\n"
     text += "|---|---:|---|---:|---:|\n"
+    refused = []
     for index, sources in enumerate([args.sources] if args.together else [[s] for s in args.sources]):
         for checker in ["old", "new"]:
             counts = []
-            for rounds in [1, 1 + ROUNDS]:
-                out_file = args.work_dir / f"{index}-{checker}-{rounds}.cachegrind"
-                count, lines = instructions(args.bench, checker, rounds, sources, out_file)
-                counts.append(count)
+            try:
+                for rounds in [1, 1 + ROUNDS]:
+                    out_file = args.work_dir / f"{index}-{checker}-{rounds}.cachegrind"
+                    count, lines = instructions(args.bench, checker, rounds, sources, out_file)
+                    counts.append(count)
+            except Refused as why:
+                refused.append(str(why))
+                continue
             a_line = (counts[1] - counts[0]) / ROUNDS / lines
             memory = peak(args.bench, checker, 1, sources) - peak(args.bench, checker, 0, sources)
             name = f"{len(sources)} sources" if len(sources) > 1 else Path(sources[0]).name
@@ -76,6 +89,8 @@ the conversion of published units and the first read of a unit are in neither.
     if args.summary:
         with args.summary.open("a") as summary:
             summary.write(text)
+    if refused:
+        sys.exit("\n".join(refused))
 
 
 if __name__ == "__main__":

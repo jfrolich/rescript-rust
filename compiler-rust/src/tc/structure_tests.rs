@@ -1029,7 +1029,7 @@ const ALIASED: &str = "module M2 = {type t = A | B(int)\ntype r = {a: int, b?: i
 
 /// A type of the unit reached through an alias of its module is named by the alias in
 /// OCaml (each of these run with it), and by the module here: it declines, whatever the
-/// way. To be answered once a type of the unit has a row under a `Spelling` (R6d step 1,
+/// way. To be answered once a type of the unit has a row under an `Instance` (R6d step 1,
 /// part 2).
 #[test]
 fn a_type_of_the_unit_through_an_alias_declines() {
@@ -1273,5 +1273,38 @@ fn a_late_check_meets_a_type_whose_scope_was_left() {
         ),
     ] {
         println!("{:?}: {text}", check(&format!("{before}{text}"), numbers));
+    }
+}
+
+/// Where a type or a package leaves the scope of a local module through an alias, no
+/// program that OCaml refuses is accepted (CHECKER_REWRITE.md 10.28, decision 299).
+/// Every package declines before a node of it is made, whatever road leads to it.
+#[test]
+fn what_leaves_a_scope_through_an_alias_is_not_accepted() {
+    let package = "module type S = {let v: int}\nmodule M = {let v = 1}\nlet p: module(S) = module(M)\ntype t = module(S)";
+    let library = Library::new(&[("Pk", package)]);
+    let mut side = library.worker();
+    for text in [
+        "let f = (x: module(Pk.S)) => x",
+        "let f = () => {module L = Pk\n(x: module(L.S)) => x}",
+        "let f = () => {module L = Pk\nL.p}",
+        "let x = Pk.p",
+        "let f = (x: Pk.t) => x",
+        "let f = () => {module L = Pk\n(x: L.t) => x}",
+    ] {
+        let declined = Err(Stop::Declined(Declined::PackageType));
+        assert_eq!(new(&mut side, text), declined, "{text}");
+        assert!(today(&library, text), "{text}");
+    }
+    for program in [
+        "let f = () => {module M = {type t = A}\nmodule L = M\nL.A}",
+        "let f = () => {module M = {type t = A\ntype p = (t, t)}\nmodule L = M\nlet x: L.p = (L.A, L.A)\nx}",
+        "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x: N.t = N.X}\nlet () = M.r.contents = S(M.x)",
+        "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x = N.X}\nlet () = M.r.contents = S(M.x)",
+        "module M = {module A = {type t = X\ntype p = (t, t)}\nmodule N = A\nlet r = ref(N)\nlet x: N.p = (N.X, N.X)}\nlet () = M.r.contents = S(M.x)",
+    ] {
+        let text = format!("{CELL}{program}");
+        assert!(new(&mut side, &text).is_err(), "{program}");
+        assert!(!today(&library, &text), "{program}");
     }
 }
