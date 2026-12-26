@@ -5484,6 +5484,38 @@ impl Checker {
         result
     }
 
+    /// `substitute_type_vars` (compiler/ml/record_type_spread.ml:70-85): a copy of
+    /// the member `ty` with `arguments` for the parameters of `result`, its
+    /// `MemberRow::result`. OCaml puts them in by the parameters' names, and no two
+    /// parameters of a declaration have one name. With another number of arguments
+    /// nothing is put in (`extract_type_vars`, 87-107): the variables of the copy are
+    /// then those of nothing.
+    ///
+    /// Cost: one copy of the member and 1 load a parameter. (R6e)
+    pub fn substitute_parameters(&mut self, ty: Ty, result: Ty, arguments: &[Ty]) -> Ty {
+        let first = self.g.nodes.len();
+        self.g.copy_begin();
+        let result = self.g.repr(result);
+        let result = self.g.nodes[result.0 as usize];
+        debug_assert_eq!(result.tag(), CONSTR);
+        if result.arity() as usize == arguments.len() {
+            for (at, &argument) in arguments.iter().enumerate() {
+                let param = self.g.lists[result.b as usize + 1 + at];
+                let param = self.g.repr(param);
+                if self.g.nodes[param.0 as usize].tag() == VAR {
+                    self.g.forward[param.0 as usize] = super::template::Forward {
+                        generation: self.g.copy_generation,
+                        target: argument.0,
+                    };
+                }
+            }
+        }
+        let copy = self.g.copy_ref(ty);
+        self.g.copy_drain();
+        self.poly_pass(first);
+        copy
+    }
+
     /// Start a call: [`PolyCopy::slots`] grown to the graph (new rows
     /// have no stamp and no copy), a new [`PolyCopy::call`], the pools
     /// emptied. When the call counter would overflow the

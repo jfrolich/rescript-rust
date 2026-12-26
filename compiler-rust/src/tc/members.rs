@@ -19,6 +19,7 @@ use super::scope::{
 };
 use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD, Segment};
 use super::template::RELATIVE;
+use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{ErrorKind, Walker};
 use super::{Declined, Stop};
@@ -449,7 +450,7 @@ impl Decls {
     }
 }
 
-impl<'a> Walker<'a> {
+impl Checker {
     /// `extract_concrete_typedecl` of a type (compiler/ml/ctype.ml:1290-1302):
     /// expanded one step at a time until a declaration has members, so a
     /// re-export stops the walk and a private abbreviation gives `None`.
@@ -457,31 +458,37 @@ impl<'a> Walker<'a> {
     /// 1 step a type of the chain, and `Checker::expand_once` for each that is
     /// an abbreviation.
     pub fn concrete(&mut self, ty: Ty) -> Option<Concrete> {
-        let c = &mut *self.annot.c;
-        let mut ty = c.g.repr(ty);
+        let mut ty = self.g.repr(ty);
         let mut written = NONE;
         loop {
             #[cfg(test)]
             super::steps::tick();
-            let node = c.g.nodes[ty.0 as usize];
+            let node = self.g.nodes[ty.0 as usize];
             if node.tag() != CONSTR {
                 return None;
             }
             if written == NONE {
                 written = node.a;
             }
-            if c.types.info(node.a).flags & DATATYPE != 0 {
+            if self.types.info(node.a).flags & DATATYPE != 0 {
                 return Some(Concrete {
                     written,
                     declaration: node.a,
                 });
             }
             // `Cannot_expand` is `Not_found` (1298).
-            match c.expand_once(ty, ExpandMode::Safe) {
-                Ok(next) if next.0 != NONE => ty = c.g.repr(next),
+            match self.expand_once(ty, ExpandMode::Safe) {
+                Ok(next) if next.0 != NONE => ty = self.g.repr(next),
                 Ok(_) | Err(_) => return None,
             }
         }
+    }
+}
+
+impl<'a> Walker<'a> {
+    /// [`Checker::concrete`].
+    pub fn concrete(&mut self, ty: Ty) -> Option<Concrete> {
+        self.annot.c.concrete(ty)
     }
 
     /// Whether two types are one for the choice of a member: the two chains of

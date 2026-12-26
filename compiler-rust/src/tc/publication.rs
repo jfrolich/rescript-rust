@@ -11,7 +11,7 @@
 //! path, is asked here only; an expansion never does.
 
 use super::decl::{
-    ABSTRACT, DeclRow, EXN, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, PREDEFINED,
+    ABSTRACT, DeclRow, EXN, IMMEDIATE, LabelOrigin, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, PREDEFINED,
     PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::decl_runtime::Represented;
@@ -24,11 +24,12 @@ use super::scope::{BinderKind, Key, Scopes, UnitSlot};
 use super::segment::{self, *};
 use super::segment_writer::{Writer, push, tail};
 use super::unify::Checker;
-use super::unit::{Item, Unit, Worker, exported};
+use super::unit::{Group, Item, Unit, Worker, exported};
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, ExtensionConstructor, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription,
+    Attribute, ExtensionConstructor, LabelDeclaration, PrimitiveRepr, TypeDeclaration, TypeKind,
+    ValueDescription,
 };
 use crate::types::variant_runtime::ValueShape;
 
@@ -797,6 +798,42 @@ impl Out<'_> {
         push(&mut self.w.rows.locations, row)
     }
 
+    /// The location `loc` of another unit, as [`Out::loc`]. O(1).
+    fn published_loc(&mut self, segment: &Segment, loc: u32) -> u32 {
+        match self.keep_locations {
+            true => self.w.copied_location(segment, loc),
+            false => self.loc(NONE),
+        }
+    }
+
+    /// The attributes `range` of another unit. 1 step an attribute, and its payload.
+    fn published_attributes(&mut self, segment: &Segment, range: Range) -> Range {
+        let range = range.start as usize..(range.start + range.len) as usize;
+        let start = self.w.rows.attributes.len() as u32;
+        for row in &segment.signature.attributes[range] {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = AttributeRow {
+                name: self.w.string(segment.text(row.name)),
+                payload: self.published_payload(segment, row.payload),
+                name_loc: self.published_loc(segment, row.name_loc),
+                loc: self.published_loc(segment, row.loc),
+            };
+            self.w.rows.attributes.push(row);
+        }
+        tail(self.w.rows.attributes.len(), start)
+    }
+
+    /// The payload `row` of another unit. O(its size).
+    fn published_payload(&mut self, segment: &Segment, row: u32) -> u32 {
+        // The one location a payload can have.
+        let invalid = match segment.invalid_text(row) {
+            NONE => NONE,
+            loc => self.published_loc(segment, loc),
+        };
+        self.w.copied_payload(segment, row, invalid)
+    }
+
     /// 1 step an attribute, and its payload.
     fn attributes(&mut self, attributes: &[Attribute]) -> Range {
         let start = self.w.rows.attributes.len() as u32;
@@ -1069,7 +1106,19 @@ pub(super) fn publish_unit(
                 renamed.then(|| source.scopes.names.text(decls.runtime_name(member)))
             };
             let len = members.len() as u32;
-            let row = declaration.write(&mut out, &variances, len, runtime_name, |out, at| {
+            let label = |at: usize| match decls.origin(type_index, at as u32) {
+                LabelOrigin::Written(at) => WrittenLabel::Here(label_at(tree, at)),
+                LabelOrigin::Own(owner, at) => {
+                    let tree = declaration_of(&w.groups, unit, owner);
+                    WrittenLabel::Here(label_at(tree, at))
+                }
+                LabelOrigin::Published(at, label) => {
+                    let segment = &*source.scopes.units[at as usize].segment;
+                    let row = segment.signature.labels[label as usize];
+                    WrittenLabel::Published(segment, row)
+                }
+            };
+            let row = declaration.write(&mut out, &variances, len, runtime_name, label, |out, at| {
                 let member = members[at];
                 let first = out.w.root_count();
                 for &ty in &decls.types[member.types()] {
@@ -1228,6 +1277,34 @@ impl Value<'_> {
     }
 }
 
+/// Where a label is written, a spread one in another record.
+enum WrittenLabel<'a> {
+    Here(&'a LabelDeclaration),
+    Published(&'a Segment, LabelRow),
+}
+
+/// The declaration of the type `type_index` of the unit, whose group is in
+/// `groups`. A binary search.
+pub(super) fn declaration_of<'a>(
+    groups: &[Group],
+    unit: &Unit<'a>,
+    type_index: u32,
+) -> &'a TypeDeclaration {
+    // The last group that starts at or before the type.
+    let group = groups[groups.partition_point(|group| group.first <= type_index) - 1];
+    let items = unit.items.inside(unit.arena, group.structure);
+    let (_, declarations) = items.group(group.item).expect("a group's item");
+    &declarations[(type_index - group.first) as usize]
+}
+
+/// O(1): the label a record has written at a position.
+fn label_at(declaration: &TypeDeclaration, position: u32) -> &LabelDeclaration {
+    let TypeKind::Ptype_record(labels) = &declaration.ptype_kind else {
+        unreachable!("the type of a label")
+    };
+    &labels[position as usize]
+}
+
 /// A declaration being written. Passed by reference, once a declaration.
 struct Declaration<'a> {
     decl: DeclRow,
@@ -1246,7 +1323,8 @@ struct Declaration<'a> {
 impl Declaration<'_> {
     /// Its rows and the exports of its members; `member` gives a member's
     /// name, the roots of its types and of the result it states, and its flags,
-    /// `runtime_name` the name `@as` gives a label. 1 step a member, plus the
+    /// `runtime_name` the name `@as` gives a label, `label` where it is written. 1
+    /// step a member, plus the
     /// attributes. The row of `type_declarations`.
     fn write<'n>(
         &self,
@@ -1254,6 +1332,7 @@ impl Declaration<'_> {
         variances: &[u8],
         member_len: u32,
         runtime_name: impl Fn(usize) -> Option<&'n str>,
+        label: impl Fn(usize) -> WrittenLabel<'n>,
         mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, Range, u32, u32),
     ) -> u32 {
         let Declaration { decl, tree, .. } = *self;
@@ -1264,20 +1343,31 @@ impl Declaration<'_> {
         let members = out.w.rows.members.len() as u32;
         let (kind, representation) = match (&tree.ptype_kind, decl.kind) {
             (TypeKind::Ptype_abstract, ABSTRACT) => (DeclarationKind::Abstract, NONE),
-            (TypeKind::Ptype_record(labels), RECORD) => {
-                debug_assert_eq!(labels.len(), member_len as usize);
-                for (at, label) in labels.iter().enumerate() {
+            // A record that is only spreads can be an object.
+            (TypeKind::Ptype_record(_), ABSTRACT) => (DeclarationKind::Abstract, NONE),
+            (TypeKind::Ptype_record(_), RECORD) => {
+                for at in 0..member_len as usize {
                     #[cfg(test)]
                     super::steps::tick();
                     let (name, roots, _, flags) = member(out, at);
                     let mutable = flags & MEMBER_MUTABLE != 0;
                     let optional = flags & MEMBER_OPTIONAL != 0;
+                    let (attributes, loc) = match label(at) {
+                        WrittenLabel::Here(label) => (
+                            out.attributes(&label.pld_attributes),
+                            out.loc(label.pld_loc.0),
+                        ),
+                        WrittenLabel::Published(segment, row) => (
+                            out.published_attributes(segment, row.attributes),
+                            out.published_loc(segment, row.loc),
+                        ),
+                    };
                     let row = LabelRow {
                         ident: out.binder(name, self.first_member + at as u32, NONE),
                         runtime_name: out.w.opt_string(runtime_name(at)),
                         ty: roots.start,
-                        attributes: out.attributes(&label.pld_attributes),
-                        loc: out.loc(label.pld_loc.0),
+                        attributes,
+                        loc,
                         mutable,
                         optional,
                     };

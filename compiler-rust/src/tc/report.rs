@@ -7,6 +7,7 @@ use super::exhaust::check::Found;
 use super::foreign::ForeignType;
 use super::name_table::Name;
 use super::pattern::{FIELD_OPTIONAL, LONG};
+use super::publication::declaration_of;
 use super::scope::{
     Binder, BinderKind, Deprecation, Key, LOCAL_VALUE, NONE, Namespace, PATTERN, PRIVATIZE,
     Resolved, ResolvedKind, Scopes, WarningKind,
@@ -350,14 +351,8 @@ impl Worker {
                 published_reason(segment, attributes)?,
             ));
         }
-        // The last group that starts at or before the type.
-        let group = self.w.groups.partition_point(|group| group.first <= owner) - 1;
-        let group = self.w.groups[group];
-        let items = unit.items.inside(unit.arena, group.structure);
-        let (_, declarations) = items.group(group.item).expect("a group's item");
-        let TypeKind::Ptype_variant(constructors) =
-            &declarations[(owner - group.first) as usize].ptype_kind
-        else {
+        let declaration = declaration_of(&self.w.groups, unit, owner);
+        let TypeKind::Ptype_variant(constructors) = &declaration.ptype_kind else {
             unreachable!("a constructor's type")
         };
         let attribute = constructors[position]

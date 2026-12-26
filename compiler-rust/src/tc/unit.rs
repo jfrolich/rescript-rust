@@ -332,9 +332,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
             for label in labels {
                 #[cfg(test)]
                 super::steps::tick();
-                if arena.get_string(label.pld_name.txt) == "..." {
-                    return Err(Declined::RecordSpread);
-                }
                 if changes_warnings_any(arena, &label.pld_attributes) {
                     return Err(Declined::WarningAttribute);
                 }

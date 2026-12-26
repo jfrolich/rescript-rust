@@ -12,7 +12,7 @@
 //! meets again. No instance is made and nothing is bound.
 
 use super::{Declined, Stop};
-use super::decl::{DeclErrorKind, Decls, capture_manifest, shape_of_params, variable};
+use super::decl::{DeclErrorKind, Decls, LabelOrigin, capture_manifest, shape_of_params, variable};
 use super::expand::{ABBREV, ExpandMode, PLAIN_PARAMS, PRIVATE};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor};
@@ -268,41 +268,50 @@ impl Decls {
         let met = self.marks(1);
         let row = self.rows[type_index as usize];
         let mut at = self.types_of(row).start;
-        let mut member = |decls: &mut Decls, annot: &mut Annot<'_>, written: CoreTypeIdx| {
+        let loc = |annot: &Annot<'_>, ty: CoreTypeIdx| annot.arena.get_core_type(ty).ptyp_loc.0;
+        let mut member = |decls: &mut Decls, annot: &mut Annot<'_>, loc: u32| {
             let ty = decls.types[at];
             at += 1;
-            decls.uses_in(annot, ty, written, met);
+            decls.uses_in(annot, ty, loc, met);
         };
         match &declaration.ptype_kind {
             TypeKind::Ptype_record(labels) => {
-                for label in labels {
-                    member(self, annot, label.pld_type);
+                for position in 0..row.member_len {
+                    // `get_loc` (829-833): a spread label has no place here.
+                    let loc = match self.origin(type_index, position) {
+                        LabelOrigin::Written(at) => loc(annot, labels[at as usize].pld_type),
+                        LabelOrigin::Own(..) | LabelOrigin::Published(..) => NONE,
+                    };
+                    member(self, annot, loc);
                 }
             }
             TypeKind::Ptype_variant(constructors) => {
                 for constructor in constructors {
                     if let ConstructorArguments::Pcstr_tuple(arguments) = &constructor.pcd_args {
                         for &argument in arguments {
-                            member(self, annot, argument);
+                            member(self, annot, loc(annot, argument));
                         }
                     }
                     if let Some(result) = constructor.pcd_res {
-                        member(self, annot, result);
+                        member(self, annot, loc(annot, result));
                     }
                 }
             }
             TypeKind::Ptype_abstract | TypeKind::Ptype_open => {}
         }
-        if let Some(written) = declaration.ptype_manifest {
-            self.uses_in(annot, row.manifest, written, met);
+        // OCaml asks no manifest of a group with a record that is an object
+        // (`type_record_as_object`, 888), also not those of the other types.
+        if let Some(written) = declaration.ptype_manifest
+            && !self.record_as_object
+        {
+            self.uses_in(annot, row.manifest, loc(annot, written), met);
         }
     }
 
     /// `check_constraints_rec` (806-826) without its test: the uses below
-    /// `root` that no walk with the mark `met` has met, parents before
+    /// `root`, written at `loc`, that no walk with the mark `met` has met, parents before
     /// children and those in order. 1 step a node.
-    fn uses_in(&mut self, annot: &mut Annot<'_>, root: Ty, written: CoreTypeIdx, met: u32) {
-        let loc = annot.arena.get_core_type(written).ptyp_loc.0;
+    fn uses_in(&mut self, annot: &mut Annot<'_>, root: Ty, loc: u32, met: u32) {
         self.constraints.work.push(root);
         while let Some(ty) = self.constraints.work.pop() {
             #[cfg(test)]

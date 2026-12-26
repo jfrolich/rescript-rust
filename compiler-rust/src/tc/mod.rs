@@ -56,7 +56,6 @@ pub enum Declined {
     PrivateRow,
     ExtensibleType,
     InlineRecord,
-    RecordSpread,
     VariantSpread,
     Reexport,
     PrivateType,
@@ -276,6 +275,8 @@ mod r6b_tests;
 mod r5a9_tests;
 #[cfg(test)]
 mod r6e_tests;
+#[cfg(test)]
+mod r6e_member_tests;
 #[cfg(all(test, debug_assertions))]
 mod r6c_tests;
 #[cfg(test)]

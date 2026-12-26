@@ -322,6 +322,101 @@ impl Writer {
         push(&mut self.rows.attribute_payloads, row)
     }
 
+    /// The payload `row` of another segment, as [`Writer::attribute_payload`] writes
+    /// it; `loc` is that of [`Segment::invalid_text`] here. O(its size). (R6e)
+    pub(crate) fn copied_payload(&mut self, from: &Segment, row: u32, loc: u32) -> u32 {
+        use AttributePayloadRow as Row;
+        let pools = &from.signature;
+        let semantic = |writer: &mut Writer, value| match value {
+            SemanticStringValue::Missing => SemanticStringValue::Missing,
+            SemanticStringValue::Valid(text) => {
+                SemanticStringValue::Valid(writer.string(from.text(text)))
+            }
+            SemanticStringValue::Invalid(_) => SemanticStringValue::Invalid(loc),
+        };
+        let row = match pools.attribute_payloads[row as usize] {
+            row @ (Row::Empty | Row::Int(_) | Row::Bool(_)) => row,
+            Row::Str(text) => Row::Str(self.string(from.text(text))),
+            Row::IntLiteral(text) => Row::IntLiteral(self.string(from.text(text))),
+            Row::Float(text) => Row::Float(self.string(from.text(text))),
+            Row::BigInt(text) => Row::BigInt(self.string(from.text(text))),
+            Row::Ident(text) => Row::Ident(self.string(from.text(text))),
+            Row::Deprecated(row) => {
+                let row = pools.deprecations[row as usize];
+                let row = DeprecatedRow {
+                    reason: semantic(self, row.reason),
+                    migrate: self.copied_fragment(from, row.migrate),
+                    migrate_in_pipe_chain: self.copied_fragment(from, row.migrate_in_pipe_chain),
+                    can_be_automigrated: row.can_be_automigrated,
+                };
+                Row::Deprecated(push(&mut self.rows.deprecations, row))
+            }
+            Row::Structure(pairs) => {
+                let start = self.rows.string_pairs.len() as u32;
+                for at in pairs.start..pairs.start + pairs.len {
+                    let pair = pools.string_pairs[at as usize];
+                    let row = StringPair {
+                        first: self.string(from.text(pair.first)),
+                        second: self.string(from.text(pair.second)),
+                    };
+                    self.rows.string_pairs.push(row);
+                }
+                Row::Structure(tail(self.rows.string_pairs.len(), start))
+            }
+            Row::SemanticString(row) => {
+                let row = pools.semantic_strings[row as usize];
+                let row = SemanticStringRow {
+                    value: semantic(self, row.value),
+                    ..row
+                };
+                Row::SemanticString(push(&mut self.rows.semantic_strings, row))
+            }
+            Row::StrTuple(texts) => {
+                let texts: Vec<String> = pools.indices
+                    [texts.start as usize..(texts.start + texts.len) as usize]
+                    .iter()
+                    .map(|&text| from.text(text).to_owned())
+                    .collect();
+                Row::StrTuple(self.string_list(&texts))
+            }
+        };
+        push(&mut self.rows.attribute_payloads, row)
+    }
+
+    /// [`Writer::fragment`] of another segment's row.
+    fn copied_fragment(&mut self, from: &Segment, row: u32) -> u32 {
+        if row == NONE {
+            return NONE;
+        }
+        let row = from.signature.marshal_fragments[row as usize];
+        let bytes = row.bytes.start as usize..(row.bytes.start + row.bytes.len) as usize;
+        let start = u32::try_from(self.rows.bytes.len()).expect("segment byte limit");
+        self.rows.bytes.extend_from_slice(&from.signature.bytes[bytes]);
+        let row = MarshalFragmentRow {
+            bytes: tail(self.rows.bytes.len(), start),
+            ..row
+        };
+        push(&mut self.rows.marshal_fragments, row)
+    }
+
+    /// The location `row` of another segment, which names that unit's file. O(1). (R6e)
+    pub(crate) fn copied_location(&mut self, from: &Segment, row: u32) -> u32 {
+        let row = from.signature.locations[row as usize];
+        let mut position = |position: PositionRow| PositionRow {
+            filename: match position.filename {
+                NONE => NONE,
+                text => self.string(from.text(text)),
+            },
+            ..position
+        };
+        let row = LocationRow {
+            start: position(row.start),
+            end: position(row.end),
+            ..row
+        };
+        push(&mut self.rows.locations, row)
+    }
+
     /// O(fragment bytes); NONE for none.
     fn fragment(&mut self, fragment: Option<&MarshalFragment>) -> u32 {
         let Some(fragment) = fragment else {

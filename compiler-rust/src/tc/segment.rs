@@ -115,6 +115,23 @@ impl Segment {
         std::str::from_utf8(&self.signature.bytes[bytes]).expect("a segment string is UTF-8")
     }
 
+    /// The one location the attribute payload `row` can have, of a string that does
+    /// not decode; [`NONE`] when it has none. O(1). (R6e)
+    pub(crate) fn invalid_text(&self, row: u32) -> u32 {
+        let pools = &self.signature;
+        let value = match pools.attribute_payloads[row as usize] {
+            AttributePayloadRow::Deprecated(row) => pools.deprecations[row as usize].reason,
+            AttributePayloadRow::SemanticString(row) => {
+                pools.semantic_strings[row as usize].value
+            }
+            _ => return NONE,
+        };
+        match value {
+            SemanticStringValue::Invalid(loc) => loc,
+            SemanticStringValue::Missing | SemanticStringValue::Valid(_) => NONE,
+        }
+    }
+
     // ----- What a declaration states about its values -----
 
     /// A class name from its module (`NONE` for a global) and path.

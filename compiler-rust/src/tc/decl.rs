@@ -475,9 +475,37 @@ pub struct Decls {
     /// Of the labels with [`MEMBER_RENAMED`], in their order: the row of
     /// `members`, and the name at run time (`ld_runtime_name`). (R6e)
     pub renamed: Vec<(u32, Name)>,
+    /// Of every label of a record with a spread, in their order: the row of
+    /// `members`, and where it is written. (R6e)
+    pub origins: Vec<(u32, LabelOrigin)>,
+    /// A record of the group being checked was only spreads and is an object
+    /// (`type_record_as_object`, compiler/ml/typedecl.ml:1549). (R6e)
+    pub record_as_object: bool,
     /// Written with the `Stop::Error` of [`DeclErrorKind::Annotation`]: the
     /// error of an attribute that says what values are. (R6e)
     pub annotation_error: Option<Box<TypeModError>>,
+}
+
+/// Where a label of a record with a spread is written: what publication and an
+/// error say of it. (R6e)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelOrigin {
+    /// In the declaration itself, at this position.
+    Written(u32),
+    /// In another declaration of the unit, a type index, at the position there.
+    Own(u32, u32),
+    /// In another unit, by its handle: a row of its `labels`.
+    Published(u32, u32),
+}
+
+/// A label while the spreads of its record are expanded.
+struct Expanded {
+    name: Name,
+    runtime: Option<Name>,
+    /// [`MEMBER_MUTABLE`] and [`MEMBER_OPTIONAL`].
+    flags: u32,
+    ty: Ty,
+    origin: LabelOrigin,
 }
 
 /// Which error of a group [`DeclError`] is.
@@ -775,6 +803,8 @@ impl Decls {
             represented,
             defined,
             renamed,
+            origins,
+            record_as_object: _,
             annotation_error,
         } = self;
         rows.truncate(*first as usize);
@@ -799,6 +829,7 @@ impl Decls {
         represented.clear();
         defined.clear();
         renamed.clear();
+        origins.clear();
         *annotation_error = None;
     }
 
@@ -858,6 +889,7 @@ impl Decls {
         recursive: bool,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
+        self.record_as_object = false;
         self.enter(annot, recursive, group)?;
         for (at, declaration) in group.iter().enumerate() {
             self.translate(annot, recursive, at as u32, declaration)?;
@@ -1246,8 +1278,13 @@ impl Decls {
         let unboxed = self.says_unboxed(annot.arena, declaration)?;
         match &declaration.ptype_kind {
             TypeKind::Ptype_record(labels) => {
-                self.labels(annot, type_index, labels)?;
-                if unboxed {
+                let spread = |label: &LabelDeclaration| is_spread(annot.arena, label);
+                if labels.iter().any(spread) {
+                    self.spread_labels(annot, type_index, labels)?;
+                } else {
+                    self.labels(annot, type_index, labels)?;
+                }
+                if unboxed && self.rows[type_index as usize].kind == RECORD {
                     self.represent(type_index, true);
                 }
             }
@@ -1302,7 +1339,7 @@ impl Decls {
     /// The record is [`RECORD_ARRAY`] when its names at run time, those `@as`
     /// gives, are `0`, `1`, .. in order (`Record_runtime.is_array`), optional or
     /// not. A second `@as` with a name is an error (`extra_as_attribute`). A
-    /// spread has declined (`unbuilt`).
+    /// record with a spread is [`Decls::spread_labels`]'.
     ///
     /// The type of an optional field is under a constructor when an empty
     /// binder would be taken off: `{m?: 'a. int}` keeps it.
@@ -1376,6 +1413,197 @@ impl Decls {
             self.types.push(ty);
         }
         Ok(())
+    }
+
+    /// The labels of a record with a spread (compiler/ml/typedecl.ml:660-728):
+    /// those written, translated as [`Decls::labels`] does, a spread's type too;
+    /// then `expand_labels_with_type_spreads` (compiler/ml/record_type_spread.ml:
+    /// 109-166) and the names of all once more (671-693). A spread label keeps what
+    /// its record says of it, its name at run time too, which is compared with no
+    /// other: only the written ones are (`check_duplicated_labels`).
+    ///
+    /// When a spread is of no record, which one of the same group is not yet
+    /// either, a label beside it is refused, and the spreads alone are an object:
+    /// the declaration is an abbreviation then.
+    ///
+    /// Cost: that of the written labels; a spread's `Checker::concrete`; and for a
+    /// label it gives 2 steps, [`Decls::member_at`] and
+    /// `Checker::substitute_parameters`. (R6e)
+    fn spread_labels(
+        &mut self,
+        annot: &mut Annot<'_>,
+        type_index: u32,
+        labels: &[LabelDeclaration],
+    ) -> Result<(), Stop> {
+        let arena = annot.arena;
+        let mut written = Vec::with_capacity(labels.len());
+        self.new_member_names();
+        for label in labels {
+            #[cfg(test)]
+            super::steps::tick();
+            let name = annot.scopes.names.intern(arena.get_string(label.pld_name.txt));
+            let spread = is_spread(arena, label);
+            // Before its own name: `@as("x") x` keeps it.
+            let runtime = match &label.pld_runtime_name {
+                Some(runtime) => {
+                    let runtime = annot.scopes.names.intern(runtime.txt.semantic(arena));
+                    if self.is_marked(annot, runtime) {
+                        return Err(Stop::Error);
+                    }
+                    Some(runtime)
+                }
+                None => None,
+            };
+            if self.is_marked(annot, name) && !spread {
+                return Err(Stop::Error);
+            }
+            for name in [Some(name), runtime].into_iter().flatten() {
+                self.member_marks[name.0 as usize] = self.member_generation;
+            }
+            let flag = |on: bool, flag: u32| if on { flag } else { 0 };
+            let mutable = flag(label.pld_mutable == MutableFlag::Mutable, MEMBER_MUTABLE);
+            written.push(Expanded {
+                name,
+                runtime,
+                flags: mutable | flag(label.pld_optional, MEMBER_OPTIONAL),
+                ty: Ty(NONE),
+                origin: LabelOrigin::Written(written.len() as u32),
+            });
+        }
+        for (label, row) in labels.iter().zip(&mut written) {
+            #[cfg(test)]
+            super::steps::tick();
+            if !matches!(extra_as_attribute(arena, label), Ok(None)) {
+                return Err(Stop::Error);
+            }
+            row.ty = if label.pld_optional {
+                annot.transl_optional(label.pld_type)?
+            } else {
+                annot.transl_simple_type(label.pld_type, true)?
+            };
+        }
+        let mut expanded = Vec::with_capacity(written.len());
+        for (label, mut row) in labels.iter().zip(written) {
+            if !is_spread(arena, label) {
+                row.ty = without_empty_binder(annot.c, row.ty);
+                expanded.push(row);
+            } else if !self.spread_record(annot, row.ty, &mut expanded)? {
+                if labels.iter().any(|label| !is_spread(arena, label)) {
+                    // `Object_spread_with_record_field`.
+                    return Err(Stop::Error);
+                }
+                let spread: Vec<_> = labels.iter().map(|label| label.pld_type).collect();
+                self.rows[type_index as usize].manifest = annot.transl_spread_object(&spread)?;
+                self.record_as_object = true;
+                return Ok(());
+            }
+        }
+        // A member of another unit was filled on the way: the record's own rows
+        // start after those.
+        self.start_members(type_index, RECORD);
+        let mut array = true;
+        for (at, row) in expanded.iter().enumerate() {
+            #[cfg(test)]
+            super::steps::tick();
+            if self.is_marked(annot, row.name) {
+                return Err(Stop::Error);
+            }
+            self.member_marks[row.name.0 as usize] = self.member_generation;
+            let member = self.members.len() as u32;
+            let mut flags = row.flags | 1 << MEMBER_ARGS_SHIFT;
+            if let Some(runtime) = row.runtime {
+                flags |= MEMBER_RENAMED;
+                self.renamed.push((member, runtime));
+            }
+            self.members.push(MemberRow {
+                name: row.name,
+                result: Ty(NONE),
+                types: self.types.len() as u32,
+                flags,
+            });
+            self.types.push(row.ty);
+            self.origins.push((member, row.origin));
+            array = array && is_position(annot.scopes.names.text(row.runtime.unwrap_or(row.name)), at);
+        }
+        let row = &mut self.rows[type_index as usize];
+        row.member_len = expanded.len() as u32;
+        if array && !expanded.is_empty() {
+            row.flags |= RECORD_ARRAY;
+        }
+        Ok(())
+    }
+
+    /// The labels of the record `ty` is, with its arguments for the parameters
+    /// (`process_lbls`, compiler/ml/record_type_spread.ml:139-160), pushed on
+    /// `out`; `false` when it is none. The arguments are those of the type as it is
+    /// written, whatever abbreviations are between it and the record. The cost of
+    /// [`Decls::spread_labels`] for one spread. (R6e)
+    fn spread_record(
+        &mut self,
+        annot: &mut Annot<'_>,
+        ty: Ty,
+        out: &mut Vec<Expanded>,
+    ) -> Result<bool, Stop> {
+        let Some(found) = annot.c.concrete(ty) else {
+            return Ok(false);
+        };
+        let owner = found.declaration;
+        let run = self.members_of(annot, owner);
+        if run.kind != RECORD {
+            return Ok(false);
+        }
+        let node = annot.c.g.repr(ty);
+        let node = annot.c.g.nodes[node.0 as usize];
+        let arguments = node.b as usize + 1..(node.b + 1 + node.arity()) as usize;
+        let arguments = annot.c.g.lists[arguments].to_vec();
+        for position in 0..run.len {
+            #[cfg(test)]
+            super::steps::tick();
+            let at = self.member_at(annot, owner, position)?;
+            let member = self.members[at as usize];
+            let published = (run.row != NONE).then(|| {
+                let row = annot.st.foreign.rows[run.row as usize];
+                let segment = &*annot.scopes.units[row.unit as usize].segment;
+                let first = segment.type_declarations[row.declaration as usize].members;
+                let label = segment.members[(first + position) as usize].args;
+                (row.unit, label)
+            });
+            let (runtime, origin) = match published {
+                Some((unit, label)) => {
+                    let Scopes { names, units, .. } = &mut *annot.scopes;
+                    let segment = &*units[unit as usize].segment;
+                    let runtime = match segment.signature.labels[label as usize].runtime_name {
+                        NONE => None,
+                        text => Some(names.intern(segment.text(text))),
+                    };
+                    (runtime, LabelOrigin::Published(unit, label))
+                }
+                None => {
+                    let renamed = member.flags & MEMBER_RENAMED != 0;
+                    let origin = match self.origin(owner, position) {
+                        LabelOrigin::Written(position) => LabelOrigin::Own(owner, position),
+                        other => other,
+                    };
+                    (renamed.then(|| self.runtime_name(at)), origin)
+                }
+            };
+            let declared = self.types[member.types().start];
+            out.push(Expanded {
+                name: member.name,
+                runtime,
+                flags: member.flags & (MEMBER_MUTABLE | MEMBER_OPTIONAL),
+                ty: annot.c.substitute_parameters(declared, member.result, &arguments),
+                origin,
+            });
+        }
+        Ok(true)
+    }
+
+    /// Where the label at `position` of the unit's record `type_index` is written.
+    /// O(1), and a binary search in a unit with a spread. (R6e)
+    pub fn origin(&self, type_index: u32, position: u32) -> LabelOrigin {
+        let member = self.rows[type_index as usize].members + position;
+        origin_of(&self.origins, member, position)
     }
 
     /// The constructors of a variant (compiler/ml/typedecl.ml:474-644):
@@ -1498,6 +1726,11 @@ impl Decls {
         let row = &mut self.rows[type_index as usize];
         row.kind = kind;
         row.members = self.members.len() as u32;
+        self.new_member_names();
+    }
+
+    /// No name is marked in [`Decls::member_marks`]. O(1) amortized.
+    fn new_member_names(&mut self) {
         self.member_generation = match self.member_generation.checked_add(1) {
             Some(generation) => generation,
             None => {
@@ -1585,6 +1818,12 @@ impl Decls {
             for (at, member) in self.members[members].iter().enumerate() {
                 #[cfg(test)]
                 super::steps::tick();
+                // The labels as they are written (1457-1469): a spread one is in no
+                // record of the group.
+                let row = row.members + at as u32;
+                let LabelOrigin::Written(at) = origin_of(&self.origins, row, at as u32) else {
+                    continue;
+                };
                 let name = member.name.0 as usize;
                 if name >= table.len() {
                     table.resize(scopes.names.len() as usize, NONE);
@@ -1596,9 +1835,11 @@ impl Decls {
                 }
                 let (loc, second) = match &declaration.ptype_kind {
                     TypeKind::Ptype_record(labels) => {
-                        (labels[at].pld_loc, type_index | LABEL_WARNING)
+                        (labels[at as usize].pld_loc, type_index | LABEL_WARNING)
                     }
-                    TypeKind::Ptype_variant(constructors) => (constructors[at].pcd_loc, type_index),
+                    TypeKind::Ptype_variant(constructors) => {
+                        (constructors[at as usize].pcd_loc, type_index)
+                    }
                     TypeKind::Ptype_abstract | TypeKind::Ptype_open => continue,
                 };
                 let warning = self.warnings.len() as u32;
@@ -1967,6 +2208,19 @@ fn without_empty_binder(c: &mut Checker, ty: Ty) -> Ty {
 fn is_position(name: &str, position: usize) -> bool {
     let canonical = name == "0" || !name.starts_with('0');
     canonical && name.bytes().all(|byte| byte.is_ascii_digit()) && name.parse() == Ok(position)
+}
+
+/// [`Decls::origin`] of the row `member` of `Decls::members`.
+fn origin_of(origins: &[(u32, LabelOrigin)], member: u32, position: u32) -> LabelOrigin {
+    match origins.binary_search_by_key(&member, |row| row.0) {
+        Ok(at) => origins[at].1,
+        Err(_) => LabelOrigin::Written(position),
+    }
+}
+
+/// O(1): whether the "label" is `...t`.
+fn is_spread(arena: &ParseArena, label: &LabelDeclaration) -> bool {
+    arena.get_string(label.pld_name.txt) == "..."
 }
 
 /// O(1): the template that holds `ty`, a node that is not generic, and no

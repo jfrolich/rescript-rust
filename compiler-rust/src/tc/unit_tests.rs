@@ -78,7 +78,7 @@ const BOTH: &[(&str, Says)] = &[
         Scan(Declined::WarningAttribute),
     ),
     ("type tNN = {@as(\"g\") f: int}", Checked),
-    ("type tNN = {...int, f: int}", Scan(Declined::RecordSpread)),
+    ("type tNN = {...int, f: int}", Walk(Stop::Error)),
     ("type tNN = {f: {g: int}}", Scan(Declined::InlineRecord)),
     ("type tNN = A({x: int})", Scan(Declined::InlineRecord)),
     ("type tNN = A | ...int", Scan(Declined::VariantSpread)),
@@ -272,8 +272,6 @@ fn a_declaration_declines_for_what_is_written_first() {
             "type t<'a> = A | ...int constraint 'a = int".into(),
             Declined::VariantSpread,
         ),
-        ("type t = {...int, g?: int}".into(), Declined::RecordSpread),
-        ("type t = {g?: int, ...int}".into(), Declined::RecordSpread),
         (
             format!("type t<{}> = int = A", many(65_536)),
             Declined::Arity,
@@ -287,7 +285,7 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::PrivateType,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 14]
+    ] as [(String, Declined); 12]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));

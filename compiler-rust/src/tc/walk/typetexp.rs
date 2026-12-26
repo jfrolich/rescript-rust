@@ -26,7 +26,7 @@ use super::super::{Declined, Stop};
 use super::{Error, ErrorKind};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
-use crate::parser::ast::{ArgLabel, CoreTypeDesc, TypeArg};
+use crate::parser::ast::{ArgLabel, ClosedFlag, CoreTypeDesc, TypeArg};
 use crate::parser::longident::Longident;
 
 /// What the walk leaves for one annotation node, indexed by its
@@ -1037,6 +1037,36 @@ impl Annot<'_> {
             self.fix_univars(before[0]);
         }
         result
+    }
+
+    /// The object that a record of spreads alone is when one of them is of no
+    /// record (compiler/ml/typedecl.ml:706-728): `{..t, ..u}` with each of
+    /// `spread` inherited, translated as [`Annot::transl_simple_type`] does under
+    /// the fixed policy. The tree has no such node. The cost of the annotations and
+    /// of `Annot::inherit_fields`. (R6e)
+    pub fn transl_spread_object(&mut self, spread: &[CoreTypeIdx]) -> Result<Ty, Stop> {
+        self.st.vars.drop_univars();
+        self.st.vars.forget_used();
+        let before = self.sizes();
+        let base = self.st.values.len();
+        self.enter_row(&[]);
+        for &ty in spread {
+            let ty = self.transl_type(ty, Policy::Fixed)?;
+            self.st.values.push(ty);
+            if let Err(stop) = self.inherit_fields() {
+                self.st.values.clear();
+                self.st.rows_open.clear();
+                return Err(stop);
+            }
+            self.next_item();
+        }
+        let ty = self.leave_object(ClosedFlag::Closed);
+        self.st.values.truncate(base);
+        self.globalize(true)?;
+        if self.may_fix(before) {
+            self.fix_univars(before[0]);
+        }
+        Ok(ty)
     }
 
     /// `transl_type_scheme env styp` (compiler/ml/typetexp.ml:751-756):

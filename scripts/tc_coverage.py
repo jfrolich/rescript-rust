@@ -75,7 +75,6 @@ REASONS = [
     "PrivateRow",
     "ExtensibleType",
     "InlineRecord",
-    "RecordSpread",
     "VariantSpread",
     "Reexport",
     "PrivateType",
