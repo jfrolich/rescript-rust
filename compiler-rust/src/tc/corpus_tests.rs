@@ -250,7 +250,7 @@ impl Walk<'_> {
         let names: Vec<Name> = path.iter().map(|name| self.name(name)).collect();
         let NewSide { worker, units, .. } = &mut *self.side;
         let scopes = &mut worker.scopes;
-        let found = scopes.lookup_path(Namespace::Module, &names, &mut Vec::new(), units);
+        let found = scopes.type_path(Namespace::Module, &names, &mut Vec::new(), units);
         Some((path.join("."), found.ok()?.item))
     }
 
