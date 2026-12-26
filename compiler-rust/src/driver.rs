@@ -2192,6 +2192,17 @@ fn type_mod_error_to_anyhow_styled(
             2,
         )
         .into(),
+        TypeModError::UnboundPackageType { loc, path } => UserDiagnostic::new(
+            format_compiler_error_report(
+                arena,
+                source,
+                filename,
+                *loc,
+                &format!("Unbound module type {}", path.name()),
+            ),
+            2,
+        )
+        .into(),
         TypeModError::CannotScrapeAlias { loc, path } => UserDiagnostic::new(
             format_compiler_error_report(
                 arena,
@@ -7798,7 +7809,16 @@ fn check_compunit_inclusion_for_errors(
         Err(TypeCoreError::InvalidStringEscapeAt { loc }) => {
             return Err(invalid_string_escape_report(type_ctx, filename, &loc));
         }
-        Err(_) => unreachable!("`escaped` only raises an invalid escape"),
+        Err(error) => {
+            return Err(type_mod_error_to_anyhow(
+                error.into(),
+                type_ctx,
+                tctx.arena,
+                &source(),
+                filename,
+                false,
+            ));
+        }
     };
     match inclusion {
         Ok(coercion) => Ok(Some(CompunitInclusion {
@@ -10813,6 +10833,11 @@ where
         }) {
             Ok(checked) => checked,
             Err(mismatch) => return (type_ctx, Err(anyhow::Error::msg(mismatch))),
+        };
+        // typemod.ml:1224-1236 builds both module types at `Location.none`.
+        let typed = match type_ctx.package_type_error() {
+            Some(error) => Err(error.at(LocIdx::none())),
+            None => typed,
         };
         if tctx.derived_fallback {
             // Dropped in dependency order: nothing of this attempt survives.

@@ -7215,9 +7215,17 @@ fn subtype_concrete_typedecls(
                                 tl1.reverse();
                                 tl2.reverse();
                                 let mut probe = cstrs.clone();
-                                let probed = subtype_list(
-                                    ctx, env, subtypes, trace, crate::types::type_expr::PoolSlice::from(&tl1), crate::types::type_expr::PoolSlice::from(&tl2), &mut probe,
-                                );
+                                let probed = ctx.catching_package_type_errors(|| {
+                                    subtype_list(
+                                        ctx,
+                                        env,
+                                        subtypes,
+                                        trace,
+                                        crate::types::type_expr::PoolSlice::from(&tl1),
+                                        crate::types::type_expr::PoolSlice::from(&tl2),
+                                        &mut probe,
+                                    )
+                                });
                                 // ctype.ml:3900-3901: the probe walks with
                                 // OCaml's one global, which stays as the
                                 // probe left it.
@@ -7261,15 +7269,17 @@ fn subtype_concrete_typedecls(
                     ) =>
                     {
                         let mut probe = cstrs.clone();
-                        let probed = subtype_list(
-                            ctx,
-                            env,
-                            subtypes,
-                            trace,
-                            tl1.into(),
-                            tl2.into(),
-                            &mut probe,
-                        );
+                        let probed = ctx.catching_package_type_errors(|| {
+                            subtype_list(
+                                ctx,
+                                env,
+                                subtypes,
+                                trace,
+                                tl1.into(),
+                                tl2.into(),
+                                &mut probe,
+                            )
+                        });
                         // ctype.ml:3934-3935: the probe walks with OCaml's
                         // one global, which stays as the probe left it.
                         cstrs.univar_floor = probe.univar_floor;

@@ -18717,7 +18717,7 @@ fn type_pack(
             &mut tctx.persistent_env,
             ctx,
         )
-        .unwrap_or(crate::types::decl::ModuleType::MtyIdent(pack_path));
+        .map_err(|error| TypeCoreError::ModuleError(Box::new(error.at(typed_module_loc))))?;
         // Matches compiler/ml/typemod.ml:1713-1718: after constructing the
         // constrained module type, each package argument is unified with a
         // fresh variable under the shadowed package env from
@@ -18875,7 +18875,7 @@ fn module_type_from_package_binding(
             crate::types::typemod::TypeModError::IncompletePackedModule { loc, ty: expanded },
         )));
     }
-    Ok(crate::types::typemod::modtype_of_package(
+    crate::types::typemod::modtype_of_package(
         env,
         &path,
         &ctx.package_lids(lids),
@@ -18884,7 +18884,7 @@ fn module_type_from_package_binding(
         &mut tctx.persistent_env,
         ctx,
     )
-    .unwrap_or(crate::types::decl::ModuleType::MtyIdent(path)))
+    .map_err(|error| TypeCoreError::ModuleError(Box::new(error.at(loc))))
 }
 
 /// Type an ordinary body under unpacked parameter modules.
