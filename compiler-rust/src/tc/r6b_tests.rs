@@ -934,6 +934,11 @@ const POLYMORPHIC_LETS: &[(&str, Option<(ErrorKind, &str)>)] = &[
         "type r = {x: int}\nlet r = {x: 1}\nlet {x}: 'a. r = r",
         Some((PATTERN_CLASH, "3:5-7")),
     ),
+    // The name has the polymorphic type itself: it is on the other side.
+    (
+        "let x as y: 'a. int = 1\nlet z: int = x",
+        Some((ErrorKind::ExprTypeClash, "2:14")),
+    ),
 ];
 
 #[test]
