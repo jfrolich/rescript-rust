@@ -803,7 +803,7 @@ impl<'a> Walker<'a> {
     /// another unit is filled when it is chosen, by [`Walker::member`]. (R5b-6)
     ///
     /// O(1) for a member of the unit, else a binary search of the unit's
-    /// declarations, `ForeignTypes::module_spelling` and
+    /// declarations, `ForeignTypes::module_instance` and
     /// `ForeignTypes::enter`.
     pub(super) fn resolve(&mut self, found: Found) -> Result<(u32, u32), Stop> {
         let annot = &mut self.annot;
@@ -846,12 +846,12 @@ impl<'a> Walker<'a> {
                     let AnnotState {
                         foreign, modules, ..
                     } = &mut *annot.st;
-                    let spelling =
-                        foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
+                    let instance =
+                        foreign.module_instance(annot.scopes, annot.units, modules, found.layer);
                     let exception = ForeignException {
                         unit,
                         extension,
-                        spelling,
+                        instance,
                     };
                     let members = &mut self.decls.members;
                     let (row, new) = foreign.exception(exception, members.len() as u32);
@@ -878,11 +878,11 @@ impl<'a> Walker<'a> {
                     modules,
                     ..
                 } = &mut *annot.st;
-                let spelling =
-                    foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
+                let instance =
+                    foreign.module_instance(annot.scopes, annot.units, modules, found.layer);
                 let named = Named {
                     target: TypeTarget::Declared { unit, declaration },
-                    spelling,
+                    instance,
                 };
                 let owner = foreign
                     .enter(annot.c, declared, annot.scopes, annot.units, named)
