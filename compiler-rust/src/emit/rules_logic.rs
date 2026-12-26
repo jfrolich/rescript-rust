@@ -8,7 +8,6 @@
 //! recipes over the operands where they stand ([`Attempt`]), and only the
 //! recipe that is chosen is made: a part used once is moved into it, one used
 //! again is copied before anything moves.
-#![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 use super::builder::{Builder, J, Kind, Row, flag, num, recycle};
 use super::builder_program::is_same_import;
 use super::builder_seal::sides;

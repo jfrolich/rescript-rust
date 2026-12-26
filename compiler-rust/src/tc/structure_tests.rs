@@ -45,7 +45,7 @@ fn new(side: &mut NewSide, text: &str) -> Result<(), Stop> {
 }
 
 /// Whether each program is accepted, by its text and by both checkers.
-fn judged(programs: &[(&str, bool)], before: &str) {
+pub(super) fn judged(programs: &[(&str, bool)], before: &str) {
     let library = Library::new(&[("Dep", DEP)]);
     let mut side = library.worker();
     let mut wrong = Vec::new();

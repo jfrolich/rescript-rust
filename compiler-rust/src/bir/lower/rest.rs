@@ -217,7 +217,7 @@ impl<B: JsStmt> Rules<B> for Materialize<'_, B> {
             let (declaration, returned) = js.declare_returned(a, statement, LetKind::Strict, var);
             // Recorded with no function open.
             let id = js.id(a, js.value_of(a, &returned).expect("a returned value"));
-            let site = a.site_of(id) as usize;
+            let site = js.site_of(a, id) as usize;
             a.js_scope.as_mut().expect("lowering scope").sites[site].row = row;
             pending.push(Pending { statement: returned, mode: Mode::Off, group: false });
             pending.push(Pending { statement: declaration, mode: Mode::Off, group: false });
