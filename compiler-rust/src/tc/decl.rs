@@ -22,7 +22,7 @@ use super::decl_properties::{
 };
 use super::decl_runtime::{Represented, Stated, has_tag_name};
 use super::expand::{
-    ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
+    ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, Scope, TypeInfo,
 };
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::members::Members;
@@ -568,7 +568,7 @@ impl Decls {
             };
             c.types.rows.push(TypeInfo {
                 manifest,
-                scope: 0,
+                scope: Scope::NONE,
                 newtype: NONE,
                 arity: declared.variance.len() as u16,
                 flags: LOCAL
@@ -971,7 +971,7 @@ impl Decls {
             }
             annot.c.types.rows.push(TypeInfo {
                 manifest,
-                scope: 0,
+                scope: Scope::NONE,
                 newtype: NONE,
                 arity,
                 flags: LOCAL | if manifest != NONE { ABBREV } else { 0 },
@@ -1045,7 +1045,7 @@ impl Decls {
                 let at = types.rows.len();
                 types.rows.push(TypeInfo {
                     manifest: NONE,
-                    scope: 0,
+                    scope: Scope::NONE,
                     newtype: NONE,
                     arity,
                     flags: LOCAL,

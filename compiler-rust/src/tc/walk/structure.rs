@@ -5,11 +5,12 @@
 //! {module N = {..}}}` nests items in expressions in items. The unit's are the frame
 //! at the bottom. What needs no expression is done in [`Walker::next_item`]'s loop.
 
+use super::super::expand::Scope;
 use super::super::graph::{CONSTR, NONE, Ty, VAR};
 use super::super::module::{ModuleItem, Structure};
 use super::super::names::{ModuleShape, PathError, PathErrorKind};
 use super::super::report::read_module_deprecation;
-use super::super::scope::{Binder, BinderKind, Key, Namespace, WarningKind};
+use super::super::scope::{Binder, Key, Namespace, WarningKind};
 use super::super::unit::{Built, Group, Item, Items, built_module, scan_group};
 use super::super::{Declined, Stop, foreign};
 use super::expr::UNIT;
@@ -31,7 +32,7 @@ enum Waiting {
     Module,
 }
 
-/// A structure whose items are being checked: 28 bytes, a row of
+/// A structure whose items are being checked: 32 bytes, a row of
 /// [`super::WalkState::structures`], the innermost last.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenStructure {
@@ -42,6 +43,9 @@ pub struct OpenStructure {
     pub names: Structure,
     /// The level outside of it.
     floor: u32,
+    /// That of the types it declares, but for a group with a level of its own; the first
+    /// of those made in it. [`Scope::NONE`] for the unit, which nothing is outside of.
+    scope: Scope,
     /// [`NONEXPANSIVE`] while every value and module of it is
     /// (`is_nonexpansive_mod`, compiler/ml/typecore.ml:2132).
     flags: u32,
@@ -49,7 +53,7 @@ pub struct OpenStructure {
     /// The module of a `let module`.
     local: bool,
     /// Outside of it may be variables that no type declared in it can become:
-    /// each gets a scope.
+    /// each has a level from the start.
     scoped: bool,
     /// [`super::WalkState::weak`] outside of it.
     weak: bool,
@@ -123,6 +127,10 @@ impl<'a> Walker<'a> {
             next: 0,
             names,
             floor,
+            scope: match node {
+                NONE => Scope::NONE,
+                _ => self.annot.c.types.add_scope(0),
+            },
             flags: NONEXPANSIVE,
             waiting: Waiting::Expression,
             local,
@@ -247,27 +255,15 @@ impl<'a> Walker<'a> {
     /// (compiler/ml/typemod.ml:1561). For a `let module` it is not called, and the
     /// identifier is made after the module (compiler/ml/typecore.ml:3737), so a path
     /// through it is as late: the same rule. A type declared before the module may fill it
-    /// later, none of the module and none after it. So the types of the module get a
-    /// scope, the variables the level outside, and what follows stays a level up.
+    /// later, none of the module and none after it. So the scopes of the module get a
+    /// level, the variables the one outside, and what follows stays a level up.
     ///
-    /// Cost: 1 step a binder made in the module and a member of it, and
+    /// Cost: 1 step a scope made in the module and a member of it, and
     /// `Checker::lower_variables` of its values. A module in n others that all leave
     /// the variable pays it n times, as OCaml does.
     #[cold]
     fn close_weak(&mut self, open: &OpenStructure) {
-        let binders = &self.annot.scopes.binders;
-        let types = &mut self.annot.c.types;
-        for at in open.names.first as usize..binders.len() as usize {
-            #[cfg(test)]
-            super::super::steps::tick();
-            if binders.kind[at] == BinderKind::Type {
-                let row = &mut types.rows[binders.payload[at] as usize];
-                if row.scope == 0 {
-                    row.scope = open.floor + 1;
-                    types.scoped += 1;
-                }
-            }
-        }
+        self.annot.c.types.close_scopes(open.scope, open.floor + 1);
         let leaving = &mut self.w.leaving;
         leaving.values.clear();
         let (tables, values) = (&mut leaving.tables, &mut leaving.values);
@@ -317,19 +313,22 @@ impl<'a> Walker<'a> {
         // The declarations are later than every type of a value so far, so a variable
         // left in one cannot become them (`init_def (Ident.current_time ())`,
         // compiler/ml/typemod.ml:1696; `get_level`, compiler/ml/ctype.ml:562).
-        // Without such a variable nothing could, and they have no scope.
+        // Without such a variable nothing could, and theirs is the structure's.
         if self.w.weak {
             self.annot.c.g.begin_def();
         }
         self.decls.check_group(&mut self.annot, recursive, group)?;
         let first = self.decls.group;
-        if self.w.weak || open.scoped {
-            let scope = self.annot.c.g.level;
+        let types = &mut self.annot.c.types;
+        let scope = match self.w.weak || open.scoped {
+            true => types.add_scope(self.annot.c.g.level),
+            false => open.scope,
+        };
+        if scope != Scope::NONE {
             // The `t#row` of the group too.
             let rows = self.decls.group_rows..first + self.decls.group_len;
-            self.annot.c.types.scoped += rows.len() as u32;
-            for type_index in rows {
-                self.annot.c.types.rows[type_index as usize].scope = scope;
+            for row in &mut types.rows[rows.start as usize..rows.end as usize] {
+                row.scope = scope;
             }
         }
         for type_index in self.decls.group_rows..first {
@@ -681,7 +680,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<OpenStructure>(), 28);
+        assert_eq!(std::mem::size_of::<OpenStructure>(), 32);
         assert_eq!(std::mem::size_of::<crate::tc::unit::Items<'_>>(), 24);
     }
 }

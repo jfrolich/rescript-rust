@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use super::differential::{Fault, Op, Tier, compare, compile};
-use super::expand::{ABBREV, ALIAS, ExpandMode, INHERITS, Manifest, TypeInfo};
+use super::expand::{ABBREV, ALIAS, ExpandMode, INHERITS, Manifest, Scope, TypeInfo};
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, LINK, Mode, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::steps;
 use super::template::Template;
@@ -136,7 +136,7 @@ fn abbreviation(c: &mut Checker, type_index: u32, params: &[Ty], body: Ty) {
     });
     c.types.rows[type_index as usize] = TypeInfo {
         manifest,
-        scope: 0,
+        scope: Scope::NONE,
         newtype: NONE,
         arity: params.len() as u16,
         flags: ABBREV,
@@ -154,7 +154,7 @@ pub(super) fn checker(mode: Mode) -> Checker {
     c.types.rows = vec![
         TypeInfo {
             manifest: NONE,
-            scope: 0,
+            scope: Scope::NONE,
             newtype: NONE,
             arity: 0,
             flags: 0,
@@ -184,7 +184,7 @@ pub(super) fn checker(mode: Mode) -> Checker {
     }
     c.types.rows[NT as usize] = TypeInfo {
         manifest: T,
-        scope: 0,
+        scope: Scope::NONE,
         newtype: NONE,
         arity: 0,
         flags: ALIAS,
@@ -905,9 +905,8 @@ fn lower_without_scopes_costs_what_r1_costs() {
 #[test]
 fn lower_checks_scopes_and_expands_to_escape() {
     let mut c = checker(Mode::Success);
-    c.types.rows[T as usize].scope = 2;
-    c.types.rows[A as usize].scope = 2;
-    c.types.scoped = 2;
+    c.types.give_level(T, 2);
+    c.types.give_level(A, 2);
     c.g.begin_def();
     // An abstract type below its scope: a clash, and nothing stays lowered
     // below the scope's level in a node of that type.
@@ -2724,8 +2723,7 @@ fn a_set_more_clash_below_a_swapped_unify3_is_reversed() {
 #[test]
 fn an_escape_below_a_swapped_unify3_is_reversed() {
     let mut c = checker(Mode::Explain);
-    c.types.rows[T as usize].scope = 2;
-    c.types.scoped = 2;
+    c.types.give_level(T, 2);
     let x = var_at(&mut c, 1);
     let left = constr(&mut c, PA, &[x]);
     let t = constr(&mut c, T, &[]);
@@ -3518,8 +3516,7 @@ fn named_row(c: &mut Checker, level: u32, tag: &str, argument: Option<Ty>) -> Ty
 fn lowering_a_row_below_the_scope_of_its_name_drops_the_name() {
     let scoped = |scope: u32| {
         let mut c = checker(Mode::Success);
-        c.types.rows[PA as usize].scope = scope;
-        c.types.scoped = 1;
+        c.types.give_level(PA, scope);
         c.g.begin_def();
         c
     };
@@ -4372,7 +4369,7 @@ fn pattern_checker(mode: Mode) -> (Checker, std::rc::Rc<std::cell::RefCell<Vec<u
     }
     let row = |arity: u16, flags: u8| TypeInfo {
         manifest: NONE,
-        scope: 0,
+        scope: Scope::NONE,
         newtype: NONE,
         arity,
         flags,
@@ -4383,12 +4380,12 @@ fn pattern_checker(mode: Mode) -> (Checker, std::rc::Rc<std::cell::RefCell<Vec<u
             level,
             expansion_level: level,
         });
+        let scope = c.types.add_scope(level);
         c.types.rows.push(TypeInfo {
-            scope: level,
+            scope,
             newtype: c.types.newtypes.len() as u32 - 1,
             ..row(0, NEWTYPE)
         });
-        c.types.scoped += 1;
     }
     c.types.rows.extend([
         row(1, 0),
@@ -8088,7 +8085,7 @@ use super::relate::{Change, Coercion, Constraint, Enlarged};
 /// `Variance.get_upper` a parameter (`expand::MAY_POS`, `MAY_NEG`).
 fn declared(c: &mut Checker, upper: &[u8]) -> u32 {
     let index = c.types.rows.len() as u32;
-    c.types.rows.push(TypeInfo { manifest: NONE, scope: 0, newtype: NONE, arity: upper.len() as u16, flags: 0, reserved: 0 });
+    c.types.rows.push(TypeInfo { manifest: NONE, scope: Scope::NONE, newtype: NONE, arity: upper.len() as u16, flags: 0, reserved: 0 });
     c.types.variances.resize(index as usize, NONE);
     c.types.variances.push(c.types.occurs.len() as u32);
     c.types.occurs.extend_from_slice(upper);

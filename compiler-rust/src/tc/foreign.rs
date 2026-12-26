@@ -37,7 +37,7 @@ use super::decl::{
     MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
     MEMBER_WARNS, MemberRow, capture_manifest, own_type, shape_of_params,
 };
-use super::expand::{ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVATE, TypeInfo};
+use super::expand::{ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVATE, Scope, TypeInfo};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::instance::{Given, Instances};
 use super::name_table::Name;
@@ -1349,7 +1349,7 @@ fn declaration_row(c: &mut Checker, segment: &Segment, decl: TypeDecl) -> u32 {
     let immediate = decl.flags & DECL_IMMEDIATE != 0;
     let info = TypeInfo {
         manifest: NONE,
-        scope: 0,
+        scope: Scope::NONE,
         newtype: NONE,
         arity: decl.arity,
         flags,

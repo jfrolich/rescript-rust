@@ -110,6 +110,19 @@ pub const PROJECTS: u8 = 16;
 /// `segment::EXTENDED`.
 pub const MEMO_PRIVATE: u32 = 1 << 5;
 
+/// Where the level of a type's scope is, not the level: a row of
+/// `TypeTable::scopes`, from 1 on. The types of one structure share a row, and so do
+/// the types spelled through one alias, so that a level found later (`close_weak`)
+/// is written once and is that of a type made before or after. (R6d;
+/// CHECKER_REWRITE.md 10.28, decision 299)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scope(u32);
+
+impl Scope {
+    /// No scope: what a type of another unit and a predefined one has.
+    pub const NONE: Scope = Scope(0);
+}
+
 /// What expansion and unification read about one type constructor. One row
 /// per type index, read with one indexed load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,8 +132,8 @@ pub struct TypeInfo {
     /// [`ALIAS`], or `NONE`.
     pub manifest: u32,
     /// The level below which a node of this type may not be lowered
-    /// (`get_level`, compiler/ml/ctype.ml:562); 0 for a type with no scope.
-    pub scope: u32,
+    /// (`get_level`, compiler/ml/ctype.ml:562): [`TypeTable::level_of`] it.
+    pub scope: Scope,
     /// A [`TypeTable::newtypes`] row or `NONE`.
     pub newtype: u32,
     pub arity: u16,
@@ -204,7 +217,10 @@ pub struct TypeTable {
     /// (compiler/ml/ctype.ml:1596; CHECKER_REWRITE 8.6, decision 121; whole
     /// since R5a-7: 10.17).
     pub occurs: Vec<u8>,
-    /// Number of rows with a non-zero `scope`: when 0, lowering never tests a
+    /// The level of each [`Scope`] but [`Scope::NONE`]; 0 while nothing can be older
+    /// than its types.
+    scopes: Vec<u32>,
+    /// Number of `scopes` with a level: when 0, lowering never tests a
     /// scope ([`Checker::lower`]).
     pub scoped: u32,
     /// Per row of `rows`: bit `i` is set when parameter `i` is injective
@@ -237,6 +253,43 @@ pub struct TypeTable {
 }
 
 impl TypeTable {
+    /// A new scope of `level`, 0 for one that has none yet. O(1) amortized.
+    pub fn add_scope(&mut self, level: u32) -> Scope {
+        self.scopes.push(level);
+        self.scoped += u32::from(level != 0);
+        Scope(self.scopes.len() as u32)
+    }
+
+    /// The scopes made since `first`, itself included, that have no level have `level`
+    /// from now on. 1 step each.
+    pub fn close_scopes(&mut self, first: Scope, level: u32) {
+        debug_assert!(level != 0 && first != Scope::NONE);
+        for known in &mut self.scopes[first.0 as usize - 1..] {
+            #[cfg(test)]
+            super::steps::tick();
+            if *known == 0 {
+                *known = level;
+                self.scoped += 1;
+            }
+        }
+    }
+
+    /// The level of a type's scope, 0 for none. O(1): no load for [`Scope::NONE`].
+    #[inline]
+    pub fn level_of(&self, row: TypeInfo) -> u32 {
+        match row.scope {
+            Scope::NONE => 0,
+            Scope(at) => self.scopes[at as usize - 1],
+        }
+    }
+
+    /// The type `type_index` alone has a scope of `level`. O(1).
+    #[cfg(test)]
+    pub fn give_level(&mut self, type_index: u32, level: u32) {
+        let scope = self.add_scope(level);
+        self.rows[type_index as usize].scope = scope;
+    }
+
     /// `row` is the abstract type the fixed row type `owner` of another unit ends
     /// in ([`ROW_TYPE`]). A program can name `t#row` before `t` through another
     /// type that has it, so the rows need not come in order. O(1) for the
@@ -373,7 +426,7 @@ impl TypeTable {
         };
         TypeInfo {
             manifest,
-            scope: 0,
+            scope: Scope::NONE,
             newtype,
             arity: decl.arity,
             flags,
@@ -535,7 +588,7 @@ impl TypeTable {
     }
 
     /// Forget the unit (`Checker::reset`): every pool cut back to the
-    /// worker's predefined types, O(1) a pool. `scoped` counts rows of the
+    /// worker's predefined types, O(1) a pool. `scopes` are those of the
     /// unit: no predefined type has a scope, and none is a row type. (R5a-3)
     pub(super) fn reset(&mut self, prefix: &super::unify::Prefix) {
         let TypeTable {
@@ -545,6 +598,7 @@ impl TypeTable {
             newtypes,
             variances,
             occurs,
+            scopes,
             scoped,
             injective_bits,
             constrained_bits,
@@ -560,6 +614,7 @@ impl TypeTable {
         newtypes.truncate(prefix.newtypes as usize);
         variances.truncate(prefix.variances as usize);
         occurs.truncate(prefix.occurs as usize);
+        scopes.clear();
         *scoped = 0;
         row_owners.clear();
         *open_group = false;
@@ -650,7 +705,7 @@ pub const MAY_NEG: u8 = 2;
 /// The row of a type with no manifest and no scope.
 const ABSTRACT: TypeInfo = TypeInfo {
     manifest: NONE,
-    scope: 0,
+    scope: Scope::NONE,
     newtype: NONE,
     arity: 0,
     flags: 0,
@@ -2484,7 +2539,7 @@ impl Checker {
             }
             let node = if node.tag() == CONSTR {
                 // `level < get_level env p` (ctype.ml:590).
-                let escapes = level < self.types.info(node.a).scope;
+                let escapes = level < self.types.level_of(self.types.info(node.a));
                 if escapes || (expand && node.arity() != 0) {
                     // `link_type ty (try_expand_once env ty)`, then the walk
                     // goes on from `ty`, now a link to the expansion
@@ -2883,6 +2938,33 @@ mod tests {
         node
     }
 
+    /// A level found later is that of every type of the scope, made before or after; an
+    /// earlier scope and one that has a level keep theirs. 1 step a scope.
+    #[test]
+    fn a_scope_is_closed_for_all_its_types() {
+        for n in [1_000u32, 10_000] {
+            let mut c = checker(4);
+            let outer = c.types.add_scope(0);
+            let inner = c.types.add_scope(0);
+            let own = c.types.add_scope(7);
+            for _ in 3..n {
+                c.types.add_scope(0);
+            }
+            for (at, scope) in [(0, outer), (1, inner), (2, own)] {
+                c.types.rows[at].scope = scope;
+            }
+            assert_eq!(c.types.scoped, 1);
+            assert_eq!(steps::scope(|| c.types.close_scopes(inner, 3)), u64::from(n) - 1);
+            c.types.rows[3].scope = inner;
+            let levels = [0, 1, 2, 3].map(|at| c.types.level_of(c.types.info(at)));
+            assert_eq!(levels, [0, 3, 7, 3]);
+            assert_eq!(c.types.scoped, n - 1);
+            c.types.close_scopes(outer, 2);
+            assert_eq!(c.types.level_of(c.types.info(0)), 2);
+            assert_eq!(c.types.level_of(c.types.info(1)), 3);
+        }
+    }
+
     /// The scoped walk over a 10,000-deep type on a 2 MB stack: one step a
     /// node when nothing escapes, one speculation, closed. When the bottom
     /// node escapes, two passes and two restores, at most 4 steps a node,
@@ -2894,8 +2976,7 @@ mod tests {
             .spawn(|| {
                 let n = 10_000u32;
                 let mut c = checker(2);
-                c.types.rows[1].scope = 2;
-                c.types.scoped = 1;
+                c.types.give_level(1, 2);
                 let root = tuple_chain(&mut c, n, 3, 0);
                 assert_eq!(steps::scope(|| c.lower(root, 1).unwrap()), u64::from(n));
                 assert!(c.g.nodes.iter().all(|node| node.level == 1));
@@ -2928,10 +3009,9 @@ mod tests {
     fn explained_retry_clash(n: u32) -> u64 {
         let mut c = checker(3);
         c.g.mode = super::super::graph::Mode::Explain;
-        c.types.rows[1].scope = 1;
+        c.types.give_level(1, 1);
         c.types.rows[1].arity = 1;
-        c.types.rows[2].scope = 2;
-        c.types.scoped = 2;
+        c.types.give_level(2, 2);
         let escaping = constr(&mut c, 3, 2, &[]);
         let mut root = escaping;
         for _ in 0..n {
@@ -2978,9 +3058,8 @@ mod tests {
         for ty in 1..=n {
             let body = constr(&mut c, GENERIC, ty - 1, &[]);
             abbreviation(&mut c, ty, &[], body);
-            c.types.rows[ty as usize].scope = 2;
+            c.types.give_level(ty, 2);
         }
-        c.types.scoped = n;
         let last = constr(&mut c, 3, n, &[]);
         let count = steps::scope(|| c.lower(last, 1).unwrap());
         assert!(count <= 8 * u64::from(n) + 1, "{count}");
@@ -2999,8 +3078,7 @@ mod tests {
         let param = var(&mut c, GENERIC);
         let body = constr(&mut c, GENERIC, 0, &[]);
         abbreviation(&mut c, 1, &[param], body);
-        c.types.rows[2].scope = 2;
-        c.types.scoped = 1;
+        c.types.give_level(2, 2);
         let escaping = constr(&mut c, 3, 2, &[]);
         let phantom = constr(&mut c, 3, 1, &[escaping]);
         c.lower(phantom, 1).unwrap();
@@ -3187,7 +3265,7 @@ mod tests {
             table.info(5),
             TypeInfo {
                 manifest: 5,
-                scope: 0,
+                scope: Scope::NONE,
                 newtype: NONE,
                 arity: 1,
                 flags: ABBREV,

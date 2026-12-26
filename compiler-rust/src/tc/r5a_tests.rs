@@ -14,7 +14,7 @@
 
 use super::decl_oracle::Published;
 use super::decl::Decls;
-use super::expand::{LOCAL, PLAIN_PARAMS, TypeInfo, TypeTable};
+use super::expand::{LOCAL, PLAIN_PARAMS, Scope, TypeInfo, TypeTable};
 use super::graph::{ARROW, CONSTR, Graph, NONE, TUPLE, Ty, VAR};
 use super::r4_tests::{Program, old_checker};
 use super::scope::{BinderKind, Key, Namespace, ResolvedKind, Scopes};
@@ -169,7 +169,7 @@ fn world() -> World {
         let type_index = w.c.types.rows.len() as u32;
         w.c.types.rows.push(TypeInfo {
             manifest: NONE,
-            scope: 0,
+            scope: Scope::NONE,
             newtype: NONE,
             arity,
             flags: LOCAL,
@@ -534,7 +534,7 @@ fn declare_shared(w: &mut World, name: &str) -> u32 {
     let type_index = w.c.types.rows.len() as u32;
     w.c.types.rows.push(TypeInfo {
         manifest: NONE,
-        scope: 0,
+        scope: Scope::NONE,
         newtype: NONE,
         arity: 2,
         flags: LOCAL,
