@@ -2829,29 +2829,6 @@ fn unify1_var_link(
     Ok(())
 }
 
-/// OCaml `update_level !env` where Rust makes the plain [`update_level`]:
-/// once a type has joined an instance set in this unit and `env` has an
-/// instance scope, [`update_level_checked`], which refuses to lower a member
-/// below the level of its set (compiler/ml/ctype.ml:587-589). Inline: a unit
-/// where no type has joined a set pays one load and one branch, and the plain
-/// update as before.
-#[inline(always)]
-fn update_level_with_gadt_instances(
-    ctx: &TypeContext,
-    env: Option<&Env>,
-    level: i32,
-    ty: TypeExprRef,
-) -> Result<(), TypeError> {
-    if ctx.has_gadt_instances()
-        && let Some(env) = env
-        && !env.gadt_instance_scope().is_none()
-    {
-        return update_level_checked(ctx, env, level, ty);
-    }
-    update_level(ctx, level, ty);
-    Ok(())
-}
-
 /// OCaml `update_level !env`: [`update_level_checked`], or the plain update for
 /// a caller that has no environment and so no declaration to look up.
 fn update_level_in(
@@ -3238,7 +3215,19 @@ fn update_level_pass(
                 );
                 return update_level_pass(ctx, env, level, expand, ty);
             }
-            _ => {
+            // Every other node, by name: one that carries a path needs an arm
+            // that compares its binding time with the level.
+            TypeDesc::Tpackage { .. }
+            | TypeDesc::Tvar(..)
+            | TypeDesc::Tunivar(..)
+            | TypeDesc::Tarrow { .. }
+            | TypeDesc::Ttuple(_)
+            | TypeDesc::Tobject { .. }
+            | TypeDesc::Tfield { .. }
+            | TypeDesc::Tnil
+            | TypeDesc::Tpoly { .. }
+            | TypeDesc::Tlink(_)
+            | TypeDesc::Tsubst(_) => {
                 ctx.set_level(ty, level);
                 return update_level_children(ctx, env, level, expand, ty);
             }
@@ -9073,9 +9062,8 @@ fn unify_types(
         _ => false,
     };
     if same_nullary {
-        // `update_level !env t1.level t2` (ctype.ml:2256), which refuses a
-        // member of an instance set (587-589).
-        update_level_with_gadt_instances(ctx, state.env(), ctx.get_level(t1), t2)?;
+        // `update_level !env t1.level t2` (ctype.ml:2256).
+        update_level_in(ctx, state.env(), ctx.get_level(t1), t2)?;
         link_type(ctx, t1, t2);
         return Ok(());
     }
@@ -9182,9 +9170,7 @@ fn unify_types(
         // !univar_pairs; update_level !env t1.level t2; link_type t1 t2`.
         (TypeDesc::Tunivar(..), TypeDesc::Tunivar(..)) => {
             unify_univar(ctx, state, t1, t2)?;
-            // As OCaml has it. No program is known in which a universal
-            // variable is in an instance set, so none is known to need it.
-            update_level_with_gadt_instances(ctx, state.env(), ctx.get_level(t1), t2)?;
+            update_level_in(ctx, state.env(), ctx.get_level(t1), t2)?;
             link_type(ctx, t1, t2);
             Ok(())
         }
