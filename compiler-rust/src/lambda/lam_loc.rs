@@ -306,8 +306,9 @@ impl CmjExportLambdas {
     /// its reads over calls (`lam_compile.ml:480-487`): inside one module only
     /// SROA, which runs after those passes, makes assignments. The question is
     /// put here and not when a body is stored, since a `.cmj` can hold one.
-    /// Cost: one map lookup and at most one step per node of the body, which
-    /// the inlining copies anyway.
+    /// Cost: one map lookup and at most one step per node of the body. A body
+    /// that is inlined is copied, which takes as many; one that is refused is
+    /// walked at each call, up to its first assignment.
     pub fn to_inline(&self, name: &str) -> Option<&Lambda> {
         self.lambdas
             .get(name)
