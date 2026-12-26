@@ -73,7 +73,7 @@ impl Builder<'_, '_> {
                     made.push(self.typed.push_core_type(TypedCoreType {
                         ctyp_desc: desc,
                         ctyp_type: ty,
-                        ctyp_env: EnvRef(0),
+                        ctyp_env: EnvRef::NONE,
                         ctyp_loc: core.ptyp_loc,
                         ctyp_attributes: core.ptyp_attributes.clone(),
                     }));
