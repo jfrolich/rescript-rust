@@ -1,0 +1,1 @@
+- An incremental build checks a module again when something changes that it reaches through module aliases of other files (`module Inc = Mid`, `include Mid`, an alias inside a module). Before, the build could keep outdated JavaScript or miss a type error until the next clean build.
