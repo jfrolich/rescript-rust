@@ -17248,7 +17248,7 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - *A value* gets a scheme of its own when its type names something that moves; else it is the declared one. A variable that is not generic is shared. The pass is one step a node.
     - *Members* belong to the instance's type (`N.A` is an `N.t`), their types moved. The use is counted on the declared one: a type used through `N` only is a used type of `M` (34, 37, 69).
     - *What it was declared as* (its layout, its runtime names, its binders) is asked of the declared type: `OwnTypes::declared`. An exception with arguments has a row in each instance.
-    - *Today's checker differs from OCaml* in the third rule: it renames `M.o` in an item of `M.I` to `N.o`. The new one follows OCaml. Owed: warning 4 of such a type declines, as that of a type of another unit does.
+    - *Today's checker differs from OCaml* in the third rule: it renames `M.o` in an item of `M.I` to `N.o`. The new one follows OCaml. Warning 4 names such a type by the module that declares it, as OCaml does (`get_type_path`, parmatch.ml:408).
 292. **What a type is in an instance.** `module` is the path the types have (293).
 
     | `How` | Made by | a type without a manifest, a record, a variant | an abbreviation |

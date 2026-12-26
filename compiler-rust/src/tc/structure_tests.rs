@@ -1947,6 +1947,31 @@ fn a_fragile_match_names_the_module_of_its_type() {
             "let f = {MODlet g = x => switch x {| M.X => 1 | _ => 2}\n1}",
             "M.k",
         ),
+        // Below an alias, by the module that declares it.
+        (
+            "MODmodule N = M\nlet f = x => switch x {| N.X => 1 | _ => 2}",
+            "M.k",
+        ),
+        (
+            "MODmodule N = M\nmodule O = N\nlet f = (x: O.k) => switch x {| X => 1 | _ => 2}",
+            "M.k",
+        ),
+        (
+            "MODmodule N = M\nopen N\nlet f = x => switch x {| X => 1 | _ => 2}",
+            "M.k",
+        ),
+        (
+            "module Q = {MOD}\nmodule R = Q\nlet f = x => switch x {| R.M.X => 1 | _ => 2}",
+            "Q.M.k",
+        ),
+        (
+            "MODlet f = {module L = M\nx => switch x {| L.X => 1 | _ => 2}}",
+            "M.k",
+        ),
+        (
+            "MODmodule N = M\ntype z = N.k = X | Y\nlet f = (x: z) => switch x {| X => 1 | _ => 2}",
+            "M.k",
+        ),
     ] {
         let text = program.replace("MOD", module);
         let (arena, structure) = parsed(&text);
