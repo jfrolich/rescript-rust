@@ -1515,9 +1515,10 @@ pub struct TypeCheckContext<'a> {
     pub(crate) deprecated_function_call: bool,
     /// Mirrors OCaml's Clflags.transparent_modules from `-no-alias-deps`.
     pub transparent_modules: bool,
-    /// Depth inside applicative functor bodies.
-    /// Mirrors typemod.ml's `funct_body` flag for rejecting fresh module types.
-    pub(crate) applicative_functor_body_depth: usize,
+    /// Whether the module being typed is in the body of an applicative
+    /// functor, which may make no types of its own: `funct_body` of
+    /// `type_module` (typemod.ml:1256).
+    pub(crate) in_applicative_functor_body: bool,
 }
 
 /// A diagnostic from type checking.
@@ -1681,7 +1682,7 @@ impl<'a> TypeCheckContext<'a> {
             experimental_let_unwrap: false,
             deprecated_function_call: false,
             transparent_modules: false,
-            applicative_functor_body_depth: 0,
+            in_applicative_functor_body: false,
         }
     }
 
@@ -3336,6 +3337,16 @@ fn transl_type_aux(
             // typetexp.ml:373 `instance_list decl.type_params`, typetexp's
             // `Ctype.instance_list Env.empty` (typetexp.ml:61): no instance set.
             let params = crate::types::ctype::instance_list(ctx, &decl.type_params);
+            if let Some(manifest) = decl.type_manifest
+                && let manifest = ctx.repr(manifest)
+                && matches!(&*ctx.borrow_desc(manifest), TypeDesc::Tvariant(_))
+                && let Some(at) = decl
+                    .type_params
+                    .iter()
+                    .position(|&param| ctx.repr(param) == manifest)
+            {
+                crate::types::ctype::name_constrained_variant(ctx, &path, params[at], &params);
+            }
             for ((param_ty, arg_ty), arg) in
                 params.iter().zip(arg_refs.iter()).zip(parsed_args.iter())
             {
@@ -15271,6 +15282,8 @@ fn type_record(
     let expected_record_info =
         extract_concrete_record_type_info(expected_ty, env, &mut tctx.persistent_env, ctx);
     let mut record_opath_ty = expected_record_info.as_ref().map(|_| expected_ty);
+    // The type a report names: `p0` of `opath` (3114), as it was written.
+    let mut written_record_ty = expected_ty;
     // OCaml Pexp_record(None) (typecore.ml:2740-2746): `ty_record` is the
     // expected type only when it is a concrete record, else `newvar ()`; it is
     // unified with `instance env ty_expected` after the labels are typed.
@@ -15308,6 +15321,7 @@ fn type_record(
                 crate::types::generalize_structure(ctx, ctx.current_level(), ty);
                 record_ty = ty;
                 record_opath_ty = Some(record_ty);
+                written_record_ty = base_expr.exp_type;
             } else {
                 record_ty = ctx.new_var(None);
             }
@@ -15430,7 +15444,7 @@ fn type_record(
         // `Label.disambiguate` with the expected record path: a qualified
         // label of another type raises `Name_type_mismatch`
         // (typecore.ml:919-939).
-        if let Some(record_opath_ty) = record_opath_ty
+        if record_opath_ty.is_some()
             && let Some(err) = qualified_label_name_type_mismatch(
                 field.lid.loc,
                 resolved_lid,
@@ -15438,7 +15452,7 @@ fn type_record(
                 env,
                 &mut tctx.persistent_env,
                 ctx,
-                record_opath_ty,
+                written_record_ty,
             )
         {
             return Err(err);
@@ -24495,7 +24509,7 @@ fn qualified_label_name_type_mismatch(
         return None;
     }
 
-    let mut alternatives = Vec::new();
+    let mut candidate_paths = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
         let Some(candidate_path) = label_result_path(ctx, candidate) else {
             continue;
@@ -24509,18 +24523,31 @@ fn qualified_label_name_type_mismatch(
         ) {
             return None;
         }
-        alternatives.push((candidate_path, candidate_path));
+        candidate_paths.push(candidate_path);
     }
 
-    if alternatives.is_empty() {
+    if candidate_paths.is_empty() {
         return None;
     }
+    // `NameChoice.disambiguate` (typecore.ml:1040-1057) expands each path for
+    // the report only.
+    let mut expand = |path: &Path| {
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
+    };
+    let written = match &*ctx.get_desc(ctx.repr(expected_record_ty)) {
+        TypeDesc::Tconstr { path, .. } => *path,
+        _ => expected_path,
+    };
+    let expected = (written, expand(&expected_path));
+    let alternatives = (candidate_paths.iter())
+        .map(|path| (*path, expand(path)))
+        .collect();
 
     Some(TypeCoreError::NameTypeMismatch {
         loc,
         kind: "record".to_string(),
         lid: lid.clone(),
-        expected: (expected_path, expected_path),
+        expected,
         alternatives,
     })
 }
