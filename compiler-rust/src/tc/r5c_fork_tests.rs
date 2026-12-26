@@ -286,9 +286,8 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
+    use Missing::{Async, Exception, ExtensionPattern, LocalException, Try};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
-    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
@@ -301,7 +300,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
             "Primitive_exceptions",
             "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
         ),
-        ("Primitive_array", "let spread = (a: array<'a>) => a"),
     ]);
     let texts = [
         ("let x = #a", PolyVariant),
@@ -363,12 +361,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("exception F = Not_found", Exception),
         ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
         ("let f = g => try g() catch { | _ => 1 }", Try),
-        ("let f = c => while c() { () }", Loop),
-        ("let f = g => { g(); 1 }", Sequence),
-        ("let f = x => `a${x}`", Template),
-        ("let x = dict{\"a\": 1}", Dict),
-        ("let f = x => [1, ...x]", LiteralSpread),
-        ("let f = x => assert(x)", Assert),
         ("let f = async x => x", Async),
         ("let f = async p => await p", Async),
         // An alias publishes nothing, a local one neither.
@@ -707,6 +699,46 @@ fn a_written_promise_compiles_as_todays() {
         "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
     ];
     compile_as_todays(&library, &[&[]], &texts);
+}
+
+/// Sequences, loops, templates, dicts, literals with spreads and `assert`. (R5b-6)
+const SMALL: &[&str] = &[
+    "let f = g => { g(); g(); 1 }",
+    "let f = g => { let _ = g(1); g(2); let x = g(3); x }",
+    "let f = (g, c) => { if c { g() }; { g(); () }; (g(), 2) }",
+    "let f = (c, g) => while c() { g() }",
+    "let f = (c, g) => { while true { if c() { break }; if g() { continue }; ignore(g()) }; 1 }",
+    "let f = g => for i in 0 to 3 { g(i) }",
+    "let f = (g, a, b) => { for _ in a(1) downto b(2) { g() }; for _ in 0 to 1 { for _ in 1 to 2 { g() } } }",
+    "let f = (g, n) => for i in 0 to n { let i = (i, n); for j in 0 to 1 { g((i, j)) } }",
+    "let f = (g, n) => for i in 0 to n { g(() => i) }",
+    "let f = (g, xs: array<int>) => for x of xs { if x > 1 { continue }; g(x) }",
+    "let f = (g, xs: iterable<string>) => { for _ of xs { g() }; for _ of xs { g(); break } }",
+    "let f = (g, xs: asyncIterable<int>) => for await x of xs { g(x) }",
+    "let f = (g, xs: asyncIterable<int>) => for await _ of xs { g() }",
+    "let _for = 1\nlet f = g => for _ in 0 to _for { g(_for) }",
+    "let a = ``\nlet b = `x`\nlet c = `é\\n\\u{1F600} \\\\ \"q\" 'r'`",
+    "let f = (x, y) => `a${x}\\n${y}é`\nlet g = x => `${`${x}`}`\nlet h = f(`1`, \"2\")",
+    "@module(\"m\") external tag: taggedTemplate<int, string> = \"tag\"\nlet f = x => tag`a${x}\\nb${1}`\nlet g = tag`\\u`",
+    "let f = (tag: taggedTemplate<'a, 'b>, x) => (tag`${x}`, tag``)",
+    "let x: dict<int> = dict{}\nlet y = dict{\"a\": 1, \"b-c\": 2}\nlet f = z => dict{\"a\": z, ...y, \"é\": 3, ...x}",
+    "let f = x => [1, ...x]\nlet g = (x, y) => [...x, 1, 2, ...y, ...x, 3]\nlet h = x => [...x]\nlet i = (x, y) => [...[...x, 1], ...[y]]",
+    "let f = x => list{...x, 1}\nlet g = (x, y) => list{1, ...x, 2, 3, ...y, ...x}\nlet h = (x, y) => list{...x, ...y}\nlet i = x => list{...x, x, 2, x}",
+    "let f = x => assert(x)\nlet g = () => { assert(1 > 2); 1 }\nlet h = () => assert(false)\nlet i = c => c ? 1 : assert(false)",
+    "let f = (g, x) => { @a g(x); (@b `a${x}`, @c [...@d [x], x], @e dict{\"a\": x}) }",
+];
+
+#[test]
+fn a_small_construct_compiles_as_todays() {
+    let library = Library::new(&[
+        (
+            "Pervasives",
+            &format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\""),
+        ),
+        ("Primitive_array", "let spread = (a: array<array<'a>>) => a"),
+        ("Primitive_list", "let spread = (a: array<list<'a>>) => a"),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], SMALL);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for

@@ -10,11 +10,12 @@ use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
 use crate::parse_arena::{
     CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
-    StrIdx, TypeList, VbList,
+    PatIdx, SpreadElementList, StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun,
-    RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
+    Attributes, Constant, CoreTypeDesc, DictEntry, DirectionFlag, ExpressionDesc as Parsed,
+    PexpApply, PexpBraces, PexpFun, PexpTaggedTemplate, PexpTemplate, RecFlag, SpreadKind,
+    StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -46,17 +47,11 @@ pub(crate) enum Missing {
     Substitution,
     Async,
     LocallyAbstractType,
-    Sequence,
     Jsx,
-    Template,
-    Dict,
-    LiteralSpread,
-    Loop,
     Raw,
     Regexp,
     Todo,
     Try,
-    Assert,
     LocalException,
     LocalModule,
     LocalOpen,
@@ -91,6 +86,19 @@ pub(in crate::tc) enum Form<'a> {
     SetField(ExprIdx, Located<LidentIdx>, ExprIdx),
     Tuple(ExprList),
     Array(ExprList),
+    Sequence(ExprIdx, ExprIdx),
+    Break,
+    Continue,
+    While(ExprIdx, ExprIdx),
+    /// The index, the bounds and the body.
+    For(PatIdx, [ExprIdx; 2], DirectionFlag, ExprIdx),
+    /// The variable, the collection, the body, and whether it is `for await`.
+    ForOf(PatIdx, ExprIdx, ExprIdx, bool),
+    Template(&'a PexpTemplate),
+    Tagged(&'a PexpTaggedTemplate),
+    Dict(&'a [DictEntry]),
+    Spread(SpreadKind, SpreadElementList),
+    Assert(ExprIdx),
 }
 
 /// Whether each `let` has its type beside the pattern, if any, and none of its own
@@ -148,28 +156,34 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_setfield(set) => return Ok(Form::SetField(set.0, set.1, set.2)),
         Parsed::Pexp_tuple(parts) => return Ok(Form::Tuple(*parts)),
         Parsed::Pexp_array(parts) => return Ok(Form::Array(*parts)),
+        Parsed::Pexp_sequence(first, rest) => return Ok(Form::Sequence(*first, *rest)),
+        Parsed::Pexp_break => return Ok(Form::Break),
+        Parsed::Pexp_continue => return Ok(Form::Continue),
+        Parsed::Pexp_while(condition, body) => return Ok(Form::While(*condition, *body)),
+        Parsed::Pexp_for(parts) => {
+            let (index, low, high, direction, body) = **parts;
+            return Ok(Form::For(index, [low, high], direction, body));
+        }
+        Parsed::Pexp_for_of(parts) => return Ok(Form::ForOf(parts.0, parts.1, parts.2, false)),
+        Parsed::Pexp_for_await_of(parts) => {
+            return Ok(Form::ForOf(parts.0, parts.1, parts.2, true));
+        }
+        Parsed::Pexp_template(template) => return Ok(Form::Template(template)),
+        Parsed::Pexp_tagged_template(template) => return Ok(Form::Tagged(template)),
+        Parsed::Pexp_dict(entries) => return Ok(Form::Dict(entries)),
+        Parsed::Pexp_spread(kind, elements) => return Ok(Form::Spread(*kind, *elements)),
+        Parsed::Pexp_assert(condition) => return Ok(Form::Assert(*condition)),
         Parsed::Pexp_variant(_) => Missing::PolyVariant,
         Parsed::Pexp_object_get(_)
         | Parsed::Pexp_object_set(_)
         | Parsed::Pexp_object_literal(_) => Missing::Object,
         Parsed::Pexp_coerce(_) => Missing::Coercion,
-        Parsed::Pexp_sequence(..) => Missing::Sequence,
         Parsed::Pexp_jsx_element(_) => Missing::Jsx,
-        Parsed::Pexp_template(_) | Parsed::Pexp_tagged_template(_) => Missing::Template,
-        Parsed::Pexp_dict(_) => Missing::Dict,
-        Parsed::Pexp_spread(..) => Missing::LiteralSpread,
         Parsed::Pexp_await(_) => Missing::Async,
-        Parsed::Pexp_break
-        | Parsed::Pexp_continue
-        | Parsed::Pexp_while(..)
-        | Parsed::Pexp_for(_)
-        | Parsed::Pexp_for_of(_)
-        | Parsed::Pexp_for_await_of(_) => Missing::Loop,
         Parsed::Pexp_raw(_) => Missing::Raw,
         Parsed::Pexp_regexp(_) => Missing::Regexp,
         Parsed::Pexp_todo(_) => Missing::Todo,
         Parsed::Pexp_try(_) => Missing::Try,
-        Parsed::Pexp_assert(_) => Missing::Assert,
         Parsed::Pexp_letexception(_) => Missing::LocalException,
         Parsed::Pexp_newtype(_) => Missing::LocallyAbstractType,
         Parsed::Pexp_pack(_) => Missing::Package,
