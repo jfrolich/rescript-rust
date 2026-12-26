@@ -94,7 +94,7 @@ enum PathRoot {
 
 /// A payload kind without the allocation identity of a class's blocks,
 /// which is not part of what the kind says.
-fn block_type_text(block_type: &BlockType) -> String {
+pub(crate) fn block_type_text(block_type: &BlockType) -> String {
     match block_type {
         BlockType::Instance(Instance::Array(_)) => "Instance(Array)".to_string(),
         BlockType::Instance(Instance::Class {
@@ -117,7 +117,7 @@ fn block_type_text(block_type: &BlockType) -> String {
 
 /// A variant's runtime representation. Its matching facts are derived from
 /// the constructors, so only the constructors are printed.
-fn layout_text(layout: &Layout) -> String {
+pub(crate) fn layout_text(layout: &Layout) -> String {
     let mut text = format!(
         "unboxed={} tag_name={:?} [",
         layout.unboxed, layout.matching_facts.tag_name

@@ -5,7 +5,7 @@
 use super::super::super::builder::List;
 use super::super::super::builder_program::Case;
 use super::super::super::builder_shape::Scalar;
-use super::super::super::rules_s::IfHead;
+use super::super::super::rules_s::{IfHead, is_known};
 use super::*;
 use crate::js_ir::arena::{Clause, JsDepsProgram, JsProgram, Stmt, StmtKind, StringClauseInfo};
 use crate::js_ir::build::stmt as St;
@@ -208,6 +208,26 @@ fn plain<'a>(q: &Q, b: &mut Builder<'a>, pool: &mut Pool, later: bool) -> S<'a> 
             let clauses = clauses.iter().map(|(key, body, breaks)| (Scalar::String(key), body.as_slice(), *breaks)).collect();
             switch(t, clauses, default.as_deref(), true, b, pool, later)
         }
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// J-S4 as the lowering calls it (`JsStmt::switch`), else [`Builder::switch`].
+    fn switch_rule<'t>(
+        &mut self,
+        scrutinee: J<'a>,
+        cases: impl ExactSizeIterator<Item = Case<'t>> + Clone,
+        actions: List,
+        header: u32,
+        string: bool,
+        ground: &mut impl Ground,
+    ) -> S<'a> {
+        let row = scrutinee.row;
+        if !is_known(row, string) {
+            return self.switch(scrutinee, cases, actions, header, string);
+        }
+        let found = self.clause_of(row, cases, |id| ground.text(id));
+        self.take_clause(scrutinee, actions, found, ground)
     }
 }
 
@@ -466,8 +486,14 @@ fn jm14_an_effect_is_that_of_the_rule_in_use() {
         assert_eq!(new_text(&mut b, &mut pool, list), old_text(block, a), "{t:?}");
     }
     assert!(none > 30, "{none}");
-    // A store without a place of its own takes the pair's; one that has keeps it.
-    for (own, expected) in [(SPAN, Span::new(7, 8)), (Span::new(3, 4), Span::new(3, 4))] {
+    // The place of the pair goes with the pair, unless the store is compiled for its
+    // effect (`effect_value`): then one without a place of its own takes it.
+    for (own, for_effect, expected) in [
+        (SPAN, false, SPAN),
+        (Span::new(3, 4), false, Span::new(3, 4)),
+        (SPAN, true, Span::new(7, 8)),
+        (Span::new(3, 4), true, Span::new(3, 4)),
+    ] {
         let allocator = Allocator::default();
         let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
         let mut store = built(&bin(BinOp::Eq, v(1), Int(1)), &mut b, &mut pool);
@@ -475,39 +501,34 @@ fn jm14_an_effect_is_that_of_the_rule_in_use() {
         let unit = b.undefined(false);
         let mut pair = b.seq(store, unit);
         *pair.expr.span_mut() = Span::new(7, 8);
+        if for_effect {
+            b.effect_value(&mut pair);
+        }
         let statement = b.effect_rule(pair, &mut pool).expect("a statement");
         let Statement::ExpressionStatement(node) = &statement.stmt else { panic!("a store") };
-        assert_eq!(node.expression.span(), expected);
+        assert_eq!(node.expression.span(), expected, "{own:?} {for_effect}");
     }
 }
 
 #[test]
-fn js2_js5_a_block_is_that_of_the_rules_in_use() {
+fn js2_a_block_is_that_of_the_rules_in_use() {
     for depth in 0..4 {
         for width in 0..4 {
             let mut list = vec![run(1); width];
             for _ in 0..depth {
                 list = vec![Q::Block(list)];
             }
-            for unnest in [false, true] {
-                let mut a = JsArena::default();
-                let old = old_list(&list, &mut a);
-                let old = if unnest { St::unnest_block(old, &a) } else { vec![St::block(&old, &mut a)] };
-                let count = old.len();
-                let allocator = Allocator::default();
-                let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
-                let given = new_list(&list, &mut b, &mut pool, false);
-                let given = if unnest {
-                    b.unnest_rule(given)
-                } else {
-                    let statement = b.block_rule(given);
-                    let mark = b.stage_mark();
-                    b.stage(statement);
-                    b.list(mark)
-                };
-                assert_eq!(given.len(), count, "{list:?}");
-                assert_eq!(new_text(&mut b, &mut pool, given), old_text(old, a), "{list:?}");
-            }
+            let mut a = JsArena::default();
+            let old = old_list(&list, &mut a);
+            let old = vec![St::block(&old, &mut a)];
+            let allocator = Allocator::default();
+            let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
+            let given = new_list(&list, &mut b, &mut pool, false);
+            let statement = b.block_rule(given);
+            let mark = b.stage_mark();
+            b.stage(statement);
+            let given = b.list(mark);
+            assert_eq!(new_text(&mut b, &mut pool, given), old_text(old, a), "{list:?}");
         }
     }
 }
@@ -781,11 +802,6 @@ mod a_block_that_is_not_sealed_is_no_empty_one {
     }
 
     #[test]
-    fn js5_a_list_that_is_unnested() {
-        assert_eq!(calls(|b, _, list| b.unnest_rule(list)), [2, 2, 0]);
-    }
-
-    #[test]
     fn js3_a_branch() {
         for (first, other) in [(true, vec![]), (false, vec![]), (true, vec![run(3)]), (false, vec![run(3), run(4)])] {
             let found = calls(|b, pool, list| {
@@ -980,7 +996,7 @@ fn costs() {
         }
         b.list(mark)
     }
-    let cases: [Cost; 7] = [
+    let cases: [Cost; 6] = [
         ("commas that say nothing", 8, |b, pool, n| {
             let mut value = called(b, 1);
             for _ in 0..n {
@@ -999,16 +1015,6 @@ fn costs() {
             }
             let from = b.steps;
             assert_eq!(b.block_rule(list).row.kind, Kind::Block);
-            b.steps - from
-        }),
-        ("blocks in blocks, unnested", 3, |b, _, n| {
-            let mut list = two(b);
-            for _ in 0..n {
-                let block = b.block(list);
-                list = listed(b, block);
-            }
-            let from = b.steps;
-            assert_eq!(b.unnest_rule(list).len(), 2);
             b.steps - from
         }),
         ("negations", 2, |b, pool, n| {

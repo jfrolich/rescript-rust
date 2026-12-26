@@ -1413,7 +1413,9 @@ pub fn jm12_interpolated_template(
     result
 }
 
-fn integer_runtime_call(b: &mut Bir, modulo: bool, left: NodeId, right: NodeId) -> NodeId {
+/// `Primitive_int.div`, or `mod_` with `modulo`: the import, the member and the
+/// information of a call of it. One step per import, one interning.
+pub(crate) fn integer_runtime(b: &mut Bir, modulo: bool) -> (crate::bir::ImportId, crate::bir::StrId, crate::bir::JsId) {
     let name = "Primitive_int";
     let module = if let Some(i) = b
         .pools
@@ -1436,12 +1438,17 @@ fn integer_runtime_call(b: &mut Bir, modulo: bool, left: NodeId, right: NodeId) 
         });
         id
     };
-    let member = Some(b.intern_text(if modulo { "mod_" } else { "div" }));
-    let callee = p::node(b, View::JQualified { module, member }, 0);
+    let member = b.intern_text(if modulo { "mod_" } else { "div" });
     let info = b.js_info(crate::bir::JsPayload::Call(crate::js_ir::CallInfo {
         kind: crate::js_ir::CallKind::BuiltinRuntime,
         ..Default::default()
     }));
+    (module, member, info)
+}
+
+fn integer_runtime_call(b: &mut Bir, modulo: bool, left: NodeId, right: NodeId) -> NodeId {
+    let (module, member, info) = integer_runtime(b, modulo);
+    let callee = p::node(b, View::JQualified { module, member: Some(member) }, 0);
     p::node(
         b,
         View::JCall {
@@ -1510,7 +1517,8 @@ pub fn effect_value_location(b: &mut Bir, value: NodeId) {
 /// J-M14, O:339 push_effect_expression (js_output.ml:64): nothing for a
 /// strictly pure value, else one statement of the whole value. A sequence is
 /// split by the flatten pass, after the rules of `if` have read it as one
-/// statement. An assignment keeps the location of its unit pair.
+/// statement. The location of a pair of a store and `undefined` goes with the
+/// pair ([`effect_value_location`] is for a store compiled for its effect).
 #[cfg(test)]
 pub fn jm14_push_effect_expression(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
     jm14_effect_expression(b, value, &mut |statement| statements.push(statement));
@@ -1521,7 +1529,6 @@ pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(
     if super::facts::strictly_pure(b, value) {
         return discard_pure_effect(b, value);
     }
-    effect_value_location(b, value);
     jm14_s_exp(b, value, sink);
 }
 /// J-M14, O:368 push_s_exp: only numbers/undefined and trivial comma arms drop.

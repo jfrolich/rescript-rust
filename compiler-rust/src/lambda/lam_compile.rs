@@ -1051,7 +1051,7 @@ impl LambdaCompiler {
             let deps = self.finish_spliced_output(deps, &possible_required_modules);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, asked_modules, error, mut stats, decisions, twice, unsealed, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, asked_modules, error, mut stats, decisions, twice, unsealed, qualified, names, oxc } = candidate;
                     // The exports are the lowering's (bir/lower/export.rs).
                     let unsealed = unit_program(unsealed.program.arena, unsealed.program.block, exports.clone(), None);
                     let mut new = unit_program(j, block, exports, shadow_side_effect);
@@ -1075,6 +1075,21 @@ impl LambdaCompiler {
                     }
                     if new.side_effect.is_none() {
                         new.side_effect = required_module_side_effect_reason(self.module_path_resolver.as_ref(), &new.modules);
+                    }
+                    if let Some(oxc) = oxc {
+                        let unit = self.shadow_unit.as_deref().unwrap_or("_none_");
+                        let locations = self
+                            .source_map_enabled
+                            .then(|| std::sync::Arc::new(self.lam_locs.clone()));
+                        crate::bir::shadow_oxc::compare(
+                            unit,
+                            &oxc,
+                            &new,
+                            &resolver,
+                            self.jsx_preserve,
+                            locations,
+                        )
+                        .expect("RESCRIPT_BACKEND_OXC can be written");
                     }
                     // The decisions of the splice against those of the
                     // tail-call pass on the program that pass would
@@ -1218,6 +1233,19 @@ impl LambdaCompiler {
         self.diagnostic.get_or_insert((*loc, error));
     }
 
+    /// `with_source_loc appinfo.ap_loc` (lam_compile.ml:495): the position of
+    /// an application, for its call only. What is left of an inlined function
+    /// has none from it. Cost: O(1).
+    fn locate_call(&mut self, a: &LamArena, call: Expr, info: ApplyId) -> Expr {
+        if self.j.expr_loc(call).is_some() {
+            return call;
+        }
+        let loc = self.source_loc(&a.apply_payload(info).info.loc);
+        self.j.with_expr_loc(call, loc)
+    }
+
+    /// An application in an expression. Cost: its parts, and for a function of
+    /// another module that is inlined, one copy of its body.
     fn compile_apply_call(
         &mut self,
         a: &mut LamArena,
@@ -1225,21 +1253,7 @@ impl LambdaCompiler {
         args: LamList,
         info: ApplyId,
     ) -> Compiled {
-        let mut compiled = self.compile_apply_call_inner(a, func, args);
-        if self.j.expr_loc(compiled.expr).is_none() {
-            let loc = self.source_loc(&a.apply_payload(info).info.loc);
-            compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
-        }
-        compiled
-    }
-
-    fn compile_apply_call_inner(
-        &mut self,
-        a: &mut LamArena,
-        func: Lam,
-        args: LamList,
-    ) -> Compiled {
-        if let Some(compiled) = self.compile_external_field_apply(a, func, args) {
+        if let Some(compiled) = self.compile_external_field_apply(a, func, args, info) {
             return compiled;
         }
 
@@ -1252,14 +1266,15 @@ impl LambdaCompiler {
         let (func_expr, compiled_args) = values.split_first().expect("compiled callee");
         let func_expr = *func_expr;
 
+        let call = JE::call(
+            func_expr,
+            compiled_args,
+            call_info,
+            &mut self.j,
+        );
         Compiled {
             prelude,
-            expr: JE::call(
-                func_expr,
-                compiled_args,
-                call_info,
-                &mut self.j,
-            ),
+            expr: self.locate_call(a, call, info),
             finished: OutputFinished::False,
         }
     }
@@ -1351,6 +1366,7 @@ impl LambdaCompiler {
         a: &mut LamArena,
         func: Lam,
         args: LamList,
+        info: ApplyId,
     ) -> Option<Compiled> {
         let (module, field_name) = self.module_field_apply_target(a, func)?;
 
@@ -1396,7 +1412,7 @@ impl LambdaCompiler {
         let expr = JE::call(func, &compiled_args, call_info, &mut self.j);
         Some(Compiled {
             prelude,
-            expr,
+            expr: self.locate_call(a, expr, info),
             finished: OutputFinished::False,
         })
     }
@@ -1567,12 +1583,7 @@ impl LambdaCompiler {
                 finished: OutputFinished::False,
             },
             Node::Apply { func, args, info } => {
-                let mut compiled = self.compile_apply_call(a, func, args, info);
-                if self.j.expr_loc(compiled.expr).is_none() {
-                    let loc = self.source_loc(&a.apply_payload(info).info.loc);
-                    compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
-                }
-                compiled
+                self.compile_apply_call(a, func, args, info)
             }
             Node::Function { body, info } => {
                 let f = a.func_payload(info);
@@ -3001,12 +3012,7 @@ impl LambdaCompiler {
                 recursive.append(&self.j, body)
             }
             Node::Apply { func, args, info } => {
-                let mut compiled = self.compile_apply_call(a, func, args, info);
-                // lam_compile.ml:1606-1609: `with_source_loc ap_loc (E.call ...)`.
-                if self.j.expr_loc(compiled.expr).is_none() {
-                    let loc = self.source_loc(&a.apply_payload(info).info.loc);
-                    compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
-                }
+                let compiled = self.compile_apply_call(a, func, args, info);
                 return_compiled(&mut self.j, compiled)
             }
             Node::If { cond, then_, else_ } => {
@@ -4421,7 +4427,6 @@ impl LambdaCompiler {
 
         let mut block = cond_compiled.prelude;
         block.extend(self.compile_test_assignment_block(
-            result,
             cond_compiled.expr,
             then_block,
             else_block,
@@ -4429,25 +4434,16 @@ impl LambdaCompiler {
         block
     }
 
+    /// `S.if_ cond then_ ~else_` (js_stmt_make.ml:245) of two branches that
+    /// assign one variable: a constant condition is one of the branches as it
+    /// is, with the location its statement carries. Cost: that of `JS::if_`.
     pub(crate) fn compile_test_assignment_block(
         &mut self,
-        result: &Ident,
         cond: Expr,
         then_block: Block,
         else_block: Block,
     ) -> Block {
-        let (cond, then_block, else_block) =
-            normalize_if_assignment_merge_order(&self.j, cond, then_block, else_block);
-        match (
-            self.single_result_assignment(result, &then_block),
-            self.single_result_assignment(result, &else_block),
-        ) {
-            (Some(then_expr), Some(else_expr)) => {
-                let value = JE::cond(cond, then_expr, else_expr, &mut self.j);
-                vec![self.result_assignment(result, value)]
-            }
-            _ => vec![JS::if_(cond, &then_block, &else_block, &mut self.j)],
-        }
+        vec![JS::if_(cond, &then_block, &else_block, &mut self.j)]
     }
 
     /// `S.if_ ~declaration:(kind, id)` (js_stmt_make.ml:245-333) of two
@@ -6378,7 +6374,7 @@ fn collect_top_level_effect_group_refs(
     }
 }
 
-fn module_side_effect_reason(a: &LamArena, lam: Lam) -> Option<String> {
+pub(crate) fn module_side_effect_reason(a: &LamArena, lam: Lam) -> Option<String> {
     // OCaml `Lam_coercion.flatten` builds top-level groups in source order
     // before `Lam_compile_main.compile_lambda` asks `Lam_compile.no_side_effect`
     // for each group (compiler/core/lam_coercion.ml:179-199,

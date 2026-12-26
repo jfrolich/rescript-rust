@@ -14,6 +14,8 @@ use super::walk_oracle::{
     old_values_in, shrink, source,
 };
 use super::{Declined, Stop, steps};
+use crate::parse_arena::{ExprIdx, ParseArena, PatIdx};
+use crate::parser::ast::{StructureItem, StructureItemDesc};
 use std::sync::Arc;
 
 fn library_of(around: Around) -> Library {
@@ -362,6 +364,66 @@ fn a_shared_part_of_a_generic_value_is_its_own() {
             assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
             assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
         }
+    }
+}
+
+/// What a unit calls its labels, its members, its types and its modules is read
+/// from the segment it has now: compiled again with the same names in other
+/// places, on a worker that has read the unit before. Today's checker gives each
+/// answer.
+#[test]
+fn a_unit_compiled_again_has_its_own_names() {
+    let versions = [
+        "type p = int\ntype q = string\ntype r = {f: p, g: q}\ntype v = A(p) | B(q)\n\
+         let h = (~x: p, ~y: q) => {f: x, g: y}\nlet z = h(~x=1, ~y=\"\")",
+        "type q = int\ntype p = string\ntype r = {g: q, f: p}\ntype v = B(q) | A(p)\n\
+         let h = (~y: q, ~x: p) => {f: x, g: y}\nlet z = h(~x=\"\", ~y=1)",
+        "type r = {k: string, g: int, f: string}\ntype v = C | B(int) | A(string)\n\
+         let h = (~u: bool, ~y: int, ~x: string) => {let _ = u; {f: x, g: y, k: x}}\n\
+         let z = h(~u=true, ~x=\"\", ~y=1)",
+    ];
+    let uses = [
+        "let a = Dep.z.f\nlet b: int = a",
+        "let a = Dep.z.f\nlet b: string = a",
+        "let a: int = Dep.z.g",
+        "let a = Dep.h(~x=1, ~y=\"\")",
+        "let a = Dep.h(~y=1, ~x=\"\")",
+        "let a = Dep.h(~u=true, ~y=1, ~x=\"\")",
+        "let a = [Dep.A(1)]",
+        "let a = [Dep.B(1)]",
+        "let a = x => switch x { | Dep.A(y) => [y, \"\"] | Dep.B(_) => [] }",
+        "let a: Dep.p = 1",
+        "let a = z => z.Dep.k",
+    ];
+    let libraries: Vec<_> = versions
+        .iter()
+        .map(|text| Library::new(&[("Dep", text)]))
+        .collect();
+    let mut side = libraries[0].worker();
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        for library in &libraries {
+            side.units.list = library.segments.clone();
+            for text in uses {
+                for ways in WAYS {
+                    let new = new_values(&mut side, text, ways);
+                    assert_eq!(new, old_values_in(&library.registry, &[], text), "{text}");
+                    answers.push(matches!(new, Verdict::Accepted(_)));
+                }
+            }
+        }
+    }
+    // Each use is accepted for one version of the unit and refused for another.
+    let rounds = 2 * libraries.len() * WAYS.len();
+    for at in 0..uses.len() {
+        let of_use = (0..rounds / WAYS.len())
+            .map(|library| answers[(library * uses.len() + at) * WAYS.len()])
+            .collect::<Vec<_>>();
+        assert!(
+            of_use.contains(&true) && of_use.contains(&false),
+            "{}",
+            uses[at]
+        );
     }
 }
 
@@ -1053,6 +1115,61 @@ fn check(text: &str) -> Result<Vec<WarningKind>, Stop> {
         .map(|warning| warning.kind)
         .filter(|&kind| kind != WarningKind::Unused)
         .collect())
+}
+
+/// A node in two places has one row, so the unit is declined, whatever is written there: as a
+/// rewrite of the frontend leaves it that clones an expression, or a pattern, whose children
+/// both copies then have. Wrong bodies: `set_expr`, or `set_pat`, answers `false`; the row of
+/// a `_` for all arguments of a constructor is not taken back between them, or is before the
+/// first.
+#[test]
+fn a_node_in_two_places_declines() {
+    let answer = |arena: &ParseArena, structure: &[StructureItem]| {
+        let mut worker = Worker::new();
+        let checked = worker.check_unit(&unit_of(arena, structure), &mut Published::default());
+        checked.map(|_| ())
+    };
+    let bindings = |arena: &ParseArena, structure: &[StructureItem]| -> Vec<(PatIdx, ExprIdx)> {
+        let items = structure.iter().map(|item| match &item.pstr_desc {
+            StructureItemDesc::Pstr_value((_, list)) => {
+                let binding = &arena.vb_list(*list)[0];
+                (binding.pvb_pat, binding.pvb_expr)
+            }
+            _ => unreachable!("a `let`"),
+        });
+        items.collect()
+    };
+    let shared = Err(Stop::Declined(Declined::SharedNode));
+    // The expression of the second `let` becomes a clone of the first one's.
+    for (text, expected) in [
+        ("let a = x => x\nlet b = y => y", shared),
+        ("let a = (1, \"\")\nlet b = 2", shared),
+        ("let a = {let x = 1\nx}\nlet b = 2", shared),
+        // Nothing stands below the root.
+        ("let a = 1\nlet b = 2", Ok(())),
+    ] {
+        let (mut arena, structure) = parsed(text);
+        assert_eq!(answer(&arena, &structure), Ok(()), "{text}");
+        let [(_, first), (_, second)] = bindings(&arena, &structure)[..] else {
+            unreachable!("two items");
+        };
+        *arena.get_expr_mut(second) = arena.get_expr(first).clone();
+        assert_eq!(answer(&arena, &structure), expected, "{text}");
+    }
+    // The pattern does. One `_` is typed for each of the three arguments, in one place.
+    let constructor = "type t = A(int, string, int)\n";
+    for text in [
+        "let (a, _) = (1, 2)\nlet (b, _) = (3, 4)",
+        "let A(_) = A(1, \"\", 2)\nlet A(_) = A(3, \"\", 4)",
+    ] {
+        let (mut arena, structure) = parsed(&format!("{constructor}{text}"));
+        assert_eq!(answer(&arena, &structure), Ok(()), "{text}");
+        let [(first, _), (second, _)] = bindings(&arena, &structure[1..])[..] else {
+            unreachable!("two values");
+        };
+        *arena.get_pat_mut(second) = arena.get_pat(first).clone();
+        assert_eq!(answer(&arena, &structure), shared, "{text}");
+    }
 }
 
 /// `type_expression` (compiler/ml/typecore.ml:5184-5209): OCaml's verdicts with
@@ -1836,6 +1953,26 @@ fn recursive_bindings_have_their_verdict() {
         ("let rec f = z => {let _ = a; (z: int)} and a = (f(1), 2)", false),
         ("let rec f = z => {let _ = a; (z: int)} and a = {contents: f}", true),
         ("let rec f = z => {let _ = a; (z: int)} and a = {let b = own(f); let _ = b.contents = f; b}", false),
+        // A sequence is what its last part is; its statement is not kept.
+        ("let rec x = {(); {next: Some(x)}}", true),
+        ("let rec x = {(); (); More(1, x)}", true),
+        ("let rec x = {(); z => x(z)}", true),
+        ("let rec x = {(); {call: () => x.call()}}", true),
+        ("let rec f = z => {(); f(z)}", true),
+        ("let rec x = {(); x}", false),
+        ("let rec x = {(); Dep.id({next: Some(x)})}", false),
+        ("let rec x = {(); switch true { | true => {next: Some(x)} | false => {next: None} }}", false),
+        ("let rec x = {let y = {(); z => x(z)}; y}", true),
+        ("let rec x = {let y = {(); x}; y}", false),
+        ("let rec x = {if true {()}; {next: Some(x)}}", true),
+        ("let rec x = {{let _ = x; ()}; {next: None}}", true),
+        ("let rec x = {x; ()}", true),
+        ("let rec x = {y; End} and y = ()", true),
+        ("let rec x = {x; Dep.id()}", false),
+        ("let rec x = {x; x}", false),
+        ("let rec x = {{let _ = x.call(); ()}; {call: () => 1}}", false),
+        ("let rec x = {(() => {let _ = x; ()})(); End}", false),
+        ("let rec x = {switch x { | End => () | _ => () }; End}", false),
         // The names of an inner group carry what they are bound to.
         ("let rec x = {let rec p = {next: Some(q)} and q = {next: Some(x)}; {next: p.next}}", false),
         ("let rec x = {let _ = own(1).contents = {let _ = x; 1}; End}", false),

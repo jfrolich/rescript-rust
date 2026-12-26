@@ -397,6 +397,9 @@ pub struct BuildCommandState {
     // the modules its generated code may require). Interned: every module
     // keeps its set for the whole build.
     pub loaded_units: Mutex<AHashMap<String, AHashSet<rescript_compiler::name::Name>>>,
+    /// The other files the kept warnings and the source maps of a module give places
+    /// in, for the modules with any: a change to one makes them out of date.
+    pub pointed_files: Mutex<AHashMap<String, Vec<PathBuf>>>,
     // What the last compile of a module read of other units (see
     // `rescript_compiler::cmi::item_deps`), resolved when the build is
     // recorded.
@@ -568,6 +571,7 @@ impl BuildCommandState {
             in_memory_deps: Mutex::new(AHashMap::new()),
             gentype_needed: None,
             loaded_units: Mutex::new(AHashMap::new()),
+            pointed_files: Mutex::new(AHashMap::new()),
             unit_reads: Mutex::new(AHashMap::new()),
             verified_imports: Mutex::new(AHashMap::new()),
             compiled_modules: AHashSet::new(),
@@ -730,6 +734,22 @@ impl BuildCommandState {
     pub fn forget_item_digests(&self, module_name: &str) {
         self.published_item_digests.lock().unwrap().remove(module_name);
         self.prepared_interfaces.lock().unwrap().remove(module_name);
+    }
+
+    /// Add `files` to [`Self::pointed_files`] of `module_name`, each once.
+    /// Cost: O(files known of the module) a file; no lock without one.
+    pub fn add_pointed_files(&self, module_name: &str, files: impl Iterator<Item = PathBuf>) {
+        let mut files = files.peekable();
+        if files.peek().is_none() {
+            return;
+        }
+        let mut pointed_files = self.pointed_files.lock().unwrap();
+        let known = pointed_files.entry(module_name.to_string()).or_default();
+        for file in files {
+            if !known.contains(&file) {
+                known.push(file);
+            }
+        }
     }
 
     /// Take a snapshot of the module registry for use during a compilation wave.

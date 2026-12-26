@@ -1,0 +1,10 @@
+
+  [1;33mWarning number 34[0m
+  [36m/.../fixtures/let_polymorphic_variable_pattern_accepted.res[0m:[2m2:1-30[0m
+
+  1 [2m│[0m let one: 'a. int = 1
+  [1;33m2[0m [2m│[0m [1;33mlet two: type a. int = one + 1[0m
+  3 [2m│[0m let (three): 'a. int = two + 1
+  4 [2m│[0m let _: 'a. int = three
+
+  unused type a.

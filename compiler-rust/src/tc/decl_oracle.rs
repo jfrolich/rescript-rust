@@ -12,8 +12,8 @@
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
 use super::decl::{
-    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MemberRow,
-    PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
+    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED,
+    MemberRow, PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::expand::IMMEDIATE_TYPE;
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
@@ -34,6 +34,7 @@ use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::StructureItem;
 use crate::parser::{Parser, module};
+use crate::types::variant_runtime::ValueShape;
 use crate::types::context::TypeContext;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -2488,8 +2489,12 @@ impl NewSide {
         assert_eq!(info.reserved & IMMEDIATE_TYPE != 0, immediate);
         let _ = writeln!(
             out,
-            "  params [{}] arity={arity} {private} immediate={immediate} Boxed",
-            params.join(", ")
+            "  params [{}] arity={arity} {private} immediate={immediate} {}",
+            params.join(", "),
+            match self.decls.representation(type_index) {
+                Some(row) if row.unboxed => "Unboxed",
+                _ => "Boxed",
+            }
         );
         let variances = self.c.types.variances[type_index as usize] as usize;
         let variances = &self.c.types.occurs[variances..variances + arity];
@@ -2501,6 +2506,14 @@ impl NewSide {
                 .map(|&bits| crate::types::Variance::from_bits(bits))
                 .collect::<Vec<_>>()
         );
+        match self.decls.shape(type_index) {
+            ValueShape::Unstated => {}
+            ValueShape::NeverUndefined => out.push_str("  shape never-undefined\n"),
+            ValueShape::RecognizedAs(shape) => {
+                let text = crate::types::canonical_sig::block_type_text(&shape.block_type);
+                let _ = writeln!(out, "  shape {text}");
+            }
+        }
         if row.manifest.0 != NONE {
             let _ = writeln!(out, "  manifest {}", printed.next().unwrap());
         }
@@ -2510,12 +2523,18 @@ impl NewSide {
         match row.kind {
             ABSTRACT => out.push_str("  abstract\n"),
             RECORD => {
-                out.push_str(if row.flags & RECORD_ARRAY != 0 {
+                out.push_str(if self.decls.representation(type_index).is_some() {
+                    "  record RecordUnboxed(false)\n"
+                } else if row.flags & RECORD_ARRAY != 0 {
                     "  record RecordArray\n"
                 } else {
                     "  record RecordRegular\n"
                 });
-                for member in members {
+                for (at, member) in members.into_iter().enumerate() {
+                    let runtime = (member.flags & MEMBER_RENAMED != 0).then(|| {
+                        let name = self.decls.runtime_name(row.members + at as u32);
+                        self.scopes.names.text(name)
+                    });
                     let mutability = if member.flags & MEMBER_MUTABLE != 0 {
                         "Mutable"
                     } else {
@@ -2524,7 +2543,7 @@ impl NewSide {
                     let optional = member.flags & MEMBER_OPTIONAL != 0;
                     let _ = writeln!(
                         out,
-                        "    label {} runtime=None {mutability} optional={optional}: {}",
+                        "    label {} runtime={runtime:?} {mutability} optional={optional}: {}",
                         self.scopes.names.text(member.name),
                         printed.next().unwrap()
                     );
@@ -2540,13 +2559,19 @@ impl NewSide {
                         )
                     })
                     .collect();
-                let _ = writeln!(out, "  variant {}", plain_layout(&named));
-                for (member, (name, _)) in members.iter().zip(named) {
+                let represented = self.decls.representation(type_index);
+                let layout = match represented.and_then(|row| row.layout.as_ref()) {
+                    Some(layout) => crate::types::canonical_sig::layout_text(layout),
+                    None => plain_layout(&named),
+                };
+                let _ = writeln!(out, "  variant {layout}");
+                for (at, (member, (name, _))) in members.iter().zip(named).enumerate() {
+                    let tag = represented.and_then(|row| row.tags[at].as_ref());
                     let result = match member.stated() {
                         Some(_) => format!(": {}", printed.next().unwrap()),
                         None => String::new(),
                     };
-                    let _ = writeln!(out, "    constructor {name} tag=None{result}");
+                    let _ = writeln!(out, "    constructor {name} tag={tag:?}{result}");
                     let args: Vec<String> = printed.by_ref().take(member.types().len()).collect();
                     if !args.is_empty() {
                         let _ = writeln!(out, "      args ({})", args.join(", "));
@@ -2657,11 +2682,12 @@ impl NewSide {
         let row = row.expect("a type of another unit");
         let unit = &self.scopes.units[row.unit as usize];
         let mut out = String::new();
-        if row.spelling == NONE {
+        if row.instance == NONE {
             out.push_str(self.scopes.names.text(unit.name));
             write_declared(&mut out, &unit.segment, ExportKind::Type, row.declaration);
         } else {
-            self.write_spelling(&mut out, row.spelling);
+            let instance = self.st.foreign.instances.instances[row.instance as usize];
+            self.write_module(&mut out, instance.module);
             write_item(&mut out, &unit.segment, ExportKind::Type, row.declaration);
         }
         out
@@ -2694,9 +2720,9 @@ impl NewSide {
             .expect("a module");
     }
 
-    /// The path of a spelled module, from the unit it starts at.
-    fn write_spelling(&self, out: &mut String, spelling: u32) {
-        let row = self.st.foreign.spellings[spelling as usize];
+    /// The path of a row of `Instances::modules`, from the unit it starts at.
+    fn write_module(&self, out: &mut String, module: u32) {
+        let row = self.st.foreign.instances.modules[module as usize];
         if row.unit == NONE {
             let key = Key(self.scopes.binders.key[row.item as usize]);
             out.push_str(self.scopes.names.text(key.name()));
@@ -2707,7 +2733,7 @@ impl NewSide {
             out.push_str(self.scopes.names.text(unit.name));
             write_declared(out, &unit.segment, ExportKind::Module, row.item);
         } else {
-            self.write_spelling(out, row.parent);
+            self.write_module(out, row.parent);
             write_item(out, &unit.segment, ExportKind::Module, row.item);
         }
     }

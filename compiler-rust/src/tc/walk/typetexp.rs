@@ -38,15 +38,17 @@ pub struct CoreTypeRow {
     /// one `_` that stands for every argument of a constructor
     /// (compiler/ml/typetexp.ml:360-365) it is the last of them.
     pub ty: Ty,
-    /// For a constructor: the `Resolved` of its path (`Ttyp_constr`'s
-    /// path). [`NONE`] for every other node.
-    pub resolved: u32,
+    /// For a constructor: the type its path names, as [`Annot::find_type`]
+    /// found it, whose path is that of `Ttyp_constr`. `ty` cannot say it: a
+    /// unification may have made it a link to a node of another type.
+    /// [`NONE`] for every other node.
+    pub type_index: u32,
 }
 
 /// The row of a node that was not translated.
 pub const NO_ROW: CoreTypeRow = CoreTypeRow {
     ty: Ty(NONE),
-    resolved: NONE,
+    type_index: NONE,
 };
 
 /// `policy` of `transl_type` (compiler/ml/typetexp.ml:279).
@@ -350,7 +352,8 @@ pub struct AnnotState {
     /// The variables of the annotations of the patterns being typed, whose
     /// second half waits ([`Annot::force`]). (R5b-1)
     delayed: Vec<UsedVar>,
-    /// Those of the coercions whose source is being typed ([`Annot::set_aside`]).
+    /// Those of the coercions whose source is being typed ([`Annot::set_aside`]) and of
+    /// the annotations whose pattern is ([`Annot::hold`]).
     set_aside: Vec<UsedVar>,
 }
 
@@ -561,7 +564,7 @@ impl Annot<'_> {
     /// Cost: 3 steps for one component, one in each of the three calls, plus
     /// the open layers. For n components n steps for the walk, n - 1 for the
     /// uses of the modules, one search each in a table of m members (log m),
-    /// 1 step an alias, and `ForeignTypes::module_spelling`. For a type of another unit `ForeignTypes::enter`: 1
+    /// 1 step an alias, and `ForeignTypes::module_instance`. For a type of another unit `ForeignTypes::enter`: 1
     /// step when this unit has it. (R5a-1, R5a-2b)
     pub fn find_type(&mut self, lid: &Longident, loc: u32) -> Result<(u32, u32), Stop> {
         let last = Key::new(self.component(lid)?, Namespace::Type);
@@ -603,9 +606,9 @@ impl Annot<'_> {
                     let AnnotState {
                         foreign, modules, ..
                     } = &mut *self.st;
-                    let spelling =
-                        foreign.module_spelling(self.scopes, self.units, modules, found.layer);
-                    if spelling != NONE {
+                    let instance =
+                        foreign.module_instance(self.scopes, self.units, modules, found.layer);
+                    if instance != NONE {
                         return Err(Stop::Declined(Declined::AliasedLocalType));
                     }
                 }
@@ -618,11 +621,11 @@ impl Annot<'_> {
                     modules,
                     ..
                 } = &mut *self.st;
-                let spelling =
-                    foreign.module_spelling(self.scopes, self.units, modules, found.layer);
+                let instance =
+                    foreign.module_instance(self.scopes, self.units, modules, found.layer);
                 let named = Named {
                     target: self.scopes.imported_type(row),
-                    spelling,
+                    instance,
                 };
                 let type_index = foreign
                     .enter(self.c, declared, self.scopes, self.units, named)
@@ -968,6 +971,26 @@ impl Annot<'_> {
         start
     }
 
+    /// How many variables wait. O(1).
+    pub fn waiting(&self) -> usize {
+        self.st.delayed.len()
+    }
+
+    /// Those of a pattern's annotation, which wait from `from` on, are set aside while
+    /// the pattern in it is typed. The answer is for [`Annot::release`]. O(variables of
+    /// the annotation).
+    pub fn hold(&mut self, from: usize) -> u32 {
+        let start = self.st.set_aside.len() as u32;
+        self.st.set_aside.extend(self.st.delayed.drain(from..));
+        start
+    }
+
+    /// They wait again, now the last ones, so the first that [`Annot::force`] takes
+    /// (compiler/ml/typecore.ml:1874). O(variables of the annotation).
+    pub fn release(&mut self, start: u32) {
+        self.st.delayed.extend(self.st.set_aside.drain(start as usize..));
+    }
+
     /// [`Annot::force`] of the variables set aside from `start` on, which stay:
     /// both ways of a coercion ask for it (compiler/ml/typecore.ml:3598, 3609).
     pub fn force_aside(&mut self, start: u32) -> Result<(), Stop> {
@@ -1104,7 +1127,7 @@ impl Annot<'_> {
             }
             _ => unreachable!("{NOT_A_FRAME}"),
         };
-        self.set_row(node, CoreTypeRow { ty, resolved: NONE });
+        self.set_row(node, CoreTypeRow { ty, type_index: NONE });
         Ok(ty)
     }
 
@@ -1180,7 +1203,7 @@ fn validate_name(text: &str, name: Name) -> u32 {
 /// grouped (one read of the arena's table of grouped arrows,
 /// `ParseArena::nary_arrow_args_slice`), or the one parameter. O(1)
 /// plus that read; no step.
-pub(super) fn arrow_params<'p>(arena: &'p ParseArena, first: &'p TypeArg) -> &'p [TypeArg] {
+pub(in crate::tc) fn arrow_params<'p>(arena: &'p ParseArena, first: &'p TypeArg) -> &'p [TypeArg] {
     arena
         .nary_arrow_args_slice(first)
         .unwrap_or(std::slice::from_ref(first))
@@ -1347,7 +1370,7 @@ impl Annot<'_> {
             // typetexp.ml:358-371: the type found first, then the count.
             CoreTypeDesc::Ptyp_constr((lid, list)) => {
                 let path = arena.get_longident(lid.txt);
-                let (resolved, type_index) = self.find_type(path, lid.loc.0)?;
+                let (_, type_index) = self.find_type(path, lid.loc.0)?;
                 let info = self.c.types.info(type_index);
                 let arity = u32::from(info.arity);
                 let args = arena.type_list(*list);
@@ -1357,7 +1380,7 @@ impl Annot<'_> {
                 if !repeated && args.len() != arity as usize {
                     return Err(self.st.fail(ErrorKind::TypeArityMismatch, core.ptyp_loc.0));
                 }
-                self.set_row(node, CoreTypeRow { ty: Ty(NONE), resolved });
+                self.set_row(node, CoreTypeRow { ty: Ty(NONE), type_index });
                 self.push_frame(node, type_index);
                 return Ok(());
             }
@@ -1443,7 +1466,7 @@ impl Annot<'_> {
             CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
             CoreTypeDesc::Ptyp_extension(_) => return Err(Stop::Declined(Declined::ExtensionType)),
         };
-        self.set_row(node, CoreTypeRow { ty: leaf, resolved: NONE });
+        self.set_row(node, CoreTypeRow { ty: leaf, type_index: NONE });
         self.st.values.push(leaf);
         Ok(())
     }

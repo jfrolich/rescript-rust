@@ -11,9 +11,10 @@
 //! path, is asked here only; an expansion never does.
 
 use super::decl::{
-    ABSTRACT, DeclRow, EXN, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, PREDEFINED, PRIVATE,
-    RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
+    ABSTRACT, DeclRow, EXN, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, PREDEFINED,
+    PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
+use super::decl_runtime::Represented;
 use super::expand::MEMO_PRIVATE;
 use super::foreign::ForeignTypes;
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
@@ -29,6 +30,7 @@ use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::{
     Attribute, ExtensionConstructor, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription,
 };
+use crate::types::variant_runtime::ValueShape;
 
 /// `Pdot`'s position when nobody says one (`nopos`, compiler/ml/path.ml). No
 /// path in a type needs one: two paths are the same without it (`Path.same`),
@@ -132,7 +134,7 @@ pub struct Publisher {
     queue: Vec<Ty>,
     /// By type index: its path row, or `NONE`.
     paths: Vec<u32>,
-    /// By spelling (`ForeignTypes::spellings`): its path row, or `NONE`.
+    /// By spelling (`Instances::modules`): its path row, or `NONE`.
     spelled: Vec<u32>,
     /// By unit of the worker (`Scopes::units`). A row is never stale: `add_unit`
     /// only appends, no slot gets another segment, and a new build has a new worker
@@ -154,10 +156,10 @@ pub struct Publisher {
 
 impl Publisher {
     /// Ready for a unit of `nodes` nodes, `types` type indices and
-    /// `spellings` spellings. One fill of each table.
-    fn start(&mut self, nodes: usize, types: usize, spellings: usize) {
+    /// `modules` modules named through an alias. One fill of each table.
+    fn start(&mut self, nodes: usize, types: usize, modules: usize) {
         self.queue.clear();
-        for (table, len) in [(&mut self.paths, types), (&mut self.spelled, spellings)] {
+        for (table, len) in [(&mut self.paths, types), (&mut self.spelled, modules)] {
             table.clear();
             table.resize(len, NONE);
         }
@@ -506,7 +508,7 @@ impl Publisher {
         let row = rows[at];
         debug_assert_eq!(row.type_index, type_index);
         let slot = &worker.scopes.units[row.unit as usize];
-        let parent = if row.spelling == NONE {
+        let parent = if row.instance == NONE {
             let places = self.places(row.unit, slot);
             let signature = places.types[row.declaration as usize];
             match places.owners[signature as usize] {
@@ -514,7 +516,11 @@ impl Publisher {
                 module => self.module_path(worker, out, row.unit, module),
             }
         } else {
-            self.spelling_path(worker, out, row.spelling)
+            self.spelling_path(
+                worker,
+                out,
+                worker.foreign.instances.instances[row.instance as usize].module,
+            )
         };
         let segment = &*slot.segment;
         // The text of a type is its item's, which its declaration's path ends in.
@@ -596,23 +602,23 @@ impl Publisher {
     }
 
     /// The path row of a module as it is spelled through an alias
-    /// (`ForeignTypes::spellings`). 1 step a spelling that has none yet.
-    fn spelling_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, spelling: u32) -> u32 {
+    /// (`Instances::modules`). 1 step a spelling that has none yet.
+    fn spelling_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, name: u32) -> u32 {
         let mut chain = std::mem::take(&mut self.spelling_chain);
         chain.clear();
-        let mut at = spelling;
+        let mut at = name;
         while at != NONE && self.spelled[at as usize] == NONE {
             #[cfg(test)]
             super::steps::tick();
             chain.push(at);
-            at = worker.foreign.spellings[at as usize].parent;
+            at = worker.foreign.instances.modules[at as usize].parent;
         }
         let mut path = match at {
             NONE => NONE,
             known => self.spelled[known as usize],
         };
-        while let Some(spelling) = chain.pop() {
-            let row = worker.foreign.spellings[spelling as usize];
+        while let Some(at) = chain.pop() {
+            let row = worker.foreign.instances.modules[at as usize];
             // `WalkState::unpublished`: a unit with an alias of its own is not published.
             assert!(row.unit != NONE, "an alias declared in this unit");
             path = if path == NONE {
@@ -621,7 +627,7 @@ impl Publisher {
                 let slot = &worker.scopes.units[row.unit as usize];
                 module_row(out, &slot.segment, row.item, path)
             };
-            self.spelled[spelling as usize] = path;
+            self.spelled[at as usize] = path;
         }
         self.spelling_chain = chain;
         path
@@ -648,22 +654,24 @@ impl Publisher {
         let slot = &scopes.units[row.unit as usize];
         let declaration = &slot.segment.type_declarations[row.declaration as usize];
         names.push(declared_name(&slot.segment, declaration.path));
-        let (unit, mut module) = if row.spelling == NONE {
+        let (unit, mut module) = if row.instance == NONE {
             let places = self.places(row.unit, slot);
             let signature = places.types[row.declaration as usize];
             (row.unit, places.owners[signature as usize])
         } else {
-            let mut spelling = foreign.spellings[row.spelling as usize];
+            let instances = &foreign.instances;
+            let module = instances.instances[row.instance as usize].module;
+            let mut name = instances.modules[module as usize];
             // The caller asks `WalkState::unpublished` first.
-            while spelling.parent != NONE {
+            while name.parent != NONE {
                 #[cfg(test)]
                 super::steps::tick();
-                assert!(spelling.unit != NONE, "an alias declared in this unit");
-                names.push(module_name(spelling.unit, spelling.item));
-                spelling = foreign.spellings[spelling.parent as usize];
+                assert!(name.unit != NONE, "an alias declared in this unit");
+                names.push(module_name(name.unit, name.item));
+                name = instances.modules[name.parent as usize];
             }
-            assert!(spelling.unit != NONE, "an alias declared in this unit");
-            (spelling.unit, spelling.item)
+            assert!(name.unit != NONE, "an alias declared in this unit");
+            (name.unit, name.item)
         };
         let slot = &scopes.units[unit as usize];
         let places = self.places(unit, slot);
@@ -849,7 +857,7 @@ pub(super) fn publish_unit(
     publisher.start(
         c.g.nodes.len(),
         c.types.rows.len(),
-        st.foreign.spellings.len(),
+        st.foreign.instances.modules.len(),
     );
     let mut source = Source {
         c,
@@ -1054,12 +1062,20 @@ pub(super) fn publish_unit(
                     len: u32::from(decl.arity),
                 },
                 manifest,
+                shape: decls.shape(type_index),
+                represented: decls.representation(type_index),
             };
             let members = match decl.member_len {
                 0 => &[],
                 len => &decls.members[decl.members as usize..][..len as usize],
             };
-            let row = declaration.write(&mut out, &variances, members.len() as u32, |out, at| {
+            let runtime_name = |at: usize| {
+                let member = decl.members + at as u32;
+                let renamed = members[at].flags & MEMBER_RENAMED != 0;
+                renamed.then(|| source.scopes.names.text(decls.runtime_name(member)))
+            };
+            let len = members.len() as u32;
+            let row = declaration.write(&mut out, &variances, len, runtime_name, |out, at| {
                 let member = members[at];
                 let first = out.w.root_count();
                 for &ty in &decls.types[member.types()] {
@@ -1228,18 +1244,22 @@ struct Declaration<'a> {
     path: u32,
     parameters: Range,
     manifest: u32,
+    shape: &'a ValueShape,
+    /// What a record or a variant says of its values.
+    represented: Option<&'a Represented>,
 }
 
 impl Declaration<'_> {
     /// Its rows and the exports of its members; `member` gives a member's
-    /// name, the roots of its types and of the result it states, and its flags. 1
-    /// step a member, plus the
+    /// name, the roots of its types and of the result it states, and its flags,
+    /// `runtime_name` the name `@as` gives a label. 1 step a member, plus the
     /// attributes. The row of `type_declarations`.
     fn write<'n>(
         &self,
         out: &mut Out<'_>,
         variances: &[u8],
         member_len: u32,
+        runtime_name: impl Fn(usize) -> Option<&'n str>,
         mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, Range, u32, u32),
     ) -> u32 {
         let Declaration { decl, tree, .. } = *self;
@@ -1260,7 +1280,7 @@ impl Declaration<'_> {
                     let optional = flags & MEMBER_OPTIONAL != 0;
                     let row = LabelRow {
                         ident: out.binder(name, self.first_member + at as u32, NONE),
-                        runtime_name: NONE,
+                        runtime_name: out.w.opt_string(runtime_name(at)),
                         ty: roots.start,
                         attributes: out.attributes(&label.pld_attributes),
                         loc: out.loc(label.pld_loc.0),
@@ -1271,7 +1291,9 @@ impl Declaration<'_> {
                     let flags = u32::from(mutable) | u32::from(optional) << 1;
                     self.member(out, name, args, at, flags, ExportKind::Label);
                 }
-                let representation = if decl.flags & RECORD_ARRAY != 0 {
+                let representation = if self.represented.is_some() {
+                    RecordRepresentationRow::Unboxed(false)
+                } else if decl.flags & RECORD_ARRAY != 0 {
                     RecordRepresentationRow::Array
                 } else {
                     RecordRepresentationRow::Regular
@@ -1283,6 +1305,19 @@ impl Declaration<'_> {
             }
             (TypeKind::Ptype_variant(constructors), VARIANT) => {
                 debug_assert_eq!(constructors.len(), member_len as usize);
+                let tags = self.represented.map(|row| &row.tags);
+                // The `@tag` of the declaration goes to each constructor
+                // (compiler/ml/typedecl.ml:515-520).
+                let of_all: Vec<Attribute> = match self.represented {
+                    Some(_) => {
+                        let all = tree.ptype_attributes.iter();
+                        let is_tag =
+                            |(name, _): &&Attribute| out.arena.get_string(name.txt) == "tag";
+                        all.filter(is_tag).cloned().collect()
+                    }
+                    None => Vec::new(),
+                };
+                let stated = self.represented.and_then(|row| row.layout.as_ref());
                 // `Variant_runtime.plain_layout` (compiler/ml/variant_runtime.ml)
                 // follows from the names and from which have no argument.
                 let first = out.w.rows.runtime_constructors.len() as u32;
@@ -1290,41 +1325,56 @@ impl Declaration<'_> {
                     #[cfg(test)]
                     super::steps::tick();
                     let (name, roots, result, _) = member(out, at);
-                    let text = out.w.string(name);
-                    let literal = push(&mut out.w.rows.literals, LiteralRow::String(text));
-                    out.w.rows.runtime_constructors.push(if roots.len == 0 {
-                        RuntimeConstructorRow::Constant {
-                            name: text,
-                            literal,
-                        }
-                    } else {
-                        RuntimeConstructorRow::Tagged {
-                            name: text,
-                            literal,
-                            tag_name: NONE,
-                        }
-                    });
+                    if stated.is_none() {
+                        let text = out.w.string(name);
+                        let literal = push(&mut out.w.rows.literals, LiteralRow::String(text));
+                        out.w.rows.runtime_constructors.push(if roots.len == 0 {
+                            RuntimeConstructorRow::Constant {
+                                name: text,
+                                literal,
+                            }
+                        } else {
+                            RuntimeConstructorRow::Tagged {
+                                name: text,
+                                literal,
+                                tag_name: NONE,
+                            }
+                        });
+                    }
                     let arguments = ConstructorArgumentsRow::Tuple(roots);
                     let row = ConstructorRow {
                         ident: out.binder(name, self.first_member + at as u32, NONE),
-                        runtime_tag: NONE,
+                        runtime_tag: match tags.and_then(|tags| tags[at].as_ref()) {
+                            Some(tag) => out.w.literal(tag),
+                            None => NONE,
+                        },
                         arguments: push(&mut out.w.rows.constructor_arguments, arguments),
                         result,
-                        attributes: out.attributes(&constructor.pcd_attributes),
+                        attributes: match of_all.is_empty() {
+                            true => out.attributes(&constructor.pcd_attributes),
+                            false => {
+                                let own = constructor.pcd_attributes.iter().cloned();
+                                let all: Vec<_> = of_all.iter().cloned().chain(own).collect();
+                                out.attributes(&all)
+                            }
+                        },
                         loc: out.loc(constructor.pcd_loc.0),
                     };
                     let args = push(&mut out.w.rows.constructors, row);
                     self.member(out, name, args, at, 0, ExportKind::Constructor);
                 }
-                let layout = LayoutRow {
-                    constructors: tail(out.w.rows.runtime_constructors.len(), first),
-                    tag_name: NONE,
-                    unboxed: false,
+                let layout = match stated {
+                    Some(layout) => out.w.layout(layout),
+                    None => {
+                        let layout = LayoutRow {
+                            constructors: tail(out.w.rows.runtime_constructors.len(), first),
+                            tag_name: NONE,
+                            unboxed: false,
+                        };
+                        push(&mut out.w.rows.layouts, layout)
+                    }
                 };
-                (
-                    DeclarationKind::Variant,
-                    push(&mut out.w.rows.layouts, layout),
-                )
+                (DeclarationKind::Variant, layout)
             }
             (_, kind) => unreachable!("a declaration of kind {kind} is not its syntax's"),
         };
@@ -1332,6 +1382,10 @@ impl Declaration<'_> {
             kind,
             flags: if decl.flags & IMMEDIATE != 0 {
                 DECL_IMMEDIATE
+            } else {
+                0
+            } | if self.represented.is_some_and(|row| row.unboxed) {
+                DECL_UNBOXED
             } else {
                 0
             } | if decl.flags & PRIVATE != 0 {
@@ -1357,7 +1411,7 @@ impl Declaration<'_> {
             attributes,
             inlined_records: Range::default(),
             representation,
-            shape: push(&mut out.w.rows.shapes, ShapeRow::Unstated),
+            shape: out.w.shape(self.shape),
             newtype_level: NONE,
             scope_level: NONE,
         };

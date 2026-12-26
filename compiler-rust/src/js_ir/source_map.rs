@@ -289,16 +289,38 @@ fn relative_path(from_dir: &Path, to_file: &Path) -> String {
     }
 }
 
-fn utf16_units_in_utf8_slice(source: &str, start: usize, stop: usize) -> usize {
-    let start = start.min(source.len());
-    let stop = stop.min(source.len());
-    source.get(start..stop).map_or(0, |slice| {
-        slice
-            .rsplit_once('\n')
-            .map_or(slice, |(_, line)| line)
-            .encode_utf16()
-            .count()
-    })
+/// `utf16_units_in_utf8_slice` (js_source_map.ml:151): the UTF-16 units of
+/// `source[start..stop]` after its last newline. The scanner counts positions
+/// in characters, so after a character outside ASCII both ends can fall inside
+/// one: each byte left over then counts one, as in OCaml.
+/// Cost: O(stop - start), no allocation.
+pub(crate) fn utf16_units_in_utf8_slice(source: &str, start: usize, stop: usize) -> usize {
+    let bytes = source.as_bytes();
+    let stop = stop.min(bytes.len());
+    let mut at = start;
+    let mut count = 0;
+    while at < stop {
+        // Units and bytes of the character, or of a byte inside one.
+        let (units, width) = match bytes[at] {
+            b'\n' => {
+                at += 1;
+                count = 0;
+                continue;
+            }
+            0xC0..=0xDF => (1, 2),
+            0xE0..=0xEF => (1, 3),
+            0xF0..=0xFF => (2, 4),
+            _ => (1, 1),
+        };
+        if at + width > stop {
+            at += 1;
+            count += 1;
+        } else {
+            at += width;
+            count += units;
+        }
+    }
+    count
 }
 
 const BASE64_VLQ: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -409,6 +431,24 @@ fn base64_encode(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_position_inside_a_character_counts_the_bytes_left_over() {
+        let units = |text: &str, stop| utf16_units_in_utf8_slice(text, 0, stop);
+        // `/* 日本語 */ log(1)`: ten characters before `log`.
+        let text = "/* 日本語 */ log(1)";
+        assert_eq!(units(text, 10), 6);
+        assert_eq!(units(text, 12), 6);
+        assert_eq!(units(text, 11), 7);
+        assert_eq!(units(text, 100), 16);
+        // Two units for a character beyond the first plane, three bytes of it.
+        assert_eq!(units("😀x", 5), 3);
+        assert_eq!(units("😀x", 3), 3);
+        // The start inside a character, and a line further on.
+        assert_eq!(utf16_units_in_utf8_slice("語x", 1, 4), 3);
+        assert_eq!(utf16_units_in_utf8_slice("語x\n日y", 1, 9), 2);
+        assert_eq!(utf16_units_in_utf8_slice("ab", 3, 2), 0);
+    }
 
     #[test]
     fn json_keeps_the_fixed_key_order() {

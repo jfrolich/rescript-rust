@@ -5,8 +5,8 @@
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError};
 use super::scope::{
-    Binder, BinderKind, DEPRECATED, Found, HIDDEN, Key, NONE, Namespace, OPEN_OVERRIDE, POSITIVE,
-    Scopes, TableId, UnitSource,
+    Binder, BinderKind, DEPRECATED, Found, HIDDEN, JsField, Key, NONE, Namespace, OPEN_OVERRIDE,
+    POSITIVE, Scopes, TableId, UnitSource,
 };
 use crate::js_ir::printer::convert_ident_cow;
 
@@ -117,7 +117,7 @@ impl Scopes {
 
     /// `open M` or `open! M` after [`Scopes::use_module`] (`open_signature`,
     /// compiler/ml/env.ml:2018-2048): what `M` is, and when it has members a
-    /// layer of them. `modules` ends with `M`. `root` is `ForeignTypes::module_spelling`'s. `report`
+    /// layer of them. `modules` ends with `M`. `root` is `ForeignTypes::module_instance`'s. `report`
     /// says that the open is not `open!` and has a place. It can warn, now or
     /// later, when also one of 33, 44 and 45 is on.
     ///
@@ -261,22 +261,13 @@ impl JsNames {
             super::steps::tick();
             let binder = scopes.log[at] as usize;
             let key = scopes.binders.key[binder];
-            let field = match scopes.binders.kind[binder] {
-                BinderKind::Let
-                | BinderKind::Variable
-                | BinderKind::Alias
-                | BinderKind::RelativeExternal
-                | BinderKind::Module
-                | BinderKind::ModuleAlias => scopes.heads[key as usize] == binder as u32,
-                BinderKind::Extension => true,
-                BinderKind::External
-                | BinderKind::Type
-                | BinderKind::Constructor
-                | BinderKind::ExtensionName
-                | BinderKind::Index
-                | BinderKind::Label
-                | BinderKind::FunctorParameter
-                | BinderKind::ModuleType => false,
+            let kind = scopes.binders.kind[binder];
+            let field = match kind.js_field() {
+                // Two exceptions of one name are two fields; a second module of a name
+                // is refused before.
+                _ if kind == BinderKind::Extension => true,
+                JsField::Value | JsField::Other => scopes.heads[key as usize] == binder as u32,
+                JsField::No => false,
             };
             if !field || scopes.binders.used[binder] & HIDDEN != 0 {
                 continue;
@@ -389,6 +380,36 @@ mod tests {
             ResolvedKind::Binder(binder) => binder,
             other => panic!("{other:?}"),
         })
+    }
+
+    /// What [`NameTable::is_plain`] promises: JavaScript has such a name as it is or
+    /// with `$$` before it, and it has no `$` itself.
+    ///
+    /// [`NameTable::is_plain`]: crate::tc::name_table::NameTable::is_plain
+    #[test]
+    fn plain_names_stay_apart() {
+        let mut names = crate::tc::name_table::NameTable::default();
+        let mut reserved = 0;
+        let mut check = |text: &str| {
+            let name = names.intern(text);
+            let converted = convert_ident_cow(text);
+            if names.is_plain(name) {
+                assert!(!text.contains('$'), "{text}");
+                let marked = converted == format!("$${text}");
+                assert!(marked || converted == text, "{text}: {converted}");
+                reserved += u32::from(marked);
+            }
+        };
+        // Every ASCII character, alone and at both ends of a name.
+        for char in (0..128u8).map(char::from) {
+            for text in [format!("{char}"), format!("{char}a"), format!("a{char}")] {
+                check(&text);
+            }
+        }
+        for text in ["delete", "default", "Array", "x1", "\u{e9}t\u{e9}", ""] {
+            check(text);
+        }
+        assert_eq!(reserved, 3, "delete, default and Array");
     }
 
     #[test]

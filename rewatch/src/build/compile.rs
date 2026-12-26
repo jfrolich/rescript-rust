@@ -2261,6 +2261,7 @@ fn build_package_compiler_options(
         open_modules,
         collect_unit_reads: true,
         warning_locations: None,
+        unlocated_interfaces: !build_command_state.parses_with_locations(),
         warning_specs: parsed_flags.warning_specs,
         warning_error_specs: parsed_flags.warning_error_specs,
         source_map,
@@ -3953,7 +3954,16 @@ fn compile_with_location_retry<T>(
         let fallback = || derived_fallback(ast, true);
         let fallback = matches!(located, StoredAst::Structure(_)).then_some(
             &fallback as rescript_compiler::driver::DerivedFallback<'_>);
-        return compile(&located, &options, fallback);
+        let result = compile(&located, &options, fallback);
+        if matches!(&result, Err(error) if matches!(
+            error.downcast_ref::<LocationRetry>(), Some(LocationRetry::Diagnostic)))
+        {
+            // A warning is at a declaration of another module.
+            build
+                .diagnostic_retry
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        return result;
     }
     if !build.parses_with_locations() && result.is_err() {
         // Type errors can quote declarations from dependency interfaces.
@@ -4019,6 +4029,7 @@ fn compile_module_in_process_to_js_boundary(
         .unwrap()
         .remove(module_name);
     build_command_state.unit_reads.lock().unwrap().remove(module_name);
+    build_command_state.pointed_files.lock().unwrap().remove(module_name);
     let _span = info_span!(
         "compiler.in_process_module",
         module = %module_name,
@@ -4303,6 +4314,10 @@ fn compile_module_in_process_to_js_boundary(
                 loaded_units.push(module_id.id.name().to_string());
             }
             build_command_state.record_loaded_units(module_name, loaded_units, reads);
+            if !result.warned_files.is_empty() {
+                let files = result.warned_files.drain(..).map(PathBuf::from);
+                build_command_state.add_pointed_files(module_name, files);
+            }
             result.warnings.insert_str(0, &interface_warnings);
             if let Some(dump) = &build_command_state.dump {
                 dump.write(
@@ -4596,11 +4611,14 @@ fn finish_in_process_js_inner(
     });
 
     if registry_only {
+        super::incremental::keep_pointed_files(build_command_state, &module_name);
         return Ok(InProcessModuleResult {
             warning,
             registry_updates,
         });
     }
+    let mapped_files = compile_result.mapped_files.drain(..).map(PathBuf::from);
+    build_command_state.add_pointed_files(&module_name, mapped_files);
 
     // A configured JS suffix can share the genType path. That write can
     // invalidate the discovery snapshot, so preserve the ordinary probe.
