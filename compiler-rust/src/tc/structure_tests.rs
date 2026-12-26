@@ -1015,7 +1015,8 @@ fn plain_names_are_not_compared() {
 /// scope outside: what leaves has the name it has without the alias, as in OCaml (each
 /// run with it). Today's checker names two of them otherwise, `Dep.Again.s` for `L.S` and
 /// `L.t` for `K.A`, so the types are compared with OCaml's. Wrong bodies: no scope; one for every alias; none for an alias in a
-/// module that is left weak; the level of the module around.
+/// module that is left weak; the level of the module around; only the types named after
+/// the last alias of a module that is left weak.
 #[test]
 fn a_type_through_an_alias_leaves_by_its_own_name() {
     let library = Library::new(&[(
@@ -1077,6 +1078,11 @@ fn a_type_through_an_alias_leaves_by_its_own_name() {
             "module M = {module L = Dep\nlet r = ref(N)\nlet () = r.contents = S(L.A)}\nlet a = M.r",
             "cell<&1(opt<&2(M.L.t)>)>",
         ),
+        // The first alias is used before the second is bound.
+        (
+            "module M = {module L = Dep\nlet x = L.A\nlet r = ref(N)\nmodule K = Dep\nlet y = L.A}\nlet () = M.r.contents = S((M.x, M.y))\nlet a = M.r",
+            "cell<&1(opt<&2(tuple(&3(Dep.t), &4(Dep.t)))>)>",
+        ),
     ] {
         let text = format!("{CELL}type z<'a> = K | Z('a)\n{program}");
         assert!(today(&library, &text), "{program}");
@@ -1089,13 +1095,14 @@ fn a_type_through_an_alias_leaves_by_its_own_name() {
 /// `type c<'a> = 'a constraint 'a = [#b]` of another unit names the variant given to it,
 /// by the path it is spelled with (`Datarepr.set_row_name`, compiler/ml/
 /// datarepr.ml:299-309); a module that ends takes the name with it. Each run with OCaml.
-/// Wrong bodies: no name; a name for an open row or for a variant that is no parameter;
+/// Wrong bodies: no name; a name for an open row, or for a closed one with tags that may
+/// be absent, which does not end; a name for a variant that is no parameter;
 /// the name of the declaration under an alias.
 #[test]
 fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
     let library = Library::new(&[(
         "Dep",
-        "type c<'a> = 'a constraint 'a = [#b]\ntype e<'a, 'b> = 'a constraint 'a = [#p('b) | #q]\ntype o<'a> = 'a constraint 'a = [> #b]\ntype l<'a> = array<'a> constraint 'a = [#b]\nmodule Sub = {type s<'a> = 'a constraint 'a = [#b]}",
+        "type c<'a> = 'a constraint 'a = [#b]\ntype e<'a, 'b> = 'a constraint 'a = [#p('b) | #q]\ntype o<'a> = 'a constraint 'a = [> #b]\ntype k<'a> = 'a constraint 'a = [< #a | #b]\ntype l<'a> = array<'a> constraint 'a = [#b]\nmodule Sub = {type s<'a> = 'a constraint 'a = [#b]}",
     )]);
     let mut side = library.worker();
     let mut wrong = Vec::new();
@@ -1117,6 +1124,7 @@ fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
             "name=L.c<",
         ),
         ("let a = (x: Dep.o<[#b]>) => x", ""),
+        ("let a: Dep.k<[#a]> = #a", ""),
         ("let a: Dep.l<[#b]> = [#b]", ""),
         ("let a = {module L = Dep\n(#b: L.c<[#b]>)}", ""),
         ("let a = {module L = Dep\nlet x: L.c<[#b]> = #b\n[x]}", ""),
