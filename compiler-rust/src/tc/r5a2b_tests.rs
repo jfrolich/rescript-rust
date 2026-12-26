@@ -972,7 +972,7 @@ fn rows_of(worker: &mut NewSide, text: &str) -> Vec<String> {
     let rows = worker.st.foreign.rows.clone();
     let rows = rows.iter().map(|row| {
         let flags = worker.c.types.info(row.type_index).flags;
-        let mark = match (row.spelling, flags & ALIAS) {
+        let mark = match (row.instance, flags & ALIAS) {
             (NONE, 0) => '=',
             (NONE, _) => panic!("a declaration row is no alias"),
             (_, 0) => ':',
@@ -1081,7 +1081,7 @@ fn the_readers_of_an_alias_see_its_declaration() {
     let mut aliases = 0;
     for row in &worker.st.foreign.rows {
         let alias = types.info(row.type_index);
-        if row.spelling == NONE {
+        if row.instance == NONE {
             continue;
         }
         aliases += 1;
@@ -1720,7 +1720,7 @@ fn a_unit_that_names_types_leaves_nothing() {
         (
             rows,
             foreign.live(),
-            foreign.spellings.len(),
+            foreign.instances.instances.len(),
             super::r5a3_tests::state(worker),
         )
     };

@@ -49,7 +49,16 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
     // Both ways of printing JSX: a unit that preserves it does not print
     // the runtime callee of an element.
     for jsx_preserve in [false, true] {
-        if compared_names(unit.clone(), unit_root, resolver, inline, jsx_preserve).is_some() {
+        if compared_names(
+            unit.clone(),
+            unit_root,
+            resolver,
+            inline,
+            jsx_preserve,
+            locations,
+        )
+        .is_some()
+        {
             names_agree_printing(unit.clone(), unit_root, resolver, inline, jsx_preserve);
         }
     }
@@ -57,7 +66,7 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
     // contexts too. `unit_of` returns the value.
     for &context in contexts.iter().filter(|&&context| context != 4) {
         let (unit, root) = unit_in(arena.clone(), root, context);
-        compared_names(unit, root, resolver, inline, false);
+        compared_names(unit, root, resolver, inline, false, locations);
     }
     let target = Ident::new("result", arena.ident_stamp_bound() + 1, IdentFlags::NONE);
     for direct in [false, true] {
@@ -2044,15 +2053,22 @@ fn a_module_whose_only_reference_the_flatten_rules_drop_does_not_shadow_the_glob
 /// replay did. Panics when the lowering or the pass does not support the
 /// unit.
 fn names_of(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, inline: bool, jsx_preserve: bool) -> (crate::emit::NameStats, names::Replayed) {
-    compared_names(arena, root, resolver, inline, jsx_preserve).expect("the pass supports the unit")
+    compared_names(arena, root, resolver, inline, jsx_preserve, None).expect("the pass supports the unit")
 }
 
 /// `names_of`, or `None` when the pass does not support the unit. Every
 /// module the unit reads gets a path, as in a build: the default resolver
 /// of a test resolves no module of its own, and the pass names a module
 /// that is not imported where it is used, which a built unit does not
-/// have.
-fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, inline: bool, jsx_preserve: bool) -> Option<(crate::emit::NameStats, names::Replayed)> {
+/// have. With `locations` the source maps of the unit are compared too.
+fn compared_names(
+    arena: LamArena,
+    root: Lam,
+    resolver: Option<&crate::js_ir::ModulePathResolver>,
+    inline: bool,
+    jsx_preserve: bool,
+    locations: Option<&crate::lambda::LamLocTable>,
+) -> Option<(crate::emit::NameStats, names::Replayed)> {
     let mut resolver = resolver.cloned().unwrap_or_else(|| {
         crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false)
     });
@@ -2064,7 +2080,8 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         }
     }
     let resolver = &resolver;
-    let mut lowered = lower_for_names(&arena, root, resolver, inline, jsx_preserve);
+    let mut table = locations.cloned();
+    let mut lowered = lower_for_names(&arena, root, resolver, inline, jsx_preserve, table.as_mut());
     // The variables' names are in the arena's column (`State::replay_names`).
     lowered.printed.names = lowered.program.arena.vars.printed.clone();
     let bir = &lowered.program.arena;
@@ -2085,9 +2102,9 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
     // The same unit on the builder over oxc nodes.
     let mut shadowed = program.clone();
     shadowed.side_effect = crate::bir::shadow_oxc::side_effect(&arena, root, Some(resolver), &shadowed.modules);
-    let options = Options { resolver: Some(resolver), cross_module_inline: inline, jsx_preserve, ..Options::default() };
+    let options = Options { locations: table.as_mut(), resolver: Some(resolver), cross_module_inline: inline, jsx_preserve, ..Options::default() };
     let outcome = crate::bir::shadow_oxc::run(&arena, root, options).expect("a test asks");
-    crate::bir::shadow_oxc::compare("_none_", &outcome, &shadowed, resolver, jsx_preserve).unwrap();
+    crate::bir::shadow_oxc::compare("_none_", &outcome, &shadowed, resolver, jsx_preserve, table.map(std::sync::Arc::new)).unwrap();
     let stats = match crate::emit::compare_with_pass(&lowered.printed, &idents, &modules, &free, &program, resolver, jsx_preserve) {
         Ok(stats) => stats,
         Err(reason) => {
@@ -2184,16 +2201,33 @@ fn unit_of(mut arena: LamArena, root: Lam) -> (LamArena, Lam) {
 
 /// `root` lowered as a unit (`lower_with`), as `names_of` and
 /// `adopted_nodes_of` read it.
-fn lower_for_names(arena: &LamArena, root: Lam, resolver: &crate::js_ir::ModulePathResolver, inline: bool, jsx_preserve: bool) -> Lowered {
+fn lower_for_names(
+    arena: &LamArena,
+    root: Lam,
+    resolver: &crate::js_ir::ModulePathResolver,
+    inline: bool,
+    jsx_preserve: bool,
+    locations: Option<&mut crate::lambda::LamLocTable>,
+) -> Lowered {
     let input = bridge::import_for_lowering(arena, root).expect("lowering input");
-    lower_with(input, Options { resolver: Some(resolver), cross_module_inline: inline, jsx_preserve, ..Options::default() }).expect("the lowering supports the unit")
+    lower_with(
+        input,
+        Options {
+            locations,
+            resolver: Some(resolver),
+            cross_module_inline: inline,
+            jsx_preserve,
+            ..Options::default()
+        },
+    )
+    .expect("the lowering supports the unit")
 }
 
 /// `Log::adopted_nodes` of `root` lowered as a unit: whether an input
 /// reaches a site of G10 (`names::adopt`).
 fn adopted_nodes_of(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::ModulePathResolver>) -> usize {
     let default = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-    let lowered = lower_for_names(&arena, root, resolver.unwrap_or(&default), false, false);
+    let lowered = lower_for_names(&arena, root, resolver.unwrap_or(&default), false, false, None);
     lowered.program.arena.js_scope.as_ref().expect("lowering scope").names.adopted_nodes
 }
 
@@ -2622,7 +2656,7 @@ fn the_naming_log_agrees_on_the_import_of_a_dropped_external_value() {
     let end = export_of(&mut a, f);
     let root = a.let_(LetKind::Strict, f, function, end);
     let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-    let lowered = lower_for_names(&a, root, &resolver, false, false);
+    let lowered = lower_for_names(&a, root, &resolver, false, false, None);
     assert_eq!(lowered.modules.len(), 1);
     let names: Vec<_> = lowered.program.arena.vars.printed.iter().flatten().map(|name| name.to_string()).collect();
     assert_eq!(names, ["Ext$1"]);
@@ -2656,7 +2690,7 @@ fn an_import_without_a_reference_shadows_no_global() {
         let rest = a.seq_raw(second, end);
         let root = a.seq_raw(first, rest);
         let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-        let lowered = lower_for_names(&a, root, &resolver, false, false);
+        let lowered = lower_for_names(&a, root, &resolver, false, false, None);
         assert_eq!(lowered.modules.len(), 1);
         assert_eq!(lowered.switch_stats.globals_qualified, usize::from(read), "read={read}");
     }
@@ -2943,7 +2977,7 @@ fn shadow_counts(count: usize, build: impl Fn(&mut LamArena, usize) -> Lam) -> (
     let end = export_of(&mut a, run);
     let root = a.let_(LetKind::Strict, run, function, end);
     let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-    let stats = lower_for_names(&a, root, &resolver, false, false).switch_stats;
+    let stats = lower_for_names(&a, root, &resolver, false, false, None).switch_stats;
     (stats.globals_qualified, stats.global_steps)
 }
 

@@ -1078,7 +1078,18 @@ impl LambdaCompiler {
                     }
                     if let Some(oxc) = oxc {
                         let unit = self.shadow_unit.as_deref().unwrap_or("_none_");
-                        crate::bir::shadow_oxc::compare(unit, &oxc, &new, &resolver, self.jsx_preserve).expect("RESCRIPT_BACKEND_OXC can be written");
+                        let locations = self
+                            .source_map_enabled
+                            .then(|| std::sync::Arc::new(self.lam_locs.clone()));
+                        crate::bir::shadow_oxc::compare(
+                            unit,
+                            &oxc,
+                            &new,
+                            &resolver,
+                            self.jsx_preserve,
+                            locations,
+                        )
+                        .expect("RESCRIPT_BACKEND_OXC can be written");
                     }
                     // The decisions of the splice against those of the
                     // tail-call pass on the program that pass would
