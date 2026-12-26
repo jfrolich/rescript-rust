@@ -87,9 +87,11 @@ pub enum Declined {
     /// The expansions of a declaration's parameters need more steps or more
     /// parts than the checks of a group take (`decl_checks::LIMIT`, `PARTS`).
     ExpansionLimit,
-    /// A recursive group in which a declaration has a constraint: OCaml's
-    /// verdict depends on the order in which its checks expand the types of the
-    /// group, which the checks here do not follow. (10.21, decision 74)
+    /// A recursive group in which a declaration has a constraint, or that names
+    /// or declares a type whose parameters are no distinct variables: OCaml's
+    /// verdict, or its error, depends on the order in which its checks expand
+    /// the types of the group, which the checks here do not follow. (10.21,
+    /// decision 74)
     ConstrainedRecursion,
 }
 
@@ -177,6 +179,7 @@ pub mod scope;
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
 pub(crate) mod decl_constraints;
+pub(crate) mod decl_cycle;
 pub(crate) mod decl_properties;
 pub(crate) mod decl_regular;
 pub(crate) mod decl_runtime;

@@ -9567,7 +9567,7 @@ beside its OCaml function, then the final review).
    reading list holds `occur_univar` (1561-1600); what counts a step
    in `normalize_renaming` is said once; the comment that holds the
    prototype is named.
-4. Owed then, see 8.15 BEFORE THE BUILDER OF R3i STARTS, as a task of its own with
+4. Owed then, see 8.15: before the builder of R3i starts, as a task of its own with
    the prototype as the oracle: `relation_plan_agrees_on_generated_cases`
    exempts a listed seed wholly. It asserts that the seeds that differ
    are the listed ones, and nothing about HOW a listed seed differs;
@@ -9627,7 +9627,7 @@ beside its OCaml function, then the final review).
    The source program: `type t = [#A(bool) | #B]` against `type t =
    private [> #A(bool)]` in its interface. All 68 seeds agree; the two
    `EQUAL` lists and the class `Equal` are gone.
-6. Owed then, see 8.15 by the eleventh turn, tests: step shapes that run the walk of
+6. Owed then by the eleventh turn, see 8.15, tests: step shapes that run the walk of
    `moregen_occur` (a variable below the generic level), the common
    tags of `moregen_row` with `moregen_row_field`, and `equal` with
    renaming over n rows that each get opened (`normalize_renaming`
@@ -9640,7 +9640,7 @@ beside its OCaml function, then the final review).
    not seen to fail with their structure broken.
    State: not done, as the eleventh turn was told (it waits for R3i
    to be merged). Still owed, to the review of R3i or the turn after.
-7. Owed then, see 8.15 by the eleventh turn, each decided by a measurement or by the
+7. Owed then by the eleventh turn, see 8.15, each decided by a measurement or by the
    lines: `Checker::related` is cleared at the entry of every relation,
    and a clear writes every control byte of a table that one large
    relation grew (clear by count, or shrink); whether `Graph::copy`
@@ -10779,14 +10779,14 @@ what an expansion passed.
 - *The copy with `partial`* (8.13, 4): 8.14.
 
 **The four questions on instance sets** (after the ninth turn, 7 to 10).
-Answered by reading; nothing is built yet.
+Answered by reading. 7 and 10 needed code, which is built; 8 and 9 need none.
 OCaml makes a scope in one place, `init_env`, written twice (typecore.ml:
 4034-4043, 4819-4826): `begin_def`, `set_current_time` of the new level, `lev` is
 the current time, `init_def (lev + 1000)`. It is called before the patterns when
 one of them has a GADT constructor, or before the exhaustiveness check when
 none has (4196-4197, 4913-4914): at most once a function or `switch`.
 
-- *A nullary copy through a parent with arguments* (7). TO BUILD, before R6c. The
+- *A nullary copy through a parent with arguments* (7). BUILT. The
   rule that a type of a group is used with its own parameters (`check_regular`)
   keeps most types from it, a constrained parameter does not:
 
@@ -10799,12 +10799,12 @@ none has (4196-4197, 4913-4914): at most once a function or `switch`.
 
   OCaml accepts it, and `w<u>` against a constructor of type `w<v>`. While
   instances are traced the `u` in the expansion of `t<int>` finds the first `u`
-  through `t<int>` (`Mlink`, ctype.ml:793-799). In the kernel a constructor with
-  arguments ends that way in both directions: `inherit_own` passes only nullary
-  nodes, and `subst_plain` gives a nullary node no row of `Chains`. By reading,
-  each `u` is then new and the unfolding does not end; to be seen when it is
-  built. To build: a parent of either kind in `OwnMemo` and in `Chains`, and
-  `ancestor` through both. No cost for a unit without a local constraint.
+  through `t<int>` (`Mlink`, ctype.ml:793-799). So does the kernel: a parent in
+  `OwnMemo` and in `Chains` is of either kind (`OWN_LINK`), and `ancestor` goes
+  through both. Without that each `u` is new and the unfolding does not end.
+  A unit without a local constraint pays nothing. Tests:
+  `a_type_that_reaches_itself_through_arguments_is_closed_under_tracing`,
+  `two_types_that_reach_themselves_through_arguments_unify_in_a_case`.
   The other half of the question, `has_cached_expansion` reading through `Mlink`,
   needs nothing: a public entry of the type up the way would have made the copy a
   link, and a private one is not expanded by unify2, which links the two nodes
@@ -10829,21 +10829,18 @@ none has (4196-4197, 4913-4914): at most once a function or `switch`.
   level is the one the member was found in. The walk owes the same: a scope is
   entered at a level above that of the scope around it. Owner R6c, with a debug
   assertion in `enter_instance_scope`.
-- *Two nodes of one locally abstract type* (10). TO BUILD: the test `l.a != r.a`
-  goes. The pair has the same answer either way: both expand by one equation, so
+- *Two nodes of one locally abstract type* (10). BUILT: the test `l.a != r.a`
+  is gone. The pair has the same answer either way: both expand by one equation, so
   a refusal is the same clash and the two expansions are equal. The sets differ.
   OCaml expands the left node once and goes on with its expansion (ctype.ml:
   2258-2269), so when the right one is in a set of a higher level only the
-  EXPANSION of the left joins it (2297-2298); the kernel's unify2 adds the left
-  node too, and then refuses to lower that node below the set where OCaml does
-  not. The arm runs only when one of the two has an expansion of its own, so an
-  ordinary unit pays nothing. With it a case of two scopes that lowers the left
-  node between their levels.
+  EXPANSION of the left joins it (2297-2298); with that test the kernel's
+  unify2 added the left node too, and then refused to lower that node below the
+  set where OCaml does not. The arm runs only when one of the two has an
+  expansion of its own, so an ordinary unit pays nothing. Test:
+  `two_nodes_of_one_locally_abstract_type_keep_the_left_one_out_of_a_set`.
 
 **Open, owner KP-2**
-- The two answers "to build" of the four questions on instance sets above: a
-  nullary copy through a parent with arguments, before R6c; two nodes of one
-  locally abstract type in `unify_pair`.
 - `lower_traced_row` and the level of an inner node (8.13, 5).
 - `enlarge_variant`: a step count for the arguments of a row's name.
 - Tests: the exponential regime of `non_recursive_abbrev` (after the eighth
@@ -12138,7 +12135,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
-| `ConstrainedRecursion` | a `type rec` in which a constraint is written (10.21, decision 74) | the literal walk, a slice of its own, before R8c |
+| `ConstrainedRecursion` | a `type rec` in which a constraint is written, or that names or declares a type whose parameters are no distinct variables (10.21, decision 74) | the literal walk, a slice of its own, before R8c |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
@@ -14770,9 +14767,12 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     other: n * n steps where the uses clash and n * n * n where they fit
     (`a_ring_of_constraints_ends`). OCaml takes 15 s for 200 types that fit; of
     those that clash 4 s for 10, and it does not end in a minute for 14.
-    **A build declines a recursive group in which a constraint is written**
-    (`ConstrainedRecursion`, asked first in `Decls::check_group`), and today's
-    checker answers. OCaml's walk binds variables as it expands, keeps what a
+    **A build declines a recursive group in which a constraint is written**, or
+    that names or declares a type whose parameters are no distinct variables
+    (`ConstrainedRecursion`), and today's checker answers. The first is asked
+    before anything of the group is made; the second needs its names resolved,
+    so it is asked when the group is translated and before any check, whatever
+    the translation found (`Decls::tied`). OCaml's walk binds variables as it expands, keeps what a
     clash had bound, and visits a type again below new parents (964-985), so
     its verdict depends on its order, and the walk of `check_loops` has another
     one. Of 4,000 generated groups with uses of the group in several constraints
@@ -14780,16 +14780,21 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     and 1,988 more, two other walks, not kept, had 78 and 2, and 10 and 36. The
     next slice copies OCaml's steps as they are, for these groups alone; the decline
     goes when no set differs. Until then what this decision says of such groups
-    is reached by tests alone (`NewSide::new`).
-    *Open for R8c.* The kind of an error. In 34 of those 4,423 OCaml says "The
-    type abbreviation t is cyclic" (33) or "contains a cycle" (1), and
-    `Decls::error` has `ParametersDiffer` (33) or `ConstraintFailed` (1); 223
-    more cycles have no error there. `check_well_founded` runs before
-    `check_recursion` (1595-1615) and keeps what a clash in an expansion
-    had bound, which makes a cycle; here such a use is put aside for step 18.
-    After `type u<'a, 'b> = 'b constraint 'a = 'b`, `type rec t<'x, 'y> =
-    (array<'x>, t<array<'x>, 'y>, u<'x, int>)` is one. Today's checker
-    reports, so no text differs until then.
+    is reached by tests alone (`NewSide::new`): `Decls::check_loops` with
+    `holds_itself`, the marks of `find_loops`, the turns of `build_waiting`
+    and the order of `settle_group` among types of one group. That slice
+    replaces the first; the others say where a type of the group has its
+    variables, which its checks need with any walk.
+    A use of such a type matters for the error, not for the verdict:
+    `check_well_founded` runs before `check_recursion` (1595-1615) and keeps
+    what a clash in an expansion had bound, which can make a cycle, while the
+    checks here put such a use aside for step 18.
+    *The error of a cycle* in any other group is OCaml's: `Decls::name_cycle`
+    takes the steps of `check_well_founded` (933-1010) in a group that is refused
+    already. OCaml walks what is below a type of another group twice when there
+    is a cycle, so a ring of n declarations `array<next>` takes it 2 to the n
+    steps: 2.4 s for 14, and it does not end in 20 s for 18. The walk here stops
+    after 1 << 18 steps, and the group is then refused without a `DeclError`.
     *Open for R8c.* OCaml does not end on `type rec t<'b, 'c> = int constraint
     'b = t<'q, array<'c>> and v<'v> = 'v constraint 'v = ('x, t<'x, 's>)`, nor
     does today's checker, which this one hands it to.

@@ -346,6 +346,10 @@ pub struct AnnotState {
     /// The error of an annotation, written with its `Stop::Error`; that of a
     /// path is [`AnnotState::unbound`]. (R5b-1)
     pub failed: Option<Error>,
+    /// The recursive group being translated named a type whose parameters are
+    /// no distinct variables (`Declined::ConstrainedRecursion`). Cleared by
+    /// `Decls::enter`. (R5a-8)
+    pub tied: bool,
     /// Which argument of a constructor clashed with its parameter, or
     /// [`NONE`]: the type with its arguments did. (R5b-1)
     clashed: u32,
@@ -381,6 +385,7 @@ impl AnnotState {
             modules,
             unbound,
             failed,
+            tied,
             clashed: _,
             delayed,
             set_aside,
@@ -398,6 +403,7 @@ impl AnnotState {
         modules.clear();
         *unbound = None;
         *failed = None;
+        *tied = false;
         delayed.clear();
         set_aside.clear();
     }
@@ -1219,6 +1225,7 @@ impl Annot<'_> {
             b,
         });
         if !plain {
+            self.st.tied |= self.c.types.open_group;
             self.unify_params(type_index, base as u32, constr)?;
         }
         Ok(constr)

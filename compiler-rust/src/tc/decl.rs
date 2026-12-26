@@ -458,8 +458,15 @@ pub struct Decls {
     pub written: Vec<(Ty, Ty, u32)>,
     /// Scratch of step 18 (`decl_constraints`). (R5a-8)
     pub constraints: Constraints,
-    /// Written with the `Stop::Error` of a constraint. (R5a-8)
+    /// Written with the `Stop::Error` of a constraint, of a cycle and of a use
+    /// with other parameters. (R5a-8)
     pub error: Option<DeclError>,
+    /// The group is recursive and names or declares a type whose parameters are
+    /// no distinct variables, so that an expansion can bind variables of it and
+    /// clash. (R5a-8)
+    pub tied: bool,
+    /// The scratch of [`Decls::name_cycle`]. (R5a-8)
+    pub cycle: super::decl_cycle::Walk,
     /// The scratch of the variances and immediacies of a group. (R5a-7)
     pub properties: Properties,
     /// A test asks for the verdict on a [`Declined::ConstrainedRecursion`].
@@ -500,9 +507,12 @@ pub enum DeclErrorKind {
     /// parameters.
     ParametersDiffer,
     /// `Recursive_abbrev` (938-944) of a type that a constraint names: that
-    /// type, twice, at its declaration. The other cycles have no
-    /// [`DeclError`] yet.
+    /// type, twice, at its declaration; and of a type whose walk comes back to
+    /// what it began at ([`Decls::name_cycle`]).
     RecursiveAbbrev,
+    /// `Cycle_in_def` (938-944): the type the walk began at last, which leads
+    /// back to itself in the definition of [`DeclError::definition`], at that.
+    CycleInDefinition,
     /// A runtime annotation that is ill-formed or disagrees with the type it
     /// abbreviates, at the declaration: [`Decls::annotation_error`]. (R6e)
     Annotation,
@@ -523,7 +533,8 @@ pub struct DeclError {
     pub left: Ty,
     pub right: Ty,
     /// The type "in the definition of" which `left` stands
-    /// ([`DeclErrorKind::ParametersDiffer`]), else `NONE`.
+    /// ([`DeclErrorKind::ParametersDiffer`],
+    /// [`DeclErrorKind::CycleInDefinition`]), else `NONE`.
     pub definition: u32,
 }
 
@@ -773,6 +784,8 @@ impl Decls {
             written,
             constraints,
             error,
+            tied,
+            cycle: _,
             properties,
             stated,
             represented,
@@ -799,6 +812,7 @@ impl Decls {
         written.clear();
         constraints.reset();
         *error = None;
+        *tied = false;
         properties.clear();
         stated.clear();
         represented.clear();
@@ -831,9 +845,11 @@ impl Decls {
     /// [`Decls::reset`], and the unit is dropped.
     ///
     /// A recursive group in which a constraint is written is declined before
-    /// anything of it is made ([`Declined::ConstrainedRecursion`]).
+    /// anything of it is made ([`Declined::ConstrainedRecursion`]), and one that
+    /// names or declares a type with tied parameters ([`Decls::tied`]) before
+    /// anything of it is checked, whatever its translation found.
     ///
-    /// Cost: the sum of the steps it calls, and one load a declaration of a
+    /// Cost: the sum of the steps it calls, and two loads a declaration of a
     /// recursive group. A group of n declarations is
     /// linear in n plus its annotations' nodes. (R5a-3)
     pub fn check_group(
@@ -877,9 +893,13 @@ impl Decls {
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
         self.enter(annot, recursive, group)?;
-        for (at, declaration) in group.iter().enumerate() {
-            self.translate(annot, recursive, at as u32, declaration)?;
-        }
+        let translated = group
+            .iter()
+            .enumerate()
+            .try_for_each(|(at, each)| self.translate(annot, recursive, at as u32, each));
+        self.tied = annot.st.tied;
+        self.decline_tied()?;
+        translated?;
         // Step 7: `current_slot := None` (1575).
         annot.scopes.declared();
         self.duplicates(annot.scopes, group);
@@ -890,7 +910,17 @@ impl Decls {
         self.bind_group(annot.arena, annot.scopes, recursive);
         annot.c.g.end_def();
         self.install(annot.c, annot.st);
+        let own = self.group as usize..(self.group + self.group_len) as usize;
+        self.tied |= recursive
+            && annot.c.types.rows[own]
+                .iter()
+                .any(|info| info.reserved & PLAIN_PARAMS == 0);
+        self.decline_tied()?;
         if let Err(stop) = self.check_recursion(annot.c, &annot.st.foreign) {
+            if stop == Stop::Error && recursive && !self.tied {
+                self.recursion_error(annot, group);
+                return Err(stop);
+            }
             let Some(at) = self.checks.cyclic.checked_sub(self.group) else {
                 return Err(stop);
             };
@@ -917,7 +947,10 @@ impl Decls {
             }
         };
         if let Err(stop) = regular.and(checked) {
-            self.irregular(annot, group);
+            match recursive && !self.tied {
+                true => self.recursion_error(annot, group),
+                false => self.irregular(annot, group),
+            }
             return Err(stop);
         }
         if self.stopped_expansions() {
@@ -932,6 +965,27 @@ impl Decls {
             self.install_projection(annot.c, type_index);
         }
         Ok(())
+    }
+
+    /// `Stop::Declined` for a group with [`Decls::tied`]. O(1).
+    fn decline_tied(&self) -> Result<(), Stop> {
+        let tied = self.tied;
+        #[cfg(test)]
+        let tied = tied && !self.decides_constrained_recursion;
+        if tied {
+            return Err(Stop::Declined(Declined::ConstrainedRecursion));
+        }
+        Ok(())
+    }
+
+    /// The error of a refused recursive group: a cycle, which OCaml looks for
+    /// first (compiler/ml/typedecl.ml:1601-1617), or the one of
+    /// [`Decls::irregular`]. The cost of the two walks.
+    #[cold]
+    fn recursion_error(&mut self, annot: &mut Annot<'_>, group: &[TypeDeclaration]) {
+        if !self.name_cycle(annot, group) {
+            self.irregular(annot, group);
+        }
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
@@ -959,6 +1013,7 @@ impl Decls {
     ) -> Result<(), Stop> {
         annot.c.g.begin_def();
         annot.c.types.open_group = recursive;
+        annot.st.tied = false;
         self.enter_row_types(annot, group);
         self.group = annot.c.types.rows.len() as u32;
         self.group_len = group.len() as u32;
@@ -1303,7 +1358,11 @@ impl Decls {
         }
         let manifest = self.rows[type_index as usize].manifest;
         if recursive && manifest.0 != NONE && self.cyclic_abbrev(annot.c, type_index, manifest) {
-            return Err(Stop::Error);
+            let row = self.rows[type_index as usize];
+            let params = &self.params[row.params as usize..][..usize::from(row.arity)];
+            let ty = own_type(&mut annot.c.g, type_index, params);
+            let kind = DeclErrorKind::RecursiveAbbrev;
+            return Err(self.refuse(kind, declaration.ptype_loc.0, ty, ty));
         }
         Ok(())
     }

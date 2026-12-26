@@ -262,8 +262,11 @@ fn ty(rng: &mut Rng, depth: u32) -> String {
 /// Where `t2` stands, whose parameter has a constraint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
-    /// In the group of `t0` and `t1`, which a build declines.
+    /// In the group of `t0` and `t1`: a build declines it.
     Group,
+    /// Not constrained in the group, which names a type with a constraint: a build
+    /// declines it when the translation comes to that use.
+    Used,
     /// In the group, without its constraint.
     Plain,
     /// Before the group, which it does not name.
@@ -323,42 +326,58 @@ fn unit(rng: &mut Rng) -> (String, Place) {
         }
     };
     const CONSTRAINT: &str = " constraint 'v0 = array<'v2>\n";
-    match rng.below(4) {
+    // Whether `group`, without a constraint of its own, names a type with one.
+    let or_declined = |group: &str, place| {
+        let constrained: &[&str] = match place {
+            Place::Before => &["elements<", "t2<"],
+            _ => &["elements<"],
+        };
+        match constrained.iter().any(|used| group.contains(used)) {
+            true => Place::Used,
+            false => place,
+        }
+    };
+    match rng.below(8) {
         0 => (
             format!("{PARTS}{text}and{constrained}{CONSTRAINT}"),
             Place::Group,
         ),
-        1 => {
-            let plain = constrained.replace("'v2", "'v1");
-            (format!("{PARTS}{text}and{plain}\n"), Place::Plain)
+        1..=3 => {
+            let group = format!("{text}and{}\n", constrained.replace("'v2", "'v1"));
+            let place = or_declined(&group, Place::Plain);
+            (format!("{PARTS}{group}"), place)
         }
         _ => {
             let (name, body) = constrained.split_once(" = ").expect("a declaration");
             let body = ["t0<", "t1<", "t2<"]
                 .iter()
                 .fold(body.to_string(), |body, used| body.replace(used, "both<"));
+            let text = match rng.below(4) {
+                0 => text,
+                _ => text.replace("t2<", "both<"),
+            };
             (
                 format!("{PARTS}type{name} = {body}{CONSTRAINT}{text}"),
-                Place::Before,
+                or_declined(&text, Place::Before),
             )
         }
     }
 }
 
 /// 3,000 groups, against today's checker: the verdict, and all that is published
-/// (variances, immediacy, arguments and results). About a quarter have a constraint in
-/// the group: a build declines exactly those, and the verdict of the checks, which
+/// (variances, immediacy, arguments and results). A build declines exactly the groups
+/// that have a constraint or name a type with one, but for an error before that, and the verdict of the checks, which
 /// tests alone ask for, is compared.
 #[test]
 fn generated_groups_agree_with_todays_checker() {
     let registry = ModuleRegistry::new();
     let mut side = NewSide::new();
     // By place of the constrained type, and there: accepted, refused.
-    let mut verdicts = [[0; 2]; 3];
+    let mut verdicts = [[0; 2]; 4];
     for seed in 0..3_000 {
         let (text, place) = unit(&mut Rng(seed));
         let accepted = match (place, compiled(&registry, &text)) {
-            (Place::Group, Says::Declined(Declined::ConstrainedRecursion)) => {
+            (Place::Group | Place::Used, Says::Declined(Declined::ConstrainedRecursion)) => {
                 let new = side.check(&text);
                 side.reset();
                 let old = old_judge(&text);
@@ -369,14 +388,13 @@ fn generated_groups_agree_with_todays_checker() {
                 }
             }
             (Place::Plain | Place::Before, Says::Accepted(_)) => true,
-            (Place::Plain | Place::Before, Says::Refused(_)) => false,
+            (Place::Used | Place::Plain | Place::Before, Says::Refused(_)) => false,
             (place, says) => panic!("{place:?}\n{text}\n{says:?}"),
         };
         verdicts[place as usize][usize::from(!accepted)] += 1;
     }
     println!("by place, accepted and refused: {verdicts:?}");
-    let [declined, plain, before] = verdicts;
-    assert!(declined.iter().sum::<usize>() <= 900, "{verdicts:?}");
+    let [_, _, plain, before] = verdicts;
     for compared in [plain, before] {
         assert!(compared.iter().all(|&count| count >= 100), "{verdicts:?}");
     }

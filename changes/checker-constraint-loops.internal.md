@@ -1,1 +1,1 @@
-- New type checker, in no ordinary build yet: types whose constraints lead to each other are decided as OCaml does in tests, and a recursive group in which a constraint is written goes to today's checker.
+- New type checker, in no ordinary build yet: types whose constraints lead to each other are decided as OCaml does in tests, and a recursive group that has a constraint, or names a type with one, goes to today's checker.

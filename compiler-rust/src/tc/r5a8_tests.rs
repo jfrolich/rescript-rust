@@ -801,7 +801,8 @@ fn constraints_are_linear() {
         // One asks `Decls::leads_back`, 4 are the end of the unit and 1 the item.
         78 + 5,
     );
-    // The walk for the error of a refused group.
+    // The two walks for the error of a refused group: for a cycle, then for a
+    // use with other parameters.
     linear(
         "an irregular chain of n",
         |n| {
@@ -812,7 +813,7 @@ fn constraints_are_linear() {
             format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
         },
         false,
-        109,
+        160,
     );
     linear(
         "an irregular group whose expansions double",
@@ -824,7 +825,7 @@ fn constraints_are_linear() {
             format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
         },
         false,
-        154,
+        230,
     );
     const E: &str = "type e<'a> = 'b constraint 'a = array<'b>";
     linear(
@@ -1711,7 +1712,8 @@ fn sound_groups_that_ocaml_refuses() {
 
 /// A recursive group in which a constraint is written is declined, wherever
 /// the declaration with it stands, inside a module too, and whatever is wrong
-/// with it. Any other group is decided.
+/// with it; and one that names or declares a type whose parameters are no
+/// distinct variables. Any other group is decided.
 #[test]
 fn a_constraint_in_a_recursive_group_is_declined() {
     use super::Declined::ConstrainedRecursion;
@@ -1725,6 +1727,16 @@ fn a_constraint_in_a_recursive_group_is_declined() {
         "type rec t<'a> = int constraint 'a = int constraint 'a = string",
         // OCaml does not end on it.
         "type rec t<'b, 'c> = int constraint 'b = t<'q, array<'c>> and v<'v> = 'v constraint 'v = ('x, t<'x, 's>)",
+        // "The type abbreviation t is cyclic", and here the parameters differ.
+        "type u<'a, 'b> = int constraint 'a = array<'b>\ntype rec t<'x, 'y, 'z> = ('x, array<t<u<'y, array<'x>>, 'x, 'z>>)",
+        "type u<'a> = int constraint 'a = array<'b>\ntype rec t = {x: u<array<int>>}",
+        "type t<'a> = array<'b> constraint 'a = array<'b>\ntype rec u = {next: u, x: t<array<int>>}",
+        // Refused by the translation already.
+        "type u<'a> = int constraint 'a = array<'b>\ntype rec t = A(u<int>)",
+        // Tied by an alias. OCaml refuses the first two.
+        "type un<'a, 'b> = ('a as 'b)\ntype rec t = un<int, t>",
+        "type g<'a> = int\ntype m<'a, 'b> = g<('a as 'b)>\ntype rec t<'a> = (m<int, int> as 'a)",
+        "type rec t<'a> = (int as 'a)",
     ] {
         assert_eq!(
             side.judge(text),
@@ -1734,8 +1746,10 @@ fn a_constraint_in_a_recursive_group_is_declined() {
     }
     for text in [
         "type t<'a> = int constraint 'a = int",
-        "type t<'a> = array<'b> constraint 'a = array<'b>\ntype rec u = {next: u, x: t<array<int>>}",
         "module M = {type t<'a> = {x: 'a} constraint 'a = int}",
+        // The arguments of `w` are nothing the constraint of `u` can refuse.
+        "type u<'a, 'b> = int constraint 'a = array<'b>\ntype w<'a> = u<array<'a>, 'a>\ntype rec t = {x: w<t>}",
+        "type u<'a> = int constraint 'a = int\ntype t = u<int>\ntype rec v = {x: t}",
     ] {
         side.check_only(text);
         side.reset();

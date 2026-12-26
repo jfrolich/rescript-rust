@@ -6,7 +6,7 @@
 //! carry OCaml's own answers (the released OCaml-built compiler, each file
 //! alone).
 
-use super::decl::{PREDEFINED, STUB};
+use super::decl::{DeclErrorKind, PREDEFINED, STUB};
 use super::decl_oracle::*;
 use super::expand::{ABBREV, ExpandMode, PLAIN_PARAMS};
 use super::graph::{CONSTR, Mode, NONE, Node, Ty, VAR};
@@ -16,6 +16,8 @@ use super::scope::{Key, WarningKind};
 use super::steps;
 use super::walk::typetexp::TypeVars;
 use super::{Declined, Stop};
+use crate::cmi::persistent_env::ModuleRegistry;
+use crate::parse_arena::LocIdx;
 use crate::parser::ast::{RecFlag, StructureItemDesc};
 use crate::parser::{Parser, module};
 use std::cell::RefCell;
@@ -106,6 +108,256 @@ fn generated_faults_and_one_member_cycles_are_refused() {
                 ..Tally::default()
             }
         );
+    }
+}
+
+/// Which error OCaml has for a cycle, at which declaration, and the type it
+/// names. The last has none.
+const CYCLES: &[(&str, u32, &str)] = &[
+    ("type rec t = t", 1, "The type abbreviation t is cyclic"),
+    (
+        "type rec t = array<t>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = array<option<array<t>>>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = int => t",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t<'a> = t<array<'a>>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t<'a> = array<t<array<'a>>>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = u and u = t",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec t = array<u> and u = option<t>",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec a = int and t = u and u = (int, t)",
+        18,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec t<'a> = u<'a> and u<'a> = ('a, t<int>)",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec t<'a> = (u<t<'a>>, int) and u<'a> = array<'a>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    // Every manifest is walked before any member.
+    (
+        "type rec r = {x: t} and t = array<t>",
+        21,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec r = {x: array<t>} and t = u and u = array<t>",
+        1,
+        "The definition of r contains a cycle: t",
+    ),
+    (
+        "type rec v = A(u) | B(array<u>) and u = array<w> and w = u",
+        1,
+        "The definition of v contains a cycle: w",
+    ),
+    (
+        "type rec t = {x: int => u} and u = v and v = u",
+        1,
+        "The definition of t contains a cycle: =>",
+    ),
+    // Nothing is above what is below a row.
+    (
+        "type rec t = [#A(u)] and u = array<u>",
+        22,
+        "The type abbreviation u is cyclic",
+    ),
+    (
+        "type rec t = {\"x\": u} and u = array<v> and v = u",
+        1,
+        "The definition of t contains a cycle: v",
+    ),
+    (
+        "type rec t = [#A(array<u>)] and u = v and v = array<u>",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    ("type rec t = [#A(t)]", 0, ""),
+];
+
+/// The error of the unit just refused in the words of the compiler, a type by
+/// its head: a cycle, or "In the definition of".
+fn said(side: &NewSide) -> String {
+    let Some(error) = side.decls.error else {
+        return "nothing".to_string();
+    };
+    // A predefined type has no declaration to take the name from.
+    let named = |row: u32| match PREDEFINED.get(row as usize) {
+        Some(predefined) => predefined.name,
+        None => side.scopes.names.text(side.decls.rows[row as usize].name),
+    };
+    let node = side.c.g.nodes[error.left.0 as usize];
+    let head = |node: Node| match node.tag() {
+        CONSTR => named(node.a).to_string(),
+        super::graph::TUPLE => "(".to_string(),
+        super::graph::ARROW => "=>".to_string(),
+        tag => panic!("tag {tag}"),
+    };
+    match error.kind {
+        DeclErrorKind::RecursiveAbbrev => format!("The type abbreviation {} is cyclic", head(node)),
+        DeclErrorKind::CycleInDefinition => format!(
+            "The definition of {} contains a cycle: {}",
+            named(error.definition),
+            head(node)
+        ),
+        DeclErrorKind::ParametersDiffer => {
+            format!("In the definition of {}, type", named(error.definition))
+        }
+        kind => format!("{kind:?}"),
+    }
+}
+
+#[test]
+fn cycles_have_ocamls_errors() {
+    let mut side = NewSide::as_built();
+    for &(text, column, ocaml) in CYCLES {
+        let (result, arena) = side.check_with_arena(text);
+        if ocaml.is_empty() {
+            assert!(result.is_ok(), "{text}: {result:?}");
+        } else {
+            assert_eq!(result, Err(Stop::Error), "{text}");
+            assert_eq!(said(&side), ocaml, "{text}");
+            let loc = side.decls.error.expect(text).loc;
+            assert_eq!(
+                arena.loc_start(LocIdx(loc)).cnum as u32 + 1,
+                column,
+                "{text}"
+            );
+        }
+        side.reset();
+    }
+}
+
+/// The kind of the error of generated groups with a cycle or with a use that
+/// has other parameters, the declaration it names and the line it is at: those
+/// of today's checker. A group with tied parameters is declined.
+#[test]
+fn generated_cycles_have_todays_errors() {
+    let registry = ModuleRegistry::new();
+    let mut side = NewSide::as_built();
+    // Recursive_abbrev, Cycle_in_def, Parameters_differ, and other errors of
+    // today's checker.
+    let mut counts = [0; 4];
+    let generators: [&dyn Fn(u64) -> Group; 6] = [
+        &generate,
+        &generate_ring,
+        &generate_hidden_ring,
+        &generate_mutual,
+        &generate_abbreviations,
+        &generate_head_cycle,
+    ];
+    for make in generators {
+        for seed in 0..1_000 {
+            let text = source(&make(seed));
+            let (result, arena) = side.check_with_arena(&text);
+            if result == Err(Stop::Error) {
+                let today = todays_answer(&registry, &text).expect_err(&text);
+                let words = today.split_whitespace().collect::<Vec<_>>().join(" ");
+                let forms = [" is cyclic", " contains a cycle: ", "In the definition of "];
+                let form = forms.iter().position(|form| words.contains(form));
+                counts[form.unwrap_or(3)] += 1;
+                if form.is_some() {
+                    let new = said(&side);
+                    // Of the type that is named, its head.
+                    let (error, head) = match new.split_once("cycle: ") {
+                        Some((_, head)) => (&new[..new.len() - head.len()], head),
+                        None => (new.as_str(), ""),
+                    };
+                    let named = words.split_once(error).map(|(_, named)| named);
+                    let same = named.is_some_and(|named| match head {
+                        "=>" => named.contains("=>"),
+                        head => named
+                            .strip_prefix(head)
+                            .is_some_and(|rest| head == "(" || !rest.starts_with(char::is_alphanumeric)),
+                    });
+                    assert!(same, "{text}\nnew: {new}\ntoday: {words}");
+                    let loc = side.decls.error.expect(&text).loc;
+                    let start = arena.loc_start(LocIdx(loc));
+                    let place = format!("Case.res:{}:{}", start.line, start.cnum - start.bol + 1);
+                    assert!(
+                        words.contains(&place),
+                        "{text}\nnew: {place}\ntoday: {words}"
+                    );
+                }
+            }
+            side.reset();
+        }
+    }
+    println!("cyclic, in a definition, parameters, other: {counts:?}");
+    assert!(counts[..3].iter().all(|&count| count >= 100), "{counts:?}");
+}
+
+/// To name a cycle takes linear steps: behind n declarations that lead to it or
+/// not, in one of n members, and in a type n deep.
+#[test]
+fn naming_a_cycle_is_linear() {
+    type Shape<'a> = (&'a str, usize, &'a dyn Fn(usize) -> String);
+    let shapes: [Shape<'_>; 4] = [
+        ("a chain before it", 1_000, &|n| {
+            let chain: String = (0..n)
+                .map(|at| format!("and a{at} = a{}\n", at + 1))
+                .collect();
+            format!("type rec z = int\n{chain}and a{n} = int\nand b = c\nand c = b\n")
+        }),
+        ("a ring", 1_000, &|n| {
+            let ring: String = (1..n)
+                .map(|at| format!("and a{at} = a{}\n", (at + 1) % n))
+                .collect();
+            format!("type rec a0 = a1\n{ring}")
+        }),
+        ("the last member", 1_000, &|n| {
+            let fields: String = (0..n).map(|at| format!("f{at}: array<int>, ")).collect();
+            format!("type rec r = {{{fields}g: b}} and b = c and c = b\n")
+        }),
+        // Not deeper: the parser is recursive.
+        ("below arrows", 100, &|n| {
+            format!("type rec t = {}u and u = t\n", "int => ".repeat(n))
+        }),
+    ];
+    for (name, small, shape) in shapes {
+        let [small, large] = [small, 10 * small].map(|n| {
+            let mut side = NewSide::as_built();
+            let text = shape(n);
+            let steps = steps::scope(|| assert_eq!(side.check(&text), Err(Stop::Error)));
+            assert!(
+                said(&side).contains("contains a cycle"),
+                "{name}: {}",
+                said(&side)
+            );
+            steps
+        });
+        println!("{name}: {small} {large}");
+        assert!(large <= small * 21 / 2, "{name}: {small} {large}");
     }
 }
 
