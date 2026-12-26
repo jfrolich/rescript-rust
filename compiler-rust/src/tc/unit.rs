@@ -291,15 +291,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     for (name, _) in &declaration.ptype_attributes {
         let reason = match arena.get_string(name.txt) {
             name if changes_warnings(name) => Declined::WarningAttribute,
-            "unboxed" => Declined::Unboxed,
-            // `process_tag_name` is asked for a variant only (typedecl.ml:515,
-            // 1638).
-            "tag" if matches!(declaration.ptype_kind, TypeKind::Ptype_variant(_)) => {
-                Declined::VariantRuntime
-            }
-            "notUndefined" | "instanceOf" | "typeOf" | "module" | "scope" => {
-                Declined::RuntimeAnnotation
-            }
             _ => continue,
         };
         return Err(reason);
@@ -348,12 +339,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
                 if changes_warnings_any(arena, &label.pld_attributes) {
                     return Err(Declined::WarningAttribute);
                 }
-                // The parser takes the first `@as` that is a name out of the
-                // attributes. A second one is an error; one that is no name is
-                // not read (compiler/ml/record_runtime.ml:57-63).
-                if label.pld_runtime_name.is_some() {
-                    return Err(Declined::RecordAttribute);
-                }
             }
         }
     }
@@ -374,15 +359,9 @@ fn unbuilt_constructor(
     for (name, _) in &constructor.pcd_attributes {
         let reason = match arena.get_string(name.txt) {
             name if changes_warnings(name) => Declined::WarningAttribute,
-            "unboxed" => Declined::Unboxed,
-            "as" | "tag" => Declined::VariantRuntime,
             _ => continue,
         };
         return Err(reason);
-    }
-    // The first `@as`, which the parser takes out of the attributes.
-    if constructor.pcd_runtime_tag.is_some() {
-        return Err(Declined::VariantRuntime);
     }
     match &constructor.pcd_args {
         ConstructorArguments::Pcstr_record(_) => return Err(Declined::InlineRecord),
@@ -556,6 +535,22 @@ impl Worker {
                 Err(stop)
             }
         }
+    }
+
+    /// The error of an annotation that refuses the unit
+    /// (`decl::Decls::annotation_error`), which the reset forgets. Until the
+    /// reporter reads the worker. (R8c)
+    #[cfg(test)]
+    pub(super) fn check_unit_error(
+        &mut self,
+        unit: &Unit<'_>,
+        source: &mut dyn UnitSource,
+    ) -> Option<Box<crate::types::typemod::TypeModError>> {
+        let walked = self.walk(unit, source);
+        let error = self.decls.annotation_error.take();
+        assert!(error.is_none() || walked == Err(Stop::Error));
+        self.reset();
+        error
     }
 
     /// [`Worker::check_unit`] without the reset.

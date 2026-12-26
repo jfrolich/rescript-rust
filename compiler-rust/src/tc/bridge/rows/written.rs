@@ -1,0 +1,137 @@
+//! A declaration's types as they are written, which GenType reads (R5c,
+//! CHECKER_REWRITE.md 10.24, decision 177): names of variables, aliases, labels and
+//! attributes from the syntax, the path of a constructor from the row the annotation walk
+//! left where it resolved it.
+
+use super::super::super::graph::NONE;
+use super::super::super::walk::typetexp::arrow_params;
+use super::super::forms::{Written, asked, written};
+use super::builder::Builder;
+use crate::parse_arena::{CoreTypeIdx, StrIdx};
+use crate::parser::ast;
+use crate::types::typecore::convert_arg_label_for_ctx;
+use crate::types::typedtree::{ArrowArg, EnvRef, TCoreTypeIdx, TypedCoreType, TypedCoreTypeDesc};
+
+/// A step of the loop.
+#[derive(Clone, Copy)]
+enum Task {
+    Open(CoreTypeIdx),
+    /// Its children are the last of the types made.
+    Close(CoreTypeIdx),
+}
+
+impl Builder<'_, '_> {
+    /// The parameters of a declaration and its manifest. The variances are the caller's.
+    pub(super) fn written_types(
+        &mut self,
+        tree: &ast::TypeDeclaration,
+    ) -> (Vec<TCoreTypeIdx>, Option<TCoreTypeIdx>) {
+        let params = tree.ptype_params.iter();
+        let params = params.map(|&(param, _)| self.written_type(param)).collect();
+        (
+            params,
+            tree.ptype_manifest.map(|root| self.written_type(root)),
+        )
+    }
+
+    /// The type written at `root`, as `transl_type_aux` (typetexp.ml:281-588) gives it.
+    /// 1 step a node, and `Types::convert` of its type. A loop, no recursion.
+    fn written_type(&mut self, root: CoreTypeIdx) -> TCoreTypeIdx {
+        let parsed = self.parsed;
+        let mut tasks = vec![Task::Open(root)];
+        let mut made: Vec<TCoreTypeIdx> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Open(node) => {
+                    #[cfg(test)]
+                    crate::tc::steps::tick();
+                    tasks.push(Task::Close(node));
+                    let first = tasks.len();
+                    match asked(written(&parsed.get_core_type(node).ptyp_desc)) {
+                        Written::Variable(_) => {}
+                        Written::Arrow(params, result) => {
+                            let params = arrow_params(parsed, params);
+                            tasks.extend(params.iter().map(|param| Task::Open(param.typ)));
+                            tasks.push(Task::Open(result));
+                        }
+                        Written::Tuple(parts) | Written::Constructor(_, parts) => {
+                            tasks.extend(
+                                parsed.type_list(parts).iter().map(|&part| Task::Open(part)),
+                            );
+                        }
+                        Written::Alias(body, _) | Written::Poly(_, body) => {
+                            tasks.push(Task::Open(body));
+                        }
+                    }
+                    tasks[first..].reverse();
+                }
+                Task::Close(node) => {
+                    let core = parsed.get_core_type(node);
+                    let desc = self.written_desc(node, &core.ptyp_desc, &mut made);
+                    let ty = self.held.annotations[node.0 as usize].ty;
+                    let ty = self.types.convert(ty);
+                    made.push(self.typed.push_core_type(TypedCoreType {
+                        ctyp_desc: desc,
+                        ctyp_type: ty,
+                        ctyp_env: EnvRef::NONE,
+                        ctyp_loc: core.ptyp_loc,
+                        ctyp_attributes: core.ptyp_attributes.clone(),
+                    }));
+                }
+            }
+        }
+        made.pop().expect("the root is made")
+    }
+
+    /// The description of `node`, whose children are taken from the end of `made`.
+    fn written_desc(
+        &mut self,
+        node: CoreTypeIdx,
+        desc: &ast::CoreTypeDesc,
+        made: &mut Vec<TCoreTypeIdx>,
+    ) -> TypedCoreTypeDesc {
+        let parsed = self.parsed;
+        let text = |name: StrIdx| parsed.get_string(name).to_string();
+        match asked(written(desc)) {
+            Written::Variable(name) => TypedCoreTypeDesc::Ttyp_var(name.map(text)),
+            Written::Arrow(params, _) => {
+                let params = arrow_params(parsed, params);
+                let result = made.pop().expect("the result");
+                let types = made.drain(made.len() - params.len()..);
+                let args = params.iter().zip(types).map(|(param, typ)| ArrowArg {
+                    attrs: param.attrs.clone(),
+                    lbl: convert_arg_label_for_ctx(&param.lbl, parsed, self.ctx),
+                    // Without the `option` of an optional parameter, as today's.
+                    typ,
+                });
+                TypedCoreTypeDesc::Ttyp_arrow(args.collect(), result)
+            }
+            Written::Tuple(parts) => {
+                let first = made.len() - parsed.type_list(parts).len();
+                let types = self.typed.push_core_type_list(&made[first..]);
+                made.truncate(first);
+                TypedCoreTypeDesc::Ttyp_tuple(types)
+            }
+            Written::Constructor(lid, parts) => {
+                // One `_` that stands for several arguments (typetexp.ml:360-365) is
+                // refused in a declaration, but for the open row of a private type,
+                // which has no tree.
+                let first = made.len() - parsed.type_list(parts).len();
+                let types = self.typed.push_core_type_list(&made[first..]);
+                made.truncate(first);
+                let type_index = self.held.annotations[node.0 as usize].type_index;
+                debug_assert_ne!(type_index, NONE);
+                let path = self.types.path(type_index);
+                TypedCoreTypeDesc::Ttyp_constr(path, lid, types)
+            }
+            Written::Alias(_, name) => {
+                let body = made.pop().expect("the body");
+                TypedCoreTypeDesc::Ttyp_alias(body, name.to_string())
+            }
+            Written::Poly(names, _) => {
+                let names = names.iter().map(|name| text(name.txt)).collect();
+                TypedCoreTypeDesc::Ttyp_poly(names, made.pop().expect("the body"))
+            }
+        }
+    }
+}

@@ -19,6 +19,7 @@ pub mod lower;
 pub(crate) mod untagged_plan;
 pub mod replay;
 pub mod shadow;
+pub(crate) mod shadow_oxc;
 mod dump;
 mod dense;
 mod edit;
@@ -572,6 +573,16 @@ impl Bir {
     /// Borrow a record-rest descriptor's fields.
     pub fn rest_fields(&self, span: RestSpan) -> &[RestField] {
         &self.pools.rest_fields[span.start as usize..(span.start + span.len) as usize]
+    }
+    /// A header for a copy of the literal of `source`, whose `count` parameters
+    /// are the variables from `first` on: the attributes, the location and the
+    /// flags of `source`, but for the table of parameters that are not in a run,
+    /// which these are. The lowering's copy stands in a recursive group where
+    /// its source does. O(1).
+    pub(crate) fn function_copy(&mut self, source: FuncId, first: VarId, count: u32) -> FuncId {
+        let id = self.function_header_from(source, VarSpan { start: first.0, len: count });
+        self.vars.funcs[id.index()].flags = self.function(source).flags & !FuncHeader::INDIRECT_PARAMS;
+        id
     }
     /// Intern a module reference in first-use order.
     pub fn import(&mut self, module: Import) -> ImportId {

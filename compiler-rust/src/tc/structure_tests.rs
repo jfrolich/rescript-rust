@@ -45,7 +45,7 @@ fn new(side: &mut NewSide, text: &str) -> Result<(), Stop> {
 }
 
 /// Whether each program is accepted, by its text and by both checkers.
-fn judged(programs: &[(&str, bool)], before: &str) {
+pub(super) fn judged(programs: &[(&str, bool)], before: &str) {
     let library = Library::new(&[("Dep", DEP)]);
     let mut side = library.worker();
     let mut wrong = Vec::new();
@@ -724,11 +724,7 @@ fn what_leaves_a_scope_through_an_alias_is_not_accepted() {
     ] {
         let declined = Err(Stop::Declined(Declined::PackageType));
         assert_eq!(new(&mut side, text), declined, "{text}");
-        // Today's checker publishes a package that leaves a block by the name it has
-        // there, which its own debug assertion refuses (compiler/ml/ctype.ml:609-614).
-        if !text.contains("module L") {
-            assert!(today(&library, text), "{text}");
-        }
+        assert!(today(&library, text), "{text}");
     }
     for program in [
         "let f = () => {module M = {type t = A}\nmodule L = M\nL.A}",

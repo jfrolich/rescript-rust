@@ -606,7 +606,8 @@ where
                 let published = checked.publish(&checked_unit, deprecated).ok();
                 return Accepted { published, typed: None };
             }
-            if let Some(reader) = unit.whole_tree {
+            let written = matches!(unit.whole_tree, Some(TreeReader::Declarations));
+            if let Some(reader) = unit.whole_tree && !written {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {reader:?}");
                 return Accepted { published: None, typed: None };
             }
@@ -623,7 +624,7 @@ where
             // It opens what the new checker has opened.
             let typed = env.ok().map(|env| {
                 let segment = checked.publish(&checked_unit, deprecated).expect("`rows::missing`");
-                let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone());
+                let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
                 (tctx, typed, env, segment)
             });
             Accepted { published: None, typed }
@@ -2203,6 +2204,17 @@ fn type_mod_error_to_anyhow_styled(
                 filename,
                 *loc,
                 &format_missing_module_message(path, expanded),
+            ),
+            2,
+        )
+        .into(),
+        TypeModError::UnboundPackageType { loc, path } => UserDiagnostic::new(
+            format_compiler_error_report(
+                arena,
+                source,
+                filename,
+                *loc,
+                &format!("Unbound module type {}", path.name()),
             ),
             2,
         )
@@ -7091,7 +7103,18 @@ fn compile_source_to_js_with_options_inner(
                 suppress_info_style,
             ));
         }
-        normalize_signature(type_ctx, &final_env, &simple_signature);
+        if let Err(e) = normalize_signature(type_ctx, &final_env, &simple_signature) {
+            let suppress_info_style =
+                !tctx.warnings.is_empty() && !crate::parser::code_frame::should_enable_color();
+            return Err(type_mod_error_to_anyhow(
+                e,
+                type_ctx,
+                arena,
+                source,
+                filename,
+                suppress_info_style,
+            ));
+        }
         (Some(simple_signature), Some(implementation_coercion))
     } else {
         (None, None)
@@ -7691,7 +7714,16 @@ fn check_compunit_inclusion_for_errors(
         Err(TypeCoreError::InvalidStringEscapeAt { loc }) => {
             return Err(invalid_string_escape_report(type_ctx, filename, &loc));
         }
-        Err(_) => unreachable!("`escaped` only raises an invalid escape"),
+        Err(error) => {
+            return Err(type_mod_error_to_anyhow(
+                error.into(),
+                type_ctx,
+                tctx.arena,
+                &source(),
+                filename,
+                false,
+            ));
+        }
     };
     match inclusion {
         Ok(coercion) => Ok(Some(CompunitInclusion {
@@ -9189,8 +9221,22 @@ pub fn extract_file_config_from_signature(
 /// `Typemod.normalize_signature` (compiler/ml/typemod.ml:1634-1645): run
 /// `Ctype.normalize_type` over the value types of the (simplified)
 /// signature, recursing into module types. typemod.ml:1765-1766 applies it to
-/// `simplify_signature sg`, so shadowed items are left as typed.
+/// `simplify_signature sg`, so shadowed items are left as typed. The members of
+/// a conjunction are compared (ctype.ml:4341-4350), and a package type among
+/// them may be in error.
 pub(crate) fn normalize_signature(
+    type_ctx: &TypeContext,
+    env: &Env,
+    sig: &[crate::types::decl::SignatureItem],
+) -> crate::types::typemod::TypeModResult<()> {
+    normalize_items(type_ctx, env, sig);
+    match type_ctx.package_type_error() {
+        Some(error) => Err(error.at(LocIdx::none())),
+        None => Ok(()),
+    }
+}
+
+fn normalize_items(
     type_ctx: &TypeContext,
     env: &Env,
     sig: &[crate::types::decl::SignatureItem],
@@ -9211,7 +9257,7 @@ fn normalize_modtype(type_ctx: &TypeContext, env: &Env, mty: &crate::types::decl
     use crate::types::decl::ModuleType;
     match mty {
         ModuleType::MtyIdent(_) | ModuleType::MtyAlias(_, _) => {}
-        ModuleType::MtySignature(sig) => normalize_signature(type_ctx, env, sig),
+        ModuleType::MtySignature(sig) => normalize_items(type_ctx, env, sig),
         ModuleType::MtyFunctor { result, .. } => normalize_modtype(type_ctx, env, result),
     }
 }
@@ -10301,7 +10347,7 @@ struct CheckUnit<'a> {
     /// Whether the implementation has an interface; `None` when only the disk
     /// can say. Read by the new checker alone.
     has_interface: Option<bool>,
-    /// Who reads, after the check, what only today's checker gives.
+    /// Who reads more of the typed tree, after the check, than the lowering does.
     whole_tree: Option<TreeReader>,
 }
 
@@ -10554,12 +10600,15 @@ where
     NewRoad::Compiled(Box::new(type_ctx), output)
 }
 
-/// Who reads every type of a typed tree, or how a type is written, which only today's
-/// checker gives. The name is the reason logged as `tc-kept`.
+/// Who reads every type of a typed tree, or how a type is written. Only today's checker
+/// gives that, but for [`TreeReader::Declarations`]; the name is the reason logged as `tc-kept`.
 #[derive(Clone, Copy, Debug)]
 enum TreeReader {
-    /// GenType, for a unit with an annotation or one that such a unit reaches.
+    /// GenType, for a unit with an annotation.
     GenType,
+    /// GenType, for a unit without one that such a unit reaches: how its type declarations
+    /// are written, which `bridge::rows::tree` gives (`main::register_type_declarations`).
+    Declarations,
     /// `-dtypedtree` and the captured intermediates.
     Dump,
     /// A reader of typed trees, and the callers that compile one file or a module.
@@ -10570,14 +10619,17 @@ enum TreeReader {
 ///
 /// GenType looks at no tree of a unit that the build's plan says nobody needs
 /// (`gentype::main`, `unneeded_artifact`): it removes a stale file, by its path.
-fn tree_reader(options: &CompilerOptions) -> Option<TreeReader> {
+fn tree_reader(options: &CompilerOptions, arena: &ParseArena) -> Option<TreeReader> {
     let dumped = |kind: &DumpKind| matches!(kind, DumpKind::TypedTree | DumpKind::TypedTreeLocs);
     if options.typed_trees.is_some() {
         Some(TreeReader::Tool)
     } else if options.capture_intermediates || options.dumps.iter().any(dumped) {
         Some(TreeReader::Dump)
     } else if options.gentype_config.is_some() && !options.check_only && options.gentype_declarations_needed {
-        Some(TreeReader::GenType)
+        match arena.has_gentype_annotations() {
+            true => Some(TreeReader::GenType),
+            false => Some(TreeReader::Declarations),
+        }
     } else {
         None
     }
@@ -10662,6 +10714,17 @@ where
         }) {
             Ok(checked) => checked,
             Err(mismatch) => return (type_ctx, Err(anyhow::Error::msg(mismatch))),
+        };
+        // The check ended where a package type was in error; the error it ended
+        // with there is of the comparison that asked. typemod.ml:1224-1236 has
+        // no location.
+        debug_assert!(
+            typed.is_err() || type_ctx.package_type_error().is_none(),
+            "{filename}: the check went on after the error of a package type"
+        );
+        let typed = match type_ctx.package_type_error() {
+            Some(error) => Err(error.at(LocIdx::none())),
+            None => typed,
         };
         if tctx.derived_fallback {
             // Dropped in dependency order: nothing of this attempt survives.
@@ -10977,7 +11040,7 @@ fn compile_until_js(
             frontend_warning_specs: &frontend_warning_specs,
             derived_plans: options.derived_path.plans_off().is_none(),
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(has_interface),
-            whole_tree: tree_reader(options) },
+            whole_tree: tree_reader(options, arena) },
         UnitSyntax::new(arena, structure, options),
         fallback,
         |tctx, env, syntax| type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -11100,11 +11163,13 @@ fn compile_until_js(
                     ));
                 }
             });
-            if let Err(e) = crate::types::typemod::check_nongen_schemes(
+            let checked = crate::types::typemod::check_nongen_schemes(
                 type_ctx,
                 &final_env,
                 &simple_signature,
-            ) {
+            )
+            .and_then(|()| normalize_signature(type_ctx, &final_env, &simple_signature));
+            if let Err(e) = checked {
                 let warnings = format_type_warnings_lazy(arena, &source, filename, &tctx.warnings);
                 let suppress_info_style =
                     !tctx.warnings.is_empty() && !crate::parser::code_frame::should_enable_color();
@@ -11120,7 +11185,6 @@ fn compile_until_js(
                     ),
                 ));
             }
-            normalize_signature(type_ctx, &final_env, &simple_signature);
         }
 
         // `Env.save_signature` (typemod.ml:1779-1788) renames the bound
@@ -12068,7 +12132,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false),
-            whole_tree: tree_reader(options) },
+            whole_tree: tree_reader(options, arena) },
         // An interface has no derived item that can fall back.
         UnitSyntax::new(arena, signature, options),
         None,

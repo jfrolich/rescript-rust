@@ -1,0 +1,7 @@
+{
+  "name": "@tests/gentype-written-types",
+  "gentypeconfig": { "module": "esmodule" },
+  "sources": ["src"],
+  "package-specs": { "module": "esmodule", "in-source": true },
+  "suffix": ".res.js"
+}

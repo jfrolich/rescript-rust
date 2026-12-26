@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/package_constraint_inner_module_type.res[0m:[2m13:14-22[0m
+
+  11 [2m│[0m }
+  12 [2m│[0m let f = (x: module(P with type N.Q.t = int)) => {
+  [1;31m13[0m [2m│[0m   module M = [1;31munpack(x)[0m
+  14 [2m│[0m   1
+  15 [2m│[0m }
+
+  This module type is not a signature

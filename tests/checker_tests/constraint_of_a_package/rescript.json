@@ -1,0 +1,7 @@
+{
+  "name": "constraint-of-a-package",
+  "sources": ["src"],
+  "dependencies": ["shapes"],
+  "package-specs": { "module": "esmodule", "in-source": true },
+  "suffix": ".res.js"
+}
