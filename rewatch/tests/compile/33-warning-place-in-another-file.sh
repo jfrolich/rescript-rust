@@ -11,7 +11,7 @@ import path from "node:path";
 import {spawn, spawnSync} from "node:child_process";
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rescript-warning-place-")));
-const lib = path.join(root, "src/Lib.res");
+let lib = path.join(root, "src/Lib.res");
 const external = 'external eq: (\'a, \'a) => bool = "%equal"\n';
 function build() {
   const result = spawnSync(process.env.REWATCH_EXECUTABLE, ["build"], {
@@ -21,9 +21,16 @@ function build() {
   assert.equal(result.status, 0, result.stdout + result.stderr);
   return result.stdout + result.stderr;
 }
-// The report without colors.
+// The report without colors; none while a build under watch replaces it.
 function log() {
-  return fs.readFileSync(path.join(root, "lib/rescript/.compiler.log"), "utf8")
+  const file = path.join(root, "lib/rescript/.compiler.log");
+  let text = "";
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return text
     .replace(/\x1b\[[0-9;]*m/g, "")
     .split("\n").filter(line => !line.startsWith("#")).join("\n");
 }
@@ -40,7 +47,7 @@ let watcher;
 try {
   fs.mkdirSync(path.join(root, "src"));
   fs.writeFileSync(path.join(root, "rescript.json"), JSON.stringify({
-    name: "warning-place", sources: "src", warnings: {number: "+102", error: "-a"},
+    name: "warning-place", sources: {dir: "src", subdirs: true}, warnings: {number: "+102", error: "-a"},
   }));
   fs.writeFileSync(lib, `\n\n${external}`);
   fs.writeFileSync(path.join(root, "src/User.res"), "module M: {let eq: ('a, 'a) => bool} = Lib\n");
@@ -60,6 +67,15 @@ try {
   build();
   assert.equal(log(), incremental, "a clean build");
 
+  // The retry with locations records the move too.
+  fs.mkdirSync(path.join(root, "src/sub"));
+  const moved = path.join(root, "src/sub/Lib.res");
+  fs.renameSync(lib, moved);
+  lib = moved;
+  build();
+  assert.ok(log().includes("src/sub/Lib.res:5:1-40"), "the external's file is moved\n" + log());
+  assert.match(build(), /up to date|Compiled 0 modules/, "a build without a change after a move");
+
   watcher = spawn(process.env.REWATCH_EXECUTABLE, ["watch"], {cwd: root, stdio: "ignore"});
   fs.writeFileSync(path.join(root, "src/Other.res"), "let x = 2\n");
   await until(() => fs.existsSync(path.join(root, "lib/rescript/watch.lock")), "the watcher starts");
@@ -75,7 +91,12 @@ try {
   const last = lines;
   await until(() => reports(last), "the last edit under watch");
 } finally {
-  watcher?.kill("SIGINT");
+  // It writes in the project until it is gone.
+  if (watcher && watcher.exitCode === null && watcher.signalCode === null) {
+    const gone = new Promise(resolve => watcher.once("exit", resolve));
+    watcher.kill("SIGINT");
+    await gone;
+  }
   fs.rmSync(root, {recursive: true, force: true, maxRetries: 10, retryDelay: 100});
 }
 JS

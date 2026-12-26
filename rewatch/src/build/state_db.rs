@@ -651,11 +651,19 @@ pub fn write_meta(package: &Package, entries: &[(&str, String)]) {
 }
 
 /// Replace the package's build record with `new`, writing only the rows that
-/// differ from `previous` (what was read at the start of the build). Metadata
-/// keys not in `new` are kept.
+/// differ from `previous` (what was read at the start of the build). A build that
+/// has none, as the retry with source locations, is compared with what is stored:
+/// the rows of a source that is gone must not stay. Metadata keys not in `new` are
+/// kept.
 pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &PackageState) {
-    let empty = PackageState::default();
-    let previous = previous.unwrap_or(&empty);
+    let stored;
+    let previous = match previous {
+        Some(previous) => previous,
+        None => {
+            stored = read(package).unwrap_or_default();
+            &stored
+        }
+    };
     let partial = new.partial;
     let rows_unchanged = if partial {
         new.sources.is_empty() && new.modules.is_empty() && new.deps.is_empty()
