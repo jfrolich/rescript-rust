@@ -16411,8 +16411,9 @@ offer_unit_to_checker
     `check_nongen_schemes`, the usage checks, and freezing the signature.
 
     *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
-    construct the new checker covers, and an interface. `rows::has_tree` leaves a unit
-    with a derived item (231), and one with a module, an alias or an `open`, to the old road. An external of a relative path is an `include`
+    construct the new checker covers, and an interface. `rows::missing` leaves a unit
+    with a derived item (231), and one with a module, an alias or an `open`, to the old
+    road. An external of a relative path is an `include`
     (182), which both roads make by `typemod::include_external_as_value`. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
     today's road. A reader on the new road gets the segment itself, with the digest a converted one
@@ -16422,7 +16423,7 @@ offer_unit_to_checker
     fails on any `tc-left`, counts the units compiled, and compares their JavaScript with the OCaml
     compiler's. A unit accepted and not compiled this way is logged as `tc-kept`, with the reason. Not offered are
     the callers that write a typed tree or give it to a tool, and a compile that reads one
-    (`driver::reads_whole_tree`).
+    (`driver::tree_reader`).
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
     gets a continuation with the `Checked` and the `Segment`. It ends before
     `finish` starts, so no worker is borrowed while a unit is lowered.
@@ -16449,10 +16450,23 @@ offer_unit_to_checker
     does: without it warning 8 of a `let` lacks its hint about `let?`.
     Test: one unit for each kind of warning, under `new`: the old road takes it and today's
     text is printed once.
-    Nor does a unit with a polymorphic variant, an object, a coercion or a pattern `...t` (R6b):
-    `bridge/rows` and `bridge/types` have no form for them yet, and `has_tree` says no when a descriptor
-    of the unit's types is one of a row or an object, or `Rows::formless` is set. Whoever writes those
-    forms takes both conditions out. `t#row` needs a path through the unit there, as in the publication.
+    *A form without a tree* takes the old road, and never stops the bridge. `bridge/forms.rs` says of
+    each kind of expression, pattern, type descriptor and item whether it has one, or which
+    `Missing` it is; no match there has an arm for the rest. The builders match on what it
+    returns and not on the syntax, so a new kind does not compile until it is given an answer, and
+    one that is said to have a tree does not until the builders make it. `rows::missing` asks it of every
+    item, every node the walk left, every pattern and every descriptor of the unit, before `publish`;
+    the driver logs the answer as `tc-kept`. So whoever teaches the checker a form does nothing here,
+    and whoever builds its tree moves one line from `Missing` to a form.
+
+    The compiler does not see a new meaning of a node that has a tree already. Three of those
+    are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a mark
+    of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not, has no tree), and a
+    new field of `PexpFun`. A member or a declaration with a new representation is not: for that
+    the JavaScript is compared with the OCaml compiler's (`scripts/tc_coverage.py`).
+
+    Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
+    (R6b), and derived items (231). `t#row` needs a path through the unit, as in the publication.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
     is given, through today's constructor of `PortablePersStruct`; so the
     fingerprint, the hashes by item and `published_digest` are the same functions over
@@ -16501,7 +16515,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the units of the build's plan (`plan_gentype`): the annotated ones and those they reach |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.
@@ -16759,14 +16773,27 @@ need no node are taken out of `enter_ident`; the others exist.
 | Obligation | Calls | Falls back beside that |
 |---|---|---|
 | `Value` | the lookup and uses of `enter_ident`, `use_scheme`, skeleton, `unify` with the instance on the left | the skeleton applies it and it is no arrow of that many parameters after `expand_head`; an external whose primitive reads its syntax, or with an optional parameter |
-| `Type` | `Annot::find_type`; with a variable, one unification | another arity; a parameter that is constrained |
+| `Type` | `Annot::find_type`; with a variable, one unification | it has parameters: a plan names no such type |
 | `Label`, read or updated | `Walker::label`, `plain_label`, two unifications | |
-| `Label`, built | `Scopes::find`, the owner of the first candidate | it is not the label at the field's position of the one record; that record is private; a label is left over |
-| `Label` of an inline record | `Walker::label` with the type of the record | as above |
+| `Label`, built | `Scopes::find`, the owner of the first candidate | that record is private. That the labels are all of one record, in order, is the plan's: it writes those of the declaration before it, with one variable for the record |
+| `Label` of an inline record | `Walker::label` with the type of the record | |
 | `Constructor` | `Scopes::find` for a plain name, `Walker::constructor` for a path; `construct_types` | not of the owner stated; another arity; a result of its own; private where it is built |
 | `Literal` | `pattern::literal`, one unification | |
 | `Equal` | two skeletons, one unification | |
 | `NotJsonIdentity` | one expansion of the declaration, then the chains of manifests of the part and of the JSON type (`same_type`), without today's bound of 64: 1 step each, no write | the two ends are one type; the part or the JSON type has parameters |
+
+     Today's checker also asks what no plan of `spice_ppx/plan/` can break. These are not asked here, and a new kind of
+     plan that breaks one of the reasons needs the condition back, or a wrong plan is accepted:
+
+     - *A parameter of a `Type` is constrained.* Every `Type` is written with arity 0, which is still asked (and is a
+       debug assertion), so there is no parameter.
+     - *A label belongs to another record than the one before it.* The labels of a record share one variable for the
+       record (`record.rs`, `variant.rs`), so the unification with it fails.
+     - *A label is not at the field's position, or one is left over.* The plan writes one obligation for each label of
+       the declaration, in its order, and the item follows that declaration directly: no other record of these labels
+       can come between, and a recursive group has no plan. The names then give the positions.
+     - *The function left after the applied arguments has not one parameter more* (a debug assertion). The obligation
+       of that value has asked for its number of parameters.
 
 223. **Several candidates with warning 41 on** fall back, as today: only the general form says the warning.
      Something deprecated is reported as in an expression, at the place of the obligation.
@@ -16868,6 +16895,19 @@ obligation.
   then `@spice type t = array<plain>`. R6g, under `RESCRIPT_CHECKER=both`, once the driver takes units with derived items.
 - *A record with a spread*, `@spice type t = {...r, x: int}`: declines as `RecordSpread` in the scan of declarations. R6e
   takes that away. Today's checker refuses its codec, so what is to come is a refusal.
+- *A constructor of the JSON type with an inline record*, a library with `String({s: string})`, `Object` or `Array` so, and
+  `@spice type t = {x: int}`: declines as `InlineRecord`. Today's checker takes such a constructor only when it is the
+  declaration's own (`cstr_inlined`, `of != Owner::Declared`, `types/derived.rs`) and refuses the unit.
+  `Walker::constructor_obligation` has no such condition, so it would be a wrong accept. The slice that takes inline
+  records adds the condition, `Stop::General`, and the program to `CONDITIONS`.
+- *A private type of the unit*, `@spice.encode type t = private A(int) | B`, which today's checker accepts, and the same with
+  `@spice.decode`, which it refuses: decline as `PrivateType`. The conditions are there
+  (`first_member` of a built label, `constructor_obligation`), untested for a type of the unit. The slice that takes private
+  types: `a_codec_of_a_private_type_waits_for_private_types` fails then and says what is to come.
+- *A name of the library that comes by an `include`*, or is a functor's parameter: `Spice`, `JSON`, `Option` or `Array`.
+  They decline as `Include` or `ModuleType`, so no plan is judged there yet. One that the unit declares in a module, by an
+  alias or by an `open` is judged: `a_unit_that_replaces_a_part_of_the_library`, plan against general form against today's
+  checker. The slices of `include` and functors add their programs to its table.
 
 **Unsure.** (1) Whether a member of another unit found by a path has the spelling of the alias in the instance as
 today's checker prints it; the printed types decide. (2) Whether `Walker::label` and today's `label_access` agree when the

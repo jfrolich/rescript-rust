@@ -10,9 +10,10 @@ use super::super::name_table;
 use super::super::publication::{FIRST_STAMP, Publisher, stamp_of};
 use super::super::rows::Extras;
 use super::super::scope::{Binder, Key, Scopes};
-use super::super::segment::{EXTENDED, ExtraDescriptor};
+use super::super::segment::EXTENDED;
 use super::super::unit::Worker;
 use super::super::walk::WalkState;
+use super::forms::{Extra, asked, descriptor};
 use crate::ident::{Ident, IdentFlags, unit_stamp};
 use crate::name::Name;
 use crate::types::context::TypeContext;
@@ -167,13 +168,12 @@ impl<'a> Types<'a> {
                 self.children(node.b, arity);
                 match node.head & EXTENDED {
                     0 => TypeDesc::Ttuple(self.ctx.new_type_list(&self.children)),
-                    _ => match self.extras.descriptors[node.a as usize] {
-                        ExtraDescriptor::Poly => TypeDesc::Tpoly {
+                    _ => match asked(descriptor(self.extras.descriptors[node.a as usize])) {
+                        Extra::Poly => TypeDesc::Tpoly {
                             body: self.children[0],
                             vars: self.ctx.new_type_list(&self.children[1..]),
                         },
-                        ExtraDescriptor::Univar(name) => TypeDesc::Tunivar(self.opt_name(name)),
-                        other => unreachable!("a unit with {other:?} declines"),
+                        Extra::Univar(name) => TypeDesc::Tunivar(self.opt_name(name)),
                     },
                 }
             }
