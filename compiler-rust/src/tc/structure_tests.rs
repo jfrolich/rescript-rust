@@ -1081,7 +1081,7 @@ fn a_type_through_an_alias_leaves_by_its_own_name() {
         // The first alias is used before the second is bound.
         (
             "module M = {module L = Dep\nlet x = L.A\nlet r = ref(N)\nmodule K = Dep\nlet y = L.A}\nlet () = M.r.contents = S((M.x, M.y))\nlet a = M.r",
-            "cell<&1(opt<&2(tuple(&3(Dep.t), &4(Dep.t)))>)>",
+            "cell<&1(opt<&2(tuple(&3(Dep.t), @3))>)>",
         ),
     ] {
         let text = format!("{CELL}type z<'a> = K | Z('a)\n{program}");
