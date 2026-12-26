@@ -1069,9 +1069,9 @@ impl ForeignTypes {
                             } = &mut *scopes;
                             let slot = &units[unit as usize];
                             let segment = &*slot.segment;
-                            let text = segment.text(name);
-                            let name = segment_names.name(names, slot, name).0;
-                            c.extras.names.add(name, text);
+                            let string = name;
+                            let name = segment_names.name(names, slot, string).0;
+                            c.extras.names.add(name, || segment.text(string));
                             // A cell a field: only an open row settles one, and
                             // a declaration's is a private type's, never written.
                             let mutable = segment.signature.mutabilities[mutability as usize];
@@ -1163,9 +1163,9 @@ impl ForeignTypes {
             #[cfg(test)]
             super::steps::tick();
             let mut field = segment.signature.row_fields[at as usize];
-            let text = segment.text(field.name);
-            field.name = segment_names.name(names, slot, field.name).0;
-            c.extras.names.add(field.name, text);
+            let string = field.name;
+            field.name = segment_names.name(names, slot, string).0;
+            c.extras.names.add(field.name, || segment.text(string));
             if matches!(field.kind, RowFieldKind::Either { .. }) {
                 field.link = link;
                 link += 1;
