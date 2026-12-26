@@ -30,6 +30,10 @@ pub static EXITS: Round = Round {
 /// O(visited nodes), with one dense entry per catch header. Source labels
 /// are arbitrary signed integers cast to u32, so only label-to-CatchId uses
 /// the arena's existing sparse index.
+///
+/// The round runs before any inlining, where a label is one catch's. After
+/// it, copies of a catch share their label in the Lambda and their count in
+/// `lam_pass_exits.rs`; a round there has to add the counts of the copies.
 pub(crate) fn count(b: &Bir, root: NodeId) -> Vec<u32> {
     enum Work {
         Node(NodeId),
