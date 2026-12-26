@@ -26,6 +26,7 @@ use crate::driver::{
     typecheck_interface_source_in_process,
 };
 use crate::js_ir::ModuleFormat;
+use crate::parser::ast::{ExpressionDesc, StructureItemDesc};
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
 use crate::types::thread_store::stores_made;
@@ -330,6 +331,35 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         }
         assert_eq!(kept(), Some(missing), "{text}");
     }
+}
+
+/// The arena keeps the types of `let f: type a. ..` beside the pattern, and `value_constraint`
+/// is all that says so. The checker declines them today, so the forms are asked directly.
+#[test]
+fn a_let_with_a_type_of_its_own_has_no_form() {
+    let item = |text: &str| {
+        let (arena, structure) = decl_oracle::parsed(text);
+        let unit = decl_oracle::unit_of(&arena, &structure);
+        super::bridge::forms::item(&arena, unit.items.item(&arena, 0)).err()
+    };
+    let inner = |text: &str| {
+        let (arena, structure) = decl_oracle::parsed(text);
+        let StructureItemDesc::Pstr_eval(evaluated) = &structure[0].pstr_desc else {
+            panic!("{text} is an expression");
+        };
+        let mut desc = &arena.get_expanded_expr(evaluated.0).pexp_desc;
+        if let ExpressionDesc::Pexp_braces(braces) = desc {
+            desc = &arena.get_expanded_expr(braces.expr).pexp_desc;
+        }
+        assert!(matches!(desc, ExpressionDesc::Pexp_let(_)), "{text}");
+        super::bridge::forms::expression(&arena, desc).err()
+    };
+    let own = Some(Missing::LocallyAbstractType);
+    assert_eq!(item("let f: type a. a => a = x => x"), own);
+    assert_eq!(item("let g = 1 and f: type a. a => a = x => x"), own);
+    assert_eq!(item("let f: int => int = x => x"), None);
+    assert_eq!(inner("{let f: type a. a => a = x => x\nf(1)}"), own);
+    assert_eq!(inner("{let f: int => int = x => x\nf(1)}"), None);
 }
 
 /// A mark on a pattern that nobody has given a tree, one of no meaning yet too.
@@ -808,6 +838,17 @@ fn declarations(
     text: &str,
 ) -> String {
     use crate::gentype::main::type_declarations_of_module;
+    compile_for_gentype(registry, road, opens, text);
+    let kept = type_declarations_of_module(GENTYPED);
+    assert_eq!(kept.len(), 1, "{text}");
+    format!("{:#?}", kept[0].1.decode())
+}
+
+/// The unit [`compile_for_gentype`] compiles.
+const GENTYPED: &str = "GentypeOfTheFork";
+
+/// Compiles a unit GenType is to know the declarations of.
+fn compile_for_gentype(registry: &ModuleRegistry, road: CheckerChoice, opens: &[&str], text: &str) {
     // A directory that is not there: nothing is written.
     let root = std::env::temp_dir().join("gentype-of-the-fork");
     let file = root.join("src/GentypeOfTheFork.res");
@@ -821,12 +862,8 @@ fn declarations(
     ];
     let config = crate::gentype::config::build_config_from_cli_args(None, &flags);
     options.gentype_config = Some(Arc::new(config));
-    let name = "GentypeOfTheFork";
-    let done = compile_source_in_process(text, file, name, &options, registry, false, None);
+    let done = compile_source_in_process(text, file, GENTYPED, &options, registry, false, None);
     done.unwrap_or_else(|error| panic!("{text}: {error}"));
-    let kept = type_declarations_of_module(name);
-    assert_eq!(kept.len(), 1, "{text}");
-    format!("{:#?}", kept[0].1.decode())
 }
 
 #[test]
@@ -863,13 +900,10 @@ fn gentype_reads_the_declarations_as_they_are_written() {
         ),
         ("type p<_, 'n> = array<'n>", "\"n\""),
         (
-            "/** said */ type t = {/** a field */ @as(\"b\") a: int, mutable c?: string}",
+            "/** said */ type t = {/** a field */ a: int, mutable c?: string}",
             "a field",
         ),
-        (
-            "@tag(\"kind\") type t = | @as(1) A | B({x: int}) | C(int, string)",
-            "kind",
-        ),
+        ("type t = | A | C(int, Far.mine)", "mine"),
         ("type t", "TypeDeclaration"),
     ];
     for (text, holds) in texts {
@@ -890,8 +924,10 @@ fn gentype_reads_the_declarations_as_they_are_written() {
     let new = declarations(&library.registry, CheckerChoice::New, &["Far"], text);
     assert!(compiled());
     assert_eq!(old, new);
-    // A private and a repeated declaration, by whichever road.
+    // Those the new checker does not take, by whichever road.
     for text in [
+        "type t = {@as(\"b\") a: Far.mine}",
+        "@tag(\"kind\") type t = | @as(1) A | B({x: int})",
         "type t = private Far.mine",
         "type t<'a> = private Far.N.d<'a>",
         "type t<'p, 'q> = Far.u<'p, 'q> = {x: 'p, y: 'q}",
@@ -911,17 +947,19 @@ fn gentype_reads_the_declarations_as_they_are_written() {
     assert!(!compiled());
 }
 
-/// 1 step a node of a written type and what `Types::convert` costs, on a list.
+/// 1 step a node of a written type and what `Types::convert` costs. The nested type is
+/// ten times shorter: GenType's own translation copies it at each level, on both roads.
 #[test]
 fn written_types_are_linear() {
     let cost = |count: usize| {
         let library = Library::new(&[]);
         let wide = vec!["int"; count].join(", ");
-        let deep = format!("{}int{}", "array<".repeat(count), ">".repeat(count));
+        let depth = count / 10;
+        let deep = format!("{}int{}", "array<".repeat(depth), ">".repeat(depth));
         [format!("type t = ({wide})"), format!("type t = {deep}")].map(|text| {
             steps::scope(|| {
                 let _ = compiled();
-                declarations(&library.registry, CheckerChoice::New, &[], &text);
+                compile_for_gentype(&library.registry, CheckerChoice::New, &[], &text);
                 assert!(compiled());
             })
         })
