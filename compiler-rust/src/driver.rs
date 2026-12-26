@@ -619,15 +619,13 @@ where
             }
             let type_ctx = made.get_or_init(|| attempt_type_context(unit, None));
             type_ctx.set_current_time(types::next_stamp(checked));
-            let (mut tctx, env) = in_process_type_check_context(type_ctx, unit, syntax.arena, unit.mode);
+            let mut tctx = unit_type_check_context(type_ctx, unit, syntax.arena, unit.mode);
             tctx.derived_census = syntax.arena.derived_census.clone();
-            // It opens what the new checker has opened.
-            let typed = env.ok().map(|env| {
-                let segment = checked.publish(&checked_unit, deprecated).expect("`rows::missing`");
-                let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
-                (tctx, typed, env, segment)
-            });
-            Accepted { published: None, typed }
+            // Without the opens: the tree names what the new checker resolved.
+            let env = crate::types::env::initial_env(type_ctx);
+            let segment = checked.publish(&checked_unit, deprecated).expect("`rows::missing`");
+            let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
+            Accepted { published: None, typed: Some((tctx, typed, env, segment)) }
         },
     );
     match &answer {
@@ -10283,6 +10281,24 @@ fn in_process_type_check_context<'a>(
     arena: &'a ParseArena,
     mode: crate::types::context::CheckMode,
 ) -> (TypeCheckContext<'a>, crate::types::typemod::TypeModResult<Env>) {
+    let mut tctx = unit_type_check_context(type_ctx, unit, arena, mode);
+    let env = initial_type_env(
+        &mut tctx,
+        &unit.file_config.open_modules(unit.options),
+        unit.file_config.nopervasives(unit.options),
+        unit.module_name,
+    );
+    (tctx, env)
+}
+
+/// [`in_process_type_check_context`] without an environment: the units, the options and
+/// the warnings of the unit.
+fn unit_type_check_context<'a>(
+    type_ctx: &'a TypeContext,
+    unit: &CheckUnit<'a>,
+    arena: &'a ParseArena,
+    mode: crate::types::context::CheckMode,
+) -> TypeCheckContext<'a> {
     let CheckUnit { options, registry, module_name, file_config,
         frontend_warning_specs, .. } = *unit;
     type_ctx.set_explain_mode(mode);
@@ -10300,13 +10316,7 @@ fn in_process_type_check_context<'a>(
     apply_file_config_warning_options(&mut tctx, file_config);
     let pers_env = unit_persistent_env(type_ctx, registry, module_name, options);
     tctx.set_persistent_env(pers_env);
-    let env = initial_type_env(
-        &mut tctx,
-        &file_config.open_modules(options),
-        file_config.nopervasives(options),
-        module_name,
-    );
-    (tctx, env)
+    tctx
 }
 
 /// The persistent environment a unit is checked in: the registry's units, the

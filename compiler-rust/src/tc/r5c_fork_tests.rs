@@ -575,6 +575,38 @@ fn an_expression_compiles_as_todays() {
     }
 }
 
+/// Externals of another unit: named by its unit, through an alias, and after an `-open` of
+/// either; called, given on, and with fewer arguments.
+#[test]
+fn an_external_of_another_unit_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Low",
+            "type u = unit\nexternal same: 'a => 'a = \"%identity\"\nexternal less: ('a, 'a) => bool = \"%lessthan\"\n@val external v: string = \"v\"\n@val external done: int => unit = \"done\"\n@val external also: int => u = \"also\"\n@module(\"m\") external f: (~a: int=?, int) => string = \"f\"\n@send external g: (string, int) => int = \"g\"\n@set external q: (string, int) => unit = \"q\"\n@variadic @module(\"m\") @scope(\"s\") external j: array<string> => string = \"j\"\n@return(nullable) @val external n: int => option<int> = \"n\"\n@inline let i = 3\nmodule M = {\n  let one = 1\n  @module(\"./near\") external near: int => int = \"near\"\n  external id: 'a => 'a = \"%identity\"\n}",
+        ),
+        ("Mid", "module L = Low\nmodule K = Low.M"),
+    ]);
+    let written = [
+        "let x = {L}same(1)\nlet f = {L}same\nlet y = {L}less(1, 2)\nlet z = {L}less(\"a\", \"b\")\nlet l = {L}less",
+        "let x = {L}v\nlet f = x => {L}done(x)\nlet g = {L}done\nlet h = x => {L}also(x)\nlet i = {L}i\nlet () = {L}also(1)",
+        "let x = {L}f(1)\nlet y = {L}f(~a=2, 3)\nlet f = {L}f(~a=1, ...)\nlet g = {L}f\nlet z = {L}g(x, 1)\nlet s = (o, t) => {L}f(~a=?o, t)\nlet q = () => {L}q(x, z)",
+        "let x = {L}j([\"a\"])\nlet f = y => {L}j(y)\nlet o = {L}n(1)\nlet g = {L}n",
+        "let x = {K}near(1)\nlet f = {K}near\nlet y = {K}id({K}one)\nlet a = [{K}one, {K}one]",
+    ];
+    for (opens, unit, module) in [
+        (&["Pervasives"][..], "Low.", "Low.M."),
+        (&["Pervasives"][..], "Mid.L.", "Mid.K."),
+        (&["Pervasives", "Low"][..], "", "M."),
+        (&["Pervasives", "Mid"][..], "L.", "K."),
+        (&["Pervasives", "Mid.L", "Mid.K"][..], "", ""),
+    ] {
+        let texts = written.map(|text| text.replace("{L}", unit).replace("{K}", module));
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        compile_as_todays(&library, &[opens], &texts);
+    }
+}
+
 /// Parameters with defaults, whose variable `<l>Opt` nobody wrote: where its number stands
 /// among those of the others, and its name beside others of the same text.
 const DEFAULTS: &[&str] = &[

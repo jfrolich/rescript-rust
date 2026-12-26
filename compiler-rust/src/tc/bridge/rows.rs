@@ -215,7 +215,8 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
 }
 
 /// The tree of the unit held, for which [`missing`] said `None`, and `segment` its
-/// publication. `env` is the environment the unit starts with. `check` is a context whose
+/// publication. `env` is the environment of the predefined types: nothing is looked up by
+/// name, so nothing is opened (decision 179). `check` is a context whose
 /// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
 /// as well (decision 165).
 ///
@@ -244,8 +245,7 @@ pub(crate) fn tree<T: Tree>(
     let mut items = Vec::with_capacity(unit.items.len());
     let split = Types::split(checked.worker(), ctx);
     let held = split.1;
-    let (typed, loaded) = (&mut check.typed, &mut check.persistent_env);
-    let mut builder = Builder::new(split, ctx, typed, unit.arena, &env, loaded);
+    let mut builder = Builder::new(split, ctx, &mut check.typed, unit.arena, &env);
     let (mut ends, mut arities) = (held.w.item_ends.iter(), held.w.arities.iter());
     // The values of the items before, in `WalkState::exports`.
     let mut bound = 0;
@@ -429,12 +429,11 @@ fn text(arena: &ParseArena, name: ast::StringLoc) -> Located<String> {
     }
 }
 
-/// A value of an interface that a later one of its name hides.
+/// A value of which nobody reads more than its type.
 fn regular(ty: TypeExprRef) -> ValueDescription {
     ValueDescription {
         val_type: ty,
         val_kind: crate::types::decl::ValueKind::ValReg,
-        // Nobody reads the three of a hidden value.
         val_loc: crate::types::DeclLoc::none(),
         val_attributes: Default::default(),
         val_path: None,

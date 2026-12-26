@@ -13,7 +13,8 @@ pub struct ExprRow {
     pub ty: Ty,
     /// The scope the node stands in (`exp_env`).
     pub scope: u32,
-    /// The `Resolved` of an identifier; the member of a field or a
+    /// The `Resolved` of an identifier, of which an import names a row of
+    /// `ForeignTypes::values`; the member of a field or a
     /// constructor; `cases::switch_row` of a match; of a record its first word
     /// in [`Rows::fields`], and of `{}` its type index; of a function its first
     /// entry in [`Rows::partial`] when a parameter's pattern can fail; [`NONE`]

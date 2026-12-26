@@ -464,6 +464,10 @@ impl<'s> Rebuild<'s> {
         self.strs[index as usize]
     }
 
+    fn externals(&self) -> Externals<'s> {
+        Externals::new(self.seg)
+    }
+
     /// O(1) after a string's first use, which interns it once.
     fn name(&mut self, index: u32) -> Name {
         if let Some(name) = self.names[index as usize] {
@@ -482,27 +486,6 @@ impl<'s> Rebuild<'s> {
     /// O(length): an owned string; NONE for none.
     fn opt_string(&self, index: u32) -> Option<String> {
         (index != NONE).then(|| self.text(index).to_owned())
-    }
-
-    /// O(total length): owned strings of a range of `indices`.
-    fn string_list(&self, range: Range) -> Vec<String> {
-        slice(&self.pools.indices, range)
-            .iter()
-            .map(|&index| self.text(index).to_owned())
-            .collect()
-    }
-
-    /// O(total length): owned pairs of a range of `string_pairs`.
-    fn string_pairs(&self, range: Range) -> Vec<(String, String)> {
-        slice(&self.pools.string_pairs, range)
-            .iter()
-            .map(|pair| {
-                (
-                    self.text(pair.first).to_owned(),
-                    self.text(pair.second).to_owned(),
-                )
-            })
-            .collect()
     }
 
     /// O(1) after a string's first use: an identifier row's identifier, with
@@ -1341,7 +1324,7 @@ impl<'s> Rebuild<'s> {
         let val_kind = if value.primitive == NONE {
             ValueKind::ValReg
         } else {
-            ValueKind::ValPrim(Arc::new(self.primitive(value.primitive)))
+            ValueKind::ValPrim(Arc::new(self.externals().primitive(value.primitive)))
         };
         ValueDescription {
             val_type: self.root(value.ty),
@@ -1577,7 +1560,7 @@ impl<'s> Rebuild<'s> {
                 }
             }
             AttributePayloadRow::Structure(pairs) => {
-                AttributePayload::Structure(self.string_pairs(pairs))
+                AttributePayload::Structure(self.externals().string_pairs(pairs))
             }
             AttributePayloadRow::SemanticString(row) => {
                 let row = pools.semantic_strings[row as usize];
@@ -1595,7 +1578,7 @@ impl<'s> Rebuild<'s> {
                 }))
             }
             AttributePayloadRow::StrTuple(texts) => {
-                AttributePayload::StrTuple(self.string_list(texts))
+                AttributePayload::StrTuple(self.externals().string_list(texts))
             }
         }
     }
@@ -1614,9 +1597,51 @@ impl<'s> Rebuild<'s> {
             size_64: row.size_64,
         })
     }
+}
+
+/// The externals of a segment, each read alone: its strings are read where they stand.
+#[derive(Clone, Copy)]
+pub(super) struct Externals<'s> {
+    seg: &'s Segment,
+    pools: &'s SignaturePools,
+}
+
+impl<'s> Externals<'s> {
+    pub(super) fn new(seg: &'s Segment) -> Externals<'s> {
+        Externals {
+            seg,
+            pools: &seg.signature,
+        }
+    }
+
+    /// `Segment::text`.
+    fn text(&self, index: u32) -> &'s str {
+        self.seg.text(index)
+    }
+
+    /// O(total length): owned strings of a range of `indices`.
+    fn string_list(&self, range: Range) -> Vec<String> {
+        slice(&self.pools.indices, range)
+            .iter()
+            .map(|&index| self.text(index).to_owned())
+            .collect()
+    }
+
+    /// O(total length): owned pairs of a range of `string_pairs`.
+    fn string_pairs(&self, range: Range) -> Vec<(String, String)> {
+        slice(&self.pools.string_pairs, range)
+            .iter()
+            .map(|pair| {
+                (
+                    self.text(pair.first).to_owned(),
+                    self.text(pair.second).to_owned(),
+                )
+            })
+            .collect()
+    }
 
     /// O(the primitive's FFI description).
-    fn primitive(&self, row: u32) -> PrimitiveDescription {
+    pub(super) fn primitive(&self, row: u32) -> PrimitiveDescription {
         let primitive = self.pools.primitives[row as usize];
         let prim_kind = match primitive.kind {
             PrimitiveKindRow::Intrinsic => PrimKind::KindIntrinsic,
@@ -3189,7 +3214,7 @@ mod tests {
             ffi::Attr::Unwrap,
         ];
         for (row, expected) in attrs.iter().zip(expected_attrs) {
-            assert_eq!(rebuild.ffi_attribute(*row), expected);
+            assert_eq!(rebuild.externals().ffi_attribute(*row), expected);
         }
         let expected_kinds = [
             ffi::DeclKind::DeclVal {
@@ -3230,7 +3255,9 @@ mod tests {
             .enumerate()
         {
             assert_eq!(
-                rebuild.external_declaration(declarations[index]),
+                rebuild
+                    .externals()
+                    .external_declaration(declarations[index]),
                 ffi::ExternalDecl {
                     kind,
                     module_: module_.clone(),
@@ -3252,12 +3279,16 @@ mod tests {
             ffi::ReturnWrapper::ReturnNullUndefinedToOpt,
         ];
         for (call, wrapper) in calls.iter().zip(expected_wrappers) {
-            let ffi::ExternalFfi::FfiBs(params, return_wrapper, declaration) = rebuild.ffi(*call)
+            let ffi::ExternalFfi::FfiBs(params, return_wrapper, declaration) =
+                rebuild.externals().ffi(*call)
             else {
                 panic!("a call");
             };
             assert_eq!(return_wrapper, wrapper);
-            assert_eq!(declaration, rebuild.external_declaration(declarations[0]));
+            assert_eq!(
+                declaration,
+                rebuild.externals().external_declaration(declarations[0])
+            );
             let labels: Vec<_> = params.iter().map(|param| param.arg_label).collect();
             assert_eq!(labels, call_labels);
             assert!(
@@ -3266,7 +3297,7 @@ mod tests {
                     .all(|param| param.arg_type == expected_attrs_first())
             );
         }
-        let ffi::ExternalFfi::FfiObjCreate(params) = rebuild.ffi(object) else {
+        let ffi::ExternalFfi::FfiObjCreate(params) = rebuild.externals().ffi(object) else {
             panic!("an object creation");
         };
         let labels: Vec<_> = params
@@ -3302,12 +3333,12 @@ mod tests {
             ffi::InlineConst::ConstFloat(owned("text")),
         ];
         for (row, expected) in inlines.iter().zip(expected_inlines) {
-            assert_eq!(rebuild.inline_constant(*row), expected);
+            assert_eq!(rebuild.externals().inline_constant(*row), expected);
         }
         let kinds: Vec<_> = primitives
             .iter()
             .map(|row| {
-                let primitive = rebuild.primitive(*row);
+                let primitive = rebuild.externals().primitive(*row);
                 assert_eq!(primitive.prim_name, "text");
                 assert_eq!(primitive.prim_arity, 2);
                 assert!(primitive.prim_native_float && !primitive.prim_from_constructor);
@@ -3316,7 +3347,7 @@ mod tests {
             .collect();
         assert!(matches!(kinds[0], PrimKind::KindIntrinsic));
         assert!(
-            matches!(&kinds[1], PrimKind::KindExternal(external) if **external == rebuild.ffi(calls[0]))
+            matches!(&kinds[1], PrimKind::KindExternal(external) if **external == rebuild.externals().ffi(calls[0]))
         );
         assert!(
             matches!(&kinds[2], PrimKind::KindInlineConst(constant) if **constant == ffi::InlineConst::ConstString(owned("text")))

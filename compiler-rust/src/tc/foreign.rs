@@ -279,15 +279,16 @@ pub struct Origin {
     pub spelling: u32,
 }
 
-/// A value of another unit that this unit uses: 12 bytes.
+/// A value of another unit that this unit uses, one row a spelling: 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-struct ForeignValue {
+pub struct ForeignValue {
     /// A row of `Scopes::imported_members`.
-    member: u32,
-    spelling: u32,
+    pub member: u32,
+    /// The spelling of its module, `NONE` without an alias on the way.
+    pub spelling: u32,
     /// What the walk keeps for it, `WalkState::schemes`.
-    scheme: u32,
+    pub scheme: u32,
 }
 
 /// The table of a worker: which declarations of the units it knows this unit
@@ -304,11 +305,11 @@ pub struct ForeignTypes {
     /// The types entered in this unit.
     pub rows: Vec<ForeignType>,
     /// By row of `Scopes::imported_members`, for a value without a spelling: its
-    /// row of `WalkState::schemes`, or `NONE`; one beyond the end has none. The
+    /// row of `values`, or `NONE`; one beyond the end has none. The
     /// entries are the worker's, what they hold is the unit's, as in `slots`.
     value_slots: Vec<u32>,
-    /// The values used in this unit.
-    values: Vec<ForeignValue>,
+    /// The values used in this unit, which an identifier's `ExprRow::resolved` names.
+    pub values: Vec<ForeignValue>,
     /// By [`Name`]: the type index of a predefined type, or `NONE`; a name
     /// beyond the end is none. Written once, by
     /// [`ForeignTypes::set_predefined`].
@@ -328,7 +329,7 @@ pub struct ForeignTypes {
     pub spellings: Vec<Spelling>,
     /// By [`module_key`] of a module: its spelling; by spelling and
     /// declaration, with [`TYPE_KEY`]: the type index; by spelling and member,
-    /// with [`VALUE_KEY`]: the scheme. A hash
+    /// with [`VALUE_KEY`]: the row of `values`. A hash
     /// map because no dense index of such pairs exists. Asked once a
     /// component of a path that has an alias and never by an expansion. Its
     /// keys are those of `spellings`, `rows` and `values`, which empty it.
@@ -409,7 +410,7 @@ impl ForeignTypes {
             + self.exception_rows.len()
     }
 
-    /// What [`ForeignTypes::set_value`] kept for a value, or `NONE`. O(1): one
+    /// The row of `values` that [`ForeignTypes::set_value`] made, or `NONE`. O(1): one
     /// load, or one probe of `spelled` for a path through an alias.
     #[inline]
     pub fn known_value(&self, member: u32, spelling: u32) -> u32 {
@@ -421,24 +422,25 @@ impl ForeignTypes {
         known.copied().unwrap_or(NONE)
     }
 
-    /// Amortized O(1): `scheme` is kept for a value that had none.
-    pub fn set_value(&mut self, member: u32, spelling: u32, scheme: u32) {
+    /// Amortized O(1): `scheme` is kept for a value that had no row, and its row given.
+    pub fn set_value(&mut self, member: u32, spelling: u32, scheme: u32) -> u32 {
         debug_assert!(member < VALUE_KEY);
+        let row = self.values.len() as u32;
         if spelling == NONE {
             let at = member as usize;
             if at >= self.value_slots.len() {
                 self.value_slots.resize(at + 1, NONE);
             }
-            self.value_slots[at] = scheme;
+            self.value_slots[at] = row;
         } else {
-            self.spelled
-                .insert(key(spelling, member | VALUE_KEY), scheme);
+            self.spelled.insert(key(spelling, member | VALUE_KEY), row);
         }
         self.values.push(ForeignValue {
             member,
             spelling,
             scheme,
         });
+        row
     }
 
     /// The type of a value, row `value` of the `values` of `origin`'s unit, as
