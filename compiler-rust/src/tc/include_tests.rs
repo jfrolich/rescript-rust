@@ -8,6 +8,8 @@ use super::include::{How, Includes, Mismatch, Tables, Wanted};
 use super::module::Structure;
 use super::name_table::Name;
 use super::scope::{POSITIVE, Scopes, USED};
+use super::unit::Unit;
+use super::walk::ErrorKind;
 use super::{Stop, steps};
 
 fn side_of(want: &str) -> NewSide {
@@ -904,6 +906,66 @@ fn a_chain_of_repeated_private_types_ends() {
     let (small, large) = (steps_at(100), steps_at(1_000));
     println!("{small} steps at 100, {large} at 1,000");
     assert!(large <= 110 * small, "{small} {large}");
+}
+
+/// The place of the error when weak variables got their types before the inclusion
+/// failed: the text there in the implementation, or none for an error of the file. OCaml was
+/// asked for each, and says the same place.
+#[test]
+fn a_refused_inclusion_has_the_place_of_the_item() {
+    use crate::parse_arena::LocIdx;
+    const TYPES: &str = "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N | S('a)\n";
+    const R: &str = "let r = {contents: N}";
+    for (interface, implementation, place) in [
+        (
+            "let r: cell<opt<int>> = {contents: N}\nlet s: cell<opt<string>> = {contents: N}",
+            format!("{R}\nlet s = r"),
+            Some("s"),
+        ),
+        (
+            "let s: cell<opt<string>> = {contents: N}\nlet r: cell<opt<int>> = {contents: N}",
+            format!("{R}\nlet s = r"),
+            Some("r"),
+        ),
+        (
+            "let r: (cell<opt<int>>, int) = ({contents: N}, 1)",
+            "let q = {contents: N}\nlet r = (q, \"a\")".to_string(),
+            Some("r"),
+        ),
+        (
+            "let r: cell<opt<int>> = {contents: N}\ntype u = int",
+            format!("{R}\ntype u = string"),
+            Some("type u = string"),
+        ),
+        (
+            "let r: cell<opt<int>> = {contents: N}\nexception E(int)",
+            format!("{R}\nexception E(string)"),
+            None,
+        ),
+        (
+            "let r: cell<opt<int>> = {contents: N}\nlet t = 1\nlet u = 1",
+            R.to_string(),
+            None,
+        ),
+    ] {
+        let mut side = Library::new(&[("Case", &format!("{TYPES}{interface}"))]).worker();
+        let text = format!("{TYPES}{implementation}");
+        let (arena, structure) = parsed(&text);
+        let unit = Unit {
+            has_interface: true,
+            ..unit_of(&arena, &structure)
+        };
+        let answer = side.worker.walk(&unit, &mut side.units);
+        assert_eq!(answer, Err(Stop::Error), "{text}");
+        let error = side.worker.w.error.expect("an error");
+        assert_eq!(error.kind, ErrorKind::NotIncluded, "{text}");
+        let found = (error.loc != NONE).then(|| {
+            let loc = LocIdx(error.loc);
+            &text[arena.loc_start(loc).cnum as usize..arena.loc_end(loc).cnum as usize]
+        });
+        assert_eq!(found, place, "{text}");
+        side.worker.reset();
+    }
 }
 
 /// The runtime items of a module in the order of their binders are those of OCaml's
