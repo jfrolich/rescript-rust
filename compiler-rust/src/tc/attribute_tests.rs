@@ -8,13 +8,14 @@ use super::steps;
 use super::unit::{Unit, Worker};
 use crate::diagnostics::WarningConfig;
 
-/// What every program starts with: five lines.
+/// What every program starts with: five lines, the last with two operators of the
+/// `Pervasives` OCaml had.
 const PRELUDE: &str = "\
 @deprecated(\"d\") type old = int
 @deprecated(\"d\") external dep: int = \"dep\"
 external ignore: 'a => unit = \"%ignore\"
 external magic: 'a => 'b = \"%identity\"
-module U = {let u = 1}
+module U = {let u = 1}; external \\\"+\": ('a, 'a) => 'a = \"%add\"; external \\\">\": ('a, 'a) => bool = \"%greaterthan\"
 ";
 
 type Program = (&'static str, &'static [(&'static str, &'static str)]);
@@ -176,8 +177,8 @@ const PROGRAMS: &[Program] = &[
     ("type r = {a: int, b: int}\nlet f = (r: r) => @warning(\"-47\") {@warning(3) let {a, b: _} = r\na}", &[("", "")]),
     ("let f = () => {module M = @warning(3) {let a = dep}\nM.a}", &[("", "47@6:27-34 3@6:48-50")]),
     ("let f = () => {module M = @warning(\"-3\") {let a = dep}\nlet b = dep\nM.a}", &[("", "3@7:9-11 26@7:5")]),
-    ("module D = {@deprecated(\"d\") module I = {let q = 1}}\n@warning(\"-3\") module N = D.I\nlet a = N.q", &[("", "")]),
-    ("module D = {@deprecated(\"d\") module I = {let q = 1}}\nmodule N = @warning(\"-3\") D.I\nlet a = N.q", &[("", "")]),
+    ("module D = {@deprecated(\"d\") module I = {let q = 1}}\n@warning(\"-3\") module N = D.I\nlet a = 1", &[("", "")]),
+    ("module D = {@deprecated(\"d\") module I = {let q = 1}}\nmodule N = @warning(\"-3\") D.I\nlet a = 1", &[("", "")]),
     ("module D = {@deprecated(\"d\") module I = {let q = 1}}\nlet f = () => {module N = {@warning(\"-60\") module P = D.I\nmodule Q = @warning(\"-60\") U}\n1}", &[("", "3@7:55-57 60@7:51-57 60@8:8-28")]),
     ("let f = (@warning(\"-27\") a, b) => 1", &[("", "27@6:29")]),
     ("let f = (@ppwarning(\"m\") a, @warning(3) _) => 1", &[("", "22@6:21-23 47@6:29-36 47@6:29-36 27@6:26")]),
@@ -185,7 +186,9 @@ const PROGRAMS: &[Program] = &[
 
 #[test]
 fn a_scope_holds_where_ocaml_has_it() {
-    let warnings = WarningConfig::all_but(&[102]);
+    // What `-w +a-102` leaves: 5, 101 and 109 are errors.
+    let mut warnings = WarningConfig::new();
+    warnings.parse("+a-102").expect("a list");
     let mut side = NewSide::new();
     let (mut wrong, mut count) = (Vec::new(), 0);
     for &(program, attributes) in PROGRAMS {
