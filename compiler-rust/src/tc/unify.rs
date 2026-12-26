@@ -136,7 +136,7 @@ pub enum FrameKind {
     /// A pair whose heads are not expanded yet, below the parameters of the
     /// expansion under way: `left` and `right` are the pair, which goes into
     /// the trace of a clash above, and `extra` the node reached
-    /// ([`super::expand::RIGHT`]). Popped: [`Checker::expand_on_frames`] goes
+    /// (`expand::RIGHT`). Popped: `Checker::expand_on_frames` goes
     /// on, and then the pair is unified. (R5a-8)
     Expanding,
     /// The parameters of an expansion, below the pair of one of them:
@@ -354,7 +354,7 @@ pub struct Checker {
     /// the speculation of `Mode::Explain`.
     pub depth: u32,
     /// Whether an expansion unified a parameter with its argument since
-    /// [`Checker::occur_expanding`], the one reader, cleared it: the part of
+    /// `Checker::occur_expanding`, the one reader, cleared it: the part of
     /// `type_changed` (compiler/ml/ctype.ml:1410, 2238) its walk can meet.
     pub expansion_unified: bool,
     /// The explicit stack of [`Checker::unify`].

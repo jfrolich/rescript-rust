@@ -754,7 +754,7 @@ pub struct ChainRow {
     /// beside a `NONE` node.
     pub type_index: u32,
     /// What the list continues with, or `NONE`: the row of the node whose
-    /// expansion made this one, or that node with [`OWN_LINK`] when it has no
+    /// expansion made this one, or that node with `OWN_LINK` when it has no
     /// arguments (made while GADT instances are traced).
     pub parent: u32,
     /// The index of slot 0 in the list pool. The entry is live while that
