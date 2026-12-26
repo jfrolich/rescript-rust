@@ -1,18 +1,29 @@
 //! What the checks of a match ask, answered by the tables of the walk.
 
-use super::check::{Found, Host, On, Runtime};
+use super::check::{Found, Host, Literal, On, Runtime};
 use super::matrix::{Node, RowIs, SOME_OTHER_TAG, Tag, Types};
 use super::print;
 use crate::parse_arena::{LocIdx, ParseArena};
+use crate::tc::Stop;
 use crate::tc::decl::{MEMBER_OPTIONAL, predefined_index};
-use crate::tc::graph::{NONE, Ty};
+use crate::tc::expand::ExpandMode;
+use crate::tc::graph::{CONSTR, NONE, Ty};
 use crate::tc::members::Run;
 use crate::tc::name_table::Name;
 use crate::tc::pattern::{Pats, PossibleMode};
 use crate::tc::scope::{Key, WarningKind};
+use crate::tc::segment::{LiteralRow, RuntimeConstructorRow, Segment};
 use crate::tc::walk::Walker;
-use crate::tc::{Declined, Stop};
+use crate::types::variant_runtime::{ConstructorCase, LiteralTag};
 use std::cell::Cell;
+
+/// One constructor at run time, where its variant is declared.
+enum CaseOf<'a> {
+    /// Its name; whether it is a constant.
+    Plain(&'a str, bool),
+    Own(&'a ConstructorCase),
+    Foreign(&'a Segment, RuntimeConstructorRow),
+}
 
 /// The walk, asked about one match.
 pub(super) struct Asked<'w, 'a> {
@@ -51,6 +62,26 @@ impl<'w, 'a> Asked<'w, 'a> {
 
     fn run(&self, owner: u32) -> Run {
         self.walker.known_members(owner)
+    }
+
+    /// The declaration of a type of another unit. O(1).
+    fn foreign(&self, owner: u32) -> Option<(&Segment, u32)> {
+        self.walker.foreign_declaration(self.run(owner))
+    }
+
+    /// The constructor of `owner` at `position` as it is at run time. O(1), and a
+    /// binary search of the unit's declarations that say so.
+    fn case_of(&self, owner: u32, position: u32) -> CaseOf<'_> {
+        if let Some((segment, declaration)) = self.foreign(owner) {
+            return CaseOf::Foreign(segment, segment.cases(declaration)[position as usize]);
+        }
+        let decls = &self.walker.decls;
+        if let Some(layout) = decls.layout(owner) {
+            return CaseOf::Own(&layout.constructors[position as usize]);
+        }
+        let member = self.run(owner).first + position;
+        let constant = decls.members[member as usize].types().is_empty();
+        CaseOf::Plain(self.member_text(member), constant)
     }
 
     fn member_text(&self, member: u32) -> &str {
@@ -136,8 +167,20 @@ impl Host for Asked<'_, '_> {
     fn constructor_name(&self, member: u32) -> &str {
         self.member_text(member)
     }
-    fn constructor_at(&self, _owner: u32, _position: u32) -> &str {
-        unreachable!("asked of an untagged variant only")
+    fn constructor_at(&self, owner: u32, position: u32) -> &str {
+        match self.case_of(owner, position) {
+            CaseOf::Plain(name, _) => name,
+            CaseOf::Own(case) => match case {
+                ConstructorCase::Constant(tag) => tag.name.as_str(),
+                ConstructorCase::Block(block) => block.tag().name.as_str(),
+            },
+            CaseOf::Foreign(segment, case) => {
+                let (RuntimeConstructorRow::Constant { name, .. }
+                | RuntimeConstructorRow::Tagged { name, .. }
+                | RuntimeConstructorRow::Untagged { name, .. }) = case;
+                segment.text(name)
+            }
+        }
     }
     fn tag_name(&self, tag: u32) -> &str {
         match tag {
@@ -153,16 +196,68 @@ impl Host for Asked<'_, '_> {
     fn is_absent(&self, pat: u32) -> bool {
         self.walker.is_absent(pat)
     }
-    /// A declaration of the unit that is untagged declines in the scan; one of
-    /// another unit does here. (R6e)
     fn is_untagged(&self, owner: u32) -> bool {
-        if self.walker.is_foreign_untagged(owner) {
-            self.stop(Stop::Declined(Declined::VariantRuntime));
-        }
-        false
+        self.walker.is_untagged(owner)
     }
-    fn runtime(&self, _owner: u32, _position: u32) -> Runtime<'_> {
-        unreachable!("asked of an untagged variant only")
+    /// `pattern_literal` (compiler/ml/parmatch.ml:2275): a `bool` is one, and `()`,
+    /// `list{}` and `None` are none.
+    fn runtime(&self, owner: u32, position: u32) -> Runtime<'_> {
+        if owner == predefined_index("bool") {
+            return Runtime::Constant(Literal::Bool(position == 1));
+        }
+        if [
+            predefined_index("unit"),
+            predefined_index("list"),
+            predefined_index("option"),
+        ]
+        .contains(&owner)
+        {
+            return Runtime::Tagged;
+        }
+        match self.case_of(owner, position) {
+            CaseOf::Plain(name, true) => Runtime::Constant(Literal::String(name)),
+            CaseOf::Plain(_, false) => Runtime::Tagged,
+            CaseOf::Own(ConstructorCase::Constant(tag)) => Runtime::Constant(match &tag.literal {
+                LiteralTag::String(text) => Literal::String(text),
+                LiteralTag::Int(value) => Literal::Int(*value),
+                LiteralTag::Float(text) => Literal::Float(text),
+                LiteralTag::BigInt(text) => Literal::Bigint(text),
+                LiteralTag::Bool(value) => Literal::Bool(*value),
+                LiteralTag::Null => Literal::Null,
+                LiteralTag::Undefined => Literal::Undefined,
+            }),
+            CaseOf::Own(ConstructorCase::Block(block)) => match block.is_untagged() {
+                true => Runtime::Untagged,
+                false => Runtime::Tagged,
+            },
+            CaseOf::Foreign(segment, RuntimeConstructorRow::Constant { literal, .. }) => {
+                Runtime::Constant(match segment.signature.literals[literal as usize] {
+                    LiteralRow::String(text) => Literal::String(segment.text(text)),
+                    LiteralRow::Int(value) => Literal::Int(value),
+                    LiteralRow::Float(text) => Literal::Float(segment.text(text)),
+                    LiteralRow::BigInt(text) => Literal::Bigint(segment.text(text)),
+                    LiteralRow::Bool(value) => Literal::Bool(value),
+                    LiteralRow::Null => Literal::Null,
+                    LiteralRow::Undefined => Literal::Undefined,
+                })
+            }
+            CaseOf::Foreign(_, RuntimeConstructorRow::Untagged { .. }) => Runtime::Untagged,
+            CaseOf::Foreign(_, RuntimeConstructorRow::Tagged { .. }) => Runtime::Tagged,
+        }
+    }
+    fn holds_bool(&mut self, owner: u32, position: u32) -> bool {
+        let member = self.member(owner, position);
+        let types = self.walker.decls.members[member as usize].types();
+        // An inline record, or a member that stopped the check.
+        if types.len() != 1 {
+            return false;
+        }
+        let ty = self.walker.decls.types[types.start];
+        let c = &mut *self.walker.annot.c;
+        let head = c.expand_head(ty, ExpandMode::Safe).unwrap_or(ty);
+        let head = c.g.repr(head);
+        let node = c.g.nodes[head.0 as usize];
+        node.tag() == CONSTR && node.a == predefined_index("bool")
     }
     fn bool_owner(&self) -> u32 {
         predefined_index("bool")

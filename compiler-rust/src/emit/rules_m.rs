@@ -1,13 +1,12 @@
 //! The rules of the primitives, J-M0 and J-M2 to J-M13 of BACKEND_LOWERING 6,
 //! over the builder's handles (THREE_TREES 11.4, "T6j: the rules of the
-//! primitives"), but for the elements of a literal (J-M11, `project`). J-M1 is in `emit/rules_logic.rs`, J-M14 in `emit/rules_s.rs`.
+//! primitives"). J-M1 is in `emit/rules_logic.rs`, J-M14 in `emit/rules_s.rs`.
 //!
 //! A rule consumes its operands, as in `emit/rules_e.rs`. A loop takes a node
 //! away on each turn, and what is dropped is released: a rule costs one step
 //! per turn, and one per node released. Nothing here recurses. A rule reads the
 //! rows of its operands where those are, so an operand a substitution brought
 //! decides as one the node was built with.
-#![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 use super::builder::{Builder, J, Kind, Mark, Row, flag, num, recycle};
 use super::builder_copy::Named;
 use super::builder_program::Imported;
@@ -15,6 +14,8 @@ use super::rules_e::{Ground, is_op};
 use crate::js_ir::Kind as Module;
 use crate::js_ir::op::BinOp;
 use crate::lambda::js_exp_make::ocaml_int32_pow;
+use crate::lambda::lam_compat::FieldRef;
+use crate::lambda::lam_tag_info::FieldAt;
 use crate::string_literal::TemplateSegment;
 use oxc_ast::ast::*;
 
@@ -279,6 +280,32 @@ impl<'a> Builder<'a> {
         let Some(literal) = value.row.int() else { return self.bnot(value) };
         self.drop_value(value, ground);
         self.int(!literal)
+    }
+
+    /// J-M11 (`js_exp_make.ml:530`, `:546` and `:565`, `array_index`,
+    /// `array_index_by_int` and `record_access`): the element `field` names in a
+    /// literal without effect, or `value` back. In a record it is the one
+    /// `TagInfo::field_at` finds, `undefined` for a field the
+    /// literal does not write. The cost of `field_at`, one step per operand, and
+    /// the releases.
+    pub fn project_rule(&mut self, value: J<'a>, field: FieldRef<'_>, ground: &mut impl Ground) -> Result<J<'a>, J<'a>> {
+        if !matches!(value.row.kind, Kind::Array | Kind::BlockLit) || !value.row.has(flag::STRICT) {
+            return Err(value);
+        }
+        let count = self.arity(&value.expr);
+        let found = if value.row.kind == Kind::BlockLit {
+            ground.tag(self.shape(value.row).info).field_at(field, count)
+        } else {
+            usize::try_from(field.position).ok().filter(|at| *at < count).map_or(FieldAt::Missing, FieldAt::Written)
+        };
+        match found {
+            FieldAt::Written(at) => Ok(self.keep_operand(value, at, ground)),
+            FieldAt::NotWritten => {
+                self.drop_value(value, ground);
+                Ok(self.undefined(false))
+            }
+            FieldAt::Missing => Err(value),
+        }
     }
 
     /// J-M11 (`js_exp_make.ml:598` and `:611`, `poly_var_tag_access` and

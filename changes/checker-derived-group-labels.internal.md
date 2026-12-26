@@ -1,0 +1,1 @@
+- Check a derived decoder from the general form when another type of its group, declared before it without `rec`, has its field names, in the new type checker.

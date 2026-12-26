@@ -21,7 +21,16 @@ STAGES = ("lambda-bridge", "lambda-norm", "lambda-flatten", "lambda-exits", "lam
           "js-bridge", "lower")
 
 
-def summarize(directory, stage, prefix=None):
+# The ratchet entry for the units that are known to fall back: by stage and
+# corpus, each by its path with its reason. They are written by hand, never by
+# `--record`, and stand outside the counts, so a corpus that is otherwise fully
+# supported still gains no other fallback.
+KNOWN = "known-fallbacks"
+
+
+def summarize(directory, stage, prefix=None, known=None):
+    """The counts of a stage without the units of `known`, a reason by unit.
+    Each of those must fall back for its reason and no other."""
     reasons = collections.Counter()
     identical = 0
     units = {}
@@ -41,6 +50,11 @@ def summarize(directory, stage, prefix=None):
             if report["identical"]:
                 raise RuntimeError("contradictory shadow result")
             units.setdefault(report["unit"], set()).add(report["unsupported"])
+    for unit, reason in (known or {}).items():
+        found = units.pop(unit, None)
+        if found != {reason}:
+            raise RuntimeError(f"{stage}: {unit}: recorded with the fallback {reason!r}, found "
+                               f"{'no report' if found is None else sorted(found) or 'none'}")
     for outcomes in units.values():
         if outcomes:
             reasons[min(outcomes)] += 1
@@ -143,8 +157,11 @@ def ratchet(results, naming):
     return recorded
 
 
-def write_record(path, results, naming):
-    path.write_text(json.dumps(ratchet(results, naming), indent=2, sort_keys=True) + "\n")
+def write_record(path, results, naming, known=None):
+    recorded = ratchet(results, naming)
+    if known:
+        recorded[KNOWN] = known
+    path.write_text(json.dumps(recorded, indent=2, sort_keys=True) + "\n")
 
 
 def check(actual, baseline):
@@ -193,6 +210,8 @@ def main():
                RESCRIPT_RUNTIME=str(ROOT / "packages/@rescript/runtime"),
                RUST_TARGET=args.target, REWATCH_TARGET=args.target,
                REWATCH_BIN=str(binary))
+    baseline = json.loads(RATCHET.read_text())
+    known = baseline.get(KNOWN, {})
     results = {stage: {} for stage in STAGES}
     rules = {}
     lowering_work = {}
@@ -225,7 +244,7 @@ def main():
             prefix = ROOT / folder if folder else None
             lowering_work[corpus] = lower_counts(reports, prefix)
             for stage in STAGES:
-                results[stage][corpus] = summarize(reports, stage, prefix)
+                results[stage][corpus] = summarize(reports, stage, prefix, known.get(stage, {}).get(corpus))
                 if not results[stage][corpus]["units"]:
                     raise RuntimeError(
                         f"{stage}: {corpus}: no shadow reports (mode was not exercised)")
@@ -252,9 +271,9 @@ def main():
               f"uncompared {counts['uncompared']}, adopted_nodes {counts['adopted_nodes']}, "
               f"sum of (d) {counts['differences']}")
     if args.record:
-        write_record(RATCHET, results, naming)
+        write_record(RATCHET, results, naming, known)
     else:
-        check(ratchet(results, naming), json.loads(RATCHET.read_text()))
+        check(ratchet(results, naming), baseline)
         print("Backend coverage ratchet passed")
     differing = {corpus: counts["differences"] for corpus, counts in naming.items() if counts["differences"]}
     if differing:

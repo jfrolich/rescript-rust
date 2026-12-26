@@ -12,7 +12,7 @@
 //! elements with a variable of their own are declared where the replay opens
 //! the list (`splice::open_list`), and the replay writes the status of a
 //! declaration where it reaches it ([`status`]).
-use super::js::{Js, JsxHead, Pools, Read, Replacement};
+use super::js::{Js, TagStep, Pools, Read, Replacement};
 use super::js_stmt::JsStmt;
 use super::names::{Log, ScopeId, ScopeRow};
 use super::rest::Fresh;
@@ -61,7 +61,8 @@ pub(crate) struct Projected {
     /// References to their variables, one step each.
     pub projected_sites: usize,
     /// Functions passed to find where a read stands, nodes passed to find
-    /// the JSX tag around it: one step each.
+    /// the JSX tag around it, nodes read in the values that the pass does not
+    /// map: one step each.
     pub projected_climbed: usize,
     /// Reads that became an element.
     pub projected_reads: usize,
@@ -91,10 +92,12 @@ pub(crate) struct Projections {
     /// Per node id whether it stands in a JSX tag that is printed as it is:
     /// `UNKNOWN`, `INSIDE`, `OUTSIDE`. Empty unless the unit preserves JSX.
     tags: Vec<u8>,
-    /// Per node id whether it stands in the value of a dead declaration that
-    /// the pass does not map (`Plan::unmapped`): `UNKNOWN`, `INSIDE`,
-    /// `OUTSIDE`. Empty in a unit without one.
-    unmapped: Vec<u8>,
+    /// Per node id whether it is a reference or a function literal in the value
+    /// of a dead declaration that the pass does not map (`Plan::unmapped`).
+    /// Empty in a unit without one.
+    unmapped: Vec<bool>,
+    /// The variables of those declarations that are still declared, ascending.
+    values: Vec<VarId>,
     /// Per element of the block in hand whether an assignment writes it. Empty
     /// for a block nothing writes to, almost every one.
     written: Vec<bool>,
@@ -122,8 +125,8 @@ const OUTSIDE: u8 = 2;
 /// bytes of its name. For a block of a recursive group the functions around
 /// each read, each once per block ([`stands_before`]); in a unit that
 /// preserves JSX the owners of each read, each once ([`in_tag`]), and one
-/// write per node; the same in a unit with a value the pass does not map
-/// ([`in_unmapped`]). A unit with such a recursive block writes once per function
+/// write per node; in a unit with a value the pass does not map one step per
+/// node of those values and one write per node ([`JsStmt::inside`]). A unit with such a recursive block writes once per function
 /// of it. O(1) in a unit without such a declaration. Nothing is
 /// allocated once the storage has held a unit of this size, but the
 /// variables.
@@ -135,10 +138,13 @@ pub(crate) fn project<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>, 
         storage.passed.clear();
         storage.tags.clear();
         storage.unmapped.clear();
-        plan.unmapped(a, |node| {
-            storage.unmapped.resize(js.id_bound(a) as usize, UNKNOWN);
-            storage.unmapped[node as usize] = INSIDE;
-        });
+        plan.unmapped(&mut storage.values);
+        if !plan.unmapped.is_empty() || !storage.values.is_empty() {
+            let unmapped = &mut storage.unmapped;
+            unmapped.resize(js.id_bound(a) as usize, false);
+            let read = js.inside(a, (&plan.unmapped, &storage.values), |id| !std::mem::replace(&mut unmapped[id as usize], true));
+            storage.done.projected_climbed += read as usize;
+        }
         for at in 0..storage.blocks.len() {
             storage.classify(js, a, plan, at, &mut fresh);
         }
@@ -161,10 +167,7 @@ impl Projections {
     fn classify<B: JsStmt>(&mut self, js: &mut B, a: &mut Pools, plan: &mut Plan<B>, at: usize, fresh: &mut Fresh<'_>) {
         self.done.projected_blocks += 1;
         let Block { var, .. } = self.blocks[at];
-        if !self.unmapped.is_empty()
-            && let Some(binder) = a.vars.binder(var)
-            && self.in_unmapped(js, a, binder.0)
-        {
+        if self.declares_unmapped(js, a, var) {
             return;
         }
         let first = self.elements.len();
@@ -272,7 +275,7 @@ impl Projections {
             };
             // The pass does not see an assignment in such a value either, and
             // then replaces the other reads of what it writes: not copied.
-            if !self.stays(js, a, at, site, row) && (self.unmapped.is_empty() || !self.in_unmapped(js, a, reference)) {
+            if !self.stays(js, a, at, site, row) && !self.is_unmapped(reference) {
                 self.done.projected_reads += 1;
                 js.replace_read(a, reference, with);
             }
@@ -382,44 +385,55 @@ impl Projections {
     /// a lowercase name, which JSX reads as an intrinsic element (#7432).
     /// Cost: one step per owner of the reference that no call has passed.
     fn in_tag<B: Js>(&mut self, js: &B, a: &Pools, reference: u32) -> bool {
-        let is_tag = |at| matches!(js.kind_of(a, at), Kind::Dot | Kind::Index) && matches!(js.jsx_head(a, at), Some((JsxHead::Tag, _)));
-        stands_in(js, a, (&mut self.tags, &mut self.climb), &mut self.done, reference, is_tag)
+        self.tags.resize(js.id_bound(a) as usize, UNKNOWN);
+        self.climb.clear();
+        let mut at = reference;
+        let found = loop {
+            if self.tags[at as usize] != UNKNOWN {
+                break self.tags[at as usize];
+            }
+            self.done.projected_climbed += 1;
+            self.climb.push(at);
+            match js.toward_tag(a, at) {
+                TagStep::Up(above) => at = above,
+                TagStep::InTag => break INSIDE,
+                TagStep::Outside => break OUTSIDE,
+            }
+        };
+        for &passed in &self.climb {
+            self.tags[passed as usize] = found;
+        }
+        found == INSIDE
     }
 
-    /// Whether the node `id` stands in a value that the pass does not map: in
-    /// it every read of a block stays and no block is taken apart
-    /// (js_pass_flatten_and_mark_dead.ml:190). Asked only in a unit that has
-    /// one. Cost: one step per owner of the node that no call has passed.
-    fn in_unmapped<B: Js>(&mut self, js: &B, a: &Pools, id: u32) -> bool {
-        stands_in(js, a, (&mut self.unmapped, &mut self.climb), &mut self.done, id, |_| false)
+    /// Whether the reference with the id `reference` stands in a value that the
+    /// pass does not map (js_pass_flatten_and_mark_dead.ml:190): in it every
+    /// read of a block stays. O(1).
+    fn is_unmapped(&self, reference: u32) -> bool {
+        self.unmapped.get(reference as usize) == Some(&true)
     }
-}
 
-/// Whether the node `id` is, or stands in, one that `known` has as `INSIDE` or
-/// that `is` accepts; `known` has the answer for every node passed after it.
-/// Cost: one step per owner of the node that `known` has no answer for.
-fn stands_in<B: Js>(js: &B, a: &Pools, (known, climb): (&mut Vec<u8>, &mut Vec<u32>), done: &mut Projected, id: u32, is: impl Fn(u32) -> bool) -> bool {
-    known.resize(js.id_bound(a) as usize, UNKNOWN);
-    climb.clear();
-    let mut at = id;
-    let found = loop {
-        if known[at as usize] != UNKNOWN {
-            break known[at as usize];
+    /// Whether the block `var` is declared in such a value, or is one: it is not
+    /// taken apart then. O(1), and the resolution of its scope.
+    fn declares_unmapped<B: JsStmt>(&self, js: &B, a: &mut Pools, var: VarId) -> bool {
+        if self.unmapped.is_empty() {
+            return false;
         }
-        done.projected_climbed += 1;
-        climb.push(at);
-        if is(at) {
-            break INSIDE;
+        let log = &mut a.js_scope.as_mut().expect("lowering scope").names;
+        let home = log.home(var).0;
+        if home == ScopeRow::GONE {
+            return false;
         }
-        match js.owner(a, at) {
-            Some(owner) => at = owner,
-            None => break OUTSIDE,
+        if self.values.binary_search(&var).is_ok() {
+            return true;
         }
-    };
-    for &passed in climb.iter() {
-        known[passed as usize] = found;
+        let row = log.resolve(home);
+        if row == ScopeId::PROGRAM.0 {
+            return false;
+        }
+        let function = log.rows[row as usize].function;
+        js.literal(a, function).is_some_and(|literal| self.is_unmapped(literal))
     }
-    found == INSIDE
 }
 
 /// The site at `next` in the chain of its variable, and its row when it is a
