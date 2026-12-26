@@ -4,6 +4,7 @@
 use super::Declined;
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::graph::NONE;
+use super::nested_values::{WarningRow, compare_rows};
 use super::report::report;
 use super::scope::WarningKind;
 use super::unit::{Opens, Unit};
@@ -42,14 +43,34 @@ pub(super) fn said<'a>(lines: impl Iterator<Item = &'a str>) -> String {
 
 pub(super) fn new_reports(side: &mut NewSide, opens: &[String], text: &str) -> Vec<String> {
     let (arena, structure) = parsed(text);
+    // As `todays_reports`: 109 for one has no text yet.
+    let mut warnings = WarningConfig::new();
+    warnings.parse(RAISED).expect("a list");
     let unit = Unit {
         opens: Opens {
             nopervasives: true,
             modules: opens,
         },
+        warnings: &warnings,
         ..unit_of(&arena, &structure)
     };
     reports_of(side, &unit, text)
+}
+
+/// `compare_rows` of what [`todays_reports`] and [`new_reports`] answer: how many further
+/// texts of warning 8 were let through.
+pub(super) fn compare_reports(today: &[String], new: &[String]) -> Result<usize, String> {
+    let row = |report: &String| {
+        let (place, text) = report.split_once(' ').expect("a place first");
+        let guarded = "this pattern-matching is not exhaustive";
+        WarningRow {
+            place: place.to_string(),
+            missing_case: text.starts_with("You forgot to handle") || text.starts_with(guarded),
+            text: text.to_string(),
+        }
+    };
+    let rows = |reports: &[String]| reports.iter().map(row).collect::<Vec<_>>();
+    compare_rows(&rows(today), &rows(new))
 }
 
 /// The warnings of a unit the new checker accepts.
@@ -191,15 +212,15 @@ pub(super) const PROGRAMS: &[(&str, usize)] = &[
         1,
     ),
     ("type rec a = {x: t, y: int} and b = {y: t}\ntype c = t", 4),
-    ("let a = (Old.Ex(1), Ex(2), Eq)\nlet f = x => switch x { | Ex(_) => 1 | _ => 2 }", 3),
+    (
+        "let a = (Old.Ex(1), Ex(2), Eq)\nlet f = x => switch x { | Ex(_) => 1 | _ => 2 }",
+        3,
+    ),
     (
         "@deprecated(\"no\") exception E(int)\n@deprecated exception B\n@deprecated({migrate: 1}) exception C\n@deprecated({reason: \"r\", migrate: 1}) exception D\nexception F = E\nlet a = [E(1), B, C, D, F(1)]",
         3,
     ),
-    (
-        "let f = c => { while c { assert(false) }; 1 }",
-        1,
-    ),
+    ("let f = c => { while c { assert(false) }; 1 }", 1),
     ("let f = () => { @deprecated(\"l\") exception L; L }", 1),
     ("type rec a = K(int) | L and b = L | K", 2),
     ("let f = r => { let {x} = (r: Old.r); x }", 1),
@@ -313,6 +334,85 @@ fn the_warnings_of_a_unit_are_todays() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Units with an operand that OCaml types a second time, with the expected type
+/// (`translate_unified_ops`, compiler/ml/typecore.ml:4369-4487): how many warnings
+/// today's checker says and how many ours, and the further texts among today's
+/// (CHECKER_DEPARTURES.md, W-1). OCaml says as many as today's.
+#[test]
+fn an_operand_says_its_warnings_once() {
+    let before = "@deprecated(\"d\") external dep: int = \"%dep\"\nexternal magic: 'a => 'b = \"%identity\"\n";
+    let library = Library::new(&[("Pervasives", "external \\\"+\": ('a, 'a) => 'a = \"%add\"")]);
+    let opens = ["Pervasives".to_string()];
+    let mut side = library.worker();
+    let closed = "let f = x => (switch x {| #A => magic(1) | _ if false => magic(3)}) + {let _ = (x: [#A | #B])\n1}";
+    for (text, todays, ours, further) in [
+        ("let a = 1 + dep", 2, 1, 0),
+        ("let a = 1 + (2 + dep)", 4, 1, 0),
+        ("let a = dep + 1", 1, 1, 0),
+        ("let f = () => 1 + {let x = 2\n3}", 2, 1, 0),
+        ("let f = (a: int, y) => a + switch y {| 1 => 2}", 2, 1, 0),
+        (
+            "let f = y => 1 + switch y {| Some(z) => 2 | None => 3}",
+            1,
+            1,
+            0,
+        ),
+        (closed, 2, 1, 1),
+    ] {
+        let text = format!("{before}{text}");
+        let old = todays_reports(&library, &opens, &text);
+        let new = new_reports(&mut side, &opens, &text);
+        assert_eq!(
+            (old.len(), new.len()),
+            (todays, ours),
+            "{text}\n{old:#?}\n{new:#?}"
+        );
+        assert_eq!(compare_reports(&old, &new), Ok(further), "{text}");
+        if further == 1 {
+            assert!(
+                old[0].contains("some other tag") && old[1].contains("| #B"),
+                "{old:#?}"
+            );
+            assert_eq!(old[0], new[0]);
+        }
+    }
+    // As errors the verdict is the same.
+    for (text, fatal) in [
+        ("let a = 1 + dep", true),
+        ("let a = 1 + 2", false),
+        (closed, true),
+    ] {
+        let text = format!("{before}{text}");
+        let options = CompilerOptions {
+            check_only: true,
+            nopervasives: true,
+            open_modules: opens.to_vec(),
+            warning_specs: vec!["-a+3+8".to_string()],
+            warning_error_specs: vec!["+3+8".to_string()],
+            ..Default::default()
+        };
+        let registry = &library.registry;
+        let today =
+            compile_source_in_process(&text, "Case.res", "Case", &options, registry, false, None);
+        assert_eq!(today.is_err(), fatal, "{text}");
+        let mut warnings = WarningConfig::new();
+        warnings.parse("-a+3+8").expect("a list");
+        warnings.parse_as_error("+3+8").expect("a list");
+        let (arena, structure) = parsed(&text);
+        let unit = Unit {
+            warnings: &warnings,
+            opens: Opens {
+                nopervasives: true,
+                modules: &opens,
+            },
+            ..unit_of(&arena, &structure)
+        };
+        let NewSide { worker, units, .. } = &mut side;
+        let checked = worker.check_unit(&unit, units).expect("accepted");
+        assert_eq!(checked.scopes.warning_sets.fatal, fatal, "{text}");
+    }
 }
 
 /// Warning 41 prints types, which no part of the new checker does yet.

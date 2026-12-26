@@ -3,11 +3,16 @@
 //! Each verdict of the tables was OCaml's too.
 
 use super::bridge::rows::missing;
-use super::decl_oracle::{Library, NewSide, Published, parsed, unit_of};
-use super::report_tests::{new_reports, todays_reports};
-use super::unit::Worker;
+use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
+use super::report_tests::{
+    compare_reports, new_reports, reports_of, todays_reports, todays_reports_with,
+};
+use super::structure_oracle::{LIBRARY, generate};
+use super::unit::{Unit, Worker};
 use super::walk::ErrorKind;
+use super::walk_oracle::{Ways, new_values, old_values, old_values_in};
 use super::{Declined, Stop, steps};
+use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 
 const DEP: &str = "\
@@ -44,6 +49,193 @@ fn new(side: &mut NewSide, text: &str) -> Result<(), Stop> {
         .map(drop)
 }
 
+/// What [`difference`] lets through, counted.
+#[derive(Default)]
+struct LetThrough {
+    /// Further texts of warning 8 (CHECKER_DEPARTURES.md, W-1).
+    texts: usize,
+    /// Units where [`todays_name_of_an_alias`] is the difference.
+    names: usize,
+}
+
+/// Whether two texts of values are the same but for the type `t2` of [`LIBRARY`] read
+/// through its `module M2 = M1`: OCaml names it by the alias (`M2.t2`), as the new checker
+/// does, and today's by the module (`Dep.M1.t2`). The new name is `Dep.M2.t2`, or starts
+/// with a module the program binds once, at its top and as an alias: one bound further in
+/// has ended, and its name would be a fault. Nor is a name let through in a program with
+/// a cell, which can be older than the alias. To be removed when today's names it so too.
+/// O(the texts).
+fn todays_name_of_an_alias(program: &str, old: &Verdict, new: &Verdict) -> bool {
+    let (Verdict::Accepted(old), Verdict::Accepted(new)) = (old, new) else {
+        return false;
+    };
+    fn words(text: &str) -> Vec<&str> {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .collect()
+    }
+    let without = |text: &str| -> String {
+        let mut kept = text.to_string();
+        let mut names = words(text);
+        // The longest first: one can end in another.
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        for name in names.into_iter().filter(|name| name.ends_with(".t2")) {
+            kept = kept.replace(name, "?");
+        }
+        kept
+    };
+    let alias_at_the_top = |name: &str| {
+        let bound = format!("module {name} = ");
+        let mut places = program.match_indices(&bound).map(|(at, _)| at);
+        let (Some(at), None) = (places.next(), places.next()) else {
+            return false;
+        };
+        let before = &program[..at];
+        before.matches('{').count() == before.matches('}').count()
+            && !program[at + bound.len()..].starts_with('{')
+            && !program.contains("ref(")
+    };
+    let allowed = |name: &str| {
+        name == "Dep.M2.t2"
+            || name == "M2.t2" && alias_at_the_top("M2")
+            || name
+                .strip_suffix(".M2.t2")
+                .is_some_and(|first| !first.contains('.') && alias_at_the_top(first))
+    };
+    let (olds, news) = (words(old), words(new));
+    without(old) == without(new)
+        && olds.len() == news.len()
+        && olds
+            .iter()
+            .zip(news)
+            .all(|(&old, new)| old == new || old == "Dep.M1.t2" && allowed(new))
+}
+
+#[test]
+fn only_the_name_of_an_alias_that_is_there_is_let_through() {
+    let value = |name: &str| Verdict::Accepted(format!("value v: &0({name})"));
+    for (program, name, allowed) in [
+        ("let v = Dep.M2.v2", "Dep.M2.t2", true),
+        ("module M2 = Dep.M2\nlet v = M2.v2", "M2.t2", true),
+        ("module L = Dep\nlet v = L.M2.v2", "L.M2.t2", true),
+        ("let v = {module L = Dep\nL.M2.v2}", "L.M2.t2", false),
+        ("let v = {module M2 = Dep.M2\nM2.v2}", "M2.t2", false),
+        (
+            "module L = Dep\nlet v = {module L = Dep\nL.M2.v2}",
+            "L.M2.t2",
+            false,
+        ),
+        ("module M2 = {type t2 = D}\nlet v = M2.D", "M2.t2", false),
+        ("module L = Dep\nlet v = L.M1.v2", "L.M1.t2", false),
+        ("let v = ref(N)\nmodule L = Dep", "L.M2.t2", false),
+        ("let v = Dep.v0", "Dep.t0", false),
+    ] {
+        let found = todays_name_of_an_alias(program, &value("Dep.M1.t2"), &value(name));
+        assert_eq!(found, allowed, "{program}: {name}");
+    }
+    let (old, new) = (value("Dep.M1.t2, int"), value("Dep.M2.t2, string"));
+    assert!(!todays_name_of_an_alias("", &old, &new));
+}
+
+/// What differs between the checkers in a unit both accept: the types of the values,
+/// those of its modules too, then the warnings with their places and texts.
+fn difference(
+    library: &Library,
+    side: &mut NewSide,
+    text: &str,
+    let_through: &mut LetThrough,
+) -> Option<String> {
+    let old = old_values_in(&library.registry, &[], text);
+    let new = new_values(side, text, Ways::default());
+    if old != new && todays_name_of_an_alias(text, &old, &new) {
+        let_through.names += 1;
+    } else if old != new {
+        return Some(format!("{text}\n  today {old:?}\n  new   {new:?}"));
+    }
+    let old = todays_reports(library, &[], text);
+    let new = new_reports(side, &[], text);
+    match compare_reports(&old, &new) {
+        Ok(further) => {
+            let_through.texts += further;
+            None
+        }
+        Err(difference) => Some(format!("{text}\n  {difference}")),
+    }
+}
+
+/// Generated units ([`generate`]), `TC_SEEDS` from `TC_FIRST_SEED` on, or those of the file `TC_TEXT`, which `////`
+/// separates: the verdict, and [`difference`] where both accept. Today's checker recurses
+/// with the depth of a unit: a debug build of it needs more than a test's stack for some.
+#[test]
+fn generated_units_of_modules_agree() {
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    let run = thread.spawn(compare_generated_units).unwrap().join();
+    if let Err(panic) = run {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn compare_generated_units() {
+    let texts: Vec<String> = match std::env::var("TC_TEXT") {
+        Ok(file) => {
+            let file = std::fs::read_to_string(file).expect("the file of TC_TEXT");
+            let texts = file.split("////").skip(1);
+            texts
+                .map(|text| text.split_once('\n').expect("a name first").1.to_string())
+                .collect()
+        }
+        Err(_) => {
+            let first = std::env::var("TC_FIRST_SEED").map_or(0, |seed| seed.parse().unwrap());
+            let count = std::env::var("TC_SEEDS").map_or(3_000, |count| count.parse().unwrap());
+            (first..first + count).map(generate).collect()
+        }
+    };
+    // The units his programs name are the ones of `member_tests`.
+    let library = match std::env::var("TC_TEXT") {
+        Ok(_) => super::member_oracle::whole_library(),
+        Err(_) => Library::new(&[("Dep", LIBRARY)]),
+    };
+    let mut side = library.worker();
+    let (mut accepted, mut refused, mut declined, mut unparsed) = (0, 0, 0, 0);
+    let mut let_through = LetThrough::default();
+    let mut reasons = std::collections::BTreeMap::new();
+    let mut wrong = Vec::new();
+    for text in &texts {
+        if !super::member_tests::is_program(text) {
+            unparsed += 1;
+            continue;
+        }
+        let (old, new) = (today(&library, text), new(&mut side, text));
+        match (old, new) {
+            (_, Err(Stop::Declined(reason))) => {
+                declined += 1;
+                *reasons
+                    .entry(format!("{reason:?}, today {old}"))
+                    .or_insert(0) += 1;
+            }
+            (false, Err(Stop::Error)) => refused += 1,
+            (true, Ok(())) => {
+                accepted += 1;
+                wrong.extend(difference(&library, &mut side, text, &mut let_through));
+            }
+            (old, new) => wrong.push(format!("{text}\n  today {old}, new {new:?}")),
+        }
+    }
+    println!(
+        "{} units: {accepted} accepted and compared, {refused} refused, {declined} declined, {unparsed} no program; {} further texts of warning 8 and {} names through an alias let through; {} differ",
+        texts.len(),
+        let_through.texts,
+        let_through.names,
+        wrong.len()
+    );
+    println!("declined: {reasons:?}");
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong[..wrong.len().min(40)].join("\n\n")
+    );
+    assert!(accepted * 5 > texts.len(), "{accepted} accepted");
+}
+
 /// Whether each program is accepted, by its text and by both checkers.
 pub(super) fn judged(programs: &[(&str, bool)], before: &str) {
     let library = Library::new(&[("Dep", DEP)]);
@@ -57,6 +249,11 @@ pub(super) fn judged(programs: &[(&str, bool)], before: &str) {
             wrong.push(format!(
                 "{program}\n  expected {accepted}, today {old}, new {new:?}"
             ));
+        } else if accepted
+            && let Some(difference) =
+                difference(&library, &mut side, &text, &mut LetThrough::default())
+        {
+            wrong.push(difference);
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
@@ -197,7 +394,7 @@ fn exceptions_and_loops_around_structures() {
                 false,
             ),
             (
-                "module M = {exception E(int)}\nmodule N = M\nlet f = x => switch x {| N.E(i) => i | _ => 0}",
+                "module M = {exception E(int)}\nmodule N = M\nlet f = x => switch x {| M.E(i) => i | _ => 0}",
                 true,
             ),
             (
@@ -498,6 +695,10 @@ fn the_warnings_of_modules_and_opens() {
         "module M = {let f = (x: Dep.t) => switch x {| A => 1}}",
         "module M = {let f = (x: Dep.t) => {let y = 1\nswitch x {| _ => 1 | A => 2}}\nlet g = x => 1}",
         "module M = {let rec f = x => x}",
+        // A type of a local module, at the end of the unit: every case is reachable.
+        "let a = {module M = {type t = P | Q\nlet v = x => switch x {| Q => 1 | _ => 2}}\n1}",
+        "let a = {module M = {type t = P | Q(int)\nlet v = x => switch x {| (P, Q(_)) => 1 | (_, _) => 2}}\n1}",
+        "let a = {module M = {module N = {type t = P | Q}\nlet v = x => switch x {| N.Q => 1 | N.P => 2 | _ => 3}}\n1}",
     ] {
         let old = todays_reports(&library, &[], text);
         let new = new_reports(&mut side, &[], text);
@@ -541,10 +742,61 @@ fn the_errors_of_modules() {
             ErrorKind::JsNameClash,
             "\\\"$$delete\"",
         ),
+        // A type that leaves, at the places OCaml gives.
         (
             "let f = () => {module M = {type t = A}\nM.A}",
-            ErrorKind::ScopingLetModule,
-            "module M = {type t = A}\nM.A",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = D | A}\n(M.D: M.t)}",
+            ErrorKind::ExprTypeClash,
+            "M.D: M.t",
+        ),
+        (
+            "let v = ({module M = {type t = D | A}\n(M.D: M.t)}, 1)",
+            ErrorKind::ExprTypeClash,
+            "M.D: M.t",
+        ),
+        (
+            "let f = () => {module M = {type t = D | A}\n{module N = {let y = 1}\n(M.D: M.t)}}",
+            ErrorKind::ExprTypeClash,
+            "M.D: M.t",
+        ),
+        (
+            "let v = {module M = {type t = A}\n[M.A]}",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = A}\n(1, M.A)}",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = A}\nx => {let y = 1\nM.A}}",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = A}\nlet y = M.A\ny}",
+            ErrorKind::ExprTypeClash,
+            "y",
+        ),
+        (
+            "let v = {module M = {type t = A}\nif true {M.A} else {M.A}}",
+            ErrorKind::ExprTypeClash,
+            "M.A",
+        ),
+        (
+            "let v = {module M = {type t = {a: int}}\n{M.a: 1}}",
+            ErrorKind::ExprTypeClash,
+            "{M.a: 1}",
+        ),
+        (
+            "let v = {module M = {type t = A\nlet f = () => A}\nM.f()}",
+            ErrorKind::ExprTypeClash,
+            "M.f()",
         ),
     ] {
         let (arena, structure) = parsed(text);
@@ -556,6 +808,31 @@ fn the_errors_of_modules() {
         let at = super::r5a2b_tests::text_at(&arena, text, error.loc);
         assert_eq!(at, place, "{text}");
         worker.reset();
+    }
+}
+
+/// Which types of a value are one node when an abbreviation of a local module is
+/// expanded: as in OCaml's `.cmi`, which has the texts below.
+#[test]
+fn an_abbreviation_that_leaves_is_expanded_at_each_place() {
+    let mut side = NewSide::new();
+    for (text, values) in [
+        (
+            "type a = int\nlet v = {module M = {type b = a}\n((x: M.b) => x)}",
+            "value v: &0((&1(a)) => &2(a))",
+        ),
+        (
+            "type a = int\nlet v = {module M = {type b = a\nlet i = (x: b) => x}\nM.i}",
+            "value v: &0((&1(a)) => @1)",
+        ),
+        (
+            "let v = {module M = {type b = int}\n((x: M.b) => x)}",
+            "value v: &0((&1(int)) => &2(int))",
+        ),
+    ] {
+        assert_eq!(old_values(text), Verdict::Accepted(values.into()), "{text}");
+        let new = new_values(&mut side, text, Ways::default());
+        assert_eq!(new, Verdict::Accepted(values.into()), "{text}");
     }
 }
 
@@ -703,6 +980,567 @@ fn structures_cost_what_they_have() {
     }
 }
 
+/// The names of a unit are compared only when one of them can clash. Wrong bodies: always
+/// compared; never.
+#[test]
+fn plain_names_are_not_compared() {
+    let steps_of = |text: String| {
+        let (arena, structure) = parsed(&text);
+        let mut worker = Worker::new();
+        steps::scope(|| {
+            let unit = unit_of(&arena, &structure);
+            let answer = worker.check_unit(&unit, &mut Published::default());
+            assert_eq!(answer.map(drop), Ok(()));
+        })
+    };
+    let values: String = (0..1_000).map(|i| format!("let x{i} = 1\n")).collect();
+    let one = steps_of("let x0 = 1\n".into());
+    let plain = steps_of(values.clone());
+    for (odd, name) in [
+        ("module M = {}", "a module"),
+        ("exception E", "an exception"),
+        ("let \\\"a-b\" = 1", "an odd name"),
+    ] {
+        let alone = steps_of(format!("let x0 = 1\n{odd}"));
+        let compared = steps_of(format!("{values}{odd}"));
+        // One step a value more than the same unit without it.
+        assert_eq!(compared - alone, plain - one + 999, "{name}");
+    }
+}
+
+/// Units with an alias of another unit's module that is younger than a variable or a
+/// scope outside: what leaves has the name it has without the alias, as in OCaml (each
+/// run with it). Today's checker names two of them otherwise, `Dep.Again.s` for `L.S` and
+/// `L.t` for `K.A`, so the types are compared with OCaml's. Wrong bodies: no scope; one for every alias; none for an alias in a
+/// module that is left weak; the level of the module around.
+#[test]
+fn a_type_through_an_alias_leaves_by_its_own_name() {
+    let library = Library::new(&[(
+        "Dep",
+        "type t = A | B(int)\ntype d<'a> = L | N('a)\ntype r = {x: int}\ntype ab = d<int>\nlet v = A\nlet w: ab = L\nmodule Sub = {type s = S}\nmodule Again = Sub",
+    )]);
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for (program, types) in [
+        ("let a = {module L = Dep\nL.A}", "Dep.t"),
+        ("let a = {module L = Dep\nL.L}", "Dep.d<'0>"),
+        ("let a = {module L = Dep\nL.v}", "Dep.t"),
+        ("let a = {module L = Dep\nL.w}", "Dep.d<&1(int)>"),
+        ("let a = {module L = Dep\n{L.x: 1}}", "Dep.r"),
+        ("let a = {module L = Dep\nmodule K = L\nK.A}", "Dep.t"),
+        ("let a = {module L = Dep.Sub\nL.S}", "Dep.Sub.s"),
+        ("let a = {module L = Dep.Again\nL.S}", "Dep.Sub.s"),
+        ("let a = {module L = Dep\nL.Again.S}", "Dep.Sub.s"),
+        ("let a = {module L = Dep\nopen L\nA}", "Dep.t"),
+        ("let a = {module M = {module L = Dep}\nM.L.A}", "Dep.t"),
+        (
+            "let a = {module M = {module L = Dep\nlet v = L.A}\nM.v}",
+            "Dep.t",
+        ),
+        ("module L = Dep\nlet a = L.A", "L.t"),
+        ("module L = Dep\nlet a = {module K = L\nK.A}", "Dep.t"),
+        (
+            "module M = {module L = Dep}\nlet a = {module K = M\nK.L.A}",
+            "Dep.t",
+        ),
+        (
+            "module M = {module L = Dep}\nmodule K = M\nlet a = K.L.A",
+            "K.L.t",
+        ),
+        ("module M = {module L = Dep}\nlet a = M.L.A", "M.L.t"),
+        (
+            "let w = ref(N)\nmodule L = Dep\nlet a = L.A\nw.contents = S(L.A)",
+            "L.t",
+        ),
+        (
+            "let a = ref(N)\nmodule L = Dep\nlet () = a.contents = S(L.A)",
+            "cell<&1(opt<&2(Dep.t)>)>",
+        ),
+        // The constructor of the known type is the one of the open, whose type has
+        // another name.
+        (
+            "open! Dep.Again\nlet a = ref(K)\nlet () = a.contents = Z(Dep.Sub.S)\nlet () = a.contents = Z(S)",
+            "cell<&1(z<&2(Dep.Again.s)>)>",
+        ),
+        (
+            "module L = Dep\nlet a = ref(N)\nlet () = a.contents = S(L.A)",
+            "cell<&1(opt<&2(L.t)>)>",
+        ),
+        (
+            "module M = {module L = Dep\nlet r = ref(N)}\nlet a = M.r\nlet () = a.contents = S(M.L.A)",
+            "cell<&1(opt<&2(Dep.t)>)>",
+        ),
+        (
+            "module M = {module L = Dep\nlet r = ref(N)\nlet () = r.contents = S(L.A)}\nlet a = M.r",
+            "cell<&1(opt<&2(M.L.t)>)>",
+        ),
+    ] {
+        let text = format!("{CELL}type z<'a> = K | Z('a)\n{program}");
+        assert!(today(&library, &text), "{program}");
+        let new = format!("{:?}", new_values(&mut side, &text, Ways::default()));
+        wrong.extend((!new.contains(types)).then(|| format!("{program}\n  not {types}: {new}")));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// `type c<'a> = 'a constraint 'a = [#b]` of another unit names the variant given to it,
+/// by the path it is spelled with (`Datarepr.set_row_name`, compiler/ml/
+/// datarepr.ml:299-309); a module that ends takes the name with it. Each run with OCaml.
+/// Wrong bodies: no name; a name for an open row or for a variant that is no parameter;
+/// the name of the declaration under an alias.
+#[test]
+fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
+    let library = Library::new(&[(
+        "Dep",
+        "type c<'a> = 'a constraint 'a = [#b]\ntype e<'a, 'b> = 'a constraint 'a = [#p('b) | #q]\ntype o<'a> = 'a constraint 'a = [> #b]\ntype l<'a> = array<'a> constraint 'a = [#b]\nmodule Sub = {type s<'a> = 'a constraint 'a = [#b]}",
+    )]);
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for (program, name) in [
+        ("let a: Dep.c<[#b]> = #b", "name=Dep.c<"),
+        ("module L = Dep\nlet a: L.c<[#b]> = #b", "name=L.c<"),
+        (
+            "module L = Dep\nexternal a: L.c<[#b]> = \"%a\"",
+            "name=L.c<",
+        ),
+        ("let a: Dep.Sub.s<[#b]> = #b", "name=Dep.Sub.s<"),
+        ("module L = Dep\nlet a: L.Sub.s<[#b]> = #b", "name=L.Sub.s<"),
+        ("open Dep\nlet a: c<[#b]> = #b", "name=Dep.c<"),
+        ("let a: Dep.e<[#p(int) | #q], int> = #q", "name=Dep.e<"),
+        ("let a = (x: Dep.c<_>) => x", "name=Dep.c<"),
+        ("let a = (x: Dep.c<'t>, y: 't) => y", "name=Dep.c<"),
+        (
+            "module L = Dep\nlet a = (x: L.c<'t>, y: 't) => y",
+            "name=L.c<",
+        ),
+        ("let a = (x: Dep.o<[#b]>) => x", ""),
+        ("let a: Dep.l<[#b]> = [#b]", ""),
+        ("let a = {module L = Dep\n(#b: L.c<[#b]>)}", ""),
+        ("let a = {module L = Dep\nlet x: L.c<[#b]> = #b\n[x]}", ""),
+        ("let a = {module L = Dep\n(x: L.c<'t>, y: 't) => y}", ""),
+    ] {
+        assert!(today(&library, program), "{program}");
+        let new = format!("{:?}", new_values(&mut side, program, Ways::default()));
+        let fits = match name {
+            "" => new.contains("variant[") && !new.contains("name="),
+            name => new.contains(name),
+        };
+        wrong.extend((!fits).then(|| format!("{program}\n  not {name:?}: {new}")));
+        wrong.extend(difference(
+            &library,
+            &mut side,
+            program,
+            &mut LetThrough::default(),
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    // A variant below a constraint declines in the unit itself, so its name is not asked
+    // for there. (R6b)
+    for program in [
+        "module D = {type c<'a> = 'a constraint 'a = [#b]}\nlet a: D.c<[#b]> = #b",
+        "module D = {type c<'a> = 'a constraint 'a = [#b]\nlet a: c<[#b]> = #b}",
+        "module D = {type l<'a> = array<'a> constraint 'a = [#b]}\nlet a: D.l<[#b]> = [#b]",
+        "type c<'a> = 'a constraint 'a = [#b]\nlet a: c<[#b]> = #b",
+    ] {
+        assert!(today(&library, program), "{program}");
+        let declined = Err(Stop::Declined(Declined::PolyVariantType));
+        assert_eq!(new(&mut side, program), declined, "{program}");
+    }
+}
+
+/// The name of a variant holds the arguments its type drops, so `type tag<'a> = [#T(int)]`
+/// of another unit leaves a weak variable (`iter_row`, compiler/ml/btype.ml:229-241), and
+/// at the top of the unit itself, where it has no name, it does not. Each run with OCaml;
+/// today's checker accepts `tag`, `two` and `wrap` too. Wrong bodies: only a variant that is a
+/// parameter; no look at a parameter with a constraint; a name at the top of the unit.
+#[test]
+fn a_variant_that_drops_a_parameter_keeps_its_argument() {
+    const DROPS: &str = "type tag<'a> = [#T(int)]\ntype two<'a, 'b> = [#T('b)]\ntype wrap<'a> = tag<'a>\ntype pair<'a> = [#T('b)] constraint 'a = ('b, 'c)\ntype part<'a> = [#T(int)] constraint 'a = array<'b>\ntype used<'a> = [#T('a)]\nlet rec any = () => any()\nlet tag = (): array<tag<'a>> => any()\nlet two = (): array<two<'a, int>> => any()\nlet wrap = (): array<wrap<'a>> => any()\nlet pair = (): array<pair<(int, 'c)>> => any()\nlet part = (): array<part<array<'c>>> => any()\nlet used = (): array<used<'a>> => any()";
+    let library = Library::new(&[("Dep", DROPS)]);
+    let mut side = library.worker();
+    for name in ["tag", "two", "wrap", "pair", "part", "used"] {
+        for path in ["Dep", "L"] {
+            let program = format!("module L = Dep\nlet v = {path}.{name}()");
+            assert_eq!(new(&mut side, &program), Err(Stop::Error), "{program}");
+        }
+        // The one that keeps its argument is refused here too.
+        let own = match name {
+            "used" => Err(Stop::Error),
+            _ => Ok(()),
+        };
+        let program = format!("{DROPS}\nlet v = {name}()");
+        assert_eq!(new(&mut side, &program), own, "{program}");
+    }
+    let declined = Err(Stop::Declined(Declined::NamedVariant));
+    for program in [
+        "module M = {type t<'a> = [#T(int)]}",
+        "module M = {type t<'a, 'b> = [#T('b)]}",
+        "module M = {type t<'a> = [#T('b)] constraint 'a = ('b, 'c)}",
+        "module M = {type t<'a> = [#T(int)] constraint 'a = array<'b>}",
+    ] {
+        assert_eq!(new(&mut side, program), declined, "{program}");
+    }
+    // Nothing is dropped: no reason to decline.
+    let program = "module M = {type t = [#a | #b]\ntype u<'a> = [#T('a)]}\nlet a: M.t = #a\nlet b: M.u<int> = #T(1)";
+    assert_eq!(new(&mut side, program), Ok(()));
+    assert_eq!(
+        difference(&library, &mut side, program, &mut LetThrough::default()),
+        None
+    );
+}
+
+/// An inferred row unified with the expansion of a type of another unit takes the name of
+/// its variant, with or without parameters, dropped or not. The names are OCaml's, run
+/// with each; today's checker has none of them (`array<[#b]>` for `array<Dep.h>`), so it
+/// is not asked. Wrong body: only a variant that drops a parameter is named.
+#[test]
+fn an_inferred_row_takes_the_name_of_a_variant() {
+    let library = Library::new(&[(
+        "Dep",
+        "type h = [#b]\ntype u<'a> = [#T('a)]\nmodule Sub = {type s = [#b]}",
+    )]);
+    let mut side = library.worker();
+    for (before, ty, tag, name) in [
+        ("", "Dep.h", "#b", "name=Dep.h<"),
+        ("", "Dep.u<int>", "#T(1)", "name=Dep.u<"),
+        ("", "Dep.Sub.s", "#b", "name=Dep.Sub.s<"),
+        ("module L = Dep\n", "L.h", "#b", "name=L.h<"),
+        ("module L = Dep\n", "L.Sub.s", "#b", "name=L.Sub.s<"),
+    ] {
+        let program =
+            format!("{before}let v = (x: {ty}) => {{let r = [{tag}]\nlet _ = [r, [x]]\nr}}");
+        assert!(today(&library, &program), "{program}");
+        let new = format!("{:?}", new_values(&mut side, &program, Ways::default()));
+        assert!(new.contains(name), "{program}\n  not {name}: {new}");
+    }
+}
+
+/// n modules that each have an alias, a type through it and a weak variable: each looks at
+/// its own types when it ends. Wrong body: `close_scopes` from the first scope of the unit.
+#[test]
+fn the_types_through_aliases_are_looked_at_once() {
+    let library = Library::new(&[("Dep", "type t = A | B\nlet x = A")]);
+    let steps_at = |n: usize| {
+        let modules: String = (0..n)
+            .map(|i| {
+                format!(
+                    "module M{i} = {{module L = Dep\nlet r = ref(N)\nlet x = L.x\nlet y: L.t = L.A}}\nlet () = M{i}.r.contents = S(1)\n"
+                )
+            })
+            .collect();
+        let (arena, structure) = parsed(&format!("{CELL}{modules}"));
+        let NewSide {
+            mut worker,
+            mut units,
+            ..
+        } = library.worker();
+        steps::scope(|| {
+            let answer = worker.check_unit(&unit_of(&arena, &structure), &mut units);
+            assert_eq!(answer.map(drop), Ok(()));
+        })
+    };
+    let (small, large) = (steps_at(200), steps_at(2_000));
+    println!("{small} steps at 200, {large} at 2,000");
+    assert!(large <= 11 * small, "{small}, {large}");
+}
+
+/// An open is used with the first name of a path only: what it hides of a later one it
+/// does not hide (`lookup_module`, compiler/ml/env.ml:985-1000). Each program has a name
+/// outside that a module of the path has too, and warns of nothing in OCaml.
+#[test]
+fn an_open_hides_no_later_name_of_a_path() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let outside = "let x = 1\ntype t = D | F\ntype r = {l: int}\nmodule M3 = {let y = 1}\nlet z = (x, D, F, {l: 1}, M3.y)\n";
+    let inside = "module M0 = {module M2 = {let x = 1\ntype t = D | F\ntype r = {l: string}\nmodule M3 = {let x = 1\ntype t = D | F\ntype r = {l: string}}}}\n";
+    for used in [
+        "M2.x",
+        "(M2.D, M2.F)",
+        "(M2.D: M2.t)",
+        "x => x.M2.l",
+        "M2.M3.x",
+        "(M2.M3.D, M2.M3.F)",
+        "(M2.M3.D: M2.M3.t)",
+        "x => x.M2.M3.l",
+        "{M2.M3.l: \"\"}",
+        "x => switch x {| M2.M3.D => 1 | M2.M3.F => 2}",
+        "{open M2.M3\nx}",
+        "{module K = M2.M3\nK.x}",
+    ] {
+        let text = format!("{outside}{inside}let v = {{open M0\n{used}}}");
+        // A value through an alias of a module of the unit, as below.
+        if used.contains("module K") {
+            assert_eq!(
+                new(&mut side, &text),
+                Err(Stop::Declined(Declined::AliasedLocalType))
+            );
+            continue;
+        }
+        let shadowed = |reports: Vec<String>| {
+            let mut reports = reports.into_iter();
+            reports.any(|report| report.contains("this open statement shadows the module"))
+        };
+        assert!(!shadowed(new_reports(&mut side, &[], &text)), "{used}");
+        assert_eq!(
+            difference(&library, &mut side, &text, &mut LetThrough::default()),
+            None
+        );
+    }
+}
+
+const ALIASED: &str = "module M2 = {type t = A | B(int)\ntype r = {a: int, b?: int, c: int}\ntype o = {d?: int}\ntype p<'a> = P('a)\nexception E(int)\nexception F\nlet v = A\ntype u = t}\nmodule M3 = M2\nmodule M4 = M3\n";
+
+/// A type of the unit reached through an alias of its module is named by the alias in
+/// OCaml (each of these run with it), and by the module here: it declines, whatever the
+/// way. To be answered once a type of the unit has a row under an `Instance` (R6d step 1,
+/// part 2).
+#[test]
+fn a_type_of_the_unit_through_an_alias_declines() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    for program in [
+        "let f = (x: M3.t) => x",
+        "let f: M3.t = M2.A",
+        "let f = M3.A",
+        "let f = M3.B(1)",
+        "let f = x => switch x {| M3.A => 1 | _ => 2}",
+        "let f = x => x.M3.a",
+        "let f = {M3.a: 1, c: 2}",
+        "let f = {M3.a: 1, b: 2, c: 2}",
+        "let f = {M3.d: 1}",
+        "let f = x => x.M3.c",
+        "let f = ({M3.a: a}) => a",
+        "let f = ({M3.a: _} as x) => x",
+        "let f = x => {...x, M3.a: 1}",
+        "let f = M3.P(1)",
+        "let f = M3.E(1)",
+        "let f = x => switch x {| M3.E(n) => n | _ => 0}",
+        "let f = M3.v",
+        "let f = (x: M3.u) => x",
+        "let f = M4.A",
+        "let f = (x: M4.t) => x",
+        "open M3\nlet f = A",
+        "open M3\nlet f = x => x.a",
+        "open M3\nlet f = (x: t) => x",
+        "open M3\nlet f = v",
+        "include M3\nlet f = A",
+        "module N = {include M3}\nlet f = N.A",
+        "let f = {module L = M2\nL.A}",
+        "let f = x => {module L = M2\nswitch x {| L.A => 1 | _ => 2}}",
+        "module N = {module L = M2\nlet g = L.A}",
+        "module N = {module L = M2}\nlet f = N.L.A",
+        "module Q = {module R = {type t = A}}\nmodule S = Q\nlet f = S.R.A",
+        "type z = M3.t\nlet f: z = A",
+        "type z = Z(M3.t)",
+        "type z = M3.t = A | B(int)",
+        "let f = (x: M3.r) => x.a",
+        "let f = x => (x :> M3.t)",
+    ] {
+        let text = format!("{ALIASED}{program}");
+        assert!(today(&library, &text), "{program}");
+        let answer = new(&mut side, &text);
+        let reason = match program {
+            _ if program.contains("include") => Declined::Include,
+            _ if program.starts_with("type z = M3.t =") => Declined::Reexport,
+            _ => Declined::AliasedLocalType,
+        };
+        assert_eq!(answer, Err(Stop::Declined(reason)), "{program}");
+    }
+    // The module itself, and what names no type but `exn`.
+    for program in [
+        "let f = M2.A",
+        "let f = (x: M2.t) => x",
+        "let f = M3.F",
+        "open M3\nlet f = F",
+        "let f = {module L = M2\nL.F}",
+    ] {
+        let text = format!("{ALIASED}{program}");
+        assert_eq!(new(&mut side, &text), Ok(()), "{program}");
+        assert_eq!(
+            difference(&library, &mut side, &text, &mut LetThrough::default()),
+            None
+        );
+    }
+}
+
+/// Warning 4 names the type with the modules the match does not stand in (each run with
+/// OCaml). Wrong bodies: the name alone; the whole path; the path at the end of the unit.
+#[test]
+fn a_fragile_match_names_the_module_of_its_type() {
+    let list = "-a+4";
+    let mut warnings = WarningConfig::new();
+    warnings.parse(list).expect("a list");
+    warnings.parse_as_error("-a").expect("a list");
+    let options = CompilerOptions {
+        check_only: true,
+        nopervasives: true,
+        warning_specs: vec![list.to_string()],
+        warning_error_specs: vec!["-a".to_string()],
+        ..Default::default()
+    };
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let module = "module M = {type k = X | Y}\n";
+    for (program, name) in [
+        (
+            "type k = X | Y\nlet f = x => switch x {| X => 1 | _ => 2}",
+            "k",
+        ),
+        ("MODlet f = x => switch x {| M.X => 1 | _ => 2}", "M.k"),
+        (
+            "MODopen M\nlet f = x => switch x {| X => 1 | _ => 2}",
+            "M.k",
+        ),
+        ("MODlet f = (x: M.k) => switch x {| X => 1 | _ => 2}", "M.k"),
+        (
+            "MODtype z = M.k\nlet f = (x: z) => switch x {| X => 1 | _ => 2}",
+            "M.k",
+        ),
+        (
+            "module M = {type k = X | Y\nlet f = x => switch x {| X => 1 | _ => 2}}",
+            "k",
+        ),
+        (
+            "module N = {MOD}\nlet f = x => switch x {| N.M.X => 1 | _ => 2}",
+            "N.M.k",
+        ),
+        (
+            "module N = {MODlet f = x => switch x {| M.X => 1 | _ => 2}}",
+            "M.k",
+        ),
+        (
+            "module N = {type k = X | Y\nmodule I = {let f = x => switch x {| X => 1 | _ => 2}}}",
+            "k",
+        ),
+        (
+            "let f = {MODlet g = x => switch x {| M.X => 1 | _ => 2}\n1}",
+            "M.k",
+        ),
+    ] {
+        let text = program.replace("MOD", module);
+        let (arena, structure) = parsed(&text);
+        let unit = Unit {
+            warnings: &warnings,
+            ..unit_of(&arena, &structure)
+        };
+        let new = reports_of(&mut side, &unit, &text);
+        assert_eq!(
+            new,
+            todays_reports_with(&library, &options, &text),
+            "{text}"
+        );
+        assert!(
+            new.len() == 1 && new[0].contains(&format!("type {name}.")),
+            "{new:?}"
+        );
+    }
+}
+
+/// What waits for the end of the unit meets types whose scope was left: each check in
+/// each scope says what OCaml says of it, which is the same in all (run with it). Of what
+/// waits only a match (11, 12, 56 and 57) and an argument of `ignore` (5) look at a type;
+/// a missing case (8) is looked for at once, and an unused name or open has none.
+#[test]
+fn a_late_check_meets_a_type_whose_scope_was_left() {
+    let before =
+        "external ignore: 'a => unit = \"%ignore\"\nexternal magic: 'a => 'b = \"%identity\"\n";
+    let declared = "type t = P | Q\ntype r = {q: t}\ntype g = int => int\n";
+    let list = "-a+5+8+11+12+56+57";
+    let mut warnings = WarningConfig::new();
+    warnings.parse(list).expect("a list");
+    warnings.parse_as_error("-a").expect("a list");
+    let options = CompilerOptions {
+        check_only: true,
+        nopervasives: true,
+        warning_specs: vec![list.to_string()],
+        warning_error_specs: vec!["-a".to_string()],
+        ..Default::default()
+    };
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let mut check = |text: &str, numbers: &[i32]| -> Result<(), Declined> {
+        let (arena, structure) = parsed(text);
+        let unit = Unit {
+            warnings: &warnings,
+            ..unit_of(&arena, &structure)
+        };
+        let NewSide { worker, units, .. } = &mut side;
+        match worker.check_unit(&unit, units) {
+            Ok(checked) => {
+                let found = checked.report(&unit).expect(text);
+                let found: Vec<i32> = found.iter().map(|row| row.warning.number()).collect();
+                assert_eq!(found, numbers, "{text}");
+            }
+            Err(Stop::Declined(reason)) => return Err(reason),
+            Err(stop) => panic!("{text}: {stop:?}"),
+        }
+        let new = reports_of(&mut side, &unit, text);
+        assert_eq!(new, todays_reports_with(&library, &options, text), "{text}");
+        Ok(())
+    };
+    for (body, numbers) in [
+        ("x => switch x {| Q => 1}", &[8][..]),
+        ("x => switch x {| (P, Q) => 1}", &[8]),
+        ("(Q) => 1", &[8]),
+        ("x => switch x {| Q => 1 | P => 2 | _ => 3}", &[11]),
+        ("x => switch x {| (Q | P | Q, 1) => 1 | _ => 3}", &[12]),
+        ("x => switch x {| Q => 1 | _ => 2}", &[]),
+        ("x => switch x {| (P, Q) => 1 | (_, _) => 2}", &[]),
+        (
+            "(x, k) => switch x {| (Q, y) | (y, Q) if k(y) => y | _ => P}",
+            &[57],
+        ),
+        ("x => switch x {| {q: Q} => 1 | {q: _} => 2}", &[]),
+        ("x => switch x {| [Q] => 1 | _ => 2}", &[]),
+        (
+            "x => switch x {| #A(Q) => 1 | #A(_) => 2 | #B(_) => 3}",
+            &[],
+        ),
+        ("x => {ignore(x)\nlet _ = (x: t => t)\n1}", &[5]),
+        ("x => {ignore(x)\nlet _ = (x: g)\n1}", &[5]),
+    ] {
+        for around in [
+            "let a = {module M = {TYPES let v = BODY}\n1}",
+            "let a = {module M = {TYPES}\nlet _ = {open M\nBODY}\n1}",
+            "let a = {let b = {module M = {TYPES module N = {let v = BODY}}\nlet c = 1\nc}\nb}",
+            "let a = y => {let f = z => {module M = {TYPES let v = BODY}\nz}\nf(y)}",
+            "let a = {module M = {TYPES let v = BODY}\n1}\ntype z = P | Q\nlet b = (P: z)",
+        ] {
+            let text = around.replace("TYPES", declared).replace("BODY", body);
+            assert_eq!(check(&format!("{before}{text}"), numbers), Ok(()), "{text}");
+        }
+    }
+    // Declined today; whoever builds one finds OCaml's answer here.
+    for (text, numbers) in [
+        (
+            "let f = (type a, x: option<a>, d: a) => switch x {| Some(y) => y | _ => d}",
+            &[][..],
+        ),
+        (
+            "let f = (type a, x: option<a>) => switch x {| Some(_) => 1 | None => 2 | _ => 3}",
+            &[11],
+        ),
+        (
+            "module F = (X: {type t}) => {type t = P | Q\nlet v = x => switch x {| Q => 1 | _ => 2}}",
+            &[],
+        ),
+        (
+            "module F = (X: {type t = P | Q}) => {let v = x => switch x {| X.Q => 1 | _ => 2}}",
+            &[],
+        ),
+        (
+            "module type S = {type t = P | Q\nlet w: t}\nlet f = (m: module(S)) => {let module(M) = m\nswitch M.w {| M.Q => 1 | _ => 2}}",
+            &[],
+        ),
+        (
+            "module type S = {type t\nlet w: option<t>}\nlet f = (m: module(S)) => {let module(M) = m\nswitch M.w {| Some(_) => 1 | _ => 2}}",
+            &[],
+        ),
+    ] {
+        println!("{:?}: {text}", check(&format!("{before}{text}"), numbers));
+    }
+}
+
 /// Where a type or a package leaves the scope of a local module through an alias, no
 /// program that OCaml refuses is accepted (CHECKER_REWRITE.md 10.28, decision 299).
 /// Every package declines before a node of it is made, whatever road leads to it.
@@ -723,32 +1561,16 @@ fn what_leaves_a_scope_through_an_alias_is_not_accepted() {
         assert_eq!(new(&mut side, text), declined, "{text}");
         assert!(today(&library, text), "{text}");
     }
-    // A constructor is not asked for its alias, and the scope of its type refuses it.
-    let aliased = Stop::Declined(Declined::AliasedLocalType);
-    for (program, reason) in [
-        (
-            "let f = () => {module M = {type t = A}\nmodule L = M\nL.A}",
-            Stop::Error,
-        ),
-        (
-            "let f = () => {module M = {type t = A\ntype p = (t, t)}\nmodule L = M\nlet x: L.p = (L.A, L.A)\nx}",
-            aliased,
-        ),
-        (
-            "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x: N.t = N.X}\nlet () = M.r.contents = S(M.x)",
-            aliased,
-        ),
-        (
-            "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x = N.X}\nlet () = M.r.contents = S(M.x)",
-            Stop::Error,
-        ),
-        (
-            "module M = {module A = {type t = X\ntype p = (t, t)}\nmodule N = A\nlet r = ref(N)\nlet x: N.p = (N.X, N.X)}\nlet () = M.r.contents = S(M.x)",
-            aliased,
-        ),
+    for program in [
+        "let f = () => {module M = {type t = A}\nmodule L = M\nL.A}",
+        "let f = () => {module M = {type t = A\ntype p = (t, t)}\nmodule L = M\nlet x: L.p = (L.A, L.A)\nx}",
+        "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x: N.t = N.X}\nlet () = M.r.contents = S(M.x)",
+        "module M = {module A = {type t = X}\nmodule N = A\nlet r = ref(N)\nlet x = N.X}\nlet () = M.r.contents = S(M.x)",
+        "module M = {module A = {type t = X\ntype p = (t, t)}\nmodule N = A\nlet r = ref(N)\nlet x: N.p = (N.X, N.X)}\nlet () = M.r.contents = S(M.x)",
     ] {
         let text = format!("{CELL}{program}");
-        assert_eq!(new(&mut side, &text), Err(reason), "{program}");
+        let declined = Err(Stop::Declined(Declined::AliasedLocalType));
+        assert_eq!(new(&mut side, &text), declined, "{program}");
         assert!(!today(&library, &text), "{program}");
     }
 }

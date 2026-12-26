@@ -478,8 +478,7 @@ fn a_unit_that_replaces_a_part_of_the_library() {
         let mut side = around.library.worker();
         for (own, item, expected) in REPLACED {
             let text = format!("{own}\n{item}");
-            // The new checker names a type by the path below `Own`; it publishes no such unit.
-            let today = around.today(&text).map(|values| values.replace("Own.", ""));
+            let today = around.today(&text);
             let (plan, items) = around.new_checker(&mut side, &text, true);
             let (general, _) = around.new_checker(&mut side, &text, false);
             let right = match &plan {

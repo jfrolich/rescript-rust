@@ -1488,7 +1488,7 @@ fn a_path_through_two_local_aliases() {
         .lookup_path(Namespace::Value, &names, &mut modules, &mut source)
         .unwrap_err();
     assert_eq!((error.kind, error.component), (PathErrorKind::Functor, 0));
-    // A path found through an open reports the layer of its first component.
+    // Of a path only the first component has the layer it was found through.
     let wrapper = s.table_from(&[(Key(s.binders.key[a.0 as usize]), a)]);
     s.enter();
     bind(&mut s, "A", Namespace::Module, NONE);
@@ -1498,9 +1498,11 @@ fn a_path_through_two_local_aliases() {
         s.lookup_path(Namespace::Value, &names, &mut modules, &mut source),
         Ok(Found {
             item: Resolved::binder(v),
-            layer: open
+            layer: NONE
         })
     );
+    assert_eq!(modules[0].layer, open);
+    assert_eq!(modules[1].layer, NONE);
     assert_eq!(
         modules[0],
         Found {

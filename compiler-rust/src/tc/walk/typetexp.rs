@@ -682,10 +682,7 @@ impl Annot<'_> {
             Ok(found) => {
                 self.scopes
                     .use_modules(modules, &path[..path.len() - 1], loc);
-                Ok(Found {
-                    layer: NONE,
-                    ..found
-                })
+                Ok(found)
             }
             Err(error) => {
                 // The modules before the failing one are used, and reported when

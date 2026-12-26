@@ -37,7 +37,9 @@ use super::decl::{
     MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
     MEMBER_WARNS, MemberRow, capture_manifest, own_type, shape_of_params,
 };
-use super::expand::{ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVATE, Scope, TypeInfo};
+use super::expand::{
+    ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS, PRIVATE, Scope, TypeInfo,
+};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::instance::{Given, Instances};
 use super::name_table::Name;
@@ -53,6 +55,17 @@ use super::template::{Child, Forward, RELATIVE, Template, child, parameters, slo
 use super::unify::Checker;
 use crate::fast_hash::AHashMap;
 use bases::Bases;
+
+/// `module N = M` of this unit: 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct Alias {
+    binder: u32,
+    /// `TypeInfo::scope` of the types spelled through it: of `N.t` OCaml asks when `N`
+    /// was made (`Path.binding_time`, compiler/ml/ctype.ml:562-569), and one that would
+    /// leave is expanded to what `M` calls it.
+    scope: Scope,
+}
 
 /// The parameters of the types without `expand::PLAIN_PARAMS`: as they are
 /// declared, generic nodes. Read by an annotation that names such a type
@@ -290,6 +303,8 @@ pub struct ForeignTypes {
     params: Vec<Ty>,
     /// The modules this unit named through an alias, and what it read from them.
     pub instances: Instances,
+    /// The aliases of modules this unit declares, by binder.
+    aliases: Vec<Alias>,
     /// The exceptions of other units this unit names, in the order met, and by
     /// exception its row in `Decls::members`. A hash map for the reason of
     /// `instances`; asked once an exception written. (R5b-6)
@@ -317,10 +332,12 @@ impl ForeignTypes {
             work,
             params,
             instances,
+            aliases,
             exceptions,
             exception_rows,
             walk: _,
         } = self;
+        aliases.clear();
         for exception in exceptions.drain(..) {
             #[cfg(test)]
             super::steps::tick();
@@ -461,6 +478,42 @@ impl ForeignTypes {
             }
         }
         instance
+    }
+
+    /// `binder` is an alias of a module, younger than every other one. O(1).
+    pub fn set_alias(&mut self, binder: u32, scope: Scope) {
+        debug_assert!(self.aliases.last().is_none_or(|last| last.binder < binder));
+        self.aliases.push(Alias { binder, scope });
+    }
+
+    /// The scope of a type read from `instance`: that of the alias its path starts with, none
+    /// for one of another unit. 1 step a module of the path from the alias on, and one
+    /// binary search of the aliases.
+    fn scope_of(&self, instance: u32) -> Scope {
+        let modules = &self.instances.modules;
+        let module = self.instances.instances[instance as usize].module;
+        let mut first = modules[module as usize];
+        while first.parent != NONE {
+            #[cfg(test)]
+            super::steps::tick();
+            first = modules[first.parent as usize];
+        }
+        if first.unit != NONE {
+            return Scope::NONE;
+        }
+        let at = self
+            .aliases
+            .partition_point(|alias| alias.binder < first.item);
+        debug_assert_eq!(self.aliases[at].binder, first.item);
+        self.aliases[at].scope
+    }
+
+    /// Give the new type `type_index`, read from `instance`, its scope.
+    /// [`ForeignTypes::scope_of`], and nothing in a unit without an alias.
+    fn set_scope(&self, c: &mut Checker, type_index: u32, instance: u32) {
+        if instance != NONE && !self.aliases.is_empty() {
+            c.types.rows[type_index as usize].scope = self.scope_of(instance);
+        }
     }
 
     /// The spelling of the last of `modules`, the modules of a path in order
@@ -797,7 +850,7 @@ impl ForeignTypes {
     /// predefined name this compiler does not have.
     ///
     /// Cost: 1 step a new row, at most two of them (a spelling and its
-    /// declaration), and 1 a parameter.
+    /// declaration), and 1 a parameter; for an instance [`ForeignTypes::set_scope`].
     fn row(&mut self, c: &mut Checker, scopes: &mut Scopes, named: Named) -> Result<u32, Declined> {
         let known = self.known(named);
         if known != NONE {
@@ -826,6 +879,7 @@ impl ForeignTypes {
             let given = Given::Type(type_index);
             self.instances.give(named.instance, declaration, given);
         }
+        self.set_scope(c, type_index, named.instance);
         self.rows.push(ForeignType {
             unit,
             declaration,
@@ -909,6 +963,9 @@ impl ForeignTypes {
             instance: row.instance,
         };
         self.drain(c, scopes, source, origin, template)?;
+        if let Some(variant) = static_variant(c, body) {
+            name_variant(c, variant, row.type_index, &self.params);
+        }
         if !plain {
             declared.add(row.type_index, &self.params);
             if let (_, Some(bits)) = shape_of_params(c, &self.params) {
@@ -929,7 +986,6 @@ impl ForeignTypes {
             let flags = &mut c.types.rows[row.type_index as usize].flags;
             *flags = *flags & !PRIVATE | ABBREV;
         }
-        name_constrained_variant(c, row.type_index, body, &self.params);
         let manifest = capture_manifest(c, &self.params, body, NONE);
         c.types.rows[row.type_index as usize].manifest = manifest;
         Ok(())
@@ -1241,69 +1297,6 @@ impl ForeignTypes {
     }
 }
 
-/// `Datarepr.set_row_name` (compiler/ml/datarepr.ml:299-309), which names the variant a
-/// type of a module's components stands for after the type (compiler/ml/env.ml:1670).
-/// It shows where a constraint makes a parameter that variant, `type c<'a> = 'a
-/// constraint 'a = [#b]`: an argument is unified with it and is `c<..>` from then on.
-/// Elsewhere a type is a constructor and has its own path. The nodes are generic and new.
-///
-/// Cost: 1 step a parameter; for such a variant 1 a tag, a slot and a parameter.
-fn name_constrained_variant(c: &mut Checker, type_index: u32, body: Ty, params: &[Ty]) {
-    let body = c.g.repr(body);
-    let mut is_param = false;
-    for &param in params {
-        #[cfg(test)]
-        super::steps::tick();
-        is_param |= c.g.repr(param) == body;
-    }
-    let node = c.g.nodes[body.0 as usize];
-    if !is_param || node.head & EXTENDED == 0 {
-        return;
-    }
-    let ExtraDescriptor::Variant(row) = c.extras.descriptors[node.a as usize] else {
-        return;
-    };
-    let row = c.extras.variants[row as usize];
-    // `static_row` (compiler/ml/btype.ml). A published variant is one row, and one
-    // without an `Either` tag has no slot for a reference.
-    let fields = row.fields.start as usize..(row.fields.start + row.fields.len) as usize;
-    let mut fixed = row.closed;
-    for field in &c.extras.row_fields[fields] {
-        #[cfg(test)]
-        super::steps::tick();
-        fixed &= !matches!(field.kind, RowFieldKind::Either { .. });
-    }
-    if !fixed {
-        return;
-    }
-    let b = c.g.lists.len() as u32;
-    // The types of the tags, `more`, then the arguments of the name.
-    for at in node.b..=node.b + row.more {
-        #[cfg(test)]
-        super::steps::tick();
-        let slot = c.g.lists[at as usize];
-        c.g.lists.push(slot);
-    }
-    c.g.lists.extend_from_slice(params);
-    let len = params.len() as u32;
-    c.extras.variants.push(VariantRow {
-        name: type_index,
-        name_arguments: Range {
-            start: row.more + 1,
-            len,
-        },
-        ..row
-    });
-    let named = c.extras.variants.len() as u32 - 1;
-    c.extras.descriptors.push(ExtraDescriptor::Variant(named));
-    c.g.nodes[body.0 as usize] = Node {
-        head: TUPLE | EXTENDED | (row.more + 1 + len) << 8,
-        a: c.extras.descriptors.len() as u32 - 1,
-        b,
-        ..node
-    };
-}
-
 /// A child of a node, as [`ForeignTypes::reference`] takes it: a node of a
 /// template names one that its unit shares by its row of the segment's
 /// `template_externals`, a shared node names it itself. O(1).
@@ -1376,6 +1369,81 @@ fn has_reason(segment: &Segment, attributes: super::segment::Range) -> bool {
             _ => true,
         },
     )
+}
+
+/// `body`, the manifest of a type or `NONE`, when it is a static variant: what
+/// `Datarepr.set_row_name` names (compiler/ml/datarepr.ml:299-309). 1 step a tag.
+fn static_variant(c: &mut Checker, body: Ty) -> Option<Ty> {
+    if body.0 == NONE {
+        return None;
+    }
+    let body = c.g.repr(body);
+    let node = c.g.nodes[body.0 as usize];
+    let mut open = false;
+    let (closed, _) = c.read_row(node, |_, field| {
+        open |= matches!(field.kind, RowFieldKind::Either { .. });
+    })?;
+    (closed && !open).then_some(body)
+}
+
+/// Whether a type of a module of this unit, which has its variances, declines because the
+/// variant it stands for has no name here. It does when more than a printed type depends
+/// on the name:
+///
+/// - the variant is a parameter (`type c<'a> = 'a constraint 'a = [#b]`): every argument
+///   takes the name. Such a declaration declines earlier today, as a variant below a
+///   constraint (`Decls::class_of`);
+/// - the variant drops a parameter (`type tag<'a> = [#T(int)]`), or one is no variable, of
+///   which it can drop a part: the arguments of a name are children of the variant
+///   (`iter_row`, compiler/ml/btype.ml:229-241), so an expansion keeps a weak variable.
+///
+/// Owed for any other (R6d): the name an inferred row takes when it is unified with the
+/// expansion, `M.h => array<M.h>` for `x => {let r = [#b]; let _ = [r, [x]]; r}`. 1 step a
+/// parameter and 1 a tag.
+pub(super) fn needs_a_name(c: &mut Checker, type_index: u32, params: &[Ty], body: Ty) -> bool {
+    if params.is_empty() || static_variant(c, body).is_none() {
+        return false;
+    }
+    let variances = c.types.variances[type_index as usize] as usize;
+    params.iter().enumerate().any(|(at, &param)| {
+        #[cfg(test)]
+        super::steps::tick();
+        let param = c.g.repr(param);
+        c.g.nodes[param.0 as usize].tag() != VAR
+            || c.types.occurs[variances + at] & (MAY_POS | MAY_NEG) == 0
+    })
+}
+
+/// `Datarepr.set_row_name` of a declaration a module has as a component
+/// (compiler/ml/env.ml:1670): `variant`, a static one just translated, is named
+/// `type_index<params>`. When it is one of `params` it is below itself. 1 step a
+/// parameter; the slots of the node are copied, as the arguments stand after them.
+fn name_variant(c: &mut Checker, variant: Ty, type_index: u32, params: &[Ty]) {
+    let node = c.g.nodes[variant.0 as usize];
+    let ExtraDescriptor::Variant(at) = c.extras.descriptors[node.a as usize] else {
+        unreachable!("a variant");
+    };
+    let row = &mut c.extras.variants[at as usize];
+    // The arguments of a name it has stand after `more`.
+    let start = row.more + 1;
+    row.name = type_index;
+    row.name_arguments = Range {
+        start,
+        len: params.len() as u32,
+    };
+    let b = c.g.lists.len() as u32;
+    let from = node.b as usize;
+    c.g.lists.extend_from_within(from..from + start as usize);
+    for &param in params {
+        #[cfg(test)]
+        super::steps::tick();
+        c.g.lists.push(param);
+    }
+    c.g.nodes[variant.0 as usize] = Node {
+        head: node.head & 0xff | (start + params.len() as u32) << 8,
+        b,
+        ..node
+    };
 }
 
 /// The bit of `MemberRow::flags` an attribute of a constructor sets. O(1).
@@ -1525,6 +1593,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<ForeignType>(), 16);
+        assert_eq!(std::mem::size_of::<Alias>(), 8);
         assert_eq!(std::mem::size_of::<Origin>(), 8);
         assert_eq!(std::mem::size_of::<Named>(), 16);
         assert_eq!(std::mem::size_of::<Pattern>(), 16);

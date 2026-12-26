@@ -14,8 +14,8 @@ use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
 use super::pattern::FIELD_OPTIONAL;
 use super::scope::{
-    Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, POSITIVE, Resolved,
-    ResolvedKind, Scopes, TableId, UNIT_MASK, WarningKind,
+    Binder, BinderKind, Candidates, Found, Key, Namespace, POSITIVE, Resolved, ResolvedKind,
+    Scopes, TableId, UNIT_MASK, WarningKind,
 };
 use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD, Segment};
 use super::template::RELATIVE;
@@ -910,7 +910,30 @@ impl<'a> Walker<'a> {
     /// (`lookup_all_constructors`, compiler/ml/env.ml:1295-1303): the open it came
     /// through, with warning 45 when what the open hides belongs to another
     /// type (`check_shadowing`, 415-418).
+    ///
+    /// One of this unit read through an alias of its module declines, as a value and a
+    /// written type do: OCaml names its type by the alias (`M3.t`), and [`Walker::resolve`]
+    /// answers the type of the module itself. An exception without arguments names no
+    /// type but `exn`. To be removed when a type of the unit has a
+    /// row under an `Instance` (R6d step 1, part 2; decision 113).
     fn use_member(&mut self, found: Found, key: Key, owner: u32, loc: u32) -> Result<(), Stop> {
+        let exception = self.extension_binder(found.item);
+        let annot = &mut self.annot;
+        if let ResolvedKind::Binder(_) = found.item.kind()
+            && (exception == NONE || {
+                let member = annot.scopes.binders.payload[exception as usize];
+                self.decls.members[member as usize].flags >> MEMBER_ARGS_SHIFT != 0
+            })
+            && (found.layer != NONE || !annot.st.modules.is_empty())
+        {
+            let AnnotState {
+                foreign, modules, ..
+            } = &mut *annot.st;
+            let instance = foreign.module_instance(annot.scopes, annot.units, modules, found.layer);
+            if instance != NONE {
+                return Err(Stop::Declined(Declined::AliasedLocalType));
+            }
+        }
         if let Some(hidden) = self.annot.scopes.use_found(found, key, loc) {
             let (other, _) = self.resolve(hidden)?;
             if !self.same_type(owner, other) {
@@ -931,29 +954,21 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// A member of known type that is in scope through an open which can still
-    /// say something, an unused open or one that hides a name
+    /// A member of known type that is in scope through an open
     /// (compiler/ml/typecore.ml:1005-1010, 1035): the innermost candidate of the type
-    /// is used, a re-export of it too, and answered. `None` when nothing was
-    /// opened that way: then nothing tells a member in scope from one that is
-    /// not, for there is no warning 40 (compiler/ext/warnings.ml).
+    /// is used, a re-export of it too, and answered: its type can have another name
+    /// than the one known (`open! Again.S`, then `A` where a `Shapes.t` is expected).
+    /// `None` when no open has one: then nothing tells a member in scope from one that
+    /// is not, for there is no warning 40 (compiler/ext/warnings.ml).
     ///
-    /// Cost: 2 loads an open layer; when one can say something, a
-    /// `Scopes::search` a layer younger than the type, and the members of the name
-    /// in it.
+    /// Cost: a `Scopes::search` an open layer younger than the type, and the members of
+    /// the name in it, up to the layer that has it. So n uses below n opens cost n x n
+    /// when only the outermost has the member, or none.
     fn opened(&mut self, key: Key, owner: u32, loc: u32) -> Result<Option<(u32, u32)>, Stop> {
         let scopes = &*self.annot.scopes;
-        let first = scopes.scopes[scopes.current as usize].opens;
-        let mut layer = first;
-        while layer != NONE && scopes.opens[layer as usize].flags & OPEN_OVERRIDE != 0 {
-            layer = scopes.layers[layer as usize].older;
-        }
-        if layer == NONE {
-            return Ok(None);
-        }
+        let mut layer = scopes.scopes[scopes.current as usize].opens;
         let bound = self.decls.uses.binders.get(owner as usize);
         let bound = bound.map_or(NONE, |binders| binders[1]);
-        layer = first;
         while layer != NONE {
             let row = self.annot.scopes.layers[layer as usize];
             if bound != NONE && row.mark <= bound {

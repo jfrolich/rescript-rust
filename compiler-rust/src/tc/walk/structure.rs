@@ -330,6 +330,19 @@ impl<'a> Walker<'a> {
         }
         self.decls.check_group(&mut self.annot, recursive, group)?;
         let first = self.decls.group;
+        if open.node != NONE {
+            // Its variant is named outside the module and not inside
+            // (`Datarepr.set_row_name`, compiler/ml/env.ml:1670); here the type has one
+            // row for both.
+            for type_index in first..first + self.decls.group_len {
+                let row = self.decls.rows[type_index as usize];
+                let params = row.params as usize..row.params as usize + usize::from(row.arity);
+                let params = &self.decls.params[params];
+                if foreign::needs_a_name(self.annot.c, type_index, params, row.manifest) {
+                    return Err(Stop::Declined(Declined::NamedVariant));
+                }
+            }
+        }
         let types = &mut self.annot.c.types;
         let scope = match self.w.weak || open.scoped {
             true => types.add_scope(self.annot.c.g.level),
@@ -388,7 +401,16 @@ impl<'a> Walker<'a> {
         match built_module(self.annot.arena, binding.pmb_expr).map_err(Stop::Declined)? {
             Built::Path(lid) => {
                 let (name, loc) = (&binding.pmb_name, binding.pmb_loc.0);
-                let binder = self.bind_alias(name, loc, &binding.pmb_attributes, lid)?;
+                // As the types of `type_item`.
+                if self.w.weak {
+                    self.annot.c.g.begin_def();
+                }
+                let open = self.w.structures.last().expect("an item is checked");
+                let scope = match self.w.weak || open.scoped {
+                    true => self.annot.c.types.add_scope(self.annot.c.g.level),
+                    false => open.scope,
+                };
+                let binder = self.bind_alias(name, loc, &binding.pmb_attributes, lid, scope)?;
                 self.w.modules.push(binder);
             }
             Built::Structure => {
@@ -430,13 +452,15 @@ impl<'a> Walker<'a> {
         Ok(binder)
     }
 
-    /// `module N = M`, `M` as it is written: an alias on the way is not followed.
+    /// `module N = M`, `M` as it is written: an alias on the way is not followed. `scope`
+    /// is that of the types spelled through it (`ForeignTypes::set_alias`).
     fn bind_alias(
         &mut self,
         name: &StringLoc,
         loc: u32,
         attributes: &Attributes,
         lid: &Loc<LidentIdx>,
+        scope: Scope,
     ) -> Result<Binder, Stop> {
         let item = self.module_row(name, loc, attributes);
         self.spell_module(lid)?;
@@ -458,6 +482,7 @@ impl<'a> Walker<'a> {
                 if instance != NONE {
                     self.w.alias_names.push((binder.0, instance));
                 }
+                foreign.set_alias(binder.0, scope);
                 read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
                 Ok(binder)
             }
@@ -571,6 +596,13 @@ impl<'a> Walker<'a> {
             return Err(Stop::Declined(Declined::RepeatedField));
         }
         let built = built_module(self.annot.arena, parts.1).map_err(Stop::Declined)?;
+        // The body meets a type from outside whatever is expected (`type_exp`,
+        // compiler/ml/typecore.ml:2574): a type of the module that would leave is a clash
+        // where it arises, and an abbreviation of it is expanded there.
+        let walk = match walk.expected {
+            Ty(NONE) => walk.expect(super::super::decl::variable(&mut self.annot.c.g)),
+            _ => walk,
+        };
         self.push_frame(node, FrameKind::LetModule, walk);
         let vars = &mut self.annot.st.vars;
         let slots = [self.annot.c.g.level, vars.global_level, vars.narrow()];
@@ -583,7 +615,9 @@ impl<'a> Walker<'a> {
             Built::Path(lid) => {
                 self.annot.scopes.enter();
                 self.w.unpublished = true;
-                self.bind_alias(&parts.0, NONE, &Attributes::new(), lid)?;
+                self.annot.c.g.begin_def();
+                let scope = self.annot.c.types.add_scope(self.annot.c.g.level);
+                self.bind_alias(&parts.0, NONE, &Attributes::new(), lid, scope)?;
                 Ok(self.let_module_body(NONEXPANSIVE))
             }
         }
@@ -606,8 +640,9 @@ impl<'a> Walker<'a> {
         self.child(parts.2, walk.expect(walk.expected))
     }
 
-    /// The module or the body of a `let module` is done. A type of the module in the
-    /// body's is `Scoping_let_module` (3748).
+    /// The module or the body of a `let module` is done. A type of the module that would
+    /// leave has met the type from outside in the body: `Scoping_let_module` (3748) is
+    /// for an expected type that is generic, which no caller gives.
     pub(super) fn resume_let_module(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
         let open = self.w.frames[frame];
         if open.state == 0 {

@@ -12014,6 +12014,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
+| `NamedVariant` | `type tag<'a> = [#b]`, which drops a parameter, in a module of this unit (and `type c<'a> = 'a constraint 'a = [#b]`, which `PolyVariantType` declines before it): outside it the variant is named `M.c`, inside it has no name (`Datarepr.set_row_name`, env.ml:1670). Another unit's static variant has its name from its translation. Owed too, without a decline: the name of any other static variant of a module of the unit, which only a printed type shows (`foreign::needs_a_name`) | R6d |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
@@ -15675,7 +15676,8 @@ or at the end of the unit (`check_delayed`), after the errors of its signature
     head expansion. OCaml types the operand that did not decide a second
     time, with the expected type, so `n` operands nested to the right cost 2^n.
     Here it is typed once and unified. Only when that is a clash is it
-    typed again, to find the place OCaml reports.
+    typed again, to find the place OCaml reports. So what an operand warns of is
+    said once a place (CHECKER_DEPARTURES.md, W-1).
 108. **`ignore`** with one plain argument is a call but for warning 5, which is an
     error by default (bsc_warnings.ml:49) and so part of the verdict:
     `let f = x => {let u = ignore(x); x(1)}` is refused. When the argument's type is a
@@ -15990,8 +15992,11 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
 113. **The path of `module N = M`** is looked up like any (`lookup_module`), so it uses and deprecates `M`; `N` is a `ModuleAlias` binder and
     nothing of `M` is read, but a missing unit or member is an error at the alias. Every module of the path is marked. `N` and `M` name the same
     declarations: `let f = (a: N.t): M.t => a` is accepted; `t` is printed `N.t`. A type of THIS unit through an alias gets an
-    `expand::ALIAS` row under its `Spelling`, as one of another unit has, when it has no manifest or its manifest names no type of the aliased module. Any other keeps
-    `AliasedLocalType` (R6d), which so covers only `module M = {type t; type u = t}`, `N.u`. An alias of an alias is followed by `Scopes::module_shape`.
+    `expand::ALIAS` row under its `Instance` (10.28), as one of another unit has, when it has no manifest or its manifest names no type of the aliased module. Any other keeps
+    `AliasedLocalType` (R6d step 1 builds it). Corrected: that is every VALUE and every written type through an alias of a module of this unit, `N.x` with `x: int` too; constructors and labels through it too, since OCaml names their type by the alias (`f: M3.t` for `let f = M3.A`) and ours by the module. It was meant to cover only `module M = {type t; type u = t}`, `N.u`. An alias of an alias is followed by `Scopes::module_shape`.
+    A type spelled through an alias is as young as the first alias of the path (`Path.binding_time`, compiler/ml/ctype.ml:562-569): `{module L = Dep; L.A}` has type `Dep.t`, and
+    `let r = ref(None); module L = Dep; r := Some(L.A)` makes `r` a `ref<option<Dep.t>>`, but `let v = L.A` stays `L.t`. So its row gets a scope where a type declared at the place of the alias would (119, 120):
+    `ForeignTypes::set_alias` keeps it by alias, the scope of its structure when nothing outside is weak yet, so `TypeTable::close_scopes` gives the types their level with the module's own when it is left weak.
 114. **An open** (85-111; env.ml:1922): the path is used, its shape asked, `Scopes::open` with the current mark. It is armed for 33 when it is not `open!`, its
     place is not ghost, and one of 33, 44, 45 is on, under the attributes of the open itself. If none is on it has no slot: `OPEN_OVERRIDE`, never reported.
     - *44 and 45 have the set of the USE, not of the open*: `@warning("-44") open M` with `x` used below still warns; `@warning("-44") x` below `open M` does not.
@@ -16055,7 +16060,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     with a type of the module, of a module inside it, through an alias, through an open, through an abbreviation that expands to an outer type, and through one that expands to a type of the module.
     At least a third of its programs must be refused by OCaml, counted by the run, which fails below that.
 120. **`Pexp_letmodule`** (compiler/ml/typecore.ml:3729): `begin_def`; the module; the body at the level the module ended with; back to the entry level; the body's type lowered to it. Here the
-    outside always may have variables, so every type declared inside has a scope from the start. A type that leaves is refused by that lowering (`Scoping_let_module`), or at the inner node when
+    outside always may have variables, so every type declared inside has a scope from the start. A type that leaves is a clash at the inner node where it arises, since the body is always given a type from outside, a new variable when none is expected (corrected; `Scoping_let_module` is for a generic expected type, which nobody gives), and an abbreviation of the module is expanded there, once a place, so OCaml has two nodes in `{module M = {type b = a}; (x: M.b) => x}`. So too when
     the expected type or a variable from outside meets it first: `let f = x => {module M = {type t = A; let y = x == A}; 1}` is a clash at `A`. An abbreviation that expands to an outer type may leave.
     A variable the module leaves weak follows 119 here too (corrected): `M`'s identifier is made after its body, so `{module M = {type t = A; let r = ref(None)}; M.r := Some(M.A)}` is refused, and a type of an earlier local module fills it.
 121. **`narrow` and `widen`** (typetexp.ml:218): the items of the structure each start with no type variable (`reset_type_variables`), and after the module `'a` is what it was. `TypeVars::narrow`

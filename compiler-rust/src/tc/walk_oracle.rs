@@ -8,11 +8,10 @@
 
 use super::Stop;
 use super::decl_oracle::{
-    NewSide, Nodes, Rng, Verdict, parsed, todays_answer_opened, unit_of, without_positions,
+    NewSide, Rng, Verdict, parsed, todays_answer_opened, unit_of, without_positions,
 };
-use super::graph::Ty;
-use super::scope::Key;
-use super::unit::{Opens, Unit, exported};
+use super::nested_values::{nested_values, values_of_unit};
+use super::unit::{Opens, Unit};
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::fmt::Write;
 
@@ -1288,22 +1287,8 @@ pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> 
     let result = side.worker.walk(unit, &mut side.units);
     let verdict = match result {
         Ok(()) => {
-            let mut lines = Vec::new();
-            for at in 0..side.worker.w.exports.len() {
-                let Some(binder) = exported(&side.worker.scopes, side.worker.w.exports[at]) else {
-                    continue;
-                };
-                let binders = &side.worker.scopes.binders;
-                let scheme = binders.payload[binder.0 as usize];
-                let name = Key(binders.key[binder.0 as usize]).name();
-                let name = side.worker.scopes.names.text(name).to_string();
-                let ty: Ty = side.worker.w.schemes[scheme as usize].ty;
-                lines.push(format!(
-                    "value {name}: {}",
-                    side.print(&[ty], Nodes::Value)[0]
-                ));
-            }
-            Verdict::Accepted(sorted(lines))
+            // The canonical text has no mark before a path of the unit.
+            Verdict::Accepted(values_of_unit(&mut side.worker).replace('^', ""))
         }
         Err(Stop::Error) => Verdict::Rejected,
         Err(Stop::Declined(reason)) => Verdict::Declined(reason),
@@ -1329,14 +1314,8 @@ pub(crate) fn old_values_in(registry: &ModuleRegistry, opens: &[String], text: &
     }
 }
 
-/// The values of a canonical signature, a line each and sorted.
+/// The values of a canonical signature and of the modules in it, a line each and
+/// sorted.
 pub(crate) fn values_of(signature: &str) -> String {
-    let items = signature.split("== items\n").nth(1).unwrap_or(signature);
-    let lines = items.lines().filter(|line| line.starts_with("value "));
-    sorted(lines.map(str::to_string).collect())
-}
-
-fn sorted(mut lines: Vec<String>) -> String {
-    lines.sort();
-    lines.join("\n")
+    nested_values(signature)
 }

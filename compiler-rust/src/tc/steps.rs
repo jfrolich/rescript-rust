@@ -21,6 +21,14 @@ pub(crate) fn scope(f: impl FnOnce()) -> u64 {
     STEPS.with(Cell::get) - before
 }
 
+/// The closure's cost; its ticks are taken back.
+pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
+    let before = STEPS.with(Cell::get);
+    let result = f();
+    STEPS.with(|steps| steps.set(before));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -33,6 +41,7 @@ mod tests {
             assert_eq!(std::thread::spawn(|| scope(tick)).join().unwrap(), 1);
         }), 10001);
         assert_eq!(scope(|| {}), 0);
+        assert_eq!(scope(|| { tick(); uncounted(tick); }), 1);
         assert!(std::panic::catch_unwind(|| scope(|| { tick(); panic!("test"); })).is_err());
         assert_eq!(scope(tick), 1);
     }
