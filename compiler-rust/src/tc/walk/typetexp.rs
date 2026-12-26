@@ -347,7 +347,8 @@ pub struct AnnotState {
     /// The variables of the annotations of the patterns being typed, whose
     /// second half waits ([`Annot::force`]). (R5b-1)
     delayed: Vec<UsedVar>,
-    /// Those of the coercions whose source is being typed ([`Annot::set_aside`]).
+    /// Those of the coercions whose source is being typed ([`Annot::set_aside`]) and of
+    /// the annotations whose pattern is ([`Annot::hold`]).
     set_aside: Vec<UsedVar>,
 }
 
@@ -962,6 +963,26 @@ impl Annot<'_> {
         let start = self.st.set_aside.len() as u32;
         self.st.set_aside.append(&mut self.st.delayed);
         start
+    }
+
+    /// How many variables wait. O(1).
+    pub fn waiting(&self) -> usize {
+        self.st.delayed.len()
+    }
+
+    /// Those of a pattern's annotation, which wait from `from` on, are set aside while
+    /// the pattern in it is typed. The answer is for [`Annot::release`]. O(variables of
+    /// the annotation).
+    pub fn hold(&mut self, from: usize) -> u32 {
+        let start = self.st.set_aside.len() as u32;
+        self.st.set_aside.extend(self.st.delayed.drain(from..));
+        start
+    }
+
+    /// They wait again, now the last ones, so the first that [`Annot::force`] takes
+    /// (compiler/ml/typecore.ml:1874). O(variables of the annotation).
+    pub fn release(&mut self, start: u32) {
+        self.st.delayed.extend(self.st.set_aside.drain(start as usize..));
     }
 
     /// [`Annot::force`] of the variables set aside from `start` on, which stay:

@@ -15843,7 +15843,8 @@ The bytes of a type of thousands of constructors of which few are used are measu
      The rest's type is not the type of a pattern (typecore.ml:5144), so a `let` does not generalize an argument
      that no field uses, also when the right side is a value. At the end of an item such an argument goes to the
      level of the unit, as `Ctype.init_def` between the items of a structure does (typemod.ml:1696): a later
-     `let` cannot generalize it. Inside a function it can.
+     `let` cannot generalize it. Inside a function it can. And of nested annotations in a pattern the outer one's
+     names are taken first (typecore.ml:1874), with or without a rest: this gives the place of a clash.
      The names a `let` exports are in the order of `bound_idents` (typedtree.ml:494-513): the rest before the
      names in the fields of its record, all others as they are typed. Its place is kept before the first field.
 343. **An unknown source** (`x => {let {...n as r} = x; ..}`) is unified with the rest's type, at L, and the rest's

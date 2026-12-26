@@ -232,6 +232,32 @@ fn a_later_item_does_not_generalize_a_rest() {
     }
 }
 
+/// The names of an annotation are unified before those in its pattern, of which the last
+/// one goes first (compiler/ml/typecore.ml:1874), so the error is in the pattern. Wrong
+/// body: in the order they are read.
+#[test]
+fn the_names_of_an_annotation_go_before_those_in_its_pattern() {
+    let mut both = Both::over(&[]);
+    for (text, expected) in [
+        (
+            "let f = ({c: (c: int), a: (a: option<'x>)}: y<string, 'x>) => c",
+            "16:39",
+        ),
+        (
+            "let f = (({b: _, ...u<int, 'x> as r} as w, z): (y<string, 'x>, int)) => r",
+            "16:21",
+        ),
+        (
+            "let f = (({b: _, ...u<string, 'x> as r} as w, z): (y<string, 'x>, 'x)) => r",
+            "accepted",
+        ),
+    ] {
+        let types = "type y<'a, 'b> = {a: option<'a>, c: 'b, b: int}
+type u<'a, 'b> = {a: option<'a>, c: 'b}";
+        both_say(&mut both, &format!("{TYPES}{types}\n{text}"), expected);
+    }
+}
+
 /// Warning 112 at the whole rest, with the fields in the order of the rest, after which
 /// the unit declines (decision 345); none of 9.
 #[test]

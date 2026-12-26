@@ -561,7 +561,8 @@ impl<'a> Walker<'a> {
 
     /// `Ppat_constraint` (compiler/ml/typecore.ml:1859-1873) up to the pattern in
     /// it: one instance of the annotation is the pattern's type, another is
-    /// expected of what is in it. Slot: the first. A variable with a polymorphic
+    /// expected of what is in it. Slots: the first, and where the variables of the
+    /// annotation are held: they are forced before those in the pattern. A variable with a polymorphic
     /// annotation (1418-1443) is typed at once: its scheme is an instance of the
     /// type, generalized; the pattern has the type itself.
     ///
@@ -604,8 +605,10 @@ impl<'a> Walker<'a> {
             return Ok(self.written(frame.node, pat, ty, NONE));
         }
         self.annot.c.g.begin_def();
+        let waiting = self.annot.waiting();
         let ty = self.annot.transl_delayed(annotation);
         let ty = self.annotated(ty)?;
+        let held = self.annot.hold(waiting);
         let ty = self.leave_annotation(ty);
         let own = self.instance_of(ty);
         let expected = self.instance_of(ty);
@@ -613,7 +616,7 @@ impl<'a> Walker<'a> {
             return Err(self.pattern_clash(loc));
         }
         self.w.pats.frames.push(frame);
-        self.w.values.push(own.0);
+        self.w.values.extend([own.0, held]);
         Ok(PatFlow::Child(inner, expected))
     }
 
@@ -623,6 +626,7 @@ impl<'a> Walker<'a> {
     /// annotation right around that variable.
     fn resume_annotated(&mut self, frame: PatFrame, inner: PatIdx, part: u32) -> PatFlow {
         let own = Ty(self.w.values[frame.base as usize]);
+        self.annot.release(self.w.values[frame.base as usize + 1]);
         self.leave_pattern();
         let mut pat = part;
         let row = &mut self.w.pats.rows[part as usize];
