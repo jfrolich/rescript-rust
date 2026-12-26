@@ -67,6 +67,19 @@ impl WarningSets {
         self.current = self.outer.pop().expect("a scope is open");
     }
 
+    /// O(1): how many scopes are open, for [`WarningSets::leave_to`].
+    pub fn depth(&self) -> u32 {
+        self.outer.len() as u32
+    }
+
+    /// O(1): the scopes opened since [`WarningSets::depth`] was `depth` are left.
+    pub fn leave_to(&mut self, depth: u32) {
+        if let Some(&set) = self.outer.get(depth as usize) {
+            self.current = set;
+            self.outer.truncate(depth as usize);
+        }
+    }
+
     /// O(1): whether warning `number` is on now.
     pub fn on(&self, number: u8) -> bool {
         self.sets[self.current as usize].is_on(number)

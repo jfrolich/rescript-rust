@@ -13,7 +13,6 @@ use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, WarningKind};
 use super::segment::EXTENDED;
 use super::tag_pattern::{RowIndexes, TagPattern, Tagged};
 use super::unify::Clash;
-use super::unit::changes_warnings_any;
 use super::walk::attributes::Messages;
 use super::walk::rows::PatRow;
 use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
@@ -176,10 +175,6 @@ struct PatFrame {
     base: u32,
 }
 
-/// [`PatFrame::state`] of the frame that closes the scope of the warnings of `node`,
-/// whose own frame is above it. It hands the pattern on.
-const WARNINGS: u32 = u32::MAX;
-
 /// What an arm of the pattern walk did: 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PatFlow {
@@ -318,6 +313,20 @@ impl<'a> Walker<'a> {
         expected: Ty,
         binds: BinderKind,
     ) -> Result<Option<u32>, Stop> {
+        let depth = self.annot.scopes.warning_sets.depth();
+        let pat = self.open_leaf(node, expected, binds)?;
+        self.annot.scopes.warning_sets.leave_to(depth);
+        Ok(pat)
+    }
+
+    /// [`Walker::leaf`], after which the scope of its attributes is still open.
+    #[inline]
+    fn open_leaf(
+        &mut self,
+        node: PatIdx,
+        expected: Ty,
+        binds: BinderKind,
+    ) -> Result<Option<u32>, Stop> {
         let pattern = self.annot.arena.get_pat(node);
         let name = match &pattern.ppat_desc {
             PatternDesc::Ppat_any => None,
@@ -328,7 +337,6 @@ impl<'a> Walker<'a> {
         super::steps::tick();
         self.annot
             .open_warnings(&pattern.ppat_attributes, Messages::Say)?;
-        self.annot.close_warnings(&pattern.ppat_attributes);
         let loc = pattern.ppat_loc.0;
         let (kind, binder) = match name {
             Some(name) => {
@@ -358,6 +366,11 @@ impl<'a> Walker<'a> {
     }
 
     /// The loop of [`Walker::composite`] over the frames above `bottom`.
+    ///
+    /// The attributes of a part hold for what is typed after it too, to the end of the
+    /// pattern or of the side of an or-pattern: OCaml types the rest in the continuation
+    /// of the part, inside its scope (`type_pat`, compiler/ml/typecore.ml:1349-1353;
+    /// 1817 and 1825 for the sides).
     fn patterns(
         &mut self,
         bottom: usize,
@@ -365,11 +378,15 @@ impl<'a> Walker<'a> {
         expected: Ty,
         binds: BinderKind,
     ) -> Result<u32, Stop> {
+        let depth = self.annot.scopes.warning_sets.depth();
         let mut flow = PatFlow::Child(root, expected);
         loop {
             flow = match flow {
                 PatFlow::Child(node, expected) => self.enter_pattern(node, expected, binds)?,
-                PatFlow::Done(pat) if self.w.pats.frames.len() == bottom => return Ok(pat),
+                PatFlow::Done(pat) if self.w.pats.frames.len() == bottom => {
+                    self.annot.scopes.warning_sets.leave_to(depth);
+                    return Ok(pat);
+                }
                 PatFlow::Done(pat) => self.resume_pattern(pat, binds)?,
             };
         }
@@ -383,7 +400,7 @@ impl<'a> Walker<'a> {
         expected: Ty,
         binds: BinderKind,
     ) -> Result<PatFlow, Stop> {
-        if let Some(pat) = self.leaf(node, expected, binds)? {
+        if let Some(pat) = self.open_leaf(node, expected, binds)? {
             return Ok(PatFlow::Done(pat));
         }
         #[cfg(test)]
@@ -392,16 +409,8 @@ impl<'a> Walker<'a> {
         let pattern = arena.get_pat(node);
         let loc = pattern.ppat_loc.0;
         let base = self.w.values.len() as u32;
-        if changes_warnings_any(arena, &pattern.ppat_attributes) {
-            self.annot
-                .open_warnings(&pattern.ppat_attributes, Messages::Say)?;
-            self.w.pats.frames.push(PatFrame {
-                node,
-                state: WARNINGS,
-                expected,
-                base,
-            });
-        }
+        self.annot
+            .open_warnings(&pattern.ppat_attributes, Messages::Say)?;
         let frame = PatFrame {
             node,
             state: 0,
@@ -434,7 +443,8 @@ impl<'a> Walker<'a> {
             PatternDesc::Ppat_or(left, _) => {
                 self.w.pats.frames.push(frame);
                 let mark = self.w.variables.len() as u32;
-                self.w.values.push(mark);
+                let depth = self.annot.scopes.warning_sets.depth();
+                self.w.values.extend([mark, depth]);
                 return Ok(PatFlow::Child(*left, expected));
             }
             PatternDesc::Ppat_tuple(parts) => {
@@ -497,11 +507,6 @@ impl<'a> Walker<'a> {
     fn resume_pattern(&mut self, part: u32, binds: BinderKind) -> Result<PatFlow, Stop> {
         let at = self.w.pats.frames.len() - 1;
         let frame = self.w.pats.frames[at];
-        if frame.state == WARNINGS {
-            self.w.pats.frames.pop();
-            self.annot.scopes.warning_sets.leave();
-            return Ok(PatFlow::Done(part));
-        }
         let arena = self.annot.arena;
         let pattern = arena.get_pat(frame.node);
         match &pattern.ppat_desc {
@@ -519,6 +524,8 @@ impl<'a> Walker<'a> {
                 self.alias(frame.node, name, part, ty, binds)
             }
             PatternDesc::Ppat_or(_, right) => {
+                let depth = self.w.values[frame.base as usize + 1];
+                self.annot.scopes.warning_sets.leave_to(depth);
                 if frame.state == 0 {
                     self.w.pats.frames[at].state = 1;
                     self.leave_left_part(frame.base as usize, part);
@@ -526,7 +533,7 @@ impl<'a> Walker<'a> {
                 }
                 self.leave_right_part(frame.base as usize, pattern.ppat_loc.0)?;
                 let first = self.w.pats.lists.len() as u32;
-                let left = self.w.values[frame.base as usize + 1];
+                let left = self.w.values[frame.base as usize + 2];
                 self.w.pats.lists.extend_from_slice(&[left, part]);
                 self.leave_pattern();
                 Ok(self.typed(frame.node, PatKind::Or, NONE, first, 2, frame.expected))
@@ -1367,7 +1374,8 @@ impl<'a> Walker<'a> {
     // ----- The variables of an or-pattern -----
 
     /// The left part of an or-pattern is typed (1787-1799): its slots are the
-    /// length `WalkState::variables` had, the pool index `part`, and the binder and
+    /// length `WalkState::variables` had, the scopes of warnings that were open, the pool
+    /// index `part`, and the binder and
     /// type of each variable of the part, which are taken off the list. Their
     /// names may be bound again, to the same binders. 1 step a variable.
     fn leave_left_part(&mut self, base: usize, part: u32) {
@@ -1400,7 +1408,7 @@ impl<'a> Walker<'a> {
     /// text of the names when it has two or more.
     fn leave_right_part(&mut self, base: usize, loc: u32) -> Result<(), Stop> {
         let mark = self.w.values[base] as usize;
-        let slots = base + 2;
+        let slots = base + 3;
         let count = (self.w.values.len() - slots) / 2;
         let found = self.w.variables.len() - mark;
         if count == 0 && found == 0 {

@@ -15962,8 +15962,10 @@ more for a binding, for an expression and for a module expression.
 
 240. **The set is lexical state, given back by the construct that opened it.** `Annot::open_warnings(attributes, messages)` reads the attributes from the last to the first and keeps the set before
     in `WarningSets::outer`; `close_warnings` of the same attributes puts it back. Without an attribute it is one test. An `Err` needs no repair: the unit starts again from its own set.
-241. **Whoever gives a set back knows it from the tree or from a frame, not from a flag at each node.** An expression or a composite pattern with one of the three has a frame of its own below its
-    own (`FrameKind::Warnings`, `WARNINGS`), which gives the set back and hands the answer on unchanged. The end of an annotation, a binding, a declaration or an item reads the attributes once more.
+241. **Whoever gives a set back knows it from the tree or from a frame, not from a flag at each node.** An expression with one of the three has a frame of its own below its
+    own (`FrameKind::Warnings`), which gives the set back and hands the answer on unchanged. The attributes of a PART of a pattern hold to the end of the whole pattern, or of the side of an
+    or-pattern: OCaml types what follows a part in its continuation, inside its scope (`type_pat`, compiler/ml/typecore.ml:1349). So in `(@warning("-3") (a: old), b: old)` neither says 3.
+    `WarningSets::depth` and `leave_to` give the set back there. The end of an annotation, a binding, a declaration or an item reads the attributes once more.
 242. **A binding opens its scope anew each time OCaml does**: for the pattern, in `List.exists`, where its variables are armed, for the body, for 39 (the first binding) and for the check. Only the
     body says 22 (`~ppwarning:false` elsewhere). An item gives back the set its structure has now; the end of a structure gives back that of its entry.
 243. **What is raised at the end has the set it was armed in** (116), and the table above says where that is: a type, a constructor, an exception and a module are armed after their scope is closed, an
