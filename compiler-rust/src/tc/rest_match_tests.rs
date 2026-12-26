@@ -865,7 +865,10 @@ fn generated_matches_with_a_rest_mean_what_is_said() {
         wrong.len(),
         shown.join("\n\n")
     );
-    for number in ["4", "8", "11", "12", "56", "112"] {
+    // Every value of these types exists, so what is left for a case is never impossible.
+    // OCaml says 56 for some of these cases, as it types the rest again (K-1).
+    assert!(!seen.contains_key("56"), "a warning 56");
+    for number in ["4", "8", "11", "12", "112"] {
         assert!(
             count < 750 || seen.contains_key(number),
             "no warning {number}"
