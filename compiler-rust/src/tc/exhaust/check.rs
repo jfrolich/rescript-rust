@@ -879,16 +879,13 @@ impl Exhaust {
                     }
                     host.pats_mut().lists.push(child);
                 }
-            }
-            if let Some(source) = source
-                && pat.flags & REST != 0
-            {
-                if node.len == 0 {
-                    pat.first = host.pats().lists.len() as u32;
+                if let Some(source) = source
+                    && pat.flags & REST != 0
+                {
+                    let rest =
+                        host.pats().lists[(source.first + 2 * host.pats().count(source)) as usize];
+                    host.pats_mut().lists.push(rest);
                 }
-                let rest =
-                    host.pats().lists[(source.first + 2 * host.pats().count(source)) as usize];
-                host.pats_mut().lists.push(rest);
             }
             self.made.truncate(from);
             let loc = match source {
