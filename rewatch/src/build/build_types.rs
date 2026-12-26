@@ -591,6 +591,7 @@ impl BuildCommandState {
     pub fn gentype_context(
         &self,
         package_path: &std::path::Path,
+        list_dependencies: impl FnOnce() -> rescript_compiler::gentype::module_resolver::ListDependencies,
         build_config: impl FnOnce() -> rescript_compiler::gentype::config::T,
     ) -> Arc<GentypeCompileContext> {
         let mut contexts = self.gentype_contexts.lock().unwrap();
@@ -598,10 +599,9 @@ impl BuildCommandState {
             .entry(package_path.to_path_buf())
             .or_insert_with(|| {
                 let config = Arc::new(build_config());
-                let resolver = Arc::new(rescript_compiler::gentype::module_resolver::create_lazy_resolver(
+                let resolver = Arc::new(rescript_compiler::gentype::module_resolver::package_resolver(
                     &config,
-                    &[".res".to_string(), ".shim.ts".to_string()],
-                    |fname| fname == "React.res",
+                    list_dependencies(),
                 ));
                 Arc::new(GentypeCompileContext { config, resolver })
             })

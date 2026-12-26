@@ -114,10 +114,7 @@ impl<'a> Walker<'a> {
         self.pop_frame();
         self.annot.c.g.end_def();
         self.lower(funct, callee)?;
-        Ok(match self.predefined(open.node, ty, open.walk)? {
-            Flow::Done(typed) => Flow::Done(Typed { flags, ..typed }),
-            Flow::Child => unreachable!("a type is no child"),
-        })
+        self.predefined(open.node, ty, flags, open.walk)
     }
 
     /// The operand `at` of the call `node`. O(1).
