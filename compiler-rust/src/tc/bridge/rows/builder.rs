@@ -134,11 +134,13 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     BinderKind::External => {}
                     BinderKind::Let
                     | BinderKind::Variable
+                    | BinderKind::Index
                     | BinderKind::Alias
                     | BinderKind::RelativeExternal => return (path, self.regular.clone()),
                     BinderKind::Type
                     | BinderKind::Constructor
                     | BinderKind::Extension
+                    | BinderKind::ExtensionName
                     | BinderKind::Label
                     | BinderKind::Module
                     | BinderKind::ModuleAlias

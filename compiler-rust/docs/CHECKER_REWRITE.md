@@ -15376,6 +15376,7 @@ name in a new way, tries them again.
 | `Checker::lower_args` at the callee | 2827-2829 | the same |
 | the callee not lowered after the arguments | 2842 | the same, and `lower_args` of the call around it |
 | `try` without lowering the type of its body (`Walker::resume_try`, R5b-6) | 2909-2940 | not known; ten programs written for it do not show it |
+| `finally` of a `try` in a `let rec` typed as the value of the whole (`Context::SAME` for `GUARD`, walk/recursive.rs, R5b-6) | 2174-2247 | not known; probably that a `try` is dynamic itself |
 
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in

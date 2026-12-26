@@ -1436,6 +1436,11 @@ fn small_constructs_in_a_recursive_binding_have_their_verdict() {
         ("let rec x = {exception E; {next: Some(x)}}", true),
         ("let rec x = {exception E; x}", false),
         ("let rec x = {exception E; {next: None}}", true),
+        // What is below decides whether the size is known (`is_dynamic`).
+        (
+            "let rec x = {exception E; true ? list{1, ...x} : list{}}",
+            false,
+        ),
         (
             "let rec x = try {next: Some(x)} catch { | _ => {next: None} }",
             false,
