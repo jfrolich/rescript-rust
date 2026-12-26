@@ -2245,6 +2245,18 @@ fn what_is_written_is_linear() {
         99 + 1,
     );
     linear(
+        "n uses of one path in a type of another unit",
+        |n| {
+            format!(
+                "module M = {{module N = {{type t = int}}}}\nlet v: ({}) = ({})",
+                "M.N.t, ".repeat(n),
+                "1, ".repeat(n)
+            )
+        },
+        |_| "let a = Big.v".to_string(),
+        5,
+    );
+    linear(
         "n constructors built of another unit's type",
         constructors,
         |n| format!("let f = [{}]", join(n, |at| format!("Big.A{at}(1)"), ", ")),

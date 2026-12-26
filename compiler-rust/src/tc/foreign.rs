@@ -301,6 +301,14 @@ pub struct ForeignTypes {
     /// `NONE`. The entries are kept for the worker, what they hold is the
     /// unit's: [`ForeignTypes::reset`] takes back what `rows` lists.
     slots: Vec<u32>,
+    /// Where the entries of each unit in `path_types` start, as `bases`.
+    path_bases: Bases,
+    /// By [`Bases::entry`] of a `paths` row: the type index of what it names in a type
+    /// read without an alias before it, or `NONE`. As in `slots` the entries are the
+    /// worker's and what they hold is the unit's, listed in `paths`.
+    path_types: Vec<u32>,
+    /// The entries of `path_types` this unit wrote.
+    paths: Vec<u32>,
     /// The types entered in this unit.
     pub rows: Vec<ForeignType>,
     /// By row of `Scopes::imported_members`, for a value without a spelling: its
@@ -343,14 +351,23 @@ pub struct ForeignTypes {
 }
 
 impl ForeignTypes {
+    /// The lengths of the tables by path.
+    #[cfg(test)]
+    pub fn path_lengths(&self) -> [usize; 2] {
+        [self.path_types.len(), self.paths.len()]
+    }
+
     /// Forget the unit: the entries it wrote, by its own list, and the list.
-    /// O(types entered + values used + modules spelled), 1 step each; no pool is freed. `bases`, `slots` and
+    /// O(types entered + values used + modules spelled), 1 step each, and the paths read; no pool is freed. `bases`, `slots` and
     /// `predefined` are the worker's, `forward` is dated by `generation`,
     /// which only grows. The pattern names every field.
     pub fn reset(&mut self) {
         let ForeignTypes {
             bases,
             slots,
+            path_bases: _,
+            path_types,
+            paths,
             rows,
             value_slots,
             values,
@@ -379,6 +396,9 @@ impl ForeignTypes {
             } else {
                 spelled.remove(&key(row.spelling, row.declaration | TYPE_KEY));
             }
+        }
+        for at in paths.drain(..) {
+            path_types[at as usize] = NONE;
         }
         for row in values.drain(..) {
             #[cfg(test)]
@@ -1075,10 +1095,49 @@ impl ForeignTypes {
     /// A path that starts in the signature that declares the type or value has
     /// the spelling of `origin` before it, any other is as published
     /// (`prefix_idents`, compiler/ml/env.ml:1506-1555: what an outer
-    /// signature declares was given its unit's path before). Its cost is
+    /// signature declares was given its unit's path before).
+    ///
+    /// Cost: 1 step for a path this unit has read when `origin` has no spelling:
+    /// what it names is then decided by the row alone (R5b-1, CHECKER_REWRITE.md
+    /// 10.22). Else [`ForeignTypes::walk_named`].
+    fn named_in(
+        &mut self,
+        c: &mut Checker,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        origin: Origin,
+        path: u32,
+    ) -> Result<u32, Declined> {
+        if origin.spelling != NONE {
+            return self.walk_named(c, scopes, source, origin, path);
+        }
+        let at = match self.path_bases.entry(origin.unit, path) {
+            Some(at) => at as usize,
+            None => {
+                let first = self.path_types.len();
+                let segment = &scopes.units[origin.unit as usize].segment;
+                self.path_bases.set(origin.unit, first as u32);
+                self.path_types
+                    .resize(first + segment.signature.paths.len(), NONE);
+                first + path as usize
+            }
+        };
+        let known = self.path_types[at];
+        if known != NONE {
+            #[cfg(test)]
+            super::steps::tick();
+            return Ok(known);
+        }
+        let named = self.walk_named(c, scopes, source, origin, path)?;
+        self.path_types[at] = named;
+        self.paths.push(at as u32);
+        Ok(named)
+    }
+
+    /// [`ForeignTypes::named_in`] by the path itself. Its cost is
     /// `Scopes::published_type`, [`ForeignTypes::spell`] a module from the
     /// first alias on, and [`ForeignTypes::row`].
-    fn named_in(
+    fn walk_named(
         &mut self,
         c: &mut Checker,
         scopes: &mut Scopes,
