@@ -163,12 +163,9 @@ pub mod outside;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
 pub mod unify;
 // Entered by the walk with the matches on GADTs (R6c, slice 3b).
-#[allow(dead_code)]
 pub mod arms;
 pub mod instances;
-#[allow(dead_code)]
 pub mod abstract_names;
-#[allow(dead_code)]
 pub mod declarations;
 
 // R4 skeleton: bodies are `todo!`. Each build slice removes the allowance
