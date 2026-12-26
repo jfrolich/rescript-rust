@@ -431,14 +431,12 @@ fn what_is_not_built_declines_under_its_name() {
     for (body, reason) in [
         ("{x: int, @as(\"z\") y: int}", RecordAttribute),
         ("{x: int, @as(\"z\") @as(\"w\") y: int}", RecordAttribute),
-        ("{x: int, @foo @warning(\"-30\") y: int}", WarningAttribute),
         ("{...k, x: int}", RecordSpread),
         ("{x: int, ...k}", RecordSpread),
         ("private {x: int}", PrivateType),
         ("k = {x: int}", Reexport),
         ("{x: int, y: 'a. ('a as 'b) => 'b}", PolyType),
         ("{x: int, y: module(S)}", PackageType),
-        ("{x: int, y: @warning(\"-3\") int}", WarningAttribute),
     ] {
         for text in [
             format!("type k = {{x: int}}\ntype t = {body}\n"),

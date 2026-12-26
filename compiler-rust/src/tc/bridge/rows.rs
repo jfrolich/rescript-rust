@@ -291,7 +291,7 @@ pub(crate) fn tree<T: Tree>(
                 signature.push(item);
                 desc
             }
-            Item::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
+            Item::Nothing | Item::Warnings(_) => ItemDesc::Attribute(attribute(unit.items, at).clone()),
             Item::Values(recursive, bindings) => {
                 let end = *ends.next().expect("a row an item") as usize;
                 for &binder in &held.w.exports[bound..end] {

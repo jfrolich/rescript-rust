@@ -150,7 +150,7 @@ impl<'a> Walker<'a> {
             self.begin_patterns();
             let mark = self.w.variables.len() as u32;
             let pat = self.pattern(case.pc_lhs, expected, BinderKind::Variable)?;
-            self.arm_variables(mark);
+            self.arm_pattern(case.pc_lhs, mark)?;
             let end = self.w.variables.len() as u32;
             self.w.values.push(end);
             let loc = self.w.pats.locs[pat as usize];

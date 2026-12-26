@@ -9,11 +9,12 @@ use super::super::graph::{CONSTR, NONE, Ty, VAR};
 use super::super::module::{ModuleItem, Structure};
 use super::super::names::{ModuleShape, PathError, PathErrorKind};
 use super::super::report::read_module_deprecation;
-use super::super::scope::{BinderKind, Key, Namespace, WarningKind};
+use super::super::scope::{Binder, BinderKind, Key, Namespace, WarningKind};
 use super::super::unit::{Built, Group, Item, built_module, scan_group};
 use super::super::{Declined, Stop, foreign};
 use super::expr::UNIT;
 use super::typetexp::AnnotState;
+use super::attributes::Messages;
 use super::{ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, ModExprIdx};
 use crate::parser::ast::{
@@ -99,6 +100,8 @@ impl<'a> Walker<'a> {
             self.w.modules = true;
             self.annot.c.g.begin_def();
         }
+        // `warning_scope []` (1717): a floating attribute holds to the end of it.
+        self.annot.scopes.warning_sets.enter();
         let names = self.annot.scopes.enter_structure();
         self.push_frame(ExprIdx(NONE), FrameKind::Structure, walk);
         self.w.structures.push(OpenStructure {
@@ -120,16 +123,19 @@ impl<'a> Walker<'a> {
         match open.waiting {
             Waiting::Values => open.flags &= child.flags,
             Waiting::Expression => {
-                let Item::Evaluated(node, _) = self.current_item() else {
+                let Item::Evaluated(node, attributes) = self.current_item() else {
                     unreachable!("an expression was asked for");
                 };
                 self.end_expression_item(node, child)?;
+                self.annot.close_warnings(attributes);
             }
             Waiting::Module => {
                 open.flags &= child.flags;
                 let Item::Module(binding) = self.current_item() else {
                     unreachable!("a module was asked for");
                 };
+                self.close_module(binding.pmb_expr);
+                self.annot.close_warnings(&binding.pmb_attributes);
                 self.bind_structure(
                     &binding.pmb_name,
                     binding.pmb_loc.0,
@@ -167,13 +173,21 @@ impl<'a> Walker<'a> {
                     open.waiting = Waiting::Expression;
                     return self.enter_expression_item(node, attributes);
                 }
-                Item::Declared(value, loc) => self.declared_value(value, loc)?,
+                Item::Declared(value, loc) => {
+                    self.annot
+                        .open_warnings(&value.pval_attributes, Messages::Say)?;
+                    self.declared_value(value, loc)?;
+                    self.annot.close_warnings(&value.pval_attributes);
+                }
                 Item::Derived(idx) => self.derived_item(idx)?,
                 Item::Module(binding) => {
                     open.waiting = Waiting::Module;
                     self.module_item(binding)?;
                 }
                 Item::Open(open) => self.open_item(open)?,
+                Item::Warnings(attribute) => {
+                    self.annot.warning_attribute(attribute, Messages::Say)?;
+                }
                 Item::Nothing => {}
                 Item::Declined(reason) => return Err(Stop::Declined(reason)),
             }
@@ -194,6 +208,7 @@ impl<'a> Walker<'a> {
             flags: open.flags,
         };
         self.pop_frame();
+        self.annot.scopes.warning_sets.leave();
         if open.node == NONE {
             return Ok(Flow::Done(typed));
         }
@@ -338,10 +353,22 @@ impl<'a> Walker<'a> {
         if self.in_unit() {
             self.w.unpublished = true;
         }
-        match built_module(self.annot.arena, binding.pmb_expr).map_err(Stop::Declined)? {
+        let built = built_module(self.annot.arena, binding.pmb_expr).map_err(Stop::Declined)?;
+        self.annot
+            .open_warnings(&binding.pmb_attributes, Messages::Say)?;
+        self.open_module_expression(binding.pmb_expr)?;
+        match built {
             Built::Path(lid) => {
                 let (name, loc) = (&binding.pmb_name, binding.pmb_loc.0);
-                self.bind_alias(name, loc, &binding.pmb_attributes, lid)?;
+                let mut item = self.module_row(name, loc, &binding.pmb_attributes);
+                let arm = std::mem::replace(&mut item.arm, false);
+                let binder = self.bind_alias(item, &binding.pmb_attributes, lid)?;
+                self.close_module(binding.pmb_expr);
+                self.annot.close_warnings(&binding.pmb_attributes);
+                // Its own warning is outside of them, as that of a structure.
+                if arm {
+                    self.annot.scopes.arm_module(binder);
+                }
             }
             Built::Structure => {
                 let walk = self.w.frames.last().expect("the structure's").walk;
@@ -350,6 +377,18 @@ impl<'a> Walker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The scope of the attributes of a module expression (1257).
+    fn open_module_expression(&mut self, node: ModExprIdx) -> Result<(), Stop> {
+        let attributes = &self.annot.arena.get_mod_expr(node).pmod_attributes;
+        self.annot.open_warnings(attributes, Messages::Say)
+    }
+
+    /// The end of [`Walker::open_module_expression`].
+    fn close_module(&mut self, node: ModExprIdx) {
+        let attributes = &self.annot.arena.get_mod_expr(node).pmod_attributes;
+        self.annot.close_warnings(attributes);
     }
 
     /// How a module is bound. One comparison an attribute.
@@ -385,14 +424,12 @@ impl<'a> Walker<'a> {
     /// yet.
     fn bind_alias(
         &mut self,
-        name: &StringLoc,
-        loc: u32,
+        item: ModuleItem,
         attributes: &Attributes,
         lid: &Loc<LidentIdx>,
-    ) -> Result<(), Stop> {
+    ) -> Result<Binder, Stop> {
         self.w.unpublished = true;
         self.w.modules = true;
-        let item = self.module_row(name, loc, attributes);
         self.spell_module(lid)?;
         let AnnotState { path, modules, .. } = &mut *self.annot.st;
         let units = &mut *self.annot.units;
@@ -402,7 +439,8 @@ impl<'a> Walker<'a> {
             .bind_alias(item, path, lid.loc.0, modules, units);
         match bound {
             Ok(binder) => {
-                read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)
+                read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
+                Ok(binder)
             }
             Err(error) => Err(self.no_module(error, lid.loc.0)),
         }
@@ -433,7 +471,11 @@ impl<'a> Walker<'a> {
 
     /// `Pstr_open`.
     fn open_item(&mut self, open: &'a OpenDescription) -> Result<(), Stop> {
-        self.open_module(&open.popen_lid, open.popen_override, open.popen_loc.0)
+        self.annot
+            .open_warnings(&open.popen_attributes, Messages::Say)?;
+        self.open_module(&open.popen_lid, open.popen_override, open.popen_loc.0)?;
+        self.annot.close_warnings(&open.popen_attributes);
+        Ok(())
     }
 
     /// `type_open_` (compiler/ml/typemod.ml:85-111) in the current scope; `loc` is
@@ -519,6 +561,7 @@ impl<'a> Walker<'a> {
         let vars = &mut self.annot.st.vars;
         let slots = [self.annot.c.g.level, vars.global_level, vars.narrow()];
         self.w.values.extend_from_slice(&slots);
+        self.open_module_expression(parts.1)?;
         match built {
             Built::Structure => {
                 self.enter_structure(parts.1.0, walk.infer(), true);
@@ -526,7 +569,9 @@ impl<'a> Walker<'a> {
             }
             Built::Path(lid) => {
                 self.annot.scopes.enter();
-                self.bind_alias(&parts.0, NONE, &Attributes::new(), lid)?;
+                let item = self.module_row(&parts.0, NONE, &Attributes::new());
+                self.bind_alias(item, &Attributes::new(), lid)?;
+                self.close_module(parts.1);
                 Ok(self.let_module_body(NONEXPANSIVE))
             }
         }
@@ -560,6 +605,7 @@ impl<'a> Walker<'a> {
             else {
                 unreachable!("the frame of a let module");
             };
+            self.close_module(parts.1);
             self.annot.scopes.enter();
             self.bind_structure(&parts.0, NONE, &Attributes::new())?;
             return Ok(self.let_module_body(child.flags));
@@ -598,7 +644,7 @@ impl<'a> Walker<'a> {
         attributes: &'a Attributes,
     ) -> Result<Flow, Stop> {
         self.w.rows.begin(self.annot.arena);
-        self.no_warning_scope(attributes)?;
+        self.annot.open_warnings(attributes, Messages::Say)?;
         self.annot.st.vars.reset(self.annot.c.g.level);
         self.annot.c.g.begin_def();
         let walk = self.w.frames.last().expect("the structure's").walk;

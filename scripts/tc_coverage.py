@@ -75,7 +75,6 @@ REASONS = [
     "Include",
     "Exception",
     "ExtensionItem",
-    "WarningAttribute",
     "CalleeRule",
     "Interface",
     "GadtConstructor",

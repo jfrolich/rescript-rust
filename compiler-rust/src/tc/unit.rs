@@ -67,6 +67,8 @@ pub(super) enum Item<'a> {
     Open(&'a OpenDescription),
     /// A derived item, which has a plan and no syntax.
     Derived(DerivedIdx),
+    /// `@@warning`, `@@warnerror` or `@@ppwarning`, for the items after it.
+    Warnings(&'a Attribute),
     /// An attribute that says nothing to a checker of types.
     Nothing,
     Declined(Declined),
@@ -126,14 +128,14 @@ impl<'a> Items<'a> {
                     return Item::Evaluated(evaluated.0, &evaluated.1);
                 }
                 StructureItemDesc::Pstr_primitive(value) => {
-                    return value_item(arena, value, items[at].pstr_loc.0);
+                    return Item::Declared(value, items[at].pstr_loc.0);
                 }
                 StructureItemDesc::Pstr_typext(_) => Declined::ExtensibleType,
                 StructureItemDesc::Pstr_exception(_) => Declined::Exception,
                 StructureItemDesc::Pstr_module(binding) => return module_item(arena, binding),
                 StructureItemDesc::Pstr_recmodule(_) => Declined::RecursiveModule,
                 StructureItemDesc::Pstr_modtype(_) => Declined::ModuleType,
-                StructureItemDesc::Pstr_open(open) => return open_item(arena, open),
+                StructureItemDesc::Pstr_open(open) => return Item::Open(open),
                 StructureItemDesc::Pstr_include(_) => Declined::Include,
                 StructureItemDesc::Pstr_extension(_) | StructureItemDesc::Pstr_raw(_) => {
                     Declined::ExtensionItem
@@ -146,14 +148,14 @@ impl<'a> Items<'a> {
                 }
                 SignatureItemDesc::Psig_attribute(attribute) => return floating(arena, attribute),
                 SignatureItemDesc::Psig_value(value) => {
-                    return value_item(arena, value, items[at].psig_loc.0);
+                    return Item::Declared(value, items[at].psig_loc.0);
                 }
                 SignatureItemDesc::Psig_typext(_) => Declined::ExtensibleType,
                 SignatureItemDesc::Psig_exception(_) => Declined::Exception,
                 SignatureItemDesc::Psig_module(_) => Declined::Module,
                 SignatureItemDesc::Psig_recmodule(_) => Declined::RecursiveModule,
                 SignatureItemDesc::Psig_modtype(_) => Declined::ModuleType,
-                SignatureItemDesc::Psig_open(open) => return open_item(arena, open),
+                SignatureItemDesc::Psig_open(open) => return Item::Open(open),
                 SignatureItemDesc::Psig_include(_) => Declined::Include,
                 SignatureItemDesc::Psig_extension(_) => Declined::ExtensionItem,
             },
@@ -166,22 +168,10 @@ impl<'a> Items<'a> {
 /// compiler/ml/builtin_attributes.ml:141-160) is all today's checker does with
 /// an attribute that stands alone: three names mean something to it. O(1),
 /// one comparison of a name.
-fn floating<'a>(arena: &ParseArena, attribute: &Attribute) -> Item<'a> {
-    if changes_warnings(arena.get_string(attribute.0.txt)) {
-        Item::Declined(Declined::WarningAttribute)
-    } else {
-        Item::Nothing
-    }
-}
-
-/// An external, or a value of an interface. `@deprecated` is read where a value is
-/// used (`Walker::enter_ident`), and is no reason here. One comparison an
-/// attribute.
-fn value_item<'a>(arena: &ParseArena, value: &'a ValueDescription, loc: u32) -> Item<'a> {
-    if changes_warnings_any(arena, &value.pval_attributes) {
-        Item::Declined(Declined::WarningAttribute)
-    } else {
-        Item::Declared(value, loc)
+fn floating<'a>(arena: &ParseArena, attribute: &'a Attribute) -> Item<'a> {
+    match changes_warnings(arena.get_string(attribute.0.txt)) {
+        true => Item::Warnings(attribute),
+        false => Item::Nothing,
     }
 }
 
@@ -191,13 +181,9 @@ pub(super) enum Built<'a> {
     Structure,
 }
 
-/// What `node` is, or why it is not built. O(1) plus one comparison an attribute.
+/// What `node` is, or why it is not built. O(1).
 pub(super) fn built_module(arena: &ParseArena, node: ModExprIdx) -> Result<Built<'_>, Declined> {
-    let module = arena.get_mod_expr(node);
-    if changes_warnings_any(arena, &module.pmod_attributes) {
-        return Err(Declined::WarningAttribute);
-    }
-    match &module.pmod_desc {
+    match &arena.get_mod_expr(node).pmod_desc {
         ModuleExprDesc::Pmod_ident(lid) => Ok(Built::Path(lid)),
         ModuleExprDesc::Pmod_structure(_) => Ok(Built::Structure),
         ModuleExprDesc::Pmod_functor(_)
@@ -210,19 +196,9 @@ pub(super) fn built_module(arena: &ParseArena, node: ModExprIdx) -> Result<Built
 }
 
 fn module_item<'a>(arena: &ParseArena, binding: &'a ModuleBinding) -> Item<'a> {
-    if changes_warnings_any(arena, &binding.pmb_attributes) {
-        return Item::Declined(Declined::WarningAttribute);
-    }
     match built_module(arena, binding.pmb_expr) {
         Ok(_) => Item::Module(binding),
         Err(reason) => Item::Declined(reason),
-    }
-}
-
-fn open_item<'a>(arena: &ParseArena, open: &'a OpenDescription) -> Item<'a> {
-    match changes_warnings_any(arena, &open.popen_attributes) {
-        true => Item::Declined(Declined::WarningAttribute),
-        false => Item::Open(open),
     }
 }
 
@@ -257,6 +233,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
             | Item::Module(_)
             | Item::Open(_)
             | Item::Derived(_)
+            | Item::Warnings(_)
             | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
@@ -286,7 +263,6 @@ pub fn scan_group(arena: &ParseArena, group: &[TypeDeclaration]) -> Result<(), D
 fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Declined> {
     for (name, _) in &declaration.ptype_attributes {
         let reason = match arena.get_string(name.txt) {
-            name if changes_warnings(name) => Declined::WarningAttribute,
             "unboxed" => Declined::Unboxed,
             // `process_tag_name` is asked for a variant only (typedecl.ml:515,
             // 1638).
@@ -341,9 +317,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
                 if arena.get_string(label.pld_name.txt) == "..." {
                     return Err(Declined::RecordSpread);
                 }
-                if changes_warnings_any(arena, &label.pld_attributes) {
-                    return Err(Declined::WarningAttribute);
-                }
                 // The parser takes the first `@as` that is a name out of the
                 // attributes. A second one is an error; one that is no name is
                 // not read (compiler/ml/record_runtime.ml:57-63).
@@ -369,7 +342,6 @@ fn unbuilt_constructor(
     }
     for (name, _) in &constructor.pcd_attributes {
         let reason = match arena.get_string(name.txt) {
-            name if changes_warnings(name) => Declined::WarningAttribute,
             "unboxed" => Declined::Unboxed,
             "as" | "tag" => Declined::VariantRuntime,
             _ => continue,

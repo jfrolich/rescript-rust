@@ -14,7 +14,7 @@ use super::super::graph::{CONSTR, NONE, Node, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
 use super::super::rows::{RES_EITHER, RES_KIND, RES_MATCHED, cell_mutable, cell_node, cell_repr};
 use super::super::segment::{EXTENDED, ExtraDescriptor, Range, RowFieldKind, RowFieldRow, VariantRow};
-use super::super::unit::changes_warnings_any;
+use super::attributes::Messages;
 use super::super::{Declined, Stop};
 use super::typetexp::Annot;
 use crate::ocaml_hash::ocaml_hashtbl_hash_string;
@@ -265,10 +265,11 @@ impl Annot<'_> {
             };
             match field {
                 RowField::Rtag(label, attributes, constant, groups) => {
-                    if group == 0 && entered == 0 && changes_warnings_any(self.arena, attributes) {
-                        return Err(Stop::Declined(Declined::WarningAttribute));
+                    if group == 0 && entered == 0 {
+                        self.open_warnings(attributes, Messages::Say)?;
                     }
                     let Some(written) = groups.get(group as usize) else {
+                        self.close_warnings(attributes);
                         self.tag(&label.txt, *constant, groups.len(), bounded)?;
                         self.next_item();
                         continue;
@@ -318,12 +319,11 @@ impl Annot<'_> {
                 ObjectField::Oinherit(ty) => (&[][..], *ty),
             };
             if entered == 0 {
-                if changes_warnings_any(self.arena, attributes) {
-                    return Err(Stop::Declined(Declined::WarningAttribute));
-                }
+                self.open_warnings(attributes, Messages::Say)?;
                 self.st.rows_open.top_mut().entered = 1;
                 return Ok(Some(ty));
             }
+            self.close_warnings(attributes);
             match field {
                 ObjectField::Otag(label, ..) => {
                     if !matches!(self.arena.get_core_type(ty).ptyp_desc, CoreTypeDesc::Ptyp_poly(_)) {

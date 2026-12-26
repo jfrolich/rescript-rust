@@ -1,10 +1,9 @@
 //! Warnings of whole units, with their places and texts, against today's checker
 //! (R5b-5).
 
-use super::Declined;
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::graph::NONE;
-use super::report::report;
+use super::report::{Unprinted, report};
 use super::scope::WarningKind;
 use super::unit::{Opens, Unit};
 use crate::diagnostics::WarningConfig;
@@ -17,7 +16,7 @@ pub(super) const RAISED: &str =
     "-a+3+8+9+11+12+20+23+26+27+28+30+32+33+34+37+38+39+43+44+45+52+56+57+60+111";
 
 /// `line:first-last` as both compilers print it; nothing for a place that is none.
-fn place(arena: &ParseArena, loc: u32) -> String {
+pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
     if loc == NONE {
         return String::new();
     }
@@ -316,5 +315,5 @@ fn a_warning_without_a_text_declines() {
     let sets = &mut worker.scopes.warning_sets;
     sets.start(WarningConfig::everything());
     worker.scopes.warn(WarningKind::AmbiguousName, 0, 0, 0);
-    assert_eq!(report(worker, &unit), Err(Declined::WarningAttribute));
+    assert_eq!(report(worker, &unit), Err(Unprinted));
 }

@@ -294,7 +294,6 @@ fn what_is_not_built_declines_under_its_name() {
         ("A | @as([1]) B", VariantRuntime),
         ("A | @unboxed B(int)", Unboxed),
         ("A | @foo @unboxed B(int)", Unboxed),
-        ("A | @foo @ppwarning(\"x\") B(int)", WarningAttribute),
         ("A | B({x: int})", InlineRecord),
         ("A | ...k", VariantSpread),
         ("private A | B", PrivateType),

@@ -11943,7 +11943,7 @@ constructor's `lid.loc`; unused type, constructor and label are R4's
 scope of an attribute (`Builtin_attributes.warning_scope`, typetexp.ml:
 281, typedecl.ml:1553) changes which warnings are active for a node: a
 declaration, a member or an annotation with one of the three attributes that do
-so declines (`Declined::WarningAttribute`; 10.19, decision 70) until R5b builds the scope.
+so opens a scope (10.22, decisions 240 to 246).
 
 ### 10.5 What is declined
 
@@ -11960,7 +11960,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `RecursiveModule`, `ModuleType`, `Include` | `module rec`, `module type`, `include` | R6d |
 | `Exception` | `exception E` | R6e |
 | `ExtensionItem` | `%%ext` that no ppx took: today's checker refuses it | R8c |
-| `WarningAttribute` | `warning`, `warnerror`, `ppwarning`, wherever it stands (10.19, decision 70) | R5b |
 | `Interface` | an implementation with an interface, of which every item is built | R6f |
 | `GadtConstructor` | `type t = A: t` (`pcd_res`) | R6c |
 | `PrivateRow` | `type t = private [> #a]`, `private {..}` (`is_fixed_type`) | R6b |
@@ -14230,10 +14229,10 @@ call. The numbers follow 10.17's.
 
     | Found by | Reasons | Why there |
     |---|---|---|
-    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem` | the tree says it |
+    | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
-    | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
+    | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
 
     One reason is found by both: `WarningAttribute`, a feature that can
@@ -15911,7 +15910,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     - *The check of a match reports again* (`partial_pred` types a pattern, and `type_pat` calls `check_deprecated` for each constructor, typecore.ml:1559), each attempt anew:
       the constructor at the root of a case that is not the first, with arguments or without, a second time at the case's place; one in a part of a pattern or in a missing case without a place (`Reported::loc` is `NONE`), before warning 8.
       `Walker::possible` raises these rows.
-    `DeprecatedType` is gone from `Declined`; `WarningAttribute` goes with the reading of `@warning`.
+    `DeprecatedType` and `WarningAttribute` are gone from `Declined`.
 119. **Scopes of types in a module.** A type of a module declared before a variable was left weak can fill it, a later one cannot (`init_def`, 1696), as for items (82).
     At the end of a module with a weak variable OCaml lowers those below the module's own time (`lower_nongen`, 1561): `module M = {type t = A; let r = ref(None)}`, `M.r := Some(M.A)` is refused and
     `Some(1)` accepted, while `let r2 = ref(None)` after `M` takes `M.A`. So, only when a module leaves one: its types get the scope `entry + 1`, the types of its
@@ -15960,19 +15959,22 @@ more for a binding, for an expression and for a module expression.
 `"-3.."`, `"-5..3"` are 47 and change nothing. `@warnerror("+3")` does not turn 3 on, `@warning("@3")` does both. Of the attributes of one node the last written is done first, so
 `@warning("-3") @warning("+3")` leaves 3 off, and 47 or 22 of one is under the set the later ones made. `-w` and `-warn-error` are the set the unit starts with.
 
-240. **The set is lexical state, given back by the construct that opened it.** `Walker::open_warnings(attributes, messages)` reads the attributes from the last to the first and answers the set
-    before; `close_warnings` puts it back. Without an attribute it is one test. An `Err` needs no repair: the unit starts again from its own set.
-241. **Whoever gives a set back knows it from the tree or from a frame, not from a flag at each node.** An expression, a pattern or an annotation with one of the three has a frame of its own
-    below its own, `Warnings`, which holds the set before and hands the answer on unchanged; a node without has none and asks nothing on the way out. The frame is no expression: what looks at the
-    frame above must not find it.
+240. **The set is lexical state, given back by the construct that opened it.** `Annot::open_warnings(attributes, messages)` reads the attributes from the last to the first and keeps the set before
+    in `WarningSets::outer`; `close_warnings` of the same attributes puts it back. Without an attribute it is one test. An `Err` needs no repair: the unit starts again from its own set.
+241. **Whoever gives a set back knows it from the tree or from a frame, not from a flag at each node.** An expression or a composite pattern with one of the three has a frame of its own below its
+    own (`FrameKind::Warnings`, `WARNINGS`), which gives the set back and hands the answer on unchanged. The end of an annotation, a binding, a declaration or an item reads the attributes once more.
 242. **A binding opens its scope anew each time OCaml does**: for the pattern, in `List.exists`, where its variables are armed, for the body, for 39 (the first binding) and for the check. Only the
-    body and the pattern say 22 (`~ppwarning:false` elsewhere). An item gives back the set its structure has now; the end of a structure gives back that of its entry.
+    body says 22 (`~ppwarning:false` elsewhere). An item gives back the set its structure has now; the end of a structure gives back that of its entry.
 243. **What is raised at the end has the set it was armed in** (116), and the table above says where that is: a type, a constructor, an exception and a module are armed after their scope is closed, an
     `external`, an `open` and the variables of a binding inside it. A pattern of a parameter or of a case opens its scope a second time for its variables.
 244. **`List.exists` stops at the first binding for which one of 32 (in an expression 26), 27, or 39 of a recursive group is on.** The bindings after it are not asked, and so report 47 once
     less. When none is on nothing is armed.
 245. **The check of a match types its cases again without their attributes** (118): the cases it makes have none, and what it reports has the set of the match.
-246. **A node typed twice reports twice.** The annotation of `let f: type a. ..` is; that of `'a. ..` is not. A second attempt of a speculation starts from the set of the first.
+246. **A node typed twice reports twice.** The annotation of `let f: type a. ..` is; that of `'a. ..` is not. A second attempt of a speculation starts from the set of the first, and what the first armed is armed again under
+    the set of its own place (`WarningSets::armed_under`), which can be one of an attribute inside the value.
+
+*A departure*: when 39 is on outside and every binding of a used group turns 26, 27, 32 and 39 off, OCaml has not seen the uses (nothing was armed) and opens the scope of the first once more: a payload that is
+no list in it is reported once more there, not here.
 
 *Not covered by a run*: signatures with an interface, `module rec`, functors and `include`, which decline for another reason. A derived item next to one of the three stays declined until the generator of
 derived codecs has a node a place.

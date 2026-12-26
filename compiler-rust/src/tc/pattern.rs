@@ -13,6 +13,8 @@ use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, WarningKind};
 use super::segment::EXTENDED;
 use super::tag_pattern::{RowIndexes, TagPattern, Tagged};
 use super::unify::Clash;
+use super::unit::changes_warnings_any;
+use super::walk::attributes::Messages;
 use super::walk::rows::PatRow;
 use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
 use super::{Declined, Stop};
@@ -174,6 +176,10 @@ struct PatFrame {
     base: u32,
 }
 
+/// [`PatFrame::state`] of the frame that closes the scope of the warnings of `node`,
+/// whose own frame is above it. It hands the pattern on.
+const WARNINGS: u32 = u32::MAX;
+
 /// What an arm of the pattern walk did: 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PatFlow {
@@ -320,7 +326,9 @@ impl<'a> Walker<'a> {
         };
         #[cfg(test)]
         super::steps::tick();
-        self.no_warning_scope(&pattern.ppat_attributes)?;
+        self.annot
+            .open_warnings(&pattern.ppat_attributes, Messages::Say)?;
+        self.annot.close_warnings(&pattern.ppat_attributes);
         let loc = pattern.ppat_loc.0;
         let (kind, binder) = match name {
             Some(name) => {
@@ -383,8 +391,17 @@ impl<'a> Walker<'a> {
         let arena = self.annot.arena;
         let pattern = arena.get_pat(node);
         let loc = pattern.ppat_loc.0;
-        self.no_warning_scope(&pattern.ppat_attributes)?;
         let base = self.w.values.len() as u32;
+        if changes_warnings_any(arena, &pattern.ppat_attributes) {
+            self.annot
+                .open_warnings(&pattern.ppat_attributes, Messages::Say)?;
+            self.w.pats.frames.push(PatFrame {
+                node,
+                state: WARNINGS,
+                expected,
+                base,
+            });
+        }
         let frame = PatFrame {
             node,
             state: 0,
@@ -480,6 +497,11 @@ impl<'a> Walker<'a> {
     fn resume_pattern(&mut self, part: u32, binds: BinderKind) -> Result<PatFlow, Stop> {
         let at = self.w.pats.frames.len() - 1;
         let frame = self.w.pats.frames[at];
+        if frame.state == WARNINGS {
+            self.w.pats.frames.pop();
+            self.annot.scopes.warning_sets.leave();
+            return Ok(PatFlow::Done(part));
+        }
         let arena = self.annot.arena;
         let pattern = arena.get_pat(frame.node);
         match &pattern.ppat_desc {

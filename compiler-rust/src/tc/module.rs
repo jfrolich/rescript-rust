@@ -229,15 +229,23 @@ impl Scopes {
         if item.hidden {
             self.binders.used[binder.0 as usize] |= HIDDEN;
         }
-        let named = !matches!(
-            self.names.text(item.name).as_bytes().first(),
-            None | Some(b'_' | b'#')
-        );
-        if item.arm && named {
-            self.arm(binder);
+        if item.arm {
+            self.arm_module(binder);
         }
         self.bind(binder);
         binder
+    }
+
+    /// A module is armed for warning 60, unless its name says that it may be unused.
+    /// O(1).
+    pub fn arm_module(&mut self, binder: Binder) {
+        let name = Key(self.binders.key[binder.0 as usize]).name();
+        if !matches!(
+            self.names.text(name).as_bytes().first(),
+            None | Some(b'_' | b'#')
+        ) {
+            self.arm(binder);
+        }
     }
 }
 

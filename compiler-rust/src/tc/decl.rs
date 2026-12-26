@@ -31,6 +31,7 @@ use super::scope::{Binder, BinderKind, Key, Namespace, Scopes, WarningKind};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind};
 use super::template::Template;
 use super::unify::{Checker, Prefix};
+use super::walk::attributes::Messages;
 use super::walk::typetexp::{Annot, AnnotState};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
@@ -706,7 +707,9 @@ impl Decls {
     ) -> Result<(), Stop> {
         self.enter(annot, recursive, group)?;
         for (at, declaration) in group.iter().enumerate() {
+            annot.open_warnings(&declaration.ptype_attributes, Messages::Say)?;
             self.translate(annot, recursive, at as u32, declaration)?;
+            annot.close_warnings(&declaration.ptype_attributes);
         }
         // Step 7: `current_slot := None` (1575).
         annot.scopes.declared();
@@ -1164,11 +1167,13 @@ impl Decls {
         for label in labels {
             #[cfg(test)]
             super::steps::tick();
+            annot.open_warnings(&label.pld_attributes, Messages::Say)?;
             let ty = if label.pld_optional {
                 annot.transl_optional(label.pld_type)?
             } else {
                 annot.transl_simple_type(label.pld_type, true)?
             };
+            annot.close_warnings(&label.pld_attributes);
             let ty = without_empty_binder(annot.c, ty);
             self.types.push(ty);
         }
@@ -1212,12 +1217,14 @@ impl Decls {
         }
         self.rows[type_index as usize].member_len = constructors.len() as u32;
         for constructor in constructors {
+            annot.open_warnings(&constructor.pcd_attributes, Messages::Say)?;
             for &argument in tuple_arguments(constructor)? {
                 #[cfg(test)]
                 super::steps::tick();
                 let ty = annot.transl_simple_type(argument, true)?;
                 self.types.push(ty);
             }
+            annot.close_warnings(&constructor.pcd_attributes);
         }
         Ok(())
     }

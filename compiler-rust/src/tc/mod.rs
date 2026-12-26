@@ -55,7 +55,6 @@ pub enum Declined {
     ExtensionItem,
     /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
     /// a member, or on an annotation: they change or raise warnings. (R5b)
-    WarningAttribute,
     /// An operand of a unified operator that has no base type by itself and has
     /// one when it is expected: not known to happen
     /// (`Walker::resume_operator`).
@@ -292,5 +291,7 @@ mod r5a9_tests;
 mod r6e_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod attribute_tests;
 #[cfg(test)]
 mod structure_tests;

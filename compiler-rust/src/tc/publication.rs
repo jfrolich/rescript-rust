@@ -883,7 +883,7 @@ pub(super) fn publish_unit(
         super::steps::tick();
         let (recursive, declarations) = match unit.items.item(unit.arena, at) {
             Item::Types(recursive, declarations) => (recursive, declarations),
-            Item::Nothing | Item::Evaluated(..) | Item::Open(_) => continue,
+            Item::Nothing | Item::Warnings(_) | Item::Evaluated(..) | Item::Open(_) => continue,
             Item::Module(_) => unreachable!("`WalkState::unpublished`"),
             item @ (Item::Values(..) | Item::Declared(..) | Item::Derived(_)) => {
                 let end = w.item_ends[next_value];
