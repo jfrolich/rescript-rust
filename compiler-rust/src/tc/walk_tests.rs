@@ -14,6 +14,8 @@ use super::walk_oracle::{
     old_values_in, shrink, source,
 };
 use super::{Declined, Stop, steps};
+use crate::parse_arena::{ExprIdx, ParseArena, PatIdx};
+use crate::parser::ast::{StructureItem, StructureItemDesc};
 use std::sync::Arc;
 
 fn library_of(around: Around) -> Library {
@@ -1053,6 +1055,61 @@ fn check(text: &str) -> Result<Vec<WarningKind>, Stop> {
         .map(|warning| warning.kind)
         .filter(|&kind| kind != WarningKind::Unused)
         .collect())
+}
+
+/// A node in two places has one row, so the unit is declined, whatever is written there: as a
+/// rewrite of the frontend leaves it that clones an expression, or a pattern, whose children
+/// both copies then have. Wrong bodies: `set_expr`, or `set_pat`, answers `false`; the row of
+/// a `_` for all arguments of a constructor is not taken back between them, or is before the
+/// first.
+#[test]
+fn a_node_in_two_places_declines() {
+    let answer = |arena: &ParseArena, structure: &[StructureItem]| {
+        let mut worker = Worker::new();
+        let checked = worker.check_unit(&unit_of(arena, structure), &mut Published::default());
+        checked.map(|_| ())
+    };
+    let bindings = |arena: &ParseArena, structure: &[StructureItem]| -> Vec<(PatIdx, ExprIdx)> {
+        let items = structure.iter().map(|item| match &item.pstr_desc {
+            StructureItemDesc::Pstr_value((_, list)) => {
+                let binding = &arena.vb_list(*list)[0];
+                (binding.pvb_pat, binding.pvb_expr)
+            }
+            _ => unreachable!("a `let`"),
+        });
+        items.collect()
+    };
+    let shared = Err(Stop::Declined(Declined::SharedNode));
+    // The expression of the second `let` becomes a clone of the first one's.
+    for (text, expected) in [
+        ("let a = x => x\nlet b = y => y", shared),
+        ("let a = (1, \"\")\nlet b = 2", shared),
+        ("let a = {let x = 1\nx}\nlet b = 2", shared),
+        // Nothing stands below the root.
+        ("let a = 1\nlet b = 2", Ok(())),
+    ] {
+        let (mut arena, structure) = parsed(text);
+        assert_eq!(answer(&arena, &structure), Ok(()), "{text}");
+        let [(_, first), (_, second)] = bindings(&arena, &structure)[..] else {
+            unreachable!("two items");
+        };
+        *arena.get_expr_mut(second) = arena.get_expr(first).clone();
+        assert_eq!(answer(&arena, &structure), expected, "{text}");
+    }
+    // The pattern does. One `_` is typed for each of the three arguments, in one place.
+    let constructor = "type t = A(int, string, int)\n";
+    for text in [
+        "let (a, _) = (1, 2)\nlet (b, _) = (3, 4)",
+        "let A(_) = A(1, \"\", 2)\nlet A(_) = A(3, \"\", 4)",
+    ] {
+        let (mut arena, structure) = parsed(&format!("{constructor}{text}"));
+        assert_eq!(answer(&arena, &structure), Ok(()), "{text}");
+        let [(first, _), (second, _)] = bindings(&arena, &structure[1..])[..] else {
+            unreachable!("two values");
+        };
+        *arena.get_pat_mut(second) = arena.get_pat(first).clone();
+        assert_eq!(answer(&arena, &structure), shared, "{text}");
+    }
 }
 
 /// `type_expression` (compiler/ml/typecore.ml:5184-5209): OCaml's verdicts with

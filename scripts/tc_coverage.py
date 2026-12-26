@@ -59,6 +59,7 @@ REASONS = [
     "Expression",
     "RestOverlap",
     "RepeatedField",
+    "SharedNode",
     "Jsx",
     "Coercion",
     "Newtype",

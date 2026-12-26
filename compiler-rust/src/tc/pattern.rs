@@ -726,7 +726,14 @@ impl<'a> Walker<'a> {
             let part = match parts {
                 [one] if count > 1 => match &arena.get_pat(*one).ppat_desc {
                     PatternDesc::Ppat_tuple(parts) => arena.pat_list(*parts)[state],
-                    _ => *one,
+                    _ => {
+                        if state > 0 {
+                            // The `_` of the argument before, still in its one place
+                            // (`Rows::shared_node`).
+                            self.w.rows.pats[one.0 as usize].pat = NONE;
+                        }
+                        *one
+                    }
                 },
                 parts => parts[state],
             };
@@ -833,7 +840,8 @@ impl<'a> Walker<'a> {
 
     /// The row of `node`. O(1).
     fn written(&mut self, node: PatIdx, pat: u32, ty: Ty, resolved: u32) -> PatFlow {
-        self.w.rows.set_pat(node, PatRow { ty, pat, resolved });
+        let before = self.w.rows.set_pat(node, PatRow { ty, pat, resolved });
+        self.met_before(before);
         PatFlow::Done(pat)
     }
 

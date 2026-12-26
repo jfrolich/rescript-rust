@@ -359,6 +359,8 @@ fn watch_paths_after_initialization_error(current: &[RegisteredWatch], error: &a
 }
 
 fn carry_forward_compile_state(previous: &BuildCommandState, next: &mut BuildCommandState) {
+    let previous_warned_files = previous.warned_files.lock().unwrap();
+    let warned_files = next.warned_files.get_mut().unwrap();
     for (module_name, next_module) in next.build_state.modules.iter_mut() {
         let Some(previous_module) = previous.build_state.modules.get(module_name) else {
             continue;
@@ -379,6 +381,9 @@ fn carry_forward_compile_state(previous: &BuildCommandState, next: &mut BuildCom
                 }
                 next_source.implementation.compile_warnings =
                     previous_source.implementation.compile_warnings.clone();
+                if let Some(files) = previous_warned_files.get(module_name) {
+                    warned_files.insert(module_name.clone(), files.clone());
+                }
 
                 if next_source.implementation.compile_warnings.is_some() {
                     next_source.implementation.compile_state =

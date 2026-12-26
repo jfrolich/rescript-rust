@@ -1672,8 +1672,10 @@ impl TypeContext {
         env_ref
     }
 
-    /// Resolve a typedtree environment reference.
+    /// Resolve a typedtree environment reference. A question about a type
+    /// that reaches a node without an environment would get a wrong answer.
     pub fn get_typed_env(&self, env_ref: EnvRef) -> Option<Rc<Env>> {
+        debug_assert!(env_ref != EnvRef::NONE, "a node without an environment");
         self.typed_envs.borrow().get(env_ref.index()).cloned()
     }
 
