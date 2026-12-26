@@ -17,11 +17,17 @@ the counts were written, so a file added since is known to be new. It fails only
 
 - a unit that was checked to its end declines now, or one that was compiled is not,
   whatever others gained,
-- a unit declines for a reason that has no line in tc_coverage.txt, of any corpus,
+- a unit declines for a reason, or is `General`, that has no line in tc_coverage.txt, of any corpus,
 - the rest of the compiler refuses a unit the new checker accepted (`tc-left`), or
 - with `--bsc`, the JavaScript of a compiled unit is not that of the OCaml compiler.
   Without `--bsc` this is not looked at, which is said. The default is the
   reference executable of the parity scripts, when it is there.
+- a line of the two files names a reason the checker no longer has. This is said
+  last, after the rest is compared as if the line were not there.
+
+A unit with a derived plan that does not hold (`tc-general`) is offered again from its
+general form, and that answer counts; one without another answer is General. How many
+fell back is printed.
 
 Everything else is printed as "record these", with the command that does, and
 passes: a unit that is checked now, one that declines for another reason, a new
@@ -40,9 +46,12 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-RECORD = re.compile(r"^debug: tc-(declined \w+|checked|compiled|left|refused|failed) (.+)$", re.MULTILINE)
+RECORD = re.compile(r"^debug: tc-(declined \w+|checked|compiled|general|left|refused|failed) (.+)$", re.MULTILINE)
+KEPT = re.compile(r"^debug: tc-kept (.+?): (.+)$", re.MULTILINE)
 CHECKED = "Checked"
 COMPILED = "Compiled"
+# A plan of a derived item did not hold, and the unit has no other answer.
+GENERAL = "General"
 # The variants of `Declined` (compiler-rust/src/tc/mod.rs), in their order;
 # `tc::tests::the_ratchet_knows_every_reason` compares the two.
 REASONS = [
@@ -69,7 +78,7 @@ REASONS = [
     "WarningAttribute",
     "CalleeRule",
     "Interface",
-    "GadtConstructor",
+    "GadtMatch",
     "PrivateRow",
     "ExtensibleType",
     "Unboxed",
@@ -102,10 +111,14 @@ def answers(output, exclude=None):
     accepts and the rest of the compiler refuses."""
     result = {}
     compiled = set()
+    fallen = set()
     for answer, unit in RECORD.findall(output):
         kind, _, reason = answer.partition(" ")
         if kind == "compiled":
             compiled.add(unit)
+            continue
+        if kind == "general":
+            fallen.add(unit)
             continue
         if kind == "left":
             raise ValueError(f"accepted by the new checker, refused by the rest: {unit}")
@@ -117,6 +130,8 @@ def answers(output, exclude=None):
             raise ValueError(f"unknown decline reason: {reason}")
         if result.setdefault(unit, reason) != reason:
             raise ValueError(f"two answers for {unit}: {result[unit]}, {reason}")
+    for unit in fallen:
+        result.setdefault(unit, GENERAL)
     if not result:
         raise ValueError("no checker entries: check executable and verbose logging")
     for unit in compiled:
@@ -129,36 +144,53 @@ def answers(output, exclude=None):
     return result
 
 
+def kept(output, units):
+    """Why the units that are checked and not compiled were not, by reason. O(bytes)."""
+    reasons = {}
+    for unit, reason in KEPT.findall(output):
+        if units.get(unit) == CHECKED:
+            reasons.setdefault(reason, set()).add(unit)
+    return reasons
+
+
+def fallen_back(output, units):
+    """How many of `units` had a derived plan that did not hold. O(bytes)."""
+    return len({unit for answer, unit in RECORD.findall(output)
+                if answer == "general" and unit in units})
+
+
 def counts(units):
     """Units by reason; a checked unit has none."""
     return Counter(reason for reason in units.values() if reason not in (CHECKED, COMPILED))
 
 
-def read_counts(path, writing=False):
-    """The counts by corpus and reason. A reason the checker no longer has is an
-    error, but not when `writing` the new counts: its line is what they replace."""
+def read_counts(path, stale):
+    """The counts by corpus and reason. A reason the checker no longer has is added to
+    `stale`, and its line left out."""
     result = {}
     for line in path.read_text().splitlines():
         corpus, reason, count = line.split()
-        if writing and reason not in REASONS:
+        if reason not in (*REASONS, GENERAL):
+            stale.add(reason)
             continue
-        if (corpus, reason) in result or reason not in REASONS or int(count) < 1:
-            raise ValueError("invalid coverage baseline")
+        if (corpus, reason) in result or int(count) < 1:
+            raise ValueError(f"invalid coverage baseline: {line}")
         result[corpus, reason] = int(count)
     return result
 
 
-def read_units(path, writing=False):
-    """The units that were there, by corpus: path to answer; `writing` as in
+def read_units(path, stale):
+    """The units that were there, by corpus: path to answer; `stale` as in
     `read_counts`."""
     result = {}
     for line in path.read_text().splitlines():
         corpus, reason, unit = line.split(" ", 2)
-        if writing and reason not in (*REASONS, CHECKED, COMPILED):
+        if reason not in (*REASONS, GENERAL, CHECKED, COMPILED):
+            stale.add(reason)
             continue
         units = result.setdefault(corpus, {})
-        if unit in units or reason not in (*REASONS, CHECKED, COMPILED):
-            raise ValueError("invalid list of units")
+        if unit in units:
+            raise ValueError(f"invalid list of units: {line}")
         units[unit] = reason
     return result
 
@@ -246,6 +278,10 @@ def main():
         checked = [unit for unit, reason in units.items() if reason in (CHECKED, COMPILED)]
         print(f"{label}: {len(checked)} of {len(units)} units checked, "
               f"{lines_of(checked)} of {lines_of(units)} lines; {len(compiled)} compiled")
+        fallen = fallen_back(build.stdout + build.stderr, units)
+        print(f"{label}: {fallen} units fell back from a derived plan to their general form")
+        for reason, why in sorted(kept(build.stdout + build.stderr, units).items()):
+            print(f"{label}: {len(why)} units, {lines_of(why)} lines checked and not compiled: {reason}")
         for unit in compiled:
             if unit.endswith(".res"):
                 for path in outputs(Path(project).resolve(), unit):
@@ -254,10 +290,15 @@ def main():
             units = {Path(unit).resolve().relative_to(ROOT).as_posix(): reason
                      for unit, reason in units.items()}
         measured[label] = units
-    before = read_counts(args.file, args.write) if args.file.exists() else {}
     listed = args.file.with_name(args.file.stem + "_units.txt")
-    before_units = read_units(listed, args.write) if listed.exists() else {}
+
+    def recorded(stale):
+        return (read_counts(args.file, stale) if args.file.exists() else {},
+                read_units(listed, stale) if listed.exists() else {})
+
     if args.write:
+        # A line of a reason that is gone is what the new counts replace.
+        before, before_units = recorded(set())
         # Updating one corpus preserves the others, including an unavailable private corpus.
         before = {key: n for key, n in before.items() if key[0] not in measured}
         before.update({(label, reason): n for label, units in measured.items()
@@ -286,6 +327,9 @@ def main():
               f"{len(different)} differ")
     else:
         print("The JavaScript was not compared with OCaml's: no --bsc")
+    # Not before: a baseline that cannot be read hides nothing of the comparison above.
+    stale = set()
+    before, before_units = recorded(stale)
     for label, units in measured.items():
         lost, changes = compare(before, before_units.get(label), label, units)
         for what, was, now in lost:
@@ -297,6 +341,10 @@ def main():
     if changed:
         corpus = "".join(f" --corpus {label}=PATH" for label, _ in corpora) if args.corpus else ""
         print(f"with: python3 scripts/tc_coverage.py --rescript PATH{corpus} --write")
+    if stale:
+        failed = True
+        print(f"stale coverage baseline: {args.file.name} or {listed.name} names reasons the "
+              f"checker no longer has: {', '.join(sorted(stale))}; write it again", file=sys.stderr)
     return int(failed)
 
 

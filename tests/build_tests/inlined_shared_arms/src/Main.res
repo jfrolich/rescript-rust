@@ -52,3 +52,20 @@ let directValue = (p, q) => {
   let r = choose(true, p, q, 100, inner)
   r + ext(1)
 }
+
+// The last copy has no exit to the shared arm, so the exit in that arm, to the
+// last case, is one that nothing counts.
+let last = (p, on) => {
+  @inline
+  let guarded = (x, y, on, m) =>
+    switch (x, y) {
+    | (A, A) => 3
+    | (A, D) | (D, A) if on => ext(1) + ext(m + 1) * ext(m + 2) + ext(m + 3) * m
+    | _ => ext(8) + ext(9) * ext(10) + ext(11)
+    }
+  let u = guarded(A, D, true, p)
+  let v = guarded(D, A, true, p)
+  let z = guarded(D, A, true, p + 1)
+  let w = guarded(A, A, on, 1)
+  (u, v, w, z)
+}

@@ -25,7 +25,9 @@ use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, RowFi
 use super::unit::{Checked, Items, Opens, Unit, Worker};
 use super::walk::typetexp::Annot;
 use super::{Declined, Stop};
-use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
+use crate::cmi::persistent_env::{
+    CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
+};
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
@@ -2248,6 +2250,22 @@ pub(crate) struct Library {
     pub segments: Vec<(String, Arc<Segment>)>,
 }
 
+/// A unit of a package with JavaScript, which a unit of another package can import: one of
+/// no package has to be a file, and the compile of a unit that uses it ends without
+/// JavaScript.
+fn in_package(info: InMemoryModuleInfo) -> InMemoryModuleInfo {
+    let output = |module_system| CmjPackageInfo {
+        module_system,
+        path: ".".into(),
+        suffix: ".js".into(),
+    };
+    info.with_package("library".into(), "library".into(), Some(".js".into()))
+        .with_package_outputs(vec![
+            output(CmjPackageModuleSystem::EsModule),
+            output(CmjPackageModuleSystem::CommonJs),
+        ])
+}
+
 impl Library {
     /// Compile `units`, name and source, in order: each can name those
     /// before it.
@@ -2273,7 +2291,7 @@ impl Library {
             library.registry.register_module_arc(
                 name,
                 unit,
-                InMemoryModuleInfo::new(file.into(), true, Default::default(), false),
+                in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
             );
         }
         library
@@ -2421,6 +2439,7 @@ impl NewSide {
             roots.push(row.manifest);
         }
         for member in &members {
+            roots.extend(member.stated().map(|at| self.decls.types[at]));
             roots.extend_from_slice(&self.decls.types[member.types()]);
         }
         let mut printed = self.print(&roots, Nodes::Declaration).into_iter();
@@ -2516,7 +2535,11 @@ impl NewSide {
                     .collect();
                 let _ = writeln!(out, "  variant {}", plain_layout(&named));
                 for (member, (name, _)) in members.iter().zip(named) {
-                    let _ = writeln!(out, "    constructor {name} tag=None");
+                    let result = match member.stated() {
+                        Some(_) => format!(": {}", printed.next().unwrap()),
+                        None => String::new(),
+                    };
+                    let _ = writeln!(out, "    constructor {name} tag=None{result}");
                     let args: Vec<String> = printed.by_ref().take(member.types().len()).collect();
                     if !args.is_empty() {
                         let _ = writeln!(out, "      args ({})", args.join(", "));
@@ -2542,6 +2565,12 @@ impl NewSide {
         let base = self.c.g.nodes.len() as u32;
         let types = self.decls.types[member.types()].to_vec();
         let types = &types[..];
+        // The result it states has arguments of its own.
+        let params = match member.stated() {
+            Some(_) => self.c.g.lists[result.b as usize + 1..][..params.len()].to_vec(),
+            None => params.to_vec(),
+        };
+        let params = &params[..];
         let mut own = params.to_vec();
         let mut bound = 0;
         let mut copies = Vec::new();
