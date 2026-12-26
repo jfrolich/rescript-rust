@@ -3071,9 +3071,13 @@ impl Matrix {
         });
         set.sort_unstable_by_key(|&other| std::cmp::Reverse(other));
         out.extend(set.iter().map(|&other| cases[other as usize]));
-        let counting = &self.classes.counting;
-        if counting.last() != Some(&(case as u32))
-            && counting.binary_search(&(case as u32)).is_ok()
+        // One with a guard counts for none, but asks about those before it.
+        if case + 1 < cases.len()
+            && self
+                .classes
+                .counting
+                .binary_search(&(case as u32))
+                .is_ok()
         {
             self.mark_covered(types, cases, case, &set);
         }
