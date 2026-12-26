@@ -1,0 +1,1 @@
+- Give each case of a match its own instance of the matched type when a case is annotated, in the new checker.
