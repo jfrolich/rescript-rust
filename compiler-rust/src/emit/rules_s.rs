@@ -227,7 +227,7 @@ impl<'a> Builder<'a> {
     /// J-M14 (`js_output.ml:65`, `block_with_opt_expr`): the statement of a value
     /// used for its effect, none for a pure one. A comma is one statement, which
     /// the seal splits. That of [`Builder::exp_rule`], or of the release.
-    pub fn effect_rule(&mut self, mut value: J<'a>, ground: &mut impl Ground) -> Option<S<'a>> {
+    pub fn effect_rule(&mut self, value: J<'a>, ground: &mut impl Ground) -> Option<S<'a>> {
         // `STRICT`: the lowering says it of a value it knows to be pure. Who puts
         // an operand in the value later writes it again before this
         // (`a_purity_is_written_again_before_an_effect_is_dropped`).
@@ -235,7 +235,6 @@ impl<'a> Builder<'a> {
             self.drop_value(value, ground);
             return None;
         }
-        self.effect_value(&mut value);
         Some(self.exp_rule(value, ground))
     }
 

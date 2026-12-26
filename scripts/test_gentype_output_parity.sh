@@ -24,7 +24,7 @@ fi
 
 if [[ $# -ne 0 ]]; then
     echo "Usage: $0 [--printer legacy|oxc] [--record]" >&2
-    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, and Tella." >&2
+    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, dependency-types, and Tella." >&2
     exit 2
 fi
 
@@ -622,15 +622,24 @@ setup_cache
 
 echo -e "${BOLD}GenType Output Parity${RESET}"
 echo "============================================"
-echo "This script always runs all three GenType generated-output suites."
+echo "This script always runs every GenType generated-output suite."
 echo "Rust target:    $RUST_TARGET"
 echo "Rewatch target: $REWATCH_TARGET"
 echo "Cache:          $CACHE_DIR"
 
 run_suite "typescript-react-example" "$PROJECT_ROOT/tests/gentype_tests/typescript-react-example"
 run_suite "stdlib-no-shims" "$PROJECT_ROOT/tests/gentype_tests/stdlib-no-shims"
+# Imports of the types of dependencies. No one writes the files they name, so there is no
+# TypeScript check of it.
+run_suite "dependency-types" "$PROJECT_ROOT/tests/gentype_tests/dependency-types"
 total_suites=$((total_suites + 1))
 if REWATCH_EXECUTABLE="$REWATCH_BIN" bash "$PROJECT_ROOT/rewatch/tests/watch/33-watch-gentype-road.sh"; then
+    passed_suites=$((passed_suites + 1))
+else
+    failed_suites=$((failed_suites + 1))
+fi
+total_suites=$((total_suites + 1))
+if REWATCH_EXECUTABLE="$REWATCH_BIN" bash "$PROJECT_ROOT/rewatch/tests/watch/34-watch-gentype-dependency.sh"; then
     passed_suites=$((passed_suites + 1))
 else
     failed_suites=$((failed_suites + 1))

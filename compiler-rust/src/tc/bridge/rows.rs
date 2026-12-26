@@ -87,7 +87,7 @@ impl Tree for (Structure, Env) {
                         let item = StructureItem {
                             str_desc: StructureItemDesc::Tstr_primitive(external),
                             str_loc: item.loc,
-                            str_env: EnvRef(0),
+                            str_env: EnvRef::NONE,
                         };
                         let include =
                             include_external_as_value(check, &env, item, vec![inner], value);
@@ -103,13 +103,13 @@ impl Tree for (Structure, Env) {
                     ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
                 },
                 str_loc: item.loc,
-                str_env: EnvRef(0),
+                str_env: EnvRef::NONE,
             });
         }
         let structure = Structure {
             str_items: check.typed.push_structure_items(typed),
             str_type: signature,
-            str_final_env: EnvRef(0),
+            str_final_env: EnvRef::NONE,
         };
         (structure, env)
     }
@@ -140,7 +140,7 @@ impl Tree for TypedSignature {
                         unreachable!("an interface has no expression and no `include`")
                     }
                 },
-                sig_env: EnvRef(0),
+                sig_env: EnvRef::NONE,
                 sig_loc: item.loc,
             });
         }
@@ -201,6 +201,10 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
     }
     if end.is_some() {
         return end;
+    }
+    // What the syntax and the patterns do not tell: see `Missing::Exception`.
+    if rows.unbridged {
+        return Some(Missing::Exception);
     }
     match checked.report(unit) {
         Ok(warnings) if warnings.is_empty() => None,
@@ -430,7 +434,7 @@ fn core_type(arena: &mut TypedArena, ty: TypeExprRef) -> TCoreTypeIdx {
     arena.push_core_type(TypedCoreType {
         ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
         ctyp_type: ty,
-        ctyp_env: EnvRef(0),
+        ctyp_env: EnvRef::NONE,
         ctyp_loc: LocIdx(0),
         ctyp_attributes: ast::Attributes::EMPTY,
     })

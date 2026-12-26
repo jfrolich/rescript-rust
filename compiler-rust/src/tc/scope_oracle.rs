@@ -401,6 +401,7 @@ fn push(s: &mut Scopes, name: &str, ns: Namespace, payload: u32) -> Binder {
         Namespace::ModuleType => BinderKind::ModuleType,
         Namespace::Constructor => BinderKind::Constructor,
         Namespace::Label => BinderKind::Label,
+        Namespace::Extension => BinderKind::ExtensionName,
     };
     s.binders.push(key, payload, 0, kind)
 }

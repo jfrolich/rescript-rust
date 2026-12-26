@@ -12,11 +12,15 @@ use anyhow::{Context, Result, anyhow};
 use console::style;
 use log::debug;
 use rayon::prelude::*;
+use rescript_compiler::gentype::module_resolver::{
+    Dependency as GentypeDependency, DependencyModule, ListDependencies,
+};
 use std::collections::hash_map::Entry;
 use std::error;
 use std::fmt;
 use std::fs::{self};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 use tracing::{info_span, instrument};
 
@@ -68,7 +72,7 @@ pub struct Package {
     pub config: config::Config,
     pub source_folders: AHashSet<config::PackageSource>,
     // these are the relative file paths (relative to the package root)
-    pub source_files: Option<AHashMap<PathBuf, SourceFileMeta>>,
+    pub source_files: Option<Arc<AHashMap<PathBuf, SourceFileMeta>>>,
     pub namespace: Namespace,
     pub modules: Option<AHashSet<String>>,
     // canonicalized dir of the package
@@ -812,9 +816,82 @@ fn extend_with_children(
             package.gentype_dirs = Some(collect_gentype_source_dirs(package, Some(&walked_dirs)));
         }
         package.gentype_outputs = package.config.gentype_config.as_ref().map(|_| outputs);
-        package.source_files = Some(map);
+        package.source_files = Some(Arc::new(map));
     }
     Ok(build)
+}
+
+/// What GenType asks of the build to import from a package with `config`: the
+/// compiled modules of each of its `dependencies`, with their directories. A
+/// package keeps the source files the walk above found for it, so listing them
+/// reads no directory.
+///
+/// Cost: one clone of a name and a reference a dependency; a module costs
+/// nothing before GenType resolves an import.
+pub fn list_gentype_dependencies(config: &Config, packages: &AHashMap<String, Package>) -> ListDependencies {
+    let dependencies: Vec<_> = config
+        .dependencies
+        .iter()
+        .flatten()
+        .filter_map(|dependency| {
+            let package = packages.get(dependency.name())?;
+            let source_files = package.source_files.clone()?;
+            Some((
+                dependency.name().to_string(),
+                package.namespace.clone(),
+                package.path.clone(),
+                source_files,
+            ))
+        })
+        .collect();
+    Box::new(move || {
+        dependencies
+            .iter()
+            .map(|(package, namespace, root, source_files)| {
+                gentype_dependency(package, namespace, root, source_files)
+            })
+            .collect()
+    })
+}
+
+/// OCaml has the directory from the name an `.ast` records for its source, in
+/// which `.` and `..` are resolved, and leaves out one outside the package.
+fn gentype_dependency(
+    package: &str,
+    namespace: &Namespace,
+    root: &Path,
+    source_files: &AHashMap<PathBuf, SourceFileMeta>,
+) -> GentypeDependency {
+    let mut modules: Vec<DependencyModule> = source_files
+        .keys()
+        .filter(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(helpers::is_implementation_file)
+        })
+        .filter_map(|path| {
+            let source = helpers::ocaml_absname(&root.join(path));
+            Some(DependencyModule {
+                compiled_name: helpers::file_path_to_compiler_asset_basename(path, namespace),
+                dir: source
+                    .strip_prefix(root)
+                    .ok()?
+                    .parent()?
+                    .to_string_lossy()
+                    .into_owned(),
+            })
+        })
+        // The namespace has no source, and belongs to the root of the package.
+        .chain(namespace.to_suffix().map(|compiled_name| DependencyModule {
+            compiled_name,
+            dir: String::new(),
+        }))
+        .collect();
+    modules.sort_by(|a, b| a.compiled_name.cmp(&b.compiled_name));
+    GentypeDependency {
+        package: package.to_string(),
+        modules,
+    }
 }
 
 /// Walks a package's declared source folders and returns every directory
@@ -1438,12 +1515,67 @@ mod test {
     use crate::config;
     use crate::project_context::{MonoRepoContext, ProjectContext};
 
-    use super::{Namespace, Package, get_source_files, read_issue_tracker_url, read_package_name};
+    use super::{
+        Namespace, Package, SourceFileMeta, gentype_dependency, get_source_files, read_issue_tracker_url,
+        read_package_name,
+    };
     use ahash::{AHashMap, AHashSet};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::RwLock;
     use tempfile::TempDir;
+
+    /// Names as the compiler gives its files, directories as an `.ast` records them.
+    #[test]
+    fn gentype_is_given_the_compiled_modules_of_a_dependency() {
+        let list = |namespace: Namespace, paths: &[&str]| -> Vec<(String, String)> {
+            let meta = SourceFileMeta {
+                modified: std::time::SystemTime::UNIX_EPOCH,
+                is_type_dev: false,
+            };
+            let files = paths
+                .iter()
+                .map(|path| (PathBuf::from(path), meta.clone()))
+                .collect();
+            let root = std::path::Path::new(if cfg!(windows) { "C:\\dep" } else { "/dep" });
+            let dependency = gentype_dependency("@my/dep", &namespace, root, &files);
+            assert_eq!(dependency.package, "@my/dep");
+            let pair = |m: super::DependencyModule| (m.compiled_name, m.dir.replace('\\', "/"));
+            dependency.modules.into_iter().map(pair).collect()
+        };
+        let expected = |modules: &[(&str, &str)]| -> Vec<(String, String)> {
+            modules
+                .iter()
+                .map(|(name, dir)| (name.to_string(), dir.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            list(
+                Namespace::NoNamespace,
+                &["src/a/B.res", "src/a/B.resi", "src/Lone.resi", "low.res"]
+            ),
+            expected(&[("B", "src/a"), ("low", "")])
+        );
+        assert_eq!(
+            list(
+                Namespace::NoNamespace,
+                &["./src/A.res", "x/../lib/B.res", "../other/C.res"]
+            ),
+            expected(&[("A", "src"), ("B", "lib")])
+        );
+        assert_eq!(
+            list(Namespace::Namespace("Ns".to_string()), &["src/B.res"]),
+            expected(&[("B-Ns", "src"), ("Ns", "")])
+        );
+        let entered = Namespace::NamespaceWithEntry {
+            namespace: "Ns".to_string(),
+            entry: "Main".to_string(),
+        };
+        assert_eq!(
+            list(entered, &["src/Main.res", "src/B.res"]),
+            expected(&[("@Ns", ""), ("B-@Ns", "src"), ("Main", "src")])
+        );
+    }
 
     struct CreatePackageArgs {
         name: String,
