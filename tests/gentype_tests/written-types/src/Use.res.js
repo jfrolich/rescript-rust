@@ -37,6 +37,10 @@ function named(param) {
   return null;
 }
 
+function fixed(param) {
+  return null;
+}
+
 export {
   written,
   before,
@@ -47,5 +51,6 @@ export {
   openBefore,
   openAfter,
   named,
+  fixed,
 }
 /* No side effect */

@@ -17,6 +17,13 @@ def declined(reason, *units):
 
 
 class CoverageTests(unittest.TestCase):
+    def setUp(self):
+        # Reasons of these tests alone: a slice that removes one of the checker's
+        # changes nothing here.
+        reasons = mock.patch.object(tc_coverage, "REASONS", ["Expression", "Include", "Module", "Raw"])
+        reasons.start()
+        self.addCleanup(reasons.stop)
+
     def test_counts_ten_thousand_entries(self):
         output = declined("Expression", *(f"unit{i}.res" for i in range(10000)))
         self.assertEqual(counts(answers(output)), {"Expression": 10000})

@@ -1,0 +1,12 @@
+Warning number 8
+  /.../fixtures/Constructor_of_an_earlier_declaration/Main.res
+
+  You forgot to handle a possible case here, for example: 
+  | B
+
+
+  Warning number 8
+  /.../fixtures/Constructor_of_an_earlier_declaration/Main.res
+
+  You forgot to handle a possible case here, for example: 
+  | B

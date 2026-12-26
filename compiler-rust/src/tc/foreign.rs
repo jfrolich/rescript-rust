@@ -53,7 +53,8 @@ use crate::fast_hash::AHashMap;
 use bases::Bases;
 
 /// A module as a path through an alias spells it: 16 bytes. A chain through
-/// `parent`, from which the path can be printed.
+/// `parent`, from which the path can be printed; the modules of this unit
+/// around a first alias of its own are not in it (CHECKER_REWRITE 10.18, F4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Spelling {
@@ -253,6 +254,20 @@ pub struct ForeignType {
     pub spelling: u32,
 }
 
+/// An exception of another unit that this unit names: 12 bytes. Two are the
+/// same when their paths are (`compiler/ml/types.ml:297`), so one has a row a
+/// spelling, as a type has. (R5b-6)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct ForeignException {
+    /// An index of `Scopes::units`.
+    pub unit: u32,
+    /// A row of its segment's `extensions`.
+    pub extension: u32,
+    /// The spelling of its module, [`NONE`] without an alias on the way.
+    pub spelling: u32,
+}
+
 /// Where a published type is read from: its unit, and the spelling of the
 /// module it is a member of. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,15 +279,16 @@ pub struct Origin {
     pub spelling: u32,
 }
 
-/// A value of another unit that this unit uses: 12 bytes.
+/// A value of another unit that this unit uses, one row a spelling: 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-struct ForeignValue {
+pub struct ForeignValue {
     /// A row of `Scopes::imported_members`.
-    member: u32,
-    spelling: u32,
+    pub member: u32,
+    /// The spelling of its module, `NONE` without an alias on the way.
+    pub spelling: u32,
     /// What the walk keeps for it, `WalkState::schemes`.
-    scheme: u32,
+    pub scheme: u32,
 }
 
 /// The table of a worker: which declarations of the units it knows this unit
@@ -289,11 +305,11 @@ pub struct ForeignTypes {
     /// The types entered in this unit.
     pub rows: Vec<ForeignType>,
     /// By row of `Scopes::imported_members`, for a value without a spelling: its
-    /// row of `WalkState::schemes`, or `NONE`; one beyond the end has none. The
+    /// row of `values`, or `NONE`; one beyond the end has none. The
     /// entries are the worker's, what they hold is the unit's, as in `slots`.
     value_slots: Vec<u32>,
-    /// The values used in this unit.
-    values: Vec<ForeignValue>,
+    /// The values used in this unit, which an identifier's `ExprRow::resolved` names.
+    pub values: Vec<ForeignValue>,
     /// By [`Name`]: the type index of a predefined type, or `NONE`; a name
     /// beyond the end is none. Written once, by
     /// [`ForeignTypes::set_predefined`].
@@ -313,11 +329,16 @@ pub struct ForeignTypes {
     pub spellings: Vec<Spelling>,
     /// By [`module_key`] of a module: its spelling; by spelling and
     /// declaration, with [`TYPE_KEY`]: the type index; by spelling and member,
-    /// with [`VALUE_KEY`]: the scheme. A hash
+    /// with [`VALUE_KEY`]: the row of `values`. A hash
     /// map because no dense index of such pairs exists. Asked once a
     /// component of a path that has an alias and never by an expansion. Its
     /// keys are those of `spellings`, `rows` and `values`, which empty it.
     spelled: AHashMap<u64, u32>,
+    /// The exceptions of other units this unit names, in the order met, and by
+    /// exception its row in `Decls::members`. A hash map for the reason of
+    /// `spelled`; asked once an exception written. (R5b-6)
+    pub exceptions: Vec<ForeignException>,
+    exception_rows: AHashMap<ForeignException, u32>,
     /// Scratch of `Scopes::published_type`.
     walk: PathWalk,
 }
@@ -341,8 +362,15 @@ impl ForeignTypes {
             params,
             spellings,
             spelled,
+            exceptions,
+            exception_rows,
             walk: _,
         } = self;
+        for exception in exceptions.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            exception_rows.remove(&exception);
+        }
         for row in rows.drain(..) {
             #[cfg(test)]
             super::steps::tick();
@@ -376,10 +404,13 @@ impl ForeignTypes {
     #[cfg(test)]
     pub fn live(&self) -> usize {
         let named = |slots: &[u32]| slots.iter().filter(|&&slot| slot != NONE).count();
-        named(&self.slots) + named(&self.value_slots) + self.spelled.len()
+        named(&self.slots)
+            + named(&self.value_slots)
+            + self.spelled.len()
+            + self.exception_rows.len()
     }
 
-    /// What [`ForeignTypes::set_value`] kept for a value, or `NONE`. O(1): one
+    /// The row of `values` that [`ForeignTypes::set_value`] made, or `NONE`. O(1): one
     /// load, or one probe of `spelled` for a path through an alias.
     #[inline]
     pub fn known_value(&self, member: u32, spelling: u32) -> u32 {
@@ -391,24 +422,25 @@ impl ForeignTypes {
         known.copied().unwrap_or(NONE)
     }
 
-    /// Amortized O(1): `scheme` is kept for a value that had none.
-    pub fn set_value(&mut self, member: u32, spelling: u32, scheme: u32) {
+    /// Amortized O(1): `scheme` is kept for a value that had no row, and its row given.
+    pub fn set_value(&mut self, member: u32, spelling: u32, scheme: u32) -> u32 {
         debug_assert!(member < VALUE_KEY);
+        let row = self.values.len() as u32;
         if spelling == NONE {
             let at = member as usize;
             if at >= self.value_slots.len() {
                 self.value_slots.resize(at + 1, NONE);
             }
-            self.value_slots[at] = scheme;
+            self.value_slots[at] = row;
         } else {
-            self.spelled
-                .insert(key(spelling, member | VALUE_KEY), scheme);
+            self.spelled.insert(key(spelling, member | VALUE_KEY), row);
         }
         self.values.push(ForeignValue {
             member,
             spelling,
             scheme,
         });
+        row
     }
 
     /// The type of a value, row `value` of the `values` of `origin`'s unit, as
@@ -723,6 +755,9 @@ impl ForeignTypes {
             NONE => own_type(&mut c.g, row.type_index, &self.params),
             _ => stated,
         };
+        if stated.0 != NONE {
+            types.push(stated);
+        }
         self.close(c, declared, scopes, source, at, first_row)?;
         Ok(MemberRow {
             name,
@@ -730,6 +765,90 @@ impl ForeignTypes {
             types: first,
             flags,
         })
+    }
+
+    /// The row in `Decls::members` of an exception of another unit, and whether
+    /// this unit names it for the first time: then `new` is the one it gets, and
+    /// its index in `ForeignTypes::exceptions` is the last. One hash. (R5b-6)
+    pub fn exception(&mut self, exception: ForeignException, new: u32) -> (u32, bool) {
+        let row = *self.exception_rows.entry(exception).or_insert(new);
+        if row == new {
+            self.exceptions.push(exception);
+        }
+        (row, row == new)
+    }
+
+    /// The exception of another unit whose row in `Decls::members` is `member`;
+    /// `None` for one of this unit. The rows ascend: a binary search with a hash a
+    /// step. (R5b-6)
+    pub fn exception_of(&self, member: u32) -> Option<ForeignException> {
+        let rows = &self.exceptions;
+        let found = rows.binary_search_by_key(&member, |exception| self.exception_rows[exception]);
+        Some(rows[found.ok()?])
+    }
+
+    /// An exception of another unit translated for this one, as
+    /// [`ForeignTypes::member`] does a constructor: its name, the first of its types
+    /// in `types` and its flags. An inline record declines (R6e), and a stated result
+    /// (R6c).
+    ///
+    /// Cost: 1 step, 1 a node of its types and the entry of the types they name.
+    /// (R5b-6)
+    #[allow(clippy::too_many_arguments)]
+    pub fn exception_member(
+        &mut self,
+        c: &mut Checker,
+        declared: &mut DeclaredParams,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        exception: ForeignException,
+        name: u32,
+        types: &mut Vec<Ty>,
+    ) -> Result<(Name, u32, u32), Declined> {
+        #[cfg(test)]
+        super::steps::tick();
+        let at = self.rows.len();
+        let first_row = c.types.rows.len();
+        let Scopes { names, units, .. } = &mut *scopes;
+        let segment = &*units[exception.unit as usize].segment;
+        let pools = &segment.signature;
+        let row = pools.extensions[exception.extension as usize];
+        let ConstructorArgumentsRow::Tuple(roots) =
+            pools.constructor_arguments[row.arguments as usize]
+        else {
+            return Err(Declined::InlineRecord);
+        };
+        // `exception E('a): exn`: what a pattern binds to the `'a` is an existential.
+        if row.result != NONE {
+            return Err(Declined::GadtMatch);
+        }
+        let mut flags = roots.len << MEMBER_ARGS_SHIFT;
+        let attributes = row.attributes.start as usize..;
+        for attribute in &pools.attributes[attributes][..row.attributes.len as usize] {
+            flags |= attribute_flag(segment.text(attribute.name));
+        }
+        if flags & MEMBER_WARNS != 0 && !has_reason(segment, row.attributes) {
+            flags &= !MEMBER_WARNS;
+        }
+        let name = names.intern(segment.text(name));
+        self.begin();
+        let first = types.len() as u32;
+        if roots.len != 0 {
+            // The roots of an exception are of one template.
+            let template = pools.roots[roots.start as usize].template;
+            let template = segment.templates[template as usize];
+            for root in roots.start..roots.start + roots.len {
+                let ty = self.reference(c, template, pools.roots[root as usize].ty);
+                types.push(ty);
+            }
+            let origin = Origin {
+                unit: exception.unit,
+                spelling: exception.spelling,
+            };
+            self.drain(c, scopes, source, origin, template)?;
+        }
+        self.close(c, declared, scopes, source, at, first_row)?;
+        Ok((name, first, flags))
     }
 
     /// The type index of a type, with a new row, still without its manifest,

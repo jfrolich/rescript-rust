@@ -81,6 +81,8 @@ pub(crate) enum E {
     If(usize, Box<[E; 3]>),
     /// `if c {a}`.
     When(Box<[E; 2]>),
+    /// A row of [`SMALL`], the name it is given, and its parts.
+    Small(usize, u8, Vec<E>),
     /// `{Vals.f2: Vals.mk(a, b)}`: a field of polymorphic type, whose value is
     /// typed twice (compiler/ml/typecore.ml:4327-4357).
     Field(Box<[E; 2]>),
@@ -285,6 +287,73 @@ impl Around {
     }
 }
 
+/// A small construct: its text around and between its parts, where `@` is a name.
+struct Small {
+    text: &'static [&'static str],
+    name: SmallName,
+}
+
+/// What the name in a [`Small`] is.
+#[derive(Clone, Copy, PartialEq)]
+enum SmallName {
+    None,
+    /// A value in scope.
+    Used,
+    /// Bound in the last part.
+    Bound,
+}
+
+const fn small(name: SmallName, text: &'static [&'static str]) -> Small {
+    Small { text, name }
+}
+
+const SMALL: [Small; 26] = [
+    small(SmallName::None, &["{", "; ", "}"]),
+    small(SmallName::None, &["{", "; ", "; ", "}"]),
+    small(SmallName::None, &["(while ", " {", "})"]),
+    small(
+        SmallName::None,
+        &["(while ", " {", "; if ", " {break}; ", "})"],
+    ),
+    small(SmallName::None, &["(while ", " {continue; ", "})"]),
+    small(SmallName::Bound, &["(for @ in ", " to ", " {", "})"]),
+    small(SmallName::Bound, &["(for @ of ", " {", "})"]),
+    small(SmallName::Bound, &["(for @ of [", ", ", "] {", "})"]),
+    small(SmallName::None, &["`a${", "}`"]),
+    small(SmallName::None, &["`a${", "}b${", "}`"]),
+    small(SmallName::Used, &["(@`a${", "}`)"]),
+    small(SmallName::Used, &["(@`a${", "}b${", "}`)"]),
+    small(SmallName::None, &["assert(", ")"]),
+    small(SmallName::None, &["{assert(false); ", "}"]),
+    small(SmallName::None, &["(try ", " catch {| _ => ", "})"]),
+    small(SmallName::None, &["(try ", " finally {", "})"]),
+    small(
+        SmallName::Bound,
+        &["(switch ", " {| exception _ => ", " | @ => ", "})"],
+    ),
+    small(
+        SmallName::Bound,
+        &["(try ", " catch {| Failure(@) => ", "})"],
+    ),
+    small(
+        SmallName::None,
+        &["{exception E(int); try ", " catch {| E(_) => ", "}}"],
+    ),
+    small(SmallName::None, &["dict{\"a\": ", ", \"b\": ", "}"]),
+    small(SmallName::None, &["dict{...", ", \"b\": ", "}"]),
+    small(SmallName::None, &["[", ", ...", "]"]),
+    small(SmallName::None, &["list{...", ", ", "}"]),
+    small(
+        SmallName::Bound,
+        &["(switch ", " {| dict{\"a\": @} => ", "})"],
+    ),
+    small(
+        SmallName::Bound,
+        &["(switch ", " {| dict{\"a\": ?@, \"b\": 1} => ", "})"],
+    ),
+    small(SmallName::None, &["{break; ", "}"]),
+];
+
 /// The label of an argument.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum L {
@@ -399,7 +468,7 @@ fn arity(e: &E, known: &Known) -> Option<Vec<L>> {
             let count = known.outside.iter().find(|row| row.0 == *path)?.1?;
             Some(vec![L::Plain; count])
         }
-        E::Constant(_) | E::Call(..) | E::When(_) | E::Field(_) => None,
+        E::Constant(_) | E::Call(..) | E::When(_) | E::Small(..) | E::Field(_) => None,
     }
 }
 
@@ -407,7 +476,7 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
     let kind = if depth == 0 {
         rng.below(5)
     } else {
-        rng.below(21)
+        rng.below(26)
     };
     let outside = known.outside;
     if !outside.is_empty() && kind <= 4 && rng.below(3) == 0 {
@@ -459,6 +528,32 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
         19 => {
             let inner = expression(rng, known, depth - 1);
             E::Typed(Box::new(inner), annotation(rng))
+        }
+        20..=24 => {
+            // One in 20 has a `break` that no loop need be around.
+            let form = match rng.below(20) {
+                0 => SMALL.len() - 1,
+                _ => rng.below(SMALL.len() as u64 - 1) as usize,
+            };
+            let name = match known.len() as u64 {
+                count if SMALL[form].name == SmallName::Used && count != 0 => {
+                    known[rng.below(count) as usize].0
+                }
+                _ => rng.below(NAMES) as u8,
+            };
+            let count = SMALL[form].text.len() - 1;
+            let mark = known.len();
+            let mut parts = Vec::new();
+            for at in 0..count {
+                if at + 1 == count && SMALL[form].name == SmallName::Bound {
+                    known.push((name, None));
+                }
+                // The parts that are `bool`, `unit`, a collection or a `string` are
+                // mostly parameters.
+                parts.push(condition(rng, known, depth - 1));
+            }
+            known.truncate(mark);
+            E::Small(form, name, parts)
         }
         _ => {
             let functions: Vec<_> = known.iter().filter(|row| row.1.is_some()).collect();
@@ -896,6 +991,7 @@ fn write_expression(out: &mut String, e: &E) {
                 E::Call(callee, ..) => !matches!(**callee, E::Name(_) | E::Outside(_)),
                 E::Constant(_) | E::Name(_) | E::Outside(_) => false,
                 E::Let(..) | E::Braces(_) | E::Field(_) => false,
+                E::Small(form, ..) => !SMALL[*form].text[0].starts_with('{'),
             };
             out.push_str(if braces { "({" } else { "(" });
             write_expression(out, inner);
@@ -927,6 +1023,14 @@ fn write_expression(out: &mut String, e: &E) {
                 write_expression(out, part);
             }
             out.push_str("})");
+        }
+        E::Small(form, name, parts) => {
+            for (at, text) in SMALL[*form].text.iter().enumerate() {
+                out.push_str(&text.replace('@', &format!("x{name}")));
+                if let Some(part) = parts.get(at) {
+                    write_expression(out, part);
+                }
+            }
         }
     }
 }
@@ -992,6 +1096,16 @@ fn smaller(e: &E) -> Vec<E> {
                     let mut parts = parts.clone();
                     parts[at] = part;
                     out.push(E::When(parts));
+                }
+            }
+        }
+        E::Small(form, name, parts) => {
+            out.extend(parts.iter().cloned());
+            for at in 0..parts.len() {
+                for part in smaller(&parts[at]) {
+                    let mut parts = parts.clone();
+                    parts[at] = part;
+                    out.push(E::Small(*form, *name, parts));
                 }
             }
         }
@@ -1129,27 +1243,15 @@ pub(crate) fn shrink(items: &[Item], differs: &dyn Fn(&[Item]) -> bool) -> Vec<I
 pub(crate) struct Ways {
     /// A variable for every expected type that is not known (decision 79).
     pub always_expect: bool,
-    /// A new environment at every value (decision 81).
-    pub number_values: bool,
 }
 
 /// Every way.
-pub(crate) const WAYS: [Ways; 4] = [
+pub(crate) const WAYS: [Ways; 2] = [
     Ways {
         always_expect: false,
-        number_values: false,
     },
     Ways {
         always_expect: true,
-        number_values: false,
-    },
-    Ways {
-        always_expect: false,
-        number_values: true,
-    },
-    Ways {
-        always_expect: true,
-        number_values: true,
     },
 ];
 
@@ -1180,9 +1282,9 @@ pub(crate) fn new_values_opening(
 /// The same of a unit, which the worker has forgotten afterwards but for
 /// `WalkState::error`.
 pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> Verdict {
+    // `Walker::refuse` keeps the first error, and that of the unit before is still here.
     side.worker.w.error = None;
     side.worker.w.always_expect = ways.always_expect;
-    side.worker.scopes.number_values = ways.number_values;
     let result = side.worker.walk(unit, &mut side.units);
     let verdict = match result {
         Ok(()) => {

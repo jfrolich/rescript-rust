@@ -4,6 +4,7 @@
 //! `corpus_tests`), which check through the same function.
 
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
+use super::scope::{ARMED_MATCH, ARMED_OPEN, BinderKind};
 use super::steps;
 use super::unit::{Group, Items, Opens, Unit, Worker, scan_unit};
 use super::{Declined, Stop};
@@ -52,7 +53,15 @@ const BOTH: &[(&str, Says)] = &[
     ),
     ("type tNN += CNN", Scan(Declined::ExtensibleType)),
     ("type tNN = ..", Scan(Declined::ExtensibleType)),
-    ("exception ENN", Scan(Declined::Exception)),
+    ("exception ENN", Nothing),
+    ("exception ENN(int, string)", Nothing),
+    ("exception ENN = Failure", Nothing),
+    (
+        "exception ENN({f: int})",
+        Walk(Stop::Declined(Declined::InlineRecord)),
+    ),
+    ("@deprecated exception ENN", Nothing),
+    ("exception ENN = Some", Walk(Stop::Error)),
     ("module type SNN = {}", Scan(Declined::ModuleType)),
     ("open MNN", Walk(Stop::Error)),
     ("%%ext", Scan(Declined::ExtensionItem)),
@@ -63,26 +72,21 @@ const BOTH: &[(&str, Says)] = &[
     ),
     ("type tNN = | @foo A | @deprecated B(int)", Checked),
     ("@deprecated type tNN = int", Checked),
-    ("@notUndefined type tNN", Scan(Declined::RuntimeAnnotation)),
+    ("@notUndefined type tNN", Checked),
     (
         "type tNN = int\n@foo @warning(\"-3\") and uNN = int",
         Scan(Declined::WarningAttribute),
     ),
-    (
-        "type tNN = {@as(\"g\") f: int}",
-        Scan(Declined::RecordAttribute),
-    ),
+    ("type tNN = {@as(\"g\") f: int}", Checked),
     ("type tNN = {...int, f: int}", Scan(Declined::RecordSpread)),
     ("type tNN = {f: {g: int}}", Scan(Declined::InlineRecord)),
     ("type tNN = A({x: int})", Scan(Declined::InlineRecord)),
     ("type tNN = A | ...int", Scan(Declined::VariantSpread)),
-    ("type tNN = | A: tNN", Scan(Declined::GadtConstructor)),
-    ("@unboxed type tNN = A(int)", Scan(Declined::Unboxed)),
-    (
-        "@tag(\"k\") type tNN = A(int)",
-        Scan(Declined::VariantRuntime),
-    ),
-    ("type tNN = | @as(1) A", Scan(Declined::VariantRuntime)),
+    ("type tNN = | A: tNN", Walk(Stop::Error)),
+    ("type rec tNN = | A: tNN", Checked),
+    ("@unboxed type tNN = A(int)", Checked),
+    ("@tag(\"k\") type tNN = A(int)", Checked),
+    ("type tNN = | @as(1) A", Checked),
     ("type tNN = int = A | B", Scan(Declined::Reexport)),
     ("type tNN = private int", Scan(Declined::PrivateType)),
     ("type tNN = private ([> #a] as 'r)", Scan(Declined::PrivateRow)),
@@ -214,6 +218,25 @@ fn every_kind_of_item_has_its_answer() {
     }
 }
 
+/// Warning 38 asks about an exception of an implementation, not of an interface
+/// (compiler/ml/env.ml:1853-1869). Wrong body: both.
+#[test]
+fn an_exception_of_an_interface_is_not_asked_about() {
+    let mut worker = Worker::new();
+    for (interface, expected) in [(false, 1), (true, 0)] {
+        let (arena, file) = File::parse("exception E", interface);
+        let answer = worker.walk(&file.unit(&arena), &mut Published::default());
+        assert_eq!(answer, Ok(()));
+        let scopes = &worker.scopes;
+        let exceptions = scopes.armed.iter().filter(|&&entry| {
+            entry & (ARMED_MATCH | ARMED_OPEN) == 0
+                && scopes.binders.kind[entry as usize] == BinderKind::Extension
+        });
+        assert_eq!(exceptions.count(), expected, "interface: {interface}");
+        worker.reset();
+    }
+}
+
 /// Inside a declaration the reason is the first in the text: what an
 /// annotation has comes after everything the tree says, wherever it stands.
 #[test]
@@ -226,18 +249,10 @@ fn a_declaration_declines_for_what_is_written_first() {
     };
     let mut worker = Worker::new();
     for (text, reason) in [
-        (
-            "@tag(\"k\") @unboxed type t = A(int)".into(),
-            Declined::VariantRuntime,
-        ),
         ("@foo type t = private int".into(), Declined::PrivateType),
         (
-            "@unboxed @tag(\"k\") type t = A(int)".into(),
-            Declined::Unboxed,
-        ),
-        (
-            "@deprecated @unboxed type t = A(int)".into(),
-            Declined::Unboxed,
+            "@unboxed @warning(\"-3\") type t = A(int)".into(),
+            Declined::WarningAttribute,
         ),
         ("type t = int = private A".into(), Declined::Reexport),
         ("type t = private A | ...int".into(), Declined::PrivateType),
@@ -250,8 +265,8 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::InlineRecord,
         ),
         (
-            "type t = | @as(1) A | B: t".into(),
-            Declined::VariantRuntime,
+            "type t = | @as(1) A | B: t | C({x: int})".into(),
+            Declined::InlineRecord,
         ),
         (
             "type t<'a> = A | ...int constraint 'a = int".into(),
@@ -264,15 +279,15 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::Arity,
         ),
         (
-            format!("@unboxed type t<{}>", many(65_536)),
-            Declined::Unboxed,
+            format!("@warning(\"-3\") type t<{}>", many(65_536)),
+            Declined::WarningAttribute,
         ),
         (
             "type t = module(S)\ntype u = private int".into(),
             Declined::PrivateType,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 16]
+    ] as [(String, Declined); 14]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));
@@ -291,7 +306,7 @@ fn a_declaration_declines_for_what_is_written_first() {
 /// is read where the type is used, and changes no verdict.
 #[test]
 fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
-    use Declined::{RecordAttribute, RuntimeAnnotation, Unboxed, VariantRuntime, WarningAttribute};
+    use Declined::WarningAttribute;
     // `DECLARATION`s come first, then the members, then the annotations.
     const PLACES: [&str; 12] = [
         "@A type t\ntype u = t",
@@ -352,7 +367,7 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
     ];
     // The places that read the name: `None` in the last column is an error of
     // the attribute that the new checker finds itself.
-    const READ: [(&str, &[usize], Option<Declined>); 14] = [
+    const READ: [(&str, &[usize], Option<Declined>); 13] = [
         (
             "warning",
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
@@ -368,16 +383,16 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             Some(WarningAttribute),
         ),
-        ("unboxed", &[0, 1, 2, 3, 5, 6], Some(Unboxed)),
-        ("tag", &[3, 5, 6], Some(VariantRuntime)),
-        ("as", &[4], Some(RecordAttribute)),
-        ("as", &[5, 6], Some(VariantRuntime)),
+        ("unboxed", &[0, 1, 2, 3, 5, 6], None),
+        ("tag", &[3, 5, 6], None),
+        ("as", &[5, 6], None),
         ("immediate", &[1, 2, 3], None),
-        ("notUndefined", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
-        ("instanceOf", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
-        ("typeOf", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
-        ("module", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
-        ("scope", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
+        // On an abstract type and an abbreviation it is stated.
+        ("notUndefined", &[2, 3], None),
+        ("instanceOf", &[0, 1, 2, 3], None),
+        ("typeOf", &[0, 1, 2, 3], None),
+        ("module", &[0, 1, 2, 3], None),
+        ("scope", &[0, 1, 2, 3], None),
         ("foo", &[], None),
     ];
     let mut side = NewSide::new();
@@ -390,20 +405,26 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
                 let read = READ
                     .iter()
                     .find(|(read, places, _)| *read == name && places.contains(&at));
-                // `@as` without a name on a field is not read
-                // (compiler/ml/record_runtime.ml:57-63).
-                let read = read.filter(|_| (name, at, payload) != ("as", 4, ""));
                 match (read, side.judge(&text)) {
                     (Some((_, _, Some(reason))), Verdict::Declined(found)) => {
                         assert_eq!(found, *reason, "{text}");
                     }
                     (Some((_, _, None)), Verdict::Rejected) => {}
+                    // One that is right changes the layout.
+                    (Some(("unboxed", ..)), Verdict::Accepted(_)) => assert_eq!(at, 3),
+                    (Some(("tag" | "as", ..)), Verdict::Accepted(_)) => {
+                        assert_ne!(payload, "", "{text}");
+                    }
                     (None, found) => {
                         unread += 1;
                         let found = match found {
-                            Verdict::Accepted(text) => {
-                                Verdict::Accepted(text.replace("  @immediate\n", ""))
-                            }
+                            Verdict::Accepted(text) => Verdict::Accepted(
+                                text.replace("  @immediate\n", "")
+                                    .replace("  shape never-undefined\n", "")
+                                    .replace("  shape String\n", "")
+                                    // `@as` on a field says its name.
+                                    .replace("runtime=Some(\"~\")", "runtime=None"),
+                            ),
                             other => other,
                         };
                         // An abstract type is immediate when it says so.
@@ -874,7 +895,7 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         "type a = Dep.u\ntype b = (a, module(S))",
         "type t = int\n%%ext",
         "let id = x => x\nlet a = {let b = id(1); (y, z) => id(z(b, y))}\nlet w = id(id)",
-        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, dict{\"o\": x})}",
+        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, {module N = M(M); x})}",
         "type r = {f: int, g: string}\nlet a = r => switch r { | {f, g: _} => (f, r.g) | _ => (Missing, 1) }",
         "let a = x => {let y = {f: x}; switch y.f { | Dep.A(z) | Dep.B(z) => [z, Dep.A(1)] }}",
         "type p = private [> #a(int)]\nlet a = x => (x[\"o\"], #b(x))\nlet b = ({\"o\": 1, \"p\": #a} :> {\"o\": int})",

@@ -22,6 +22,7 @@ use crate::types::context::TypeContext;
 use crate::types::decl::{ConstructorKind, Signature, SignatureItem, ValueDescription, ValueKind};
 use crate::types::decl_loc::DeclLoc;
 use crate::types::env::{Env, initial_env};
+use crate::types::path::PathView;
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
 use crate::types::typecore::TypeCheckContext;
 use std::collections::BTreeMap;
@@ -260,6 +261,55 @@ fn written_types_print_as_todays() {
     }
 }
 
+/// The values of other units a unit uses: the path each is found by, a component with its
+/// place among the items of its module that exist at run time, -1 for an external and after
+/// an alias.
+#[test]
+fn a_value_of_another_unit_has_the_path_it_is_found_by() {
+    let library = Library::new(&[
+        (
+            "Low",
+            "external e: int => int = \"e\"\nlet a = 1\nexception F\ntype t\nmodule type S = {let v: int}\nmodule N = {\n  external g: int => int = \"g\"\n  let x = 1\n  let y = 2\n}\nlet b = 2",
+        ),
+        ("Mid", "let z = 1\nmodule K = Low.N\nmodule L = Low"),
+    ]);
+    let paths = |side: &mut NewSide| {
+        let ctx = context();
+        let (mut types, held) = Types::split(&mut side.worker, &ctx);
+        let mut paths = Vec::new();
+        for &row in held.values {
+            let mut path = types.value_path(row);
+            let mut names = Vec::new();
+            while let PathView::Pdot(parent, name, position) = path.view() {
+                names.push(format!("{name} {position}"));
+                path = *parent;
+            }
+            names.push(path.name().to_string());
+            names.reverse();
+            paths.push(names.join(", "));
+        }
+        paths
+    };
+    let mut side = library.worker();
+    let text = "let u = (Low.a, Low.b, Low.N.x, Low.N.y, Low.e, Low.N.g)\nlet v = (Mid.K.y, Mid.L.b, Mid.L.N.x, Low.N.y, Mid.K.y, Mid.z)";
+    let expected = [
+        "Low, a 0",
+        "Low, b 3",
+        "Low, N 2, x 0",
+        "Low, N 2, y 1",
+        "Low, e -1",
+        "Low, N 2, g -1",
+        "Mid, K -1, y 1",
+        "Mid, L -1, b 3",
+        "Mid, L -1, N -1, x 0",
+        "Mid, z 0",
+    ];
+    assert_eq!(walked(&mut side, &[], text, paths).unwrap(), expected);
+    let opens = ["Mid.K".to_string()];
+    let opened = walked(&mut side, &opens, "let u = (x, Low.N.x)", paths);
+    assert_eq!(opened.unwrap(), ["Mid, K -1, x 0", "Low, N 2, x 0"]);
+}
+
 /// Two uses of one node stay one node, two nodes of one type stay two, and a cycle
 /// stays a cycle, in every generated unit.
 #[test]
@@ -391,8 +441,7 @@ fn a_conversion_is_linear() {
 /// Units with records, constructors, patterns and `switch`, over a library.
 #[test]
 fn converted_types_of_members_print_as_todays() {
-    let units = member_oracle::units();
-    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
+    let library = member_oracle::whole_library();
     let mut compared = 0;
     for opens in [&[][..], &["Shapes"], &["Shapes", "Over"]] {
         let opens: Vec<_> = opens.iter().map(|name| name.to_string()).collect();
@@ -514,8 +563,7 @@ fn compared_members(side: &mut NewSide, unit: &Unit<'_>, registry: &ModuleRegist
 /// another unit.
 #[test]
 fn a_member_has_the_description_of_its_row() {
-    let units = member_oracle::units();
-    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
+    let library = member_oracle::whole_library();
     let mut side = library.worker();
     let mut compared = [0; 2];
     for seed in 0..1_500 {

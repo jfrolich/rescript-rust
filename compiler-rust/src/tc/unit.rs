@@ -27,10 +27,10 @@ use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::diagnostics::WarningConfig;
 use crate::parse_arena::{ExprIdx, LidentIdx, ModExprIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, Loc,
-    ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag, RecFlag, SignatureItem,
-    SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin,
-    TypeKind, ValueBinding, ValueDescription,
+    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
+    ExtensionConstructor, Loc, ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag,
+    RecFlag, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration,
+    TypeDeclarationOrigin, TypeKind, ValueBinding, ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -52,17 +52,20 @@ impl<'a> From<&'a Vec<SignatureItem>> for Items<'a> {
     }
 }
 
-/// What an item is to the checker.
-pub(super) enum Item<'a> {
+/// What an item is to the checker. 24 bytes.
+#[derive(Clone, Copy)]
+pub enum Item<'a> {
     /// A group, and whether it is recursive.
     Types(bool, &'a [TypeDeclaration]),
     /// A `let`.
     Values(RecFlag, &'a [ValueBinding]),
+    /// `exception E(..)`, `exception F = E`.
+    Exception(&'a ExtensionConstructor),
     /// An expression that is an item, and the attributes of the item.
     Evaluated(ExprIdx, &'a Attributes),
     /// An external, or a value of an interface, and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
-    /// `module M = ..` whose right side is a path or a structure ([`built_module`]).
+    /// `module M = ..` whose right side is a path or a structure (`built_module`).
     Module(&'a ModuleBinding),
     Open(&'a OpenDescription),
     /// A derived item, which has a plan and no syntax.
@@ -129,7 +132,7 @@ impl<'a> Items<'a> {
                     return value_item(arena, value, items[at].pstr_loc.0);
                 }
                 StructureItemDesc::Pstr_typext(_) => Declined::ExtensibleType,
-                StructureItemDesc::Pstr_exception(_) => Declined::Exception,
+                StructureItemDesc::Pstr_exception(declared) => return Item::Exception(declared),
                 StructureItemDesc::Pstr_module(binding) => return module_item(arena, binding),
                 StructureItemDesc::Pstr_recmodule(_) => Declined::RecursiveModule,
                 StructureItemDesc::Pstr_modtype(_) => Declined::ModuleType,
@@ -149,7 +152,7 @@ impl<'a> Items<'a> {
                     return value_item(arena, value, items[at].psig_loc.0);
                 }
                 SignatureItemDesc::Psig_typext(_) => Declined::ExtensibleType,
-                SignatureItemDesc::Psig_exception(_) => Declined::Exception,
+                SignatureItemDesc::Psig_exception(declared) => return Item::Exception(declared),
                 SignatureItemDesc::Psig_module(_) => Declined::Module,
                 SignatureItemDesc::Psig_recmodule(_) => Declined::RecursiveModule,
                 SignatureItemDesc::Psig_modtype(_) => Declined::ModuleType,
@@ -254,6 +257,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
             Item::Values(..)
             | Item::Evaluated(..)
             | Item::Declared(..)
+            | Item::Exception(_)
             | Item::Module(_)
             | Item::Open(_)
             | Item::Derived(_)
@@ -287,15 +291,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     for (name, _) in &declaration.ptype_attributes {
         let reason = match arena.get_string(name.txt) {
             name if changes_warnings(name) => Declined::WarningAttribute,
-            "unboxed" => Declined::Unboxed,
-            // `process_tag_name` is asked for a variant only (typedecl.ml:515,
-            // 1638).
-            "tag" if matches!(declaration.ptype_kind, TypeKind::Ptype_variant(_)) => {
-                Declined::VariantRuntime
-            }
-            "notUndefined" | "instanceOf" | "typeOf" | "module" | "scope" => {
-                Declined::RuntimeAnnotation
-            }
             _ => continue,
         };
         return Err(reason);
@@ -344,12 +339,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
                 if changes_warnings_any(arena, &label.pld_attributes) {
                     return Err(Declined::WarningAttribute);
                 }
-                // The parser takes the first `@as` that is a name out of the
-                // attributes. A second one is an error; one that is no name is
-                // not read (compiler/ml/record_runtime.ml:57-63).
-                if label.pld_runtime_name.is_some() {
-                    return Err(Declined::RecordAttribute);
-                }
             }
         }
     }
@@ -370,15 +359,9 @@ fn unbuilt_constructor(
     for (name, _) in &constructor.pcd_attributes {
         let reason = match arena.get_string(name.txt) {
             name if changes_warnings(name) => Declined::WarningAttribute,
-            "unboxed" => Declined::Unboxed,
-            "as" | "tag" => Declined::VariantRuntime,
             _ => continue,
         };
         return Err(reason);
-    }
-    // The first `@as`, which the parser takes out of the attributes.
-    if constructor.pcd_runtime_tag.is_some() {
-        return Err(Declined::VariantRuntime);
     }
     match &constructor.pcd_args {
         ConstructorArguments::Pcstr_record(_) => return Err(Declined::InlineRecord),
@@ -386,9 +369,6 @@ fn unbuilt_constructor(
             return Err(Declined::Arity);
         }
         ConstructorArguments::Pcstr_tuple(_) => {}
-    }
-    if constructor.pcd_res.is_some() {
-        return Err(Declined::GadtConstructor);
     }
     Ok(())
 }
@@ -557,6 +537,22 @@ impl Worker {
         }
     }
 
+    /// The error of an annotation that refuses the unit
+    /// (`decl::Decls::annotation_error`), which the reset forgets. Until the
+    /// reporter reads the worker. (R8c)
+    #[cfg(test)]
+    pub(super) fn check_unit_error(
+        &mut self,
+        unit: &Unit<'_>,
+        source: &mut dyn UnitSource,
+    ) -> Option<Box<crate::types::typemod::TypeModError>> {
+        let walked = self.walk(unit, source);
+        let error = self.decls.annotation_error.take();
+        assert!(error.is_none() || walked == Err(Stop::Error));
+        self.reset();
+        error
+    }
+
     /// [`Worker::check_unit`] without the reset.
     pub(super) fn walk(
         &mut self,
@@ -575,7 +571,11 @@ impl Worker {
         self.c.set_env(self.scopes.environment);
         self.check_exports(names)?;
         self.scopes.mark_exported(names.log);
-        check_delayed(&mut self.walker(unit, source))
+        check_delayed(&mut self.walker(unit, source))?;
+        match self.w.rows.shared_node {
+            true => Err(Stop::Declined(Declined::SharedNode)),
+            false => Ok(()),
+        }
     }
 
     /// The walk over `unit`. O(1).
@@ -600,6 +600,7 @@ impl Worker {
             decls,
             w,
             unit: unit.items,
+            item: Item::Nothing,
         }
     }
 
@@ -619,7 +620,16 @@ impl Worker {
     /// `Checker::closed_schema` of all, each node once, and only for the error of the
     /// types one after another; for a fixed type a walk of each type.
     fn check_exports(&mut self, names: Structure) -> Result<(), Stop> {
-        let clash = self.w.js_names.clash(&mut self.scopes, names.log, true);
+        // Values of one name replace each other. Of two plain names, which have no `$`,
+        // `Ext_ident.convert` (compiler/ext/ext_ident.ml) leaves one as it is, without
+        // a `$`, or puts `$$` before it, a word of JavaScript; so it gives the same
+        // for the same name only (`module::tests::plain_names_stay_apart`), and so it does
+        // when `default` stays. So values with plain names are apart; what is no value
+        // has the names compared (`BinderKind::js_field`).
+        let clash = match self.w.odd_names || self.scopes.binders.js_others {
+            true => self.w.js_names.clash(&mut self.scopes, names.log, true),
+            false => None,
+        };
         if let Some(binder) = clash {
             return Err(self.refuse(ErrorKind::JsNameClash, binder.0 as usize));
         }

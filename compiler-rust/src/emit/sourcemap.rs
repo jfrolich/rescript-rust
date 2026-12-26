@@ -4,7 +4,9 @@
 //! original source locations overlap. Original positions are resolved by the
 //! legacy builder, including UTF-16 columns and imported source files.
 use crate::intern::StrIdx;
-use crate::js_ir::source_map::{SourceMapBuilder, SourceMapMode, inline_comment, linked_comment};
+use crate::js_ir::source_map::{
+    SourceMapBuilder, SourceMapMode, inline_comment, linked_comment, utf16_units_in_utf8_slice,
+};
 use crate::lambda::{LamLoc, LamLocTable};
 use oxc_span::{SPAN, Span};
 use std::{
@@ -71,7 +73,8 @@ pub(super) struct Spans {
     /// with the span of its keyword again.
     given: Vec<bool>,
     default_source: PathBuf,
-    columns: HashMap<StrIdx, Option<Vec<usize>>>,
+    /// The text of each source file, read once.
+    sources: HashMap<StrIdx, Option<String>>,
     /// Nodes placed, rows made and tokens read.
     #[cfg(test)]
     pub steps: usize,
@@ -84,7 +87,7 @@ impl Spans {
             marks: Vec::new(),
             given: Vec::new(),
             default_source: default_source.into(),
-            columns: HashMap::new(),
+            sources: HashMap::new(),
             #[cfg(test)]
             steps: 0,
         }
@@ -114,7 +117,8 @@ impl Spans {
         "  \n".repeat(self.ends.len())
     }
     /// The mappings of the first token of a span, at its generated position.
-    /// O(its nodes).
+    /// Cost: O(its nodes), and for each O(column) in the source. So n tokens of one
+    /// source line cost O(n * its length), as in the printer in use and in OCaml.
     pub fn add_token(
         &mut self,
         builder: &mut SourceMapBuilder,
@@ -147,6 +151,7 @@ impl Spans {
             self.add_mark(builder, handle, generated_line, usize::try_from(column).expect("a node begins on the line of its first token"));
         }
     }
+    /// Cost: O(column) in the source, as in the printer in use.
     fn add_mark(
         &mut self,
         builder: &mut SourceMapBuilder,
@@ -157,25 +162,22 @@ impl Spans {
         let Self {
             locations,
             default_source,
-            columns,
+            sources,
             ..
         } = self;
         let loc = locations.get(handle).expect("located span").loc_start;
-        let index = columns.entry(loc.file_name).or_insert_with(|| {
+        let source = sources.entry(loc.file_name).or_insert_with(|| {
             let file = locations
                 .file_name(loc.file_name)
                 .filter(|s| !s.is_empty() && *s != "_none_")
                 .map(Path::new)
                 .unwrap_or(default_source);
-            std::fs::read_to_string(crate::js_ir::source_map::absolute_path(file))
-                .ok()
-                .map(|text| utf16_columns(&text))
+            std::fs::read_to_string(crate::js_ir::source_map::absolute_path(file)).ok()
         });
-        let original_column = match index {
-            Some(columns) => columns
-                .get(loc.cnum.max(0) as usize)
-                .copied()
-                .unwrap_or_else(|| *columns.last().unwrap()),
+        let original_column = match source {
+            Some(text) => {
+                utf16_units_in_utf8_slice(text, loc.bol.max(0) as usize, loc.cnum.max(0) as usize)
+            }
             None => loc.column().max(0) as usize,
         };
         builder.add_resolved_mapping(
@@ -186,23 +188,6 @@ impl Spans {
             original_column,
         );
     }
-}
-
-// One source-sized allocation, no allocations per token. Indexing by byte
-// offset also permits arbitrary order from inlining, not just monotone offsets.
-fn utf16_columns(text: &str) -> Vec<usize> {
-    let mut columns = vec![0; text.len() + 1];
-    let mut column = 0;
-    for (offset, ch) in text.char_indices() {
-        columns[offset] = column;
-        column = if ch == '\n' {
-            0
-        } else {
-            column + ch.len_utf16()
-        };
-        columns[offset + ch.len_utf8()] = column;
-    }
-    columns
 }
 
 impl Options<'_> {
@@ -247,15 +232,6 @@ mod tests {
         location::{Location, Position},
     };
     use std::collections::HashMap;
-
-    #[test]
-    fn utf16_columns_index_unicode_and_newlines() {
-        let text = "a😀z\n界x";
-        let columns = utf16_columns(text);
-        assert_eq!(columns[5], 3);
-        assert_eq!(columns[7], 0);
-        assert_eq!(columns[10], 1);
-    }
 
     #[test]
     fn large_synthetic_file_uses_one_start_token_per_located_literal() {
@@ -326,7 +302,7 @@ mod tests {
             );
         }
         assert_eq!(spans.steps, 2 * N);
-        assert_eq!(spans.columns.len(), 1);
+        assert_eq!(spans.sources.len(), 1);
         let json: serde_json::Value = serde_json::from_str(&builder.json()).unwrap();
         assert_eq!(json["mappings"].as_str().unwrap().split(';').count(), N);
     }

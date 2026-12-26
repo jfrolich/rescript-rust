@@ -53,6 +53,12 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
             names_agree_printing(unit.clone(), unit_root, resolver, inline, jsx_preserve);
         }
     }
+    // On the builder over oxc nodes, whose text is that of a unit: the other
+    // contexts too. `unit_of` returns the value.
+    for &context in contexts.iter().filter(|&&context| context != 4) {
+        let (unit, root) = unit_in(arena.clone(), root, context);
+        compared_names(unit, root, resolver, inline, false);
+    }
     let target = Ident::new("result", arena.ident_stamp_bound() + 1, IdentFlags::NONE);
     for direct in [false, true] {
         for &context in contexts {
@@ -227,7 +233,7 @@ fn decorated_and_nominal_constructors_in_all_contexts() {
         L::Int(9),
         L::String("tag".into()),
         L::Float("1.25".into()),
-        L::BigInt("-123n".into()),
+        L::BigInt("-123".into()),
         L::Bool(false),
         L::Null,
         L::Undefined,
@@ -401,7 +407,7 @@ fn functions_and_function_attributes_in_all_contexts() {
                     return_unit,
                     async_,
                     one_unit_arg,
-                    directive: Some("use test".into()),
+                    directive: Some("'use test'".into()),
                     ..Default::default()
                 };
                 let root = a.function_(1, &[param], body, attr, LamLoc::NONE);
@@ -809,6 +815,28 @@ fn a_return_conditional_does_not_fold_over_a_statement_form() {
     compare(a, root);
 }
 
+/// js_stmt_make.ml:132 (`string_switch`): a switch on a text is the statements
+/// of its clause, or of the default; a text gets there through an external that
+/// is the identity.
+#[test]
+fn a_switch_on_a_text_is_the_statements_of_its_clause() {
+    use crate::lambda::LamLoc;
+    use crate::lambda::lam_primitive::Primitive as P;
+    for taken in ["a", "b", "c"] {
+        let mut a = LamArena::new();
+        let clause = |a: &mut LamArena, at: i32| {
+            let value = a.const_(C::Int { i: at, comment: None });
+            let effect = a.prim_raw(P::PinitMod, &[value], LamLoc::NONE);
+            let value = a.const_(C::Int { i: 10 * at, comment: None });
+            a.seq_raw(effect, value)
+        };
+        let [first, second, other] = [1, 2, 3].map(|at| clause(&mut a, at));
+        let text = a.const_(C::String(taken.into()));
+        let root = a.string_switch(text, &[("a", first), ("b", second)], Some(other));
+        compare(a, root);
+    }
+}
+
 /// `x && throw 1`, `x || throw 1`: the value of a throw is `undefined`, which is
 /// assigned behind it (compiler/core/lam_compile.ml:1856).
 #[test]
@@ -1113,6 +1141,7 @@ fn inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_sco
     // The splice takes the use of `y`; its declaration stays (P5 makes it
     // the statement `ext()`), and the text is the legacy one.
     assert_eq!(new_text(build, None, &[2, 6]).0, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
+    splice_tests::on_both(build);
     let mut a = LamArena::new();
     let root = build(&mut a);
     let input = bridge::import_lambda(&a, root).unwrap();
@@ -1754,7 +1783,7 @@ fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir
     let out = state.realize(cx, probed);
     let run = state.statements.since(Span { start: out.stmts.start, len: 0 });
     let list = crate::bir::j::rows::Rows::list_id(state.statements.take_list(&mut state.js, &mut state.arena, run));
-    let lowered = state.finish(list, out.finished, Default::default());
+    let lowered = state.finish(list, out.finished);
     lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
     let bridge_j::Exported { mut program, qualified } = bridge_j::export_lowered(&lowered.program).unwrap();
     if order.first() == Some(&2) {
@@ -1776,6 +1805,7 @@ fn printed(program: &JsDepsProgram) -> String {
 fn shadow_rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
     assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3, 4, 5, 2]));
     let (text, marked) = new_text(build, None, &[2, 6]);
+    splice_tests::on_both(build);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     (text, marked)
 }
@@ -1809,6 +1839,7 @@ fn a_parameter_the_splice_replaces_shadows_no_global() {
         a.function_(1, &[arg], inner, Default::default(), LamLoc::NONE)
     };
     let (text, marked) = new_text(build, None, &[2, 6]);
+    splice_tests::on_both(build);
     assert_eq!(text, "\n\n\nfunction run(a) {\n  return ext(a, location);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
     assert_eq!(marked, 0);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
@@ -2046,11 +2077,17 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
     let mut program = LambdaCompiler::bir_unit_program(
         exported.program.arena,
         exported.program.block,
-        lowered.exports.clone(),
+        lowered.exported_idents(),
     );
     program.modules = lowered.modules.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
     // The pass runs on qualified references, as in check mode.
     bridge_j::qualify(&mut program, &qualified);
+    // The same unit on the builder over oxc nodes.
+    let mut shadowed = program.clone();
+    shadowed.side_effect = crate::bir::shadow_oxc::side_effect(&arena, root, Some(resolver), &shadowed.modules);
+    let options = Options { resolver: Some(resolver), cross_module_inline: inline, jsx_preserve, ..Options::default() };
+    let outcome = crate::bir::shadow_oxc::run(&arena, root, options).expect("a test asks");
+    crate::bir::shadow_oxc::compare("_none_", &outcome, &shadowed, resolver, jsx_preserve).unwrap();
     let stats = match crate::emit::compare_with_pass(&lowered.printed, &idents, &modules, &free, &program, resolver, jsx_preserve) {
         Ok(stats) => stats,
         Err(reason) => {
@@ -2089,6 +2126,37 @@ fn export_of(a: &mut LamArena, id: Ident) -> Lam {
     use crate::lambda::{LamLoc, TagInfo};
     let reference = a.var(id);
     a.prim_raw(Primitive::Pmakeblock(TagInfo::ModuleExport(vec![id]), Mutable::Immutable), &[reference], LamLoc::NONE)
+}
+
+/// [`unit_of`] of a function that has `root` in `context`, by the numbers of
+/// [`compare_oracle`]: as an argument, for its effect, as the value of a
+/// declaration or of an assignment.
+fn unit_in(mut a: LamArena, root: Lam, context: u8) -> (LamArena, Lam) {
+    let next = a.ident_stamp_bound() + 10;
+    let (hold, held) = (Ident::new("hold", next, IdentFlags::NONE), Ident::new("held", next + 1, IdentFlags::NONE));
+    let body = match context {
+        0 => {
+            let callee = a.var(hold);
+            call(&mut a, callee, &[root])
+        }
+        1 => {
+            let unit = a.unit();
+            a.seq_raw(root, unit)
+        }
+        2 => {
+            let (callee, first, second) = (a.var(hold), a.var(held), a.var(held));
+            let read = call(&mut a, callee, &[first, second]);
+            a.let_(LetKind::Strict, held, root, read)
+        }
+        3 => {
+            let (initial, read) = (a.const_(C::JsNull), a.var(held));
+            let assignment = a.assign(held, root);
+            let rest = a.seq_raw(assignment, read);
+            a.let_(LetKind::Variable, held, initial, rest)
+        }
+        _ => unreachable!("a context of its own"),
+    };
+    unit_of(a, body)
 }
 
 /// `root` as a unit: a rule test's root reads variables it does not bind,
@@ -2679,6 +2747,7 @@ fn the_naming_log_agrees_on_a_closure_dropped_before_the_function_around_it_clos
 /// P1, P3, P4, P5, P2, P6). Returns the text.
 fn shadow_after_substitution(build: impl Fn(&mut LamArena) -> Lam + Copy) -> String {
     let (text, _) = new_text(build, None, &[2, 6]);
+    splice_tests::on_both(build);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     text
 }
@@ -2746,6 +2815,7 @@ fn an_assigned_element_the_substitution_pass_binds_shadows_the_global() {
     };
     let assignable = std::iter::once(x).collect();
     let (text, _) = new_text(build, None, &[2, 6]);
+    splice_tests::on_both(build);
     assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     assert!(text.contains("  let t_0 = x;\n"), "{text}");
     assert!(text.contains("ext(t_0, globalThis.t_0)"), "{text}");
@@ -3559,4 +3629,138 @@ fn a_function_of_more_than_65535_parameters_is_lowered() {
     let input = bridge::import_for_lowering(&a, function).unwrap().into_imported();
     let View::Fun { header, .. } = input.arena.view(input.root) else { panic!("a function") };
     assert_eq!(input.arena.function(header).params.iter().count(), count);
+}
+
+/// `switch x { .. }` in the form `kind`, over the variable `x`; `other` is its
+/// last clause.
+fn switch_of(a: &mut LamArena, kind: usize, x: Lam, other: Lam) -> Lam {
+    use crate::lambda::{SwitchDispatch, SwitchKey};
+    use crate::types::variant_runtime::TaggedBlock;
+    use crate::types::{VariantBlock, VariantBlockType, VariantConstructorCase as Case, VariantLiteralTag as Literal, VariantMatchingFacts, VariantTag};
+    let one = a.const_(C::Int { i: 1, comment: None });
+    let first = a.prim_raw(crate::lambda::lam_primitive::Primitive::PinitMod, &[one], crate::lambda::LamLoc::NONE);
+    let actions = a.add_list(&[first, x, other]);
+    let tag = |name: &str, literal: Literal| VariantTag { name: crate::name::Name::new(name), literal };
+    let constant = |literal: &Literal| SwitchKey::Constructor(Case::Constant(tag("C", literal.clone())));
+    let tagged = |literal: &Literal| SwitchKey::Constructor(Case::Block(VariantBlock::Tagged(TaggedBlock { tag: tag("K", literal.clone()), tag_name: Some("kind".into()) })));
+    let untagged = |block_type: VariantBlockType| {
+        SwitchKey::Constructor(Case::Block(VariantBlock::Untagged { tag: tag("U", Literal::String("U".into())), block_type }))
+    };
+    let facts = |tagged: bool, literal_tags: Vec<Literal>, block_types: Vec<VariantBlockType>| {
+        SwitchDispatch::Variant(VariantMatchingFacts { tag_name: tagged.then(|| "kind".into()), literal_tags, block_types })
+    };
+    let info = match kind {
+        0 => a.add_switch(false, [SwitchKey::Int(0), SwitchKey::Int(7)], false, [], true, SwitchDispatch::Direct),
+        1 => {
+            let info = a.add_str_switch(["a", "b"], true);
+            return a.string_switch_raw(x, actions, info);
+        }
+        // Tags that are strings, numbers and big integers.
+        2..=4 => {
+            let literal = [Literal::String("other".into()), Literal::Float("2.5".into()), Literal::BigInt("12".into())][kind - 2].clone();
+            let block = Literal::String("K".into());
+            a.add_switch(false, [constant(&literal)], false, [tagged(&block)], true, facts(true, vec![literal.clone(), block.clone()], vec![]))
+        }
+        // Variants without tags: payloads only, and a literal beside a payload.
+        5 => a.add_switch(false, [], false, [untagged(VariantBlockType::Number), untagged(VariantBlockType::Object)], true,
+            facts(false, vec![Literal::Null], vec![VariantBlockType::Number, VariantBlockType::Object, VariantBlockType::String])),
+        _ => {
+            let literal = Literal::BigInt("34".into());
+            a.add_switch(false, [constant(&literal)], false, [untagged(VariantBlockType::Function)], true,
+                facts(false, vec![literal.clone(), Literal::Undefined], vec![VariantBlockType::Function, VariantBlockType::Boolean]))
+        }
+    };
+    a.switch_raw(x, actions, info)
+}
+
+/// `run` of module `name`: `x => switch x { .. }`, the switch in the last clause
+/// `inner` when there is one.
+fn export_switch(resolver: &crate::js_ir::ModulePathResolver, name: &str, kind: usize, inner: Option<usize>) {
+    use crate::cmi::persistent_env::CmjExportArity;
+    use crate::lambda::{LamLoc, Lambda, lam_arity::Arity};
+    let param = Ident::new("arg", 100, IdentFlags::NONE);
+    let mut body = LamArena::new();
+    let x = body.var(param);
+    let two = body.const_(C::Int { i: 2, comment: None });
+    let mut other = body.prim_raw(crate::lambda::lam_primitive::Primitive::PinitMod, &[two], LamLoc::NONE);
+    if let Some(inner) = inner {
+        other = switch_of(&mut body, inner, x, other);
+    }
+    let root = switch_of(&mut body, kind, x, other);
+    resolver.set_bir_test_export(name, "run", CmjExportArity::Single(Arity::info(vec![1], false)),
+        Some(Lambda::function_(1, vec![param], body.export(root), Default::default(), LamLoc::NONE)));
+}
+
+/// `name.run(arg)`.
+fn call_run(a: &mut LamArena, name: &str, arg: Lam) -> Lam {
+    use crate::lambda::{FieldDbgInfo, LamLoc, lam_primitive::Primitive};
+    let global = a.global_module(Ident::create_persistent(name));
+    let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
+    call(a, callee, &[arg])
+}
+
+/// The switches of an inlined body are planned like those of the unit: each
+/// form, in another, from two modules, twice, in a callback, and beside a
+/// switch the unit has itself.
+#[test]
+fn cross_module_inlined_switches_match_the_backend_in_use() {
+    use crate::lambda::LamLoc;
+    for first in 0..7 {
+        for second in 0..7 {
+            let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+            export_switch(&resolver, "Other", first, Some(second));
+            export_switch(&resolver, "Third", second, None);
+            for own in [false, true] {
+                let mut a = LamArena::new();
+                let [x, y, z] = [("x", 10), ("y", 11), ("z", 12)].map(|(name, stamp)| Ident::new(name, stamp, IdentFlags::NONE));
+                let (vx, vy, vz) = (a.var(x), a.var(y), a.var(z));
+                let mut parts = vec![call_run(&mut a, "Other", vx), call_run(&mut a, "Third", vy), call_run(&mut a, "Other", vy)];
+                let inner = call_run(&mut a, "Third", vz);
+                let callback = a.function_(1, &[z], inner, Default::default(), LamLoc::NONE);
+                let apply = a.var(Ident::new("apply", 13, IdentFlags::NONE));
+                parts.push(call(&mut a, apply, &[callback]));
+                if own {
+                    parts.insert(0, switch_of(&mut a, second, vx, vy));
+                }
+                let mut root = call_run(&mut a, "Third", vx);
+                for part in parts.into_iter().rev() {
+                    root = a.seq_raw(part, root);
+                }
+                compare_oracle(a, root, Some(&resolver), true, &[0, 1, 2, 3, 4], None, true);
+            }
+        }
+    }
+}
+
+/// A copy of an inlined body has the switches of the body: a call adds no row
+/// but for the headers the lowering made, and no literal.
+#[test]
+fn ten_thousand_inlined_switches_are_imported_once() {
+    for kind in [2, 6] {
+        let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+        export_switch(&resolver, "Other", kind, None);
+        let steps = [1_000, 10_000].map(|count| {
+            let mut a = LamArena::new();
+            let x = a.var(Ident::new("x", 10, IdentFlags::NONE));
+            let mut root = x;
+            for _ in 0..count {
+                let one = call_run(&mut a, "Other", x);
+                root = a.seq_raw(one, root);
+            }
+            let input = bridge::import_lambda(&a, root).unwrap();
+            let root = input.root;
+            let mut state = State::new(input);
+            state.cross_module_inline = true;
+            state.resolver = Some(&resolver);
+            let out = state.probe(Cx::returning(), root).unwrap();
+            state.realize(Cx::returning(), out);
+            assert_eq!((state.inline_imports, state.inline_reductions), (1, count));
+            let (rows, planned, literals) = state.switch_rows();
+            assert_eq!(planned, 1, "one switch was imported");
+            assert!(rows <= state.arena.pools.switches.len());
+            assert!(rows <= 4 * count, "{rows} rows for {count} calls");
+            literals
+        });
+        assert_eq!(steps[0], steps[1]);
+    }
 }

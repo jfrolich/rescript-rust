@@ -307,7 +307,7 @@ fn sealed<'a>(b: &mut Builder<'a>, mut statement: S<'a>) -> Sealed {
 }
 
 /// The lesson of T6c: a form that depends on an operand is the same whether
-/// the operand is there when it is built or is put there by the export fold.
+/// the operand is there when it is built or is put there by a substitution.
 #[test]
 fn a_form_is_the_same_when_its_operand_comes_later() {
     let allocator = Allocator::default();
@@ -463,6 +463,97 @@ fn a_sequence_before_a_simple_bound_is_one_value_computed_once() {
         assert!(matches!(value.expressions.as_slice(), [Expression::CallExpression(_), Expression::NumericLiteral(_)]));
         let Some(Expression::BinaryExpression(test)) = &node.test else { panic!("{text}") };
         assert!(matches!((&test.left, &test.right), (Expression::Identifier(_), Expression::Identifier(_))));
+    }
+}
+
+/// A member read that a name takes the place of (the field of a record rest) is
+/// no computed bound any more: OCaml replaces the read before it writes the
+/// loop, which then has no variable for its bound (`js_dump.ml`, `ForRange`). A
+/// call stays computed. Keeping the variable fails every row but the last.
+#[test]
+fn a_bound_that_becomes_a_name_is_read_on_each_turn() {
+    use super::super::builder::Parameters;
+    use super::super::builder_copy::Released;
+    struct Fields;
+    impl<'a> Parameters<'a> for Fields {
+        fn replaces(&self, row: Row) -> bool {
+            row.kind == Kind::Dot
+        }
+        fn in_order(&self) -> bool {
+            true
+        }
+        fn replaced(&mut self, b: &mut Builder<'a>, _: &Expression<'a>) -> Option<J<'a>> {
+            Some(b.reference(2, 0))
+        }
+        fn truth(&mut self, _: &Builder<'a>, _: &Expression<'a>) -> Option<bool> {
+            None
+        }
+        fn released(&mut self, _: Released) {
+            unreachable!("nothing is dropped")
+        }
+    }
+    let allocator = Allocator::default();
+    for (label, existing, called, expected) in [
+        (None, false, false, "for (let v5 = 0; v5 <= v2; ++v5) {}"),
+        (Some(1), false, false, "for (let v5 = 0; v5 <= v2; ++v5) {}"),
+        (None, true, false, "for (; v5 <= v2; ++v5) {}"),
+        (Some(1), true, false, "for (; v5 <= v2; ++v5) {}"),
+        (None, false, true, "v90 = v2()"),
+    ] {
+        let mut b = Builder::new(&allocator);
+        let object = b.reference(1, 0);
+        let mut end = b.dot(object, "size", None, false);
+        if called {
+            let mark = b.mark();
+            end = b.call(end, mark, 0, false);
+        }
+        let mut statement = if existing {
+            let target = b.reference(5, 0);
+            b.for_range_existing(label, target, up_to(end), List::EMPTY)
+        } else {
+            let init = b.int(0);
+            b.for_range(label, 5, Some(init), up_to(end), List::EMPTY)
+        };
+        assert_eq!(b.substitute_parameters(&mut statement, &mut Fields), 1);
+        let kind = if called { Kind::Call } else { Kind::Var };
+        assert_eq!(b.range_of(&statement), Some((Some(5), kind)));
+        assert_eq!(b.finish_of(&statement).is_some(), called);
+        let text = text(&mut b, statement).unwrap();
+        assert!(text.contains(expected), "{expected}: {text}");
+        assert_eq!(text.contains("v90"), called, "{text}");
+    }
+}
+
+/// A bound that is a global is read on each turn, until a walk says that it
+/// prints as `globalThis.name`: OCaml has that member read before it writes the
+/// loop and computes it once (`js_pass_external_shadow.ml`). Leaving the bound in
+/// the test fails every row.
+#[test]
+fn a_bound_that_is_read_from_global_this_is_computed_once() {
+    let allocator = Allocator::default();
+    for (label, existing) in [(None, false), (Some(1), false), (None, true), (Some(1), true)] {
+        for qualified in [false, true] {
+            let mut b = Builder::new(&allocator);
+            let end = b.reference(2, var::GLOBAL);
+            let mut statement = if existing {
+                let target = b.reference(5, 0);
+                b.for_range_existing(label, target, up_to(end), List::EMPTY)
+            } else {
+                let init = b.int(0);
+                b.for_range(label, 5, Some(init), up_to(end), List::EMPTY)
+            };
+            b.below(&statement, flag::HAS_GLOBAL, |_| qualified);
+            b.place_bound(&mut statement);
+            // A second walk finds it in its place.
+            b.place_bound(&mut statement);
+            let kind = if qualified { Kind::Dot } else { Kind::Var };
+            assert_eq!(b.range_of(&statement), Some((Some(5), kind)));
+            assert_eq!(b.finish_of(&statement).is_some(), qualified);
+            let text = text(&mut b, statement).unwrap();
+            // The seal writes the `globalThis.`, which this text has not seen.
+            assert_eq!(text.contains("v90 = v2; v5 <= v90;"), qualified, "{text}");
+            assert_eq!(text.contains("v5 <= v2;"), !qualified, "{text}");
+        }
     }
 }
 
@@ -919,6 +1010,16 @@ fn an_imported_value_is_a_leaf() {
     let chain = b.dot(copy, "field", Some(0), false);
     let copy = b.copy_members(&chain.expr, 0, |_| {});
     assert_eq!(copy.row, chain.row);
+    // Each read keeps its position, the inner one its own.
+    let mut inner = b.reference(3, 0);
+    for at in [1, 2] {
+        inner = b.dot(inner, "field", Some(0), false);
+        b.locate(&mut inner, crate::lambda::LamLoc::for_test(at));
+    }
+    let copied = b.copy_members(&inner.expr, 0, |_| {});
+    let Expression::StaticMemberExpression(read) = &copied.expr else { panic!("a member read") };
+    let held = [b.position(&copied.expr), b.position(&read.object)];
+    assert_eq!(held, [2, 1].map(|at| Some(crate::lambda::LamLoc::for_test(at))));
     let all = flag::PURE | flag::STRICT | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
     assert_eq!(imported.row.flags, all);
     let right = b.reference(3, 0);

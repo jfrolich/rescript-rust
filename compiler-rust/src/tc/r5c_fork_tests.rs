@@ -10,6 +10,7 @@ use super::decl_oracle::{
     generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
     generate_variants, generate_wild,
 };
+use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
 use crate::cmi::persistent_env::{
@@ -42,7 +43,10 @@ struct Outcome {
     fingerprint: u64,
     javascript: String,
     warnings: String,
-    loaded: Vec<String>,
+    /// The units loaded of which no item is read: a build records those as read whole, and
+    /// asks of the others only the items (`written_interface`, rewatch/src/build/incremental.rs).
+    /// A road may load a unit the other does not when both read an item of it.
+    whole: Vec<String>,
     reads: BTreeSet<String>,
 }
 
@@ -147,12 +151,15 @@ fn outcome(
     let segment = published_segment(&unit, &ctx)?;
     let published = unit.with_published_graph(&ctx, |published| published.portable())?;
     let followed = followed_fingerprint(published, unit.fingerprint);
+    let read = registry.resolve_signature_reads(reads.clone());
     let outcome = Outcome {
         signature: exact_signature(&segment),
         fingerprint: unit.fingerprint,
         javascript,
         warnings,
-        loaded,
+        whole: (loaded.into_iter())
+            .filter(|unit| !read.contains_key(&crate::name::Name::new(unit)))
+            .collect(),
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
     };
     Ok((outcome, followed))
@@ -279,12 +286,23 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
+    use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
+    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
-    let library = Library::new(&[(
-        "Far",
-        "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
-    )]);
+    let library = Library::new(&[
+        (
+            "Far",
+            "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
+        ),
+        ("Primitive_promise", PROMISES),
+        // What the JavaScript of the programs imports.
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+        ("Primitive_array", "let spread = (a: array<'a>) => a"),
+    ]);
     let texts = [
         ("let x = #a", PolyVariant),
         (
@@ -319,6 +337,40 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("open Far\nlet x = 1", Open),
         ("let f = () => {open Far\n1}", LocalOpen),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
+        // A `switch` with a tree, but for the cases of exceptions: they would be cases of
+        // the value. Only a named exception marks its pattern.
+        (
+            "let f = g => switch g() { | exception _ => 1 | n => n }",
+            Exception,
+        ),
+        (
+            "let f = g => switch g() { | n => (n, None) | exception e => (0, Some(e)) }",
+            Exception,
+        ),
+        (
+            "let f = g => switch g() { | exception _ => 1 | true => 2 | false => 3 }",
+            Exception,
+        ),
+        (
+            "let f = g => switch g() { | exception Not_found => 1 | n => n }",
+            ExtensionPattern,
+        ),
+        // Constructors by their syntax.
+        ("let x = Not_found", Exception),
+        ("let x = Failure(\"a\")", Exception),
+        ("exception E(int)", Exception),
+        ("exception E(int)\nlet x = E(1)", Exception),
+        ("exception F = Not_found", Exception),
+        ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
+        ("let f = g => try g() catch { | _ => 1 }", Try),
+        ("let f = c => while c() { () }", Loop),
+        ("let f = g => { g(); 1 }", Sequence),
+        ("let f = x => `a${x}`", Template),
+        ("let x = dict{\"a\": 1}", Dict),
+        ("let f = x => [1, ...x]", LiteralSpread),
+        ("let f = x => assert(x)", Assert),
+        ("let f = async x => x", Async),
+        ("let f = async p => await p", Async),
         // An alias publishes nothing, a local one neither.
         ("let f = () => {module M = Far\n1}", Module),
     ];
@@ -523,6 +575,38 @@ fn an_expression_compiles_as_todays() {
     }
 }
 
+/// Externals of another unit: named by its unit, through an alias, and after an `-open` of
+/// either; called, given on, and with fewer arguments.
+#[test]
+fn an_external_of_another_unit_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Low",
+            "type u = unit\nexternal same: 'a => 'a = \"%identity\"\nexternal less: ('a, 'a) => bool = \"%lessthan\"\n@val external v: string = \"v\"\n@val external done: int => unit = \"done\"\n@val external also: int => u = \"also\"\n@module(\"m\") external f: (~a: int=?, int) => string = \"f\"\n@send external g: (string, int) => int = \"g\"\n@set external q: (string, int) => unit = \"q\"\n@variadic @module(\"m\") @scope(\"s\") external j: array<string> => string = \"j\"\n@return(nullable) @val external n: int => option<int> = \"n\"\n@inline let i = 3\nmodule M = {\n  let one = 1\n  @module(\"./near\") external near: int => int = \"near\"\n  external id: 'a => 'a = \"%identity\"\n}",
+        ),
+        ("Mid", "module L = Low\nmodule K = Low.M"),
+    ]);
+    let written = [
+        "let x = {L}same(1)\nlet f = {L}same\nlet y = {L}less(1, 2)\nlet z = {L}less(\"a\", \"b\")\nlet l = {L}less",
+        "let x = {L}v\nlet f = x => {L}done(x)\nlet g = {L}done\nlet h = x => {L}also(x)\nlet i = {L}i\nlet () = {L}also(1)",
+        "let x = {L}f(1)\nlet y = {L}f(~a=2, 3)\nlet f = {L}f(~a=1, ...)\nlet g = {L}f\nlet z = {L}g(x, 1)\nlet s = (o, t) => {L}f(~a=?o, t)\nlet q = () => {L}q(x, z)",
+        "let x = {L}j([\"a\"])\nlet f = y => {L}j(y)\nlet o = {L}n(1)\nlet g = {L}n",
+        "let x = {K}near(1)\nlet f = {K}near\nlet y = {K}id({K}one)\nlet a = [{K}one, {K}one]",
+    ];
+    for (opens, unit, module) in [
+        (&["Pervasives"][..], "Low.", "Low.M."),
+        (&["Pervasives"][..], "Mid.L.", "Mid.K."),
+        (&["Pervasives", "Low"][..], "", "M."),
+        (&["Pervasives", "Mid"][..], "L.", "K."),
+        (&["Pervasives", "Mid.L", "Mid.K"][..], "", ""),
+    ] {
+        let texts = written.map(|text| text.replace("{L}", unit).replace("{K}", module));
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        compile_as_todays(&library, &[opens], &texts);
+    }
+}
+
 /// Parameters with defaults, whose variable `<l>Opt` nobody wrote: where its number stands
 /// among those of the others, and its name beside others of the same text.
 const DEFAULTS: &[&str] = &[
@@ -549,6 +633,23 @@ const DEFAULTS: &[&str] = &[
 fn a_parameter_with_a_default_compiles_as_todays() {
     let library = Library::new(&[("Pervasives", OPERATORS)]);
     compile_as_todays(&library, &[&["Pervasives"]], DEFAULTS);
+}
+
+/// What an `async` function and an `await` are rewritten to in OCaml has a tree when it is
+/// written: a call. (R5b-6)
+#[test]
+fn a_written_promise_compiles_as_todays() {
+    let library = Library::new(&[("Primitive_promise", PROMISES)]);
+    let texts = [
+        "let f = e => Primitive_promise.unsafe_async(e)",
+        "let f: int => promise<int> = e => Primitive_promise.unsafe_async(e)",
+        "let f = (e: promise<int>) => Primitive_promise.unsafe_async(e)",
+        "let f = Primitive_promise.unsafe_async\nlet r = f(1)",
+        "let f = (p: promise<int>) => Primitive_promise.unsafe_await(p)",
+        "let f = e => Primitive_promise.unsafe_await(Primitive_promise.unsafe_async(e))",
+        "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for
@@ -996,6 +1097,22 @@ fn gentype_reads_the_declarations_as_they_are_written() {
     ] {
         let old = declarations(&library.registry, CheckerChoice::Old, &[], text);
         let new = declarations(&library.registry, CheckerChoice::New, &[], text);
+        assert_eq!(old, new, "{text}");
+    }
+    // A form without a tree that only an argument nobody reads has: `rows::missing` finds
+    // its descriptor in the graph.
+    for (text, why) in [
+        ("type ph<'a> = int\ntype a = ph<[#a]>", Missing::PolyVariant),
+        (
+            "type ph<'a> = int\ntype a = ph<{\"x\": int}>",
+            Missing::Object,
+        ),
+    ] {
+        let old = declarations(&library.registry, CheckerChoice::Old, &[], text);
+        let _ = (compiled(), kept());
+        let new = declarations(&library.registry, CheckerChoice::New, &[], text);
+        assert!(!compiled(), "{text}");
+        assert_eq!(kept(), Some(why), "{text}");
         assert_eq!(old, new, "{text}");
     }
     // An annotated unit needs its values as well.

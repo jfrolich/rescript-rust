@@ -4,8 +4,8 @@
 //! it costs.
 
 use super::decl_oracle::*;
-use super::expand::{ALIAS, DATATYPE, INHERITS, TypeTable};
-use super::graph::{CONSTR, GENERIC, NONE, Node, Ty};
+use super::expand::{ALIAS, DATATYPE, IMMEDIATE_TYPE, INHERITS, TypeTable};
+use super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::names::{PathErrorKind, RECURSIVE_MODULE};
 use super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes, WarningKind};
 use super::segment::{
@@ -33,6 +33,8 @@ pub(super) const LIBRARY: [(&str, &str); 7] = [
          type rec tree<'a> = Leaf | Node(tree<'a>, 'a, tree<'a>)\n\
          type fn<'a, 'b> = (~l: 'a, ~o: 'b=?, int) => option<'a>\n\
          type rec loop<'a> = Loop(knot<'a>) and knot<'a> = array<loop<'a>>\n\
+         type closed = point = private {x: int, y: string}\n\
+         type flag = On | Off\ntype shut = flag = private On | Off\n\
          module Sub = {\n  type t = string\n  type s<'a> = list<'a>\n  type near<'a> = (t, s<'a>, box<'a>)\n  \
          module Deep = {\n    type d<'a>\n    type e<'a, 'b> = s<d<'b>>\n    \
          type up<'a> = (t, d<'a>, num)\n  }\n}\n",
@@ -68,8 +70,8 @@ pub(super) const LIBRARY: [(&str, &str); 7] = [
 ];
 
 /// A type of the library: its paths, the declaration's own first; its
-/// arity; and for an abbreviation that is not private its body over
-/// `T::Var(i)`.
+/// arity; and the body over `T::Var(i)` that an expansion shows, which a
+/// private abbreviation has not.
 struct Named {
     paths: &'static [&'static str],
     arity: u8,
@@ -88,7 +90,20 @@ const fn named(paths: &'static [&'static str], arity: u8, body: Option<fn() -> T
     Named { paths, arity, body }
 }
 
-const NAMED: [Named; 37] = [
+const NAMED: [Named; 40] = [
+    named(&["Base.flag", "Mid.B.flag"], 0, None),
+    // Private with a manifest, and no abbreviation: `find_type_expansion`
+    // (compiler/ml/env.ml:1032-1048) hides the body of an abstract type only.
+    named(
+        &["Base.closed", "Mid.B.closed"],
+        0,
+        Some(|| T::Named("Base.point", vec![])),
+    ),
+    named(
+        &["Base.shut", "Top.M.B.shut"],
+        0,
+        Some(|| T::Named("Base.flag", vec![])),
+    ),
     named(&["Base.t", "Mid.B.t", "Top.M.B.t"], 0, None),
     named(&["Base.box", "Mid.B.box"], 1, None),
     named(&["Base.num", "Top.M.B.num"], 0, Some(|| T::Int)),
@@ -413,7 +428,7 @@ pub(super) fn generate_named(seed: u64) -> Group {
 /// [`generate_named`] with a fault in its last declaration: a path that names
 /// nothing, or an arity that is not the type's.
 fn generate_named_fault(seed: u64) -> Group {
-    const FAULTS: [&str; 10] = [
+    const FAULTS: [&str; 9] = [
         "Base.nope",
         "Nowhere.t",
         "Base.Nope.t",
@@ -423,11 +438,10 @@ fn generate_named_fault(seed: u64) -> Group {
         "Base.box",
         "Base.t<int>",
         "Mid.B.pair<int>",
-        "Base.Leaf",
     ];
     let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x77);
     let mut group = generate_named(seed);
-    let fault = T::Raw(FAULTS[(seed % 9) as usize]);
+    let fault = T::Raw(FAULTS[seed as usize % FAULTS.len()]);
     group.0.push(Decl {
         arity: 0,
         body: Body::Abbreviation(match rng.below(3) {
@@ -463,10 +477,6 @@ fn judge_seeds(seeds: std::ops::Range<u64>, make: &dyn Fn(u64) -> Group) -> Tall
     })
 }
 
-/// `include Base` publishes the types with a manifest and the module `Sub` as
-/// an alias of `Base.Sub` (`strengthen_decl`, compiler/ml/mtype.ml:93-97), so
-/// `Reex.Sub.t` is a path of `Base.Sub.t` in [`NAMED`] and `Reex.t` is a type
-/// of its own.
 /// Abbreviations of another unit by what their expansion does with its
 /// arguments: drops one, is one, turns them around, does it through another
 /// that comes later in the closure, hides it, and names itself.
@@ -597,6 +607,10 @@ fn an_argument_is_compared_expanded() {
     }
 }
 
+/// `include Base` publishes the types with a manifest and the module `Sub` as
+/// an alias of `Base.Sub` (`strengthen_decl`, compiler/ml/mtype.ml:93-97), so
+/// `Reex.Sub.t` is a path of `Base.Sub.t` in [`NAMED`] and `Reex.t` is a type
+/// of its own.
 #[test]
 fn an_include_aliases_the_modules() {
     let library = Library::new(&LIBRARY);
@@ -928,6 +942,20 @@ fn a_deprecated_type_warns_where_it_is_used() {
         ]
     );
     assert!(worker.scopes.warnings[2].loc > worker.scopes.warnings[1].loc);
+    // A path that fails reports the modules before the failing component, once
+    // (`lookup_module_descr`, compiler/ml/env.ml:1106-1109, reports as it
+    // goes; `narrow_unbound_lid_error` looks up without a location).
+    for path in ["Old.Dm.nope", "Old.Dm.X.t"] {
+        worker.reset();
+        worker.scopes.enter();
+        let text = format!("type a = {path}\n");
+        let (result, arena) = worker.check_with_arena(&text);
+        assert_eq!(result, Err(Stop::Error), "{path}");
+        let warnings = &worker.scopes.warnings;
+        assert_eq!(warnings.len(), 1, "{path}");
+        assert_eq!(warnings[0].kind, WarningKind::Deprecated);
+        assert_eq!(text_at(&arena, &text, warnings[0].loc), path);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,7 +1075,7 @@ fn the_readers_of_an_alias_see_its_declaration() {
     let mut worker = library.worker();
     worker.scopes.enter();
     let text = "type a = (Mid.B.point, Mid.B.t, Mid.B.hidden, Mid.B.tree<int>, Mid.B.cell<int>, \
-                Mid.B.box<int>, Mid.B.sealed<int>)";
+                Mid.B.box<int>, Mid.B.sealed<int>, Base.drop<int, int>)";
     worker.check(text).unwrap();
     let types = &worker.c.types;
     let mut aliases = 0;
@@ -1084,6 +1112,31 @@ fn the_readers_of_an_alias_see_its_declaration() {
         rows.find(|&index| worker.foreign_path(index) == path)
             .unwrap()
     };
+    // What the declarations themselves say, not only that both rows agree.
+    for (path, immediate) in [
+        ("Mid.B.hidden", true),
+        ("Mid.B.t", false),
+        ("Mid.B.point", false),
+        ("Mid.B.sealed", false),
+    ] {
+        let info = types.info(find(path));
+        assert_eq!(info.reserved & IMMEDIATE_TYPE != 0, immediate, "{path}");
+        let declaration = types.info(info.manifest);
+        assert_eq!(
+            declaration.reserved & IMMEDIATE_TYPE != 0,
+            immediate,
+            "{path}"
+        );
+    }
+    for (path, at, injective) in [
+        ("Mid.B.tree", 0, true),
+        ("Mid.B.cell", 0, true),
+        ("Mid.B.box", 0, false),
+        ("Base.drop", 0, true),
+        ("Base.drop", 1, false),
+    ] {
+        assert_eq!(types.injective(find(path), at), injective, "{path} {at}");
+    }
     assert_eq!(types.upper(find("Mid.B.tree"), 0), Some((true, false)));
     assert_eq!(types.upper(find("Mid.B.cell"), 0), Some((true, true)));
 }
@@ -1224,9 +1277,11 @@ enum Of {
 }
 
 /// What today's checker publishes for `type c0 = ..`, `type c1 = ..`, one of
-/// each body. It takes minutes to compile a chain of 2,000;
+/// each body; with `arity` 1 for `type c0<'a> = ..`, where a body that is a type
+/// before it has `'a` as its argument. It takes minutes to compile a chain of 2,000;
 /// [`a_built_segment_is_a_compiled_one`] compares short ones.
-fn segment_of_types(unit: &str, bodies: &[Of]) -> Arc<Segment> {
+fn segment_of_types(unit: &str, arity: u16, bodies: &[Of]) -> Arc<Segment> {
+    assert!(arity < 2);
     let mut texts = vec!["int".to_string(), unit.to_string()];
     let ident = |name: u32, stamp: i32, scope: u32| IdentRow {
         name,
@@ -1249,6 +1304,14 @@ fn segment_of_types(unit: &str, bodies: &[Of]) -> Arc<Segment> {
     let mut last_name = NONE;
     let mut segment = Segment::default();
     let (mut nodes, mut decls, mut items, mut ordered) = (vec![], vec![], vec![], vec![]);
+    let (mut lists, mut roots, mut templates, mut pools) = (vec![], vec![], vec![], vec![]);
+    let relative = |node: u32| Ty(1 << 30 | node);
+    let node = |head: u32, a: u32, b: u32| Node {
+        head,
+        level: GENERIC,
+        a,
+        b,
+    };
     for (at, body) in bodies.iter().enumerate() {
         let index = at as u32;
         let name = texts.len() as u32;
@@ -1265,11 +1328,38 @@ fn segment_of_types(unit: &str, bodies: &[Of]) -> Arc<Segment> {
                 push_path(dot(unit, string + 1))
             }
         };
-        nodes.push(Node {
-            head: CONSTR,
-            level: GENERIC,
-            a: path,
-            b: 0,
+        let (first_node, first_list) = (nodes.len() as u32, lists.len() as u32);
+        let first_root = roots.len() as u32;
+        if arity == 0 {
+            nodes.push(node(CONSTR, path, 0));
+            lists.push(Ty(NONE));
+            roots.push(relative(0));
+        } else {
+            // Two roots are a tuple, node 0 (bridge/from_old.rs, "Schemes"). A
+            // variable has its name, here none, in the level field.
+            let argument = matches!(body, Of::Previous);
+            nodes.push(node(TUPLE | 2 << 8, 0, 0));
+            nodes.push(Node {
+                level: NONE,
+                ..node(VAR, NONE, 0)
+            });
+            nodes.push(node(CONSTR | u32::from(argument) << 8, path, 2));
+            lists.extend([relative(1), relative(2), Ty(NONE)]);
+            lists.extend(argument.then_some(relative(1)));
+            roots.extend([relative(1), relative(2)]);
+        }
+        templates.push(Template {
+            nodes: first_node,
+            node_len: nodes.len() as u32 - first_node,
+            pools: index,
+            list_len: lists.len() as u32 - first_list,
+        });
+        pools.push(TemplatePools {
+            lists: first_list,
+            params: 0,
+            param_len: 0,
+            externals: 0,
+            external_len: 0,
         });
         identifiers.push(ident(name, 1001 + at as i32, index));
         ordered.push(SignatureItemRow {
@@ -1281,14 +1371,14 @@ fn segment_of_types(unit: &str, bodies: &[Of]) -> Arc<Segment> {
         decls.push(TypeDecl {
             kind: DeclarationKind::Abstract,
             flags: 18,
-            arity: 0,
-            params: index,
-            manifest: index,
+            arity,
+            params: first_root,
+            manifest: first_root + u32::from(arity),
             members: 0,
             member_len: 0,
             path: push_path(PathRow::Ident(identifiers.len() as u32 - 1)),
             loc: 0,
-            variance: 0,
+            variance: index * u32::from(arity),
         });
         items.push(ExportItem {
             name,
@@ -1297,25 +1387,10 @@ fn segment_of_types(unit: &str, bodies: &[Of]) -> Arc<Segment> {
         });
     }
     let count = bodies.len() as u32;
-    segment.templates = (0..count)
-        .map(|at| Template {
-            nodes: at,
-            node_len: 1,
-            pools: at,
-            list_len: 1,
-        })
-        .collect();
-    segment.template_pools = (0..count)
-        .map(|at| TemplatePools {
-            lists: at,
-            params: 0,
-            param_len: 0,
-            externals: 0,
-            external_len: 0,
-        })
-        .collect();
+    segment.templates = templates.into();
+    segment.template_pools = pools.into();
     segment.template_nodes = nodes.into();
-    segment.template_lists = vec![Ty(NONE); bodies.len()].into();
+    segment.template_lists = lists.into();
     segment.type_declarations = decls.into();
     segment.items = items.into();
     let all = Range {
@@ -1344,12 +1419,16 @@ fn segment_of_types(unit: &str, bodies: &[Of]) -> Arc<Segment> {
     pools.paths = paths.into();
     pools.ordered_items = ordered.into();
     pools.signatures = Box::new([all]);
-    pools.roots = (0..count)
-        .map(|template| SchemeRoot {
-            template,
-            ty: Ty(1 << 30),
+    pools.roots = roots
+        .iter()
+        .enumerate()
+        .map(|(at, &ty)| SchemeRoot {
+            template: at as u32 / (u32::from(arity) + 1),
+            ty,
         })
         .collect();
+    // No body uses its parameter: every chain ends in a type without one.
+    pools.variance = vec![0; bodies.len() * usize::from(arity)].into();
     let details = TypeDetailsRow {
         parameter_roots: empty,
         variance: empty,
@@ -1374,17 +1453,32 @@ fn wide_library(n: usize, aliases: &[(String, Arc<Segment>)]) -> Vec<(String, Ar
     let wide: Vec<Of> = (0..n).map(|_| Of::Int).collect();
     let last = format!("c{}", n / 2 - 1);
     let mut library = vec![
-        ("Wide".to_string(), segment_of_types("Wide", &wide)),
+        ("Wide".to_string(), segment_of_types("Wide", 0, &wide)),
         (
             "ChainA".to_string(),
-            segment_of_types("ChainA", &chain(Of::Int)),
+            segment_of_types("ChainA", 0, &chain(Of::Int)),
         ),
         (
             "ChainB".to_string(),
-            segment_of_types("ChainB", &chain(Of::Other("ChainA", last))),
+            segment_of_types("ChainB", 0, &chain(Of::Other("ChainA", last))),
         ),
     ];
     library.extend_from_slice(aliases);
+    library
+}
+
+/// `Args.c0<'a> = int` and n - 1 types after it, each the one before it at
+/// `'a`; and `Way.A`, an alias of `Args`.
+fn argument_chain(n: usize) -> Vec<(String, Arc<Segment>)> {
+    let bodies: Vec<Of> = std::iter::once(Of::Int)
+        .chain((1..n).map(|_| Of::Previous))
+        .collect();
+    let mut library = Library::new(&[
+        ("Args", "type c0<'a> = int\n"),
+        ("Way", "module A = Args\n"),
+    ])
+    .segments;
+    library[0].1 = segment_of_types("Args", 1, &bodies);
     library
 }
 
@@ -1435,6 +1529,59 @@ fn a_built_segment_is_a_compiled_one() {
             )
         });
         assert_eq!(first, second, "{text}");
+    }
+    let rest = (1..6).map(|at| format!("type c{at}<'a> = c{}<'a>\n", at - 1));
+    let args = format!("type c0<'a> = int\n{}", rest.collect::<String>());
+    let compiled = Library::new(&[("Args", &args), ("Way", "module A = Args\n")]).segments;
+    let built = argument_chain(6);
+    for text in [
+        "type a = (Args.c5<string>, Way.A.c3<int>)",
+        "type a = (Way.A.c5<string> as 'x, int as 'x)",
+    ] {
+        let [first, second] = [&compiled, &built].map(|library| {
+            let mut worker = NewSide::new();
+            worker.units.list = library.clone();
+            let rows = rows_of(&mut worker, text);
+            (rows, steps_after(library, "type a = Way.A.c0<int>", text))
+        });
+        assert_eq!(first, second, "{text}");
+    }
+    let [first, second] =
+        [&compiled, &built].map(|library| library[0].1.signature.variance.clone());
+    assert_eq!(first, second);
+}
+
+/// A chain whose every step passes its argument on. To name its last type
+/// translates all of it, a step a type (`ForeignTypes::translate`), and the
+/// checks of the next recursive group walk what it added
+/// (`Decls::check_recursion`), which expands nothing.
+///
+/// PINS A QUADRATIC, in the expansion: each of n different abbreviations walks
+/// the memo list of those above it, twice (`Checker::inherit`,
+/// `Checker::inherited_expansion`; CHECKER_REWRITE 8.6), as OCaml's `find_repr`
+/// and `find_expans` do (compiler/ml/ctype.ml:720, btype.ml:612).
+#[test]
+fn a_chain_that_passes_an_argument() {
+    let libraries = [1_000, 10_000].map(|n| (n, argument_chain(n)));
+    let steps = |n: usize, text: &str| {
+        let library = &libraries.iter().find(|(size, _)| *size == n).unwrap().1;
+        steps_after(library, "type a = Way.A.c0<int>", text)
+    };
+    for module in ["Args", "Way.A"] {
+        let named = |n: usize| format!("type a = {module}.c{}<string>\n", n - 1);
+        assert_linear(&format!("the name of a chain to {module}"), 200, |n| {
+            steps(n, &named(n))
+        });
+        assert_linear(&format!("the facts of a chain to {module}"), 300, |n| {
+            let next = "type rec b<'a> = array<c<'a>> and c<'a> = array<'a>\n";
+            steps(n, &format!("{}{next}", named(n)))
+        });
+        let expanded = steps(
+            1_000,
+            &format!("type a = ({module}.c999<string> as 'x, int as 'x)\n"),
+        );
+        println!("a chain of 1,000 to {module} expanded: {expanded}");
+        assert!((1_000_000..1_100_000).contains(&expanded), "{expanded}");
     }
 }
 
@@ -1660,5 +1807,40 @@ fn constrained_types_of_another_unit() {
         let old = old_side(&library, text);
         let agrees = agree(Stage::Properties, Refusals::OfAnySlice, &old, &new) == Agreement::Same;
         assert!(agrees || shares(Stage::Properties, &old, &new), "{text}: {old:?} {new:?}");
+    }
+}
+
+#[test]
+fn the_rows_of_a_path_have_their_sizes() {
+    assert_eq!(size_of::<super::names::ModuleStep>(), 12);
+    assert_eq!(size_of::<super::names::PublishedType>(), 20);
+}
+
+/// Every parameter of a type of another unit is read once: its translation,
+/// its facts and its arguments. Past the 32 with a bit of their own too.
+#[test]
+fn a_type_of_n_parameters_is_linear() {
+    let libraries = [1_000, 10_000].map(|n| {
+        let params: Vec<String> = (0..n).map(|at| format!("'p{at}")).collect();
+        let params = params.join(", ");
+        let library = Library::new(&[
+            (
+                "Params",
+                &format!("type c<{params}> = ({params})\ntype b<{params}>\n"),
+            ),
+            ("Way", "module P = Params\n"),
+        ]);
+        (n, library.segments)
+    });
+    for path in ["Params.c", "Way.P.c", "Params.b", "Way.P.b"] {
+        assert_linear(&format!("n parameters of {path}"), 100, |n| {
+            let library = &libraries.iter().find(|(size, _)| *size == n).unwrap().1;
+            let ints = vec!["int"; n].join(", ");
+            steps_after(
+                library,
+                "type a = int",
+                &format!("type a = {path}<{ints}>\n"),
+            )
+        });
     }
 }

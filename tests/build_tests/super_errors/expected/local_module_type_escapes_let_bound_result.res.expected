@@ -1,0 +1,13 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/local_module_type_escapes_let_bound_result.res[0m:[2m2:2-15[0m
+
+  1 [2m│[0m let f = () => {module L = {module type S = {let v: int}}
+  [1;31m2[0m [2m│[0m ([1;31mx: module(L.S)[0m) => {module M = unpack(x)
+  3 [2m│[0m M.v}}
+  4 [2m│[0m let g = f()
+
+  This pattern matches values of type [1;31mmodule(L.S)[0m
+  but a pattern was expected which matches values of type [1;33m'a[0m
+  This instance of module(L.S) is ambiguous:
+  it would escape the scope of its equation

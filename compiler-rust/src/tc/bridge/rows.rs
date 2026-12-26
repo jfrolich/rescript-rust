@@ -89,7 +89,7 @@ impl Tree for (Structure, Env) {
                         let item = StructureItem {
                             str_desc: StructureItemDesc::Tstr_primitive(external),
                             str_loc: item.loc,
-                            str_env: EnvRef(0),
+                            str_env: EnvRef::NONE,
                         };
                         let include =
                             include_external_as_value(check, &env, item, vec![inner], value);
@@ -105,13 +105,13 @@ impl Tree for (Structure, Env) {
                     ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
                 },
                 str_loc: item.loc,
-                str_env: EnvRef(0),
+                str_env: EnvRef::NONE,
             });
         }
         let structure = Structure {
             str_items: check.typed.push_structure_items(typed),
             str_type: signature,
-            str_final_env: EnvRef(0),
+            str_final_env: EnvRef::NONE,
         };
         (structure, env)
     }
@@ -142,7 +142,7 @@ impl Tree for TypedSignature {
                         unreachable!("an interface has no expression and no `include`")
                     }
                 },
-                sig_env: EnvRef(0),
+                sig_env: EnvRef::NONE,
                 sig_loc: item.loc,
             });
         }
@@ -204,6 +204,10 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
     if end.is_some() {
         return end;
     }
+    // What the syntax and the patterns do not tell: see `Missing::Exception`.
+    if rows.unbridged {
+        return Some(Missing::Exception);
+    }
     match checked.report(unit) {
         Ok(warnings) if warnings.is_empty() => None,
         _ => Some(Missing::Warning),
@@ -211,7 +215,8 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
 }
 
 /// The tree of the unit held, for which [`missing`] said `None`, and `segment` its
-/// publication. `env` is the environment the unit starts with. `check` is a context whose
+/// publication. `env` is the environment of the predefined types: nothing is looked up by
+/// name, so nothing is opened (decision 179). `check` is a context whose
 /// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
 /// as well (decision 165).
 ///
@@ -240,8 +245,7 @@ pub(crate) fn tree<T: Tree>(
     let mut items = Vec::with_capacity(unit.items.len());
     let split = Types::split(checked.worker(), ctx);
     let held = split.1;
-    let (typed, loaded) = (&mut check.typed, &mut check.persistent_env);
-    let mut builder = Builder::new(split, ctx, typed, unit.arena, &env, loaded);
+    let mut builder = Builder::new(split, ctx, &mut check.typed, unit.arena, &env);
     let (mut ends, mut arities) = (held.w.item_ends.iter(), held.w.arities.iter());
     // The values of the items before, in `WalkState::exports`.
     let mut bound = 0;
@@ -425,12 +429,11 @@ fn text(arena: &ParseArena, name: ast::StringLoc) -> Located<String> {
     }
 }
 
-/// A value of an interface that a later one of its name hides.
+/// A value of which nobody reads more than its type.
 fn regular(ty: TypeExprRef) -> ValueDescription {
     ValueDescription {
         val_type: ty,
         val_kind: crate::types::decl::ValueKind::ValReg,
-        // Nobody reads the three of a hidden value.
         val_loc: crate::types::DeclLoc::none(),
         val_attributes: Default::default(),
         val_path: None,
@@ -447,7 +450,7 @@ fn core_type(arena: &mut TypedArena, ty: TypeExprRef) -> TCoreTypeIdx {
     arena.push_core_type(TypedCoreType {
         ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
         ctyp_type: ty,
-        ctyp_env: EnvRef(0),
+        ctyp_env: EnvRef::NONE,
         ctyp_loc: LocIdx(0),
         ctyp_attributes: ast::Attributes::EMPTY,
     })

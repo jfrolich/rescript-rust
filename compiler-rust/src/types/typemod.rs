@@ -30,11 +30,11 @@ use crate::types::typecore::{
     type_expression,
 };
 use crate::types::typedtree::{
-    EnvRef, Expression, IncludeDeclaration, IncludeDescription, ModuleBinding, ModuleCoercion,
-    ModuleExpr, ModuleExprDesc, ModuleType, ModuleTypeDeclaration, OpenDeclaration, Structure,
-    StructureItem, StructureItemDesc, TModTypeIdx, TypeExtension, TypedArena,
-    TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc,
-    TypedLabelDeclaration, TypedTypeDeclaration, TypedTypeKind,
+    EnvRef, IncludeDeclaration, IncludeDescription, ModuleBinding, ModuleCoercion, ModuleExpr,
+    ModuleExprDesc, ModuleType, ModuleTypeDeclaration, OpenDeclaration, Structure, StructureItem,
+    StructureItemDesc, TModTypeIdx, TypeExtension, TypedArena, TypedConstructorArguments,
+    TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc, TypedLabelDeclaration,
+    TypedTypeDeclaration, TypedTypeKind,
 };
 use crate::types::{Path, TypeDesc};
 
@@ -225,7 +225,7 @@ fn translate_type_declaration_params<'a>(
                 let typed_param = |desc, type_ref| TypedCoreType {
                     ctyp_desc: desc,
                     ctyp_type: type_ref,
-                    ctyp_env: EnvRef(0),
+                    ctyp_env: EnvRef::NONE,
                     ctyp_loc: core_type.ptyp_loc,
                     ctyp_attributes: core_type.ptyp_attributes.clone(),
                 };
@@ -1232,7 +1232,7 @@ pub(crate) fn include_external_as_value<'a>(
         mod_desc: ModuleExprDesc::Tmod_structure(Structure {
             str_items: tctx.typed.push_structure_items(vec![item]),
             str_type: signature,
-            str_final_env: EnvRef(0),
+            str_final_env: EnvRef::NONE,
         }),
         mod_loc: loc,
         mod_type: structure_mty.clone(),
@@ -1261,7 +1261,7 @@ pub(crate) fn include_external_as_value<'a>(
     Ok(StructureItem {
         str_desc: include,
         str_loc: loc,
-        str_env: EnvRef(0),
+        str_env: EnvRef::NONE,
     })
 }
 
@@ -1390,15 +1390,6 @@ pub(crate) enum PathNames {
     ModuleType,
 }
 
-/// Which path-bearing type nodes `rewrite_type_paths_in_place` rewrites,
-/// besides `Tconstr` and `Tpackage` paths (always rewritten).
-#[derive(Clone, Copy)]
-pub(crate) struct TypePathRewriteSites {
-    /// Rewrite a `Tvariant` row's `row_name` path and visit its arguments
-    /// (before `row_more`), as `Subst.typexp` does (compiler/ml/subst.ml:226-231).
-    pub(crate) row_name: bool,
-}
-
 /// Rewrite type paths in place over the graph rooted at `ty_ref`.
 ///
 /// `rewrite` returns `Some(new_path)` to replace a path, and is told what the
@@ -1407,7 +1398,6 @@ pub(crate) struct TypePathRewriteSites {
 pub(crate) fn rewrite_type_paths_in_place(
     ctx: &crate::types::context::TypeContext,
     ty_ref: TypeExprRef,
-    sites: TypePathRewriteSites,
     visited: &mut HashSet<TypeExprRef>,
     rewrite: &mut impl FnMut(&Path, PathNames) -> Option<Path>,
 ) {
@@ -1434,59 +1424,58 @@ pub(crate) fn rewrite_type_paths_in_place(
                 );
             }
             for arg in ctx.type_list(args).iter() {
-                rewrite_type_paths_in_place(ctx, arg, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, arg, visited, rewrite);
             }
         }
         TypeDesc::Tarrow { args, ret } => {
             for arg in ctx.type_args(args).iter() {
-                rewrite_type_paths_in_place(ctx, arg.typ, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, arg.typ, visited, rewrite);
             }
-            rewrite_type_paths_in_place(ctx, *ret, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *ret, visited, rewrite);
         }
         TypeDesc::Ttuple(types) => {
             for ty in ctx.type_list(types).iter() {
-                rewrite_type_paths_in_place(ctx, ty, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, ty, visited, rewrite);
             }
         }
         TypeDesc::Tlink(ty) | TypeDesc::Tsubst(ty) => {
-            rewrite_type_paths_in_place(ctx, *ty, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
         }
         TypeDesc::Tpoly { body, vars } => {
-            rewrite_type_paths_in_place(ctx, *body, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *body, visited, rewrite);
             for var in ctx.type_list(vars).iter() {
-                rewrite_type_paths_in_place(ctx, var, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, var, visited, rewrite);
             }
         }
         TypeDesc::Tobject { fields, .. } => {
-            rewrite_type_paths_in_place(ctx, *fields, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *fields, visited, rewrite);
         }
         TypeDesc::Tfield { typ, rest, .. } => {
-            rewrite_type_paths_in_place(ctx, *typ, sites, visited, rewrite);
-            rewrite_type_paths_in_place(ctx, *rest, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *typ, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *rest, visited, rewrite);
         }
         TypeDesc::Tvariant(row) => {
             let row = &ctx.row_desc(row);
-            if sites.row_name
-                && let Some((name_path, name_args)) = &row.row_name
-            {
+            // subst.ml:226-231: the name of the row, then its arguments.
+            if let Some((name_path, name_args)) = &row.row_name {
                 if let Some(rewritten) = rewrite(name_path, PathNames::Type) {
                     let mut new_row = row.clone();
                     new_row.row_name = Some((rewritten, name_args.clone()));
                     ctx.set_desc(ty_ref, TypeDesc::Tvariant(ctx.new_row_desc(new_row)));
                 }
                 for arg in name_args {
-                    rewrite_type_paths_in_place(ctx, *arg, sites, visited, rewrite);
+                    rewrite_type_paths_in_place(ctx, *arg, visited, rewrite);
                 }
             }
-            rewrite_type_paths_in_place(ctx, row.row_more, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, row.row_more, visited, rewrite);
             for (_, field) in &row.row_fields {
                 match field {
                     RowField::Rpresent(Some(ty)) => {
-                        rewrite_type_paths_in_place(ctx, *ty, sites, visited, rewrite);
+                        rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
                     }
                     RowField::Reither { types, .. } => {
                         for ty in types {
-                            rewrite_type_paths_in_place(ctx, *ty, sites, visited, rewrite);
+                            rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
                         }
                     }
                     _ => {}
@@ -1505,7 +1494,7 @@ pub(crate) fn rewrite_type_paths_in_place(
                 );
             }
             for arg in ctx.type_list(args).iter() {
-                rewrite_type_paths_in_place(ctx, arg, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, arg, visited, rewrite);
             }
         }
         TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => {}
@@ -2329,6 +2318,13 @@ pub enum TypeModError {
         lid: Longident,
         /// Visible module type names for spellchecking.
         alternatives: Vec<String>,
+    },
+    /// The module type of a package type is not found.
+    UnboundPackageType {
+        /// Source location to report.
+        loc: LocIdx,
+        /// The module type.
+        path: Path,
     },
     /// Signature mismatch.
     SignatureMismatch {
@@ -3289,11 +3285,11 @@ fn parser_attrs_have_unboxed(arena: &ParseArena, attrs: &Attributes) -> bool {
 
 /// typedecl.ml `transl_declaration`: `Ast_untagged_variants.
 /// check_runtime_annotation ~loc:ptype_loc ~is_abstract_or_abbreviation:
-/// (ptype_kind = Ptype_abstract) ptype_attributes`.
-fn check_declaration_runtime_annotation(
+/// (ptype_kind = Ptype_abstract) ptype_attributes`, and what it found.
+pub(crate) fn check_declaration_runtime_annotation(
     arena: &ParseArena,
     decl: &crate::parser::ast::TypeDeclaration,
-) -> TypeModResult<()> {
+) -> TypeModResult<Option<crate::types::variant_layout::RuntimeAnnotation>> {
     let attrs = decl.ptype_attributes.iter().map(|(name, payload)| {
         crate::types::variant_layout::AnnotationAttribute {
             name: arena.get_string(name.txt),
@@ -3315,14 +3311,16 @@ fn check_declaration_runtime_annotation(
     )
 }
 
-fn check_unboxed_type_attributes(
+/// typedecl.ml:432-450 (`Bad_unboxed_attribute`): whether the declaration has
+/// `@unboxed`, which it can have. One comparison an attribute.
+pub(crate) fn check_unboxed_type_attributes(
     arena: &ParseArena,
     decl: &crate::parser::ast::TypeDeclaration,
-) -> TypeModResult<()> {
+) -> TypeModResult<bool> {
     let has_unboxed = parser_attrs_have_unboxed(arena, &decl.ptype_attributes);
 
     if !has_unboxed {
-        return Ok(());
+        return Ok(false);
     }
 
     // typedecl.ml: an untagged variant's constructors are checked when its
@@ -3340,7 +3338,7 @@ fn check_unboxed_type_attributes(
                     crate::parser::ast::MutableFlag::Immutable
                 ) =>
             {
-                Ok(())
+                Ok(true)
             }
             [label] if matches!(label.pld_mutable, crate::parser::ast::MutableFlag::Mutable) => {
                 Err(TypeModError::BadUnboxedAttribute {
@@ -3357,7 +3355,7 @@ fn check_unboxed_type_attributes(
             loc: decl.ptype_loc,
             message: "extensible variant types cannot be unboxed".to_string(),
         }),
-        crate::parser::ast::TypeKind::Ptype_variant(_) => Ok(()),
+        crate::parser::ast::TypeKind::Ptype_variant(_) => Ok(true),
     }
 }
 
@@ -3589,7 +3587,7 @@ fn build_spread_constructor(
                     .map(|&texpr| TypedCoreType {
                         ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                         ctyp_type: texpr,
-                        ctyp_env: EnvRef(0),
+                        ctyp_env: EnvRef::NONE,
                         ctyp_loc: source_cd_loc,
                         ctyp_attributes: decl_attrs_to_parser_attrs(
                             arena,
@@ -3651,7 +3649,7 @@ fn build_spread_constructor(
                             ld_type: ta.push_core_type(TypedCoreType {
                                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                                 ctyp_type: l.ld_type,
-                                ctyp_env: EnvRef(0),
+                                ctyp_env: EnvRef::NONE,
                                 ctyp_loc: label_loc,
                                 ctyp_attributes: Attributes::new(),
                             }),
@@ -3692,7 +3690,7 @@ fn build_spread_constructor(
     let spread_cd_res = source_cstr.cd_res.map(|ty| TypedCoreType {
         ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
         ctyp_type: ty,
-        ctyp_env: EnvRef(0),
+        ctyp_env: EnvRef::NONE,
         ctyp_loc: source_cd_loc,
         ctyp_attributes: Attributes::new(),
     });
@@ -3750,7 +3748,7 @@ fn check_duplicate_constructor_declarations(
 
 /// typedecl.ml `transl_declaration`: `@unboxed` applies to the whole
 /// variant, so a constructor cannot have its own.
-fn check_unboxed_on_constructors(
+pub(crate) fn check_unboxed_on_constructors(
     arena: &ParseArena,
     constructors: &[crate::parser::ast::ConstructorDeclaration],
 ) -> TypeModResult<()> {
@@ -4303,7 +4301,10 @@ impl AstUntaggedVariantError {
     }
 }
 
-fn ast_untagged_variant_error(loc: Location, error: AstUntaggedVariantError) -> TypeModError {
+pub(crate) fn ast_untagged_variant_error(
+    loc: Location,
+    error: AstUntaggedVariantError,
+) -> TypeModError {
     TypeModError::AstUntaggedVariantError { loc, error }
 }
 
@@ -4363,35 +4364,23 @@ pub(crate) fn process_constructor_tag(
 }
 
 /// `Ast_untagged_variants.process_tag_name`: the name a `@tag` annotation
-/// gives the tag field.
-pub(crate) fn process_variant_tag_name(
-    ctx: &crate::types::context::TypeContext,
-    attrs: &[crate::types::decl::Attribute],
+/// gives the tag field. `tags`: of each `@tag`, its place and the string of its
+/// payload. O(1) a tag.
+fn process_tag_name(
+    tags: impl Iterator<Item = (Location, Result<Option<String>, Location>)>,
 ) -> TypeModResult<Option<String>> {
     let mut tag_name = None;
-    for attr in attrs {
-        if attr.attr_name.txt != "tag" {
-            continue;
-        }
+    for (loc, payload) in tags {
         if tag_name.is_some() {
             return Err(ast_untagged_variant_error(
-                ctx.resolve_loc(attr.attr_name.loc),
+                loc,
                 AstUntaggedVariantError::DuplicatedBsAs,
             ));
         }
-        // `Ast_payload.semantic_string_of_payload`.
-        match attr.attr_payload.semantic_string() {
-            Ok(Some(value)) => tag_name = Some(value.to_string()),
-            Ok(None) => {}
-            Err(loc) => {
-                return Err(TypeModError::InvalidStringEscape {
-                    loc: ctx.resolve_loc(loc),
-                });
-            }
-        }
+        tag_name = payload.map_err(|loc| TypeModError::InvalidStringEscape { loc })?;
         if tag_name.is_none() {
             return Err(ast_untagged_variant_error(
-                ctx.resolve_loc(attr.attr_name.loc),
+                loc,
                 AstUntaggedVariantError::InvalidVariantTagAnnotation,
             ));
         }
@@ -4399,17 +4388,58 @@ pub(crate) fn process_variant_tag_name(
     Ok(tag_name)
 }
 
+/// [`process_tag_name`] of the attributes of a declaration or a constructor.
+/// One comparison an attribute.
+pub(crate) fn process_variant_tag_name(
+    ctx: &crate::types::context::TypeContext,
+    attrs: &[crate::types::decl::Attribute],
+) -> TypeModResult<Option<String>> {
+    let tags = attrs.iter().filter(|attr| attr.attr_name.txt == "tag");
+    process_tag_name(tags.map(|attr| {
+        // `Ast_payload.semantic_string_of_payload`.
+        let payload = attr.attr_payload.semantic_string();
+        (
+            ctx.resolve_loc(attr.attr_name.loc),
+            payload
+                .map(|name| name.map(|name| name.to_string()))
+                .map_err(|loc| ctx.resolve_loc(loc)),
+        )
+    }))
+}
+
+/// [`process_variant_tag_name`] of attributes as they are parsed.
+pub(crate) fn parsed_tag_name<'a>(
+    arena: &ParseArena,
+    attributes: impl Iterator<Item = &'a crate::parser::ast::Attribute>,
+) -> TypeModResult<Option<String>> {
+    let tags = attributes.filter(|(name, _)| arena.get_string(name.txt) == "tag");
+    process_tag_name(tags.map(|(name, payload)| {
+        let payload = crate::ast_payload::semantic_string_of_payload(arena, payload);
+        (
+            arena.to_location(name.loc),
+            payload.map_err(|error| arena.to_location(error.loc)),
+        )
+    }))
+}
+
+/// ast_untagged_variants.ml `check_tag_field_conflicts`. The `@tag` of each
+/// constructor.
 fn check_variant_tag_field_conflicts(
     ctx: &crate::types::context::TypeContext,
     constructors: &[crate::types::decl::ConstructorDeclaration],
-) -> TypeModResult<()> {
+) -> TypeModResult<Vec<Option<String>>> {
+    let mut tag_names = Vec::with_capacity(constructors.len());
     for constructor in constructors {
-        let constructor_name = constructor.cd_id.name().to_string();
-        let effective_tag_name = process_variant_tag_name(ctx, &constructor.cd_attributes)?
-            .unwrap_or_else(|| constructor_name.clone());
+        let tag_name = process_variant_tag_name(ctx, &constructor.cd_attributes)?;
+        tag_names.push(tag_name);
         let crate::types::decl::ConstructorArguments::CstrRecord(fields) = &constructor.cd_args
         else {
             continue;
+        };
+        let constructor_name = constructor.cd_id.name().to_string();
+        let effective_tag_name = match tag_names.last() {
+            Some(Some(tag_name)) => tag_name.clone(),
+            Some(None) | None => constructor_name.clone(),
         };
         for field in fields {
             let field_name = field.ld_id.name().to_string();
@@ -4427,7 +4457,7 @@ fn check_variant_tag_field_conflicts(
             }
         }
     }
-    Ok(())
+    Ok(tag_names)
 }
 
 /// typedecl.ml `transl_type_decl`: compute the canonical runtime layout of a
@@ -4442,7 +4472,7 @@ fn check_variant_declaration_well_formed(
     let crate::types::decl::TypeKind::TypeVariant(constructors, _) = &decl.type_kind else {
         return Ok(());
     };
-    check_variant_tag_field_conflicts(ctx, constructors)?;
+    let tag_names = check_variant_tag_field_conflicts(ctx, constructors)?;
     let configuration = crate::types::VariantConfiguration {
         unboxed: has_decl_attr(&decl.type_attributes, "unboxed"),
         tag_name: process_variant_tag_name(ctx, &decl.type_attributes)?,
@@ -4452,7 +4482,7 @@ fn check_variant_declaration_well_formed(
         env,
         configuration,
         constructors,
-        |cstr| process_variant_tag_name(ctx, &cstr.cd_attributes),
+        tag_names,
     )?;
     if let Some(layout_ref) = decl.variant_layout_ref() {
         ctx.complete_variant_layout(layout_ref, layout);
@@ -5409,7 +5439,12 @@ fn check_constraints_rec(
             if let Some(decl) = decl {
                 crate::types::ctype::enforce_constraints(ctx, env, expected, &decl);
             }
-            if !crate::types::ctype::matches(ctx, env, ty, expected) {
+            let matches = crate::types::ctype::matches(ctx, env, ty, expected);
+            // The error of a package type is not that of the constraint.
+            if let Some(error) = ctx.package_type_error() {
+                return Err(error.at(LocIdx::none()));
+            }
+            if !matches {
                 return Err(TypeModError::ConstraintFailed {
                     loc,
                     actual: ty,
@@ -6707,7 +6742,36 @@ fn resolve_path_to_sig_impl(
     result
 }
 
-type PackageConstraint = (Vec<String>, TypeExprRef);
+/// A constraint of a package type: the names of the type's path below the
+/// package, and the type.
+type PackageConstraint<'a> = (&'a [String], TypeExprRef);
+
+/// What `modtype_of_package` (compiler/ml/typemod.ml:1211) raises. The callers
+/// that have a location report it there; a comparison of two package types has
+/// none ([`package_subtype`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackageTypeError {
+    /// `Signature_expected`: a constraint is on an abstract module type, or
+    /// reaches into a module that is no structure as seen from here.
+    NotASignature,
+    /// `Cannot_scrape_alias`.
+    MissingAlias(Path),
+    /// `Unbound_modtype`.
+    Unbound(Path),
+}
+
+impl PackageTypeError {
+    /// The error as reported at `loc`.
+    pub(crate) fn at(self, loc: LocIdx) -> TypeModError {
+        match self {
+            Self::NotASignature => {
+                TypeModError::CoreError(TypeCoreError::SignatureExpected { loc })
+            }
+            Self::MissingAlias(path) => TypeModError::CannotScrapeAlias { loc, path },
+            Self::Unbound(path) => TypeModError::UnboundPackageType { loc, path },
+        }
+    }
+}
 
 fn flatten_package_constraint_path(
     lid: &Longident,
@@ -6717,23 +6781,6 @@ fn flatten_package_constraint_path(
     lid.flatten_idx()
         .into_iter()
         .map(|idx| ctx.resolve_longident_component(arena, idx))
-        .collect()
-}
-
-fn nested_package_constraints(
-    module_name: &str,
-    constraints: &[PackageConstraint],
-) -> Vec<PackageConstraint> {
-    constraints
-        .iter()
-        .filter_map(|(path, ty)| {
-            let (head, tail) = path.split_first()?;
-            if head == module_name && !tail.is_empty() {
-                Some((tail.to_vec(), *ty))
-            } else {
-                None
-            }
-        })
         .collect()
 }
 
@@ -6784,178 +6831,82 @@ fn typed_params_are_constrained(
     })
 }
 
-fn apply_package_constraints_to_module_type(
+/// `package_constraints` (compiler/ml/typemod.ml:1180-1209). Every module a
+/// constraint goes through is a signature or an error, in the environment
+/// around the package: a module type named inside the same signature is not
+/// bound there, and OCaml refuses it.
+///
+/// Cost: one copy of the item list of each module a constraint goes through,
+/// and one comparison per item and constraint. One call per name of a
+/// constraint's path.
+fn package_constraints(
     env: &Env,
     mty: &crate::types::decl::ModuleType,
-    constraints: &[PackageConstraint],
-    _package_parent_path: Option<&Path>,
+    constraints: &[PackageConstraint<'_>],
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-) -> Option<crate::types::decl::ModuleType> {
-    use crate::types::decl::SignatureItem;
+) -> Result<crate::types::decl::ModuleType, PackageTypeError> {
+    use crate::types::decl::{ModuleType, SignatureItem};
 
     if constraints.is_empty() {
-        return Some(mty.clone());
+        return Ok(mty.clone());
     }
-
-    fn rewrite_package_constraints_over_sig(
-        sig: &[crate::types::decl::SignatureItem],
-        constraints: &[PackageConstraint],
-    ) -> (
-        crate::types::decl::Signature,
-        Vec<(usize, Vec<PackageConstraint>)>,
-    ) {
-        let mut rewritten_sig = Vec::with_capacity(sig.len());
-        let mut nested_modules = Vec::new();
-
-        for item in sig {
-            match item {
-                SignatureItem::SigValue(id, vd) => {
-                    rewritten_sig.push(SignatureItem::SigValue(*id, vd.clone()))
+    let scraped = scrape_alias_module_type(mty, env, pers_env, ctx);
+    // An alias of a module that is not found scrapes to nothing.
+    let sig = match scraped.as_ref().unwrap_or(mty) {
+        ModuleType::MtySignature(sig) => sig,
+        ModuleType::MtyAlias(_, path) => return Err(PackageTypeError::MissingAlias(**path)),
+        _ => return Err(PackageTypeError::NotASignature),
+    };
+    let mut items = (**sig).clone();
+    debug_assert!(
+        constraints.iter().all(|(names, _)| {
+            items.iter().any(|item| match item {
+                SignatureItem::SigType(id, td, _) => {
+                    td.type_params.is_empty() && matches!(names, [name] if name == id.name())
                 }
-                SignatureItem::SigType(id, td, rec_status) => {
-                    let mut td = (**td).clone();
-                    if td.type_params.is_empty() {
-                        if let Some((_, manifest_ty)) = constraints
-                            .iter()
-                            .find(|(path, _)| path.len() == 1 && path[0] == id.name())
-                        {
-                            td.type_manifest = Some(*manifest_ty);
+                SignatureItem::SigModule(id, ..) => {
+                    matches!(names, [name, _, ..] if name == id.name())
+                }
+                _ => false,
+            })
+        }),
+        "a constraint of a package type names nothing in it"
+    );
+    for item in &mut items {
+        match item {
+            SignatureItem::SigType(id, td, _) if td.type_params.is_empty() => {
+                let constrained = constraints
+                    .iter()
+                    .find(|(names, _)| matches!(names, [name] if name == id.name()));
+                if let Some(&(_, ty)) = constrained {
+                    std::sync::Arc::make_mut(td).type_manifest = Some(ty);
+                }
+            }
+            SignatureItem::SigModule(id, md, _) => {
+                let below: smallvec::SmallVec<[PackageConstraint<'_>; 4]> = constraints
+                    .iter()
+                    .filter_map(|&(names, ty)| match names {
+                        [name, below @ ..] if name == id.name() && !below.is_empty() => {
+                            Some((below, ty))
                         }
-                    }
-                    rewritten_sig.push(SignatureItem::SigType(
-                        *id,
-                        std::sync::Arc::new(td),
-                        *rec_status,
-                    ));
+                        _ => None,
+                    })
+                    .collect();
+                if !below.is_empty() {
+                    md.md_type = package_constraints(env, &md.md_type, &below, pers_env, ctx)?;
                 }
-                SignatureItem::SigModule(id, md, rec_status) => {
-                    let nested = nested_package_constraints(id.name(), constraints);
-                    if !nested.is_empty() {
-                        nested_modules.push((rewritten_sig.len(), nested));
-                    }
-                    rewritten_sig.push(SignatureItem::SigModule(*id, md.clone(), *rec_status));
-                }
-                other => rewritten_sig.push(other.clone()),
             }
+            _ => {}
         }
-
-        (rewritten_sig, nested_modules)
     }
-
-    fn finish_rewritten_package_sig(
-        env: &Env,
-        mut rewritten_sig: crate::types::decl::Signature,
-        nested_modules: Vec<(usize, Vec<PackageConstraint>)>,
-        pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-        ctx: &crate::types::context::TypeContext,
-    ) -> Option<crate::types::decl::ModuleType> {
-        for (idx, nested) in nested_modules {
-            let Some(SignatureItem::SigModule(_, md, _)) = rewritten_sig.get_mut(idx) else {
-                continue;
-            };
-            md.md_type = apply_package_constraints_to_module_type(
-                env,
-                &md.md_type,
-                &nested,
-                None,
-                pers_env,
-                ctx,
-            )?;
-        }
-
-        Some(crate::types::decl::ModuleType::MtySignature(
-            std::sync::Arc::new(rewritten_sig),
-        ))
-    }
-
-    fn resolve_path_package_constraints(
-        env: &Env,
-        path: &Path,
-        constraints: &[PackageConstraint],
-        pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-        ctx: &crate::types::context::TypeContext,
-        visiting: &mut HashSet<Followed>,
-    ) -> Option<crate::types::decl::ModuleType> {
-        if let PathView::Pident(_) = path.view()
-            && let Ok(md) = env.lookup_module(path)
-        {
-            return apply_package_constraints_impl(
-                env,
-                &md.md_type,
-                constraints,
-                pers_env,
-                ctx,
-                visiting,
-            );
-        }
-        let (rewritten_sig, nested_modules) =
-            crate::types::typecore::with_resolved_module_components_for_path(
-                path,
-                env,
-                pers_env,
-                ctx,
-                |components| {
-                    rewrite_package_constraints_over_sig(components.signature(), constraints)
-                },
-            )?;
-        finish_rewritten_package_sig(env, rewritten_sig, nested_modules, pers_env, ctx)
-    }
-
-    fn apply_package_constraints_impl(
-        env: &Env,
-        mty: &crate::types::decl::ModuleType,
-        constraints: &[PackageConstraint],
-        pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-        ctx: &crate::types::context::TypeContext,
-        visiting: &mut HashSet<Followed>,
-    ) -> Option<crate::types::decl::ModuleType> {
-        use crate::types::decl::ModuleType as DeclMty;
-
-        let followed = match mty {
-            DeclMty::MtySignature(sig) => {
-                let (rewritten_sig, nested_modules) =
-                    rewrite_package_constraints_over_sig(sig, constraints);
-                return finish_rewritten_package_sig(
-                    env,
-                    rewritten_sig,
-                    nested_modules,
-                    pers_env,
-                    ctx,
-                );
-            }
-            DeclMty::MtyAlias(_, path) => Followed::Module(**path),
-            DeclMty::MtyIdent(path) => Followed::ModuleType(*path),
-            DeclMty::MtyFunctor { .. } => return None,
-        };
-        if !visiting.insert(followed) {
-            return None;
-        }
-        let result = match &followed {
-            Followed::Module(path) => {
-                resolve_path_package_constraints(env, path, constraints, pers_env, ctx, visiting)
-            }
-            Followed::ModuleType(path) => find_modtype_expansion(path, env, pers_env, ctx)
-                .and_then(|mty| {
-                    apply_package_constraints_impl(env, &mty, constraints, pers_env, ctx, visiting)
-                }),
-        };
-        visiting.remove(&followed);
-        result
-    }
-
-    // Direct port of OCaml Typemod.package_constraints, but preserve the
-    // env_lazy/shared signature view as the source of truth instead of cloning
-    // a detached signature before doing the one-pass rewrite.
-    let mut visiting = HashSet::new();
-    apply_package_constraints_impl(env, mty, constraints, pers_env, ctx, &mut visiting)
+    Ok(ModuleType::MtySignature(std::sync::Arc::new(items)))
 }
 
-/// Port of OCaml `Typemod.modtype_of_package` + `package_constraints`.
-/// Converts `Tpackage(path, lids, args)` into a semantic module type by
-/// resolving the package modtype path and applying `with type ... = ...`
-/// constraints onto the resulting signature.
-pub fn modtype_of_package(
+/// `modtype_of_package` (compiler/ml/typemod.ml:1211-1222): the module type a
+/// package type `Tpackage(path, lids, args)` stands for. Cost: one lookup of
+/// the module type, and [`package_constraints`].
+pub(crate) fn modtype_of_package(
     env: &Env,
     package_path: &Path,
     package_lids: &[Longident],
@@ -6963,17 +6914,19 @@ pub fn modtype_of_package(
     arena: &ParseArena,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-) -> Option<crate::types::decl::ModuleType> {
-    if package_lids.len() != package_args.len() {
-        return None;
-    }
-
-    let constraints: Vec<PackageConstraint> = package_lids
+) -> Result<crate::types::decl::ModuleType, PackageTypeError> {
+    debug_assert_eq!(package_lids.len(), package_args.len());
+    let names: smallvec::SmallVec<[Vec<String>; 4]> = package_lids
         .iter()
-        .zip(package_args.iter())
-        .map(|(lid, ty)| (flatten_package_constraint_path(lid, arena, ctx), *ty))
+        .map(|lid| flatten_package_constraint_path(lid, arena, ctx))
         .collect();
-    modtype_of_package_constraints(env, package_path, &constraints, pers_env, ctx)
+    modtype_of_named_package(
+        env,
+        package_path,
+        names.iter().map(Vec::as_slice).zip(package_args.iter().copied()),
+        pers_env,
+        ctx,
+    )
 }
 
 /// OCaml `Typemod.package_subtype` (compiler/ml/typemod.ml:1224-1236): the
@@ -6982,8 +6935,9 @@ pub fn modtype_of_package(
 /// coercion, and whether the check compared a value, type or extension
 /// constructor pair: OCaml compares each with `Ctype.moregeneral` or
 /// `Ctype.equal`, which empty the universal pairs of the walk that asked
-/// (compiler/ml/ctype.ml:3089, 3358). Cost: building both module types and
-/// one module inclusion check.
+/// (compiler/ml/ctype.ml:3089, 3358). A package that stands for no module type
+/// is an error of the unit, which `TypeContext::package_type_error` keeps.
+/// Cost: building both module types and one module inclusion check.
 pub(crate) fn package_subtype(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -6991,25 +6945,37 @@ pub(crate) fn package_subtype(
     (p2, nl2, tl2): (&Path, &[Longident], crate::types::type_expr::TypeSlice<'_>),
 ) -> (bool, bool) {
     let mut pers_env = ctx.persistent_env_clone();
-    let mut mkmty =
-        |path: &Path, lids: &[Longident], args: crate::types::type_expr::TypeSlice<'_>| {
-            let constraints: Option<Vec<PackageConstraint>> = lids
-                .iter()
-                .zip(args.iter())
-                .filter(|&(_, ty)| crate::types::ctype::is_closed_type(ctx, ty))
-                .map(|(lid, ty)| {
-                    let names = lid
-                        .flatten_idx()
-                        .into_iter()
-                        .map(|idx| ctx.resolve_any_longident_component(idx))
-                        .collect::<Option<Vec<_>>>()?;
-                    Some((names, ty))
-                })
-                .collect();
-            modtype_of_package_constraints(env, path, &constraints?, &mut pers_env, ctx)
-        };
-    let (Some(mty1), Some(mty2)) = (mkmty(p1, nl1, tl1), mkmty(p2, nl2, tl2)) else {
-        return (false, false);
+    let mut mkmty = |path: &Path,
+                     lids: &[Longident],
+                     args: crate::types::type_expr::TypeSlice<'_>| {
+        let constraints: smallvec::SmallVec<[(Vec<String>, TypeExprRef); 4]> = lids
+            .iter()
+            .zip(args.iter())
+            .filter(|&(_, ty)| crate::types::ctype::is_closed_type(ctx, ty))
+            .map(|(lid, ty)| {
+                let names = lid
+                    .flatten_idx()
+                    .into_iter()
+                    .map(|idx| {
+                        ctx.resolve_any_longident_component(idx)
+                            .expect("a label of a package type has its names in the context")
+                    })
+                    .collect();
+                (names, ty)
+            })
+            .collect();
+        let constraints = constraints.iter().map(|(names, ty)| (names.as_slice(), *ty));
+        modtype_of_named_package(env, path, constraints, &mut pers_env, ctx)
+    };
+    let module_types = mkmty(p1, nl1, tl1).and_then(|mty1| Ok((mty1, mkmty(p2, nl2, tl2)?)));
+    let (mty1, mty2) = match module_types {
+        Ok(module_types) => module_types,
+        Err(error) => {
+            // OCaml's exception is none of those a comparison answers with, so
+            // it ends the check of the unit.
+            ctx.raise_package_type_error(error);
+            return (false, false);
+        }
     };
     let items = ctx.inclusion_items();
     let included = matches!(
@@ -7019,53 +6985,27 @@ pub(crate) fn package_subtype(
     (included, ctx.inclusion_items() != items)
 }
 
-/// `modtype_of_package` on constraints already flattened to names.
-fn modtype_of_package_constraints(
+/// [`modtype_of_package`] on constraints whose paths are flattened to names,
+/// with its cost.
+fn modtype_of_named_package<'a>(
     env: &Env,
     package_path: &Path,
-    constraints: &[PackageConstraint],
+    constraints: impl Iterator<Item = PackageConstraint<'a>>,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-) -> Option<crate::types::decl::ModuleType> {
-    use crate::types::decl::ModuleType as DeclMty;
-
-    let base_mty = match package_path.view() {
-        PathView::Pident(_) => env.lookup_modtype(package_path).ok()?.mtd_type.clone()?,
-        PathView::Pdot(parent, modtype_name, _) => {
-            crate::types::typecore::lookup_modtype_in_resolved_path(
-                parent,
-                modtype_name,
-                env,
-                pers_env,
-                ctx,
-            )
-            .and_then(|(_, mtd)| mtd.mtd_type)
-            .or_else(|| env.lookup_modtype(package_path).ok()?.mtd_type.clone())?
+) -> Result<crate::types::decl::ModuleType, PackageTypeError> {
+    let constraints: smallvec::SmallVec<[PackageConstraint<'a>; 4]> = constraints.collect();
+    match find_modtype_expansion(package_path, env, pers_env, ctx) {
+        Some(mty) if !constraints.is_empty() => {
+            package_constraints(env, &mty, &constraints, pers_env, ctx)
         }
-        PathView::Papply(_, _) => return None,
-    };
-    if constraints.is_empty() {
-        // OCaml compiler/ml/typemod.ml:1176-1183 calls Env.find_modtype
-        // before returning `Mty_ident p` for unconstrained packages. Preserve
-        // that force point so package unpacking observes local module-type
-        // signatures before `Env.enter_module`, not later through member lookup.
-        return Some(DeclMty::MtyIdent(*package_path));
-    }
-    let package_parent_path = parent_path_for_module_type(&base_mty);
-    apply_package_constraints_to_module_type(
-        env,
-        &base_mty,
-        constraints,
-        package_parent_path.as_ref(),
-        pers_env,
-        ctx,
-    )
-}
-
-fn parent_path_for_module_type(mty: &crate::types::decl::ModuleType) -> Option<Path> {
-    match mty.ident_or_alias_path().map(|p| p.view()) {
-        Some(PathView::Pdot(parent, _, _)) => Some(*parent),
-        _ => None,
+        None if !modtype_is_bound(package_path, env, pers_env, ctx) => {
+            Err(PackageTypeError::Unbound(*package_path))
+        }
+        _ if constraints.is_empty() => {
+            Ok(crate::types::decl::ModuleType::MtyIdent(*package_path))
+        }
+        _ => Err(PackageTypeError::NotASignature),
     }
 }
 
@@ -7827,10 +7767,9 @@ fn transl_with_constraint<'a>(
         .iter()
         .map(|(_, variance)| parser_variance_requirement(*variance))
         .collect();
-    crate::types::ctype::check_gadt_results(ctx, &typed.typ_type, &required)
-        .and_then(|()| {
-            crate::types::ctype::check_variance_decl(ctx, env, &typed.typ_type, &required)
-        })
+    // A group asks the GADT results of all its declarations first, in the round
+    // that checks nothing else (typedecl.ml:1398); here there is one round.
+    crate::types::ctype::check_variance_decl(ctx, env, &typed.typ_type, &required)
         .map_err(|error| variance_error(sdecl.ptype_loc, error))?;
     let type_variance =
         crate::types::ctype::compute_variance_decl(ctx, env, &typed.typ_type, &required);
@@ -8956,34 +8895,26 @@ pub(crate) fn find_modtype_expansion(
     }
 }
 
-/// Extract semantic module type information from an unpack payload expression.
-fn module_type_from_typed_unpack_expr<'a>(
-    tctx: &mut TypeCheckContext<'a>,
+/// Whether `path` is a module type of `env`, abstract or not: tells the two
+/// answers `None` of [`find_modtype_expansion`] apart, at its cost.
+fn modtype_is_bound(
+    path: &Path,
     env: &Env,
-    arena: &'a ParseArena,
-    typed_expr: &Expression,
-) -> Option<crate::types::decl::ModuleType> {
-    let expanded = crate::types::ctype::expand_head(tctx.type_ctx, env, typed_expr.exp_type);
-    let package_info = {
-        let desc = tctx.type_ctx.get_desc(tctx.type_ctx.repr(expanded));
-        match &*desc {
-            crate::types::type_expr::TypeDesc::Tpackage { path, lids, args } => {
-                Some((*path, *lids, *args))
-            }
-            _ => None,
-        }
-    }?;
-
-    let (package_path, package_lids, package_args) = package_info;
-    modtype_of_package(
-        env,
-        &package_path,
-        &tctx.type_ctx.package_lids(package_lids),
-        &tctx.type_ctx.type_list(package_args).to_smallvec::<4>(),
-        arena,
-        &mut tctx.persistent_env,
-        tctx.type_ctx,
-    )
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    ctx: &crate::types::context::TypeContext,
+) -> bool {
+    match path.view() {
+        PathView::Pident(_) => env.lookup_modtype(path).is_ok(),
+        PathView::Pdot(parent, name, _) => crate::types::typecore::lookup_modtype_in_resolved_path(
+            parent,
+            name.as_str(),
+            env,
+            pers_env,
+            ctx,
+        )
+        .is_some(),
+        PathView::Papply(_, _) => false,
+    }
 }
 
 /// `Env.scrape_alias` (env.ml:865-882, mtype.ml:356-364) returns the module
@@ -10801,44 +10732,54 @@ fn structure_has_dotted_alias_child_modules(ta: &TypedArena, structure: &Structu
 // Module Expression Type Checking
 // ============================================================================
 
-fn module_type_contains_type(env: &Env, mty: &crate::types::decl::ModuleType) -> bool {
-    match mty {
-        crate::types::decl::ModuleType::MtyIdent(path) => env
-            .lookup_modtype(path)
-            .ok()
-            .and_then(|mtd| mtd.mtd_type.as_ref())
-            .is_none_or(|mty| module_type_contains_type(env, mty)),
-        crate::types::decl::ModuleType::MtySignature(sig) => sig
-            .iter()
-            .any(|item| signature_item_contains_type(env, item)),
-        crate::types::decl::ModuleType::MtyFunctor { result, .. } => {
-            module_type_contains_type(env, result)
+/// `Mtype.contains_type` (compiler/ml/mtype.ml:229-265): whether a module of
+/// type `mty` has a type of its own, which an applicative functor would make
+/// anew at each application. An abstract or unknown module type counts.
+///
+/// Cost: one step an item, down to the first such type, and one lookup a
+/// module type name. No recursion in the module depth.
+fn module_type_contains_type(
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    ctx: &crate::types::context::TypeContext,
+    mty: &crate::types::decl::ModuleType,
+) -> bool {
+    use crate::types::decl::{
+        ConstructorArguments, ModuleType as DeclMty, SignatureItem as SigItem, TypeKind,
+    };
+    let mut work = vec![mty.clone()];
+    while let Some(mty) = work.pop() {
+        match mty {
+            DeclMty::MtyIdent(path) => match find_modtype_expansion(&path, env, pers_env, ctx) {
+                Some(expansion) => work.push(expansion),
+                None => return true,
+            },
+            DeclMty::MtySignature(sig) => {
+                for item in sig.iter() {
+                    match item {
+                        SigItem::SigType(_, decl, _)
+                            if decl.type_manifest.is_none()
+                                || (matches!(decl.type_kind, TypeKind::TypeAbstract)
+                                    && decl.type_private == crate::types::PrivateFlag::Private) =>
+                        {
+                            return true;
+                        }
+                        SigItem::SigTypext(_, ext, _)
+                            if matches!(ext.ext_args, ConstructorArguments::CstrRecord(_)) =>
+                        {
+                            return true;
+                        }
+                        SigItem::SigModtype(..) => return true,
+                        SigItem::SigModule(_, module, _) => work.push(module.md_type.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            DeclMty::MtyFunctor { result, .. } => work.push(*result),
+            DeclMty::MtyAlias(..) => {}
         }
-        crate::types::decl::ModuleType::MtyAlias(_, _) => false,
     }
-}
-
-fn signature_item_contains_type(env: &Env, item: &crate::types::decl::SignatureItem) -> bool {
-    match item {
-        crate::types::decl::SignatureItem::SigType(_, decl, _) => {
-            decl.type_manifest.is_none()
-                || (matches!(decl.type_kind, crate::types::decl::TypeKind::TypeAbstract)
-                    && matches!(decl.type_private, crate::types::PrivateFlag::Private))
-        }
-        crate::types::decl::SignatureItem::SigModtype(_, _) => true,
-        crate::types::decl::SignatureItem::SigTypext(_, ext, _) => {
-            matches!(
-                ext.ext_args,
-                crate::types::decl::ConstructorArguments::CstrRecord(_)
-            )
-        }
-        crate::types::decl::SignatureItem::SigModule(_, md, _) => {
-            module_type_contains_type(env, &md.md_type)
-        }
-        crate::types::decl::SignatureItem::SigValue(_, _)
-        | crate::types::decl::SignatureItem::SigClass
-        | crate::types::decl::SignatureItem::SigClassType => false,
-    }
+    false
 }
 
 fn type_var_report_name(name: Option<&str>) -> String {
@@ -11791,13 +11732,15 @@ fn type_module_expr_with_alias_inner<'a>(
 
             // Type check the functor body with the extended environment
             let body = arena.get_mod_expr(*body_idx);
-            let previous_applicative_functor_body_depth = tctx.applicative_functor_body_depth;
-            if typed_param_type.is_some() {
-                tctx.applicative_functor_body_depth += 1;
-            }
+            // typemod.ml:1319-1322: the body of a generative functor may make
+            // types, also inside another functor.
+            let around = std::mem::replace(
+                &mut tctx.in_applicative_functor_body,
+                typed_param_type.is_some(),
+            );
             let typed_body_result =
                 type_module_expr_with_alias(tctx, &functor_env, arena, body, false, sttn);
-            tctx.applicative_functor_body_depth = previous_applicative_functor_body_depth;
+            tctx.in_applicative_functor_body = around;
             let typed_body = typed_body_result?;
             let functor_mty = crate::types::decl::ModuleType::MtyFunctor {
                 param: param_id,
@@ -11872,8 +11815,13 @@ fn type_module_expr_with_alias_inner<'a>(
                     param_type: None,
                     ..
                 }
-            ) && tctx.applicative_functor_body_depth > 0
-                && module_type_contains_type(env, &typed_functor.mod_type)
+            ) && tctx.in_applicative_functor_body
+                && module_type_contains_type(
+                    env,
+                    &mut tctx.persistent_env,
+                    tctx.type_ctx,
+                    &typed_functor.mod_type,
+                )
             {
                 return Err(TypeModError::NotAllowedInFunctorBody { loc });
             }
@@ -12027,19 +11975,16 @@ fn type_module_expr_with_alias_inner<'a>(
                     {
                         return Err(TypeModError::IncompletePackedModule { loc, ty: expanded });
                     }
-                    module_type_from_typed_unpack_expr(tctx, env, arena, &typed_expr)
-                        .unwrap_or_else(|| {
-                            modtype_of_package(
-                                env,
-                                path,
-                                &tctx.type_ctx.package_lids(lids),
-                                &tctx.type_ctx.type_list(args).to_smallvec::<4>(),
-                                arena,
-                                &mut tctx.persistent_env,
-                                tctx.type_ctx,
-                            )
-                            .unwrap_or({ crate::types::decl::ModuleType::MtyIdent(*path) })
-                        })
+                    modtype_of_package(
+                        env,
+                        path,
+                        &tctx.type_ctx.package_lids(lids),
+                        &tctx.type_ctx.type_list(args).to_smallvec::<4>(),
+                        arena,
+                        &mut tctx.persistent_env,
+                        tctx.type_ctx,
+                    )
+                    .map_err(|error| error.at(loc))?
                 }
                 crate::types::type_expr::TypeDesc::Tvar(..)
                 | crate::types::type_expr::TypeDesc::Tunivar(..) => {
@@ -12051,8 +11996,13 @@ fn type_module_expr_with_alias_inner<'a>(
                     return Err(TypeModError::NotAPackedModule { loc, ty: expanded });
                 }
             };
-            if tctx.applicative_functor_body_depth > 0
-                && module_type_contains_type(env, &unpack_mty)
+            if tctx.in_applicative_functor_body
+                && module_type_contains_type(
+                    env,
+                    &mut tctx.persistent_env,
+                    tctx.type_ctx,
+                    &unpack_mty,
+                )
             {
                 return Err(TypeModError::NotAllowedInFunctorBody { loc });
             }
@@ -12225,7 +12175,10 @@ pub fn type_module_expr<'a>(
     type_module_expr_with_alias(tctx, env, arena, mod_expr, false, true)
 }
 
-/// Type check a module expression with explicit alias-preservation mode.
+/// Type check the module of an expression (`Typecore.type_module`) or of
+/// `module type of`, keeping an alias or not. It is no functor's body, also
+/// inside one, so it may make types (`type_module true false None`,
+/// typemod.ml:1719-1720, 1814).
 pub fn type_module_expr_with_alias_mode<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -12233,7 +12186,10 @@ pub fn type_module_expr_with_alias_mode<'a>(
     mod_expr: &ParsedModuleExpr,
     alias: bool,
 ) -> TypeModResult<ModuleExpr> {
-    type_module_expr_with_alias(tctx, env, arena, mod_expr, alias, true)
+    let around = std::mem::take(&mut tctx.in_applicative_functor_body);
+    let typed = type_module_expr_with_alias(tctx, env, arena, mod_expr, alias, true);
+    tctx.in_applicative_functor_body = around;
+    typed
 }
 
 /// Failure path of OCaml `type_open_` (compiler/ml/typemod.ml:88-95) once every
@@ -12301,7 +12257,8 @@ fn type_module_type_of_expr_raw<'a>(
                 type_module_type_of_ident(tctx, env, arena, mod_expr, lid)
             })
         }
-        _ => type_module_expr(tctx, env, arena, mod_expr),
+        // typemod.ml:1720, 1756: the module is no functor's body.
+        _ => type_module_expr_with_alias_mode(tctx, env, arena, mod_expr, false),
     }
 }
 
@@ -12934,7 +12891,7 @@ fn transl_signature_items<'a>(
 
         let typed_item = TypedSignatureItem {
             sig_desc: desc,
-            sig_env: EnvRef(0),
+            sig_env: EnvRef::NONE,
             sig_loc: loc,
         };
         typed_items.push(typed_item);
@@ -13047,7 +13004,7 @@ fn type_structure_unscoped<'a>(
     let structure = Structure {
         str_items: tctx.typed.push_structure_items(typed_items),
         str_type: sig_items,
-        str_final_env: EnvRef(0),
+        str_final_env: EnvRef::NONE,
     };
 
     Ok((structure, current_env))
@@ -13193,7 +13150,7 @@ pub fn check_nongen_schemes(
 /// only when one constructor is a rebind. Cost: O(constructors) to look for a
 /// rebind; for one, a `store_typed_env` (one table lookup, and one `Env`
 /// clone the first time this environment is stored). Without a rebind it
-/// is `EnvRef(0)`, the placeholder every other item carries.
+/// is `EnvRef::NONE`, the placeholder every other item carries.
 fn extension_item_env<'c>(
     tctx: &TypeCheckContext<'_>,
     env: &Env,
@@ -13204,7 +13161,7 @@ fn extension_item_env<'c>(
     }) {
         tctx.type_ctx.store_typed_env(env)
     } else {
-        EnvRef(0)
+        EnvRef::NONE
     }
 }
 
@@ -14019,7 +13976,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![],
                 env.clone(),
@@ -14034,7 +13991,7 @@ fn type_structure_item<'a>(
                     StructureItem {
                         str_desc: StructureItemDesc::Tstr_derived(*idx),
                         str_loc: loc,
-                        str_env: EnvRef(0),
+                        str_env: EnvRef::NONE,
                     },
                     discharged.sig_items,
                     discharged.env,
@@ -14092,7 +14049,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 sig_items,
                 new_env,
@@ -14204,7 +14161,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![sig_item],
                 new_env,
@@ -14450,7 +14407,7 @@ fn type_structure_item<'a>(
                                 TypedCoreType {
                                     ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                                     ctyp_type: type_ref,
-                                    ctyp_env: EnvRef(0),
+                                    ctyp_env: EnvRef::NONE,
                                     ctyp_loc: core_type.ptyp_loc,
                                     ctyp_attributes: core_type.ptyp_attributes.clone(),
                                 },
@@ -14470,7 +14427,7 @@ fn type_structure_item<'a>(
                                 TypedCoreType {
                                     ctyp_desc: TypedCoreTypeDesc::Ttyp_var(Some(name.to_string())),
                                     ctyp_type: type_ref,
-                                    ctyp_env: EnvRef(0),
+                                    ctyp_env: EnvRef::NONE,
                                     ctyp_loc: core_type.ptyp_loc,
                                     ctyp_attributes: core_type.ptyp_attributes.clone(),
                                 },
@@ -15869,7 +15826,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 item_sig,
                 new_env,
@@ -16010,7 +15967,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 item_sig,
                 new_env,
@@ -16193,7 +16150,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 item_sig,
                 new_env,
@@ -16245,7 +16202,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![crate::types::decl::SignatureItem::SigModtype(
                     mtd_id, decl_mtd,
@@ -16347,7 +16304,7 @@ fn type_structure_item<'a>(
                     // typemod.ml:1603 `str_loc = pstr.pstr_loc` for every item;
                     // `type_open` keeps `popen_loc` for its own warnings.
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![],
                 new_env,
@@ -16572,7 +16529,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 item_sig,
                 new_env,
@@ -16588,7 +16545,7 @@ fn type_structure_item<'a>(
                 StructureItem {
                     str_desc: desc,
                     str_loc: loc,
-                    str_env: EnvRef(0),
+                    str_env: EnvRef::NONE,
                 },
                 vec![],
                 env.clone(),
@@ -16809,7 +16766,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                             TypedCoreType {
                                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                                 ctyp_type: type_ref,
-                                ctyp_env: EnvRef(0),
+                                ctyp_env: EnvRef::NONE,
                                 ctyp_loc: core_type.ptyp_loc,
                                 ctyp_attributes: core_type.ptyp_attributes.clone(),
                             },
@@ -16829,7 +16786,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                             TypedCoreType {
                                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(Some(name.to_string())),
                                 ctyp_type: type_ref,
-                                ctyp_env: EnvRef(0),
+                                ctyp_env: EnvRef::NONE,
                                 ctyp_loc: core_type.ptyp_loc,
                                 ctyp_attributes: core_type.ptyp_attributes.clone(),
                             },

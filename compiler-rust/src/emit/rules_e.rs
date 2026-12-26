@@ -11,7 +11,6 @@
 //!
 //! Nothing here recurses. A plain constructor of `emit/builder.rs` has the
 //! name of the node; the rule over it has `_rule` behind it.
-#![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 use super::builder::{Builder, J, Kind, Row, flag, num, recycle};
 use super::builder_copy::{Fresh, Released};
 use super::builder_program::is_same_import;
@@ -20,6 +19,7 @@ use super::builder_shape::{argument_value, callee, element_value, is_row, proper
 use crate::js_ir::build::exp::{FoldedSum, fold_sum};
 use super::rules_m::RuntimeCall;
 use crate::js_ir::op::{BinOp, LengthObject};
+use crate::lambda::TagInfo;
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator};
@@ -44,6 +44,8 @@ pub(crate) trait Ground: Fresh {
     fn end_template(&mut self) -> u32;
     /// The segments of a template as they are spelled.
     fn sources(&self, template: u32) -> impl ExactSizeIterator<Item = &str>;
+    /// The tag information of a block. O(1).
+    fn tag(&self, id: u32) -> &TagInfo;
     /// `Primitive_int.div`, or `mod_` with `modulo`: the import and a call of
     /// it are the lowering's.
     fn int_call(&mut self, modulo: bool) -> RuntimeCall;
@@ -51,6 +53,46 @@ pub(crate) trait Ground: Fresh {
     fn is_one_tag(&self, x: u32, y: u32) -> bool;
     /// What the rule dropped.
     fn released(&mut self, given: Released);
+}
+
+/// A rule lends what it was given.
+impl<G: Ground> Ground for &mut G {
+    fn text(&self, id: u32) -> &str {
+        (**self).text(id)
+    }
+    fn intern(&mut self, text: &str) -> u32 {
+        (**self).intern(text)
+    }
+    fn cooked(&self, template: u32) -> &str {
+        (**self).cooked(template)
+    }
+    fn source(&self, template: u32) -> &str {
+        (**self).source(template)
+    }
+    fn segment(&mut self, source: &str, semantic: &str) {
+        (**self).segment(source, semantic);
+    }
+    fn end_template(&mut self) -> u32 {
+        (**self).end_template()
+    }
+    fn sources(&self, template: u32) -> impl ExactSizeIterator<Item = &str> {
+        (**self).sources(template)
+    }
+    fn tag(&self, id: u32) -> &TagInfo {
+        (**self).tag(id)
+    }
+    fn int_call(&mut self, modulo: bool) -> RuntimeCall {
+        (**self).int_call(modulo)
+    }
+    fn is_one_variable(&self, x: u32, y: u32) -> bool {
+        (**self).is_one_variable(x, y)
+    }
+    fn is_one_tag(&self, x: u32, y: u32) -> bool {
+        (**self).is_one_tag(x, y)
+    }
+    fn released(&mut self, given: Released) {
+        (**self).released(given);
+    }
 }
 
 /// The comparison that holds when `op` does not. Of `<` and its like only the
@@ -357,7 +399,7 @@ impl<'a> Builder<'a> {
 /// Whether two expressions are equal.
 impl<'a> Builder<'a> {
     /// Whether `left` and `right` are equal as the rules compare them
-    /// (`js_analyzer.ml:230`, `eq_expression`; the lowering's `Js::equal`).
+    /// (`js_analyzer.ml:230`, `eq_expression`).
     /// Partial on purpose: a kind OCaml does not compare is unequal to itself,
     /// a float, a string append and a function among them.
     ///

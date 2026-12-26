@@ -5,6 +5,7 @@
 use super::super::decl::predefined_index;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, NONE, Node, Param, TUPLE, Ty};
+use super::super::members::Run;
 use super::super::pattern::{PatKind, REST, constructor};
 use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind, WarningKind};
 use super::super::unit::{Item, Items};
@@ -13,7 +14,8 @@ use super::typetexp::arrow_params;
 use super::{COPIED, ErrorKind, UNUSED, Walker, rules};
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, ModExprIdx, ParseArena, PatIdx};
 use crate::parser::ast::{
-    ArgLabel, CoreTypeDesc, ExpressionDesc, ModuleExprDesc, RecFlag, ValueBinding,
+    ArgLabel, CoreTypeDesc, DictEntry, ExpressionDesc, ModuleExprDesc, PatternDesc, RecFlag,
+    SpreadElement, ValueBinding,
 };
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 
@@ -648,6 +650,11 @@ impl<'a> Walker<'a> {
 
     /// How many fields the type of the record literal `node` has. One expansion.
     fn record_labels(&mut self, node: ExprIdx) -> Result<u32, Stop> {
+        Ok(self.record_run(node)?.len)
+    }
+
+    /// The labels of the type of the record literal `node`. One expansion.
+    fn record_run(&mut self, node: ExprIdx) -> Result<Run, Stop> {
         let ty = self.w.rows.expr(node).ty;
         let head = self
             .annot
@@ -655,7 +662,15 @@ impl<'a> Walker<'a> {
             .expand_head(ty, ExpandMode::Safe)
             .map_err(|_clash| self.clash(node))?;
         let owner = self.annot.c.g.nodes[head.0 as usize].a;
-        Ok(self.members_of(owner).len)
+        Ok(self.members_of(owner))
+    }
+
+    /// `Datarepr.constructor_is_unboxed` (compiler/ml/datarepr.ml:136-141) of the
+    /// constructor of `node`, which has an argument: it is the only one of an
+    /// `@unboxed` type. [`Walker::is_untagged`].
+    fn constructs_unboxed(&mut self, node: ExprIdx) -> bool {
+        let (owner, _) = self.owner(self.w.rows.expr(node).resolved);
+        self.known_members(owner).len == 1 && self.is_untagged(owner)
     }
 
     /// `classify_expression` (170-196): whether the size of the value is not known.
@@ -673,6 +688,13 @@ impl<'a> Walker<'a> {
                 }
                 ExpressionDesc::Pexp_let((_, _, below)) => *below,
                 ExpressionDesc::Pexp_sequence(_, below) => *below,
+                ExpressionDesc::Pexp_letexception(parts) => parts.1,
+                // The code of a `%raw` is called.
+                ExpressionDesc::Pexp_letmodule(parts)
+                    if self.is_raw(&parts.0, parts.1, parts.2) =>
+                {
+                    return true;
+                }
                 ExpressionDesc::Pexp_letmodule(parts) => parts.2,
                 ExpressionDesc::Pexp_apply(apply) => return !self.makes_ref(apply.funct),
                 ExpressionDesc::Pexp_match(_)
@@ -680,7 +702,15 @@ impl<'a> Walker<'a> {
                 | ExpressionDesc::Pexp_ternary(_)
                 | ExpressionDesc::Pexp_object_get(_)
                 | ExpressionDesc::Pexp_object_set(_)
-                | ExpressionDesc::Pexp_field(..) => return true,
+                | ExpressionDesc::Pexp_field(..)
+                | ExpressionDesc::Pexp_try(_)
+                | ExpressionDesc::Pexp_dict(_)
+                | ExpressionDesc::Pexp_spread(..)
+                | ExpressionDesc::Pexp_assert(_)
+                | ExpressionDesc::Pexp_template(_)
+                | ExpressionDesc::Pexp_tagged_template(_)
+                // A call of `unsafe_await`.
+                | ExpressionDesc::Pexp_await(_) => return true,
                 // Others were declined by `Walker::uses_in`.
                 _ => return false,
             };
@@ -701,7 +731,8 @@ impl<'a> Walker<'a> {
                 scopes.binders.kind[binder.0 as usize] == BinderKind::External
                     && self.w.rules.get(scheme as usize) == Some(&rules::MAKE_REF)
             }
-            ResolvedKind::Import(member) => {
+            ResolvedKind::Import(row) => {
+                let member = self.annot.st.foreign.values[row as usize].member;
                 let (unit, value) = scopes.imported_value(member);
                 rules::makes_ref(&scopes.units[unit as usize].segment, value)
             }
@@ -812,10 +843,15 @@ impl<'a> Walker<'a> {
                     part(element, Context::GUARD);
                 }
             }
-            // `@unboxed` declines with its type; there the argument is the value.
+            // The argument of an unboxed constructor is the value (288-291).
             ExpressionDesc::Pexp_construct(_, arguments) => {
-                for &argument in arena.expr_list(arguments.txt) {
-                    part(argument, Context::GUARD);
+                let arguments = arena.expr_list(arguments.txt);
+                let inner = match arguments {
+                    [_] if self.constructs_unboxed(node) => Context::SAME,
+                    _ => Context::GUARD,
+                };
+                for &argument in arguments {
+                    part(argument, inner);
                 }
             }
             ExpressionDesc::Pexp_variant(tag) => {
@@ -838,8 +874,13 @@ impl<'a> Walker<'a> {
             // (compiler/ml/typecore.ml:3172-3177).
             ExpressionDesc::Pexp_record((fields, spread)) => {
                 let fields = arena.expr_field_list(*fields);
+                // The field of an unboxed record is the value (293-301).
+                let inner = match fields {
+                    [_] if self.record_run(node)?.unboxed => Context::SAME,
+                    _ => Context::GUARD,
+                };
                 for field in fields {
-                    part(field.expr, Context::GUARD);
+                    part(field.expr, inner);
                 }
                 if let Some(spread) = spread
                     && self.record_labels(node)? != fields.len() as u32
@@ -906,10 +947,69 @@ impl<'a> Walker<'a> {
                     into: found,
                 });
             }
+            // The body of a loop runs, but what it gives is not used (228-256).
+            ExpressionDesc::Pexp_while(condition, body) => {
+                part(*condition, Context::INSPECT);
+                part(*body, Context::GUARD);
+            }
+            ExpressionDesc::Pexp_for(parts) => {
+                part(parts.1, Context::INSPECT);
+                part(parts.2, Context::INSPECT);
+                part(parts.4, Context::GUARD);
+            }
+            ExpressionDesc::Pexp_for_of(parts) | ExpressionDesc::Pexp_for_await_of(parts) => {
+                part(parts.1, Context::INSPECT);
+                part(parts.2, Context::GUARD);
+            }
+            ExpressionDesc::Pexp_break | ExpressionDesc::Pexp_continue => {}
+            ExpressionDesc::Pexp_template(template) => {
+                for &value in &template.values {
+                    part(value, Context::GUARD);
+                }
+            }
+            ExpressionDesc::Pexp_tagged_template(template) => {
+                part(template.tag, Context::INSPECT);
+                for &value in &template.values {
+                    part(value, Context::INSPECT);
+                }
+            }
+            ExpressionDesc::Pexp_dict(entries) => {
+                for entry in entries.iter() {
+                    let (DictEntry::Pdict_entry(_, value) | DictEntry::Pdict_spread(value)) = entry;
+                    part(*value, Context::INSPECT);
+                }
+            }
+            // The literals the items are grouped into are parts of a call.
+            ExpressionDesc::Pexp_spread(_, elements) => {
+                for element in arena.spread_element_list(*elements) {
+                    let (SpreadElement::Pspread_item(value) | SpreadElement::Pspread(value)) =
+                        element;
+                    part(*value, Context::INSPECT);
+                }
+            }
+            // `await e` is a call.
+            ExpressionDesc::Pexp_assert(value) | ExpressionDesc::Pexp_await(value) => {
+                part(*value, Context::INSPECT);
+            }
+            ExpressionDesc::Pexp_letexception(parts) => part(parts.1, Context::SAME),
+            // "This is more permissive than the old check" (306-315): a guard is not
+            // looked at.
+            ExpressionDesc::Pexp_try((body, cases, finally)) => {
+                part(*body, Context::SAME);
+                for case in arena.case_list(*cases) {
+                    part(case.pc_rhs, Context::SAME);
+                }
+                if let Some(finally) = finally {
+                    part(*finally, Context::GUARD);
+                }
+            }
             ExpressionDesc::Pexp_open(parts) => part(parts.2, Context::SAME),
             // What a use of `M.x` is needs the use of the whole of `M` (`path`,
             // compiler/ml/rec_check.ml:368), which nothing keeps yet.
             ExpressionDesc::Pexp_letmodule(parts) => {
+                if self.is_raw(&parts.0, parts.1, parts.2) {
+                    return Ok(());
+                }
                 if makes_values(arena, parts.1) {
                     return Err(Stop::Declined(Declined::Module));
                 }
@@ -967,6 +1067,12 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_match((_, cases)) => {
                 let matched = self.w.recursion.found[first];
                 for case in arena.case_list(*cases) {
+                    let written = &arena.get_pat(case.pc_lhs).ppat_desc;
+                    if matches!(written, PatternDesc::Ppat_exception(_)) {
+                        // Its guard is not looked at (221).
+                        work.push(part(case.pc_rhs, Context::SAME));
+                        continue;
+                    }
                     let pat = self.w.rows.pats[case.pc_lhs.0 as usize].pat;
                     let how = match self.takes_apart(pat) {
                         true => Context::INSPECT,

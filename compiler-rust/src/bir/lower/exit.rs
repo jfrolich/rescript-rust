@@ -9,8 +9,6 @@
 use super::*;
 use crate::bir::{CaseKey, CatchId, ClauseMeta, ListId, NodeFlags};
 
-/// `order` of an entry whose catch is being flattened: no real order yet.
-const PENDING: i32 = i32::MIN;
 /// `order` of the cheap form (OCaml `Lam_compile_context.add_pseudo_jmp`):
 /// an exit assigns the handler's parameters and falls through.
 const CHEAP: i32 = -1;
@@ -24,7 +22,7 @@ const CHEAP: i32 = -1;
 pub(super) struct Jump {
     /// The `exit` variable all entries of one flattened table share.
     exit: VarId,
-    /// `PENDING`, `CHEAP`, or the value `exit` takes for this handler.
+    /// `CHEAP`, or the value `exit` takes for this handler.
     order: i32,
 }
 
@@ -87,13 +85,19 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.arena.pools.catch_labels[&label]
     }
 
+    /// The catch whose own label is the one `label` is in Lambda. Copies of a
+    /// catch have one label there, and OCaml flattens by it. O(log n) in the
+    /// copied catches, of which almost no unit has any, and one hash lookup.
+    fn first_of_label(&self, label: u32) -> CatchId {
+        self.catch_of(self.source_labels.get(&label).copied().unwrap_or(label))
+    }
+
     /// 4.1 step 1, `has_exit_code handler (fun exit -> mem exit acc)` of
-    /// OCaml `Lam_compile.flat_catches`: does `handler` hold an exit to a
-    /// label being flattened. Called only for a handler that has `HAS_EXIT`.
-    /// One step
-    /// per node of the handler that has the flag, and one label lookup per
-    /// exit among them; a subtree without the flag is not entered, and
-    /// nothing is allocated per node.
+    /// OCaml `Lam_compile.flat_catches`: does `handler` hold an exit with a
+    /// label being flattened, be it to a copy inside `handler`. Called only
+    /// for a handler that has `HAS_EXIT`. One step per node of the handler
+    /// that has the flag, and one label lookup per exit among them; a subtree
+    /// without the flag is not entered, and nothing is allocated per node.
     fn exits_to_pending(&mut self, handler: NodeId) -> bool {
         let mut work = std::mem::take(&mut self.catch_work);
         work.push(handler);
@@ -107,7 +111,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             };
             match self.source.view(node) {
                 View::Exit { label, args } => {
-                    if self.jumps[self.catch_of(label).index()].order == PENDING {
+                    if self.pending[self.first_of_label(label).index()] {
                         found = true;
                         break;
                     }
@@ -201,6 +205,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         // the unit is lowered: one length comparison per catch.
         if self.jumps.len() < self.arena.pools.catches.len() {
             self.jumps.resize(self.arena.pools.catches.len(), Jump::NONE);
+            self.pending.resize(self.arena.pools.catches.len(), false);
         }
         // Step 1: flatten. The table is collected outermost first.
         let table = self.catch_table.len();
@@ -214,9 +219,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 // A flattened catch is not entered by the traversal.
                 self.source_steps += 1;
             }
-            self.jumps[header.index()].order = PENDING;
+            let first = self.first_of_label(self.arena.catch(header).label);
+            self.pending[first.index()] = true;
             self.catch_table.push((handler, header));
             body = inner;
+        }
+        for index in table..self.catch_table.len() {
+            let first = self.first_of_label(self.arena.catch(self.catch_table[index].1).label);
+            self.pending[first.index()] = false;
         }
         self.catch_table[table..].reverse();
         let len = self.catch_table.len() - table;
@@ -687,6 +697,42 @@ mod tests {
             root = a.static_catch(root, label, &[], handler);
         }
         root
+    }
+
+    /// Copies of a catch have one label. An exit belongs to the catch around
+    /// it, and the chains are those OCaml makes by label.
+    #[test]
+    fn copies_of_a_catch_in_each_other_in_every_continuation() {
+        for case in 0..4 {
+            let mut a = LamArena::new();
+            let (e2, e3, e4) = (effect(&mut a, 2), effect(&mut a, 3), effect(&mut a, 4));
+            let out = a.static_raise(1, &[]);
+            let y = a.var(id("y", 11));
+            let body = match case {
+                // The handler of the inner copy exits to the outer one.
+                0 | 1 => {
+                    let handler = a.if_(y, out, e3);
+                    let inner = one_handler(&mut a, e2, handler);
+                    if case == 0 { inner } else { a.seq_raw(e4, inner) }
+                }
+                // A handler in one chain with the inner copy exits to the outer.
+                2 => {
+                    let other = a.static_raise(2, &[]);
+                    let inner = one_handler(&mut a, other, e2);
+                    let handler = a.if_(y, out, e3);
+                    a.static_catch(inner, 2, &[], handler)
+                }
+                // The inner copy stands in the handler of a third catch.
+                _ => {
+                    let body = a.static_raise(2, &[]);
+                    let body = a.if_(y, body, out);
+                    let handler = one_handler(&mut a, e2, e3);
+                    a.static_catch(body, 2, &[], handler)
+                }
+            };
+            let root = a.static_catch(body, 1, &[], e4);
+            compare(a, root, ALL);
+        }
     }
 
     #[test]

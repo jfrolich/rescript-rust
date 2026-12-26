@@ -12,8 +12,8 @@
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
 use super::decl::{
-    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MemberRow,
-    PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
+    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED,
+    MemberRow, PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::expand::IMMEDIATE_TYPE;
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
@@ -34,6 +34,7 @@ use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::StructureItem;
 use crate::parser::{Parser, module};
+use crate::types::variant_runtime::ValueShape;
 use crate::types::context::TypeContext;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -2275,26 +2276,33 @@ impl Library {
             segments: Vec::new(),
         };
         for &(name, text) in units {
-            let file = format!("{name}.res");
-            let compiled = compile_source_in_process(
-                text,
-                &file,
-                name,
-                &old_options(),
-                &library.registry,
-                false,
-                None,
-            );
-            let compiled = compiled.unwrap_or_else(|error| panic!("{name}: {error:?}"));
-            let unit = compiled.pers_struct.expect("a published unit");
-            library.segments.push((name.to_string(), segment_of(name, &unit)));
-            library.registry.register_module_arc(
-                name,
-                unit,
-                in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
-            );
+            let added = library.add(name, text, &old_options());
+            added.unwrap_or_else(|error| panic!("{name}: {error}"));
         }
         library
+    }
+
+    /// One unit more, or another of its name.
+    pub fn add(
+        &mut self,
+        name: &str,
+        text: &str,
+        options: &CompilerOptions,
+    ) -> Result<(), String> {
+        let file = format!("{name}.res");
+        let registry = &self.registry;
+        let compiled =
+            compile_source_in_process(text, &file, name, options, registry, false, None)
+                .map_err(|error| error.to_string())?;
+        let unit = compiled.pers_struct.expect("a published unit");
+        self.segments.retain(|(other, _)| other != name);
+        self.segments.push((name.to_string(), segment_of(name, &unit)));
+        self.registry.register_module_arc(
+            name,
+            unit,
+            in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
+        );
+        Ok(())
     }
 
     /// A worker of the new checker whose units can name these.
@@ -2439,6 +2447,7 @@ impl NewSide {
             roots.push(row.manifest);
         }
         for member in &members {
+            roots.extend(member.stated().map(|at| self.decls.types[at]));
             roots.extend_from_slice(&self.decls.types[member.types()]);
         }
         let mut printed = self.print(&roots, Nodes::Declaration).into_iter();
@@ -2480,8 +2489,12 @@ impl NewSide {
         assert_eq!(info.reserved & IMMEDIATE_TYPE != 0, immediate);
         let _ = writeln!(
             out,
-            "  params [{}] arity={arity} {private} immediate={immediate} Boxed",
-            params.join(", ")
+            "  params [{}] arity={arity} {private} immediate={immediate} {}",
+            params.join(", "),
+            match self.decls.representation(type_index) {
+                Some(row) if row.unboxed => "Unboxed",
+                _ => "Boxed",
+            }
         );
         let variances = self.c.types.variances[type_index as usize] as usize;
         let variances = &self.c.types.occurs[variances..variances + arity];
@@ -2493,6 +2506,14 @@ impl NewSide {
                 .map(|&bits| crate::types::Variance::from_bits(bits))
                 .collect::<Vec<_>>()
         );
+        match self.decls.shape(type_index) {
+            ValueShape::Unstated => {}
+            ValueShape::NeverUndefined => out.push_str("  shape never-undefined\n"),
+            ValueShape::RecognizedAs(shape) => {
+                let text = crate::types::canonical_sig::block_type_text(&shape.block_type);
+                let _ = writeln!(out, "  shape {text}");
+            }
+        }
         if row.manifest.0 != NONE {
             let _ = writeln!(out, "  manifest {}", printed.next().unwrap());
         }
@@ -2502,12 +2523,18 @@ impl NewSide {
         match row.kind {
             ABSTRACT => out.push_str("  abstract\n"),
             RECORD => {
-                out.push_str(if row.flags & RECORD_ARRAY != 0 {
+                out.push_str(if self.decls.representation(type_index).is_some() {
+                    "  record RecordUnboxed(false)\n"
+                } else if row.flags & RECORD_ARRAY != 0 {
                     "  record RecordArray\n"
                 } else {
                     "  record RecordRegular\n"
                 });
-                for member in members {
+                for (at, member) in members.into_iter().enumerate() {
+                    let runtime = (member.flags & MEMBER_RENAMED != 0).then(|| {
+                        let name = self.decls.runtime_name(row.members + at as u32);
+                        self.scopes.names.text(name)
+                    });
                     let mutability = if member.flags & MEMBER_MUTABLE != 0 {
                         "Mutable"
                     } else {
@@ -2516,7 +2543,7 @@ impl NewSide {
                     let optional = member.flags & MEMBER_OPTIONAL != 0;
                     let _ = writeln!(
                         out,
-                        "    label {} runtime=None {mutability} optional={optional}: {}",
+                        "    label {} runtime={runtime:?} {mutability} optional={optional}: {}",
                         self.scopes.names.text(member.name),
                         printed.next().unwrap()
                     );
@@ -2532,9 +2559,19 @@ impl NewSide {
                         )
                     })
                     .collect();
-                let _ = writeln!(out, "  variant {}", plain_layout(&named));
-                for (member, (name, _)) in members.iter().zip(named) {
-                    let _ = writeln!(out, "    constructor {name} tag=None");
+                let represented = self.decls.representation(type_index);
+                let layout = match represented.and_then(|row| row.layout.as_ref()) {
+                    Some(layout) => crate::types::canonical_sig::layout_text(layout),
+                    None => plain_layout(&named),
+                };
+                let _ = writeln!(out, "  variant {layout}");
+                for (at, (member, (name, _))) in members.iter().zip(named).enumerate() {
+                    let tag = represented.and_then(|row| row.tags[at].as_ref());
+                    let result = match member.stated() {
+                        Some(_) => format!(": {}", printed.next().unwrap()),
+                        None => String::new(),
+                    };
+                    let _ = writeln!(out, "    constructor {name} tag={tag:?}{result}");
                     let args: Vec<String> = printed.by_ref().take(member.types().len()).collect();
                     if !args.is_empty() {
                         let _ = writeln!(out, "      args ({})", args.join(", "));
@@ -2560,6 +2597,12 @@ impl NewSide {
         let base = self.c.g.nodes.len() as u32;
         let types = self.decls.types[member.types()].to_vec();
         let types = &types[..];
+        // The result it states has arguments of its own.
+        let params = match member.stated() {
+            Some(_) => self.c.g.lists[result.b as usize + 1..][..params.len()].to_vec(),
+            None => params.to_vec(),
+        };
+        let params = &params[..];
         let mut own = params.to_vec();
         let mut bound = 0;
         let mut copies = Vec::new();

@@ -19,18 +19,18 @@ use super::graph::{GENERIC, NONE, Ty};
 use super::module::JsNames;
 use super::name_table::Name;
 use super::names::PathErrorKind;
-use super::pattern::Pats;
+use super::pattern::{Pats, is_var};
 use super::possible::Possible;
 use super::relate::Coercion;
 use super::scope::{Binder, TableId};
 use super::template::Template;
 use super::unify::GADT_MEMBER;
-use super::unit::{Group, Items, changes_warnings};
+use super::unit::{Group, Item, Items, changes_warnings};
 use super::{Declined, Stop};
 use crate::binary_ast::ppx::PpxWarning;
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
-use crate::parser::ast::{Attributes, ExpressionDesc};
+use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 use apply::Matching;
 use record::{FirstAttempt, Repeats};
@@ -39,18 +39,23 @@ use structure::OpenStructure;
 use typetexp::Annot;
 
 mod apply;
+mod asynchronous;
 mod bind;
 mod cases;
 mod coerce;
 mod construct;
+mod exception;
 mod expr;
+mod loops;
 mod object;
 mod operators;
+mod raw;
 mod record;
 pub mod recursive;
 pub mod rows;
 pub mod rowtype;
 pub mod rules;
+mod small;
 pub mod structure;
 pub mod typetexp;
 pub mod value;
@@ -66,10 +71,14 @@ pub const CALLEE: u32 = 4;
 /// [`Walk::flags`]: `match_context = Function`: a match that stands for a
 /// parameter.
 pub const FUNCTION_MATCH: u32 = 8;
-/// [`Walk::flags`]: a statement, whose value is dropped.
-pub const STATEMENT: u32 = 16;
+/// [`Walk::flags`]: a loop is around the node, inside the innermost function
+/// (`loop_depth`, compiler/ml/typecore.ml:179-202, is not 0).
+pub const IN_LOOP: u32 = 16;
+/// [`Walk::flags`]: a `finally` is around the node, inside the innermost function
+/// (`in_finally`).
+pub const IN_FINALLY: u32 = 32;
 /// [`Walk::flags`]: the component of a JSX element (`context = JsxComponent`).
-pub const JSX_COMPONENT: u32 = 32;
+pub const JSX_COMPONENT: u32 = 64;
 
 /// What a node is walked with: 12 bytes, by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,20 +95,53 @@ pub struct Walk {
 }
 
 impl Walk {
-    /// O(1): nothing is known of the type.
+    /// O(1): nothing is known of the type; the rest is as [`Walk::expect`]'s.
     #[inline]
     pub fn infer(self) -> Walk {
         self.expect(Ty(NONE))
     }
 
-    /// O(1): the type is to be `ty`.
+    /// O(1): the type is to be `ty`; whether a loop or a `finally` is around it is
+    /// as for `self`.
     #[inline]
     pub fn expect(self, ty: Ty) -> Walk {
         Walk {
             expected: ty,
             then: Ty(NONE),
-            flags: 0,
+            flags: self.flags & (IN_LOOP | IN_FINALLY),
         }
+    }
+
+    /// O(1): with `flags` too.
+    #[inline]
+    pub fn with(self, flags: u32) -> Walk {
+        Walk {
+            flags: self.flags | flags,
+            ..self
+        }
+    }
+
+    /// O(1): for the body of a loop.
+    #[inline]
+    pub fn in_loop(self) -> Walk {
+        self.with(IN_LOOP)
+    }
+
+    /// O(1): for the body and the defaults of a function, which start outside of
+    /// every loop (`with_reset_control_flow`, compiler/ml/typecore.ml:202).
+    #[inline]
+    pub fn in_function(self) -> Walk {
+        Walk {
+            flags: self.flags & !(IN_LOOP | IN_FINALLY),
+            ..self
+        }
+    }
+
+    /// O(1): for a `finally`, which starts outside of every loop too
+    /// (compiler/ml/typecore.ml:2923).
+    #[inline]
+    pub fn in_finally(self) -> Walk {
+        self.in_function().with(IN_FINALLY)
     }
 }
 
@@ -142,6 +184,18 @@ pub enum FrameKind {
     /// `e.l = e`.
     SetField,
     Switch,
+    /// `e; e`.
+    Sequence,
+    While,
+    For,
+    /// `for .. of` and `for await .. of`.
+    ForOf,
+    Template,
+    Tagged,
+    Assert,
+    LetException,
+    Try,
+    Await,
     ObjectLiteral,
     /// `e["l"]`.
     ObjectGet,
@@ -284,6 +338,29 @@ pub enum ErrorKind {
     PrivateType,
     RecordSyntaxOnDict,
     FieldAccessOnDict,
+    // The small constructs. (R5b-6)
+    /// The second of two equal keys of a dict pattern. `a`: its `Name`.
+    DictKeyMultiplyDefined,
+    BreakOutsideLoop,
+    ContinueOutsideLoop,
+    BreakOutOfFinally,
+    ContinueOutOfFinally,
+    /// A `switch` whose cases are all of exceptions; at the whole.
+    NoValueClauses,
+    /// `exception p` but as a whole case of a `switch`.
+    ExceptionPatternBelowToplevel,
+    /// `%raw`, `%todo` or a regular expression that no pass has rewritten; at its
+    /// name.
+    Uninterpreted,
+    InvalidForLoopIndex,
+    /// At the text between two values of a template.
+    InvalidStringEscape,
+    /// At the tag of a tagged template.
+    TaggedTemplateNonTag,
+    /// `exception F = C` where `C` is no exception; at `C`.
+    RebindWrongType,
+    /// A second exception of one name among the items of a unit; `a`: the `Name`.
+    RepeatedExtension,
     // Polymorphic variants and objects. (R6b)
     PolyvarLiteralOverflow,
     /// `a`: the `Name`, as of the next.
@@ -382,6 +459,9 @@ pub struct WalkState {
     /// For each item of the unit itself that binds values, in order: the length of
     /// `exports` after it.
     pub item_ends: Vec<u32>,
+    /// The binder of each exception of the unit itself, in the order of its items.
+    /// (R5b-6)
+    pub extensions: Vec<Binder>,
     pub js_names: JsNames,
     /// The `t#row` of the fixed types, their binders ascending. (R6b)
     pub fixed_rows: Vec<FixedRow>,
@@ -390,6 +470,11 @@ pub struct WalkState {
     /// The unit has something no publication is built for: a module, or a type
     /// spelled through one.
     pub unpublished: bool,
+    /// The unit exports a value whose name is not [`NameTable::is_plain`], which can be
+    /// that of another in JavaScript.
+    ///
+    /// [`NameTable::is_plain`]: super::name_table::NameTable::is_plain
+    pub odd_names: bool,
     /// The values the items of the unit itself bound, in order.
     pub exports: Vec<Binder>,
     /// The bindings of items that are `@deprecated`, in order.
@@ -480,10 +565,12 @@ impl WalkState {
             table: _,
             groups,
             item_ends,
+            extensions,
             js_names: _,
             fixed_rows,
             leaving: _,
             unpublished,
+            odd_names,
             // `Checker::subtype` empties it.
             coercion: _,
             exports,
@@ -524,8 +611,10 @@ impl WalkState {
         structures.clear();
         groups.clear();
         item_ends.clear();
+        extensions.clear();
         fixed_rows.clear();
         *unpublished = false;
+        *odd_names = false;
         exports.clear();
         deprecated.clear();
         arities.clear();
@@ -556,6 +645,8 @@ pub struct Walker<'a> {
     pub w: &'a mut WalkState,
     /// The items of the unit.
     pub unit: Items<'a>,
+    /// The item of the innermost structure that is being checked.
+    pub item: Item<'a>,
 }
 
 impl<'a> Walker<'a> {
@@ -601,6 +692,16 @@ impl<'a> Walker<'a> {
                 | FrameKind::Parts
                 | FrameKind::Field
                 | FrameKind::Switch
+                | FrameKind::Sequence
+                | FrameKind::While
+                | FrameKind::For
+                | FrameKind::ForOf
+                | FrameKind::Template
+                | FrameKind::Tagged
+                | FrameKind::Assert
+                | FrameKind::LetException
+                | FrameKind::Try
+                | FrameKind::Await
                 | FrameKind::ObjectLiteral
                 | FrameKind::ObjectGet
                 | FrameKind::ObjectSet
@@ -689,7 +790,7 @@ impl<'a> Walker<'a> {
     #[inline]
     pub fn done(&mut self, node: ExprIdx, typed: Typed, resolved: u32) -> Flow {
         let scope = self.annot.scopes.current;
-        self.w.rows.set_expr(
+        let before = self.w.rows.set_expr(
             node,
             ExprRow {
                 ty: typed.ty,
@@ -697,7 +798,15 @@ impl<'a> Walker<'a> {
                 resolved,
             },
         );
+        self.met_before(before);
         Flow::Done(typed)
+    }
+
+    /// A node was typed, `before` when it had a row: it stands in two places, unless
+    /// it is in a value that is typed again. O(1).
+    #[inline]
+    pub(super) fn met_before(&mut self, before: bool) {
+        self.w.rows.shared_node |= before && self.w.again_at == NONE;
     }
 
     /// Enter `node` (1 step): a leaf is typed, any other construct pushes its
@@ -708,7 +817,11 @@ impl<'a> Walker<'a> {
         super::steps::tick();
         let arena = self.annot.arena;
         let expression = arena.get_expanded_expr(node);
-        self.no_warning_scope(&expression.pexp_attributes)?;
+        let marked = self.no_warning_scope(&expression.pexp_attributes)?;
+        if marked && !matches!(expression.pexp_desc, ExpressionDesc::Pexp_letmodule(_)) {
+            // Written by hand: only the code of a `%raw` is marked by a rewrite.
+            return Err(Stop::Declined(Declined::WarningAttribute));
+        }
         let reason = match &expression.pexp_desc {
             ExpressionDesc::Pexp_braces(braces) => {
                 self.push_frame(node, FrameKind::Braces, walk);
@@ -724,13 +837,22 @@ impl<'a> Walker<'a> {
                     self.no_warning_scope(&binding.pvb_attributes)?;
                     return Ok(self.enter_switch(node, binding.pvb_expr, walk));
                 }
-                return self.enter_let(node, *recursive, arena.vb_list(*bindings), walk);
+                let bindings = arena.vb_list(*bindings);
+                if let ([only], RecFlag::Nonrecursive) = (bindings, *recursive)
+                    && !is_var(arena, only.pvb_pat)
+                    && self.names_stated(only.pvb_pat)
+                {
+                    return Err(Stop::Declined(Declined::GadtMatch));
+                }
+                return self.enter_let(node, *recursive, bindings, walk);
             }
             ExpressionDesc::Pexp_fun(fun) => return self.enter_function(node, fun, walk),
             ExpressionDesc::Pexp_apply(apply) => return self.enter_apply(node, *apply, walk),
             ExpressionDesc::Pexp_ifthenelse(parts) => return self.enter_if(node, parts.0, walk),
             ExpressionDesc::Pexp_ternary(parts) => return self.enter_if(node, parts.0, walk),
-            ExpressionDesc::Pexp_sequence(..) => Declined::Expression,
+            ExpressionDesc::Pexp_sequence(first, _) => {
+                return Ok(self.enter_sequence(node, *first, walk));
+            }
             ExpressionDesc::Pexp_constraint(parts) => {
                 return self.enter_constraint(node, parts.0, parts.1, walk);
             }
@@ -759,22 +881,45 @@ impl<'a> Walker<'a> {
                 return self.enter_array(node, arena.expr_list(*parts), walk);
             }
             ExpressionDesc::Pexp_jsx_element(_) => Declined::Jsx,
-            ExpressionDesc::Pexp_template(_) | ExpressionDesc::Pexp_tagged_template(_) => {
-                Declined::Template
+            ExpressionDesc::Pexp_template(template) => {
+                return self.enter_template(node, template, walk);
             }
-            ExpressionDesc::Pexp_dict(_) | ExpressionDesc::Pexp_spread(..) => Declined::Dict,
-            ExpressionDesc::Pexp_await(_) => Declined::Async,
-            ExpressionDesc::Pexp_break
-            | ExpressionDesc::Pexp_continue
-            | ExpressionDesc::Pexp_while(..)
-            | ExpressionDesc::Pexp_for(_)
-            | ExpressionDesc::Pexp_for_of(_)
-            | ExpressionDesc::Pexp_for_await_of(_) => Declined::Loop,
-            ExpressionDesc::Pexp_raw(_)
-            | ExpressionDesc::Pexp_regexp(_)
-            | ExpressionDesc::Pexp_todo(_) => Declined::Raw,
-            ExpressionDesc::Pexp_try(_) | ExpressionDesc::Pexp_assert(_) => Declined::Try,
-            ExpressionDesc::Pexp_letexception(_) => Declined::Exception,
+            ExpressionDesc::Pexp_tagged_template(template) => {
+                return Ok(self.enter_tagged(node, template, walk));
+            }
+            ExpressionDesc::Pexp_dict(entries) => return self.enter_dict(node, entries, walk),
+            ExpressionDesc::Pexp_spread(kind, elements) => {
+                return self.enter_spread(node, *kind, arena.spread_element_list(*elements), walk);
+            }
+            ExpressionDesc::Pexp_await(operand) => return self.enter_await(node, *operand, walk),
+            ExpressionDesc::Pexp_break => {
+                let (outside, finally) =
+                    (ErrorKind::BreakOutsideLoop, ErrorKind::BreakOutOfFinally);
+                return self.enter_jump(node, outside, finally, walk);
+            }
+            ExpressionDesc::Pexp_continue => {
+                let outside = ErrorKind::ContinueOutsideLoop;
+                return self.enter_jump(node, outside, ErrorKind::ContinueOutOfFinally, walk);
+            }
+            ExpressionDesc::Pexp_while(condition, _) => {
+                return Ok(self.enter_while(node, *condition, walk));
+            }
+            ExpressionDesc::Pexp_for(parts) => return Ok(self.enter_for(node, parts.1, walk)),
+            ExpressionDesc::Pexp_for_of(parts) | ExpressionDesc::Pexp_for_await_of(parts) => {
+                return Ok(self.enter_for_of(node, parts.1, walk));
+            }
+            ExpressionDesc::Pexp_raw(raw) => return Err(self.uninterpreted(raw.name_loc.0)),
+            ExpressionDesc::Pexp_todo(todo) => return Err(self.uninterpreted(todo.name_loc.0)),
+            ExpressionDesc::Pexp_regexp(_) => {
+                return Err(self.uninterpreted(expression.pexp_loc.0));
+            }
+            ExpressionDesc::Pexp_try((body, _, _)) => return Ok(self.enter_try(node, *body, walk)),
+            ExpressionDesc::Pexp_assert(condition) => {
+                return Ok(self.enter_assert(node, *condition, walk));
+            }
+            ExpressionDesc::Pexp_letexception(parts) => {
+                return self.enter_let_exception(node, &parts.0, parts.1, walk);
+            }
             ExpressionDesc::Pexp_variant(tag) => return self.enter_variant(node, tag, walk),
             ExpressionDesc::Pexp_object_get(get) => {
                 self.push_frame(node, FrameKind::ObjectGet, walk);
@@ -797,6 +942,9 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
             ExpressionDesc::Pexp_letmodule(parts) => {
+                if self.is_raw(&parts.0, parts.1, parts.2) {
+                    return Ok(self.raw(node, marked, walk));
+                }
                 return self.enter_let_module(node, parts, walk);
             }
             ExpressionDesc::Pexp_open(parts) => return self.enter_open(node, parts, walk),
@@ -826,6 +974,16 @@ impl<'a> Walker<'a> {
             FrameKind::Field => self.resume_field(child),
             FrameKind::SetField => self.resume_set_field(frame, child),
             FrameKind::Switch => self.resume_switch(frame, child),
+            FrameKind::Try => self.resume_try(frame, child),
+            FrameKind::Await => self.resume_await(),
+            FrameKind::Sequence => self.resume_sequence(frame, child),
+            FrameKind::While => self.resume_while(frame, child),
+            FrameKind::For => self.resume_for(frame, child),
+            FrameKind::ForOf => self.resume_for_of(frame, child),
+            FrameKind::Template => self.resume_template(frame),
+            FrameKind::Tagged => self.resume_tagged(frame, child),
+            FrameKind::Assert => self.resume_assert(child),
+            FrameKind::LetException => Ok(self.resume_let_exception(child)),
             FrameKind::ObjectLiteral => self.resume_object_literal(frame, child),
             FrameKind::ObjectGet => self.resume_object_get(child),
             FrameKind::ObjectSet => self.resume_object_set(frame, child),
@@ -905,9 +1063,16 @@ impl<'a> Walker<'a> {
         self.refuse(ErrorKind::ExprTypeClash, loc, NONE)
     }
 
-    /// Where `node` stands (`exp_loc`). O(1).
-    pub fn location(&self, node: ExprIdx) -> u32 {
-        self.annot.arena.get_expanded_expr(node).pexp_loc.0
+    /// Where `node` stands (`exp_loc`). An `await e` is a call that stands where `e`
+    /// does (compiler/ml/ast_await.ml:2). One step an `await` around another.
+    pub fn location(&self, mut node: ExprIdx) -> u32 {
+        loop {
+            let expression = self.annot.arena.get_expanded_expr(node);
+            let ExpressionDesc::Pexp_await(operand) = &expression.pexp_desc else {
+                return expression.pexp_loc.0;
+            };
+            node = *operand;
+        }
     }
 
     /// `exp_loc` of what `node` is typed to: braces, an annotation and a local `open`
@@ -1028,24 +1193,25 @@ impl<'a> Walker<'a> {
         self.set_environment();
     }
 
-    /// Decline a node whose attribute changes the warnings, and one that a
-    /// rewrite marked as expansive (compiler/ml/typecore.ml:2037-2041), which only the
-    /// code of a `%raw` has. One test without attributes.
+    /// Decline a node whose attribute changes the warnings. The answer is whether a
+    /// rewrite marked it with `internal.expansive` (compiler/ml/typecore.ml:2037-2041),
+    /// which only the code of a `%raw` has. One test without attributes.
     #[inline]
-    pub fn no_warning_scope(&self, attributes: &Attributes) -> Result<(), Stop> {
+    pub fn no_warning_scope(&self, attributes: &Attributes) -> Result<bool, Stop> {
         if attributes.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let mut marked = false;
         for (name, _) in attributes {
             match self.annot.arena.get_string(name.txt) {
-                "internal.expansive" => return Err(Stop::Declined(Declined::Raw)),
+                "internal.expansive" => marked = true,
                 name if changes_warnings(name) => {
                     return Err(Stop::Declined(Declined::WarningAttribute));
                 }
                 _ => {}
             }
         }
-        Ok(())
+        Ok(marked)
     }
 }
 

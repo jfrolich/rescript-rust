@@ -1515,9 +1515,10 @@ pub struct TypeCheckContext<'a> {
     pub(crate) deprecated_function_call: bool,
     /// Mirrors OCaml's Clflags.transparent_modules from `-no-alias-deps`.
     pub transparent_modules: bool,
-    /// Depth inside applicative functor bodies.
-    /// Mirrors typemod.ml's `funct_body` flag for rejecting fresh module types.
-    pub(crate) applicative_functor_body_depth: usize,
+    /// Whether the module being typed is in the body of an applicative
+    /// functor, which may make no types of its own: `funct_body` of
+    /// `type_module` (typemod.ml:1256).
+    pub(crate) in_applicative_functor_body: bool,
 }
 
 /// A diagnostic from type checking.
@@ -1681,7 +1682,7 @@ impl<'a> TypeCheckContext<'a> {
             experimental_let_unwrap: false,
             deprecated_function_call: false,
             transparent_modules: false,
-            applicative_functor_body_depth: 0,
+            in_applicative_functor_body: false,
         }
     }
 
@@ -2297,7 +2298,7 @@ impl<'a> TypeCheckContext<'a> {
                 }
             } else {
                 let check = unused.next().expect("peeked");
-                run_delayed_unused_check(self, check);
+                run_delayed_unused_check(self, check)?;
             }
         }
     }
@@ -2832,6 +2833,7 @@ fn transl_type_globalized(
                     crate::types::unify(ctx, state, lowered_ty, used_ty)
                 });
                 if unified.is_err() {
+                    stop_if_raised(ctx)?;
                     ctx.restore_type_state(snapshot);
                     continue;
                 }
@@ -3174,7 +3176,7 @@ fn transl_type_aux(
             let ctyp = TypedCoreType {
                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                 ctyp_type: ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3209,7 +3211,7 @@ fn transl_type_aux(
             let ctyp = TypedCoreType {
                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(Some(name_str)),
                 ctyp_type: ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3251,7 +3253,7 @@ fn transl_type_aux(
                         tctx.typed.push_core_type(typed_ret),
                     ),
                     ctyp_type: arrow,
-                    ctyp_env: EnvRef(0),
+                    ctyp_env: EnvRef::NONE,
                     ctyp_loc: loc,
                     ctyp_attributes: styp.ptyp_attributes.clone(),
                 },
@@ -3275,7 +3277,7 @@ fn transl_type_aux(
             let ctyp = TypedCoreType {
                 ctyp_desc: TypedCoreTypeDesc::Ttyp_tuple(tctx.typed.push_core_types(typed_types)),
                 ctyp_type: tuple_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3336,6 +3338,16 @@ fn transl_type_aux(
             // typetexp.ml:373 `instance_list decl.type_params`, typetexp's
             // `Ctype.instance_list Env.empty` (typetexp.ml:61): no instance set.
             let params = crate::types::ctype::instance_list(ctx, &decl.type_params);
+            if let Some(manifest) = decl.type_manifest
+                && let manifest = ctx.repr(manifest)
+                && matches!(&*ctx.borrow_desc(manifest), TypeDesc::Tvariant(_))
+                && let Some(at) = decl
+                    .type_params
+                    .iter()
+                    .position(|&param| ctx.repr(param) == manifest)
+            {
+                crate::types::ctype::name_constrained_variant(ctx, &path, params[at], &params);
+            }
             for ((param_ty, arg_ty), arg) in
                 params.iter().zip(arg_refs.iter()).zip(parsed_args.iter())
             {
@@ -3382,7 +3394,7 @@ fn transl_type_aux(
                     tctx.typed.push_core_types(typed_args),
                 ),
                 ctyp_type: constr_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3475,7 +3487,7 @@ fn transl_type_aux(
                     name_str,
                 ),
                 ctyp_type: alias_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3585,7 +3597,7 @@ fn transl_type_aux(
                     tctx.typed.push_core_type(body_ctyp),
                 ),
                 ctyp_type: poly_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3690,7 +3702,7 @@ fn transl_type_aux(
                                         tctx.typed.push_core_type(inner_ctyp),
                                     ),
                                     ctyp_type: poly_ty,
-                                    ctyp_env: EnvRef(0),
+                                    ctyp_env: EnvRef::NONE,
                                     ctyp_loc: field_ct.ptyp_loc,
                                     ctyp_attributes: Attributes::new(),
                                 };
@@ -3845,7 +3857,7 @@ fn transl_type_aux(
             let ctyp = TypedCoreType {
                 ctyp_desc: TypedCoreTypeDesc::Ttyp_object(typed_fields, *closed),
                 ctyp_type: obj_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -4143,7 +4155,7 @@ fn transl_type_aux(
                         .map(|v| v.iter().map(|s| s.to_string()).collect()),
                 ),
                 ctyp_type: variant_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -4258,7 +4270,7 @@ fn transl_type_aux(
                         .collect(),
                 }),
                 ctyp_type: package_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -5530,6 +5542,7 @@ fn unify_head_only(
     let pattern_env = tctx.unify_state.env().unwrap_or(env);
     if let Some(decl) = crate::types::ctype::lookup_type_decl_for_path(ctx, pattern_env, &path) {
         crate::types::ctype::enforce_constraints(ctx, pattern_env, head, &decl);
+        stop_if_raised(ctx)?;
     }
     unify_pattern_types(tctx, loc, head, expected_ty)
 }
@@ -6634,7 +6647,7 @@ fn record_pattern_unresolved_label_error(
                     .collect::<Vec<_>>(),
                 // `Typecore.report_error`'s `Wrong_name` asks
                 // `get_jsx_component_props` (typecore.ml:4950-4954).
-                jsx_prop_error_info_from_record_parts(&path, labels, attrs),
+                jsx_prop_error_info_from_record_parts(tctx, &path, labels, attrs),
             ),
             _ => (Vec::new(), None),
         };
@@ -8063,7 +8076,7 @@ fn type_statement_with<'a>(
         && matches!(&*ctx.borrow_desc(ty), TypeDesc::Tvar(..))
         && ctx.get_level(ty) > ctx.get_level(tv)
     {
-        let loc = final_subexpression(tctx.arena, expr).pexp_loc;
+        let loc = source_loc(tctx.arena, final_subexpression(tctx.arena, expr));
         tctx.report_warning(loc, Warning::NonreturningStatement);
     }
 
@@ -8079,7 +8092,22 @@ fn type_statement_with<'a>(
     Ok(typed)
 }
 
-/// OCaml typecore.ml `final_subexpression`.
+/// Where OCaml's checker finds `expr`: its front end has made every `await e` a
+/// call that stands where `e` does (compiler/ml/ast_await.ml:2). One step an
+/// `await` around another.
+fn source_loc<'e>(
+    arena: &'e crate::parse_arena::ParseArena,
+    mut expr: &'e ParsedExpression,
+) -> LocIdx {
+    while let crate::parser::ast::ExpressionDesc::Pexp_await(operand) = &expr.pexp_desc {
+        expr = arena.get_expanded_expr(*operand);
+    }
+    expr.pexp_loc
+}
+
+/// OCaml typecore.ml `final_subexpression`. A `switch` on `true` and `false` is
+/// an `if` by then, in either order (compiler/frontend/bs_builtin_ppx.ml:210-243).
+/// One step a node on the way.
 fn final_subexpression<'e>(
     arena: &'e crate::parse_arena::ParseArena,
     mut sexp: &'e ParsedExpression,
@@ -8093,10 +8121,15 @@ fn final_subexpression<'e>(
             ED::Pexp_braces(braces) => braces.expr,
             ED::Pexp_ifthenelse(inner) => inner.1,
             ED::Pexp_ternary(inner) => inner.1,
-            ED::Pexp_match(inner) => match arena.case_list(inner.1).first() {
-                Some(case) => case.pc_rhs,
-                None => return sexp,
-            },
+            ED::Pexp_match(inner) => {
+                match crate::parser::parsetree_viewer::boolean_match_arms(arena, inner.1) {
+                    Some((yes, _)) => yes,
+                    None => match arena.case_list(inner.1).first() {
+                        Some(case) => case.pc_rhs,
+                        None => return sexp,
+                    },
+                }
+            }
             _ => return sexp,
         };
         sexp = arena.get_expanded_expr(next);
@@ -8108,6 +8141,8 @@ fn type_clash_context_in_statement(expr: &ParsedExpression) -> Option<ClashSite>
         crate::parser::ast::ExpressionDesc::Pexp_apply(inner) if !inner.transformed_jsx => {
             Some(ClashSite::StatementFunctionCall)
         }
+        // A call by then (compiler/ml/ast_await.ml:7).
+        crate::parser::ast::ExpressionDesc::Pexp_await(_) => Some(ClashSite::StatementFunctionCall),
         _ => None,
     }
 }
@@ -8505,7 +8540,7 @@ fn type_expect_full<'a>(
     // Typeopt.type_cannot_contain_undefined (translcore.ml:822) expand the
     // expression's type in it. Nodes built without an env get the one they
     // were typed in.
-    if typed.exp_env == EnvRef(0) {
+    if typed.exp_env == EnvRef::NONE {
         typed.exp_env = tctx.type_ctx.store_typed_env(env);
     }
     Ok(typed)
@@ -8613,7 +8648,7 @@ fn type_expect_with_recarg_unscoped<'a>(
         let arena = tctx.arena;
         let primitive = Located {
             txt: arena.promise_await_lident(),
-            loc: arena.ghost_location(arena.get_expr(*operand).pexp_loc),
+            loc: arena.ghost_location(source_loc(arena, arena.get_expanded_expr(*operand))),
         };
         return type_promise_application(tctx, env, expr, *operand, primitive, &mut expected_ty, context);
     }
@@ -8832,7 +8867,7 @@ fn type_expect_with_recarg_unscoped<'a>(
                 &typed_e1.exp_desc,
                 ExpressionDesc::Texp_break | ExpressionDesc::Texp_continue
             ) {
-                let loc = final_subexpression(tctx.arena, e1).pexp_loc;
+                let loc = source_loc(tctx.arena, final_subexpression(tctx.arena, e1));
                 tctx.report_warning(loc, Warning::NonreturningStatement);
             }
 
@@ -10250,30 +10285,38 @@ fn find_arity_suggestion_for_expression(
     find_arity_suggestion_for_function(tctx, env, tctx.arena.get_longident(lid.txt), target_arity)
 }
 
-fn function_argument_type_clash_context(typed_funct_value_path: Option<&Path>) -> ClashSite {
-    if let Some(path) = typed_funct_value_path {
-        if is_comparison_operator_name(path.head_name()) {
-            return ClashSite::ComparisonOperator;
-        }
-
-        if path.head_name() == "++" {
-            return ClashSite::StringConcat;
-        }
-
-        if let Some((for_float, operator)) = math_operator_from_name(path.head_name()) {
-            return ClashSite::MathOperator {
-                for_float,
-                operator,
-                is_constant: None,
-            };
-        }
-
-        if path.name_eq("Primitive_promise.unsafe_await") {
-            return ClashSite::Await;
-        }
+/// `type_clash_context_from_function` (error_message_utils.ml:820): an
+/// operator is recognised by the unqualified name the source wrote, whatever
+/// it is bound to, and an `await` by its syntax. Cost: O(1).
+fn function_argument_type_clash_context(
+    arena: &ParseArena,
+    typed_funct: &Expression,
+    is_await: bool,
+) -> ClashSite {
+    if is_await {
+        return ClashSite::Await;
     }
-
-    ClashSite::FunctionCall
+    let ExpressionDesc::Texp_ident(_, lid, _) = &typed_funct.exp_desc else {
+        return ClashSite::FunctionCall;
+    };
+    let Longident::Lident(name) = arena.get_longident(lid.txt) else {
+        return ClashSite::FunctionCall;
+    };
+    let name = arena.get_string(*name);
+    if is_comparison_operator_name(name) {
+        return ClashSite::ComparisonOperator;
+    }
+    if name == "++" {
+        return ClashSite::StringConcat;
+    }
+    match math_operator_from_name(name) {
+        Some((for_float, operator)) => ClashSite::MathOperator {
+            for_float,
+            operator,
+            is_constant: None,
+        },
+        None => ClashSite::FunctionCall,
+    }
 }
 
 fn math_operator_constant_text(expr: &ParsedExpression) -> Option<StrIdx> {
@@ -10375,7 +10418,7 @@ fn type_application_parts(
             .find(|(label, _)| !matches!(label, ArgLabel::Nolabel))
     {
         return Err(TypeCoreError::MisplacedLabelSyntax {
-            loc: tctx.arena.get_expanded_expr(*arg_idx).pexp_loc,
+            loc: source_loc(tctx.arena, tctx.arena.get_expanded_expr(*arg_idx)),
         });
     }
 
@@ -10484,6 +10527,8 @@ fn type_application_parts(
     let inferred = Expected::Infer {
         level: ctx.current_level(), site: InferenceSite::ApplicationFunction,
     };
+    let is_await = matches!(&callee, ApplicationCallee::Promise(lid)
+        if matches!(tctx.arena.get_longident(lid.txt), Longident::Ldot(_, name) if tctx.arena.get_string(*name) == "unsafe_await"));
     let typed_funct = match callee {
         ApplicationCallee::Source(funct) => {
             tctx.deprecated_function_call = true;
@@ -10496,10 +10541,6 @@ fn type_application_parts(
         }
     };
     let funct_loc = typed_funct.exp_loc;
-    let typed_funct_value_path = match &typed_funct.exp_desc {
-        ExpressionDesc::Texp_ident(path, _, _) => Some(*path),
-        _ => None,
-    };
 
     // Backport of upstream #8359:
     // Lowered syntax like `dict{...}` and async wrappers becomes a regular
@@ -10518,7 +10559,7 @@ fn type_application_parts(
     let function_arg_context = if transformed_jsx {
         ClashSite::JsxComponent
     } else {
-        function_argument_type_clash_context(typed_funct_value_path.as_ref())
+        function_argument_type_clash_context(tctx.arena, &typed_funct, is_await)
     };
 
     let lowered_ty = crate::types::ctype::instance_in(ctx, env, typed_funct.exp_type);
@@ -10571,7 +10612,7 @@ fn type_application_parts(
         );
         if ctx.get_level(uncommitted_funct_ty) >= ctx.get_level(ret) && !is_identity {
             for (_, arg) in args {
-                tctx.report_warning(tctx.arena.get_expanded_expr(*arg).pexp_loc, Warning::UnusedArgument);
+                tctx.report_warning(source_loc(tctx.arena, tctx.arena.get_expanded_expr(*arg)), Warning::UnusedArgument);
             }
         }
         let arrow = ctx.new_type(TypeDesc::Tarrow { args: params, ret });
@@ -10651,7 +10692,7 @@ fn type_application_parts(
             let call_is_optional = call_label.is_optional();
             if !param.label().is_optional() && call_is_optional {
                 tctx.report_warning(
-                    arg_expr.pexp_loc,
+                    source_loc(tctx.arena, arg_expr),
                     Warning::NonoptionalLabel {
                         name: label_name.to_string(),
                     },
@@ -10761,7 +10802,7 @@ fn type_application_parts(
                 TypeDesc::Tarrow { .. }
             ) {
                 return Err(TypeCoreError::ApplyWrongLabel {
-                    loc: arg_expr.pexp_loc,
+                    loc: source_loc(tctx.arena, arg_expr),
                     label: *label,
                     ty: if argument_thunks.len() >= function_arity {
                         typed_funct.exp_type
@@ -11036,7 +11077,7 @@ fn report_unused_match_cases(
     level: i32,
     ty_arg_check: TypeExprRef,
     check_ambiguous: bool,
-) {
+) -> TypeCoreResult<()> {
     // `unused_check ()` (typecore.ml:4483-4490): delayed when the match
     // contains polymorphic variants or needed `init_env`.
     let check_ambiguous = check_ambiguous
@@ -11044,12 +11085,12 @@ fn report_unused_match_cases(
             .warning_config
             .is_active(&Warning::AmbiguousPattern { vars: Vec::new() });
     if !unused_check_is_active(tctx) && !check_ambiguous {
-        return;
+        return Ok(());
     }
     if let [case] = cases
         && unused_check_is_trivial(tctx.type_ctx, &tctx.typed, tctx.typed.pattern(case.c_lhs), case.c_guard.is_some())
     {
-        return;
+        return Ok(());
     }
     let check_cases: Vec<UnusedCheckCase> = cases
         .iter()
@@ -11071,7 +11112,7 @@ fn report_unused_match_cases(
         level,
         ty_arg_check,
         check_ambiguous,
-    );
+    )
 }
 
 /// Delay [`check_absent_variant`] for the patterns of one match, one of which
@@ -11120,16 +11161,16 @@ fn report_unused_match_pattern(
     delayed: bool,
     level: i32,
     ty_arg_check: TypeExprRef,
-) {
+) -> TypeCoreResult<()> {
     if !unused_check_is_active(tctx) || unused_check_is_trivial(tctx.type_ctx, &tctx.typed, tctx.typed.pattern(lhs), false) {
-        return;
+        return Ok(());
     }
     let case = UnusedCheckCase {
         lhs,
         guarded: false,
         guard_idents: None,
     };
-    register_unused_match_check(tctx, env, vec![case], delayed, level, ty_arg_check, false);
+    register_unused_match_check(tctx, env, vec![case], delayed, level, ty_arg_check, false)
 }
 
 /// `check_unused` of one unguarded case without or-patterns: with no
@@ -11170,7 +11211,7 @@ fn register_unused_match_check(
     level: i32,
     ty_arg_check: TypeExprRef,
     check_ambiguous: bool,
-) {
+) -> TypeCoreResult<()> {
     let warning_config = tctx.warning_config.clone();
     if delayed {
         let seq = tctx.next_delayed_check_seq();
@@ -11190,6 +11231,7 @@ fn register_unused_match_check(
             check_ambiguous,
             seq,
         });
+        Ok(())
     } else {
         run_unused_check(
             tctx,
@@ -11199,11 +11241,11 @@ fn register_unused_match_check(
             cases,
             warning_config,
             check_ambiguous,
-        );
+        )
     }
 }
 
-fn run_delayed_unused_check(tctx: &mut TypeCheckContext<'_>, check: DelayedUnusedCheck) {
+fn run_delayed_unused_check(tctx: &mut TypeCheckContext<'_>, check: DelayedUnusedCheck) -> TypeCoreResult<()> {
     let cases = check
         .cases
         .iter()
@@ -11225,7 +11267,7 @@ fn run_delayed_unused_check(tctx: &mut TypeCheckContext<'_>, check: DelayedUnuse
         cases,
         check.warning_config,
         check.check_ambiguous,
-    );
+    )
 }
 
 fn run_unused_check(
@@ -11236,7 +11278,7 @@ fn run_unused_check(
     cases: Vec<UnusedCheckCase>,
     warning_config: WarningConfig,
     check_ambiguous: bool,
-) {
+) -> TypeCoreResult<()> {
     tctx.drain_open_slot_uses();
     let saved = std::mem::replace(&mut tctx.warning_config, warning_config);
     let expected_ty = crate::types::ctype::instance_in(tctx.type_ctx, env, ty_arg_check);
@@ -11246,8 +11288,8 @@ fn run_unused_check(
     // case patterns; see [`PatCase`].
     let mut ta = std::mem::take(&mut tctx.typed);
     let refs: Vec<_> = cases.iter().map(|case| PatCase { lhs: case.lhs, guarded: case.guarded }).collect();
-    parmatch_check_unused(tctx, &mut ta, env, level, expected_ty, &refs);
-    if check_ambiguous {
+    let checked = parmatch_check_unused(tctx, &mut ta, env, level, expected_ty, &refs);
+    if checked.is_ok() && check_ambiguous {
         // Parmatch.check_ambiguous_bindings (typecore.ml:4486), which lowers
         // the dict patterns of the cases.
         let pats: Vec<&Pattern> = cases.iter().map(|case| ta.pattern(case.lhs)).collect();
@@ -11277,6 +11319,7 @@ fn run_unused_check(
     exhaust_shadow::after_unused(shadow);
     tctx.drain_open_slot_uses();
     tctx.warning_config = saved;
+    checked
 }
 
 fn collect_expression_ident_heads(ta: &TypedArena, exp: TExprIdx, ids: &mut Vec<Ident>) {
@@ -11756,7 +11799,7 @@ fn type_cases(
     };
     let ty_arg_check = if do_init { subst_for_saving_copy(ctx, ty_arg) } else { ty_arg };
     let partial = if partial_flag {
-        parmatch_check_partial(tctx, env, lev, None, ty_arg_check, loc, &case_refs(&typed))
+        parmatch_check_partial(tctx, env, lev, None, ty_arg_check, loc, &case_refs(&typed))?
     } else {
         crate::types::typedtree::Partial::Partial
     };
@@ -11770,7 +11813,7 @@ fn type_cases(
         delay_absent_check(tctx, None, typed.iter().map(|case| case.c_lhs));
     }
     let delayed = do_init || contains_polyvars;
-    report_unused_match_cases(tctx, env, &typed, delayed, lev, ty_arg_check, true);
+    report_unused_match_cases(tctx, env, &typed, delayed, lev, ty_arg_check, true)?;
     Ok((typed, partial))
 }
 
@@ -11923,7 +11966,7 @@ fn type_match_cases<'a>(
         {
             pressure_variants_on_match_cases(tctx, env, &pending_cases);
             for pending in pending_cases.iter_mut() {
-                finalize_variant_in_pattern(tctx, env, &pending.typed_pat, false);
+                finalize_variant_in_pattern(tctx, env, &pending.typed_pat, false)?;
             }
         }
         // OCaml typecore.ml:4422-4423: "Contaminating" unifications start here.
@@ -12192,6 +12235,18 @@ fn type_match(
     })
 }
 
+/// For a caller that goes on after a failed comparison (`try .. with Unify _`):
+/// the error of a package type is not a `Unify` and ends the unit. The driver
+/// reports it, whatever error ends the check. O(1).
+fn stop_if_raised(ctx: &crate::types::context::TypeContext) -> TypeCoreResult<()> {
+    match ctx.package_type_error() {
+        Some(error) => Err(TypeCoreError::ModuleError(Box::new(
+            error.at(LocIdx::none()),
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Finalize variant patterns: convert Reither fields to Rpresent in open rows.
 /// Matches OCaml's finalize_variant (typecore.ml:358-385).
 fn finalize_variant_in_pattern(
@@ -12199,9 +12254,9 @@ fn finalize_variant_in_pattern(
     env: &Env,
     pat: &Pattern,
     convert_closed_reither: bool,
-) {
+) -> TypeCoreResult<()> {
     let node = FinalizeVariantNode::of(&tctx.typed, pat);
-    finalize_variant_node(tctx, env, node, convert_closed_reither);
+    finalize_variant_node(tctx, env, node, convert_closed_reither)
 }
 
 /// What [`finalize_variant_in_pattern`] reads from one pattern node, copied
@@ -12248,7 +12303,7 @@ fn finalize_variant_node(
     env: &Env,
     node: FinalizeVariantNode,
     convert_closed_reither: bool,
-) {
+) -> TypeCoreResult<()> {
     let FinalizeVariantNode {
         variant,
         pat_type,
@@ -12286,12 +12341,12 @@ fn finalize_variant_node(
                     );
                     if let Some(arg_pat) = arg.as_ref() {
                         for ty in types {
-                            let _ = unify_pattern_types(
+                            unify_pattern_types(
                                 tctx,
                                 tctx.typed.pattern(*arg_pat).pat_loc,
                                 tctx.typed.pattern(*arg_pat).pat_type,
                                 ty,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -12342,8 +12397,9 @@ fn finalize_variant_node(
 
     for child in children {
         let child = FinalizeVariantNode::of(&tctx.typed, tctx.typed.pattern(child));
-        finalize_variant_node(tctx, env, child, convert_closed_reither);
+        finalize_variant_node(tctx, env, child, convert_closed_reither)?;
     }
+    Ok(())
 }
 
 /// OCaml `contains_gadt` (typecore.ml:2369-2388): whether a constructor of a
@@ -13622,7 +13678,7 @@ fn type_function_nary(
             // typecore.ml:4040-4042.
             if typed_pattern_has_variant(&tctx.typed, &typed) {
                 parmatch_pressure_variants(tctx, env, &[&typed]);
-                finalize_variant_in_pattern(tctx, env, &typed, false);
+                finalize_variant_in_pattern(tctx, env, &typed, false)?;
             }
             // typecore.ml:4043: `List.iter (fun f -> f ()) !pattern_force`.
             run_globalize_forces(tctx, &body_env, state.take_globalize_forces())?;
@@ -13821,7 +13877,7 @@ fn type_function_nary(
                     lhs: typed,
                     guarded: false,
                 }],
-            );
+            )?;
             if contains_polyvars {
                 delay_absent_check(tctx, Some(env), std::iter::once(typed));
             }
@@ -13832,7 +13888,7 @@ fn type_function_nary(
                 do_init || contains_polyvars,
                 check_level,
                 ty_arg_check,
-            );
+            )?;
             partial
         };
         let fp_has_default = opt_param.is_some();
@@ -13881,7 +13937,7 @@ fn type_function_nary(
         },
         loc,
         exp_type,
-        EnvRef(0),
+        EnvRef::NONE,
     );
     Ok(tctx.typed.with_exp_attributes(node, attributes.to_vec().into()))
 }
@@ -14122,7 +14178,7 @@ fn type_for_of(
                 _ => vec![(typed.exp_type, async_iter_ty)],
             };
             return Err(TypeCoreError::ExprTypeClash {
-                loc: iterable_expr.pexp_loc,
+                loc: source_loc(tctx.arena, iterable_expr),
                 trace,
                 context: None,
                 env: Some(tctx.type_ctx.store_typed_env(env)),
@@ -14141,6 +14197,7 @@ fn type_for_of(
         match unify_through_private(ctx, env, typed.exp_type, iterable_ty) {
             Ok(()) => typed,
             Err(iterable_error) => {
+                stop_if_raised(ctx)?;
                 ctx.restore_type_state(iterable_snapshot);
 
                 let array_snapshot = ctx.snapshot_type_state();
@@ -14161,7 +14218,7 @@ fn type_for_of(
                             _ => vec![(typed.exp_type, iterable_ty)],
                         };
                         return Err(TypeCoreError::ExprTypeClash {
-                            loc: iterable_expr.pexp_loc,
+                            loc: source_loc(tctx.arena, iterable_expr),
                             trace,
                             context: None,
                             env: Some(tctx.type_ctx.store_typed_env(env)),
@@ -15265,6 +15322,8 @@ fn type_record(
     let expected_record_info =
         extract_concrete_record_type_info(expected_ty, env, &mut tctx.persistent_env, ctx);
     let mut record_opath_ty = expected_record_info.as_ref().map(|_| expected_ty);
+    // The type a report names: `p0` of `opath` (3114), as it was written.
+    let mut written_record_ty = expected_ty;
     // OCaml Pexp_record(None) (typecore.ml:2740-2746): `ty_record` is the
     // expected type only when it is a concrete record, else `newvar ()`; it is
     // unified with `instance env ty_expected` after the labels are typed.
@@ -15302,6 +15361,7 @@ fn type_record(
                 crate::types::generalize_structure(ctx, ctx.current_level(), ty);
                 record_ty = ty;
                 record_opath_ty = Some(record_ty);
+                written_record_ty = base_expr.exp_type;
             } else {
                 record_ty = ctx.new_var(None);
             }
@@ -15424,7 +15484,7 @@ fn type_record(
         // `Label.disambiguate` with the expected record path: a qualified
         // label of another type raises `Name_type_mismatch`
         // (typecore.ml:919-939).
-        if let Some(record_opath_ty) = record_opath_ty
+        if record_opath_ty.is_some()
             && let Some(err) = qualified_label_name_type_mismatch(
                 field.lid.loc,
                 resolved_lid,
@@ -15432,7 +15492,7 @@ fn type_record(
                 env,
                 &mut tctx.persistent_env,
                 ctx,
-                record_opath_ty,
+                written_record_ty,
             )
         {
             return Err(err);
@@ -15663,7 +15723,7 @@ fn type_record(
 
                     if field.opt && !env_label.lbl_optional {
                         return Err(TypeCoreError::FieldNotOptional {
-                            loc: tctx.arena.get_expanded_expr(field.expr).pexp_loc,
+                            loc: source_loc(tctx.arena, tctx.arena.get_expanded_expr(field.expr)),
                             name: env_label.lbl_name.to_string(),
                             typ: env_label.lbl_res,
                         });
@@ -15821,7 +15881,7 @@ fn type_record(
             let field_input_ty = if label_desc.lbl_optional && !field.opt {
                 let value = optional_field_value(tctx, env, label_desc.lbl_arg)?;
                 if let Some(option_ty) = value.option_to_unify {
-                    let loc = tctx.arena.get_expanded_expr(field.expr).pexp_loc;
+                    let loc = source_loc(tctx.arena, tctx.arena.get_expanded_expr(field.expr));
                     let field_ty = crate::types::ctype::instance_in(ctx, env, label_desc.lbl_arg);
                     unify_expression_types(tctx, loc, option_ty, field_ty, field_context)?;
                 }
@@ -15880,7 +15940,7 @@ fn type_record(
             // typecore.ml:2373-2379 builds `Some e` with `~loc:e.pexp_loc`
             // before typing, so it keeps the field expression's own location
             // (for `{ open M; body }` the block's, not the body's).
-            let wrapped_loc = tctx.arena.get_expanded_expr(field.expr).pexp_loc;
+            let wrapped_loc = source_loc(tctx.arena, tctx.arena.get_expanded_expr(field.expr));
             let wrapped_env = typed_expr.exp_env;
             Expression::new(
                 ExpressionDesc::Texp_construct(
@@ -16130,12 +16190,23 @@ fn jsx_component_name_from_props_path(path: &Path) -> Option<String> {
     }
 }
 
+/// `get_jsx_component_props` (error_message_utils.ml:904), which asks by name:
+/// `fragmentProps` of a module named as the configured JSX module, or a
+/// `props` that carries the attribute of a component's props.
 fn jsx_prop_error_info_from_record_parts(
+    tctx: &TypeCheckContext<'_>,
     path: &Path,
     labels: &[crate::types::decl::LabelDeclaration],
     attrs: &[crate::types::decl::Attribute],
 ) -> Option<JsxPropErrorInfo> {
-    let jsx_type = if path.last() == "fragmentProps" {
+    let jsx_module = tctx
+        .persistent_env
+        .as_ref()
+        .map_or("React", |env| env.jsx_module());
+    let is_fragment = matches!(path.view(), PathView::Pdot(parent, name, _)
+        if name.as_str() == "fragmentProps"
+            && matches!(parent.view(), PathView::Pident(id) if id.name() == jsx_module));
+    let jsx_type = if is_fragment {
         JsxPropKind::Fragment
     } else if path.last() == "props" && attributes_include_jsx_component_props(attrs) {
         JsxPropKind::CustomComponent
@@ -16163,7 +16234,7 @@ fn jsx_prop_error_info_for_record_ty(
     let crate::types::TypeKind::TypeRecord(labels, _repr) = &decl.type_kind else {
         return None;
     };
-    jsx_prop_error_info_from_record_parts(&path, labels, &decl.type_attributes)
+    jsx_prop_error_info_from_record_parts(tctx, &path, labels, &decl.type_attributes)
 }
 
 fn wrong_record_field_name_error(
@@ -16184,7 +16255,7 @@ fn wrong_record_field_name_error(
         .map(|label| label.ld_id.name().to_string())
         .collect::<Vec<_>>();
     let jsx_component_info =
-        jsx_prop_error_info_from_record_parts(&path, labels, &decl.type_attributes);
+        jsx_prop_error_info_from_record_parts(tctx, &path, labels, &decl.type_attributes);
 
     Some(TypeCoreError::WrongName {
         loc,
@@ -17020,6 +17091,7 @@ fn type_coerce(
             let coerce_result =
                 crate::types::unify(ctx, &mut coerce_unify_state, typed_inner.exp_type, enlarged);
             if coerce_result.is_err() {
+                stop_if_raised(ctx)?;
                 ctx.restore_type_state(coerce_snapshot);
                 false
             } else {
@@ -17159,7 +17231,7 @@ fn type_open(
     Ok(prepend_exp_extra(
         &mut tctx.typed,
         typed_body,
-        crate::types::typedtree::ExpExtra::Texp_open(*override_flag, path, *lid, EnvRef(0)),
+        crate::types::typedtree::ExpExtra::Texp_open(*override_flag, path, *lid, EnvRef::NONE),
         loc,
         attributes.to_vec().into(),
     ))
@@ -17458,7 +17530,7 @@ fn type_object_get(
         Ok(ty) => ty,
         Err(_) => {
             return Err(TypeCoreError::UndefinedMethod {
-                loc: Some(obj_expr.pexp_loc),
+                loc: Some(source_loc(tctx.arena, obj_expr)),
                 ty: typed_obj.exp_type,
                 method: field.txt.to_string(),
                 alternatives: object_valid_fields(ctx, env, typed_obj.exp_type),
@@ -17479,7 +17551,7 @@ fn type_object_get(
             ),
             loc,
             field_ty,
-            EnvRef(0),
+            EnvRef::NONE,
         );
         tctx.typed
             .with_exp_attributes(typed_node, attributes.to_vec().into())
@@ -17517,7 +17589,7 @@ fn type_object_set(
     let typ = match field_typ {
         Err(crate::types::ctype::ObjectFieldWriteError::OwriteMissing) => {
             return Err(TypeCoreError::UndefinedMethod {
-                loc: Some(obj_expr.pexp_loc),
+                loc: Some(source_loc(tctx.arena, obj_expr)),
                 ty: typed_obj.exp_type,
                 method: field.txt.to_string(),
                 alternatives: object_valid_fields(ctx, env, typed_obj.exp_type),
@@ -17547,7 +17619,7 @@ fn type_object_set(
             ),
             loc,
             unit_ty,
-            EnvRef(0),
+            EnvRef::NONE,
         );
         tctx.typed
             .with_exp_attributes(typed_node, attributes.to_vec().into())
@@ -17585,7 +17657,7 @@ fn type_object_field_value(
         None => {
             let typ = object_field_use_type(tctx, env, typ).map_err(|err| {
                 TypeCoreError::ExprTypeClash {
-                    loc: svalue.pexp_loc,
+                    loc: source_loc(tctx.arena, svalue),
                     trace: match err {
                         TypeError::Unify(trace) => trace,
                         _ => vec![],
@@ -17658,7 +17730,7 @@ fn type_object_literal(
             ExpressionDesc::Texp_object_literal(fields),
             loc,
             exp_type,
-            EnvRef(0),
+            EnvRef::NONE,
         );
         tctx.typed
             .with_exp_attributes(typed_node, attributes.to_vec().into())
@@ -18416,7 +18488,7 @@ fn type_letmodule(
             ),
             loc,
             letmodule_ty,
-            EnvRef(0),
+            EnvRef::NONE,
         );
         tctx.typed
             .with_exp_attributes(typed_node, attributes.to_vec().into())
@@ -18717,7 +18789,7 @@ fn type_pack(
             &mut tctx.persistent_env,
             ctx,
         )
-        .unwrap_or(crate::types::decl::ModuleType::MtyIdent(pack_path));
+        .map_err(|error| TypeCoreError::ModuleError(Box::new(error.at(typed_module_loc))))?;
         // Matches compiler/ml/typemod.ml:1713-1718: after constructing the
         // constrained module type, each package argument is unified with a
         // fresh variable under the shadowed package env from
@@ -18875,7 +18947,7 @@ fn module_type_from_package_binding(
             crate::types::typemod::TypeModError::IncompletePackedModule { loc, ty: expanded },
         )));
     }
-    Ok(crate::types::typemod::modtype_of_package(
+    crate::types::typemod::modtype_of_package(
         env,
         &path,
         &ctx.package_lids(lids),
@@ -18884,7 +18956,7 @@ fn module_type_from_package_binding(
         &mut tctx.persistent_env,
         ctx,
     )
-    .unwrap_or(crate::types::decl::ModuleType::MtyIdent(path)))
+    .map_err(|error| TypeCoreError::ModuleError(Box::new(error.at(loc))))
 }
 
 /// Type an ordinary body under unpacked parameter modules.
@@ -19008,7 +19080,7 @@ fn type_body_with_module_unpacks(
         ),
         mod_loc: unpack.loc_idx,
         mod_type: decl_mty,
-        mod_env: EnvRef(0),
+        mod_env: tctx.type_ctx.store_typed_env(env),
         mod_attributes: Attributes::new(),
     };
 
@@ -20713,8 +20785,7 @@ fn report_let_partial_match_warnings<'a>(
             &binding.vb_attributes,
             false,
             |tctx| {
-                report_let_partial_match_warning(tctx, env, binding);
-                Ok::<(), TypeCoreError>(())
+                report_let_partial_match_warning(tctx, env, binding)
             },
         )?;
     }
@@ -20725,7 +20796,7 @@ fn report_let_partial_match_warning<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
     binding: &ValueBinding,
-) {
+) -> TypeCoreResult<()> {
     let ctx = tctx.type_ctx;
     {
         // OCaml compiler/ml/typecore.ml:4680-4700 computes the LetUnwrap
@@ -20764,8 +20835,9 @@ fn report_let_partial_match_warning<'a>(
             tctx.typed.pattern(binding.vb_pat).pat_type,
             tctx.typed.pattern(binding.vb_pat).pat_loc,
             &[case],
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Type check let bindings.
@@ -20929,7 +21001,7 @@ fn type_let_bindings(
         for typed_pat in typed_patterns.iter_mut() {
             if typed_pattern_has_variant(&tctx.typed, typed_pat) {
                 parmatch_pressure_variants(tctx, env, &[&*typed_pat]);
-                finalize_variant_in_pattern(tctx, env, typed_pat, false);
+                finalize_variant_in_pattern(tctx, env, typed_pat, false)?;
             }
         }
         // typecore.ml:4569: `List.iter (fun f -> f ()) force`.
@@ -21256,7 +21328,7 @@ pub fn type_expression<'a>(
             Ok(()) => {}
             Err(TypeError::Unify(_)) => {
                 tctx.report_warning(
-                    expr.pexp_loc,
+                    source_loc(tctx.arena, expr),
                     Warning::BsToplevelExpressionUnit {
                         return_type: Some(format_toplevel_return_type(
                             type_ctx,
@@ -21265,12 +21337,13 @@ pub fn type_expression<'a>(
                         is_function_call: matches!(
                             &expr.pexp_desc,
                             crate::parser::ast::ExpressionDesc::Pexp_apply(_)
+                                | crate::parser::ast::ExpressionDesc::Pexp_await(_)
                         ),
                     },
                 );
             }
             Err(TypeError::TagsConflict(_, _)) => {
-                tctx.report_warning(expr.pexp_loc, warning_probe);
+                tctx.report_warning(source_loc(tctx.arena, expr), warning_probe);
             }
             Err(_) => {}
         }
@@ -24478,7 +24551,7 @@ fn qualified_label_name_type_mismatch(
         return None;
     }
 
-    let mut alternatives = Vec::new();
+    let mut candidate_paths = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
         let Some(candidate_path) = label_result_path(ctx, candidate) else {
             continue;
@@ -24492,18 +24565,31 @@ fn qualified_label_name_type_mismatch(
         ) {
             return None;
         }
-        alternatives.push((candidate_path, candidate_path));
+        candidate_paths.push(candidate_path);
     }
 
-    if alternatives.is_empty() {
+    if candidate_paths.is_empty() {
         return None;
     }
+    // `NameChoice.disambiguate` (typecore.ml:1040-1057) expands each path for
+    // the report only.
+    let mut expand = |path: &Path| {
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
+    };
+    let written = match &*ctx.get_desc(ctx.repr(expected_record_ty)) {
+        TypeDesc::Tconstr { path, .. } => *path,
+        _ => expected_path,
+    };
+    let expected = (written, expand(&expected_path));
+    let alternatives = (candidate_paths.iter())
+        .map(|path| (*path, expand(path)))
+        .collect();
 
     Some(TypeCoreError::NameTypeMismatch {
         loc,
         kind: "record".to_string(),
         lid: lid.clone(),
-        expected: (expected_path, expected_path),
+        expected,
         alternatives,
     })
 }
@@ -26800,7 +26886,7 @@ fn build_functor_application_components(
     let mut applied_mty = match functor_path.view() {
         PathView::Pident(_) => {
             let stored = env.local_module_components_shared(functor_path)?;
-            stored.instantiate_functor_result_for_application(arg_path, ctx)?
+            stored.instantiate_functor_result_for_application(arg_path, pers_env, ctx)?
         }
         PathView::Pdot(parent, module_name, _) => {
             // OCaml compiler/ml/env.ml:781-793 resolves the functor path with
@@ -26822,7 +26908,7 @@ fn build_functor_application_components(
                 },
             )
             .flatten()?;
-            stored.instantiate_functor_result_for_application(arg_path, ctx)?
+            stored.instantiate_functor_result_for_application(arg_path, pers_env, ctx)?
         }
         PathView::Papply(_, _) => unreachable!("every application was taken off"),
     };
@@ -26838,7 +26924,7 @@ fn build_functor_application_components(
                 md_path: None,
             },
         );
-        applied_mty = functor.instantiate_functor_result_for_application(arg_path, ctx)?;
+        applied_mty = functor.instantiate_functor_result_for_application(arg_path, pers_env, ctx)?;
         applied_path = Path::papply(applied_path, *arg_path);
     }
 
@@ -28819,7 +28905,7 @@ impl crate::types::parmatch::Oracle for TypecoreParmatchOracle<'_, '_> {
         kind: crate::types::parmatch::PredKind,
         u: Pattern,
         loc: Option<LocIdx>,
-    ) -> Option<Pattern> {
+    ) -> TypeCoreResult<Option<Pattern>> {
         let (mode, explode) = match kind {
             crate::types::parmatch::PredKind::Partial => {
                 (PatternMode::Normal, self.partial_explode)
@@ -28955,7 +29041,7 @@ impl crate::types::parmatch::Oracle for TranslParmatchOracle<'_> {
         _kind: crate::types::parmatch::PredKind,
         _u: Pattern,
         _loc: Option<LocIdx>,
-    ) -> Option<Pattern> {
+    ) -> TypeCoreResult<Option<Pattern>> {
         not_in_translation("pred")
     }
 
@@ -29074,7 +29160,7 @@ fn partial_pred(
     expected_ty: TypeExprRef,
     u: &Pattern,
     loc: Option<LocIdx>,
-) -> Option<Pattern> {
+) -> TypeCoreResult<Option<Pattern>> {
     let ctx = tctx.type_ctx;
     let old_constructors = std::mem::take(&mut tctx.generated_pattern_constructors);
     // `type_pat ~constrs ~labels` (typecore.ml:1915): Conv's tables.
@@ -29110,7 +29196,7 @@ fn partial_pred(
         tctx.unify_state.restore_backtrack_state(unify_snapshot);
         tctx.diagnostics.truncate(diagnostic_len);
         or_splits = state.or_splits;
-        if result.is_ok() || !or_splits.backtrack() {
+        if result.is_ok() || ctx.package_type_error().is_some() || !or_splits.backtrack() {
             break result;
         }
     };
@@ -29124,7 +29210,9 @@ fn partial_pred(
     tctx.generated_pattern_constructors = old_constructors;
     tctx.generated_pattern_labels = old_labels;
     tctx.generated_pattern_rests = old_rests;
-    result.ok()
+    // `with Error _` (typecore.ml:1939): the error of a package type is none.
+    stop_if_raised(ctx)?;
+    Ok(result.ok())
 }
 
 pub(crate) fn untype_constant(constant: &Constant, arena: &ParseArena) -> ParsedConstant {
@@ -29658,7 +29746,7 @@ fn parmatch_check_partial(
     expected_ty: TypeExprRef,
     loc: LocIdx,
     cases: &[PatCase],
-) -> crate::types::typedtree::Partial {
+) -> TypeCoreResult<crate::types::typedtree::Partial> {
     #[cfg(test)]
     let shadow = exhaust_shadow::partial(tctx, env, level, hint, expected_ty, loc, cases);
     // An unguarded irrefutable case makes `exhaust` answer `Rnone` without
@@ -29672,7 +29760,7 @@ fn parmatch_check_partial(
     {
         #[cfg(test)]
         exhaust_shadow::after_partial(shadow, cases.len(), &crate::types::parmatch::Partiality::Total);
-        return crate::types::typedtree::Partial::Total;
+        return Ok(crate::types::typedtree::Partial::Total);
     }
     // `check_partial_gadt` lowers the dict patterns of the cases.
     let mut ta = std::mem::take(&mut tctx.typed);
@@ -29690,12 +29778,13 @@ fn parmatch_check_partial(
     let partiality = pm.check_partial(hint, loc, &refs);
     drop(pm);
     tctx.typed = ta;
+    let partiality = partiality?;
     #[cfg(test)]
     exhaust_shadow::after_partial(shadow, cases.len(), &partiality);
-    match partiality {
+    Ok(match partiality {
         crate::types::parmatch::Partiality::Partial => crate::types::typedtree::Partial::Partial,
         crate::types::parmatch::Partiality::Total => crate::types::typedtree::Partial::Total,
-    }
+    })
 }
 
 /// A match case's pattern side, for the exhaustiveness checks.
@@ -29745,7 +29834,7 @@ fn parmatch_check_unused(
     level: i32,
     expected_ty: TypeExprRef,
     cases: &[PatCase],
-) {
+) -> TypeCoreResult<()> {
     // `check_unused` lowers the dict patterns of the cases.
     let lowered = lower_case_dict_patterns(tctx.type_ctx, ta, cases);
     let cases = &lowered_case_refs(ta, &lowered);
@@ -29758,7 +29847,7 @@ fn parmatch_check_unused(
         none_type: None,
     };
     let mut pm = crate::types::parmatch::Parmatch::new(oracle, ta);
-    pm.check_unused(cases);
+    pm.check_unused(cases)
 }
 
 #[cfg(test)]

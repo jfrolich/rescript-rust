@@ -2159,27 +2159,13 @@ fn build_package_compiler_options(
     let runtime_path = get_runtime_path(&package.config, project_context).ok();
 
     let gentype_context = package.config.gentype_config.as_ref().map(|_| {
-        build_command_state.gentype_context(&package.path, || {
+        let list_dependencies =
+            || packages::list_gentype_dependencies(&package.config, &build_state.packages);
+        build_command_state.gentype_context(&package.path, list_dependencies, || {
             // Mirrors the bsc CLI path in compiler/bsc/rescript_compiler_main.ml:300-343:
             // rewatch first materializes the exact -bs-gentype-* flags, then the
             // Rust compiler builds GenTypeConfig.t from that flag stream.
             let current_package_dirs: &[PathBuf] = package.gentype_dirs.as_deref().unwrap_or(&[]);
-            let dep_paths: Vec<(String, PathBuf)> = package
-                .config
-                .dependencies
-                .as_ref()
-                .map(|deps| {
-                    deps.iter()
-                        .filter_map(|dep| {
-                            let name = dep.name();
-                            build_state
-                                .packages
-                                .get(name)
-                                .map(|pkg| (name.to_string(), pkg.path.clone()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
             // OCaml bsc wires -bs-project-root into GenTypeConfig.project_root at
             // compiler/bsc/rescript_compiler_main.ml:266-269 before
             // compiler/gentype/GenTypeConfig.ml:124-131 builds Config.t.
@@ -2190,7 +2176,7 @@ fn build_package_compiler_options(
             gentype_args.extend(package.config.get_gentype_args(
                 current_package_dirs,
                 Some(project_context.get_root_path()),
-                &dep_paths,
+                &[],
             ));
             rescript_compiler::gentype::config::build_config_from_cli_args(
                 package.config.get_namespace().to_suffix(),
@@ -2275,6 +2261,7 @@ fn build_package_compiler_options(
         open_modules,
         collect_unit_reads: true,
         warning_locations: None,
+        unlocated_interfaces: !build_command_state.parses_with_locations(),
         warning_specs: parsed_flags.warning_specs,
         warning_error_specs: parsed_flags.warning_error_specs,
         source_map,
@@ -3967,7 +3954,16 @@ fn compile_with_location_retry<T>(
         let fallback = || derived_fallback(ast, true);
         let fallback = matches!(located, StoredAst::Structure(_)).then_some(
             &fallback as rescript_compiler::driver::DerivedFallback<'_>);
-        return compile(&located, &options, fallback);
+        let result = compile(&located, &options, fallback);
+        if matches!(&result, Err(error) if matches!(
+            error.downcast_ref::<LocationRetry>(), Some(LocationRetry::Diagnostic)))
+        {
+            // A warning is at a declaration of another module.
+            build
+                .diagnostic_retry
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        return result;
     }
     if !build.parses_with_locations() && result.is_err() {
         // Type errors can quote declarations from dependency interfaces.
@@ -4033,6 +4029,7 @@ fn compile_module_in_process_to_js_boundary(
         .unwrap()
         .remove(module_name);
     build_command_state.unit_reads.lock().unwrap().remove(module_name);
+    build_command_state.warned_files.lock().unwrap().remove(module_name);
     let _span = info_span!(
         "compiler.in_process_module",
         module = %module_name,
@@ -4317,6 +4314,11 @@ fn compile_module_in_process_to_js_boundary(
                 loaded_units.push(module_id.id.name().to_string());
             }
             build_command_state.record_loaded_units(module_name, loaded_units, reads);
+            if !result.warned_files.is_empty() {
+                let files = result.warned_files.drain(..).map(PathBuf::from).collect();
+                let mut warned_files = build_command_state.warned_files.lock().unwrap();
+                warned_files.insert(module_name.to_string(), files);
+            }
             result.warnings.insert_str(0, &interface_warnings);
             if let Some(dump) = &build_command_state.dump {
                 dump.write(

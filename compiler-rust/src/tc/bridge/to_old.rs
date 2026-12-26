@@ -88,9 +88,8 @@ use crate::types::type_expr::{
     RowFieldRef, TypeArg, TypeArgLabel, TypeArgList, TypeDesc, TypeExprRef, TypeRefList,
 };
 use crate::types::variant_runtime::{
-    Block, BlockType, ClassBlocks, ClassName, Configuration, ConstructorCase, ConstructorReference,
-    Instance,
-    Layout, LayoutRef, LiteralTag, ShapeAllocation, ShapeBlocks, Tag, TaggedBlock, ValueShape,
+    Block, Configuration, ConstructorCase, ConstructorReference, Layout, LayoutRef, LiteralTag, Tag,
+    TaggedBlock,
 };
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
@@ -465,6 +464,10 @@ impl<'s> Rebuild<'s> {
         self.strs[index as usize]
     }
 
+    fn externals(&self) -> Externals<'s> {
+        Externals::new(self.seg)
+    }
+
     /// O(1) after a string's first use, which interns it once.
     fn name(&mut self, index: u32) -> Name {
         if let Some(name) = self.names[index as usize] {
@@ -483,35 +486,6 @@ impl<'s> Rebuild<'s> {
     /// O(length): an owned string; NONE for none.
     fn opt_string(&self, index: u32) -> Option<String> {
         (index != NONE).then(|| self.text(index).to_owned())
-    }
-
-    /// O(total length): owned strings of a range of `indices`.
-    /// A class name from its module (`NONE` for a global) and path.
-    fn class_name(&self, module: u32, path: u32) -> ClassName {
-        ClassName {
-            module_: (module != NONE).then(|| self.text(module).to_owned()),
-            path: self.text(path).to_owned(),
-        }
-    }
-
-    fn string_list(&self, range: Range) -> Vec<String> {
-        slice(&self.pools.indices, range)
-            .iter()
-            .map(|&index| self.text(index).to_owned())
-            .collect()
-    }
-
-    /// O(total length): owned pairs of a range of `string_pairs`.
-    fn string_pairs(&self, range: Range) -> Vec<(String, String)> {
-        slice(&self.pools.string_pairs, range)
-            .iter()
-            .map(|pair| {
-                (
-                    self.text(pair.first).to_owned(),
-                    self.text(pair.second).to_owned(),
-                )
-            })
-            .collect()
     }
 
     /// O(1) after a string's first use: an identifier row's identifier, with
@@ -648,7 +622,7 @@ impl<'s> Rebuild<'s> {
                         block_type,
                     } => ConstructorCase::Block(Block::Untagged {
                         tag: self.tag(name, literal),
-                        block_type: self.block_type(block_type),
+                        block_type: self.seg.block_type(block_type),
                     }),
                 })
                 .collect();
@@ -683,45 +657,6 @@ impl<'s> Rebuild<'s> {
             LiteralRow::Bool(value) => LiteralTag::Bool(value),
             LiteralRow::Null => LiteralTag::Null,
             LiteralRow::Undefined => LiteralTag::Undefined,
-        }
-    }
-
-    /// O(ancestors). A class or array kind gets fresh block allocations:
-    /// `from_old` keeps no allocation identity.
-    fn block_type(&self, row: u32) -> BlockType {
-        match self.pools.block_types[row as usize] {
-            BlockTypeRow::Number => BlockType::Number,
-            BlockTypeRow::String => BlockType::String,
-            BlockTypeRow::Bigint => BlockType::Bigint,
-            BlockTypeRow::Boolean => BlockType::Boolean,
-            BlockTypeRow::Array => BlockType::Instance(Instance::Array(ShapeAllocation::fresh())),
-            BlockTypeRow::Class {
-                module,
-                name,
-                ancestors,
-            } => BlockType::Instance(Instance::Class {
-                name: self.class_name(module, name),
-                ancestors: slice(&self.pools.indices, ancestors)
-                    .chunks_exact(2)
-                    .map(|pair| self.class_name(pair[0], pair[1]))
-                    .collect(),
-                blocks: ClassBlocks::fresh(ancestors.len as usize / 2),
-            }),
-            BlockTypeRow::Symbol => BlockType::Symbol,
-            BlockTypeRow::Function => BlockType::Function,
-            BlockTypeRow::Object => BlockType::Object,
-            BlockTypeRow::Unknown => BlockType::Unknown,
-        }
-    }
-
-    /// O(ancestors).
-    fn shape(&self, row: u32) -> ValueShape {
-        match self.pools.shapes[row as usize] {
-            ShapeRow::Unstated => ValueShape::Unstated,
-            ShapeRow::NeverUndefined => ValueShape::NeverUndefined,
-            ShapeRow::Recognized(block_type) => {
-                ValueShape::recognized_as(self.block_type(block_type), ShapeBlocks::fresh())
-            }
         }
     }
 
@@ -876,7 +811,10 @@ impl<'s> Rebuild<'s> {
 
     /// One step, plus one per list or parameter slot and the payload rows:
     /// the old descriptor and level of one segment node. `lists` and `params`
-    /// start at the frame's pool bases.
+    /// start at the frame's pool bases. A node of another unit is generic whatever its
+    /// level was (`newpersty`, compiler/ml/subst.ml:116-119): kept lower it would be one
+    /// node at every use, and one use would name the type for the next. The unit being
+    /// compiled keeps its own levels.
     fn node(
         &mut self,
         node: Node,
@@ -889,7 +827,10 @@ impl<'s> Rebuild<'s> {
             crate::tc::steps::tick();
             self.visits += 1;
         }
-        let level = i32::try_from(node.level).expect("a published level fits the old level");
+        let level = match self.own {
+            true => i32::try_from(node.level).expect("a published level fits the old level"),
+            false => GENERIC_LEVEL,
+        };
         let arity = node.arity() as usize;
         let b = node.b as usize;
         let desc = match node.tag() {
@@ -1383,7 +1324,7 @@ impl<'s> Rebuild<'s> {
         let val_kind = if value.primitive == NONE {
             ValueKind::ValReg
         } else {
-            ValueKind::ValPrim(Arc::new(self.primitive(value.primitive)))
+            ValueKind::ValPrim(Arc::new(self.externals().primitive(value.primitive)))
         };
         ValueDescription {
             val_type: self.root(value.ty),
@@ -1475,7 +1416,7 @@ impl<'s> Rebuild<'s> {
             } else {
                 TypeRepresentation::Boxed
             },
-            type_shape: self.shape(cold.shape),
+            type_shape: self.seg.value_shape(cold.shape),
             type_inlined_types,
             type_path: self.declared(hot.path, binder),
         }
@@ -1619,7 +1560,7 @@ impl<'s> Rebuild<'s> {
                 }
             }
             AttributePayloadRow::Structure(pairs) => {
-                AttributePayload::Structure(self.string_pairs(pairs))
+                AttributePayload::Structure(self.externals().string_pairs(pairs))
             }
             AttributePayloadRow::SemanticString(row) => {
                 let row = pools.semantic_strings[row as usize];
@@ -1637,7 +1578,7 @@ impl<'s> Rebuild<'s> {
                 }))
             }
             AttributePayloadRow::StrTuple(texts) => {
-                AttributePayload::StrTuple(self.string_list(texts))
+                AttributePayload::StrTuple(self.externals().string_list(texts))
             }
         }
     }
@@ -1656,9 +1597,51 @@ impl<'s> Rebuild<'s> {
             size_64: row.size_64,
         })
     }
+}
+
+/// The externals of a segment, each read alone: its strings are read where they stand.
+#[derive(Clone, Copy)]
+pub(super) struct Externals<'s> {
+    seg: &'s Segment,
+    pools: &'s SignaturePools,
+}
+
+impl<'s> Externals<'s> {
+    pub(super) fn new(seg: &'s Segment) -> Externals<'s> {
+        Externals {
+            seg,
+            pools: &seg.signature,
+        }
+    }
+
+    /// `Segment::text`.
+    fn text(&self, index: u32) -> &'s str {
+        self.seg.text(index)
+    }
+
+    /// O(total length): owned strings of a range of `indices`.
+    fn string_list(&self, range: Range) -> Vec<String> {
+        slice(&self.pools.indices, range)
+            .iter()
+            .map(|&index| self.text(index).to_owned())
+            .collect()
+    }
+
+    /// O(total length): owned pairs of a range of `string_pairs`.
+    fn string_pairs(&self, range: Range) -> Vec<(String, String)> {
+        slice(&self.pools.string_pairs, range)
+            .iter()
+            .map(|pair| {
+                (
+                    self.text(pair.first).to_owned(),
+                    self.text(pair.second).to_owned(),
+                )
+            })
+            .collect()
+    }
 
     /// O(the primitive's FFI description).
-    fn primitive(&self, row: u32) -> PrimitiveDescription {
+    pub(super) fn primitive(&self, row: u32) -> PrimitiveDescription {
         let primitive = self.pools.primitives[row as usize];
         let prim_kind = match primitive.kind {
             PrimitiveKindRow::Intrinsic => PrimKind::KindIntrinsic,
@@ -1875,6 +1858,9 @@ mod tests {
     use crate::tc::publish::publish;
     use crate::tc::steps;
     use crate::types::shared_store::SharedTypePool;
+    use crate::types::variant_runtime::{
+        BlockType, ClassBlocks, ClassName, Instance, ShapeAllocation, ValueShape,
+    };
 
     const N: u32 = 10_000;
     const UNRESOLVED: StrIdx = StrIdx(u32::MAX);
@@ -2266,7 +2252,7 @@ mod tests {
         assert_eq!(slots[3], value_type(&signature[2]));
         assert_eq!(level(graph, value_type(&signature[0])), GENERIC_LEVEL);
         assert_eq!(level(graph, slots[0]), GENERIC_LEVEL);
-        assert_eq!(level(graph, slots[3]), 3);
+        assert_eq!(level(graph, slots[3]), GENERIC_LEVEL);
         let SignatureItem::SigType(id, decl, OldRecStatus::TrecNot) = &signature[3] else {
             panic!("t is a type");
         };
@@ -2313,10 +2299,10 @@ mod tests {
                 assert_eq!(count, 4 * u64::from(N) + 5);
                 let published = output.into_published();
                 let graph = &published.graph;
-                for (item, expected) in published.signature.iter().zip([GENERIC_LEVEL, 1]) {
+                for item in published.signature.iter() {
                     let mut ty = value_type(item);
                     for _ in 1..N {
-                        assert_eq!(level(graph, ty), expected);
+                        assert_eq!(level(graph, ty), GENERIC_LEVEL);
                         let TypeDesc::Ttuple(list) = desc(graph, ty) else {
                             panic!("a chain link is a tuple");
                         };
@@ -2763,12 +2749,12 @@ mod tests {
         assert!(matches!(desc(graph, target), TypeDesc::Tvar(None)));
 
         let local = value_type(&signature[5]);
-        assert_eq!(level(graph, local), 2);
+        assert_eq!(level(graph, local), GENERIC_LEVEL);
         let TypeDesc::Tobject { fields } = desc(graph, local) else {
             panic!("a shared object");
         };
         assert!(matches!(desc(graph, fields), TypeDesc::Tnil));
-        assert_eq!(level(graph, fields), 2);
+        assert_eq!(level(graph, fields), GENERIC_LEVEL);
     }
 
     #[test]
@@ -3228,7 +3214,7 @@ mod tests {
             ffi::Attr::Unwrap,
         ];
         for (row, expected) in attrs.iter().zip(expected_attrs) {
-            assert_eq!(rebuild.ffi_attribute(*row), expected);
+            assert_eq!(rebuild.externals().ffi_attribute(*row), expected);
         }
         let expected_kinds = [
             ffi::DeclKind::DeclVal {
@@ -3269,7 +3255,9 @@ mod tests {
             .enumerate()
         {
             assert_eq!(
-                rebuild.external_declaration(declarations[index]),
+                rebuild
+                    .externals()
+                    .external_declaration(declarations[index]),
                 ffi::ExternalDecl {
                     kind,
                     module_: module_.clone(),
@@ -3291,12 +3279,16 @@ mod tests {
             ffi::ReturnWrapper::ReturnNullUndefinedToOpt,
         ];
         for (call, wrapper) in calls.iter().zip(expected_wrappers) {
-            let ffi::ExternalFfi::FfiBs(params, return_wrapper, declaration) = rebuild.ffi(*call)
+            let ffi::ExternalFfi::FfiBs(params, return_wrapper, declaration) =
+                rebuild.externals().ffi(*call)
             else {
                 panic!("a call");
             };
             assert_eq!(return_wrapper, wrapper);
-            assert_eq!(declaration, rebuild.external_declaration(declarations[0]));
+            assert_eq!(
+                declaration,
+                rebuild.externals().external_declaration(declarations[0])
+            );
             let labels: Vec<_> = params.iter().map(|param| param.arg_label).collect();
             assert_eq!(labels, call_labels);
             assert!(
@@ -3305,7 +3297,7 @@ mod tests {
                     .all(|param| param.arg_type == expected_attrs_first())
             );
         }
-        let ffi::ExternalFfi::FfiObjCreate(params) = rebuild.ffi(object) else {
+        let ffi::ExternalFfi::FfiObjCreate(params) = rebuild.externals().ffi(object) else {
             panic!("an object creation");
         };
         let labels: Vec<_> = params
@@ -3341,12 +3333,12 @@ mod tests {
             ffi::InlineConst::ConstFloat(owned("text")),
         ];
         for (row, expected) in inlines.iter().zip(expected_inlines) {
-            assert_eq!(rebuild.inline_constant(*row), expected);
+            assert_eq!(rebuild.externals().inline_constant(*row), expected);
         }
         let kinds: Vec<_> = primitives
             .iter()
             .map(|row| {
-                let primitive = rebuild.primitive(*row);
+                let primitive = rebuild.externals().primitive(*row);
                 assert_eq!(primitive.prim_name, "text");
                 assert_eq!(primitive.prim_arity, 2);
                 assert!(primitive.prim_native_float && !primitive.prim_from_constructor);
@@ -3355,7 +3347,7 @@ mod tests {
             .collect();
         assert!(matches!(kinds[0], PrimKind::KindIntrinsic));
         assert!(
-            matches!(&kinds[1], PrimKind::KindExternal(external) if **external == rebuild.ffi(calls[0]))
+            matches!(&kinds[1], PrimKind::KindExternal(external) if **external == rebuild.externals().ffi(calls[0]))
         );
         assert!(
             matches!(&kinds[2], PrimKind::KindInlineConst(constant) if **constant == ffi::InlineConst::ConstString(owned("text")))
@@ -3395,12 +3387,12 @@ mod tests {
         ];
         // Block equality ignores allocation identity, which `from_old` drops.
         for (row, expected) in blocks.iter().zip(expected_blocks) {
-            assert_eq!(rebuild.block_type(*row), expected);
+            assert_eq!(rebuild.seg.block_type(*row), expected);
         }
-        assert_eq!(rebuild.shape(shapes[0]), ValueShape::Unstated);
-        assert_eq!(rebuild.shape(shapes[1]), ValueShape::NeverUndefined);
+        assert_eq!(rebuild.seg.value_shape(shapes[0]), ValueShape::Unstated);
+        assert_eq!(rebuild.seg.value_shape(shapes[1]), ValueShape::NeverUndefined);
         assert_eq!(
-            rebuild.shape(shapes[2]).block_type(),
+            rebuild.seg.value_shape(shapes[2]).block_type(),
             Some(&class),
             "a recognized shape keeps its kind"
         );

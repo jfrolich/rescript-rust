@@ -398,6 +398,7 @@ struct InlineHost<'a, 'r> {
     resolver: &'a mut crate::lambda::lam_pass_remove_alias::ExternalInlineResolver<'r>,
     globals: Vec<crate::ident::Ident>,
     foreign: Vec<crate::ident::Ident>,
+    labels: std::collections::BTreeMap<u32, u32>,
 }
 impl super::engine::Host for InlineHost<'_, '_> {
     fn external_function(
@@ -413,7 +414,7 @@ impl super::engine::Host for InlineHost<'_, '_> {
         };
         let mut arena = LamArena::new();
         let root = arena.import(&function);
-        super::bridge::import_fragment(bir, &mut self.globals, &mut self.foreign, &arena, root)
+        super::bridge::import_fragment(bir, &mut self.globals, &mut self.foreign, &mut self.labels, &arena, root)
             .map(Some)
     }
 }
@@ -736,6 +737,7 @@ pub(crate) fn run_alias(
         resolver: external_inline,
         globals: imported.globals().to_vec(),
         foreign: Vec::new(),
+        labels: Default::default(),
     };
     let root_node = imported.root;
     let (stats, facts) = {
@@ -775,6 +777,7 @@ pub(crate) fn run_alias(
             return Ok(Err((reason.0, Some(facts))));
         }
     }
+    imported.labels.extend(host.labels);
     for &(fresh, source) in &stats.labels {
         imported.register_label(fresh, source);
     }
@@ -1055,6 +1058,8 @@ pub(crate) struct LowerCandidate {
     pub qualified: Vec<crate::js_ir::arena::Expr>,
     /// What check mode compares with the naming pass.
     pub names: NameInput,
+    /// The unit on the builder over oxc nodes, when somebody asked.
+    pub oxc: Option<super::shadow_oxc::Outcome>,
 }
 
 /// The splice's decisions (`lower::splice::Record`) against the legacy tail-call pass's
@@ -1124,6 +1129,7 @@ pub(crate) fn prepare_lower(
         .arena
         .validate(Some(lowered.program.root))
         .map_err(|error| LowerFailure::Error(anyhow::anyhow!("lower validation: {error}")))?;
+    let oxc = super::shadow_oxc::run(arena, root, options.reborrow());
     // bridge_j's exporter uses expr_with/stmt_with and alloc_* only: no
     // smart constructor and no normalize.
     let super::bridge_j::Exported { program: exported, qualified } = super::bridge_j::export_lowered(&lowered.program)
@@ -1158,6 +1164,7 @@ pub(crate) fn prepare_lower(
         .map(|decision| lowered.program.idents[lowered.program.arena.vars.j_origin[decision.var.index()].index()])
         .collect();
     let stats = lowered.switch_stats;
+    let exports = lowered.exported_idents();
     let unsealed = lowered
         .unsealed
         .expect("check mode keeps the unsealed unit")
@@ -1182,11 +1189,12 @@ pub(crate) fn prepare_lower(
         qualified,
         arena: exported.program.arena,
         block: exported.program.block,
-        exports: lowered.exports,
+        exports,
         asked_modules,
         error: lowered.error,
         stats,
         names,
+        oxc,
     })
 }
 

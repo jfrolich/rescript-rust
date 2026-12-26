@@ -7,3 +7,4 @@
 @genType let openBefore = (_: Opened.beforeprops) => Jsx.null
 @genType let openAfter = (_: Opened.afterprops) => Jsx.null
 @genType let named = (_: Declined.namedprops<string>) => Jsx.null
+@genType let fixed = (_: Declared.fixedprops<'a>) => Jsx.null
