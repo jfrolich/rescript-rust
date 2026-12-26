@@ -389,6 +389,36 @@ mod tests {
         })
     }
 
+    /// What [`NameTable::is_plain`] promises: JavaScript has such a name as it is or
+    /// with `$$` before it, and it has no `$` itself.
+    ///
+    /// [`NameTable::is_plain`]: crate::tc::name_table::NameTable::is_plain
+    #[test]
+    fn plain_names_stay_apart() {
+        let mut names = crate::tc::name_table::NameTable::default();
+        let mut reserved = 0;
+        let mut check = |text: &str| {
+            let name = names.intern(text);
+            let converted = convert_ident_cow(text);
+            if names.is_plain(name) {
+                assert!(!text.contains('$'), "{text}");
+                let marked = converted == format!("$${text}");
+                assert!(marked || converted == text, "{text}: {converted}");
+                reserved += u32::from(marked);
+            }
+        };
+        // Every ASCII character, alone and at both ends of a name.
+        for char in (0..128u8).map(char::from) {
+            for text in [format!("{char}"), format!("{char}a"), format!("a{char}")] {
+                check(&text);
+            }
+        }
+        for text in ["delete", "default", "Array", "x1", "\u{e9}t\u{e9}", ""] {
+            check(text);
+        }
+        assert_eq!(reserved, 3, "delete, default and Array");
+    }
+
     #[test]
     fn a_name_is_declared_once_a_structure() {
         let (mut s, unit) = unit();

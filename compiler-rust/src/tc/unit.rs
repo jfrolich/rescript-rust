@@ -63,7 +63,7 @@ pub enum Item<'a> {
     Evaluated(ExprIdx, &'a Attributes),
     /// An external, or a value of an interface, and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
-    /// `module M = ..` whose right side is a path or a structure ([`built_module`]).
+    /// `module M = ..` whose right side is a path or a structure (`built_module`).
     Module(&'a ModuleBinding),
     Open(&'a OpenDescription),
     /// A derived item, which has a plan and no syntax.
@@ -621,9 +621,12 @@ impl Worker {
     /// `Checker::closed_schema` of all, each node once, and only for the error of the
     /// types one after another; for a fixed type a walk of each type.
     fn check_exports(&mut self, names: Structure) -> Result<(), Stop> {
-        // Values of one name replace each other, and others are apart in JavaScript
-        // when their names are plain. An exception is asked for once it is built: it
-        // and a value can be `E`.
+        // Values of one name replace each other. Of two plain names, which have no `$`,
+        // `Ext_ident.convert` (compiler/ext/ext_ident.ml) leaves one as it is, without
+        // a `$`, or puts `$$` before it, a word of JavaScript; so it gives the same
+        // for the same name only (`module::tests::plain_names_stay_apart`), and so it does
+        // when `default` stays. An exception has to be asked for once it is built: it and
+        // a value can both be `E`.
         let clash = match self.w.modules || self.w.odd_names {
             true => self.w.js_names.clash(&mut self.scopes, names.log, true),
             false => None,
