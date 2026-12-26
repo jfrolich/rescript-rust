@@ -16952,7 +16952,18 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - *Which functions get it is open.* A first count, 40 calls outside the kernel and 24 in it, left out that an expansion unifies too, the parameters of an abbreviation without `PLAIN_PARAMS` with its arguments (ctype.ml:1130), and so does all that expands: by name 211 calls
       in the kernel and 88 outside, `lower`, `occur` and `expand_head` among them. It is reached: `type t<'a> = array<'a> constraint 'a = module(S)`, `(x: t<module(S2)>): array<module(S)> => x` is accepted. The candidate: only the relations get the argument. In an expansion
       a pair of packages is answered yes when the use is known to be an instance of its declaration (an annotation unified it, 10.21; a unification keeps it one), and declines in an open group, where that is not known yet. To be shown before it is built: that no other expansion is of an unchecked use.
-    - *A decline in a relation* is a word of `WalkState`, the first `Declined`, written by the implementer; the relation then ends as a clash. No undo log has it, so `restore` leaves it. `Worker::walk` reads it at its end, before the answer, `Ok` or any `Stop`, and publication at its own end.
+    - *A table of verdicts, by the two normal paths, which an expansion would read, is not enough*: the verdict is no fact of the two paths. Put to OCaml:
+
+      | Module types | Accepted | Refused |
+      |---|---|---|
+      | `S = {type t; type u = t; let x: u}`, `S2` the same with `type u = int` | both `with type t = int` | both `with type t = string`; both `with type t = 'a` |
+      | `M.T = {let x: a}`, `M.U = {let x: int}`, `a` locally abstract | where `a = int` is known | after that `switch` |
+      | two abstract ones of a functor's parameter, both `S` in the argument | after the application, by the paths of the argument | in the body |
+
+      The key would need the constraints and the equations in force, and a constraint is a type that can still be linked.
+    - *What an expansion answers instead* (R6c's condition): it runs its unification with an implementer of its own, which says yes to a pair of packages of a use known to be an instance, and for every other question sets the word and clashes. So it never goes on in silence. The word is then a field of the
+      checker, as the expansion has nothing else, and the only one.
+    - *A decline in a relation* is a word of the checker, outside of what a `reset` of a relation clears, the first `Declined`, written by the implementer; the relation then ends as a clash. No undo log has it, so `restore` leaves it. `Worker::walk` reads it at its end, before the answer, `Ok` or any `Stop`, and publication at its own end.
       So nobody who catches a clash has to know of it: whatever he concludes is dropped with the unit, warnings too.
 
       | Who catches a clash | What he does with it | With a decline |
