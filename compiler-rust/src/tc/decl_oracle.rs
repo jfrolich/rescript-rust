@@ -13,17 +13,15 @@
 
 use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MemberRow,
-    PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
+    PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
 };
 use super::expand::IMMEDIATE_TYPE;
-use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
-use super::name_table::Name;
+use super::graph::{CONSTR, NONE, Ty};
 use super::nested_values::{self, Printer};
 pub(crate) use super::nested_values::Nodes;
 use super::r4_tests::segment_of;
-use super::scope::{Key, UnitSource};
-use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
-use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, RowFieldKind, Segment};
+use super::scope::UnitSource;
+use super::segment::{EXTENDED, ExtraDescriptor, Segment};
 use super::unit::{Checked, Items, Opens, Unit, Worker};
 use super::walk::typetexp::Annot;
 use super::{Declined, Stop};
@@ -2667,6 +2665,7 @@ impl NewSide {
             .open_path(path, &mut self.units)
             .expect("a module");
     }
+}
 
 /// `Variant_runtime.plain_layout` (compiler/ml/variant_runtime.ml) as
 /// `canonical_sig::layout_text` prints it, from the names of the
