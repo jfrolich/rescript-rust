@@ -437,7 +437,7 @@ fn what_is_not_built_declines_under_its_name() {
         ("private {x: int}", PrivateType),
         ("k = {x: int}", Reexport),
         ("{x: int, y: 'a. ('a as 'b) => 'b}", PolyType),
-        ("{x: int, y: {\"z\": int}}", ObjectType),
+        ("{x: int, y: module(S)}", PackageType),
         ("{x: int, y: @warning(\"-3\") int}", WarningAttribute),
     ] {
         for text in [
@@ -467,12 +467,12 @@ fn what_is_not_built_declines_under_its_name() {
 fn a_label_met_twice_is_refused_before_any_type_is_read() {
     let mut side = NewSide::new();
     assert_eq!(
-        side.judge("type t = {x: {\"o\": int}, x: int}"),
+        side.judge("type t = {x: module(S), x: int}"),
         Verdict::Rejected
     );
     assert_eq!(
-        side.judge("type t = {x: {\"o\": int}, y: int}"),
-        Verdict::Declined(Declined::ObjectType)
+        side.judge("type t = {x: module(S), y: int}"),
+        Verdict::Declined(Declined::PackageType)
     );
 }
 
@@ -631,7 +631,7 @@ pub(super) fn reports_are_ocamls(units: &[(&str, &[&str])]) {
     for (unit, expected) in units {
         // The new checker declines the attribute: the type gets the bit.
         side.check("type old = int").unwrap();
-        side.groups.clear();
+        side.w.groups.clear();
         let old = side.scopes.binders.len() as usize - 1;
         side.scopes.binders.used[old] |= DEPRECATED;
         // The rest of the unit is another arena to this test.
@@ -688,7 +688,9 @@ fn records_are_linear() {
             )
         },
         true,
-        30,
+        // 1 of them the end of the unit: the label asked for its name in JavaScript
+        // (`JsNames::clash` looks at each binding).
+        30 + 1,
     );
     linear(
         "a record with binders",
@@ -699,7 +701,8 @@ fn records_are_linear() {
             )
         },
         true,
-        80,
+        // 1 of them the end of the unit.
+        80 + 1,
     );
 }
 
@@ -717,15 +720,16 @@ fn groups_of_records_are_linear() {
         "records with one label",
         |n| group(n, &|_| "x".to_string()),
         true,
-        // 3 of them the end of the unit: the type and its use marked, the type asked.
-        30 + 3,
+        // 5 of them the end of the unit: the type and its use marked, the type asked,
+        // and it and the label for a name in JavaScript.
+        30 + 5,
     );
     linear(
         "records with a label each",
         |n| group(n, &|at| format!("f{at}")),
         true,
-        // 4 of them the end of the unit: the type, its use and the label.
-        30 + 4,
+        // 6 of them the end of the unit: as above, and the label marked.
+        30 + 6,
     );
     let mut side = NewSide::new();
     side.check(&group(1_000, &|_| "x".to_string())).unwrap();

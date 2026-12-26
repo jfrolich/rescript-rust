@@ -129,8 +129,7 @@ fn todays_places(warnings: &str) -> Vec<String> {
 }
 
 /// Warning 103 of a redundant `@string`, which the frontend finds, where OCaml
-/// has it. Its argument is a polymorphic variant, a type that still declines;
-/// the row is there before.
+/// has it. Its argument is a polymorphic variant.
 #[test]
 fn a_warning_of_the_frontend_is_kept() {
     for (text, column) in [
@@ -146,10 +145,7 @@ fn a_warning_of_the_frontend_is_kept() {
         let mut side = NewSide::new();
         let (arena, file) = resolved(text, false);
         let walked = side.worker.walk(&file.unit(&arena), &mut side.units);
-        assert!(
-            matches!(walked, Err(Stop::Declined(Declined::PolyVariantType))),
-            "{walked:?}"
-        );
+        assert!(walked.is_ok(), "{walked:?}");
         let rows = side.worker.scopes.warnings.iter();
         let columns: Vec<_> = rows
             .filter(|row| row.kind == WarningKind::External)
@@ -305,7 +301,7 @@ fn kinds(text: &str, interface: bool) -> Vec<(String, Option<PrimitiveKindRow>, 
     let (arena, file) = resolved(text, interface);
     let unit = file.unit(&arena);
     let mut checked = side.worker.check_unit(&unit, &mut side.units).expect(text);
-    let segment = checked.publish(&unit, None);
+    let segment = checked.publish(&unit, None).expect(text);
     let rows = &segment.signature;
     let values = rows.values.iter().zip(rows.ordered_items.iter());
     values
@@ -558,7 +554,8 @@ fn externals_are_linear() {
         let unit = file.unit(&arena);
         steps::scope(|| {
             let checked = side.worker.check_unit(&unit, &mut side.units);
-            checked.expect("accepted").publish(&unit, None);
+            let published = checked.expect("accepted").publish(&unit, None);
+            assert!(published.is_ok());
         })
     };
     let parameters = |n: usize| {

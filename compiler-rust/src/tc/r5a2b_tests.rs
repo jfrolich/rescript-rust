@@ -851,10 +851,6 @@ fn what_declines_has_its_name() {
     for (path, reason) in [
         // `module A: S`: the members are the module type's.
         ("Fun.A.t", Declined::AbstractModule),
-        ("Row.o", Declined::ObjectType),
-        ("Row.v", Declined::PolyVariantType),
-        // In the closure of the type named.
-        ("Row.uo", Declined::ObjectType),
         ("Dep.pack", Declined::PackageType),
         ("Dep.viaGone", Declined::MissingType),
         ("Dep.viaLess", Declined::MissingType),
@@ -1177,7 +1173,7 @@ fn steps_after(library: &[(String, Arc<Segment>)], before: &str, text: &str) -> 
     worker.units.list = library.to_vec();
     worker.scopes.enter();
     worker.check_only(before);
-    worker.groups.clear();
+    worker.w.groups.clear();
     worker.reset();
     worker.scopes.enter();
     steps::scope(|| worker.check_only(text))

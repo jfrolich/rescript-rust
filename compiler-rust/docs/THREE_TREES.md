@@ -3495,12 +3495,20 @@ that is an operand, `({a: 1}).a = 2`, has its parenthesis from its own level
 Not covered by the rule, each with a way of its own: the clauses of a `switch`, raw
 JavaScript, which goes in after printing, and a node printed as another.
 
-**T6y as built.** `Build` gives each located node a row of `Spans` as its span; the
+**T6y as built.** A located node holds the lowering's own handle, a `LamLoc`, in its
+span (`Builder::locate`, `locate_statement`, `locate_clause`; read by `position`).
+The form of that span is known in one place, `sourcemap::holding`. The table keeps an
+equal location once, so two nodes have one position when their spans are equal. The
 seal keeps it on the node that is printed (`carry`). With a source map only, `place`
-(`emit/start.rs`) walks the sealed tree once and moves each position to the first
-token `oxc_codegen` maps in the node, with the columns between them. A token that
-several nodes begin with has them all (`Joined`); of those at one column the
-outermost stays. The text of raw JavaScript is put in first, and `Moves` shifts the
+(`emit/start.rs`) walks the sealed tree once and gives each position to the first
+token `oxc_codegen` maps in the node, with the columns between them. Each such token
+gets a row of `Spans` there; it has the positions of all nodes that begin with it, of
+which the outermost of those at one column stays. A copied node (a `switch` clause
+that stands twice, a value put for a parameter) holds the same handle and gets a row
+in each place, so both are marked, as in OCaml, which leaves a mark out only at the
+line and column of the one before (`js_source_map.ml:180`). A variable that replaces a
+parameter stands at the reference it replaces, a constant where it was written
+(`js_pass_tailcall_inline.ml`, `substitute_arguments`; `Builder::keep_position`). The text of raw JavaScript is put in first, and `Moves` shifts the
 tokens behind it. No output is refused for its source map but for the capacity.
 
 What the comparison of the corpora found, each a rule now:
@@ -3508,7 +3516,7 @@ What the comparison of the corpora found, each a rule now:
 | Form | Rule |
 | --- | --- |
 | A mapping at the column of the one before it | `oxc_codegen` keeps the later one, so an assignment to a member gives its position to the first token of the target |
-| The same span twice in a row | `oxc_codegen` leaves the second out, so the closing tag of an element has a span of its own (`Spans::again`) |
+| The same span twice in a row | `oxc_codegen` leaves the second out, so every token has a row of its own, the closing tag of an element too |
 | JSON literals and directives, which are parsed | Their nodes have the spans of their own text: taken away |
 | Raw JavaScript of which only a comment is printed | No position (`js_dump.ml:1237`) |
 | The tag of an element | A position in both tags, but not for a string (`js_dump.ml:1060`) |
@@ -9923,7 +9931,7 @@ not proved.
 | statement comment | `emit/build.rs` | nothing in the corpora | T6s, with the walk |
 | non-decoration expression comment | the naming pass | nothing in the corpora | T6s, with the pass |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
-| source map: span capacity | `Spans::span` | none: 0.4 billion located nodes | stays |
+| source map: span capacity | `Spans::fits` | none: 1.4 billion tokens with a position | stays |
 
 The refusals of the naming pass go with it (T6s). T6e removed three: a sequence
 in a container of JSX and a directive that is no string are written, and an

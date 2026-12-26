@@ -76,6 +76,32 @@ impl Checker {
         }
     }
 
+    /// `generalizable level ty` (compiler/ml/typecore.ml:2285-2300): every node
+    /// of the type is above `level`, a constructor or an arrow too. Each node
+    /// once (marks), 1 step each, up to the first that is not.
+    pub fn generalizable(&mut self, root: Ty, level: u32) -> bool {
+        let generation = self.fresh_marks();
+        let base = self.frames.len();
+        self.push_lowering(root);
+        while self.frames.len() > base {
+            let ty = self.frames.pop().expect("above the base").left;
+            let ty = self.g.repr(ty);
+            if self.marks[ty.0 as usize] == generation {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            self.marks[ty.0 as usize] = generation;
+            let node = self.g.nodes[ty.0 as usize];
+            if node.level <= level {
+                self.frames.truncate(base);
+                return false;
+            }
+            self.push_lowering_children(node);
+        }
+        true
+    }
+
     /// `closed_schema` (compiler/ml/ctype.ml:4281-4314) of each of `roots`: every
     /// variable of the type is generic, or belongs to an argument that the type's
     /// expansion drops.
@@ -110,10 +136,40 @@ impl Checker {
         !open || expands && self.closed_expanding(roots.collect())
     }
 
+    /// `Mtype.lower_nongen` (compiler/ml/mtype.ml:362): the variables of `roots` that
+    /// are not generic and above `level` get it; no other node changes. Each node once
+    /// (marks), 1 step each. (R5b-5)
+    pub fn lower_variables(&mut self, roots: impl IntoIterator<Item = Ty>, level: u32) {
+        debug_assert_eq!(self.g.speculation_depth, 0, "nothing puts the levels back");
+        let generation = self.fresh_marks();
+        let base = self.frames.len();
+        for root in roots {
+            self.push_lowering(root);
+        }
+        while self.frames.len() > base {
+            let ty = self.frames.pop().expect("above the base").left;
+            let ty = self.g.repr(ty);
+            if self.marks[ty.0 as usize] == generation {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            self.marks[ty.0 as usize] = generation;
+            let node = &mut self.g.nodes[ty.0 as usize];
+            if node.tag() == VAR && node.level != GENERIC && node.level > level {
+                node.level = level;
+            }
+            let node = *node;
+            self.push_lowering_children(node);
+        }
+    }
+
     /// Whether no later unification gives the type another form, and none did
     /// since `changed`, which tells the nodes written since then: each variable is
     /// generic, and no link or extended node on the way is a changed one. False
-    /// is always safe: an abbreviation is not expanded. (R5b-2)
+    /// is always safe: an abbreviation is not expanded, and a row or an object that is
+    /// not generic is said to change, since its tags and its mutability are settled in
+    /// nodes that are no children of it. (R5b-2)
     ///
     /// Cost: each node once (marks), 1 step each, and 1 a link.
     pub fn settled(&mut self, root: Ty, changed: impl Fn(Ty) -> bool) -> bool {
@@ -137,7 +193,8 @@ impl Checker {
                 }
                 VAR => settled = node.level == GENERIC,
                 _ => {
-                    settled = node.head & EXTENDED == 0 || !changed(ty);
+                    settled = node.head & EXTENDED == 0
+                        || !changed(ty) && (node.level == GENERIC || self.unplaced(node).is_none());
                     self.push_lowering_children(node);
                 }
             }
