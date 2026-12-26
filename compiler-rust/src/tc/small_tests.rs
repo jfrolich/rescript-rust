@@ -1942,6 +1942,37 @@ fn nested_dict_patterns_cost_one_occurrence_walk_each() {
     }
 }
 
+/// Every binding is a new environment, and the first expansion in one forgets those
+/// before it (`check_abbrev_env`, compiler/ml/ctype.ml:1163): `n` bindings that use the
+/// same ten abbreviations expand them again, each through its whole chain. The nodes
+/// expanded are shared by all bindings, so that a memo that was kept would answer.
+#[test]
+fn bindings_that_expand_the_same_abbreviations_are_linear() {
+    fn unit(n: usize, depth: usize, parameter: bool) -> String {
+        let (formal, actual, end) = match parameter {
+            true => ("<'a>", "<int>", ("array<'a>", "array<int>")),
+            false => ("", "", ("int", "int")),
+        };
+        let mut text = String::new();
+        for at in 0..10 {
+            text += &format!("type t{at}_0{formal} = {}\n", end.0);
+            for link in 1..depth {
+                text += &format!("type t{at}_{link}{formal} = t{at}_{}{formal}\n", link - 1);
+            }
+            text += &format!("external p{at}: t{at}_{}{actual} = \"p\"\n", depth - 1);
+        }
+        let uses: String = (0..10).map(|at| format!("(p{at}: {}), ", end.1)).collect();
+        for at in 0..n {
+            text += &format!("let v{at} = ({uses})\n");
+        }
+        text
+    }
+    linear("one step, no argument", |n| unit(n, 1, false), 1_000);
+    linear("ten steps, no argument", |n| unit(n, 10, false), 5_000);
+    linear("one step, an argument", |n| unit(n, 1, true), 1_000);
+    linear("ten steps, an argument", |n| unit(n, 10, true), 5_000);
+}
+
 #[test]
 fn handlers_are_linear() {
     let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
