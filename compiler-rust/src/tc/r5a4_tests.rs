@@ -688,9 +688,7 @@ fn records_are_linear() {
             )
         },
         true,
-        // 1 of them the end of the unit: the label asked for its name in JavaScript
-        // (`JsNames::clash` looks at each binding).
-        30 + 1,
+        30,
     );
     linear(
         "a record with binders",

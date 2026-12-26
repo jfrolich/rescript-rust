@@ -586,9 +586,7 @@ fn variants_are_linear() {
             )
         },
         true,
-        // 1 of them the end of the unit: the constructor asked for its name in
-        // JavaScript (`JsNames::clash` looks at each binding).
-        30 + 1,
+        30,
     );
 }
 

@@ -620,7 +620,8 @@ impl Worker {
     ///
     /// All names are asked before the first type.
     ///
-    /// Cost: `JsNames::clash`; when an item left such a variable, or the unit has a
+    /// Cost: `JsNames::clash` in a unit that bound a module, an exception or a value
+    /// whose name is odd in JavaScript, else nothing; when an item left such a variable, or the unit has a
     /// fixed type, 1 step a member of the unit and its modules. Then for a variable one
     /// `Checker::closed_schema` of all, each node once, and only for the error of the
     /// types one after another; for a fixed type a walk of each type.
@@ -633,7 +634,12 @@ impl Worker {
         // has the names compared (`BinderKind::js_field`).
         let clash = match self.w.odd_names || self.scopes.binders.js_others {
             true => self.w.js_names.clash(&mut self.scopes, names.log, true),
-            false => None,
+            false => {
+                // Who binds a value in a new way has to call `Walker::export`.
+                #[cfg(debug_assertions)]
+                self.skipped_names_are_apart(names);
+                None
+            }
         };
         if let Some(binder) = clash {
             return Err(self.refuse(ErrorKind::JsNameClash, binder.0 as usize));
@@ -664,6 +670,21 @@ impl Worker {
             }
             None => Ok(()),
         }
+    }
+
+    /// What [`Worker::check_exports`] left out: no two names of the unit are one in
+    /// JavaScript. Its steps are not counted.
+    #[cfg(debug_assertions)]
+    fn skipped_names_are_apart(&mut self, names: Structure) {
+        let skipped = |worker: &mut Worker| {
+            let js_names = &mut worker.w.js_names;
+            js_names.clash(&mut worker.scopes, names.log, true)
+        };
+        #[cfg(test)]
+        let clash = super::steps::uncounted(|| skipped(self));
+        #[cfg(not(test))]
+        let clash = skipped(self);
+        assert!(clash.is_none(), "a value bound without `Walker::export`");
     }
 
     /// The values the unit exports, those of a module as one run.
@@ -919,6 +940,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<Items<'_>>(), 24);
+        assert_eq!(std::mem::size_of::<Item<'_>>(), 24);
         assert_eq!(std::mem::size_of::<Group>(), 12);
         assert_eq!(std::mem::size_of::<Checked<'_>>(), 8);
         assert_eq!(std::mem::size_of::<Opens<'_>>(), 24);
