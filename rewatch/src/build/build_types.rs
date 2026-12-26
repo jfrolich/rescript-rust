@@ -397,6 +397,9 @@ pub struct BuildCommandState {
     // the modules its generated code may require). Interned: every module
     // keeps its set for the whole build.
     pub loaded_units: Mutex<AHashMap<String, AHashSet<rescript_compiler::name::Name>>>,
+    /// The other files the kept warnings of a module give places in, for the few
+    /// modules with such a warning: a change to one makes the warnings out of date.
+    pub warned_files: Mutex<AHashMap<String, Vec<PathBuf>>>,
     // What the last compile of a module read of other units (see
     // `rescript_compiler::cmi::item_deps`), resolved when the build is
     // recorded.
@@ -568,6 +571,7 @@ impl BuildCommandState {
             in_memory_deps: Mutex::new(AHashMap::new()),
             gentype_needed: None,
             loaded_units: Mutex::new(AHashMap::new()),
+            warned_files: Mutex::new(AHashMap::new()),
             unit_reads: Mutex::new(AHashMap::new()),
             verified_imports: Mutex::new(AHashMap::new()),
             compiled_modules: AHashSet::new(),

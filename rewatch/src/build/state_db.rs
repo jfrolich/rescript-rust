@@ -43,7 +43,8 @@ pub const DB_FILE: &str = "rescript.sqlite";
 // 25: a read of an inline record in a function to inline has the constructor.
 // 26: every type node of a stored interface is generic. A lower level made the
 // uses of a value of another unit one node.
-const SCHEMA_VERSION: i64 = 26;
+// 27: the other files that a module's warnings give places in.
+const SCHEMA_VERSION: i64 = 27;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -53,6 +54,7 @@ CREATE TABLE modules (
     js_confirmed_at INTEGER,
     implementation_warnings TEXT,
     interface_warnings TEXT,
+    warned_files TEXT,
     interface_digest INTEGER,
     imports TEXT
 ) WITHOUT ROWID;
@@ -76,6 +78,9 @@ pub struct ModuleRow {
     pub js_confirmed_at: Option<SystemTime>,
     pub implementation_warnings: Option<String>,
     pub interface_warnings: Option<String>,
+    /// The other files that these warnings give places in, one a line. `None`
+    /// for nearly every module.
+    pub warned_files: Option<String>,
     /// The digest of what other modules can read of this one (see
     /// `ModuleRegistry::interface_digest`).
     pub interface_digest: Option<u64>,
@@ -503,7 +508,7 @@ fn read_modules(conn: &Connection) -> rusqlite::Result<BTreeMap<String, ModuleRo
     let mut modules = BTreeMap::new();
     let mut stmt = conn.prepare(
         "SELECT module, js_confirmed_at, implementation_warnings, interface_warnings,
-                interface_digest, imports FROM modules",
+                interface_digest, imports, warned_files FROM modules",
     )?;
     for row in stmt.query_map([], |row| {
         Ok((
@@ -514,6 +519,7 @@ fn read_modules(conn: &Connection) -> rusqlite::Result<BTreeMap<String, ModuleRo
                 interface_warnings: row.get(3)?,
                 interface_digest: row.get::<_, Option<i64>>(4)?.map(|digest| digest as u64),
                 imports: row.get::<_, Option<String>>(5)?.map(Imports::from_text),
+                warned_files: row.get(6)?,
             },
         ))
     })? {
@@ -739,8 +745,8 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
             let mut set_module = tx.prepare(
                 "INSERT OR REPLACE INTO modules
                  (module, js_confirmed_at, implementation_warnings, interface_warnings,
-                  interface_digest, imports)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                  interface_digest, imports, warned_files)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             sync_encoded_rows(
                 &previous.modules,
@@ -762,7 +768,8 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
                             row.implementation_warnings,
                             row.interface_warnings,
                             row.interface_digest.map(|digest| digest as i64),
-                            imports
+                            imports,
+                            row.warned_files
                         ])
                         .map(drop)
                 },
@@ -934,6 +941,7 @@ mod tests {
                 js_confirmed_at: Some(UNIX_EPOCH + Duration::from_nanos(js)),
                 implementation_warnings: warning.map(str::to_string),
                 interface_warnings: None,
+                warned_files: warning.map(|_| "/src/B.res\n/src/C.res".to_string()),
                 interface_digest: Some(u64::MAX - js),
                 imports: Some(Imports::new(vec![
                     ("B".to_string(), js),

@@ -5317,6 +5317,26 @@ fn format_type_warnings(
     output
 }
 
+/// The files other than `filename` in which `warnings` are reported, each once.
+/// Cost: O(1) a warning, and O(such files) for one in another file.
+fn other_warned_files(
+    arena: &ParseArena,
+    filename: &str,
+    warnings: &[TypeCoreWarning],
+) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for warning in warnings {
+        let file = arena.get_string(arena.loc_start(warning.loc).file_name);
+        if !matches!(file, "" | "_none_")
+            && file != filename
+            && !files.iter().any(|known| known == file)
+        {
+            files.push(file.to_string());
+        }
+    }
+    files
+}
+
 /// The source text an in-process compile reports diagnostics against. Like
 /// OCaml's code frames (location.ml), it is read back from the source file.
 fn read_in_process_source(filename: &str) -> String {
@@ -9350,6 +9370,9 @@ pub struct InProcessPreJsCompileResult {
     pub dumps: Vec<(DumpKind, String)>,
     /// The warning reports the file compile prints to stderr.
     pub warnings: String,
+    /// The other files that `warnings` gives places in: the reports are out of
+    /// date when one of them changes.
+    pub warned_files: Vec<String>,
     /// GenType's part of the compile, applied after the JavaScript is
     /// written (`apply_gentype_outcome`).
     pub gentype: Option<crate::gentype::main::Outcome>,
@@ -11558,6 +11581,7 @@ fn compile_until_js(
         filename,
         &raw_warnings,
     ));
+    let warned_files = other_warned_files(warning_arena, filename, &raw_warnings);
     // lam_compile_main.ml:420 `Warnings.check_fatal ()`: a warning configured
     // as an error fails the compilation after its reports.
     if type_warnings_have_errors(&tctx.warnings) || type_warnings_have_errors(&raw_warnings) {
@@ -11660,6 +11684,7 @@ fn compile_until_js(
         lambda_sexp,
         dumps,
         warnings,
+        warned_files,
         gentype,
         unit_reads,
         loaded_units: tctx

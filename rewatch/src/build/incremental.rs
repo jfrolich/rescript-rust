@@ -353,6 +353,7 @@ pub fn current_record(
         ),
         None => Box::new(build_state.modules.iter()),
     };
+    let warned_files = build_state.warned_files.lock().unwrap();
     for (module_name, module) in modules {
         if module.package_name != package_name {
             continue;
@@ -421,6 +422,10 @@ pub fn current_record(
                 .interface
                 .as_ref()
                 .and_then(|interface| interface.compile_warnings.clone()),
+            warned_files: warned_files.get(module_name).map(|files| {
+                let files: Vec<_> = files.iter().map(|file| file.to_string_lossy()).collect();
+                files.join("\n")
+            }),
             interface_digest,
             imports,
         };
@@ -617,6 +622,7 @@ fn restore_warnings(build_state: &mut BuildCommandState, up_to_date: &dyn Fn(&st
     let Some(previous) = build_state.previous_in_process.as_ref() else {
         return;
     };
+    let mut warned_files = build_state.warned_files.lock().unwrap();
     for (module_name, module) in build_state.build_state.modules.iter_mut() {
         if !up_to_date(module_name) {
             continue;
@@ -635,7 +641,52 @@ fn restore_warnings(build_state: &mut BuildCommandState, up_to_date: &dyn Fn(&st
         if let Some(interface) = source_file.interface.as_mut() {
             interface.compile_warnings = stored.interface_warnings.clone();
         }
+        if let Some(files) = &stored.warned_files {
+            let files = files.lines().map(PathBuf::from).collect();
+            warned_files.insert(module_name.clone(), files);
+        }
     }
+}
+
+/// Mark for this build the modules whose kept warnings give a place in a file that
+/// is parsed again: the place and the quoted source are out of date. For a build in
+/// a process that has the state of the last one; [`plan`] sees such a file as an
+/// input of the module. Cost: one test without such a warning, else O(modules).
+pub fn mark_outdated_warnings(build_state: &mut BuildCommandState) {
+    let warned_files = std::mem::take(build_state.warned_files.get_mut().unwrap());
+    if warned_files.is_empty() {
+        return;
+    }
+    let mut changed: AHashSet<PathBuf> = AHashSet::new();
+    for module in build_state.modules.values() {
+        let SourceType::SourceFile(source) = &module.source_type else {
+            continue;
+        };
+        let package = &build_state.packages[&module.package_name];
+        let interface = source.interface.as_ref();
+        let interface = interface.map(|interface| (interface.parse_dirty, &interface.path));
+        let implementation = (
+            source.implementation.parse_dirty,
+            &source.implementation.path,
+        );
+        for (parse_dirty, path) in [implementation].into_iter().chain(interface) {
+            if parse_dirty {
+                changed.insert(crate::helpers::ocaml_absname(&package.path.join(path)));
+            }
+        }
+    }
+    for (module_name, files) in &warned_files {
+        if files.iter().any(|file| changed.contains(file))
+            && let Some(module) = build_state.build_state.modules.get_mut(module_name)
+            && let SourceType::SourceFile(source) = &mut module.source_type
+        {
+            source.implementation.parse_dirty = true;
+            if let Some(interface) = source.interface.as_mut() {
+                interface.parse_dirty = true;
+            }
+        }
+    }
+    *build_state.warned_files.get_mut().unwrap() = warned_files;
 }
 
 /// The source files of a module, keyed `Module:impl` / `Module:intf`, with
@@ -1275,11 +1326,18 @@ fn source_paths(module: &Module) -> Option<Vec<&Path>> {
     Some(paths)
 }
 
-/// The newest of a module's own inputs: its sources and `config_time`, the
-/// newer of its package's and the root configuration. `None` if one is
-/// unreadable.
-fn newest_own_input(module: &Module, config_time: Option<SystemTime>) -> Option<SystemTime> {
+/// The newest of a module's own inputs: its sources, `config_time`, the newer
+/// of its package's and the root configuration, and the other files its recorded
+/// warnings give places in. `None` if one is unreadable.
+fn newest_own_input(
+    module: &Module,
+    config_time: Option<SystemTime>,
+    warned_files: Option<&str>,
+) -> Option<SystemTime> {
     let mut newest = config_time?;
+    for file in warned_files.into_iter().flat_map(str::lines) {
+        newest = newest.max(mtime(Path::new(file))?);
+    }
     for time in source_times(module)? {
         newest = newest.max(time);
     }
@@ -1366,7 +1424,13 @@ fn compute_module_times(build_state: &BuildCommandState) -> AHashMap<String, Mod
             let output = oldest_output(module, package, root_config)
                 .map(|oldest| js_confirmed_at.map_or(oldest, |confirmed| oldest.max(confirmed)));
             let times = ModuleTimes::Recorded(RecordedTimes {
-                newest_input: newest_own_input(module, config_times[&module.package_name]),
+                newest_input: newest_own_input(
+                    module,
+                    config_times[&module.package_name],
+                    record
+                        .and_then(|record| record.state.modules.get(module_name))
+                        .and_then(|row| row.warned_files.as_deref()),
+                ),
                 output,
                 js_confirmed_at,
             });

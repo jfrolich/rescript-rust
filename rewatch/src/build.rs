@@ -829,6 +829,7 @@ pub fn incremental_build_without_lock(
         }
         result_asts
     } else {
+        incremental::mark_outdated_warnings(build_state);
         parse::generate_asts(build_state, || pb.inc(1), parse::ParseWarningLog::Append)
     };
     let timing_ast_elapsed = timing_ast.elapsed();

@@ -4043,6 +4043,7 @@ fn compile_module_in_process_to_js_boundary(
         .unwrap()
         .remove(module_name);
     build_command_state.unit_reads.lock().unwrap().remove(module_name);
+    build_command_state.warned_files.lock().unwrap().remove(module_name);
     let _span = info_span!(
         "compiler.in_process_module",
         module = %module_name,
@@ -4327,6 +4328,11 @@ fn compile_module_in_process_to_js_boundary(
                 loaded_units.push(module_id.id.name().to_string());
             }
             build_command_state.record_loaded_units(module_name, loaded_units, reads);
+            if !result.warned_files.is_empty() {
+                let files = result.warned_files.drain(..).map(PathBuf::from).collect();
+                let mut warned_files = build_command_state.warned_files.lock().unwrap();
+                warned_files.insert(module_name.to_string(), files);
+            }
             result.warnings.insert_str(0, &interface_warnings);
             if let Some(dump) = &build_command_state.dump {
                 dump.write(
