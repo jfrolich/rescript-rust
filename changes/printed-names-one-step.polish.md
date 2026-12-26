@@ -1,0 +1,1 @@
+- Name the variables of a file that share a name in one step each: printing a file with thousands of modules that each define `make` no longer takes time quadratic in their number.

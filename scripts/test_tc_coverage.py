@@ -16,6 +16,13 @@ def declined(reason, *units):
 
 
 class CoverageTests(unittest.TestCase):
+    def setUp(self):
+        # Reasons of these tests alone: a slice that removes one of the checker's
+        # changes nothing here.
+        reasons = mock.patch.object(tc_coverage, "REASONS", ["Expression", "Include", "Module", "Raw"])
+        reasons.start()
+        self.addCleanup(reasons.stop)
+
     def test_counts_ten_thousand_entries(self):
         output = declined("Expression", *(f"unit{i}.res" for i in range(10000)))
         self.assertEqual(counts(answers(output)), {"Expression": 10000})
@@ -33,10 +40,10 @@ class CoverageTests(unittest.TestCase):
 
     def test_why_a_unit_is_not_compiled(self):
         output = ("debug: tc-kept a.res: GenType\ndebug: tc-kept a.res: GenType\n"
-                  "debug: tc-kept b.res: a warning or a derived item\ndebug: tc-kept c.res: GenType")
+                  "debug: tc-kept b.res: Warning\ndebug: tc-kept c.res: GenType")
         units = {"a.res": CHECKED, "b.res": CHECKED, "c.res": COMPILED}
         self.assertEqual(kept(output, units),
-                         {"GenType": {"a.res"}, "a warning or a derived item": {"b.res"}})
+                         {"GenType": {"a.res"}, "Warning": {"b.res"}})
 
     def test_a_unit_that_falls_back(self):
         output = ("debug: tc-general a.res\ndebug: tc-checked a.res\ndebug: tc-general b.res\n"

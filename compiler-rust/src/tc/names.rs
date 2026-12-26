@@ -1241,8 +1241,8 @@ impl Scopes {
             return;
         }
         debug_assert_eq!(entry & (ARMED_MATCH | ARMED_IGNORED), 0, "the walk's own");
-        // Only what builds a constructor uses it (`cu_positive`, compiler/ml/
-        // env.ml:1826); a pattern and a private type change the text. Every other
+        // Only what builds a constructor or an exception uses it (`cu_positive`,
+        // compiler/ml/env.ml:1826, 1866); a pattern and a private type change the text. Every other
         // binder has only `USED`.
         let used = self.binders.used[entry as usize];
         if used & (USED | POSITIVE) == 0 && !self.unused_by_name(entry) {
@@ -1252,12 +1252,12 @@ impl Scopes {
     }
 
     /// O(1): a variable whose name starts with `_` or `#` may be unused
-    /// (compiler/ml/env.ml:1782, typecore.ml:5045).
+    /// (compiler/ml/env.ml:1782, typecore.ml:5045), the index of a loop too.
     fn unused_by_name(&self, binder: u32) -> bool {
         let at = binder as usize;
         matches!(
             self.binders.kind[at],
-            BinderKind::Let | BinderKind::Variable | BinderKind::Alias
+            BinderKind::Let | BinderKind::Variable | BinderKind::Alias | BinderKind::Index
         ) && matches!(
             self.names
                 .text(Key(self.binders.key[at]).name())

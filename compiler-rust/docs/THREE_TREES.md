@@ -236,9 +236,9 @@ revisited, at the close of the scope that owns them.
 
 ## 2. Q2: names
 
-- **Code.** The legacy rule is `NameScope`, `add_ident`, `ident_name`,
+- **Code.** The legacy rule is `NameScope`, `add_name`, `add_unstamped_name`, `ident_name`,
   `with_reserved_ident_scope`, `function_reserved_idents`,
-  `reserve_idents_in_current_scope`, `reserve_js_names`, `fresh_scoped_name`
+  `reserve_idents_in_current_scope`, `reserve_js_names`
   (`js_ir/printer.rs`). `emit/naming.rs` (`Names`, `Scope`, `Group`) is the
   same rule as a pass over the JS IR; its header states the rule in full and
   is the reference for what follows.
@@ -9799,6 +9799,109 @@ but for the three cases at the end of 8
     let f = (x: [#a | #b | #c | #d]) =>
       switch x { | #c => 1 | #b => 0 | #a => (cast(N0): int) | _ => 2 }
     ```
+18. *Copies of a function whose cases share an arm.* A shared arm is a catch
+    with a label, and inlining copies the label. OCaml keeps the handlers it
+    inlines in one table for the unit and never removes one
+    (`lam_pass_exits.ml:161-180`), so an exit of one copy can take the handler of
+    another. Below, `n(1, undefined, 5, undefined)` is `[0, 0]`: the second call
+    takes the `0` of the first. When the handler reads a variable that is not in
+    scope there, OCaml stops ("not found", `lam_dce.ml:33`). An exit takes the
+    handler of the catch around it here, in the pass and in the table of a
+    flattened catch (`lam_compile_context.ml:116-121`, where OCaml takes the
+    outermost; one copy directly in another, as `direct` in
+    `tests/build_tests/inlined_shared_arms`). The same holds in a handler: OCaml
+    compiles it with its own catch still in the table (`lam_compile.ml:1063-1101`),
+    so an exit in a handler can take a copy in the handler's own chain. No source
+    program was found where that exit is reached, which is no proof that there is
+    none; here a handler does not see its own chain. The text then differs in
+    code that never runs, as in the generated program K10363:
+    `a$1 = q._0; exit$1 = 2` in OCaml, `a = q._0; exit = 1` here.
+    The number of exits stays one per label for all copies. So the text may differ
+    from OCaml's only in a unit with two copies of one label, or with an exit in
+    a handler whose label also stands in the handler's own chain.
+
+    OCaml's program can be right there too: the exit is never reached, or the
+    handler it takes gives the same value. The scope of a handler cannot tell
+    these apart, and nothing imitates them. Of 434 generated modules whose text
+    was OCaml's before this rule and is not now, OCaml's program returned a wrong
+    value or threw in 367 and was right in 67; here all 434 are right. The 67 by
+    cause: 45 mixed copies, 12 mixed copies and a handler that sees its own
+    chain, 1 only the latter, 9 two copies of one label in one chain. In the
+    generated program K10915 OCaml prints a conditional in place where the text
+    here is `exit = 1` and the same conditional as the handler below.
+
+    An exit can also lose its catch in OCaml: `count` does not enter the handler
+    of a copy without exits, and another copy keeps that handler. The exit in it
+    is never reached; OCaml stops ("Not_found", `lam_compile_context.ml:133`),
+    here it is `()`.
+
+    ```rescript
+    @val external ext: 'a => int = "ext"
+    @inline
+    let f = (x, y, wide) =>
+      switch (x, y) {
+      | (Some(a), None) | (None, Some(a)) =>
+        wide ? ext(a) + ext(a + 1) * ext(a + 2) + ext(a + 3) : 0
+      | _ => 7
+      }
+    let n = (p, q, r, s) => {
+      let first = f(p, q, false)
+      let second = f(r, s, true)
+      (first, second)
+    }
+    ```
+
+19. *A call inlined from another module (open).* With `-bs-cross-module-opt`
+    OCaml compiles the inlined body in the continuation of the call
+    (`compile_lambda {lambda_cxt with meta} inlined`, `lam_compile.ml:487`).
+    Here `compile_external_field_apply` compiles it for its value and then
+    returns, assigns, declares or drops that value. The program is the same and
+    the text is longer: a `tmp` with `return tmp;` where OCaml returns in each
+    branch, and what follows from it, such as `let w = tmp;`, a conditional
+    expression for an `if`, or a callback that stays a call.
+
+    This is all of the difference. An OCaml compiler with only this change prints
+    the text here, exit numbers aside, on all 1,163 of 2,570 generated modules
+    where it occurs:
+
+    ```ocaml
+    match
+      compile_lambda
+        {lambda_cxt with meta; continuation = NeedValue Not_tail}
+        inlined
+    with
+    | {block; value = Some v; _} ->
+      Js_output.output_of_block_and_expression lambda_cxt.continuation block v
+    | {value = None; _} -> assert false
+    ```
+
+    It is not repaired, because no project that was compared has it. The runtime
+    and Belt (43 modules) are built with the flag and equal OCaml's in every
+    module; `tests/tests` is built without it.
+20. *A copy that assigns.* An inlined function gets fresh names for its
+    variables. OCaml renames the reads of a variable and not the target of an
+    assignment (`Lassign (v, l) -> Lambda.assign v (aux l)`,
+    `lam_bounded_vars.ml:176`), so the second copy writes the variable of the
+    first: `let s$1 = q; for (..) { s = s$1 + ext(i) | 0; }`. Here the target is
+    renamed too, in both backends. Only `-bs-cross-module-opt` reaches it: in
+    one module a `ref` is still a block when its function is inlined, in the
+    `.cmj` of another it is a variable already.
+
+    ```rescript
+    // B.res
+    @inline
+    let f = (a, m) => {
+      let s = ref(a)
+      for i in 0 to 2 { s := s.contents + ext(i) }
+      s.contents + m
+    }
+    // A.res
+    let n = (p, q) => B.f(p, 1) + B.f(q, 2)
+    ```
+
+    Of 600 generated pairs of modules with such functions OCaml's program is
+    right in 432, wrong in 93, and OCaml stops on 75; here all 600 are right.
+    No file of the runtime, Belt or `tests/tests` changes.
 
 #### T6d: statements, functions, JSX and the program
 

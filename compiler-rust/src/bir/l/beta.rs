@@ -1094,8 +1094,13 @@ fn copy(
                             aux,
                             weight,
                         ),
-                        // lam_beta_reduce.rs:632-635: the target is not renamed.
+                        // As `rewrite_bounded_vars`: a copy assigns its own variable.
                         View::Assign { var, .. } => {
+                            let var = match scratch.get(var) {
+                                Sub::Keep => var,
+                                Sub::Var(fresh) => fresh,
+                                _ => unreachable!("an assigned variable is bound by a `let`"),
+                            };
                             e.node(View::Assign { var, value: c[0] }, aux, weight)
                         }
                         _ => unreachable!("only the nodes entered are built"),
@@ -1593,6 +1598,23 @@ mod tests {
         let applied = app(&mut a, function, &[argument]);
         // x, h, exn, i, t (twice), r, p, item.
         assert_eq!(compare(a, applied, false), 9);
+    }
+
+    /// The copy of `fun x -> let s = x; (s = x; outer = s)` assigns its own
+    /// `s`: the identifiers compared include the targets.
+    #[test]
+    fn a_copy_assigns_the_variables_the_legacy_copy_assigns() {
+        let mut a = LamArena::new();
+        let (x, s, outer) = (id("x", 2), id("s", 3), id("outer", 4));
+        let (vx, vs) = (a.var(x), a.var(s));
+        let own = a.assign(s, vx);
+        let other = a.assign(outer, vs);
+        let both = a.seq_raw(own, other);
+        let body = a.let_(LetKind::Variable, s, vx, both);
+        let function = fun(&mut a, &[x], body);
+        let argument = call(&mut a, "argument", 20);
+        let applied = app(&mut a, function, &[argument]);
+        assert_eq!(compare(a, applied, false), 2);
     }
 
     /// The refinements of a parameter that stays bound (`refine_let`,
