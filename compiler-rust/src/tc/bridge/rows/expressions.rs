@@ -165,6 +165,17 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 self.children(elements.iter().map(|element| element.expr()));
             }
             Form::Assert(condition) => self.child(condition),
+            Form::Try(body, cases, finally) => {
+                self.child(body);
+                for case in parsed.case_list(cases) {
+                    self.children(case.pc_guard);
+                    self.child(case.pc_rhs);
+                }
+                self.children(finally);
+            }
+            Form::LetException(_, below) => self.child(below),
+            // The walk typed the whole and nothing in it.
+            Form::Raw(..) => {}
         }
     }
 
@@ -243,20 +254,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 ExpressionDesc::Texp_ifthenelse(made[0], made[1], Some(made[2]))
             }
             Form::Match(_, cases) => {
-                let written = parsed.case_list(cases);
-                let mut cases = Vec::with_capacity(written.len());
-                let mut rest = made[1..].iter().copied();
-                for case in written {
-                    let root = self.root(case.pc_lhs);
-                    cases.push(Case {
-                        c_lhs: self.pattern(root),
-                        c_guard: case.pc_guard.map(|_| rest.next().expect("a guard")),
-                        c_rhs: rest.next().expect("a body"),
-                    });
-                }
-                let cases = self.typed.push_cases(cases);
+                let [values, exceptions] = self.cases(parsed.case_list(cases), &made[1..]);
                 let partial = partial(row.resolved & PARTIAL != 0);
-                ExpressionDesc::Texp_match(made[0], cases, TCaseList::EMPTY, partial)
+                ExpressionDesc::Texp_match(made[0], values, exceptions, partial)
             }
             Form::Construct(lid, parts) => {
                 let (_, tuple) = self.arguments(node, parsed.expr_list(parts.txt));
@@ -350,6 +350,16 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 ExpressionDesc::Texp_spread(kind, self.typed.push_expr_list(&parts))
             }
             Form::Assert(_) => ExpressionDesc::Texp_assert(made[0]),
+            Form::Try(_, cases, finally) => {
+                let [handlers, _] = self.cases(parsed.case_list(cases), &made[1..]);
+                let finally = finally.map(|_| *made.last().expect("a finally"));
+                ExpressionDesc::Texp_try(made[0], handlers, finally)
+            }
+            Form::LetException(declared, _) => {
+                let declared = self.local_exception(declared, row.resolved);
+                ExpressionDesc::Texp_letexception(declared, made[0])
+            }
+            Form::Raw(module, code) => self.raw(module, code, ty),
         };
         let typed = Expression::new(desc, expression.pexp_loc, ty, self.env);
         let typed = self.typed.with_exp_attributes(typed, attributes);
@@ -357,9 +367,33 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     }
 
     /// A node without attributes. O(1).
-    fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
+    pub(super) fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
         let typed = Expression::new(desc, loc, ty, self.env);
         self.typed.push_expr(typed)
+    }
+
+    /// The cases of a `switch` or a `try`, whose guards and bodies `made` starts with: those
+    /// of the values and those of the exceptions (`split_cases`,
+    /// compiler/ml/typecore.ml:2870-2876). 1 step a case and [`Builder::pattern`].
+    fn cases(&mut self, written: &[ast::Case], made: &[TExprIdx]) -> [TCaseList; 2] {
+        let mut values = Vec::with_capacity(written.len());
+        let mut exceptions = Vec::new();
+        let mut made = made.iter().copied();
+        for case in written {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            let (pattern, list) = match self.parsed.get_pat(case.pc_lhs).ppat_desc {
+                ast::PatternDesc::Ppat_exception(below) => (below, &mut exceptions),
+                _ => (case.pc_lhs, &mut values),
+            };
+            let root = self.root(pattern);
+            list.push(Case {
+                c_lhs: self.pattern(root),
+                c_guard: case.pc_guard.map(|_| made.next().expect("a guard")),
+                c_rhs: made.next().expect("a body"),
+            });
+        }
+        [values, exceptions].map(|cases| self.typed.push_cases(cases))
     }
 
     /// The variable of a loop, at `root` of the pool; `_` is a new one named `unnamed`

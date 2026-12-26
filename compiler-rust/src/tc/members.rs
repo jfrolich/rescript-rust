@@ -1160,7 +1160,6 @@ impl<'a> Walker<'a> {
     pub fn used_constructor(&mut self, chosen: Chosen, usage: u8, loc: u32) -> Result<u32, Stop> {
         let owner = chosen.owner;
         let member = self.member(owner, chosen.position)?;
-        self.w.rows.unbridged |= owner == EXN;
         if chosen.binder != NONE {
             self.annot.scopes.mark(Binder(chosen.binder), usage);
         }

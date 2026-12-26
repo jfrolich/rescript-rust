@@ -85,8 +85,6 @@ pub struct Rows {
     /// The exceptions that are another one (`exception F = E`): the member row of
     /// `F`, that of `E` and where `E` is written (`Text_rebind`). (R5b-6)
     pub rebinds: Vec<[u32; 3]>,
-    /// The unit has a construct of R5b-6, which `bridge/rows` does not make yet.
-    pub unbridged: bool,
     /// Two words for each field a record expression writes, in the order of the
     /// declaration: its member, and its place among those written.
     pub fields: Vec<u32>,
@@ -164,7 +162,6 @@ impl Rows {
             calls,
             call_args,
             rebinds,
-            unbridged,
             fields,
             partial,
             shared_node,
@@ -175,7 +172,6 @@ impl Rows {
         calls.clear();
         call_args.clear();
         rebinds.clear();
-        *unbridged = false;
         fields.clear();
         partial.clear();
         *shared_node = false;
