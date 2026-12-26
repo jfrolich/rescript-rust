@@ -107,6 +107,7 @@ fi
 ./compile/15-no-new-files.sh &&
 ./compile/16-snapshots-unchanged.sh &&
 ./compile/33-warning-place-in-another-file.sh &&
+./compile/34-source-map-of-inlined-code.sh &&
 
 # GenType tests
 ./gentype/01-gentype-project-root.sh &&

@@ -322,6 +322,18 @@ pub enum ErrorKind {
     OrPatternTypeClash,
     /// `a`: the member row.
     FieldNotOptional,
+    // `...T as rest` (compiler/ml/typecore_record_rest.ml:4-22); `a`: the first
+    // field's `Name` where one is meant.
+    RestInvalidType,
+    RestWithoutType,
+    RestNotRecord,
+    RestFieldNotOptional,
+    RestFieldMissing,
+    RestExtraField,
+    RestRuntimeName,
+    RestUnboxed,
+    RestArray,
+    RestMutableSource,
     /// `a`: the member row in a pattern, the `Name` in an expression.
     LabelMultiplyDefined,
     /// `a`: the `Name`, as of the next two.

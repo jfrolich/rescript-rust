@@ -411,7 +411,7 @@ fn an_item_in_the_tag_of_a_preserved_element_stays() {
         let (run, function) = (id("run", 900), build(&mut a));
         let end = export_of(&mut a, run);
         let root = a.let_(LetKind::Strict, run, function, end);
-        let lowered = lower_for_names(&a, root, &resolver, false, preserve);
+        let lowered = lower_for_names(&a, root, &resolver, false, preserve, None);
         let program = bridge_j::export_lowered(&lowered.program).expect("the lowered program exports").program;
         let text = crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false);
         let legacy = legacy_text_assigning(build, &[1, 3, 4, pass], &Default::default());
@@ -419,7 +419,7 @@ fn an_item_in_the_tag_of_a_preserved_element_stays() {
         assert!(text.contains("title") && legacy.contains("title"), "{text}\n{legacy}");
         assert_eq!(lowered.switch_stats.projected.projected_reads, 2 - stay);
         // The same on the builder over oxc nodes.
-        compared_names(a, root, Some(&resolver), false, preserve);
+        compared_names(a, root, Some(&resolver), false, preserve, None);
     }
 }
 

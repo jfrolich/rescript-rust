@@ -2682,11 +2682,12 @@ impl NewSide {
         let row = row.expect("a type of another unit");
         let unit = &self.scopes.units[row.unit as usize];
         let mut out = String::new();
-        if row.spelling == NONE {
+        if row.instance == NONE {
             out.push_str(self.scopes.names.text(unit.name));
             write_declared(&mut out, &unit.segment, ExportKind::Type, row.declaration);
         } else {
-            self.write_spelling(&mut out, row.spelling);
+            let instance = self.st.foreign.instances.instances[row.instance as usize];
+            self.write_module(&mut out, instance.module);
             write_item(&mut out, &unit.segment, ExportKind::Type, row.declaration);
         }
         out
@@ -2719,9 +2720,9 @@ impl NewSide {
             .expect("a module");
     }
 
-    /// The path of a spelled module, from the unit it starts at.
-    fn write_spelling(&self, out: &mut String, spelling: u32) {
-        let row = self.st.foreign.spellings[spelling as usize];
+    /// The path of a row of `Instances::modules`, from the unit it starts at.
+    fn write_module(&self, out: &mut String, module: u32) {
+        let row = self.st.foreign.instances.modules[module as usize];
         if row.unit == NONE {
             let key = Key(self.scopes.binders.key[row.item as usize]);
             out.push_str(self.scopes.names.text(key.name()));
@@ -2732,7 +2733,7 @@ impl NewSide {
             out.push_str(self.scopes.names.text(unit.name));
             write_declared(out, &unit.segment, ExportKind::Module, row.item);
         } else {
-            self.write_spelling(out, row.parent);
+            self.write_module(out, row.parent);
             write_item(out, &unit.segment, ExportKind::Module, row.item);
         }
     }

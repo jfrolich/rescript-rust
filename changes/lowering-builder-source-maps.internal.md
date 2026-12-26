@@ -1,0 +1,1 @@
+- Rust compiler: check mode compares the source map of the lowering on the new JavaScript builder with that of the printer in use.

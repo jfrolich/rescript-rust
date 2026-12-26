@@ -840,10 +840,10 @@ fn an_alias_that_comes_back_to_itself_is_missing() {
     ] {
         steps_of(count, Some(back));
     }
-    // Nine steps a unit: loading its interface, and the alias. A ring is found
-    // within three rounds.
+    // Eleven steps a unit: loading its interface, two of its names, and the alias. A
+    // ring is found within three rounds.
     let (small, large) = (steps_of(20, None), steps_of(200, None));
-    assert!(large - small <= 9 * 180, "{small}, {large}");
+    assert!(large - small <= 11 * 180, "{small}, {large}");
     let ring = steps_of(200, Some(0));
     assert!(ring <= 4 * large, "{ring}, {large}");
 }
@@ -972,7 +972,7 @@ fn rows_of(worker: &mut NewSide, text: &str) -> Vec<String> {
     let rows = worker.st.foreign.rows.clone();
     let rows = rows.iter().map(|row| {
         let flags = worker.c.types.info(row.type_index).flags;
-        let mark = match (row.spelling, flags & ALIAS) {
+        let mark = match (row.instance, flags & ALIAS) {
             (NONE, 0) => '=',
             (NONE, _) => panic!("a declaration row is no alias"),
             (_, 0) => ':',
@@ -1081,7 +1081,7 @@ fn the_readers_of_an_alias_see_its_declaration() {
     let mut aliases = 0;
     for row in &worker.st.foreign.rows {
         let alias = types.info(row.type_index);
-        if row.spelling == NONE {
+        if row.instance == NONE {
             continue;
         }
         aliases += 1;
@@ -1720,7 +1720,7 @@ fn a_unit_that_names_types_leaves_nothing() {
         (
             rows,
             foreign.live(),
-            foreign.spellings.len(),
+            foreign.instances.instances.len(),
             super::r5a3_tests::state(worker),
         )
     };
