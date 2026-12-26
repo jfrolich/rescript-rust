@@ -4,7 +4,7 @@
 //! other units, translated one at a time. (R5b-2)
 
 use super::decl::{
-    Decls, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow,
+    Decls, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT, MEMBER_WARNS, MemberRow,
     NOT_LOCAL, OPEN, RECORD, STATED, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
@@ -1194,6 +1194,12 @@ impl<'a> Walker<'a> {
             }
             Some(known) => {
                 let (owner, position) = self.of_type(key, table, known, written)?;
+                if usage == super::scope::PATTERN
+                    && table.is_none()
+                    && self.annot.scopes.may_state_result(name)
+                {
+                    self.reached_by_name(key, owner, position, written)?;
+                }
                 self.chosen(owner, position, NONE)
             }
             None => {
@@ -1202,6 +1208,31 @@ impl<'a> Walker<'a> {
             }
         };
         self.used_constructor(chosen, usage, loc)
+    }
+
+    /// `check_lk` (compiler/ml/typecore.ml:1545-1549): in a pattern a constructor that
+    /// states its result is not found through the type alone. Asked for a name without a
+    /// path only: one with a path is found in its module. 1 step a candidate. (R6c)
+    #[cold]
+    fn reached_by_name(
+        &mut self,
+        key: Key,
+        owner: u32,
+        position: u32,
+        written: u32,
+    ) -> Result<(), Stop> {
+        let member = self.member(owner, position)?;
+        if self.decls.members[member as usize].flags & MEMBER_RESULT == 0 {
+            return Ok(());
+        }
+        let mut candidates = self.annot.scopes.candidates_of(None, key);
+        while let Some(found) = self.annot.scopes.next_candidate(&mut candidates) {
+            let (other, _) = self.resolve(found)?;
+            if self.same_type(owner, other) {
+                return Ok(());
+            }
+        }
+        Err(self.refuse(ErrorKind::UnqualifiedGadtPattern, written, key.0))
     }
 
     /// The constructor chosen: its use and, at `loc`, its deprecation

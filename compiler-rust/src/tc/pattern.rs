@@ -212,6 +212,9 @@ pub struct Pats {
     /// The patterns of the group were typed before (decision 100): their
     /// variables have binders, which are armed.
     again: bool,
+    /// How many or-patterns are open: in one no equation is added (`Inside_or`,
+    /// compiler/ml/typecore.ml:1307-1312). (R6c)
+    ors: u32,
     frames: Vec<PatFrame>,
     /// The record patterns with a `...rest`: the row and the binder of the rest, in the
     /// order of the rows.
@@ -260,6 +263,7 @@ impl Pats {
             types,
             left: _,
             again,
+            ors,
             frames,
             rests,
             kept,
@@ -276,6 +280,7 @@ impl Pats {
         indexes.reset();
         types.clear();
         *again = false;
+        *ors = 0;
         frames.clear();
         rests.clear();
         kept.clear();
@@ -432,6 +437,7 @@ impl<'a> Walker<'a> {
             }
             PatternDesc::Ppat_or(left, _) => {
                 self.w.pats.frames.push(frame);
+                self.w.pats.ors += 1;
                 let mark = self.w.variables.len() as u32;
                 self.w.values.push(mark);
                 return Ok(PatFlow::Child(*left, expected));
@@ -524,6 +530,7 @@ impl<'a> Walker<'a> {
                     self.leave_left_part(frame.base as usize, part);
                     return Ok(PatFlow::Child(*right, frame.expected));
                 }
+                self.w.pats.ors -= 1;
                 self.leave_right_part(frame.base as usize, pattern.ppat_loc.0)?;
                 let first = self.w.pats.lists.len() as u32;
                 let left = self.w.values[frame.base as usize + 1];
@@ -1072,8 +1079,13 @@ impl<'a> Walker<'a> {
         };
         let member = self.constructor(lid, expected, PATTERN, loc)?;
         let flags = self.decls.members[member as usize].flags;
-        if flags & MEMBER_RESULT != 0 {
-            return Err(Stop::Declined(Declined::GadtMatch));
+        let stated = flags & MEMBER_RESULT != 0;
+        if stated {
+            if !self.annot.c.in_arm() {
+                return Err(Stop::Declined(Declined::GadtMatch));
+            }
+            self.stated_head(member, expected)
+                .map_err(|_clash| self.pattern_clash(loc))?;
         }
         let arity = (flags >> MEMBER_ARGS_SHIFT) as usize;
         let written = arena.pat_list(arguments.txt);
@@ -1102,8 +1114,13 @@ impl<'a> Walker<'a> {
             return Err(self.refuse(ErrorKind::ConstructorArityMismatch, loc, count));
         }
         self.w.values.extend_from_slice(&[member, NONE]);
-        self.construct_types(member, expected)
-            .map_err(|_clash| self.pattern_clash(loc))?;
+        let typed = if stated {
+            let plain = self.w.pats.ors != 0;
+            self.stated_types(member, expected, plain)
+        } else {
+            self.construct_types(member, expected).map(|_ty| ())
+        };
+        typed.map_err(|_clash| self.pattern_clash(loc))?;
         if tuple {
             let ty = self.w.values.pop().expect("one argument");
             let slot = self.w.values.len() - 1;
@@ -1783,6 +1800,16 @@ impl<'a> Walker<'a> {
                 let arguments = row.types as usize..row.types as usize + len;
                 let arguments = &self.decls.types[arguments];
                 let c = &mut *self.annot.c;
+                if row.stated().is_some() {
+                    let mut found = smallvec::SmallVec::new();
+                    c.existentials(arguments, row.result, &mut found);
+                    if !found.is_empty() {
+                        let parts = self.w.values.len() - len;
+                        self.w.values.truncate(parts);
+                        self.decls.uses.copies = copies;
+                        return Ok(pat.ty);
+                    }
+                }
                 let result = c.instance_constructor(arguments, row.result, &mut copies);
                 let mut clash = None;
                 for (part, &argument) in copies.iter().enumerate() {

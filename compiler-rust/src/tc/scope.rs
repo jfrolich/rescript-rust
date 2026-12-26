@@ -1557,6 +1557,12 @@ impl Scopes {
         self.stated[at / 32] |= 1 << (at % 32);
     }
 
+    /// Whether a constructor of the worker's units states its result. One load.
+    #[inline]
+    pub fn any_states_result(&self) -> bool {
+        !self.stated.is_empty()
+    }
+
     /// `false`: no constructor `name` in scope states its result. `true`: one may.
     /// One load.
     #[inline]

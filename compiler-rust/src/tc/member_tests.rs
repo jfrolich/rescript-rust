@@ -110,7 +110,7 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::ExprTypeClash | ErrorKind::PatternTypeClash | ErrorKind::LabelMismatch => {
             "clash"
         }
-        ErrorKind::WrongName | ErrorKind::NameTypeMismatch => "name",
+        ErrorKind::WrongName | ErrorKind::NameTypeMismatch | ErrorKind::UnqualifiedGadtPattern => "name",
         ErrorKind::ConstructorArityMismatch => "arity",
         ErrorKind::InvalidInterval => "interval",
         ErrorKind::OrPatternVariables => "or-pattern",

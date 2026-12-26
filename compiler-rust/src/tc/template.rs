@@ -71,6 +71,15 @@ impl Graph {
         self.work.clear();
     }
 
+    /// In the open session `source`, a representative that was not met yet, is `target`
+    /// and is not copied. O(1).
+    pub(crate) fn forward_to(&mut self, source: Ty, target: Ty) {
+        self.forward[source.0 as usize] = Forward {
+            generation: self.copy_generation,
+            target: target.0,
+        };
+    }
+
     /// End a copy session: fill every node [`Graph::copy_ref`] made since
     /// [`Graph::copy_begin`], which makes the copies of their children.
     /// O(generic nodes reached + edges); one step a node is counted where

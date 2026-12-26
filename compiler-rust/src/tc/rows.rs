@@ -4614,13 +4614,20 @@ impl Checker {
                 return Err(clash);
             }
         };
+        Ok(self.abstract_type(fresh, self.newtype_level, level))
+    }
+
+    /// The row of the new abstract type `fresh`, whose equations and scope are of
+    /// `newtype_level`, and a node of it at `level`
+    /// ([`Checker::fresh_abstract`]; an existential, compiler/ml/ctype.ml:963-974).
+    /// O(1) amortized. (R3h, R6c)
+    pub fn abstract_type(&mut self, fresh: u32, newtype_level: u32, level: u32) -> Ty {
         assert_eq!(
             self.types.rows.len() as u32,
             fresh,
             "a type index is a row of the table"
         );
         let newtype = self.types.newtypes.len() as u32;
-        let newtype_level = self.newtype_level;
         self.types.newtypes.push(Newtype { level: newtype_level, expansion_level: newtype_level });
         self.types.rows.push(TypeInfo {
             manifest: NONE,
@@ -4637,12 +4644,12 @@ impl Checker {
         self.gadt |= super::unify::GADT_LOCAL;
         let b = self.g.lists.len() as u32;
         self.g.lists.push(Ty(NONE));
-        Ok(self.g.push(Node {
+        self.g.push(Node {
             head: CONSTR,
             level,
             a: fresh,
             b,
-        }))
+        })
     }
 
     /// `raise (Unify [(t, newvar2 level)])` of `reify`
@@ -5388,8 +5395,27 @@ impl Checker {
     /// of constructors of its variant. No allocation beyond the pools.
     /// (R5a-5)
     pub fn instance_constructor(&mut self, arguments: &[Ty], result: Ty, copies: &mut Vec<Ty>) -> Ty {
+        self.instance_replacing(&[], arguments, result, copies)
+    }
+
+    /// [`Checker::instance_constructor`] with the second of each pair of `replaced` for
+    /// the first, a generic variable (`link_type tv to_unify`,
+    /// compiler/ml/ctype.ml:975-977). The second is made before, so that every node of
+    /// the session is a copy. 1 step a pair more. (R6c)
+    pub fn instance_replacing(
+        &mut self,
+        replaced: &[[Ty; 2]],
+        arguments: &[Ty],
+        result: Ty,
+        copies: &mut Vec<Ty>,
+    ) -> Ty {
         let first = self.g.nodes.len();
         self.g.copy_begin();
+        for &[variable, ty] in replaced {
+            #[cfg(test)]
+            super::steps::tick();
+            self.g.forward_to(variable, ty);
+        }
         let result = self.g.copy_ref(result);
         for &argument in arguments {
             copies.push(self.g.copy_ref(argument));

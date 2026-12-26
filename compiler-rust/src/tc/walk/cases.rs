@@ -24,21 +24,23 @@ const FLAGS: usize = 0;
 /// The type of what is matched by the run, generalized.
 const MATCHED: usize = 1;
 /// The type of the bodies: the expected one, else the first body's.
-const RESULT: usize = 2;
+pub(super) const RESULT: usize = 2;
 /// The `ExprRow::resolved` of the node: [`switch_row`].
 const ROW: usize = 3;
 /// The first case of the run in `WalkState::cases`.
-const FIRST: usize = 4;
+pub(super) const FIRST: usize = 4;
 /// The case of the run that is being typed, in `WalkState::cases`.
-const POOLED: usize = 5;
+pub(super) const POOLED: usize = 5;
 /// One a case of the run and one more: where its variables start in
 /// `WalkState::variables`, and where those of the last end.
-const VARIABLES: usize = 6;
+pub(super) const VARIABLES: usize = 6;
 
 // The parts of a [`Frame::state`].
 /// 0 is what is matched, or the body of a `try`, and `n` case `n - 1` as it is
 /// written.
-const CASE: u32 = (1 << 28) - 1;
+const CASE: u32 = (1 << 27) - 1;
+/// The run is a match with GADTs, the last of `WalkState::stated`. (R6c)
+const STATED: u32 = 1 << 27;
 /// The `finally` of a `try`.
 const FINALLY: u32 = 1 << 28;
 /// The second run of a `switch`: its exceptions.
@@ -52,7 +54,7 @@ const GUARDED: u32 = 1 << 31;
 /// (`split_cases`, compiler/ml/typecore.ml:2870-2876): the values, all of them, come
 /// before the exceptions. (R5b-6)
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Run {
+pub(super) enum Run {
     /// Of a `try`, or of a `switch` without `exception`.
     All,
     Values,
@@ -69,7 +71,7 @@ impl Run {
     }
 
     /// The pattern `case` has in this run, when it is one of it. O(1).
-    fn pattern(self, arena: &ParseArena, case: &ast::Case) -> Option<PatIdx> {
+    pub(super) fn pattern(self, arena: &ParseArena, case: &ast::Case) -> Option<PatIdx> {
         let written = case.pc_lhs;
         match self {
             Run::All => Some(written),
@@ -246,7 +248,12 @@ impl<'a> Walker<'a> {
         self.w.values[base + MATCHED] = matched.0;
         self.w.values[base + FIRST] = first;
         self.w.values[base + POOLED] = first;
-        self.match_patterns(cases, run, matched)?;
+        if self.w.stated_matches && self.run_contains_gadt(cases, run)? {
+            self.w.frames.last_mut().expect("a frame is open").state |= STATED;
+            self.match_stated(cases, run, matched, base)?;
+        } else {
+            self.match_patterns(cases, run, matched)?;
+        }
         if run == Run::Values {
             self.w.rows.unbridged = true;
             // The row after the values says where the exceptions start.
@@ -257,7 +264,7 @@ impl<'a> Walker<'a> {
             });
         }
         let at = run.next(self.annot.arena, cases, 0);
-        Ok(self.enter_case(cases, at.expect("a run has a case")))
+        self.enter_case(cases, at.expect("a run has a case"))
     }
 
     /// A guard or a body of the innermost frame's run is typed.
@@ -273,12 +280,14 @@ impl<'a> Walker<'a> {
             return Ok(self.body(cases, at));
         }
         self.leave_scope();
-        if self.w.values[base + RESULT] == NONE {
+        if open.state & STATED != 0 {
+            self.leave_stated_body();
+        } else if self.w.values[base + RESULT] == NONE {
             self.w.values[base + RESULT] = child.ty.0;
         }
         self.w.values[base + POOLED] += 1;
         match Run::of(open).next(self.annot.arena, cases, at + 1) {
-            Some(next) => Ok(self.enter_case(cases, next)),
+            Some(next) => self.enter_case(cases, next),
             None => self.leave_run(cases),
         }
     }
@@ -378,7 +387,7 @@ impl<'a> Walker<'a> {
     /// The kernel is given the environment with the variables between the slots `at` and
     /// `at + 1` of `WalkState::values`, a pattern's, which are not in scope yet
     /// (`ext_env`, 4861). O(1).
-    fn pattern_environment(&mut self, at: usize) {
+    pub(super) fn pattern_environment(&mut self, at: usize) {
         let [first, end] = [self.w.values[at], self.w.values[at + 1]];
         self.with_variables(first, end);
     }
@@ -396,7 +405,7 @@ impl<'a> Walker<'a> {
 
     /// The level the patterns were typed at is left, and the types of the rows
     /// from `rows` on are generalized (4873-4874). The walks over the types.
-    fn leave_patterns(&mut self, rows: usize) {
+    pub(super) fn leave_patterns(&mut self, rows: usize) {
         self.annot.c.g.end_def();
         for at in rows..self.w.pats.rows.len() {
             let ty = self.w.pats.rows[at].ty;
@@ -481,21 +490,25 @@ impl<'a> Walker<'a> {
 
     /// The scope of case `at` with its variables, then its guard or its body.
     /// 1 step a variable.
-    fn enter_case(&mut self, cases: &[ast::Case], at: usize) -> Flow {
+    fn enter_case(&mut self, cases: &[ast::Case], at: usize) -> Result<Flow, Stop> {
         let frame = self.w.frames.last_mut().expect("a frame is open");
         frame.state = frame.state & !(CASE | GUARDED) | (at as u32 + 1);
         if cases[at].pc_guard.is_some() {
             frame.state |= GUARDED;
         }
         let frame = *frame;
+        if frame.state & STATED != 0 {
+            let written = Run::of(frame).pattern(self.annot.arena, &cases[at]);
+            self.enter_stated_body(written.expect("of the run"), frame.base as usize)?;
+        }
         let (first, end) = self.case_variables(frame.base as usize);
         self.annot.scopes.enter();
         self.bind_case(first, end);
         let Some(guard) = cases[at].pc_guard else {
-            return self.body(cases, at);
+            return Ok(self.body(cases, at));
         };
         let bool = constructor(&mut self.annot.c.g, BOOL, &[]);
-        self.child(guard, frame.walk.expect(bool))
+        Ok(self.child(guard, frame.walk.expect(bool)))
     }
 
     /// The variables of the case that is typed, in `WalkState::variables`. O(1).
@@ -508,7 +521,10 @@ impl<'a> Walker<'a> {
     /// The body of case `at` is typed next. O(1).
     fn body(&mut self, cases: &[ast::Case], at: usize) -> Flow {
         let frame = *self.w.frames.last().expect("a frame is open");
-        let result = Ty(self.w.values[frame.base as usize + RESULT]);
+        let result = match frame.state & STATED {
+            0 => Ty(self.w.values[frame.base as usize + RESULT]),
+            _ => self.w.stated.last().expect("an open match").body,
+        };
         self.child(cases[at].pc_rhs, frame.walk.expect(result))
     }
 
@@ -542,7 +558,10 @@ impl<'a> Walker<'a> {
         let matched = Ty(self.w.values[base + MATCHED]);
         let checked = !self.one_variable(cases, run);
         let handlers = frame.kind == FrameKind::Try;
-        if handlers || run == Run::Exceptions {
+        if frame.state & STATED != 0 {
+            self.leave_stated(node, cases, run, base)?;
+            self.w.values[base + ROW] = first;
+        } else if handlers || run == Run::Exceptions {
             if checked {
                 self.delay_check(matched, first..end);
             }

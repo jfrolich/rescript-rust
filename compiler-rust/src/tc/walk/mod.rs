@@ -58,6 +58,7 @@ pub mod rows;
 pub mod rowtype;
 pub mod rules;
 mod small;
+pub mod stated;
 pub mod structure;
 pub mod typetexp;
 pub mod value;
@@ -318,6 +319,9 @@ pub enum ErrorKind {
     UnboundLabel,
     /// The type that is expected has no such member.
     WrongName,
+    /// A pattern's constructor that states its result, whose name is not in scope.
+    /// (R6c)
+    UnqualifiedGadtPattern,
     /// The path names a member of another type; [`NONE`] for the `Some` of an
     /// optional field (decision 99), which has no place either.
     NameTypeMismatch,
@@ -539,6 +543,13 @@ pub struct WalkState {
     /// The first binder used since the innermost first attempt began whose type
     /// is not settled ([`Repeats`]); [`NONE`]: none.
     pub outside: u32,
+    /// The open matches with GADTs, the innermost last. (R6c)
+    pub stated: Vec<stated::StatedMatch>,
+    /// The rows of `schemes` that they copied, as they were. (R6c)
+    pub stated_values: Vec<(u32, Scheme)>,
+    /// Type them, all but the checks for missing and unused cases, which slice 4 of R6c
+    /// adds: until then only a test sets it, and else such a match declines.
+    pub stated_matches: bool,
     /// Where the value stands that is typed a second time, the innermost of them;
     /// else [`NONE`]. An error there is reported as [`Walker::refuse`] says.
     pub again_at: u32,
@@ -616,6 +627,9 @@ impl WalkState {
             ignored,
             speculations,
             outside,
+            stated,
+            stated_values,
+            stated_matches: _,
             again_at,
             repeats,
             possible,
@@ -657,6 +671,8 @@ impl WalkState {
         ignored.clear();
         debug_assert!(speculations.is_empty(), "each is closed by its frame");
         *outside = NONE;
+        stated.clear();
+        stated_values.clear();
         *again_at = NONE;
         repeats.reset();
         possible.reset();

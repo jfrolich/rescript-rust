@@ -112,6 +112,18 @@ impl Checker {
         self.arms.open = true;
     }
 
+    /// The level of the match whose arm is open (`get_newtype_level`,
+    /// compiler/ml/typecore.ml:483-486). O(1).
+    pub fn arm_level(&self) -> u32 {
+        let members = &self.g.members;
+        members.scopes[members.scope() as usize].level
+    }
+
+    /// Whether an arm is open, so that a pattern may add to it. O(1).
+    pub fn in_arm(&self) -> bool {
+        self.arms.open
+    }
+
     /// The open arm takes nothing more; it stays the current one. O(1).
     pub fn end_arm(&mut self) -> ArmId {
         assert!(self.arms.open, "no arm is open");

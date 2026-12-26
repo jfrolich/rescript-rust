@@ -1114,6 +1114,28 @@ impl<'a> Walker<'a> {
         })
     }
 
+    /// Whether `pattern` names by a path a constructor whose name may state its result.
+    /// 1 step a pattern.
+    pub fn path_may_state(&mut self, pattern: PatIdx) -> bool {
+        let arena = self.annot.arena;
+        let annot = std::cell::RefCell::new(&mut self.annot);
+        any_pattern(
+            arena,
+            std::iter::once(pattern),
+            &mut self.w.pats.work,
+            |pattern| {
+                if let PatternDesc::Ppat_construct(lid, _) = pattern
+                    && let Longident::Ldot(_, name) = arena.get_longident(lid.txt)
+                {
+                    let annot = &mut *annot.borrow_mut();
+                    let name = annot.st.strs.name(arena, &mut annot.scopes.names, *name);
+                    return annot.scopes.may_state_result(name);
+                }
+                false
+            },
+        )
+    }
+
     /// One type for all of `patterns` where OCaml takes one each (4850): when two
     /// instances can differ in nothing, or in the tags their rows gain and no tag
     /// has an argument. They are made one after the patterns are typed (4860-4869).

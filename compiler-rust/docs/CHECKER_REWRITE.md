@@ -17546,6 +17546,8 @@ and a cheap `instance_level`.
     6. At the base: every body's type with one instance of the result, in order, `unify_exp` at the body (4900-4902).
     7. The check of missing cases; the delayed one; then the result's instance with a variable of the outer level (4934-4936), which is what refuses an escaping existential at the whole match.
     `Case` stays 12 bytes: the arms of a match are consecutive, and the frame has the first.
+    *As built* (`walk/stated.rs`): only with `WalkState::stated_matches`, which tests set, as the checks of 368 are missing; else such a match declines as before. Step 1 copies the types of the values when the match is entered (`Walker::copy_values`): a guard can bind a variable before its first use in a body, so a copy
+    at the first use is another type. The program that shows the copy is in its comment. A name with a path declines. Steps 366 and the copies of row variables (364) are open.
 361. **A constructor in a pattern** (1555-1600). For a generalized one, in this order:
     - its own candidates must not be reached through the type alone: `Unqualified_gadt_pattern`, "must be written with its module prefix" (1541-1550);
     - inside an or-pattern being typed whole, while checking: `Need_backtrack`, the or-pattern is split instead (1555);
@@ -17553,6 +17555,8 @@ and a cheap `instance_level`.
     - **the head first** (`unify_head_only`, 1285): the expected type with the result's head over new variables, in plain mode. This refuses `x: a` and an abstract `M.t`. O(parameters of the type);
     - the instance with existentials as new abstract types, then `unify_pattern` of its result with the expected type; plain unification inside an or-pattern or in such a `let` (1596-1598).
     `instance_constructor(Some(..))` gets the abstract types in the forwarding rows before the copy begins: one session, as in OCaml, and no second one.
+    *As built* (`walk/stated.rs`): an open arm is what allows such a constructor, and the scope of the arm has the level of its new types. An existential is a node made before the copy session and put in the forwarding row of its variable (`Checker::instance_replacing`).
+    `...t` with such a constructor, a `let` and a parameter still decline.
 362. **Names** (`get_new_abstract_name`, ctype.ml:905-929). `$a` for a variable `'a`, else `$Constructor`; `$'a` or `$` from `reify`; then numbered, passing over names already given. Two dense tables by name, a counter and a
     generation, cleared in O(1) by a new generation where `reset_type_variables` stands: a declaration and each item of a structure (typecore.ml:5173, 5185; typedecl.ml:316, 420, 1802, 1899, 2013). An attempt that is undone gives no name back, so
     the attempts of the exhaustiveness check count: `possible` must make as many as OCaml. The text of a later message in the same item shows it. The constructor of an existential is one word in its row, for the hint of printtyp.ml:1324.

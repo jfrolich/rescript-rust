@@ -2,6 +2,7 @@
 //! result, declared and built. Slice 2: locally abstract types. Under `both` the driver compares the verdicts of the
 //! two checkers and what they publish, whole; the answers written here are OCaml's.
 
+use super::arms::ArmId;
 use super::decl::DeclErrorKind;
 use super::decl_oracle::{Library, NewSide, Rng, Verdict};
 use super::member_oracle::PROMISES;
@@ -759,4 +760,420 @@ fn newtypes_are_linear() {
         |n| list(n, "\n", &|at| format!("let f{at} = (type a, x: a) => x")),
         80,
     );
+}
+
+/// The types of [`MATCHES`].
+const MATCHED: &str = "type rec g<_> = I(int): g<int> | S(string): g<string>\n\
+    type rec eq<_, _> = Refl: eq<'a, 'a>\n\
+    type rec k = K('v, 'v => int): k\n\
+    type rec ex<_> = P('a, 'b): ex<('a, 'b)> | O(int): ex<int>\n\
+    type box<'b> = {mutable c: 'b}\n\
+    external add: (int, int) => int = \"%addint\"\n\
+    external cat: (string, string) => string = \"%string_concat\"\n\
+    external eq: ('a, 'a) => bool = \"%equal\"\n\
+    ";
+
+/// Matches with GADTs, each after [`MATCHED`], and whether OCaml types them. Without the
+/// checks for missing and unused cases, which refuse nothing.
+const MATCHES: &[(&str, Ocaml)] = &[
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(n) => n | S(s) => s }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(n) => n | S(_) => 1 }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a): int => switch x { | I(_) => y | S(_) => 2 }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a): int => switch x { | I(_) => 1 | S(_) => y }",
+        Refuses,
+    ),
+    ("let f = x => switch x { | I(n) => n | S(_) => 1 }", Refuses),
+    ("let f = (x: g<int>) => switch x { | I(n) => n }", Accepts),
+    (
+        "let f = (x: g<int>) => switch x { | I(n) => n | S(_) => 1 }",
+        Refuses,
+    ),
+    ("let f = x => switch x { | I(n) => n }", Accepts),
+    (
+        "let f = (type a, e: eq<a, int>, x: a): int => switch e { | Refl => x }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, e: eq<a, int>, x: a): int => switch e { | _ => x }",
+        Refuses,
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a): b => switch e { | Refl => x }",
+        Accepts,
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: array<a>): array<b> => switch e { | Refl => x }",
+        Accepts,
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a): eq<b, a> => switch e { | Refl => Refl }",
+        Accepts,
+    ),
+    (
+        "let f = (type a b c, e: eq<a, b>, d: eq<b, c>, x: a): c => switch (e, d) { | (Refl, Refl) => x }",
+        Accepts,
+    ),
+    (
+        "let f = (type a b c, e: eq<a, b>, d: eq<b, c>, x: a): c => switch e { | Refl => switch d { | Refl => x } }",
+        Accepts,
+    ),
+    (
+        "let f = (type a b c, e: eq<a, b>, d: eq<b, c>, x: a): c => { let y = switch e { | Refl => 1 }\n switch d { | Refl => x } }",
+        Refuses,
+    ),
+    ("let f = x => switch x { | K(v, h) => h(v) }", Accepts),
+    ("let f = x => switch x { | K(v, _) => v }", Refuses),
+    ("let f = x => switch x { | K(v, _) => [v] }", Refuses),
+    ("let f = x => switch x { | K(v, _) => {c: v} }", Refuses),
+    (
+        "let f = (x, y) => switch (x, y) { | (K(v, _), K(_, h)) => h(v) }",
+        Refuses,
+    ),
+    (
+        "let f = (x, y) => switch (x, y) { | (K(v, h), K(w, i)) => add(h(v), i(w)) }",
+        Accepts,
+    ),
+    (
+        "let r = {c: None}\nlet f = x => switch x { | K(v, _) => { r.c = Some(v)\n 1 } }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: ex<a>): a => switch x { | P(a, b) => (a, b) | O(n) => n }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: ex<a>): a => switch x { | P(a, b) => (b, a) | O(n) => n }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(_) as y => switch y { | I(n) => n } | S(s) => s }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>): string => switch x { | I(_) | S(_) => \"\" }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a): int => switch x { | I(_) | I(_) => y | S(_) => 1 }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>, z: a) => switch x { | I(n) => eq(n, z) | S(s) => eq(s, z) }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>) => switch x { | I(n) => n | S(s) => s }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: a) => switch x { | I(n) => n }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(n) if eq(n, 1) => n | I(_) => 2 | S(s) => s }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a): a => switch (x, y) { | (I(n), m) => add(n, m) | (S(s), t) => cat(s, t) }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a): a => switch (y, x) { | (m, I(n)) => add(n, m) | (t, S(s)) => cat(s, t) }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a): int => switch (y, x) { | (3, I(n)) => n | _ => 1 }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a): int => switch (x, y) { | (I(n), 3) => n | _ => 1 }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: option<g<a>>, d: a): a => switch x { | Some(I(n)) => n | Some(S(s)) => s | None => d }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(n) => { let h = m => add(m, n)\n h(1) } | S(s) => s }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>): (a => a) => switch x { | I(n) => m => add(m, n) | S(s) => t => cat(t, s) }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>): (a => a) => switch x { | I(n) => m => add(m, n) | S(s) => t => add(t, s) }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(n) => switch x { | I(m) => add(n, m) | S(_) => n } | S(s) => s }",
+        Refuses,
+    ),
+    (
+        "type t\nexternal e: eq<t, int> = \"e\"\nlet f = (x: t): int => switch e { | Refl => x }",
+        Refuses,
+    ),
+    (
+        "type t<'a>\nexternal e: eq<t<int>, t<string>> = \"e\"\nlet f = switch e { | Refl => 1 }",
+        Refuses,
+    ),
+    (
+        "let f = (e: eq<int, string>) => switch e { | Refl => 1 }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, e: eq<array<a>, array<int>>, x: a): int => switch e { | Refl => x }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, e: eq<a, a => int>) => switch e { | Refl => 1 }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, e: eq<a, array<a>>) => switch e { | Refl => 1 }",
+        Accepts,
+    ),
+    (
+        "type r<'a> = {g: g<'a>, v: 'a}\nlet f = (type a, r: r<a>): int => switch r { | {g: I(_), v} => v | {g: S(s)} => 1 }",
+        Accepts,
+    ),
+    (
+        "type r<'a> = {g: g<'a>, v: 'a}\nlet f = (type a, r: r<a>): int => switch r { | {g: I(_), v} => v | {g: S(_), v} => v }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>, l: array<a>): int => switch x { | I(_) => switch l { | [a] => a | _ => 0 } | S(_) => 0 }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(n) => (n: a) | S(s) => (s: a) }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(n) => (n: int) | S(s) => (s: string) }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a) => switch x { | I(_) => (y: int) | S(_) => 3 }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a) => switch x { | I(_) => y | S(_) => y }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a) => switch x { | I(_) => [y, 1] | S(_) => [] }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>) => switch x { | I(n) => Some(n) | S(_) => None }",
+        Accepts,
+    ),
+    (
+        "type rec w<_> = W(g<'a>, 'a => 'b): w<'b>\nlet f = (type b, w: w<b>): b => switch w { | W(I(n), h) => h(n) | W(S(s), h) => h(s) }",
+        Accepts,
+    ),
+    (
+        "type rec w<_> = W(g<'a>, 'a => 'b): w<'b>\nlet f = (type b, w: w<b>): b => switch w { | W(I(_), h) => h(\"\") | W(S(s), h) => h(s) }",
+        Refuses,
+    ),
+    (
+        "type rec c<'a> = C('a): c<'a> constraint 'a = array<'b>\nlet f = x => switch x { | C(v) => v }",
+        Refuses,
+    ),
+    (
+        "type rec c<'a> = C('a): c<'a> constraint 'a = array<'b>\nlet f = x => switch x { | C(v) => (v: int) }",
+        Refuses,
+    ),
+    (
+        "module N = {type rec h<_> = H(int): h<int>}\nlet f = (x: N.h<int>) => switch x { | H(n) => n }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a): a => switch x { | I(n) => add(y, n) | S(s) => cat(y, s) }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, y: a): a => switch x { | I(n) => cat(y, n) | S(s) => cat(y, s) }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>, h: a => a): a => switch x { | I(n) => h(n) | S(s) => h(s) }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, h: a => a): a => switch x { | I(n) => h(n) | S(_) => h(1) }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(n) => if eq(n, 1) { 2 } else { n } | S(s) => s }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>, y) => switch x { | I(_) => eq(y, 1) | S(_) => eq(y, \"\") }",
+        Refuses,
+    ),
+    (
+        "let rec f = (type a, x: g<a>): a => switch x { | I(n) => n | S(_) => \"\" }",
+        Accepts,
+    ),
+    (
+        "type n = I(bool)\nlet f = (x: g<int>) => switch x { | I(n) => n }",
+        Accepts,
+    ),
+    (
+        "type n = I(bool)\nlet f = x => switch x { | I(n) => n }",
+        Accepts,
+    ),
+    (
+        "type t\nexternal e: eq<t, int> = \"e\"\nlet f = (x: t): string => switch e { | Refl => x }",
+        Refuses,
+    ),
+    (
+        "type t = private int\nlet f = (e: eq<t, int>) => switch e { | Refl => 1 }",
+        Accepts,
+    ),
+    (
+        "type a1 = {x: int}\ntype b1 = {x: int}\nlet f = (e: eq<a1, b1>) => switch e { | Refl => 1 }",
+        Refuses,
+    ),
+    (
+        "type a1 = {x: int}\ntype b1 = {y: int}\nlet f = (e: eq<a1, b1>) => switch e { | Refl => 1 }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: g<a>) => switch x { | (I(_): g<a>) => 1 | S(_) => 2 }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>) => switch x { | (I(_): g<int>) => 1 | S(_) => 2 }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, x: array<g<a>>): option<a> => switch x { | [I(n), I(m)] => Some(add(n, m)) | [S(s)] => Some(s) | _ => None }",
+        Accepts,
+    ),
+    (
+        "let f = x => switch x { | (K(v, h) as k) => { let _ = k\n h(v) } }",
+        Accepts,
+    ),
+    (
+        "let f = x => switch x { | K(v, h) as k => switch k { | K(w, _) => h(w) } }",
+        Refuses,
+    ),
+    ("let f = x => try x() catch { | _ => 1 }", Accepts),
+    (
+        "let f = (type a, x: g<a>, y: a): a => { let z = switch x { | I(n) => add(n, y) | S(_) => 1 }\n switch x { | I(_) => z | S(s) => s } }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: g<a>): a => switch x { | I(n, m) => n | S(s) => s }",
+        Refuses,
+    ),
+    (
+        "let f = (type a b, x: g<a>, y: g<b>, e: eq<a, b>): b => switch (e, x, y) { | (Refl, I(n), I(m)) => add(n, m) | (Refl, S(s), S(_)) => s }",
+        Accepts,
+    ),
+    (
+        "let f = (type a b, x: g<a>, y: g<b>, e: eq<a, b>): b => switch (e, x, y) { | (Refl, I(n), S(m)) => n | _ => assert(false) }",
+        Refuses,
+    ),
+    (
+        "let f = (type a b, q: eq<a, b>, y: b, x) => switch q { | Refl if eq(x, y) => switch q { | Refl => (x: a) } | _ => (x: b) }",
+        Refuses,
+    ),
+    (
+        "let f = (type a b, q: eq<a, b>, y: b, x) => switch q { | Refl if eq(x, y) => (x: a) | _ => (x: b) }",
+        Refuses,
+    ),
+    (
+        "let f = (type a b, q: eq<a, b>, y: b, x) => switch q { | Refl => { let _ = eq(x, y)\n switch q { | _ => { let _ = (x: a)\n 1 } } } }",
+        Refuses,
+    ),
+    (
+        "let f = (type a, q: g<a>) => switch q { | I(_) as w => w | S(_) as w => w }",
+        Refuses,
+    ),
+    (
+        "let f = q => switch q { | (I(_), y) => y | (_, z) => z }",
+        Accepts,
+    ),
+    (
+        "let f = q => switch q { | (I(_), (1, _)) => 1 | (I(_), (_, \"\")) => 2 }",
+        Accepts,
+    ),
+    (
+        "let f = q => switch q { | [I(_)] => q | [I(_), I(m)] => [I(m)] | _ => [] }",
+        Accepts,
+    ),
+    (
+        "let f = q => switch q { | (I(_) as w, _) => w | (_, w) => w }",
+        Accepts,
+    ),
+    (
+        "let f = q => switch q { | (I(_), w) => w | (_, w) => w(1) }",
+        Refuses,
+    ),
+    (
+        "let f = x => { let r = switch x { | K(_, _) => {c: None} }\n r.c = Some(1)\n r }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, x: ex<a>) => switch x { | P(_, _) as w => (w: ex<a>) | O(_) as w => w }",
+        Accepts,
+    ),
+    ("let f = x => switch x { | P(_, _) as w => w }", Accepts),
+    ("let f = x => switch x { | K(_, _) as k => k }", Accepts),
+    ("let f = q => switch q { | Refl => q }", Accepts),
+    (
+        "let f = (type a, q: g<a>, d) => switch q { | I(_) => d | S(_) => d }",
+        Accepts,
+    ),
+    (
+        "let f = (type a, q: g<a>, d, e) => switch q { | I(_) => d(e) | S(_) => e }",
+        Accepts,
+    ),
+];
+
+/// Of an accepted program the types too, which are today's, and the unit ends in no arm.
+#[test]
+fn matches_have_ocamls_verdict_and_todays_types() {
+    let mut side = NewSide::new();
+    side.worker.w.stated_matches = true;
+    let mut wrong = Vec::new();
+    for &(text, ocaml) in MATCHES {
+        let whole = format!("{MATCHED}{text}\n");
+        let (checked, _) = side.check_with_arena(&whole);
+        let error = side.worker.w.error.map(|error| error.kind);
+        let arm = side.worker.c.arms.current;
+        side.reset();
+        let same = match (&checked, ocaml) {
+            (Ok(_), Accepts) => {
+                let todays = old_values(&whole);
+                let mut own = WAYS.iter().map(|&ways| new_values(&mut side, &whole, ways));
+                arm == ArmId::UNIT && own.all(|own| own == todays)
+            }
+            // Not for want of the standard library.
+            (Err(Stop::Error), Refuses) => !matches!(
+                error,
+                Some(ErrorKind::UnboundValue | ErrorKind::UnboundLabel)
+            ),
+            _ => false,
+        };
+        if !same {
+            let said = checked.map(|_| ());
+            wrong.push(format!("OCaml {ocaml:?}, here {said:?} {error:?}: {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

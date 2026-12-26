@@ -12587,7 +12587,7 @@ fn collect_lident_idents_in_module_expr(
     }
 }
 
-fn collect_lident_idents_in_expression(
+pub(crate) fn collect_lident_idents_in_expression(
     arena: &ParseArena,
     expr: &ParsedExpression,
     out: &mut Vec<String>,
