@@ -15,9 +15,10 @@ tests/tests Include 41
 tests/tests InlineRecord 37
 tests/tests Interface 35
 tests/tests Module 92
-tests/tests ModuleType 92
+tests/tests ModuleType 95
 tests/tests Newtype 14
 tests/tests ObjectType 1
+tests/tests PackageType 1
 tests/tests PolyType 1
 tests/tests PolyVariantType 1
 tests/tests PrivateType 6

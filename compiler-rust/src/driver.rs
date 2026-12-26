@@ -2208,6 +2208,17 @@ fn type_mod_error_to_anyhow_styled(
             2,
         )
         .into(),
+        TypeModError::UnboundPackageType { loc, path } => UserDiagnostic::new(
+            format_compiler_error_report(
+                arena,
+                source,
+                filename,
+                *loc,
+                &format!("Unbound module type {}", path.name()),
+            ),
+            2,
+        )
+        .into(),
         TypeModError::CannotScrapeAlias { loc, path } => UserDiagnostic::new(
             format_compiler_error_report(
                 arena,
@@ -7092,7 +7103,18 @@ fn compile_source_to_js_with_options_inner(
                 suppress_info_style,
             ));
         }
-        normalize_signature(type_ctx, &final_env, &simple_signature);
+        if let Err(e) = normalize_signature(type_ctx, &final_env, &simple_signature) {
+            let suppress_info_style =
+                !tctx.warnings.is_empty() && !crate::parser::code_frame::should_enable_color();
+            return Err(type_mod_error_to_anyhow(
+                e,
+                type_ctx,
+                arena,
+                source,
+                filename,
+                suppress_info_style,
+            ));
+        }
         (Some(simple_signature), Some(implementation_coercion))
     } else {
         (None, None)
@@ -7692,7 +7714,16 @@ fn check_compunit_inclusion_for_errors(
         Err(TypeCoreError::InvalidStringEscapeAt { loc }) => {
             return Err(invalid_string_escape_report(type_ctx, filename, &loc));
         }
-        Err(_) => unreachable!("`escaped` only raises an invalid escape"),
+        Err(error) => {
+            return Err(type_mod_error_to_anyhow(
+                error.into(),
+                type_ctx,
+                tctx.arena,
+                &source(),
+                filename,
+                false,
+            ));
+        }
     };
     match inclusion {
         Ok(coercion) => Ok(Some(CompunitInclusion {
@@ -9190,8 +9221,22 @@ pub fn extract_file_config_from_signature(
 /// `Typemod.normalize_signature` (compiler/ml/typemod.ml:1634-1645): run
 /// `Ctype.normalize_type` over the value types of the (simplified)
 /// signature, recursing into module types. typemod.ml:1765-1766 applies it to
-/// `simplify_signature sg`, so shadowed items are left as typed.
+/// `simplify_signature sg`, so shadowed items are left as typed. The members of
+/// a conjunction are compared (ctype.ml:4341-4350), and a package type among
+/// them may be in error.
 pub(crate) fn normalize_signature(
+    type_ctx: &TypeContext,
+    env: &Env,
+    sig: &[crate::types::decl::SignatureItem],
+) -> crate::types::typemod::TypeModResult<()> {
+    normalize_items(type_ctx, env, sig);
+    match type_ctx.package_type_error() {
+        Some(error) => Err(error.at(LocIdx::none())),
+        None => Ok(()),
+    }
+}
+
+fn normalize_items(
     type_ctx: &TypeContext,
     env: &Env,
     sig: &[crate::types::decl::SignatureItem],
@@ -9212,7 +9257,7 @@ fn normalize_modtype(type_ctx: &TypeContext, env: &Env, mty: &crate::types::decl
     use crate::types::decl::ModuleType;
     match mty {
         ModuleType::MtyIdent(_) | ModuleType::MtyAlias(_, _) => {}
-        ModuleType::MtySignature(sig) => normalize_signature(type_ctx, env, sig),
+        ModuleType::MtySignature(sig) => normalize_items(type_ctx, env, sig),
         ModuleType::MtyFunctor { result, .. } => normalize_modtype(type_ctx, env, result),
     }
 }
@@ -10670,6 +10715,17 @@ where
             Ok(checked) => checked,
             Err(mismatch) => return (type_ctx, Err(anyhow::Error::msg(mismatch))),
         };
+        // The check ended where a package type was in error; the error it ended
+        // with there is of the comparison that asked. typemod.ml:1224-1236 has
+        // no location.
+        debug_assert!(
+            typed.is_err() || type_ctx.package_type_error().is_none(),
+            "{filename}: the check went on after the error of a package type"
+        );
+        let typed = match type_ctx.package_type_error() {
+            Some(error) => Err(error.at(LocIdx::none())),
+            None => typed,
+        };
         if tctx.derived_fallback {
             // Dropped in dependency order: nothing of this attempt survives.
             drop(typed);
@@ -11107,11 +11163,13 @@ fn compile_until_js(
                     ));
                 }
             });
-            if let Err(e) = crate::types::typemod::check_nongen_schemes(
+            let checked = crate::types::typemod::check_nongen_schemes(
                 type_ctx,
                 &final_env,
                 &simple_signature,
-            ) {
+            )
+            .and_then(|()| normalize_signature(type_ctx, &final_env, &simple_signature));
+            if let Err(e) = checked {
                 let warnings = format_type_warnings_lazy(arena, &source, filename, &tctx.warnings);
                 let suppress_info_style =
                     !tctx.warnings.is_empty() && !crate::parser::code_frame::should_enable_color();
@@ -11127,7 +11185,6 @@ fn compile_until_js(
                     ),
                 ));
             }
-            normalize_signature(type_ctx, &final_env, &simple_signature);
         }
 
         // `Env.save_signature` (typemod.ml:1779-1788) renames the bound

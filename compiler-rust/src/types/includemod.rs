@@ -72,9 +72,10 @@ fn deprecated_inclusion_warning(
     }))
 }
 
-/// An inclusion check's result, with a payload reader's error taken out:
-/// it is a `Location.Error`, not an `Includemod.Error`, so it escapes the
-/// check and whatever reports its errors.
+/// An inclusion check's result, with a payload reader's error and that of a
+/// package type taken out: they are a `Location.Error` and a `Typemod.Error`,
+/// not an `Includemod.Error`, so they escape the check and whatever reports its
+/// errors.
 pub fn escaped<T>(
     type_ctx: &TypeContext,
     result: IncludeModResult<T>,
@@ -85,7 +86,12 @@ pub fn escaped<T>(
         .and_then(IncludeModError::invalid_string_escape)
     {
         Some(loc) => Err(crate::types::typecore::invalid_escape_at(type_ctx, loc)),
-        None => Ok(result),
+        None => match type_ctx.package_type_error() {
+            Some(error) => Err(crate::types::typecore::TypeCoreError::ModuleError(
+                Box::new(error.at(crate::parse_arena::LocIdx::none())),
+            )),
+            None => Ok(result),
+        },
     }
 }
 

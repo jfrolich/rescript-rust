@@ -30,11 +30,11 @@ use crate::types::typecore::{
     type_expression,
 };
 use crate::types::typedtree::{
-    EnvRef, Expression, IncludeDeclaration, IncludeDescription, ModuleBinding, ModuleCoercion,
-    ModuleExpr, ModuleExprDesc, ModuleType, ModuleTypeDeclaration, OpenDeclaration, Structure,
-    StructureItem, StructureItemDesc, TModTypeIdx, TypeExtension, TypedArena,
-    TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc,
-    TypedLabelDeclaration, TypedTypeDeclaration, TypedTypeKind,
+    EnvRef, IncludeDeclaration, IncludeDescription, ModuleBinding, ModuleCoercion, ModuleExpr,
+    ModuleExprDesc, ModuleType, ModuleTypeDeclaration, OpenDeclaration, Structure, StructureItem,
+    StructureItemDesc, TModTypeIdx, TypeExtension, TypedArena, TypedConstructorArguments,
+    TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc, TypedLabelDeclaration,
+    TypedTypeDeclaration, TypedTypeKind,
 };
 use crate::types::{Path, TypeDesc};
 
@@ -2318,6 +2318,13 @@ pub enum TypeModError {
         lid: Longident,
         /// Visible module type names for spellchecking.
         alternatives: Vec<String>,
+    },
+    /// The module type of a package type is not found.
+    UnboundPackageType {
+        /// Source location to report.
+        loc: LocIdx,
+        /// The module type.
+        path: Path,
     },
     /// Signature mismatch.
     SignatureMismatch {
@@ -5432,7 +5439,12 @@ fn check_constraints_rec(
             if let Some(decl) = decl {
                 crate::types::ctype::enforce_constraints(ctx, env, expected, &decl);
             }
-            if !crate::types::ctype::matches(ctx, env, ty, expected) {
+            let matches = crate::types::ctype::matches(ctx, env, ty, expected);
+            // The error of a package type is not that of the constraint.
+            if let Some(error) = ctx.package_type_error() {
+                return Err(error.at(LocIdx::none()));
+            }
+            if !matches {
                 return Err(TypeModError::ConstraintFailed {
                     loc,
                     actual: ty,
@@ -6730,7 +6742,36 @@ fn resolve_path_to_sig_impl(
     result
 }
 
-type PackageConstraint = (Vec<String>, TypeExprRef);
+/// A constraint of a package type: the names of the type's path below the
+/// package, and the type.
+type PackageConstraint<'a> = (&'a [String], TypeExprRef);
+
+/// What `modtype_of_package` (compiler/ml/typemod.ml:1211) raises. The callers
+/// that have a location report it there; a comparison of two package types has
+/// none ([`package_subtype`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackageTypeError {
+    /// `Signature_expected`: a constraint is on an abstract module type, or
+    /// reaches into a module that is no structure as seen from here.
+    NotASignature,
+    /// `Cannot_scrape_alias`.
+    MissingAlias(Path),
+    /// `Unbound_modtype`.
+    Unbound(Path),
+}
+
+impl PackageTypeError {
+    /// The error as reported at `loc`.
+    pub(crate) fn at(self, loc: LocIdx) -> TypeModError {
+        match self {
+            Self::NotASignature => {
+                TypeModError::CoreError(TypeCoreError::SignatureExpected { loc })
+            }
+            Self::MissingAlias(path) => TypeModError::CannotScrapeAlias { loc, path },
+            Self::Unbound(path) => TypeModError::UnboundPackageType { loc, path },
+        }
+    }
+}
 
 fn flatten_package_constraint_path(
     lid: &Longident,
@@ -6740,23 +6781,6 @@ fn flatten_package_constraint_path(
     lid.flatten_idx()
         .into_iter()
         .map(|idx| ctx.resolve_longident_component(arena, idx))
-        .collect()
-}
-
-fn nested_package_constraints(
-    module_name: &str,
-    constraints: &[PackageConstraint],
-) -> Vec<PackageConstraint> {
-    constraints
-        .iter()
-        .filter_map(|(path, ty)| {
-            let (head, tail) = path.split_first()?;
-            if head == module_name && !tail.is_empty() {
-                Some((tail.to_vec(), *ty))
-            } else {
-                None
-            }
-        })
         .collect()
 }
 
@@ -6807,178 +6831,82 @@ fn typed_params_are_constrained(
     })
 }
 
-fn apply_package_constraints_to_module_type(
+/// `package_constraints` (compiler/ml/typemod.ml:1180-1209). Every module a
+/// constraint goes through is a signature or an error, in the environment
+/// around the package: a module type named inside the same signature is not
+/// bound there, and OCaml refuses it.
+///
+/// Cost: one copy of the item list of each module a constraint goes through,
+/// and one comparison per item and constraint. One call per name of a
+/// constraint's path.
+fn package_constraints(
     env: &Env,
     mty: &crate::types::decl::ModuleType,
-    constraints: &[PackageConstraint],
-    _package_parent_path: Option<&Path>,
+    constraints: &[PackageConstraint<'_>],
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-) -> Option<crate::types::decl::ModuleType> {
-    use crate::types::decl::SignatureItem;
+) -> Result<crate::types::decl::ModuleType, PackageTypeError> {
+    use crate::types::decl::{ModuleType, SignatureItem};
 
     if constraints.is_empty() {
-        return Some(mty.clone());
+        return Ok(mty.clone());
     }
-
-    fn rewrite_package_constraints_over_sig(
-        sig: &[crate::types::decl::SignatureItem],
-        constraints: &[PackageConstraint],
-    ) -> (
-        crate::types::decl::Signature,
-        Vec<(usize, Vec<PackageConstraint>)>,
-    ) {
-        let mut rewritten_sig = Vec::with_capacity(sig.len());
-        let mut nested_modules = Vec::new();
-
-        for item in sig {
-            match item {
-                SignatureItem::SigValue(id, vd) => {
-                    rewritten_sig.push(SignatureItem::SigValue(*id, vd.clone()))
+    let scraped = scrape_alias_module_type(mty, env, pers_env, ctx);
+    // An alias of a module that is not found scrapes to nothing.
+    let sig = match scraped.as_ref().unwrap_or(mty) {
+        ModuleType::MtySignature(sig) => sig,
+        ModuleType::MtyAlias(_, path) => return Err(PackageTypeError::MissingAlias(**path)),
+        _ => return Err(PackageTypeError::NotASignature),
+    };
+    let mut items = (**sig).clone();
+    debug_assert!(
+        constraints.iter().all(|(names, _)| {
+            items.iter().any(|item| match item {
+                SignatureItem::SigType(id, td, _) => {
+                    td.type_params.is_empty() && matches!(names, [name] if name == id.name())
                 }
-                SignatureItem::SigType(id, td, rec_status) => {
-                    let mut td = (**td).clone();
-                    if td.type_params.is_empty() {
-                        if let Some((_, manifest_ty)) = constraints
-                            .iter()
-                            .find(|(path, _)| path.len() == 1 && path[0] == id.name())
-                        {
-                            td.type_manifest = Some(*manifest_ty);
+                SignatureItem::SigModule(id, ..) => {
+                    matches!(names, [name, _, ..] if name == id.name())
+                }
+                _ => false,
+            })
+        }),
+        "a constraint of a package type names nothing in it"
+    );
+    for item in &mut items {
+        match item {
+            SignatureItem::SigType(id, td, _) if td.type_params.is_empty() => {
+                let constrained = constraints
+                    .iter()
+                    .find(|(names, _)| matches!(names, [name] if name == id.name()));
+                if let Some(&(_, ty)) = constrained {
+                    std::sync::Arc::make_mut(td).type_manifest = Some(ty);
+                }
+            }
+            SignatureItem::SigModule(id, md, _) => {
+                let below: smallvec::SmallVec<[PackageConstraint<'_>; 4]> = constraints
+                    .iter()
+                    .filter_map(|&(names, ty)| match names {
+                        [name, below @ ..] if name == id.name() && !below.is_empty() => {
+                            Some((below, ty))
                         }
-                    }
-                    rewritten_sig.push(SignatureItem::SigType(
-                        *id,
-                        std::sync::Arc::new(td),
-                        *rec_status,
-                    ));
+                        _ => None,
+                    })
+                    .collect();
+                if !below.is_empty() {
+                    md.md_type = package_constraints(env, &md.md_type, &below, pers_env, ctx)?;
                 }
-                SignatureItem::SigModule(id, md, rec_status) => {
-                    let nested = nested_package_constraints(id.name(), constraints);
-                    if !nested.is_empty() {
-                        nested_modules.push((rewritten_sig.len(), nested));
-                    }
-                    rewritten_sig.push(SignatureItem::SigModule(*id, md.clone(), *rec_status));
-                }
-                other => rewritten_sig.push(other.clone()),
             }
+            _ => {}
         }
-
-        (rewritten_sig, nested_modules)
     }
-
-    fn finish_rewritten_package_sig(
-        env: &Env,
-        mut rewritten_sig: crate::types::decl::Signature,
-        nested_modules: Vec<(usize, Vec<PackageConstraint>)>,
-        pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-        ctx: &crate::types::context::TypeContext,
-    ) -> Option<crate::types::decl::ModuleType> {
-        for (idx, nested) in nested_modules {
-            let Some(SignatureItem::SigModule(_, md, _)) = rewritten_sig.get_mut(idx) else {
-                continue;
-            };
-            md.md_type = apply_package_constraints_to_module_type(
-                env,
-                &md.md_type,
-                &nested,
-                None,
-                pers_env,
-                ctx,
-            )?;
-        }
-
-        Some(crate::types::decl::ModuleType::MtySignature(
-            std::sync::Arc::new(rewritten_sig),
-        ))
-    }
-
-    fn resolve_path_package_constraints(
-        env: &Env,
-        path: &Path,
-        constraints: &[PackageConstraint],
-        pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-        ctx: &crate::types::context::TypeContext,
-        visiting: &mut HashSet<Followed>,
-    ) -> Option<crate::types::decl::ModuleType> {
-        if let PathView::Pident(_) = path.view()
-            && let Ok(md) = env.lookup_module(path)
-        {
-            return apply_package_constraints_impl(
-                env,
-                &md.md_type,
-                constraints,
-                pers_env,
-                ctx,
-                visiting,
-            );
-        }
-        let (rewritten_sig, nested_modules) =
-            crate::types::typecore::with_resolved_module_components_for_path(
-                path,
-                env,
-                pers_env,
-                ctx,
-                |components| {
-                    rewrite_package_constraints_over_sig(components.signature(), constraints)
-                },
-            )?;
-        finish_rewritten_package_sig(env, rewritten_sig, nested_modules, pers_env, ctx)
-    }
-
-    fn apply_package_constraints_impl(
-        env: &Env,
-        mty: &crate::types::decl::ModuleType,
-        constraints: &[PackageConstraint],
-        pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-        ctx: &crate::types::context::TypeContext,
-        visiting: &mut HashSet<Followed>,
-    ) -> Option<crate::types::decl::ModuleType> {
-        use crate::types::decl::ModuleType as DeclMty;
-
-        let followed = match mty {
-            DeclMty::MtySignature(sig) => {
-                let (rewritten_sig, nested_modules) =
-                    rewrite_package_constraints_over_sig(sig, constraints);
-                return finish_rewritten_package_sig(
-                    env,
-                    rewritten_sig,
-                    nested_modules,
-                    pers_env,
-                    ctx,
-                );
-            }
-            DeclMty::MtyAlias(_, path) => Followed::Module(**path),
-            DeclMty::MtyIdent(path) => Followed::ModuleType(*path),
-            DeclMty::MtyFunctor { .. } => return None,
-        };
-        if !visiting.insert(followed) {
-            return None;
-        }
-        let result = match &followed {
-            Followed::Module(path) => {
-                resolve_path_package_constraints(env, path, constraints, pers_env, ctx, visiting)
-            }
-            Followed::ModuleType(path) => find_modtype_expansion(path, env, pers_env, ctx)
-                .and_then(|mty| {
-                    apply_package_constraints_impl(env, &mty, constraints, pers_env, ctx, visiting)
-                }),
-        };
-        visiting.remove(&followed);
-        result
-    }
-
-    // Direct port of OCaml Typemod.package_constraints, but preserve the
-    // env_lazy/shared signature view as the source of truth instead of cloning
-    // a detached signature before doing the one-pass rewrite.
-    let mut visiting = HashSet::new();
-    apply_package_constraints_impl(env, mty, constraints, pers_env, ctx, &mut visiting)
+    Ok(ModuleType::MtySignature(std::sync::Arc::new(items)))
 }
 
-/// Port of OCaml `Typemod.modtype_of_package` + `package_constraints`.
-/// Converts `Tpackage(path, lids, args)` into a semantic module type by
-/// resolving the package modtype path and applying `with type ... = ...`
-/// constraints onto the resulting signature.
-pub fn modtype_of_package(
+/// `modtype_of_package` (compiler/ml/typemod.ml:1211-1222): the module type a
+/// package type `Tpackage(path, lids, args)` stands for. Cost: one lookup of
+/// the module type, and [`package_constraints`].
+pub(crate) fn modtype_of_package(
     env: &Env,
     package_path: &Path,
     package_lids: &[Longident],
@@ -6986,17 +6914,19 @@ pub fn modtype_of_package(
     arena: &ParseArena,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-) -> Option<crate::types::decl::ModuleType> {
-    if package_lids.len() != package_args.len() {
-        return None;
-    }
-
-    let constraints: Vec<PackageConstraint> = package_lids
+) -> Result<crate::types::decl::ModuleType, PackageTypeError> {
+    debug_assert_eq!(package_lids.len(), package_args.len());
+    let names: smallvec::SmallVec<[Vec<String>; 4]> = package_lids
         .iter()
-        .zip(package_args.iter())
-        .map(|(lid, ty)| (flatten_package_constraint_path(lid, arena, ctx), *ty))
+        .map(|lid| flatten_package_constraint_path(lid, arena, ctx))
         .collect();
-    modtype_of_package_constraints(env, package_path, &constraints, pers_env, ctx)
+    modtype_of_named_package(
+        env,
+        package_path,
+        names.iter().map(Vec::as_slice).zip(package_args.iter().copied()),
+        pers_env,
+        ctx,
+    )
 }
 
 /// OCaml `Typemod.package_subtype` (compiler/ml/typemod.ml:1224-1236): the
@@ -7005,8 +6935,9 @@ pub fn modtype_of_package(
 /// coercion, and whether the check compared a value, type or extension
 /// constructor pair: OCaml compares each with `Ctype.moregeneral` or
 /// `Ctype.equal`, which empty the universal pairs of the walk that asked
-/// (compiler/ml/ctype.ml:3089, 3358). Cost: building both module types and
-/// one module inclusion check.
+/// (compiler/ml/ctype.ml:3089, 3358). A package that stands for no module type
+/// is an error of the unit, which `TypeContext::package_type_error` keeps.
+/// Cost: building both module types and one module inclusion check.
 pub(crate) fn package_subtype(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -7014,25 +6945,37 @@ pub(crate) fn package_subtype(
     (p2, nl2, tl2): (&Path, &[Longident], crate::types::type_expr::TypeSlice<'_>),
 ) -> (bool, bool) {
     let mut pers_env = ctx.persistent_env_clone();
-    let mut mkmty =
-        |path: &Path, lids: &[Longident], args: crate::types::type_expr::TypeSlice<'_>| {
-            let constraints: Option<Vec<PackageConstraint>> = lids
-                .iter()
-                .zip(args.iter())
-                .filter(|&(_, ty)| crate::types::ctype::is_closed_type(ctx, ty))
-                .map(|(lid, ty)| {
-                    let names = lid
-                        .flatten_idx()
-                        .into_iter()
-                        .map(|idx| ctx.resolve_any_longident_component(idx))
-                        .collect::<Option<Vec<_>>>()?;
-                    Some((names, ty))
-                })
-                .collect();
-            modtype_of_package_constraints(env, path, &constraints?, &mut pers_env, ctx)
-        };
-    let (Some(mty1), Some(mty2)) = (mkmty(p1, nl1, tl1), mkmty(p2, nl2, tl2)) else {
-        return (false, false);
+    let mut mkmty = |path: &Path,
+                     lids: &[Longident],
+                     args: crate::types::type_expr::TypeSlice<'_>| {
+        let constraints: smallvec::SmallVec<[(Vec<String>, TypeExprRef); 4]> = lids
+            .iter()
+            .zip(args.iter())
+            .filter(|&(_, ty)| crate::types::ctype::is_closed_type(ctx, ty))
+            .map(|(lid, ty)| {
+                let names = lid
+                    .flatten_idx()
+                    .into_iter()
+                    .map(|idx| {
+                        ctx.resolve_any_longident_component(idx)
+                            .expect("a label of a package type has its names in the context")
+                    })
+                    .collect();
+                (names, ty)
+            })
+            .collect();
+        let constraints = constraints.iter().map(|(names, ty)| (names.as_slice(), *ty));
+        modtype_of_named_package(env, path, constraints, &mut pers_env, ctx)
+    };
+    let module_types = mkmty(p1, nl1, tl1).and_then(|mty1| Ok((mty1, mkmty(p2, nl2, tl2)?)));
+    let (mty1, mty2) = match module_types {
+        Ok(module_types) => module_types,
+        Err(error) => {
+            // OCaml's exception is none of those a comparison answers with, so
+            // it ends the check of the unit.
+            ctx.raise_package_type_error(error);
+            return (false, false);
+        }
     };
     let items = ctx.inclusion_items();
     let included = matches!(
@@ -7042,53 +6985,27 @@ pub(crate) fn package_subtype(
     (included, ctx.inclusion_items() != items)
 }
 
-/// `modtype_of_package` on constraints already flattened to names.
-fn modtype_of_package_constraints(
+/// [`modtype_of_package`] on constraints whose paths are flattened to names,
+/// with its cost.
+fn modtype_of_named_package<'a>(
     env: &Env,
     package_path: &Path,
-    constraints: &[PackageConstraint],
+    constraints: impl Iterator<Item = PackageConstraint<'a>>,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-) -> Option<crate::types::decl::ModuleType> {
-    use crate::types::decl::ModuleType as DeclMty;
-
-    let base_mty = match package_path.view() {
-        PathView::Pident(_) => env.lookup_modtype(package_path).ok()?.mtd_type.clone()?,
-        PathView::Pdot(parent, modtype_name, _) => {
-            crate::types::typecore::lookup_modtype_in_resolved_path(
-                parent,
-                modtype_name,
-                env,
-                pers_env,
-                ctx,
-            )
-            .and_then(|(_, mtd)| mtd.mtd_type)
-            .or_else(|| env.lookup_modtype(package_path).ok()?.mtd_type.clone())?
+) -> Result<crate::types::decl::ModuleType, PackageTypeError> {
+    let constraints: smallvec::SmallVec<[PackageConstraint<'a>; 4]> = constraints.collect();
+    match find_modtype_expansion(package_path, env, pers_env, ctx) {
+        Some(mty) if !constraints.is_empty() => {
+            package_constraints(env, &mty, &constraints, pers_env, ctx)
         }
-        PathView::Papply(_, _) => return None,
-    };
-    if constraints.is_empty() {
-        // OCaml compiler/ml/typemod.ml:1176-1183 calls Env.find_modtype
-        // before returning `Mty_ident p` for unconstrained packages. Preserve
-        // that force point so package unpacking observes local module-type
-        // signatures before `Env.enter_module`, not later through member lookup.
-        return Some(DeclMty::MtyIdent(*package_path));
-    }
-    let package_parent_path = parent_path_for_module_type(&base_mty);
-    apply_package_constraints_to_module_type(
-        env,
-        &base_mty,
-        constraints,
-        package_parent_path.as_ref(),
-        pers_env,
-        ctx,
-    )
-}
-
-fn parent_path_for_module_type(mty: &crate::types::decl::ModuleType) -> Option<Path> {
-    match mty.ident_or_alias_path().map(|p| p.view()) {
-        Some(PathView::Pdot(parent, _, _)) => Some(*parent),
-        _ => None,
+        None if !modtype_is_bound(package_path, env, pers_env, ctx) => {
+            Err(PackageTypeError::Unbound(*package_path))
+        }
+        _ if constraints.is_empty() => {
+            Ok(crate::types::decl::ModuleType::MtyIdent(*package_path))
+        }
+        _ => Err(PackageTypeError::NotASignature),
     }
 }
 
@@ -8978,34 +8895,26 @@ pub(crate) fn find_modtype_expansion(
     }
 }
 
-/// Extract semantic module type information from an unpack payload expression.
-fn module_type_from_typed_unpack_expr<'a>(
-    tctx: &mut TypeCheckContext<'a>,
+/// Whether `path` is a module type of `env`, abstract or not: tells the two
+/// answers `None` of [`find_modtype_expansion`] apart, at its cost.
+fn modtype_is_bound(
+    path: &Path,
     env: &Env,
-    arena: &'a ParseArena,
-    typed_expr: &Expression,
-) -> Option<crate::types::decl::ModuleType> {
-    let expanded = crate::types::ctype::expand_head(tctx.type_ctx, env, typed_expr.exp_type);
-    let package_info = {
-        let desc = tctx.type_ctx.get_desc(tctx.type_ctx.repr(expanded));
-        match &*desc {
-            crate::types::type_expr::TypeDesc::Tpackage { path, lids, args } => {
-                Some((*path, *lids, *args))
-            }
-            _ => None,
-        }
-    }?;
-
-    let (package_path, package_lids, package_args) = package_info;
-    modtype_of_package(
-        env,
-        &package_path,
-        &tctx.type_ctx.package_lids(package_lids),
-        &tctx.type_ctx.type_list(package_args).to_smallvec::<4>(),
-        arena,
-        &mut tctx.persistent_env,
-        tctx.type_ctx,
-    )
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    ctx: &crate::types::context::TypeContext,
+) -> bool {
+    match path.view() {
+        PathView::Pident(_) => env.lookup_modtype(path).is_ok(),
+        PathView::Pdot(parent, name, _) => crate::types::typecore::lookup_modtype_in_resolved_path(
+            parent,
+            name.as_str(),
+            env,
+            pers_env,
+            ctx,
+        )
+        .is_some(),
+        PathView::Papply(_, _) => false,
+    }
 }
 
 /// `Env.scrape_alias` (env.ml:865-882, mtype.ml:356-364) returns the module
@@ -12066,19 +11975,16 @@ fn type_module_expr_with_alias_inner<'a>(
                     {
                         return Err(TypeModError::IncompletePackedModule { loc, ty: expanded });
                     }
-                    module_type_from_typed_unpack_expr(tctx, env, arena, &typed_expr)
-                        .unwrap_or_else(|| {
-                            modtype_of_package(
-                                env,
-                                path,
-                                &tctx.type_ctx.package_lids(lids),
-                                &tctx.type_ctx.type_list(args).to_smallvec::<4>(),
-                                arena,
-                                &mut tctx.persistent_env,
-                                tctx.type_ctx,
-                            )
-                            .unwrap_or({ crate::types::decl::ModuleType::MtyIdent(*path) })
-                        })
+                    modtype_of_package(
+                        env,
+                        path,
+                        &tctx.type_ctx.package_lids(lids),
+                        &tctx.type_ctx.type_list(args).to_smallvec::<4>(),
+                        arena,
+                        &mut tctx.persistent_env,
+                        tctx.type_ctx,
+                    )
+                    .map_err(|error| error.at(loc))?
                 }
                 crate::types::type_expr::TypeDesc::Tvar(..)
                 | crate::types::type_expr::TypeDesc::Tunivar(..) => {
