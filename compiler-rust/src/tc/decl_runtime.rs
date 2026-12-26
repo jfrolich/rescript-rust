@@ -269,13 +269,13 @@ impl<'a, 'b> Types<'a, 'b> {
             constructor = self.constructor(content);
         }
         let Some(type_index) = constructor else {
-            return match (
-                self.annot.c.g.nodes[head.0 as usize].tag(),
-                self.extra(head),
-            ) {
-                (TUPLE, None) | (ARROW, _) => true,
-                (_, Some(ExtraDescriptor::Variant(_) | ExtraDescriptor::Package(_))) => true,
-                _ => false,
+            let tag = self.annot.c.g.nodes[head.0 as usize].tag();
+            return match self.extra(head) {
+                None => tag == TUPLE || tag == ARROW,
+                Some(extra) => matches!(
+                    extra,
+                    ExtraDescriptor::Variant(_) | ExtraDescriptor::Package(_)
+                ),
             };
         };
         if shape_of(self, head) != ValueShape::Unstated {
