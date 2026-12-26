@@ -874,7 +874,7 @@ pub(super) fn on_both(build: impl Fn(&mut LamArena) -> Lam) {
     let mut a = LamArena::new();
     let root = build(&mut a);
     let (unit, root) = unit_of_function(a, root);
-    if compared_names(unit, root, None, false, false).is_none() {
+    if compared_names(unit, root, None, false, false, None).is_none() {
         println!("the naming pass does not support the unit; its texts are compared");
     }
 }

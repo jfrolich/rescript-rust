@@ -134,7 +134,7 @@ pub struct Publisher {
     queue: Vec<Ty>,
     /// By type index: its path row, or `NONE`.
     paths: Vec<u32>,
-    /// By spelling (`ForeignTypes::spellings`): its path row, or `NONE`.
+    /// By spelling (`Instances::modules`): its path row, or `NONE`.
     spelled: Vec<u32>,
     /// By unit of the worker (`Scopes::units`). A row is never stale: `add_unit`
     /// only appends, no slot gets another segment, and a new build has a new worker
@@ -159,11 +159,11 @@ pub struct Publisher {
 
 impl Publisher {
     /// Ready for a unit of `nodes` nodes, `types` type indices and
-    /// `spellings` spellings. One fill of each table.
-    fn start(&mut self, nodes: usize, types: usize, spellings: usize) {
+    /// `modules` modules named through an alias. One fill of each table.
+    fn start(&mut self, nodes: usize, types: usize, modules: usize) {
         self.queue.clear();
         self.weak = false;
-        for (table, len) in [(&mut self.paths, types), (&mut self.spelled, spellings)] {
+        for (table, len) in [(&mut self.paths, types), (&mut self.spelled, modules)] {
             table.clear();
             table.resize(len, NONE);
         }
@@ -530,7 +530,7 @@ impl Publisher {
         let row = rows[at];
         debug_assert_eq!(row.type_index, type_index);
         let slot = &worker.scopes.units[row.unit as usize];
-        let parent = if row.spelling == NONE {
+        let parent = if row.instance == NONE {
             let places = self.places(row.unit, slot);
             let signature = places.types[row.declaration as usize];
             match places.owners[signature as usize] {
@@ -538,7 +538,11 @@ impl Publisher {
                 module => self.module_path(worker, out, row.unit, module),
             }
         } else {
-            self.spelling_path(worker, out, row.spelling)
+            self.spelling_path(
+                worker,
+                out,
+                worker.foreign.instances.instances[row.instance as usize].module,
+            )
         };
         let segment = &*slot.segment;
         // The text of a type is its item's, which its declaration's path ends in.
@@ -620,23 +624,23 @@ impl Publisher {
     }
 
     /// The path row of a module as it is spelled through an alias
-    /// (`ForeignTypes::spellings`). 1 step a spelling that has none yet.
-    fn spelling_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, spelling: u32) -> u32 {
+    /// (`Instances::modules`). 1 step a spelling that has none yet.
+    fn spelling_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, name: u32) -> u32 {
         let mut chain = std::mem::take(&mut self.spelling_chain);
         chain.clear();
-        let mut at = spelling;
+        let mut at = name;
         while at != NONE && self.spelled[at as usize] == NONE {
             #[cfg(test)]
             super::steps::tick();
             chain.push(at);
-            at = worker.foreign.spellings[at as usize].parent;
+            at = worker.foreign.instances.modules[at as usize].parent;
         }
         let mut path = match at {
             NONE => NONE,
             known => self.spelled[known as usize],
         };
-        while let Some(spelling) = chain.pop() {
-            let row = worker.foreign.spellings[spelling as usize];
+        while let Some(at) = chain.pop() {
+            let row = worker.foreign.instances.modules[at as usize];
             // `WalkState::unpublished`: a unit with an alias of its own is not published.
             assert!(row.unit != NONE, "an alias declared in this unit");
             path = if path == NONE {
@@ -645,7 +649,7 @@ impl Publisher {
                 let slot = &worker.scopes.units[row.unit as usize];
                 module_row(out, &slot.segment, row.item, path)
             };
-            self.spelled[spelling as usize] = path;
+            self.spelled[at as usize] = path;
         }
         self.spelling_chain = chain;
         path
@@ -672,22 +676,24 @@ impl Publisher {
         let slot = &scopes.units[row.unit as usize];
         let declaration = &slot.segment.type_declarations[row.declaration as usize];
         names.push(declared_name(&slot.segment, declaration.path));
-        let (unit, mut module) = if row.spelling == NONE {
+        let (unit, mut module) = if row.instance == NONE {
             let places = self.places(row.unit, slot);
             let signature = places.types[row.declaration as usize];
             (row.unit, places.owners[signature as usize])
         } else {
-            let mut spelling = foreign.spellings[row.spelling as usize];
+            let instances = &foreign.instances;
+            let module = instances.instances[row.instance as usize].module;
+            let mut name = instances.modules[module as usize];
             // The caller asks `WalkState::unpublished` first.
-            while spelling.parent != NONE {
+            while name.parent != NONE {
                 #[cfg(test)]
                 super::steps::tick();
-                assert!(spelling.unit != NONE, "an alias declared in this unit");
-                names.push(module_name(spelling.unit, spelling.item));
-                spelling = foreign.spellings[spelling.parent as usize];
+                assert!(name.unit != NONE, "an alias declared in this unit");
+                names.push(module_name(name.unit, name.item));
+                name = instances.modules[name.parent as usize];
             }
-            assert!(spelling.unit != NONE, "an alias declared in this unit");
-            (spelling.unit, spelling.item)
+            assert!(name.unit != NONE, "an alias declared in this unit");
+            (name.unit, name.item)
         };
         let slot = &scopes.units[unit as usize];
         let places = self.places(unit, slot);
@@ -873,7 +879,7 @@ pub(super) fn publish_unit(
     publisher.start(
         c.g.nodes.len(),
         c.types.rows.len(),
-        st.foreign.spellings.len(),
+        st.foreign.instances.modules.len(),
     );
     let mut source = Source {
         c,
