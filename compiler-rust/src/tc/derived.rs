@@ -297,7 +297,7 @@ impl<'a> Walker<'a> {
             let binder = scopes.binders.push(key, scheme, loc, BinderKind::Let);
             scopes.bind(binder);
             if self.in_unit() {
-                self.w.exports.push(binder);
+                self.export(binder);
             }
             self.w.derived.bindings[item.bindings.start as usize + at] = binder;
         }
