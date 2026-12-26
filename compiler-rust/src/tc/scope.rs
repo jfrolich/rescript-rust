@@ -675,6 +675,8 @@ pub enum WarningKind {
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
     PrivateMutation,
+    /// Warning 112, at the `...rest`. `a`: its run in `Pats::overlaps`.
+    RestOverlap,
     /// Warning 21, raised by the walk at the last expression of a statement that
     /// does not return, or that leaves the loop before more code. (R5b-6)
     NonreturningStatement,

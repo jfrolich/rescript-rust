@@ -672,7 +672,7 @@ impl<'a> Walker<'a> {
     /// The position of the member `name` of type `owner`. At most 8 steps for a
     /// small type of the unit, else [`Walker::index`] once and log2 of the
     /// members.
-    fn position(&mut self, owner: u32, name: Name) -> Option<u32> {
+    pub(super) fn position(&mut self, owner: u32, name: Name) -> Option<u32> {
         let run = self.members_of(owner);
         if run.row == NONE && run.len <= SCANNED {
             let members = run.first as usize..(run.first + run.len) as usize;
