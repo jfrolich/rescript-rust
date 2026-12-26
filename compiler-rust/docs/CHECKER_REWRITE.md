@@ -16464,8 +16464,7 @@ offer_unit_to_checker
     that has one, a mark of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not,
     has no tree), and a new field of `PexpFun`. These are not, and whoever teaches the checker one
     asks for it there: a `switch` with an `exception` case, a constructor that is an exception or
-    an extension, `Primitive_promise.unsafe_async` written in the source (`Missing::Async`), a GADT
-    constructor, an inline record. A member or a declaration with a new representation is not
+    an extension, a GADT constructor, an inline record. A member or a declaration with a new representation is not
     either: for that the JavaScript is compared with the OCaml compiler's (`scripts/tc_coverage.py`).
 
     Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
