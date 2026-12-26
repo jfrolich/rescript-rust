@@ -1,0 +1,1 @@
+- Find the values of a unit's exports in one walk over its top-level bindings: compiling a file with thousands of exported constants no longer takes time quadratic in their number.
