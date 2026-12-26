@@ -753,6 +753,48 @@ pub(crate) mod checker_probe {
     pub(crate) fn answer_next(answer: Answer) {
         NEXT.set(Some(answer));
     }
+
+    /// The tree of a unit and the arena it is in, as the front end gives them.
+    pub(crate) type Parsed = (crate::parse_arena::ParseArena, super::Structure);
+
+    /// What `read` makes of a checked unit, by the attempts a build makes: of `first`, and
+    /// of `general` when a plan does not hold. `read` gets the syntax that the unit is
+    /// finished with.
+    pub(crate) fn finished<R>(
+        registry: &super::ModuleRegistry,
+        options: &super::CompilerOptions,
+        first: &Parsed,
+        general: &dyn Fn() -> Parsed,
+        read: impl Fn(&super::TypeCheckContext<'_>, &crate::parse_arena::ParseArena) -> R,
+    ) -> R {
+        let unit = super::CheckUnit {
+            filename: "Case.res",
+            options,
+            registry: Some(registry),
+            module_name: Some("Case"),
+            file_config: &Default::default(),
+            frontend_warning_specs: &[],
+            derived_plans: true,
+            mode: crate::types::context::CheckMode::Success,
+            has_interface: Some(false),
+            whole_tree: None,
+        };
+        let general = || {
+            let (arena, tree) = general();
+            Ok(super::GeneralSyntax { arena, tree, warning_locations: None })
+        };
+        let (_, read) = super::type_structure_two_modes(
+            unit,
+            super::UnitSyntax::new(&first.0, &first.1, options),
+            Some(&general),
+            |tctx, env, syntax| super::type_structure(tctx, env, syntax.arena, syntax.tree),
+            |_, tctx, typed, syntax, _| {
+                assert!(typed.is_ok(), "the unit is accepted");
+                Ok(read(&tctx, syntax.arena))
+            },
+        );
+        read.unwrap()
+    }
 }
 
 /// Under `Both`: a unit the new checker answered for has today's verdict. The

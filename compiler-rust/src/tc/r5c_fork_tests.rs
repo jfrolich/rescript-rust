@@ -36,12 +36,12 @@ use std::sync::Arc;
 
 /// What a build reads of a compiled unit.
 #[derive(Debug, PartialEq)]
-struct Outcome {
+pub(super) struct Outcome {
     /// `exact_signature` of what the unit publishes.
-    signature: String,
-    fingerprint: u64,
-    javascript: String,
-    warnings: String,
+    pub signature: String,
+    pub fingerprint: u64,
+    pub javascript: String,
+    pub warnings: String,
     loaded: Vec<String>,
     reads: BTreeSet<String>,
 }
@@ -111,7 +111,7 @@ fn followed_fingerprint(mut published: PortableSignature, fingerprint: u64) -> O
 
 /// Compile a unit on one road; the error is the text a user sees. And
 /// [`followed_fingerprint`] of what it publishes.
-fn outcome(
+pub(super) fn outcome(
     registry: &ModuleRegistry,
     options: &CompilerOptions,
     interface: bool,

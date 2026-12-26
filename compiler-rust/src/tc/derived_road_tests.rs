@@ -3,13 +3,17 @@
 //! 231).
 
 use super::decl_oracle::Library;
-use super::derived_tests::{Generator, OWNER, tagged_library};
-use super::r5c_fork_tests::{Road, Same, both, options};
+use super::derived_tests::{Generator, OWNER, front, tagged_library, without_attributes};
+use super::r5c_fork_tests::{Road, Same, both, options, outcome};
 use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
-use crate::driver::checker_probe::{attempts, compiled, read, unmark_general_forms};
+use crate::binary_ast::derive::plan::{Obligation, ObligationIdx};
+use crate::driver::checker_probe::{
+    Parsed, attempts, compiled, finished, read, unmark_general_forms,
+};
 use crate::driver::{CheckerChoice, CompilerOptions, compile_source_in_process};
 use crate::js_ir::ModuleFormat;
+use crate::types::printtyp::Printtyp;
 
 const OPENS: &[&str] = &["Lib", "Owner"];
 
@@ -186,6 +190,142 @@ fn a_plan_that_does_not_hold_is_not_tried_by_todays_checker() {
         assert!(!compiled());
         assert_eq!(attempts(), expected, "{checker:?}");
     }
+}
+
+/// A name of a type with arguments, as an argument of the type an item follows. Today's
+/// checker gives the plan up there (`identity_endpoint` of `types/derived.rs`), and the
+/// codecs of the general form have the place of the declaration. The new checker sees that
+/// the type is not the JSON type and keeps the plan, whose codecs have no place on either
+/// road. Nothing else differs (CHECKER_DEPARTURES.md, W-1).
+#[test]
+fn a_name_of_an_applied_type_keeps_the_plan_and_no_place() {
+    let mut library = Library::new(&[("Lib", RECORD_LIBRARY), ("Owner", OWNER)]);
+    let cs = "@spice type c = array<int>";
+    library
+        .add("Cs", cs, &deriving(CheckerChoice::Old))
+        .unwrap();
+    for (text, attempts_of_todays, places) in [
+        // `u_encode`, `u_encodeJson` and `u_decode`.
+        ("@spice type u = array<Cs.c>", 2, 3),
+        // The whole unit is checked from its general form, so those of `c` too.
+        (
+            "@spice type c = Null.t<int>\n@spice type u = array<c>",
+            2,
+            6,
+        ),
+        // No name, so both keep the plan and publish no place.
+        ("@spice type u = array<array<int>>", 1, 0),
+    ] {
+        let of = |checker| {
+            let _ = (attempts(), compiled());
+            let options = CompilerOptions {
+                warning_specs: vec!["+a-109".into()],
+                ..deriving(checker)
+            };
+            let done = outcome(&library.registry, &options, false, text).unwrap().0;
+            (done, attempts(), compiled())
+        };
+        let (old, tried, _) = of(CheckerChoice::Old);
+        assert_eq!(tried, attempts_of_todays, "{text}");
+        let (new, tried, by_new) = of(CheckerChoice::New);
+        assert_eq!((tried, by_new), (0, true), "{text}");
+        assert_eq!(old.javascript, new.javascript, "{text}");
+        assert_eq!(old.warnings, new.warnings, "{text}");
+        assert_eq!(old.fingerprint, new.fingerprint, "{text}");
+        let (old_types, old_places) = old.signature.split_once("== places\n").unwrap();
+        let (new_types, new_places) = new.signature.split_once("== places\n").unwrap();
+        assert_eq!(old_types, new_types, "{text}");
+        assert_eq!(old_places.lines().count(), new_places.lines().count());
+        let pairs = old_places.lines().zip(new_places.lines());
+        let differ: Vec<_> = pairs.filter(|(old, new)| old != new).collect();
+        assert_eq!(differ.len(), places, "{text}\n{differ:#?}");
+        for (old, new) in differ {
+            assert!(
+                old.starts_with("value ") && old.contains("Case.res"),
+                "{old}"
+            );
+            assert!(new.starts_with("value ") && new.contains("_none_"), "{new}");
+        }
+    }
+}
+
+/// A unit is finished with the syntax its rows were made from: the first, and the general
+/// form when a plan of the first does not hold. No program shows the wrong one, as both are
+/// made from the same source.
+#[test]
+fn a_unit_is_finished_with_the_syntax_it_was_checked_from() {
+    let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
+    for (text, plan_holds) in [
+        ("@spice type rows = array<Owner.n>", true),
+        ("@spice type rows = array<Owner.j>", false),
+    ] {
+        let (first, general) = (front(text, true), general_form(text));
+        let first_arena: *const _ = &first.0;
+        let _ = compiled();
+        let with_first = finished(
+            &library.registry,
+            &deriving(CheckerChoice::New),
+            &first,
+            &general,
+            |_, arena| std::ptr::eq(arena, first_arena),
+        );
+        assert!(compiled(), "{text}");
+        assert_eq!(with_first, plan_holds, "{text}");
+    }
+}
+
+/// The general form of `text`, without what the new checker declines it for.
+fn general_form(text: &str) -> impl Fn() -> Parsed {
+    move || {
+        let (arena, mut tree) = front(text, false);
+        without_attributes(&arena, &mut tree);
+        (arena, tree)
+    }
+}
+
+/// Every constructor of a plan has the arguments and the result in the tables that today's
+/// checker gives it. Of a constructor with more arguments than one the lowering takes the
+/// types for its variables alone, so no JavaScript shows a wrong one.
+#[test]
+fn the_constructors_of_a_plan_have_the_types_of_todays() {
+    let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
+    let text = "@spice type t = A | B(int) | C(string, array<int>, option<bool>)";
+    let first = front(text, true);
+    let types = |checker| {
+        let _ = compiled();
+        let options = deriving(checker);
+        let general = general_form(text);
+        let types = finished(
+            &library.registry,
+            &options,
+            &first,
+            &general,
+            |tctx, arena| {
+                let plans = arena.plans();
+                let table = &tctx.typed.derived;
+                let print = |ty| Printtyp::new(tctx.type_ctx).type_expr(ty);
+                let all = (0..plans.obligation_count()).map(|at| ObligationIdx(at as u32));
+                all.filter(|&at| matches!(plans.obligation(at), Obligation::Constructor { .. }))
+                    .map(|at| {
+                        let (_, _, result) = table.constructor(at);
+                        let args = table.constructor_args(at).iter().map(|&ty| print(ty));
+                        (args.collect::<Vec<_>>(), print(result))
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        assert_eq!(compiled(), checker == CheckerChoice::New);
+        types
+    };
+    let old = types(CheckerChoice::Old);
+    assert_eq!(old, types(CheckerChoice::New));
+    let three = ["string", "array<int>", "option<bool>"];
+    // In both encoders and in the decoder.
+    assert_eq!(
+        old.iter().filter(|(args, _)| *args == three).count(),
+        3,
+        "{old:#?}"
+    );
 }
 
 /// A type that only the annotation of a codec names, as the values have another path for

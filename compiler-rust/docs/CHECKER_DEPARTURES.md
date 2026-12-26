@@ -30589,3 +30589,31 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   that of its bodies ("up to 1000 existentials", compiler/ml/typecore.ml:4821-4824). Here an
   arm takes three stamps, so from the 334th on an existential would look younger than the
   level it is used at.
+
+## W — the place of a derived codec
+
+- **W-1, kept.** The codecs of a plan that holds have no place in the source; those of the general
+  form have the place of the declaration. For a name of a type with arguments, as an argument of
+  the type an item follows, today's checker gives the plan up and the new checker keeps it:
+
+  ```rescript
+  // Cs.res
+  @spice type c = array<int>
+  // Case.res
+  @spice type u = array<Cs.c>
+  ```
+
+  The same inside one unit, and with `option`, `Null.t` or an array of the JSON type behind the name.
+
+  | Published place of | Today's checker | New checker |
+  |---|---|---|
+  | `u_encode`, `u_encodeJson`, `u_decode` | the declaration of `u` | none (`_none_`) |
+
+  Today's checker then takes the whole unit in its general form, so the same holds for the other
+  codecs of the unit that have a plan.
+
+  Who can see it: a reader of the published place, such as the editor's jump to the definition of
+  a codec, which finds none there, as for every other codec of a plan. Types, JavaScript, warnings
+  and fingerprint are equal. Today's `identity_endpoint` (`types/derived.rs`) stops at a type with
+  arguments because it follows names only; `not_json` (`tc/derived.rs`) sees that such a type is
+  not the JSON type. Held by `a_name_of_an_applied_type_keeps_the_plan_and_no_place`.

@@ -94,7 +94,7 @@ module Spice = {
 ";
 
 /// `text` after the front end, which accepts it.
-fn front(text: &str, plans: bool) -> (ParseArena, Vec<StructureItem>) {
+pub(super) fn front(text: &str, plans: bool) -> (ParseArena, Vec<StructureItem>) {
     try_front(text, plans).unwrap_or_else(|error| panic!("{error}\n{text}"))
 }
 
