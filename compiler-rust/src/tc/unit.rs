@@ -729,7 +729,10 @@ impl Worker {
             let binder = match self.includes.mismatch {
                 _ if self.includes.in_module => NONE,
                 Some(Mismatch::Value { have, .. } | Mismatch::Type { have, .. }) => have.0,
-                Some(Mismatch::Missing { .. } | Mismatch::Exception { .. }) | None => NONE,
+                Some(
+                    Mismatch::Missing { .. } | Mismatch::Exception { .. } | Mismatch::Module { .. },
+                )
+                | None => NONE,
             };
             let loc = self.scopes.binders.loc.get(binder as usize);
             self.w.error = Some(Error {

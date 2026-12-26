@@ -84,11 +84,13 @@ fn coercion(includes: &Includes, rows: &[Included], name: &dyn Fn(u32) -> String
         match row.how {
             How::External(_) => format!("{name_of}!"),
             How::AsIs => format!("{name_of}@{}", row.position),
-            How::Module(at) => {
+            How::Alias(NONE) => format!("{name_of}@{}=", row.position),
+            How::Module(at) | How::Alias(at) => {
                 let run = includes.modules[at as usize];
                 let inner = &includes.inner[run.start as usize..][..run.len as usize];
                 let inner = coercion(includes, inner, name);
-                format!("{name_of}@{}{{{inner}}}", row.position)
+                let alias = if let How::Alias(_) = row.how { "=" } else { "" };
+                format!("{name_of}@{}{alias}{{{inner}}}", row.position)
             }
         }
     });
@@ -103,7 +105,11 @@ fn shown(side: &mut NewSide, have: &str) -> String {
         let name = |binder: u32| text(scopes, scopes.binders.key[binder as usize]);
         match includes.mismatch {
             Some(Mismatch::Missing { count, .. }) => format!("missing {count}"),
-            Some(Mismatch::Value { have, .. } | Mismatch::Exception { have, .. }) => {
+            Some(
+                Mismatch::Value { have, .. }
+                | Mismatch::Exception { have, .. }
+                | Mismatch::Module { have, .. },
+            ) => {
                 format!("differs {}", name(have.0))
             }
             Some(Mismatch::Type { .. }) => {
@@ -1037,6 +1043,31 @@ fn the_coercion_of_a_module_is_inside_of_it() {
             "module M = {let x = 1}",
             "module M = {let x = \"a\"}",
             "differs x",
+        ),
+        (
+            "module N = {let x = 1}",
+            "module M = {let x = 1}\nmodule N = M",
+            "N@1=",
+        ),
+        (
+            "module N = {let x = 1}",
+            "module M = {let y = 1\nlet x = 1}\nmodule N = M",
+            "N@1={x@1}",
+        ),
+        (
+            "module M = {}\nmodule N = M",
+            "module M = {}\nmodule N = M",
+            "= M@0 N@1",
+        ),
+        (
+            "module N = {module I = {}\nmodule J = {}}",
+            "module M = {module I = {}\nmodule J = I}\nmodule N = M",
+            "N@1={I@0 J@1=}",
+        ),
+        (
+            "module M = {}\nmodule N = M",
+            "module N = {}\nmodule M = N",
+            "differs N",
         ),
     ] {
         let found = shown(&mut side_of(want), have);

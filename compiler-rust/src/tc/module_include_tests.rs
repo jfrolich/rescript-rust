@@ -31,9 +31,18 @@ fn both() -> CompilerOptions {
 /// What today's checker and the new one say of the last of the two files that one of them
 /// refuses. The compile of a unit of two verdicts, or of two published texts, is an error.
 fn verdict(interface: &str, implementation: &str) -> (Verdict, Option<Answer>) {
-    let mut library = Library::new(&[]);
+    verdict_in(Library::new(&[]), interface, implementation)
+}
+
+/// [`verdict`] of files that can name the units of `library`.
+fn verdict_in(
+    mut library: Library,
+    interface: &str,
+    implementation: &str,
+) -> (Verdict, Option<Answer>) {
     let _ = last();
-    if library.add_interface("Case", interface, &both()).is_err() {
+    if let Err(error) = library.add_interface("Case", interface, &both()) {
+        assert!(!error.contains("checker"), "{interface}: {error}");
         return (NoInterface, last());
     }
     let answer = last();
@@ -354,26 +363,319 @@ fn modules_are_included_as_ocaml_includes_them() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A module that is an alias on either side is not compared yet (step 2b).
+/// An alias is compared as the module it leads to, with that module's types, and is what the
+/// interface wants when it wants an alias of the same module. A structure inside of a module
+/// is an alias of itself, one of the unit is not.
 #[test]
-fn an_alias_in_an_inclusion_declines() {
-    for (interface, implementation) in [
+fn aliases_are_included_as_ocaml_includes_them() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
         (
-            "module M: {type t = A}\nmodule N = M",
-            "module M = {type t = A}\nmodule N = M",
+            "module M: {type t = A | B(int)\nlet x: int\nlet y: t}\nmodule N = M",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M",
+            Accepted,
         ),
         (
-            "module N: {let x: int}",
+            "module M: {type t = A | B(int)\nlet x: int\nlet y: t}\nmodule N = M",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule O = M\nmodule N = O",
+            Accepted,
+        ),
+        (
+            "module M: {}\nmodule P: {}\nmodule N = M",
+            "module M = {}\nmodule P = {}\nmodule N = P",
+            Refused,
+        ),
+        (
+            "module M: {type t = A | B(int)\nlet x: int\nlet y: t}\nmodule N = M",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = {type t = A | B(int)\nlet x = 1\nlet y = A}",
+            Refused,
+        ),
+        (
+            "module N: {type t\nlet y: t}",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {type t = A | B(int)\nlet y: t}",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {type t = A | B(string)}",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "module M: {type t = A | B(int)\nlet x: int\nlet y: t}\nmodule N: {type t = M.t = A | B(int)}",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module M: {type t = A | B(int)\nlet x: int\nlet y: t}\nmodule N: {type t = M.t}",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module M: {type t = A | B(int)\nlet x: int\nlet y: t}\nmodule N: {type t}\nlet z: N.t",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M\nlet z = M.A",
+            Accepted,
+        ),
+        (
+            "module M: {type t = A | B(int)\nlet x: int\nlet y: t}\nmodule N: {type t}\nlet z: M.t",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M\nlet z = N.A",
+            Accepted,
+        ),
+        (
+            "module N: {let x: string}",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "module N: {let q: int}",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "module M: {type t = A | B(int)\nlet x: int\nlet y: t}\nmodule N: {let y: M.t}",
+            "module M = {type t = A | B(int)\nlet x = 1\nlet y = A}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {module I: {let i: int}}",
+            "module M = {module I = {let h = 0\nlet i = 1}}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {module J: {let i: int}}",
+            "module M = {module I = {let i = 1}\nmodule J = I}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {exception E(int)}",
+            "module M = {exception E(int)}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {let f: int => int}",
+            "module M = {external f: int => int = \"f\"}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {external f: int => int = \"f\"}",
+            "module M = {external f: int => int = \"f\"}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule N: {let r: cell<opt<int>>}\nmodule O: {let r: cell<opt<string>>}",
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule M = {let r = {contents: N0}}\nmodule N = M\nmodule O = M",
+            Refused,
+        ),
+        (
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule N: {let r: cell<opt<int>>}",
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule M = {let r = {contents: N0}}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module M: {}\nmodule N = M",
+            "module N = {}\nmodule M = N",
+            Refused,
+        ),
+        (
+            "module O: {module M: {}\nmodule N = M}",
+            "module O = {module N = {}\nmodule M = N}",
+            Accepted,
+        ),
+        (
+            "module M: {module I: {}}\nmodule N: {module I = M.I}",
+            "module M = {module I = {}}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module M: {module I: {}\nmodule K: {}}\nmodule N: {module I = M.K}",
+            "module M = {module I = {}\nmodule K = {}}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "module M: {module I: {}}\nmodule N = M\nmodule O = N.I",
+            "module M = {module I = {}}\nmodule N = M\nmodule O = M.I",
+            Accepted,
+        ),
+        (
+            "module M: {module I: {}\nmodule K: {}}\nmodule N = M\nmodule O = N.K",
+            "module M = {module I = {}\nmodule K = {}}\nmodule N = M\nmodule O = M.I",
+            Refused,
+        ),
+        (
+            "module M: {type t}\nmodule N = M\nlet y: N.t",
+            "module M = {type t = A}\nmodule N = M\nlet y = M.A",
+            Accepted,
+        ),
+        (
+            "module M: {type t\ntype u}\nmodule N = M\nlet y: N.t",
+            "module M = {type t = A\ntype u = B}\nmodule N = M\nlet y = M.B",
+            Refused,
+        ),
+        (
+            "module M: {module I: {type t}}\nmodule N = M\nlet y: N.I.t",
+            "module M = {module I = {type t = A}}\nmodule N = M\nlet y = N.I.A",
+            Accepted,
+        ),
+        (
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule M: {type t = A}\nmodule N = M\nlet r: cell<opt<N.t>>",
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nlet r = {contents: N0}\nmodule M = {type t = A}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule M: {type t = A}\nmodule N = M\nlet r: cell<opt<N.t>>",
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule M = {type t = A}\nlet r = {contents: N0}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule N: {type t = A}\nlet r: cell<opt<N.t>>",
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nlet r = {contents: N0}\nmodule M = {type t = A}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule N: {type t = A}\nlet r: cell<opt<N.t>>",
+            "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N0 | S0('a)\nmodule M = {type t = A}\nlet r = {contents: N0}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {type t}\nmodule O: {type t}\nlet y: N.t",
+            "module M = {type t = A}\nmodule N = M\nmodule O = M\nlet y = O.A",
+            Accepted,
+        ),
+        (
+            "module M: {module I: {type t}\nmodule J = I\nlet y: J.t}",
+            "module M = {module I = {type t = A}\nmodule J = I\nlet y = I.A}",
+            Accepted,
+        ),
+        (
+            "module A: {}\nmodule M: {module J = A}",
+            "module A = {}\nmodule M = {module J = A}",
+            Accepted,
+        ),
+        (
+            "module A: {}\nmodule B: {}\nmodule M: {module J = B}",
+            "module A = {}\nmodule B = {}\nmodule M = {module J = A}",
+            Refused,
+        ),
+        (
+            "module M: {type t = [#a | #b]\nlet v: t}\nmodule N = M\nlet w: N.t",
+            "module M = {type t = [#a | #b]\nlet v: t = #a}\nmodule N = M\nlet w = N.v",
+            Accepted,
+        ),
+        (
+            "module M: {type t<'a>}\nmodule N = M\nlet w: N.t<int>",
+            "module M = {type t<'a> = array<'a>}\nmodule N = M\nlet w = [1]",
+            Accepted,
+        ),
+        (
+            "module M: {type t = private int}\nmodule N = M\nlet w: N.t",
+            "module M = {type t = int}\nmodule N = M\nlet w = 1",
+            Accepted,
+        ),
+        (
+            "module N: {let p: int\nlet q: int}",
             "module M = {let x = 1}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "module N: {let x: int}\nlet y: int",
+            "module M = {let x = 1}\nmodule N = M\nlet y = \"a\"",
+            Refused,
         ),
     ] {
-        let declined = Some(Ok(Err(Stop::Declined(Declined::Module))));
-        assert_eq!(
-            verdict(interface, implementation),
-            (Accepted, declined),
-            "{implementation}"
-        );
+        let answer = match expected {
+            Accepted => Ok(()),
+            Refused | NoInterface => Err(Stop::Error),
+        };
+        let found = verdict(interface, implementation);
+        if found != (expected, Some(Ok(answer))) {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {found:?}, not {expected:?}"
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same of a module of another unit; what is wanted of one item by item is not compared
+/// yet, and declines.
+#[test]
+fn an_alias_of_another_unit_is_included() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected, declines) in [
+        ("module N: {let x: int}", "module N = Dep", Accepted, true),
+        ("module N = Dep", "module N = Dep", Accepted, false),
+        ("module N = Dep", "module N = Far", Refused, false),
+        (
+            "module N: {type t<'a>}\nlet z: N.t<int>",
+            "module N = Dep\nlet z = Dep.make(1)",
+            Accepted,
+            true,
+        ),
+        (
+            "module N = Dep\nlet y: int",
+            "module N = Dep\nlet y = \"a\"",
+            Refused,
+            false,
+        ),
+        ("module N = Dep", "module N = {}", Refused, false),
+        (
+            "module N = Dep",
+            "module O = Dep\nmodule N = O",
+            Accepted,
+            false,
+        ),
+        (
+            "module N = Dep\nlet y: N.t<int>",
+            "module N = Dep\nlet y = Dep.make(1)",
+            Accepted,
+            false,
+        ),
+    ] {
+        let answer = match expected {
+            _ if declines => Err(Stop::Declined(Declined::Module)),
+            Accepted => Ok(()),
+            Refused | NoInterface => Err(Stop::Error),
+        };
+        let library = Library::new(&[
+            ("Dep", "type t<'a> = T('a)\nlet make = x => T(x)\nlet x = 1"),
+            ("Far", "let x = 1"),
+        ]);
+        let found = verdict_in(library, interface, implementation);
+        if found != (expected, Some(Ok(answer))) {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {found:?}, not {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The interface a worker compared a unit with is any other unit to the next one it checks.
+#[test]
+fn the_next_unit_reads_the_interface_as_another_unit() {
+    let mut library = Library::new(&[]);
+    let interface = "module M: {type t = A}\ntype u = array<M.t>";
+    library
+        .add_interface("Case", interface, &old_options())
+        .expect("accepted");
+    let mut side = library.worker();
+    let text = "module M = {type t = A}\ntype u = array<M.t>";
+    let (arena, structure) = parsed(text);
+    let unit = Unit {
+        has_interface: true,
+        ..unit_of(&arena, &structure)
+    };
+    assert!(side.worker.check_unit(&unit, &mut side.units).is_ok());
+    let (arena, structure) = parsed("let f = (x: Case.u): array<Case.M.t> => x");
+    let unit = Unit {
+        name: "Next",
+        ..unit_of(&arena, &structure)
+    };
+    assert!(side.worker.check_unit(&unit, &mut side.units).is_ok());
 }
 
 /// What is declared inside of two modules of one named module type are two types with one
@@ -409,6 +711,63 @@ fn types_inside_of_modules_of_one_module_type_are_not_one() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two modules of one named module type are two modules. What is inside of them has one row
+/// for both, so an alias of that declines.
+#[test]
+fn modules_of_one_module_type_are_not_one() {
+    let abstract_module = Err(Stop::Declined(Declined::AbstractModule));
+    for (interface, implementation, expected, answer) in [
+        ("module N = Dep.X", "module N = Dep.X", Accepted, Ok(())),
+        (
+            "module N = Dep.X",
+            "module N = Dep.Z",
+            Refused,
+            Err(Stop::Error),
+        ),
+        ("module N = Dep.W", "module N = Dep.X", Accepted, Ok(())),
+        (
+            "module N = Dep.X.Y",
+            "module N = Dep.X.Y",
+            Accepted,
+            abstract_module,
+        ),
+        (
+            "module N = Dep.X.Y",
+            "module N = Dep.Z.Y",
+            Accepted,
+            abstract_module,
+        ),
+        // The interface is walked: its path names the module of another unit.
+        (
+            "module N = Far.N",
+            "module N = Far.N",
+            Accepted,
+            abstract_module,
+        ),
+        (
+            "module N = Far.N",
+            "module N = Far.P",
+            Refused,
+            abstract_module,
+        ),
+    ] {
+        let dep = "module type S = {module Y: {}}\nmodule X: S = {module Y = {}}\nmodule Z: S = {module Y = {}}\nmodule W = X";
+        let found = verdict_in(
+            Library::new(&[
+                ("Dep", dep),
+                ("Far", "module N = Dep.X.Y\nmodule P = Dep.Z.Y"),
+            ]),
+            interface,
+            implementation,
+        );
+        assert_eq!(
+            found,
+            (expected, Some(Ok(answer))),
+            "{interface} / {implementation}"
+        );
+    }
 }
 
 /// `@warning` changes the warnings inside of a module, on it and on its type.
@@ -525,7 +884,72 @@ fn an_inclusion_warns_of_the_items_of_modules() {
             "@deprecated(\"old\") let y = 1\n@deprecated(\"old\") module M = {@deprecated(\"old\") let x = 1}",
             &[" deprecated: M", " deprecated: x", " deprecated: y"],
         ),
-    ] as [(&str, &str, &[&str]); 15]
+        // Below an alias.
+        (
+            "module N: {let x: int}",
+            "module M = {let y = 2\nlet x = 1}\nmodule N = M",
+            &["1:17 unused value y."],
+        ),
+        (
+            "module N: {type t}",
+            "module M = {type t = A | B\ntype u = int}\nmodule N = M",
+            &[
+                "1:13-26 unused constructor A.",
+                "1:13-26 unused constructor B.",
+                "2:1-12 unused type u.",
+            ],
+        ),
+        (
+            "module N: {type t = A | B}",
+            "module M = {type t = A | B\ntype u = int}\nmodule N = M",
+            &["2:1-12 unused type u."],
+        ),
+        (
+            "module N: {}",
+            "module M = {module I = {let z = 1}}\nmodule N = M",
+            &["1:29 unused value z.", "1:20-34 unused module I."],
+        ),
+        (
+            "module N: {module I: {}}",
+            "module M = {module I = {let z = 1}}\nmodule N = M",
+            &["1:29 unused value z."],
+        ),
+        (
+            "let x: int",
+            "module M = {let x = 1}\nmodule N = M\nlet x = 1",
+            &["1:17 unused value x.", "2:8-12 unused module N."],
+        ),
+        (
+            "module N: {let x: int}",
+            "module M = {let x = 1}\n@deprecated(\"old\") module N = M",
+            &[" deprecated: N"],
+        ),
+        (
+            "module M: {}\nmodule N = M",
+            "module M = {}\n@deprecated(\"old\") module N = M",
+            &[" deprecated: N"],
+        ),
+        (
+            "module N: {let x: int}",
+            "@deprecated(\"old\") module M = {let x = 1}\nmodule N = M",
+            &["2:12 deprecated: module M"],
+        ),
+        (
+            "module N: {let x: int}",
+            "module M = {@deprecated(\"old\") let x = 1}\nmodule N = M",
+            &[" deprecated: x"],
+        ),
+        (
+            "module M: {let x: int}\nmodule N = M",
+            "module M = {let x = 1\nlet h = 2}\nmodule N = M",
+            &["2:5 unused value h."],
+        ),
+        (
+            "module M: {type t}\nmodule N = M",
+            "module M = {type t = A}\nmodule N = M",
+            &["1:13-22 unused constructor A."],
+        ),
+    ] as [(&str, &str, &[&str]); 27]
     {
         let mut library = Library::new(&[]);
         library
@@ -538,7 +962,10 @@ fn an_inclusion_warns_of_the_items_of_modules() {
             ..unit_of(&arena, &structure)
         };
         let mut side = library.worker();
-        if expected.iter().any(|report| report.contains("deprecated")) {
+        if expected
+            .iter()
+            .any(|report| report.starts_with(" deprecated"))
+        {
             // The reporter has no text for these yet: which items, in which order.
             side.worker
                 .walk(&unit, &mut side.units)

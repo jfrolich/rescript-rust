@@ -2,7 +2,8 @@
 //! CHECKER_REWRITE.md 10.27): whether a structure has what a published
 //! signature asks for, and where each runtime item of that signature is found
 //! in it. Built so far: values, externals, types and exceptions (`same_declaration`), and
-//! modules that are structures on both sides. An item of any other kind declines.
+//! modules, also an alias of one of the unit. An alias of another unit's that is wanted
+//! item by item, and an item of any other kind, decline.
 //!
 //! The types of the wanted signature stand for those of the structure: before
 //! anything is compared, the entry of each in `ForeignTypes::slots` gets the type
@@ -12,13 +13,15 @@
 
 use super::bridge::to_old::Externals;
 use super::decl::Decls;
-use super::foreign::{Origin, is_deprecated};
+use super::foreign::{Origin, declined, is_deprecated};
 use super::graph::{NONE, Ty};
 use super::module::Structure;
 use super::name_table::Name;
+use super::names::ModulePlace;
 use super::same_declaration::{Declarations, says_deprecated};
 use super::scope::{
-    Binder, BinderKind, HIDDEN, Key, Namespace, POSITIVE, Scopes, TableId, UnitSource, WarningKind,
+    Binder, BinderKind, HIDDEN, Key, Namespace, POSITIVE, Resolved, Scopes, TableId, UnitSource,
+    WarningKind,
 };
 use super::segment::{ModuleTypeRow, Range, Segment, SignatureKind};
 use super::unify::Checker;
@@ -110,6 +113,9 @@ fn member_of(
     Some(Binder(scopes.member(table, row).target))
 }
 
+/// In [`Includes::pairs`]: the wanted module is an alias.
+const WANTED_ALIAS: u32 = NONE - 1;
+
 /// A [`Level`] whose items are being compared.
 #[derive(Clone, Copy)]
 struct Open {
@@ -165,6 +171,9 @@ pub enum How {
     /// A module of which not every item stays in its place: the row of
     /// [`Includes::modules`] with those of the wanted one.
     Module(u32),
+    /// An alias that is wanted as a structure (`Tcoerce_alias`): the same row of the module it
+    /// leads to, or [`NONE`] when that stays as it is.
+    Alias(u32),
 }
 
 /// A runtime item of the wanted signature: 20 bytes, in the order of that
@@ -194,6 +203,9 @@ pub enum Mismatch {
     Type { have: Binder, item: u32 },
     /// `Extension_constructors`: the same. Its place is the file.
     Exception { have: Binder, item: u32 },
+    /// `Module_types`: an alias is wanted, and the module is no alias or one of another
+    /// module. Its place is the file.
+    Module { have: Binder, item: u32 },
 }
 
 /// What the inclusions of a unit found, and their scratch.
@@ -213,8 +225,11 @@ pub struct Includes {
     pub in_module: bool,
     levels: Vec<Level>,
     open: Vec<Open>,
-    /// Each wanted item with its binder, in order, and the level of a module.
+    /// Each wanted item with its binder, in order, and the level of a module, or
+    /// [`WANTED_ALIAS`].
     pairs: Vec<(u32, Binder, u32)>,
+    /// By row of `SignaturePools::modules` of the wanted unit: the binder it is paired with.
+    paired_modules: Vec<u32>,
     /// The unit's first binder.
     first: u32,
     /// By binder, from the unit's first on: its place among the runtime items of its
@@ -242,6 +257,7 @@ impl Includes {
             levels,
             open,
             pairs,
+            paired_modules,
             first,
             positions,
             places,
@@ -257,6 +273,7 @@ impl Includes {
         levels.clear();
         open.clear();
         pairs.clear();
+        paired_modules.clear();
         *first = 0;
         positions.clear();
         places.clear();
@@ -293,7 +310,7 @@ impl Includes {
         while let Some(open) = self.open.last_mut() {
             let level = self.levels[open.level as usize];
             if open.next == level.pairs.start + level.pairs.len {
-                self.finish();
+                self.finish(tables.scopes);
                 continue;
             }
             let (item, binder, inner) = self.pairs[open.next as usize];
@@ -316,9 +333,63 @@ impl Includes {
             let module = segment.signature.modules[row.declaration as usize];
             deprecated(tables.scopes, binder, &segment, module.attributes);
             tables.scopes.mark_used(binder);
+            if inner == WANTED_ALIAS {
+                self.same_module(tables, pair, module.module_type)?;
+                self.rows.push(Included {
+                    item,
+                    have: binder,
+                    position: self.positions[(binder.0 - have.first) as usize],
+                    how: How::AsIs,
+                });
+                continue;
+            }
             self.enter(tables, have, inner)?;
         }
         Ok(())
+    }
+
+    /// Two aliases (compiler/ml/includemod.ml:204-228): whether they lead to one module. A
+    /// structure of the unit itself is none, but one inside of a module is an alias of itself
+    /// (`strengthen_decl`, compiler/ml/mtype.ml:93-97). `wanted` is a row of
+    /// `SignaturePools::module_types`. Cost: `Scopes::module_place` of both.
+    fn same_module(
+        &mut self,
+        tables: &mut Tables<'_>,
+        pair: Pair<'_, '_>,
+        wanted: u32,
+    ) -> Result<(), Stop> {
+        let Pair { item, binder, .. } = pair;
+        let row = pair.segment.signature.module_types[wanted as usize];
+        let ModuleTypeRow::Alias { path, .. } = row else {
+            unreachable!("`WANTED_ALIAS`")
+        };
+        let kind = tables.scopes.binders.kind[binder.0 as usize];
+        let is_alias = kind == BinderKind::ModuleAlias || self.open.len() > 1;
+        let same = is_alias && {
+            let Tables { scopes, units, .. } = tables;
+            let place_of = |scopes: &mut Scopes, units: &mut dyn UnitSource, binder| {
+                scopes.module_place(Resolved::binder(binder), units)
+            };
+            let have = place_of(scopes, &mut **units, binder);
+            let want = scopes.published_place(pair.unit, path, &mut **units);
+            let want = match want {
+                // A module of the wanted signature is the one the unit has for it.
+                Ok(ModulePlace::Declared { unit, row }) if unit == pair.unit => {
+                    let own = self.paired_modules[row as usize];
+                    debug_assert_ne!(own, NONE, "the alias comes after its module");
+                    place_of(scopes, &mut **units, Binder(own))
+                }
+                want => want,
+            };
+            let place = |place: Result<ModulePlace, _>| {
+                place.map_err(|error: super::names::PathError| Stop::Declined(declined(error.kind)))
+            };
+            place(have)? == place(want)?
+        };
+        match same {
+            true => Ok(()),
+            false => Err(self.refuse(Mismatch::Module { have: binder, item })),
+        }
     }
 
     /// Start to compare level `at`: all its missing items are one error.
@@ -344,7 +415,7 @@ impl Includes {
 
     /// The items of the innermost level are included. What each row of a module says is
     /// moved once.
-    fn finish(&mut self) {
+    fn finish(&mut self, scopes: &Scopes) {
         let open = self.open.pop().expect("it is open");
         let first = open.first_row as usize;
         let rows = &self.rows[first..];
@@ -355,20 +426,25 @@ impl Includes {
             self.identity = identity;
             return;
         };
-        let how = match identity {
+        let (item, binder, _) = self.pairs[outer.next as usize - 1];
+        let changed = match identity {
             true => {
                 self.rows.truncate(first);
-                How::AsIs
+                NONE
             }
             false => {
                 let start = self.inner.len() as u32;
                 self.inner.extend(self.rows.drain(first..));
                 let len = self.inner.len() as u32 - start;
                 self.modules.push(Range { start, len });
-                How::Module(self.modules.len() as u32 - 1)
+                self.modules.len() as u32 - 1
             }
         };
-        let (item, binder, _) = self.pairs[outer.next as usize - 1];
+        let how = match (scopes.binders.kind[binder.0 as usize], changed) {
+            (BinderKind::ModuleAlias, changed) => How::Alias(changed),
+            (_, NONE) => How::AsIs,
+            (_, changed) => How::Module(changed),
+        };
         let position = self.positions[(binder.0 - self.first) as usize];
         self.rows.push(Included {
             item,
@@ -451,8 +527,9 @@ impl Includes {
         Ok(())
     }
 
-    /// [`Includes::pair`] of level `at`. A module that is a structure on both sides makes a
-    /// level after it.
+    /// [`Includes::pair`] of level `at`. A module that is wanted as a structure makes a level
+    /// after it, with the members of the module its aliases lead to, whose types are those of
+    /// that module (`Mtype.strengthen`, compiler/ml/includemod.ml:229-243).
     fn pair_level(
         &mut self,
         tables: &mut Tables<'_>,
@@ -510,16 +587,29 @@ impl Includes {
                 Namespace::Extension => marked = Binder(payload),
                 Namespace::Module => {
                     let module = pools.modules[row.declaration as usize];
-                    let wanted = pools.module_types[module.module_type as usize];
-                    let kind = tables.scopes.binders.kind[binder.0 as usize];
-                    let ModuleTypeRow::Signature(signature) = wanted else {
-                        return Err(Stop::Declined(Declined::Module));
-                    };
-                    if kind != BinderKind::Module {
-                        return Err(Stop::Declined(Declined::Module));
+                    if self.paired_modules.is_empty() {
+                        self.paired_modules.resize(pools.modules.len(), NONE);
                     }
-                    inner = self.levels.len() as u32;
-                    self.levels.push(Level::new(payload, signature));
+                    self.paired_modules[row.declaration as usize] = binder.0;
+                    match pools.module_types[module.module_type as usize] {
+                        ModuleTypeRow::Signature(signature) => {
+                            let place = tables
+                                .scopes
+                                .module_place(Resolved::binder(binder), tables.units);
+                            let place =
+                                place.map_err(|error| Stop::Declined(declined(error.kind)))?;
+                            let ModulePlace::Own(module) = place else {
+                                return Err(Stop::Declined(Declined::Module));
+                            };
+                            inner = self.levels.len() as u32;
+                            let table = tables.scopes.binders.payload[module.0 as usize];
+                            self.levels.push(Level::new(table, signature));
+                        }
+                        ModuleTypeRow::Alias { .. } => inner = WANTED_ALIAS,
+                        ModuleTypeRow::Ident(_) | ModuleTypeRow::Functor { .. } => {
+                            return Err(Stop::Declined(Declined::Module));
+                        }
+                    }
                 }
                 _ => {}
             }

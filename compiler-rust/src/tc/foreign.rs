@@ -286,6 +286,8 @@ pub struct ForeignTypes {
     /// The entries of `slots` that name a type this unit declares
     /// ([`ForeignTypes::stand_for`]). They have no row in `rows`.
     stand_ins: Vec<u32>,
+    /// The unit those are declared in.
+    stand_ins_of: Option<u32>,
     /// By row of `Scopes::imported_members`, for a value without a spelling: its
     /// row of `WalkState::schemes`, or `NONE`; one beyond the end has none. The
     /// entries are the worker's, what they hold is the unit's, as in `slots`.
@@ -333,6 +335,7 @@ impl ForeignTypes {
             slots,
             rows,
             stand_ins,
+            stand_ins_of,
             value_slots,
             values,
             predefined: _,
@@ -362,6 +365,7 @@ impl ForeignTypes {
                 slots[at.expect("a row has an entry") as usize] = NONE;
             }
         }
+        *stand_ins_of = None;
         for at in stand_ins.drain(..) {
             #[cfg(test)]
             super::steps::tick();
@@ -969,6 +973,7 @@ impl ForeignTypes {
         debug_assert_eq!(self.slots[at], NONE, "nothing was read of the unit before");
         self.slots[at] = own;
         self.stand_ins.push(at as u32);
+        self.stand_ins_of = Some(unit);
     }
 
     /// The entry of a declaration in `slots`. O(1), but the first time a
@@ -1160,6 +1165,16 @@ impl ForeignTypes {
         let found = scopes
             .published_type(origin.unit, path, route, &mut self.walk, source)
             .map_err(|error| declined(error.kind))?;
+        // An alias in the wanted signature of a module of it: the type is what the unit has
+        // for the declaration, which the alias's own is equal to.
+        if let TypeTarget::Declared { unit, declaration } = found.target
+            && Some(unit) == self.stand_ins_of
+        {
+            let at = self.bases.entry(unit, declaration);
+            let own = at.map_or(NONE, |at| self.slots[at as usize]);
+            debug_assert_ne!(own, NONE, "paired before anything is compared");
+            return Ok(own);
+        }
         let mut instance = if found.from_route {
             origin.instance
         } else {

@@ -429,7 +429,7 @@ fn coercion(
         names.push(id.name().to_string());
         fields.push(match row.how {
             How::AsIs => (row.position as usize, ModuleCoercion::Tcoerce_none),
-            How::Module(_) => unreachable!("a unit with a module is not converted"),
+            How::Module(_) | How::Alias(_) => unreachable!("a unit with a module is not converted"),
             How::External(wanted) => {
                 let at = externals.binary_search_by_key(&row.have, |external| external.0);
                 let (_, at, loc) = externals[at.expect("an external of the unit")];
