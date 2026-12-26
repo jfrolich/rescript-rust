@@ -30566,3 +30566,25 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   Where `'b` occurs, as in `{h?: 'b. 'b => 'b}`, all three refuse. Not repaired in
   today's checker. With the switch such code is refused: it belongs in the
   changelog of the switch. The quantifier can be left out.
+
+## V — a match with hundreds of existentials stops the compiler
+
+- **V-1, open.** Today's checker panics where OCaml accepts: a `switch` with 400 arms, each
+  with an existential of its own. 334 arms are accepted; OCaml accepts 1,001. The panic is in
+  `types/ctype.rs`, "lower_args failed to lower an argument type". The program for `n`:
+
+  ```python
+  print("type rec e =")
+  for i in range(n): print(f" | C{i}('a, 'a => int): e")
+  print("let t = x => switch x {")
+  for i in range(n): print(f" | C{i}(a, g) => g(a)")
+  print("}")
+  ```
+
+  The same with one constructor `C('a, 'a => int): e` under `n` arms `(0, C(a, g))`, `(1, C(a, g))`
+  and so on. Without a use of the existential value 1,001 arms are accepted.
+
+  *Cause, not proved.* Both compilers put 1,000 stamps between the level of the match and
+  that of its bodies ("up to 1000 existentials", compiler/ml/typecore.ml:4821-4824). Here an
+  arm takes three stamps, so from the 334th on an existential would look younger than the
+  level it is used at.

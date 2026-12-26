@@ -2,11 +2,11 @@
 //! 94). What each asks of its type is shared with the patterns
 //! (`super::super::pattern`). (R5b-2)
 
-use super::super::decl::{MEMBER_ARGS_SHIFT, MEMBER_RESULT, predefined_index};
+use super::super::decl::{MEMBER_ARGS_SHIFT, predefined_index};
 use super::super::graph::{GENERIC, NONE, Node, TUPLE, Ty};
 use super::super::pattern::constructor;
 use super::super::scope::POSITIVE;
-use super::super::{Declined, Stop};
+use super::super::Stop;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::ExpressionDesc;
@@ -80,9 +80,6 @@ impl<'a> Walker<'a> {
         let loc = expression.pexp_loc.0;
         let member = self.constructor(lid, walk.expected, POSITIVE, loc)?;
         let flags = self.decls.members[member as usize].flags;
-        if flags & MEMBER_RESULT != 0 {
-            return Err(Stop::Declined(Declined::GadtConstructor));
-        }
         let arity = (flags >> MEMBER_ARGS_SHIFT) as usize;
         let written = arena.expr_list(arguments.txt);
         // `normalize_constructor_expr_args` (1311-1315).
