@@ -1,0 +1,1 @@
+- Report the missing cases of a derived encoder, and refuse a derived codec, as the generated code does, when an earlier type of its group declared without `rec` has the same constructor or an optional field of the same name.

@@ -291,8 +291,36 @@ fn warnings_are_ocamls() {
     }
 }
 
-/// The records of another unit, which have what declines in this one: `@as`, `@unboxed`
-/// and a record stored as an array.
+/// `@as`, `@unboxed` and a record stored as an array, in this unit.
+#[test]
+fn annotated_records_have_ocamls_answer() {
+    const ANNOTATED: &str = "type src = {a: int, b: string, c: bool}
+type rst = {b: string, c: bool}
+@unboxed type one = {b: string}
+type arr = {@as(\"0\") b: string, @as(\"1\") c: bool}
+type ren = {@as(\"bb\") b: string, c: bool}
+type rensrc = {a: int, @as(\"bb\") b: string, c: bool}
+type arrsrc = {a: int, @as(\"0\") b: string, @as(\"1\") c: bool}
+type allarr = {@as(\"0\") a: int, @as(\"1\") b: string, @as(\"2\") c: bool}";
+    let mut both = Both::over(&[]);
+    for (text, expected) in [
+        ("({a, ...ren as r}: src) => (a, r)", "9:17-19"),
+        ("({a, ...rst as r}: rensrc) => (a, r)", "9:17-19"),
+        ("({a, ...ren as r}: rensrc) => (a, r.b)", "accepted"),
+        ("({a, ...arr as r}: arrsrc) => (a, r)", "9:17-19"),
+        ("({a, ...arr as r}: src) => (a, r)", "9:17-19"),
+        ("({a, ...rst as r}: arrsrc) => (a, r)", "9:17-19"),
+        ("({a, ...one as r}: src) => (a, r)", "9:17-19"),
+        ("({...one as r}: one) => r", "9:14-16"),
+        ("({b, ...one as r}: one) => r", "9:17-19"),
+        ("({a, ...rst as r}: allarr) => (a, r)", "9:17-19"),
+    ] {
+        both_say(&mut both, &format!("{ANNOTATED}\nlet f = {text}"), expected);
+    }
+}
+
+/// The same of another unit, with what still declines in this one: private records and
+/// re-exports.
 #[test]
 fn records_of_another_unit_have_ocamls_answer() {
     let mut both = Both::over(&[
