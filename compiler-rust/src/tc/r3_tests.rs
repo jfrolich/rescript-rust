@@ -11074,6 +11074,72 @@ fn two_types_that_reach_themselves_through_arguments_unify_in_a_case() {
     }
 }
 
+/// `type s<'p, 'q> = int constraint 'p = array<'q>`: `array` and `s`.
+fn array_and_constrained(c: &mut Checker) -> [u32; 2] {
+    let (array, s) = (declared(c, &[3]), declared(c, &[3, 3]));
+    let second = var_at(c, GENERIC);
+    let first = constr_at(c, GENERIC, array, &[second]);
+    let body = constr_at(c, GENERIC, INT, &[]);
+    abbreviation(c, s, &[first, second], body);
+    [array, s]
+}
+
+/// `s<'y, 'y>` of [`array_and_constrained`]: the first parameter makes `'y` an
+/// array of `'q`, so the second finds `'q` in its argument (`occur`,
+/// compiler/ml/ctype.ml:2757). The first one is unified on the frames, which
+/// remember that it was.
+#[test]
+fn a_parameter_unified_on_the_frames_is_searched_for_the_next_one() {
+    for same in [true, false] {
+        let mut c = checker(Mode::Success);
+        c.types.unifies_params = true;
+        let [_, s] = array_and_constrained(&mut c);
+        let (one, other) = (var_at(&mut c, 2), var_at(&mut c, 2));
+        let used = constr(&mut c, s, &[one, if same { one } else { other }]);
+        let int = constr(&mut c, INT, &[]);
+        assert_eq!(c.unify(used, int).is_err(), same);
+    }
+}
+
+/// `'y` against `('z, s<'z, 'y>)`, of [`array_and_constrained`]: `s` holds `'y`
+/// and is expanded, which drops it and makes `'z` an array of `'y`. The walk has
+/// passed `'z` by then, so it is made again (compiler/ml/ctype.ml:1469-1480).
+#[test]
+fn the_occurrence_test_walks_again_what_an_expansion_bound() {
+    for same in [true, false] {
+        let mut c = checker(Mode::Success);
+        let [array, s] = array_and_constrained(&mut c);
+        let [node, bound, other] = [(); 3].map(|()| var_at(&mut c, 2));
+        let used = constr(&mut c, s, &[bound, node]);
+        let first = if same { bound } else { other };
+        let ty = tuple_at(&mut c, 2, &[first, used]);
+        assert_eq!(c.unify(node, ty).is_err(), same);
+        let bound = c.g.repr(bound);
+        assert_eq!(c.g.nodes[bound.0 as usize].a, array);
+    }
+}
+
+/// `s<int, int>` against `int`, of [`array_and_constrained`]: the trace of the
+/// clash of `array<'q>` with `int` has the pair that was expanded before it
+/// (compiler/ml/ctype.ml:1129-1134, 2272), whether the parameters are unified
+/// on the frames or not.
+#[test]
+fn a_clash_in_a_parameter_has_the_pair_being_expanded_in_its_trace() {
+    for on_frames in [false, true] {
+        let mut c = checker(Mode::Explain);
+        c.types.unifies_params = on_frames;
+        let [array, s] = array_and_constrained(&mut c);
+        let [argument, right] = [(); 2].map(|()| constr(&mut c, INT, &[]));
+        let left = constr(&mut c, s, &[argument, argument]);
+        assert!(c.unify(left, right).is_err());
+        assert_eq!(c.trace.len(), 2, "on frames: {on_frames}: {:?}", c.trace);
+        assert_eq!(c.trace[0], [left, right]);
+        let [param, clashed] = c.trace[1];
+        assert_eq!(c.g.nodes[param.0 as usize].a, array);
+        assert_eq!(clashed, argument);
+    }
+}
+
 /// Two nodes of one locally abstract type, the left one expanded before in the
 /// same unification: OCaml goes on with that expansion (compiler/ml/
 /// ctype.ml:2258-2269), so the expansion joins the set the right node is in,

@@ -14826,6 +14826,10 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     *Open for R8c.* OCaml does not end on `type rec t<'b, 'c> = int constraint
     'b = t<'q, array<'c>> and v<'v> = 'v constraint 'v = ('x, t<'x, 's>)`, nor
     does today's checker, which this one hands it to.
+    *Open for R8c.* A declaration that is not recursive can be cyclic for OCaml:
+    `type p1<'a, 'b> = p0<p0<'x, 'a>, 'y> constraint 'a = ('x, 'y)`, after `type
+    p0<'a, 'b> = 'y constraint 'a = 'x constraint 'b = ('x, 'y)`. It is refused
+    here too, without a `DeclError`: `Decls::name_cycle` is for recursive groups.
 75. **"A type variable cannot be deduced from the type parameters"**
     (decision 53). A variable a parameter holds without being one is allowed
     when a type of the parameters it is in is equal to the type it is used in
