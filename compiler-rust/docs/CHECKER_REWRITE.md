@@ -2067,7 +2067,16 @@ a later one, has its own bound: not above today's. It is never added to the othe
 only be bounded from above (10.22). Without the kernel's part, in user instructions under cachegrind, the new one is
 below today's for each of the 19 sources of `tc_units` (run 51869671779): by 1.2 to 2.2 million a unit, and by 14 to 16 million where
 the unit has 10,000 lines or reads a unit of 1,000 values that today's converts then. The making of the new
-worker, once a thread, is not in it.
+worker, once a thread, is not in it. As figures of their own, first check less a later one, in millions a unit (three
+runs, 51889078451, 51889080970, 51889083681, which differ by up to 0.5):
+
+| Source | today | new |
+|---|---:|---:|
+| 1,000 lines, no other unit | 1.4 to 1.8 | 0.0 to 0.4 |
+| 1,000 values of another unit, each named once | 15.9 to 16.2 | 1.6 to 1.8 |
+| the same through an alias | 3.5 to 3.6 | 1.9 to 2.0 |
+
+The making of the worker is at most 0.3 million there, no more than two runs differ by.
 
 ### 7.2 What stands between the design and the budget
 
@@ -15189,6 +15198,9 @@ changes after its environment is made: the module slice has to give a new enviro
 *Table 1 as measured* (`Scopes::segment_names`): the check goes from 11,980 to 11,486 a line, 494 less, 88% of the limit above
 less the 16% for the counters (560). By size: 6.3% in units of 1 to 9 lines, 4.2% to 49, 3.1% to 99, 1.6% to 299, 0.8% in longer ones. All 1,043 units keep
 their verdict and signature. It stays.
+On the CI meter (runs 51889078451 without, 51889080970 with): 1,089 of 10,410 a line less where each line names a value of
+another unit for the first time, 1,103 of 10,808 through an alias, and 25 to 125 less elsewhere, 66 in a unit of 10,000 lines. A
+string's index is compared with the number of its unit's strings in a release build too: over the 19 sources that is -2 a line, give or take 4.
 
 *Repeated obligations.* Of 17,141 value obligations 12,135 repeat a value (by its declaration) and a skeleton of their
 unit; by the written name it is 11,773. None is without a type variable on both sides: every skeleton has a variable of its
