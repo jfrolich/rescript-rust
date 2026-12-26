@@ -96,7 +96,7 @@ impl<'a> Walker<'a> {
     ) -> Result<(), Stop> {
         let c = &mut *self.annot.c;
         let mut declared = Known {
-            decls: &mut self.decls,
+            decls: self.decls,
             scopes: &mut *self.annot.scopes,
             st: &mut *self.annot.st,
             units: &mut *self.annot.units,

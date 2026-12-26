@@ -791,7 +791,9 @@ fn coercions_are_linear() {
         let cases = each(n, |i| format!("C{i}"), " | ");
         format!("type b = | {cases}\nlet f = (x: [{rows}]) => (x :> b)")
     };
-    let programs: [(&str, &dyn Fn(usize) -> String, bool); 7] = [
+    /// The program of a size.
+    type Make<'a> = &'a dyn Fn(usize) -> String;
+    let programs: [(&str, Make<'_>, bool); 7] = [
         ("recursive variants", &recursive, true),
         ("through arrays", &arrays, true),
         ("records", &records, true),
