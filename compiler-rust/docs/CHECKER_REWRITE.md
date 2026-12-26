@@ -1397,6 +1397,7 @@ therefore visible in a profile whenever something still needs them.
 the rest of each `let` (`type_expect_with_recarg`, 21 MB of a worker's 256 for 10,000 in a release
 build; a debug build stops between 6,000 and 8,000); a scope of n `let`s and an array pattern of n
 names are quadratic, 11.5 G instructions at 10,000 and 7.5 G at 2,000. OCaml takes 1.1 and 0.4.
+The new checker must be linear in the `let`s, of the unit and of one function: `the_walk_is_linear`.
 
 **The order is forced** except for two freedoms: R6a to R6g can be built in
 parallel by different workers once R5c has landed, and R9a to R9c can

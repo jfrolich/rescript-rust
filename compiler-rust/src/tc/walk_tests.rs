@@ -1591,6 +1591,28 @@ pub(super) fn linear_among(
 fn the_walk_is_linear() {
     let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
     linear("items", |n| lines(n, &|at| format!("let x{at} = 1\n")), 30);
+    // Today's checker takes n * n for these (CHECKER_REWRITE.md, costs that go with R8c).
+    linear(
+        "items that use the one before",
+        |n| format!("let x0 = 1\n{}", lines(n, &|at| format!("let x{} = x{at}\n", at + 1))),
+        40,
+    );
+    linear(
+        "lets of one function",
+        |n| {
+            let lets = lines(n, &|at| format!("let x{} = x{at}\n", at + 1));
+            format!("let f = x0 => {{{lets}(x{n}, x0)}}")
+        },
+        40,
+    );
+    linear(
+        "generic lets of one function",
+        |n| {
+            let lets = lines(n, &|at| format!("let g{at} = y => (y, x)\nlet z{at} = g{at}(1)\n"));
+            format!("let f = x => {{{lets}(g0, z0)}}")
+        },
+        120,
+    );
     linear(
         "bindings of one let",
         |n| format!("let x = 1{}", lines(n, &|at| format!(" and x{at} = 1"))),
