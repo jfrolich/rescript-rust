@@ -628,7 +628,7 @@ tests/tests ModuleType tests/tests/src/include_alias_of_named_type.res
 tests/tests Module tests/tests/src/include_alias_of_named_type_elsewhere.res
 tests/tests AbstractModule tests/tests/src/include_alias_of_named_type_test.res
 tests/tests Include tests/tests/src/include_inline_record_test.res
-tests/tests Module tests/tests/src/include_row_name_core.res
+tests/tests NamedVariant tests/tests/src/include_row_name_core.res
 tests/tests Module tests/tests/src/include_row_name_core.resi
 tests/tests Include tests/tests/src/include_row_name_test.res
 tests/tests Include tests/tests/src/include_side_effect.res
