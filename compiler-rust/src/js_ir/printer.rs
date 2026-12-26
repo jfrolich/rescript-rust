@@ -442,7 +442,9 @@ impl<'r> JsPrinter<'r> {
     ///
     /// Two table lookups when `name` itself is free, and per suffix tried one
     /// lookup, one more in the raw names, and the spelling of the candidate. A
-    /// suffix is tried once in a scope and those inside it.
+    /// suffix is tried once in a scope and those inside it. A scope that skips
+    /// a suffix itself first copies the list of `name`'s skipped suffixes it
+    /// inherited (`Rc::make_mut`), four bytes a suffix.
     fn add_name(&mut self, name: Name) -> Name {
         let Self { name_scopes, reserved_js_names, .. } = self;
         let names = &mut name_scopes
