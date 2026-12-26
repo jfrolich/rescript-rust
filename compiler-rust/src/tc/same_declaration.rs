@@ -534,7 +534,7 @@ fn foreign_case(segment: &Segment, case: RuntimeConstructorRow) -> Case {
 
 /// Whether a constructor of another unit is represented by its name, as one without an
 /// attribute. O(1) and the name.
-fn is_plain(segment: &Segment, case: &RuntimeConstructorRow) -> bool {
+pub(super) fn is_plain(segment: &Segment, case: &RuntimeConstructorRow) -> bool {
     match *case {
         RuntimeConstructorRow::Constant { name, literal }
         | RuntimeConstructorRow::Tagged { name, literal, .. } => {

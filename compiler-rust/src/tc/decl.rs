@@ -2095,7 +2095,7 @@ impl Decls {
 
     /// The inline record of a constructor of another unit there: the unit and the first
     /// row of its `labels`. `None` for one of this unit. A binary search.
-    fn published_labels(&self, annot: &Annot<'_>, member: u32) -> Option<[u32; 2]> {
+    pub(super) fn published_labels(&self, annot: &Annot<'_>, member: u32) -> Option<[u32; 2]> {
         let (unit, row) = self.published_constructor(annot, member)?;
         let pools = &annot.scopes.units[unit as usize].segment.signature;
         let arguments = pools.constructors[row as usize].arguments;
@@ -2121,7 +2121,7 @@ impl Decls {
 
     /// Where the constructor `member`, which a spread gives, is written, and its tag at
     /// run time when it has one of its own (`cd_runtime_tag`). Two binary searches.
-    fn given(&self, annot: &Annot<'_>, member: u32) -> (LabelOrigin, Option<LiteralTag>) {
+    pub(super) fn given(&self, annot: &Annot<'_>, member: u32) -> (LabelOrigin, Option<LiteralTag>) {
         if let Some((unit, row)) = self.published_constructor(annot, member) {
             let segment = &*annot.scopes.units[unit as usize].segment;
             let tag = segment.signature.constructors[row as usize].runtime_tag;

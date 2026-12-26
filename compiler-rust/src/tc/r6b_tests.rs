@@ -5,7 +5,6 @@
 //! checker's, whose text has the order of the tags and fields, what is settable
 //! and closed, the row's name and which nodes are shared.
 
-use super::Declined;
 use super::decl_oracle::*;
 use super::member_oracle::shrink;
 use super::member_tests::{Answer, Both, place};
@@ -1381,31 +1380,10 @@ fn expressions_are_linear() {
     );
 }
 
-/// Pairs OCaml answers from the declarations of the types, and a target with
-/// a type variable: no answer yet, and never a clash.
+/// The target is found before the source.
 #[test]
-fn a_coercion_that_is_not_built_declines() {
+fn the_target_of_a_coercion_is_first() {
     let mut worker = NewSide::new();
-    for text in [
-        // Int to float.
-        "let f = (1 :> float)",
-        // Records.
-        "type a = {x: int, y: int}\ntype b = {x: int}\ntype t = {a: a}\nlet f = r => (r.a :> b)",
-        // Variants.
-        "type a = A\ntype b = A | B\ntype r = {s: a}\nlet f = r => (r.s :> b)",
-        // A tag and a string.
-        "let f = (#a :> string)",
-        // A pattern that is every constructor of another variant.
-        "type t = A | B(int) | D(int, int)\ntype u = A | B(int) | D(int, int) | C\ntype r = {u: u}\nlet f = r => switch r.u { | ...t => 1 | C => 2 }",
-        "type t = A | B(int)\ntype u = A | B(int) | C\ntype r = {u: u, t: t}\nlet f = r => switch r.u { | ...t as y => y | C => r.t }",
-        "type t = A | B(int)\ntype u = A | C\ntype r = {u: u}\nlet f = r => switch r.u { | ...t => 1 | C => 2 }",
-        // Below an invariant argument.
-        "type a = A\ntype b = A | B\ntype t = {s: array<a>}\nlet f = r => (r.s :> array<b>)",
-    ] {
-        let new = new_values(&mut worker, text, Ways::default());
-        assert_eq!(new, Verdict::Declined(Declined::Coercion), "{text}");
-    }
-    // The target is found before the source.
     let text = "let f = (nowhere :> nothing)";
     assert_eq!(new_values(&mut worker, text, Ways::default()), Verdict::Rejected);
     let error = worker.worker.w.error.take().expect("the type is not there");

@@ -8170,7 +8170,7 @@ fn a_coercion_collects_its_constraints_and_forcing_unifies_them_in_order() {
         let right = arrow(&mut c, &[a2, b2], r2);
         let before = nodes_now(&c);
         let mut out = Coercion::default();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(nodes_now(&c), before, "subtype links nothing");
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[a2, a1], [b2, b1], [r1, r2]]);
@@ -8186,14 +8186,14 @@ fn a_coercion_collects_its_constraints_and_forcing_unifies_them_in_order() {
         assert_eq!((c.g.repr(a2), c.g.repr(b2), c.g.repr(r1)), (a1, b1, r2));
         // A variable against a constructor.
         let (x, int) = (var(&mut c), constr(&mut c, INT, &[]));
-        c.subtype(x, int, &mut out).unwrap();
+        c.subtype(x, int, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[x, int]]);
         if mode == Mode::Explain {
             assert_eq!(trace_of(&out, 0), [[x, int]]);
         }
         // A caller that never forces: nothing is held, and the next call
         // empties the collection.
-        c.subtype(int, int, &mut out).unwrap();
+        c.subtype(int, int, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert!(out.constraints.is_empty());
         assert_eq!(c.g.repr(x), x);
     }
@@ -8249,7 +8249,7 @@ fn a_tuple_of_another_length_and_a_forced_clash_are_the_two_errors() {
         let (short, long) = (tuple(&mut c, &ints[..2]), tuple(&mut c, &ints[2..]));
         let (left, right) = (arrow(&mut c, &[x], short), arrow(&mut c, &[y], long));
         let mut out = Coercion::default();
-        assert!(c.subtype(left, right, &mut out).is_err());
+        assert!(c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).is_err());
         assert_subtype_left(&c, &out);
         assert!(out.constraints.is_empty());
         if mode == Mode::Explain {
@@ -8264,7 +8264,7 @@ fn a_tuple_of_another_length_and_a_forced_clash_are_the_two_errors() {
         let (int, string) = (constr(&mut c, INT, &[]), constr(&mut c, STRING, &[]));
         let (inner1, inner2) = (tuple(&mut c, &[int, string]), tuple(&mut c, &[z, w]));
         let (left, right) = (tuple(&mut c, &[x, inner1]), tuple(&mut c, &[y, inner2]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[x, y], [int, z], [string, w]]);
         let other = constr(&mut c, STRING, &[]);
         c.unify(z, other).unwrap();
@@ -8327,7 +8327,7 @@ fn the_arguments_of_a_constructor_follow_its_variance() {
         let run = |c: &mut Checker, out: &mut Coercion, ty: u32| {
             let (x, y) = (var(c), var(c));
             let (left, right) = (constr(c, ty, &[x]), constr(c, ty, &[y]));
-            c.subtype(left, right, out).unwrap();
+            c.subtype(left, right, out, &mut crate::tc::declared::NoDeclarations).unwrap();
             assert_subtype_left(c, out);
             (x, y, left, right)
         };
@@ -8360,14 +8360,14 @@ fn the_arguments_of_a_constructor_follow_its_variance() {
 
         let (i1, i2) = (constr(&mut c, INT, &[]), constr(&mut c, INT, &[]));
         let (left, right) = (constr(&mut c, inv, &[i1]), constr(&mut c, inv, &[i2]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert!(out.constraints.is_empty());
 
         let (x, y) = (var(&mut c), var(&mut c));
         let (ix, iy) = (constr(&mut c, inv, &[x]), constr(&mut c, inv, &[y]));
         let (left, right) = (constr(&mut c, inv, &[ix]), constr(&mut c, inv, &[iy]));
         let nodes = c.g.nodes.len();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(c.g.nodes.len(), nodes + 2);
         let [[l, r]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
@@ -8383,7 +8383,7 @@ fn the_arguments_of_a_constructor_follow_its_variance() {
             } else {
                 (tuple(&mut c, &[ip, p]), tuple(&mut c, &[iq, q]))
             };
-            c.subtype(left, right, &mut out).unwrap();
+            c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
             assert_subtype_left(&c, &out);
             let found = pairs(&mut c, &out);
             let boxed = found.last().unwrap();
@@ -8450,7 +8450,7 @@ fn abbreviations_expand_and_what_is_left_out_is_refused() {
         let mut out = Coercion::default();
         let (myint, int) = (constr(&mut c, MYINT, &[]), constr(&mut c, INT, &[]));
         for (left, right) in [(myint, int), (int, myint)] {
-            c.subtype(left, right, &mut out).unwrap();
+            c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
             assert!(out.constraints.is_empty());
             assert_subtype_left(&c, &out);
         }
@@ -8460,7 +8460,7 @@ fn abbreviations_expand_and_what_is_left_out_is_refused() {
         let (x, y) = (var(&mut c), var(&mut c));
         let i = constr(&mut c, INT, &[]);
         let (left, right) = (constr(&mut c, PA, &[x]), tuple(&mut c, &[y, i]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[x, y]]);
         if mode == Mode::Explain {
             assert_eq!(trace_of(&out, 0).len(), 2);
@@ -8470,26 +8470,26 @@ fn abbreviations_expand_and_what_is_left_out_is_refused() {
         let body = constr_at(&mut c, GENERIC, INT, &[]);
         let private = abbreviated(&mut c, &[], body, true);
         let (p, int) = (constr(&mut c, private, &[]), constr(&mut c, INT, &[]));
-        c.subtype(p, int, &mut out).unwrap();
+        c.subtype(p, int, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert!(out.constraints.is_empty());
-        c.subtype(int, p, &mut out).unwrap();
+        c.subtype(int, p, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[int, p]]);
         assert!(c.force_subtype(&out).is_err());
         assert_subtype_left(&c, &out);
 
         let (nt, t) = (constr(&mut c, NT, &[]), constr(&mut c, T, &[]));
-        c.subtype(nt, t, &mut out).unwrap();
+        c.subtype(nt, t, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[nt, t]]);
         c.force_subtype(&out).unwrap();
 
         let (int, string) = (constr(&mut c, INT, &[]), constr(&mut c, STRING, &[]));
-        c.subtype(int, string, &mut out).unwrap();
+        c.subtype(int, string, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[int, string]]);
         assert!(c.force_subtype(&out).is_err());
         let nil = nil_at(&mut c, 2);
         let row = variant_at(&mut c, 2, &[("A", Tag::Present(None))], nil, true, NONE);
         let r = constr(&mut c, R, &[]);
-        c.subtype(row, r, &mut out).unwrap();
+        c.subtype(row, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[row, r]]);
         assert!(c.force_subtype(&out).is_err());
         assert_subtype_left(&c, &out);
@@ -8551,7 +8551,7 @@ fn objects_are_related_field_by_field() {
         let (nil1, nil2) = (nil_at(&mut c, 2), nil_at(&mut c, 2));
         let (left, lf) = obj(&mut c, &[("a", false, x), ("b", false, int)], nil1);
         let (right, rf) = obj(&mut c, &[("a", false, y)], nil2);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[x, y]]);
         if mode == Mode::Explain {
@@ -8565,7 +8565,7 @@ fn objects_are_related_field_by_field() {
         let (small, _) = obj(&mut c, &[("a", false, i1)], nil1);
         let (large, large_fields) = obj(&mut c, &[("a", false, i2), ("b", false, i3)], nil2);
         let b_of_large = field_of(&c, large_fields[1]);
-        c.subtype(small, large, &mut out).unwrap();
+        c.subtype(small, large, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         let [[l, r]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
         let built = field_of(&c, r);
         assert_eq!(l, nil1);
@@ -8581,7 +8581,7 @@ fn objects_are_related_field_by_field() {
         let r = var(&mut c);
         let i4 = constr(&mut c, INT, &[]);
         let (open, _) = obj(&mut c, &[("a", false, i4)], r);
-        c.subtype(large, open, &mut out).unwrap();
+        c.subtype(large, open, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         let [[l, rest]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
         let built = field_of(&c, l);
         assert_eq!((rest, built.0, built.4), (r, b_of_large.0, nil2));
@@ -8592,7 +8592,7 @@ fn objects_are_related_field_by_field() {
         let (x, y, r1, r2) = (var(&mut c), var(&mut c), var(&mut c), var(&mut c));
         let (left, _) = obj(&mut c, &[("a", false, x)], r1);
         let (right, _) = obj(&mut c, &[("a", false, y)], r2);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[left, right]]);
 
         c.g.begin_def();
@@ -8600,7 +8600,7 @@ fn objects_are_related_field_by_field() {
         let (nil1, nil2) = (nil_at(&mut c, 2), nil_at(&mut c, 2));
         let (left, lf) = obj(&mut c, &[("a", false, x)], nil1);
         let (right, rf) = obj(&mut c, &[("a", true, y)], nil2);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         let [[source, target]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
         let (source, target) = (field_of(&c, source), field_of(&c, target));
@@ -8620,7 +8620,7 @@ fn objects_are_related_field_by_field() {
         let (large, _) = obj(&mut c, &[("a", false, i2), ("b", false, i3)], nil2);
         let (left, right) = (constr(&mut c, inv, &[small]), constr(&mut c, inv, &[large]));
         let nodes = c.g.nodes.len();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!((out.constraints.len(), c.g.nodes.len()), (1, nodes + 2));
     }
@@ -8684,7 +8684,7 @@ fn variants_are_related_tag_by_tag() {
         let (x, y) = (var(&mut c), var(&mut c));
         let left = closed(&mut c, &[("A", Tag::Present(None)), ("B", Tag::Present(Some(x)))]);
         let right = closed(&mut c, &[("A", Tag::Present(None)), ("B", Tag::Present(Some(y))), ("C", Tag::Present(None))]);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[x, y]]);
         if mode == Mode::Explain {
@@ -8693,19 +8693,19 @@ fn variants_are_related_tag_by_tag() {
 
         let left = closed(&mut c, &[("A", Tag::Present(None)), ("C", Tag::Present(None))]);
         let right = closed(&mut c, &[("A", Tag::Present(None))]);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[left, right]]);
         assert!(c.force_subtype(&out).is_err());
 
         let more = var(&mut c);
         let left = variant_at(&mut c, 2, &[("A", Tag::Present(None))], more, false, NONE);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(pairs(&mut c, &out), [[left, right]]);
 
         let (x, y) = (var(&mut c), var(&mut c));
         let left = closed(&mut c, &[("B", Tag::Either(false, Some(x), false))]);
         let right = closed(&mut c, &[("B", Tag::Present(Some(y)))]);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[x, y]]);
 
@@ -8714,7 +8714,7 @@ fn variants_are_related_tag_by_tag() {
         let row1 = closed(&mut c, &[("A", Tag::Present(None)), ("B", Tag::Present(Some(x)))]);
         let row2 = closed(&mut c, &[("A", Tag::Present(Some(int))), ("B", Tag::Present(Some(y)))]);
         let (left, right) = (tuple(&mut c, &[row1, x]), tuple(&mut c, &[row2, y]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[row1, row2]]);
         if mode == Mode::Explain {
@@ -8724,14 +8724,14 @@ fn variants_are_related_tag_by_tag() {
         let (t1, t2) = (constr(&mut c, T, &[]), constr(&mut c, T, &[]));
         let left = variant_at(&mut c, 2, &[("A", Tag::Present(None))], t1, true, NONE);
         let right = variant_at(&mut c, 2, &[("A", Tag::Present(None))], t2, true, NONE);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert!(out.constraints.is_empty());
 
         let (u1, u2) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
         let (x, y) = (var(&mut c), var(&mut c));
         let left = variant_at(&mut c, 2, &[("A", Tag::Present(Some(x)))], u1, true, NONE);
         let right = variant_at(&mut c, 2, &[("A", Tag::Present(Some(y)))], u2, true, NONE);
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[u1, u2], [x, y]]);
     }
@@ -8768,7 +8768,7 @@ fn a_constraint_keeps_the_scopes_it_was_made_under() {
         let (u, v, x, y) = (univar_at(&mut c, 2), univar_at(&mut c, 2), var(&mut c), var(&mut c));
         let (b1, b2) = (tuple(&mut c, &[u, x]), tuple(&mut c, &[v, y]));
         let (left, right) = (poly_of(&mut c, 2, b1, &[u]), poly_of(&mut c, 2, b2, &[v]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[u, v], [x, y]]);
         assert_eq!(out.scopes.len(), 1);
@@ -8789,7 +8789,7 @@ fn a_constraint_keeps_the_scopes_it_was_made_under() {
         let (t1, t2) = (tuple(&mut c, &[u, w1]), tuple(&mut c, &[v, w2]));
         let (i1, i2) = (poly_of(&mut c, 2, t1, &[w1]), poly_of(&mut c, 2, t2, &[w2]));
         let (left, right) = (poly_of(&mut c, 2, i1, &[u]), poly_of(&mut c, 2, i2, &[v]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[u, v], [w1, w2]]);
         assert_eq!((out.scopes.len(), out.scopes[1].parent, out.constraints[0].scopes, out.constraints[1].scopes), (2, 0, 1, 1));
@@ -8801,7 +8801,7 @@ fn a_constraint_keeps_the_scopes_it_was_made_under() {
         let (b1, b2) = (tuple(&mut c, &[u, i1]), tuple(&mut c, &[x, i2]));
         let (left, right) = (poly_of(&mut c, 2, b1, &[u]), poly_of(&mut c, 2, b2, &[]));
         let nodes = c.g.nodes.len() as u32;
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         let [[fresh, target]] = pairs(&mut c, &out)[..] else { panic!("{:?}", out.constraints) };
         assert!(fresh.0 >= nodes && c.g.nodes[fresh.0 as usize].tag() == VAR && target == x);
@@ -8839,7 +8839,7 @@ fn packages_are_completed_and_tried() {
     let mut out = Coercion::default();
     let (x, y) = (var(&mut c), var(&mut c));
     let (left, right) = (package_at(&mut c, 2, 7, 0, &[x]), package_at(&mut c, 2, 7, 1, &[y]));
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
     assert_eq!(pairs(&mut c, &out), [[left, right]]);
     assert!(c.force_subtype(&out).is_err());
 
@@ -8847,7 +8847,7 @@ fn packages_are_completed_and_tried() {
     let (mut c, calls) = with_supplier(Mode::Success, &names, &[], false);
     let [x, y, a, b] = [(); 4].map(|()| var(&mut c));
     let (left, right) = (package_at(&mut c, 2, 7, 0, &[x, a]), package_at(&mut c, 2, 7, 2, &[y, b]));
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!(pairs(&mut c, &out), [[a, b], [x, y]]);
     assert!(calls.borrow().is_empty() && c.packages.is_some());
@@ -8857,7 +8857,7 @@ fn packages_are_completed_and_tried() {
         let (mut c, calls) = with_supplier(Mode::Success, &names, &[(8, "u", Answer::Abstract)], accepted);
         let [x, y, a] = [(); 3].map(|()| var(&mut c));
         let (left, right) = (package_at(&mut c, 2, 7, 0, &[x, a]), package_at(&mut c, 2, 8, 2, &[y]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(*calls.borrow(), [(8, "u", 2), (7, "same_path", 8), (7, "subtype", 8)]);
         assert_eq!((c.g.repr(x), c.g.repr(y)), (x, y), "the trial is restored");
@@ -8869,7 +8869,7 @@ fn packages_are_completed_and_tried() {
     let (mut c, calls) = with_supplier(Mode::Success, &names, &[], true);
     let [x, y, b] = [(); 3].map(|()| var(&mut c));
     let (left, right) = (package_at(&mut c, 2, 7, 0, &[x]), package_at(&mut c, 2, 8, 1, &[y, b]));
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!(*calls.borrow(), [(7, "u", 2)]);
     assert_eq!(pairs(&mut c, &out), [[left, right]]);
@@ -9141,18 +9141,18 @@ fn subtyping_at_ten_thousand() {
             tuple(c, &vars)
         };
         let (l, r) = (wide(&mut c), wide(&mut c));
-        let collected = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let collected = steps::scope(|| c.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
         assert_eq!(out.constraints.len(), n as usize);
         let forced = steps::scope(|| c.force_subtype(&out).unwrap());
         let (l, r) = (chain(&mut c, n), chain(&mut c, n));
-        let deep = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let deep = steps::scope(|| c.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
         let function = |c: &mut Checker| {
             let params: Vec<Ty> = (0..n).map(|_| var(c)).collect();
             let result = var(c);
             arrow(c, &params, result)
         };
         let (l, r) = (function(&mut c), function(&mut c));
-        let arrows = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let arrows = steps::scope(|| c.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
         assert_eq!(out.constraints.len(), n as usize + 1);
         let co = declared(&mut c, &vec![MAY_POS; n as usize]);
         let applied = |c: &mut Checker| {
@@ -9160,7 +9160,7 @@ fn subtyping_at_ten_thousand() {
             constr(c, co, &arguments)
         };
         let (l, r) = (applied(&mut c), applied(&mut c));
-        let arguments = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let arguments = steps::scope(|| c.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
         assert_eq!(out.constraints.len(), n as usize);
         let inv = declared(&mut c, &[MAY_POS | MAY_NEG]);
         let nested = |c: &mut Checker| {
@@ -9171,7 +9171,7 @@ fn subtyping_at_ten_thousand() {
             ty
         };
         let (l, r) = (nested(&mut c), nested(&mut c));
-        let invariant = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let invariant = steps::scope(|| c.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
         assert_eq!(out.constraints.len(), 1);
 
         let names = labels("f", n);
@@ -9184,12 +9184,12 @@ fn subtyping_at_ten_thousand() {
             obj(c, &fields, nil).0
         };
         let (l, r) = (object(&mut c, true), object(&mut c, false));
-        let fields = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let fields = steps::scope(|| c.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
         assert_eq!(out.constraints.len(), n as usize);
         let nil = nil_at(&mut c, 2);
         let (empty, _) = obj(&mut c, &[], nil);
         let nodes = c.g.nodes.len();
-        let built = steps::scope(|| c.subtype(empty, r, &mut out).unwrap());
+        let built = steps::scope(|| c.subtype(empty, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
         assert_eq!((out.constraints.len(), c.g.nodes.len()), (1, nodes + n as usize + 1));
 
         let tags = labels("T", n);
@@ -9202,7 +9202,7 @@ fn subtyping_at_ten_thousand() {
             variant_at(c, 2, &list, nil, true, NONE)
         };
         let (l, r) = (row(&mut c, true), row(&mut c, false));
-        let rows = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+        let rows = steps::scope(|| c.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
         assert_eq!(out.constraints.len(), n as usize);
 
         let mut e = checker(Mode::Explain);
@@ -9211,7 +9211,7 @@ fn subtyping_at_ten_thousand() {
         for _ in 0..n {
             (l, r) = (tuple(&mut e, &[l]), tuple(&mut e, &[r]));
         }
-        let trace = steps::scope(|| assert!(e.subtype(l, r, &mut out).is_err()));
+        let trace = steps::scope(|| assert!(e.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).is_err()));
         assert_eq!(e.subtype_trace.len(), n as usize + 1);
 
         let mut c = checker(Mode::Success);
@@ -9225,7 +9225,7 @@ fn subtyping_at_ten_thousand() {
             ty
         };
         let (l, r) = (scoped(&mut c), scoped(&mut c));
-        c.subtype(l, r, &mut out).unwrap();
+        c.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!((out.constraints.len(), out.scopes.len()), (n as usize, n as usize));
         let scopes = steps::scope(|| c.force_subtype(&out).unwrap());
         [collected, forced, deep, arrows, arguments, invariant, fields, built, rows, trace, scopes]
@@ -9246,7 +9246,7 @@ fn subtyping_at_ten_thousand() {
     };
     let (l, r) = (shared(&mut c), shared(&mut c));
     let mut out = Coercion::default();
-    let count = steps::scope(|| c.subtype(l, r, &mut out).unwrap());
+    let count = steps::scope(|| c.subtype(l, r, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
     assert!(count <= 500 && out.constraints.is_empty(), "{count}");
     let _ = MAY_NEG;
 }
@@ -9559,7 +9559,7 @@ fn a_trial_of_two_packages_empties_the_scopes_of_the_body_it_is_in() {
         ] {
             let mut c = relating(mode, runs);
             let ([left, right], [u, v]) = package_and_univar(&mut c, package, int);
-            c.subtype(left, right, &mut out).unwrap();
+            c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
             assert_subtype_left(&c, &out);
             let held: Vec<u32> = out.constraints.iter().map(|k| k.scopes).collect();
             assert_eq!(held, scopes, "package at {package}, int {int}");
@@ -9577,7 +9577,7 @@ fn a_trial_of_two_packages_empties_the_scopes_of_the_body_it_is_in() {
         let (a1, a2) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
         let (t1, t2) = (tuple(&mut c, &[l1, a1]), tuple(&mut c, &[r1, a2]));
         let (left, right) = (poly_of(&mut c, 2, t1, &[a1]), poly_of(&mut c, 2, t2, &[a2]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         let held: Vec<u32> = out.constraints.iter().map(|k| k.scopes).collect();
         assert_eq!(held, [1, NONE, 0]);
@@ -9609,7 +9609,7 @@ fn the_pairs_of_a_coercion_are_not_those_of_a_relation_run_inside_it() {
     let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
     let (left, right) = (tuple(&mut c, &[p1, x]), tuple(&mut c, &[p2, y]));
     let mut out = Coercion::default();
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!(pairs(&mut c, &out), [[x, y]]);
 }
@@ -9723,7 +9723,7 @@ fn a_coercion_whose_inclusion_check_runs_a_relation() {
     let mut out = Coercion::default();
     let mut c = relating(Mode::Success, Runs::Equal);
     let ([left, right], [u, v]) = package_and_univar(&mut c, 0, false);
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!((pairs(&mut c, &out), out.constraints[0].scopes), (vec![[u, v]], NONE));
     assert!(c.force_subtype(&out).is_err());
@@ -9733,7 +9733,7 @@ fn a_coercion_whose_inclusion_check_runs_a_relation() {
     c.packages = Some(Rc::new(Relating { runs: Runs::EqualPair(x, y) }));
     let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
     let (left, right) = (tuple(&mut c, &[p1, x]), tuple(&mut c, &[p2, y]));
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!(pairs(&mut c, &out), [[x, y]]);
 }
@@ -9897,7 +9897,7 @@ fn nested_inclusion_checks_end_with_the_supplier() {
         asked: asked.clone(),
     }));
     let mut out = Coercion::default();
-    c.subtype(chain[0], chain[1], &mut out).unwrap();
+    c.subtype(chain[0], chain[1], &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
     assert_eq!(*asked.borrow(), [(7, 8), (9, 10)]);
     assert!(out.constraints.is_empty() && c.subtyping.is_empty());
     // The trial was restored: the inner link is gone.
@@ -10068,7 +10068,7 @@ fn an_inclusion_check_that_runs_moregeneral() {
         with_checks(&mut c, plan);
         let ([left, right], [u, v]) = package_and_univar(&mut c, package, false);
         let mut out = Coercion::default();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!((pairs(&mut c, &out), out.constraints[0].scopes), (vec![[u, v]], scopes));
         assert_eq!(c.force_subtype(&out).is_ok(), scopes != NONE);
@@ -10134,7 +10134,7 @@ fn the_leave_of_an_inner_polymorphic_type_puts_the_floor_back() {
     };
     let (left, right) = (side(&mut c, 7, [a1, b1, c1]), side(&mut c, 8, [a2, b2, c2]));
     let mut out = Coercion::default();
-    c.subtype(left, right, &mut out).unwrap();
+    c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
     assert_subtype_left(&c, &out);
     let found: Vec<_> = out.constraints.iter().map(|k| (k.left, k.right, k.scopes)).collect();
     assert_eq!(found[1..], [(b1, b2, NONE), (c1, c2, 2)]);
@@ -10229,7 +10229,7 @@ fn forcing_assigns_the_scopes_again_for_each_constraint() {
         let (s1, s2) = (poly_of(&mut c, 2, b1, &[b1]), poly_of(&mut c, 2, b2, &[b2]));
         let (left, right) = (tuple(&mut c, &[f1, s1]), tuple(&mut c, &[f2, s2]));
         let mut out = Coercion::default();
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_eq!(out.constraints.iter().map(|k| k.scopes).collect::<Vec<_>>(), [0, 0, 1]);
         c.unify(x, p).unwrap();
         assert!(c.force_subtype(&out).is_ok(), "{mode:?}");
@@ -10405,7 +10405,7 @@ fn rows_that_end_in_universal_variables_and_raise_exit() {
         let row1 = variant_at(&mut c, 2, &[("B", Tag::Present(None))], u, false, NONE);
         let row2 = variant_at(&mut c, 2, &[("B", Tag::Present(Some(int)))], v, false, NONE);
         let (left, right) = (tuple(&mut c, &[row1, u]), tuple(&mut c, &[row2, v]));
-        c.subtype(left, right, &mut out).unwrap();
+        c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
         assert_subtype_left(&c, &out);
         assert_eq!(pairs(&mut c, &out), [[row1, row2]], "{mode:?}");
 
@@ -10424,7 +10424,7 @@ fn rows_that_end_in_universal_variables_and_raise_exit() {
                 NONE,
             );
             let (left, right) = (tuple(&mut c, &[row1, x, u]), tuple(&mut c, &[row2, y, v]));
-            c.subtype(left, right, &mut out).unwrap();
+            c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap();
             assert_subtype_left(&c, &out);
             let expected: &[[Ty; 2]] = if typed == "B" { &[[row1, row2]] } else { &[[row1, row2], [x, y]] };
             assert_eq!(pairs(&mut c, &out), expected, "{mode:?}, the argument on #{typed}");
@@ -10875,7 +10875,7 @@ fn a_trial_of_two_packages_unifies_ten_thousand_pairs() {
         let ints: Vec<Ty> = (0..n).map(|_| constr(&mut c, INT, &[])).collect();
         let (left, right) = (package_at(&mut c, 2, 7, 0, &vars), package_at(&mut c, 2, 8, 0, &ints));
         let mut out = Coercion::default();
-        let count = steps::scope(|| c.subtype(left, right, &mut out).unwrap());
+        let count = steps::scope(|| c.subtype(left, right, &mut out, &mut crate::tc::declared::NoDeclarations).unwrap());
         assert_subtype_left(&c, &out);
         assert_eq!(out.constraints.len(), n as usize);
         for &v in &vars {

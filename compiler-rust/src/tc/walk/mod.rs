@@ -12,6 +12,7 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
+use super::declared::Places;
 use super::derived::DerivedRows;
 use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
@@ -544,6 +545,8 @@ pub struct WalkState {
     pub possible: Possible,
     /// Scratch of a coercion.
     pub coercion: Coercion,
+    /// Scratch of `Known`.
+    pub places: Places,
     /// `exhaust`'s tables; `None` while a match is checked and before the first.
     pub exhaust: Option<Box<Exhaust>>,
     /// What rows of `WarningKind::Match` say.
@@ -598,6 +601,7 @@ impl WalkState {
             odd_names,
             // `Checker::subtype` empties it.
             coercion: _,
+            places: _,
             exports,
             deprecated,
             arities,

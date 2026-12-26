@@ -2852,7 +2852,7 @@ impl New {
                 let (left, right) = (self.operands[left as usize], self.operands[right as usize]);
                 let mut line = format!("{}: subtype = ", self.applied);
                 let mut coercion = super::relate::Coercion::default();
-                let collected = self.checker.subtype(left, right, &mut coercion).is_ok();
+                let collected = self.checker.subtype(left, right, &mut coercion, &mut crate::tc::declared::NoDeclarations).is_ok();
                 let collected = collected != (fault == Fault::WrongCollect);
                 if fault == Fault::WrongCollect {
                     coercion.constraints.clear();

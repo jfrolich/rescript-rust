@@ -1,8 +1,9 @@
 //! `(e :> t)` (CHECKER_REWRITE.md, "R6b as designed", decision 150).
 
+use super::super::Stop;
+use super::super::declared::Known;
 use super::super::graph::{NONE, Ty};
 use super::super::scope::Binder;
-use super::super::{Declined, Stop};
 use super::{ErrorKind, Flow, FrameKind, Typed, Walk, Walker};
 use crate::parse_arena::{CoreTypeIdx, ExprIdx};
 use crate::parser::ast::ExpressionDesc;
@@ -94,13 +95,22 @@ impl<'a> Walker<'a> {
         waiting: Option<u32>,
     ) -> Result<(), Stop> {
         let c = &mut *self.annot.c;
-        let result = c.subtype(source, target, &mut self.w.coercion);
+        let mut declared = Known {
+            decls: &mut self.decls,
+            scopes: &mut *self.annot.scopes,
+            st: &mut *self.annot.st,
+            units: &mut *self.annot.units,
+            arena: self.annot.arena,
+            places: &mut self.w.places,
+            stopped: None,
+        };
+        let result = c.subtype(source, target, &mut self.w.coercion, &mut declared);
+        if let Some(stop) = declared.stopped {
+            return Err(stop);
+        }
         // Two tuples of different lengths are refused whatever else is asked.
         if result.is_err() {
             return Err(self.refuse(ErrorKind::NotSubtype, loc, NONE));
-        }
-        if c.undecided {
-            return Err(Stop::Declined(Declined::Coercion));
         }
         if let Some(waiting) = waiting {
             let forced = self.annot.force_aside(waiting);

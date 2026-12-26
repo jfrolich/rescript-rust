@@ -14,12 +14,12 @@
 
 use std::cmp::Ordering;
 
-use super::decl::predefined_index;
-use super::expand::{DATATYPE, ExpandMode};
+use super::declared::{Answer, Context, Declarations};
+use super::expand::ExpandMode;
 use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, Ty, VAR};
 use super::rows::{RES_ABSENT, RES_PRESENT, cell_mutable, cell_repr, each_field_types, either_flags, field_repr};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind, VariantRow};
-use super::unify::{Checker, Clash, Frame, FrameKind};
+use super::unify::{Checker, Clash, Frame, FrameKind, PairSet};
 
 /// One delayed constraint of subtyping (`(trace, t1, t2,
 /// !(current_univar_pairs ()), None) :: cstrs`,
@@ -1660,9 +1660,9 @@ impl Checker {
     }
 
     /// `subtype env ty1 ty2` up to the closure it returns
-    /// (compiler/ml/ctype.ml:4212-4217), without the arms that read a
-    /// declaration's labels or constructors (R6e; CHECKER_REWRITE 8.13,
-    /// the table of arms):
+    /// (compiler/ml/ctype.ml:4212-4217). `declared` answers the arms that
+    /// read a declaration's labels or constructors (CHECKER_REWRITE 8.13,
+    /// the table of arms; 10.25, decision 197):
     ///
     /// ```text
     /// let subtype env ty1 ty2 =
@@ -1711,20 +1711,27 @@ impl Checker {
     /// that is not one node, plus the callees; 16 bytes of frame a
     /// pending pair, 16 a constraint, and in `Mode::Explain` 12 a pair
     /// pushed. No recursion. (R3j)
-    pub fn subtype(&mut self, left: Ty, right: Ty, out: &mut Coercion) -> Result<(), Clash> {
+    pub fn subtype(
+        &mut self,
+        left: Ty,
+        right: Ty,
+        out: &mut Coercion,
+        declared: &mut dyn Declarations,
+    ) -> Result<(), Clash> {
         let entry = self.scopes.len();
         self.empty_scopes();
         out.constraints.clear();
         out.links.clear();
         out.scopes.clear();
+        out.contexts.clear();
+        out.coerced.empty();
         (out.quiet, out.held, out.dirty) = (0, NONE, false);
         self.subtype_trace.clear();
         self.subtyped.empty();
-        self.undecided = false;
         let base = self.subtyping.len();
         let link = self.subtype_link(out, NONE, left, right);
         self.subtyping.push(SubFrame { left, right, link, kind: SubKind::Pair, dirty: false });
-        let result = self.subtype_frames(out, base);
+        let result = self.subtype_frames(out, base, declared);
         self.subtyped.empty();
         let Err(link) = result else {
             return Ok(());
@@ -1737,6 +1744,7 @@ impl Checker {
         out.constraints.clear();
         out.links.clear();
         out.scopes.clear();
+        out.contexts.clear();
         (out.quiet, out.held, out.dirty) = (0, NONE, false);
         if self.g.mode == super::graph::Mode::Success && self.g.speculation_depth == 0 {
             self.unexplained_failure = true;
@@ -1974,17 +1982,33 @@ impl Checker {
     ///   `right`, `left` under a new link.
     /// - A [`SubKind::Close`] frame: `Checker::subtype_close`.
     ///
-    /// `Err` is the link of two tuples of different lengths; the frames
-    /// stay for the caller to cut. One step a frame popped. No
+    /// - A [`SubKind::Arguments`] frame, below the arguments of the
+    ///   constructors of two variants: when one of those made a constraint,
+    ///   the variants are the constraint, under the frame's link.
+    ///
+    /// `Err` is the link of two tuples of different lengths; the frames are
+    /// for the caller to cut. In the arguments of two variants it is no error
+    /// (`with _ ->`, 3903, 3937) but a constraint. One step a frame popped. No
     /// recursion: a type 10,000 deep costs 16 bytes of frame a level.
     /// (R3j)
-    fn subtype_frames(&mut self, out: &mut Coercion, base: usize) -> Result<(), u32> {
+    fn subtype_frames(
+        &mut self,
+        out: &mut Coercion,
+        base: usize,
+        declared: &mut dyn Declarations,
+    ) -> Result<(), u32> {
         while self.subtyping.len() > base {
             #[cfg(test)]
             super::steps::tick();
             let frame = self.subtyping.pop().unwrap();
             match frame.kind {
-                SubKind::Pair => self.subtype_pair(out, frame)?,
+                SubKind::Pair => {
+                    if let Err(link) = self.subtype_pair(out, frame, declared)
+                        && !self.leave_arguments(out, base)
+                    {
+                        return Err(link);
+                    }
+                }
                 SubKind::Constrain => self.constrain(out, frame.link, frame.left, frame.right),
                 SubKind::Leave => {
                     self.scopes.pop();
@@ -2003,9 +2027,103 @@ impl Checker {
                     self.push_subtype(out, frame.link, frame.right, frame.left);
                 }
                 SubKind::Close => self.subtype_close(out, frame),
+                SubKind::Arguments => {
+                    let made = out.dirty;
+                    out.quiet -= 1;
+                    out.dirty = frame.dirty;
+                    if made {
+                        self.constrain(out, frame.link, frame.left, frame.right);
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Two tuples of different lengths were met: when that was in the arguments of two
+    /// variants, what is pending of those is dropped, the scopes entered in them are
+    /// left, and their [`SubKind::Arguments`] frame, the next, has its constraint.
+    /// `false` when it was not. 1 step a frame dropped. (R6e)
+    fn leave_arguments(&mut self, out: &mut Coercion, base: usize) -> bool {
+        while self.subtyping.len() > base {
+            #[cfg(test)]
+            super::steps::tick();
+            let frame = self.subtyping.pop().unwrap();
+            match frame.kind {
+                SubKind::Leave => {
+                    self.scopes.pop();
+                    self.scope_floor = frame.right.0;
+                    out.held = frame.left.0;
+                }
+                SubKind::Back | SubKind::Close => {
+                    out.quiet -= 1;
+                    out.dirty = frame.dirty;
+                }
+                SubKind::Arguments => {
+                    self.subtyping.push(frame);
+                    out.dirty = true;
+                    return true;
+                }
+                SubKind::Pair | SubKind::Constrain | SubKind::Invariant => {}
+            }
+        }
+        false
+    }
+
+    /// Step 9 of `Checker::subtype_pair`: what the declarations of the two types say,
+    /// `false` when nothing. Two types are asked once a coercion: a second pair of them
+    /// would only meet pairs the first has met, or fail as that has: two declarations
+    /// that refuse are never one type. In `Mode::Explain` they are asked again, for the
+    /// traces OCaml has. The cost of `declared`, and one hash insertion. (R6e)
+    fn subtype_declared(
+        &mut self,
+        out: &mut Coercion,
+        [t1, t2]: [Ty; 2],
+        link: u32,
+        declared: &mut dyn Declarations,
+    ) -> bool {
+        let (d1, d2) = (self.g.nodes[t1.0 as usize], self.g.nodes[t2.0 as usize]);
+        let success = self.g.mode == super::graph::Mode::Success;
+        let key = ordered(Ty(d1.a), Ty(d2.a));
+        if success && d1.tag() == CONSTR && out.coerced.keys.contains(&key) {
+            return true;
+        }
+        debug_assert!(self.declared_pairs.is_empty());
+        let mut pairs = std::mem::take(&mut self.declared_pairs);
+        let answer = declared.coerces(self, t1, t2, &mut pairs);
+        if success && d1.tag() == CONSTR && answer != Answer::Unasked {
+            out.coerced.keys.insert(key);
+        }
+        match answer {
+            Answer::Unasked | Answer::Coerces => {}
+            Answer::Refused(context) => {
+                if out.quiet == 0
+                    && let Some(context) = context
+                {
+                    out.contexts.push((out.constraints.len() as u32, context));
+                }
+                self.constrain(out, link, t1, t2);
+            }
+            Answer::Fields | Answer::Arguments => {
+                if answer == Answer::Arguments && !pairs.is_empty() {
+                    self.subtyping.push(SubFrame {
+                        left: t1,
+                        right: t2,
+                        link,
+                        kind: SubKind::Arguments,
+                        dirty: out.dirty,
+                    });
+                    out.quiet += 1;
+                    out.dirty = false;
+                }
+                for &[left, right] in pairs.iter().rev() {
+                    self.push_subtype(out, link, left, right);
+                }
+            }
+        }
+        pairs.clear();
+        self.declared_pairs = pairs;
+        answer != Answer::Unasked
     }
 
     /// A new entry of the trace: `(left, right) :: trace` for the trace
@@ -2113,22 +2231,26 @@ impl Checker {
     ///    abbreviation (`generic_private_abbrev`, 1359-1369) and whose
     ///    `expand_once` in [`ExpandMode::Opt`] gives a node: the pair of
     ///    that node and `t2` under the same link (3705-3706).
-    /// 9. R6e's arms go HERE (3707-4028: a private record or variant on
-    ///    the right, `int` to `float`, a primitive and an unboxed
-    ///    variant, two variants, two records): not built; such a pair
-    ///    goes on, and step 13 sets [`Checker::undecided`] for it.
+    /// 9. A constructor on the right whose declaration, or the left one's,
+    ///    decides (3707-4028: a private record or variant on the right,
+    ///    `int` to `float`, a primitive and an unboxed variant, two variants,
+    ///    two records; 4039-4062: a polymorphic variant on the left):
+    ///    `Checker::subtype_declared`.
     /// 10. Two objects (4030-4034): when both field lists end in a
     ///     variable (`Checker::object_row`), `constrain`; otherwise
     ///     `Checker::subtype_fields`.
-    /// 11. Two variants (4035-4038): `Checker::subtype_row`. R6e's two
-    ///     arms of a variant against another type (4039-4062) go after
-    ///     it.
+    /// 11. Two variants (4035-4038): `Checker::subtype_row`.
     /// 12. Two polymorphic types (4063-4072): `Checker::subtype_poly`.
     ///     Two packages (4073-4100): `Checker::subtype_package`.
     /// 13. Anything else: `constrain` (4101).
     ///
     /// O(1) plus the callee; one hash insertion. (R3j)
-    fn subtype_pair(&mut self, out: &mut Coercion, frame: SubFrame) -> Result<(), u32> {
+    fn subtype_pair(
+        &mut self,
+        out: &mut Coercion,
+        frame: SubFrame,
+        declared: &mut dyn Declarations,
+    ) -> Result<(), u32> {
         let (t1, t2) = (self.g.repr(frame.left), self.g.repr(frame.right));
         if t1 == t2 || !self.subtyped.keys.insert(ordered(t1, t2)) {
             return Ok(());
@@ -2194,6 +2316,9 @@ impl Checker {
             self.subtyping.push(SubFrame { left: expansion, right: t2, link, kind: SubKind::Pair, dirty: false });
             return Ok(());
         }
+        if d2.tag() == CONSTR && self.subtype_declared(out, [t1, t2], link, declared) {
+            return Ok(());
+        }
         if x1 && x2 {
             match (self.extras.descriptors[d1.a as usize], self.extras.descriptors[d2.a as usize]) {
                 (ExtraDescriptor::Object, ExtraDescriptor::Object) => {
@@ -2221,28 +2346,8 @@ impl Checker {
                 _ => {}
             }
         }
-        self.undecided |= self.asks_declarations(d1, d2);
         self.constrain(out, link, t1, t2);
         Ok(())
-    }
-
-    /// Whether OCaml has an arm for this pair that reads the declarations of
-    /// its types and may accept it (compiler/ml/ctype.ml:3721-3726, 3728-4028,
-    /// 4039-4062): `int` and `float`; two constructors without arguments of
-    /// which one is a record or a variant; a polymorphic variant and a
-    /// constructor. One of a private record or variant on the right (3707) only
-    /// says why it is refused. O(1). (R6b, until R6e has the arms)
-    fn asks_declarations(&self, d1: Node, d2: Node) -> bool {
-        const INT: u32 = predefined_index("int");
-        const FLOAT: u32 = predefined_index("float");
-        if d2.tag() != CONSTR || d2.head & EXTENDED != 0 || d2.arity() != 0 {
-            return false;
-        }
-        if d1.tag() != CONSTR || d1.head & EXTENDED != 0 {
-            return self.is_variant(d1);
-        }
-        let datatype = |ty| self.types.info(ty).flags & DATATYPE != 0;
-        d1.arity() == 0 && ((d1.a, d2.a) == (INT, FLOAT) || datatype(d1.a) || datatype(d2.a))
     }
 
     /// `generic_abbrev env p` with `flag` [`super::expand::ABBREV`]
@@ -3586,12 +3691,17 @@ pub struct Coercion {
     pub held: u32,
     /// Whether the innermost quiet region has made a constraint.
     pub dirty: bool,
+    /// Why declarations refused, each with its row of `constraints`. (R6e)
+    pub contexts: Vec<(u32, Context)>,
+    /// The pairs of type indices whose declarations were asked
+    /// (`Checker::subtype_declared`). (R6e)
+    pub coerced: PairSet,
 }
 
 impl Default for Coercion {
     /// O(1): nothing collected; allocates nothing.
     fn default() -> Self {
-        Coercion { constraints: Vec::new(), links: Vec::new(), scopes: Vec::new(), quiet: 0, held: NONE, dirty: false }
+        Coercion { constraints: Vec::new(), links: Vec::new(), scopes: Vec::new(), quiet: 0, held: NONE, dirty: false, contexts: Vec::new(), coerced: PairSet::default() }
     }
 }
 
@@ -3640,6 +3750,8 @@ pub enum SubKind {
     /// The end of a quiet region; `dirty` is the `Coercion::dirty` to
     /// put back. `left` is `NONE` for the region of a row.
     Close,
+    /// The end of the quiet region of the arguments of two variants. (R6e)
+    Arguments,
 }
 
 /// One entry of [`Checker::subtyping`]: 16 bytes.

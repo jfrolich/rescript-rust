@@ -169,6 +169,7 @@ pub mod scope;
 #[allow(dead_code)]
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
+pub(crate) mod declared;
 pub(crate) mod decl_constraints;
 pub(crate) mod decl_properties;
 pub(crate) mod decl_regular;
@@ -291,6 +292,8 @@ mod r5a9_tests;
 mod r6e_tests;
 #[cfg(test)]
 mod r6e_member_tests;
+#[cfg(test)]
+mod r6e_coercion_tests;
 #[cfg(all(test, debug_assertions))]
 mod r6c_tests;
 #[cfg(test)]
