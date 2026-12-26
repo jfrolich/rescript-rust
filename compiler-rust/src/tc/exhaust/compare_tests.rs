@@ -20,7 +20,6 @@ use crate::tc::pattern::{Pat, PatConstant, PatKind, REST, constructor};
 use crate::tc::scope::{Key, Warning, WarningKind};
 use crate::tc::walk::Walker;
 use crate::tc::walk::typetexp::Annot;
-use crate::tc::{Declined, Stop};
 use crate::types::typecore::exhaust_shadow::{self as shadow, Counts, Says};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -381,10 +380,11 @@ fn matches_of_the_walk_have_todays_warnings() {
 }
 
 fn walked() {
-    let mut registry = registry_of_runtime();
-    let mut side = NewSide::new();
+    let library = Library::new(&[("PlainTypes", generate::PLAIN_TYPES)]);
+    let mut side = library.worker();
+    let mut registry = library.registry;
     let mut seen = BTreeMap::new();
-    for seed in 0..150 {
+    for seed in 0..300 {
         let text = latin1_bytes_to_string(generate::plain_unit(seed, 8).into_bytes());
         for (warning, count) in same_by_walk(
             &mut registry,
@@ -525,27 +525,61 @@ fn hints() {
     }
 }
 
-/// An untagged variant of another unit declines, whichever check meets it, and
-/// leaves the worker as it was. (R6e takes this away.)
+/// What a literal case takes from an untagged payload: a value written as another
+/// number, a number of more than 32 bits, and `bool` by another name but no other type of
+/// booleans. In the unit, and in another. The warnings are OCaml's.
 #[test]
-fn an_untagged_variant_declines() {
-    with_stack(|| {
-        let library = Library::new(&[("Lib", "@unboxed type s = S(string) | N(float)")]);
-        let mut side = library.worker();
-        let text = "let f = x => switch x { | Lib.S(_) => 0 | Lib.N(_) => 1 }";
-        assert_eq!(
-            side.check(text).map(drop),
-            Err(Stop::Declined(Declined::VariantRuntime))
-        );
-        side.worker.reset();
-        assert!(of_the_walk(&mut side, "let f = x => switch x { | 1 => 0 | _ => 1 }").is_empty());
-    });
+fn untagged_variants_have_todays_warnings() {
+    with_stack(untagged);
+}
+
+fn untagged() {
+    const TYPES: &str = r#"@unboxed type big = | @as(3000000000) Big | @as(1.50) Half | F(float)
+type yes = bool
+type also = yes
+@unboxed type b = | @as(true) Yes | @as("no") No | Ans(also)
+@typeOf("boolean") type truth
+@unboxed type o = | @as(true) On | Truth(truth)
+@unboxed type d = | @as(1n) One | D(bigint)
+@tag("k") type tagged = | @as(1) T1(int) | @as(2) T2 | T3
+@unboxed type only<'a> = Only('a)
+"#;
+    let names = ["big", "b", "o", "d", "tagged"].map(|name| format!("type {name} = Lib.{name}\n"));
+    let of_lib = names.concat() + "type only<'a> = Lib.only<'a>\n";
+    let library = Library::new(&[("Lib", TYPES)]);
+    let mut side = library.worker();
+    let mut registry = library.registry;
+    for (at, (text, [unused, partials])) in [
+        ("let f = (x: big) => switch x { | Big => 0 | F(-1294967296.) => 1 | F(_) => 2 | Half => 3 }", [1, 0]),
+        ("let f = (x: big) => switch x { | F(1.5) => 1 | F(2.) => 2 | _ => 3 }", [1, 0]),
+        ("let f = (x: b) => switch x { | Yes => 0 | No => 1 | Ans(false) => 2 }", [0, 0]),
+        ("let f = (x: b) => switch x { | No => 1 | Ans(false) => 2 }", [0, 1]),
+        ("let f = (x: b) => switch x { | Yes => 0 | No => 1 | Ans(true) => 2 | Ans(false) => 3 }", [1, 0]),
+        ("let f = (x: o) => switch x { | On => 0 }", [0, 1]),
+        ("let f = (x: d) => switch x { | One => 0 | D(1n) => 1 | D(_) => 2 }", [1, 0]),
+        ("let f = (x: tagged) => switch x { | T1(1) => 0 | T2 => 1 }", [0, 1]),
+        ("let f = (x: only<bool>) => switch x { | Only(true) => 0 }", [0, 1]),
+        ("let f = (x: only<b>) => switch x { | Only(Ans(true)) => 0 | _ => 1 }", [1, 0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (place, text) in [
+            ("Own", format!("{TYPES}{text}")),
+            ("Other", format!("{of_lib}{text}")),
+        ] {
+            let name = format!("{place}{at}");
+            let counts = same_by_walk(&mut registry, &mut side, &name, &text, &options());
+            let count = |warning| counts.get(warning).copied().unwrap_or(0);
+            assert_eq!([count("11") + count("12"), count("8")], [unused, partials], "{text}");
+        }
+    }
 }
 
 /// A counterexample keeps the `...rest` of the record it was made after, through
 /// the typing of it too. The text is OCaml's for
-/// `(x: r) => switch x { | {a: 1, ...s as rest} => 0 }`. The walk declines such a
-/// pattern yet (`Declined::RecordRest`), so its rows are made here.
+/// `(x: r) => switch x { | {a: 1, ...s as rest} => 0 }`. Its rows are made
+/// here, so that nothing else is in the pool.
 #[test]
 fn a_counterexample_keeps_the_rest_of_a_record() {
     with_stack(rest);

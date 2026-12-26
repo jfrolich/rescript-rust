@@ -4,6 +4,7 @@
 
 use super::Stop;
 use super::bridge::units::units_read;
+use super::decl_oracle::Rng;
 use super::include_tests::TYPES;
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::cmi::portable_types::PortablePersStruct;
@@ -209,6 +210,180 @@ fn units_with_an_interface_have_todays_verdict() {
             true,
         ),
     ];
+    // What a declaration says its values are at run time.
+    let represented = [
+        ("@unboxed type t = A(int)", "@unboxed type t = A(int)", true),
+        ("type t = A(int)", "@unboxed type t = A(int)", false),
+        ("@unboxed type t = A(int)", "type t = A(int)", false),
+        ("type t", "@unboxed type t = A(int)", true),
+        (
+            "@unboxed type t = A(int) | B(string)",
+            "@unboxed type t = A(int) | B(string)",
+            true,
+        ),
+        (
+            "@unboxed type t = {a: int}",
+            "@unboxed type t = {a: int}",
+            true,
+        ),
+        ("type t = {a: int}", "@unboxed type t = {a: int}", false),
+        ("@unboxed type t = {a: int}", "type t = {a: int}", false),
+        (
+            "@tag(\"k\") type t = A(int) | B(int)",
+            "@tag(\"k\") type t = A(int) | B(int)",
+            true,
+        ),
+        (
+            "@tag(\"j\") type t = A(int) | B(int)",
+            "@tag(\"k\") type t = A(int) | B(int)",
+            false,
+        ),
+        (
+            "type t = A(int) | B(int)",
+            "@tag(\"k\") type t = A(int) | B(int)",
+            false,
+        ),
+        (
+            "@tag(\"k\") type t = A(int) | B(int)",
+            "type t = A(int) | B(int)",
+            false,
+        ),
+        (
+            "type t = | @as(\"x\") A | B",
+            "type t = | @as(\"x\") A | B",
+            true,
+        ),
+        ("type t = A | B", "type t = | @as(\"x\") A | B", false),
+        ("type t = | @as(\"x\") A | B", "type t = A | B", false),
+        ("type t = A | B", "type t = | @as(\"A\") A | B", true),
+        ("type t = | @as(\"A\") A | B", "type t = A | B", true),
+        ("type t = | @as(1) A | B", "type t = | @as(1) A | B", true),
+        ("type t = | @as(1.) A | B", "type t = | @as(1) A | B", false),
+        ("type t = | @as(2) A | B", "type t = | @as(1) A | B", false),
+        (
+            "type t = | @as(undefined) A | B",
+            "type t = | @as(null) A | B",
+            false,
+        ),
+        (
+            "type t = | @as(\"x\") A(int) | B(int)",
+            "type t = | @as(\"x\") A(int) | B(int)",
+            true,
+        ),
+        (
+            "type t = A(int) | B(int)",
+            "type t = | @as(\"x\") A(int) | B(int)",
+            false,
+        ),
+        (
+            "@unboxed type t = A(int) | B(string)",
+            "@unboxed type t = | @as(\"x\") A(int) | B(string)",
+            true,
+        ),
+        (
+            "@unboxed type t = | @as(null) N | S(string)",
+            "@unboxed type t = | @as(null) N | S(string)",
+            true,
+        ),
+        (
+            "@unboxed type t = | @as(undefined) N | S(string)",
+            "@unboxed type t = | @as(null) N | S(string)",
+            false,
+        ),
+        (
+            "type u\n@unboxed type t = A(u)",
+            "type u = int\n@unboxed type t = A(u)",
+            true,
+        ),
+        (
+            "type u\n@unboxed type t = N | A(u)",
+            "type u = int\n@unboxed type t = N | A(u)",
+            true,
+        ),
+        (
+            "type t = {@as(\"x\") a: int}",
+            "type t = {@as(\"x\") a: int}",
+            true,
+        ),
+        ("type t = {a: int}", "type t = {@as(\"x\") a: int}", false),
+        ("type t = {@as(\"x\") a: int}", "type t = {a: int}", false),
+        ("type t = {a: int}", "type t = {@as(\"a\") a: int}", true),
+        (
+            "type t = {@as(\"0\") a: int}",
+            "type t = {@as(\"0\") a: int}",
+            true,
+        ),
+        (
+            "type t = {@as(\"y\") a: int, b: int}",
+            "type t = {@as(\"x\") a: int, b: int}",
+            false,
+        ),
+        ("@notUndefined type t", "type t = int", true),
+        ("@notUndefined type t", "type t = option<int>", false),
+        ("@notUndefined type t", "type t", true),
+        ("@notUndefined type t", "@notUndefined type t", true),
+        ("type t", "@notUndefined type t", true),
+        ("@notUndefined type t", "type t = {a: int}", true),
+        ("@notUndefined type t", "type t = A | B", true),
+        (
+            "@notUndefined type t",
+            "@unboxed type t = A(option<int>)",
+            false,
+        ),
+        ("@notUndefined type t<'a>", "type t<'a> = 'a", false),
+        ("@notUndefined type t<'a>", "type t<'a> = array<'a>", true),
+        ("@notUndefined type t", "type t = unit", false),
+        ("@notUndefined type t", "type t = {\"a\": int}", true),
+        ("@notUndefined type t", "type t = private int", true),
+        ("@notUndefined type t", "type t = int => int", true),
+        ("@notUndefined type t", "type t = (int, int)", true),
+        ("@notUndefined type t", "type t = unknown", false),
+        (
+            "@instanceOf(\"X\") type t",
+            "@instanceOf(\"X\") type t",
+            true,
+        ),
+        (
+            "@instanceOf(\"Y\") type t",
+            "@instanceOf(\"X\") type t",
+            false,
+        ),
+        ("type t", "@instanceOf(\"X\") type t", true),
+        ("@instanceOf(\"X\") type t", "type t", false),
+        ("@notUndefined type t", "@instanceOf(\"X\") type t", true),
+        ("@instanceOf(\"X\") type t", "@notUndefined type t", false),
+        (
+            "@typeOf(\"string\") type t",
+            "@typeOf(\"string\") type t = string",
+            true,
+        ),
+        ("@typeOf(\"string\") type t", "type t = string", true),
+        ("@typeOf(\"string\") type t", "type t = int", false),
+        ("@typeOf(\"object\") type t", "type t = {a: int}", true),
+        ("@typeOf(\"function\") type t", "type t = int => int", true),
+        ("@typeOf(\"object\") type t", "type t = array<int>", false),
+        ("@typeOf(\"string\") type t", "type t = A | B", false),
+        (
+            "type u\n@typeOf(\"string\") type t",
+            "type u = string\ntype t = u",
+            true,
+        ),
+        (
+            "@typeOf(\"string\") type t",
+            "@unboxed type t = {a: string}",
+            false,
+        ),
+        (
+            "@unboxed type t = private A(int)",
+            "@unboxed type t = A(int)",
+            true,
+        ),
+        ("@immediate type t", "@unboxed type t = A(int)", true),
+        ("@immediate type t", "@unboxed type t = A(string)", false),
+        ("type t<+'a>", "@unboxed type t<'a> = A('a)", true),
+        ("type t = {a: int}", "@unboxed type t = A(int)", false),
+    ]
+    .map(|(want, have, accepted)| (want.to_string(), have.to_string(), accepted));
     let externals = [
         (
             "external f: int => int = \"f\"",
@@ -314,7 +489,12 @@ fn units_with_an_interface_have_todays_verdict() {
     let weak = weak
         .map(|(want, have, accepted)| (format!("{CELL}{want}"), format!("{CELL}{have}"), accepted));
     let mut wrong = Vec::new();
-    for (want, have, accepted) in types.chain(weak).chain(externals).chain(exceptions) {
+    for (want, have, accepted) in types
+        .chain(weak)
+        .chain(represented)
+        .chain(externals)
+        .chain(exceptions)
+    {
         let mut build = Build::new();
         build.add("Own", &want);
         let (compiled, answer) = build.compile("Own", &have, true);
@@ -432,16 +612,14 @@ type rec self = Leaf | Node(self, self)
 type rec g<'a> = N(int): g<int> | M: g<string>
 type con<'a> = K('a) constraint 'a = int
 type inv<'a> = {mutable i: 'a}
-type fn = Fn(v => r)"#;
-
-/// The same as what has a representation of its own, which a unit's own type cannot have
-/// yet.
-const REPEATED_FOREIGN: &str = r#"
+type fn = Fn(v => r)
 @unboxed type ub = U(int)
 @tag("k") type tg = T(int) | S(int)
 type asv = | @as("x") X | Y
-type asr = {@as("x") f: int}
-type inl = I({a: int})"#;
+type asr = {@as("x") f: int}"#;
+
+/// The same with an inline record, which a type of the unit cannot have yet.
+const REPEATED_FOREIGN: &str = "\ntype inl = I({a: int})";
 
 /// Types that repeat another with its members, with OCaml's verdict (`check_coherence`,
 /// compiler/ml/typedecl.ml:901).
@@ -619,16 +797,206 @@ const REPEATED: &[(&str, bool)] = &[
 fn repeated_types_have_todays_verdict() {
     let mut build = Build::new();
     build.add("Far", &[REPEATED_TYPES, REPEATED_FOREIGN].concat());
-    let foreign = ["Far.ub", "Far.tg", "Far.asv", "Far.asr", "Far.inl"];
     for &(text, accepted) in REPEATED {
         assert_eq!(build.accepts("Case", text), accepted, "{text}");
-        if foreign.iter().any(|name| text.contains(name)) {
+        if text.contains("Far.inl") {
             continue;
         }
         let text = text.replace("Far.", "Near.");
         let text = format!("module Near = {{\n{REPEATED_TYPES}\n}}\n{text}");
         assert_eq!(build.accepts("Case", &text), accepted, "{text}");
     }
+}
+
+/// A declaration of `t<'a>`, for [`generated_declarations_have_todays_verdict`].
+#[derive(Clone)]
+struct Declared {
+    attribute: &'static str,
+    sign: &'static str,
+    private: bool,
+    /// The type it abbreviates; without one it is abstract when it has no members.
+    manifest: Option<&'static str>,
+    record: bool,
+    /// The text before the name, the name, what follows it, and its type.
+    members: Vec<[&'static str; 4]>,
+}
+
+impl Declared {
+    const TYPES: [&'static str; 8] = [
+        "int",
+        "u",
+        "'a",
+        "string",
+        "array<'a>",
+        "option<u>",
+        "t<'a>",
+        "'a => u",
+    ];
+    const ATTRIBUTES: [&'static str; 5] = [
+        "",
+        "@unboxed ",
+        "@tag(\"k\") ",
+        "@notUndefined ",
+        "@immediate ",
+    ];
+    const TAGS: [&'static str; 5] = ["", "", "@as(\"x\") ", "@as(1) ", "@as(null) "];
+
+    fn pick<T: Copy>(rng: &mut Rng, list: &[T]) -> T {
+        list[rng.below(list.len() as u64) as usize]
+    }
+
+    fn member(rng: &mut Rng, record: bool, at: usize) -> [&'static str; 4] {
+        let ty = Self::pick(rng, &Self::TYPES);
+        match record {
+            true => [
+                Self::pick(rng, &["", "", "@as(\"x\") ", "mutable "]),
+                ["f", "g", "h"][at],
+                Self::pick(rng, &["", "", "?"]),
+                ty,
+            ],
+            false => [
+                Self::pick(rng, &Self::TAGS),
+                ["A", "B", "C"][at],
+                "",
+                Self::pick(rng, &["", ty]),
+            ],
+        }
+    }
+
+    fn new(rng: &mut Rng) -> Self {
+        let kind = rng.below(6);
+        let record = kind < 2;
+        let count = if kind < 5 {
+            1 + rng.below(3) as usize
+        } else {
+            0
+        };
+        Declared {
+            attribute: match rng.below(2) {
+                0 => "",
+                _ => Self::pick(rng, &Self::ATTRIBUTES),
+            },
+            sign: Self::pick(rng, &["", "", "", "+", "-"]),
+            private: rng.below(5) == 0,
+            manifest: (count == 0).then(|| Self::pick(rng, &Self::TYPES)),
+            record,
+            members: (0..count).map(|at| Self::member(rng, record, at)).collect(),
+        }
+    }
+
+    /// One thing changed, or nothing.
+    fn change(&mut self, rng: &mut Rng) {
+        let at = rng.below(self.members.len().max(1) as u64) as usize;
+        match rng.below(9) {
+            0 => self.attribute = Self::pick(rng, &Self::ATTRIBUTES),
+            1 => self.sign = Self::pick(rng, &["", "+", "-"]),
+            2 => self.private = !self.private,
+            3 => {
+                self.manifest = None;
+                self.members.clear();
+                self.private = false;
+            }
+            4 if !self.members.is_empty() => {
+                let name = self.members[at][1];
+                self.members[at] = Self::member(rng, self.record, at);
+                self.members[at][1] = name;
+            }
+            5 if self.members.len() > 1 => self.members.swap(0, 1),
+            6 if self.members.len() > 1 => {
+                self.members.remove(at);
+            }
+            7 if !self.members.is_empty() => {
+                self.members[at][1] = if self.record { "z" } else { "Z" };
+            }
+            _ => {}
+        }
+    }
+
+    /// The declaration, repeating `other` when there is one.
+    fn text(&self, other: &str) -> String {
+        let members = self
+            .members
+            .iter()
+            .map(|&[before, name, after, ty]| match self.record {
+                // The keyword comes after an attribute.
+                true => format!("{before}{name}{after}: {ty}, "),
+                false if ty.is_empty() => format!("| {before}{name} "),
+                false => format!("| {before}{name}({ty}) "),
+            });
+        let members = members.collect::<String>();
+        let body = match self.manifest {
+            Some(ty) => ty.to_string(),
+            None if self.record && !members.is_empty() => format!("{{{members}}}"),
+            None => members,
+        };
+        let private = if self.private { "private " } else { "" };
+        let body = match body.is_empty() {
+            true => String::new(),
+            false => format!(" = {other}{private}{body}"),
+        };
+        let rec = if body.contains("t<'a>") { "rec " } else { "" };
+        format!("{}type {rec}t<{}'a>{body}\n", self.attribute, self.sign)
+    }
+}
+
+/// An implementation with an interface that is it but for a thing or two, and a type that
+/// repeats another so: both checkers have one verdict. One that is no declaration by itself,
+/// or an interface that is none, is passed over.
+#[test]
+fn generated_declarations_have_todays_verdict() {
+    let mut wrong = Vec::new();
+    // By form: refused and accepted.
+    let mut counts = [[0u32; 2]; 2];
+    for seed in 0..3_000 {
+        let mut rng = Rng(seed);
+        let have = Declared::new(&mut rng);
+        let mut want = have.clone();
+        for _ in 0..rng.below(3) {
+            want.change(&mut rng);
+        }
+        let shown = Declared::pick(&mut rng, &["type u = int\n", "type u\n"]);
+        let have = format!("type u = int\n{}", have.text(""));
+        let mut build = Build::new();
+        if build.compile("Case", &have, false).0.is_err() {
+            continue;
+        }
+        let interface = format!("{shown}{}", want.text(""));
+        let repeats = (!want.members.is_empty()).then(|| {
+            format!(
+                "module Near = {{\n{have}}}\ntype u = Near.u\n{}",
+                want.text("Near.t<'a> = ")
+            )
+        });
+        let mut judge =
+            |form: usize, build: &Build, name: &str, text: &str, has_interface: bool| {
+                let (compiled, answer) = build.compile(name, text, has_interface);
+                let accepted = compiled.is_ok();
+                let expected = if accepted { CHECKED } else { REFUSED };
+                let error = compiled.err().unwrap_or_default();
+                if answer != expected || error.contains("what today's") {
+                    wrong.push(format!("{seed}: {interface} / {text}  {answer:?} {error}"));
+                }
+                counts[form][usize::from(accepted)] += 1;
+            };
+        if build.compile("Own", &interface, false).0.is_ok() {
+            build.add("Own", &interface);
+            judge(0, &build, "Own", &have, true);
+        }
+        if let Some(text) = repeats {
+            judge(1, &build, "Case", &text, false);
+        }
+    }
+    println!("{counts:?}");
+    assert!(
+        wrong.is_empty(),
+        "{}:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(10)].join("\n")
+    );
+    assert!(
+        counts.iter().flatten().all(|&count| count >= 100),
+        "{counts:?}"
+    );
 }
 
 /// The opens and flags a file sets for itself, and those of the build.

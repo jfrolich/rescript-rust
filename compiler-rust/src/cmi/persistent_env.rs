@@ -898,7 +898,7 @@ impl ModuleRegistry {
         &self,
         resolved: &super::item_deps::ResolvedReads,
     ) -> super::item_deps::ResolvedReads {
-        use super::item_deps::{ItemKey, Kind, Segs, UnitRead};
+        use super::item_deps::{ItemKey, Kind, ModuleUse, Segs, UnitRead};
         let source = RegistryUnitSource {
             registry: self,
             lambdas: true,
@@ -916,6 +916,7 @@ impl ModuleRegistry {
                             unit: lambda_unit,
                             segs: Segs::new(),
                             kind: Kind::Module,
+                            module_use: ModuleUse::Taken,
                         });
                     }
                 };
@@ -2732,7 +2733,8 @@ impl PersistentEnv {
                 ctx,
                 &final_env,
                 &crate::types::includemod::simplify_signature(&typed_structure.str_type),
-            );
+            )
+            .ok()?;
         }
 
         let fallback_pers = tctx.persistent_env.take()?;

@@ -201,6 +201,7 @@ impl Scopes {
             WarningKind::FragileLiteral => 52,
             WarningKind::ToplevelExpression => 109,
             WarningKind::PrivateMutation => 111,
+            WarningKind::RestOverlap => 112,
             WarningKind::Match | WarningKind::External => b as u8,
             WarningKind::Unused => self.unused_number(Binder(a)),
         }

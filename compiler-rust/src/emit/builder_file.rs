@@ -172,7 +172,7 @@ impl<'a> Builder<'a> {
     /// and for the variable of raw JavaScript, whose name is chosen here: a
     /// hole, by [`Builder::hole`]. `Err` for raw JavaScript in a file with a source
     /// map, whose columns it would move. O(size of the unit).
-    pub(super) fn print<'n>(
+    pub(crate) fn print<'n>(
         &mut self,
         body: List,
         file: &File<'_>,

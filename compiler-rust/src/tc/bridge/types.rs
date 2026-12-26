@@ -14,6 +14,7 @@ use super::super::scope::{Binder, Key, Scopes};
 use super::super::segment::EXTENDED;
 use super::super::unit::Worker;
 use super::super::walk::WalkState;
+use super::super::walk::typetexp::CoreTypeRow;
 use super::forms::{Extra, asked, descriptor};
 use crate::ident::{Ident, IdentFlags, unit_stamp};
 use crate::name::Name;
@@ -57,6 +58,8 @@ pub(crate) struct Held<'a> {
     pub(crate) decls: &'a Decls,
     pub(crate) w: &'a WalkState,
     pub(crate) includes: &'a Includes,
+    /// By `CoreTypeIdx`.
+    pub(crate) annotations: &'a [CoreTypeRow],
 }
 
 /// O(1): the first stamp no binder of the unit held has.
@@ -90,6 +93,7 @@ impl<'a> Types<'a> {
             decls,
             w,
             includes,
+            annotations: &st.rows,
         };
         let types = Types {
             ctx,

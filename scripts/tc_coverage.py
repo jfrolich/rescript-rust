@@ -38,16 +38,20 @@ never paths, so only its reasons are held.
 """
 import argparse
 from collections import Counter
+import contextlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 RECORD = re.compile(r"^debug: tc-(declined \w+|checked|compiled|general|left|refused|failed) (.+)$", re.MULTILINE)
 KEPT = re.compile(r"^debug: tc-kept (.+?): (.+)$", re.MULTILINE)
+# A package with a namespace whose types only a constraint names.
+COMPARED = "tests/checker_tests/constraint_of_a_package"
 CHECKED = "Checked"
 COMPILED = "Compiled"
 # A plan of a derived item did not hold, and the unit has no other answer.
@@ -57,7 +61,7 @@ GENERAL = "General"
 REASONS = [
     "Arity",
     "Expression",
-    "RecordRest",
+    "RestOverlap",
     "RepeatedField",
     "SharedNode",
     "Jsx",
@@ -75,8 +79,6 @@ REASONS = [
     "GadtMatch",
     "PrivateRow",
     "ExtensibleType",
-    "Unboxed",
-    "VariantRuntime",
     "InlineRecord",
     "RecordSpread",
     "VariantSpread",
@@ -91,8 +93,6 @@ REASONS = [
     "MissingType",
     "ModulePath",
     "ExpansionLimit",
-    "RecordAttribute",
-    "RuntimeAnnotation",
 ]
 
 
@@ -231,8 +231,68 @@ def differing(ours):
                   if not path.exists() or path.read_bytes() != content)
 
 
+def record(project):
+    """What the finished build of a project recorded, by module: the items it read of each
+    unit, its own items with their digests, and the modules that have an interface. A
+    linear read of three tables."""
+    path = project / "lib/rescript/rescript.sqlite"
+    if not path.exists():
+        raise ValueError(f"{project.name}: no record of the build")
+    with contextlib.closing(sqlite3.connect(path)) as base:
+        # A line is a unit, one digest of the items read of it, and their keys. The digest
+        # is left out: it follows from the unit's own items, which are compared.
+        reads = {(module, line.split("\t")[0]): line.split("\t")[2]
+                 for module, data in base.execute("SELECT module, data FROM reads")
+                 for line in data.splitlines() if line}
+        items = {(module, line.split("\t")[0]): line.split("\t")[1]
+                 for module, data in base.execute("SELECT module, data FROM items")
+                 for line in data.splitlines() if line}
+        interfaces = {module for path, module in base.execute("SELECT path, module FROM sources")
+                      if path.endswith(".resi")}
+    return reads, items, interfaces
+
+
+def differing_records(old, new):
+    """What an incremental build would decide differently after a build of the other checker:
+    the reads and items that are not the same, and how many digests differ of interfaces.
+    Those may: today's checker publishes a type variable of an interface as a link, which
+    its digest counts (CHECKER_REWRITE 163)."""
+    (reads, items, interfaces), (new_reads, new_items, _) = old, new
+    wrong = [f"{module} reads {unit}: {reads.get(key)} and {new_reads.get(key)}"
+             for key in sorted(reads.keys() | new_reads.keys())
+             for module, unit in [key] if reads.get(key) != new_reads.get(key)]
+    linked = 0
+    for key in sorted(items.keys() | new_items.keys()):
+        if items.get(key) == new_items.get(key):
+            continue
+        if key in items and key in new_items and key[0] in interfaces:
+            linked += 1
+        else:
+            wrong.append(f"item {key[1]} of {key[0]}")
+    return wrong, linked
+
+
 def lines_of(units):
     return sum(Path(unit).read_bytes().count(b"\n") for unit in units)
+
+
+def compared(executable, project, env, runtime):
+    """Both checkers on every unit of a project that has a finished build of the old one.
+    A unit whose published signature differs fails the build, and one that is not compiled
+    again, or declines, is not compared. Two builds."""
+    for checker in ("old", "both"):
+        build = subprocess.run([executable, "-vv", "build", str(project)],
+                               env=dict(env, RESCRIPT_CHECKER=checker),
+                               capture_output=True, text=True, timeout=60)
+        output = build.stdout + build.stderr
+        if build.returncode:
+            raise ValueError(f"{project.name}, checker {checker}: {output[-2000:]}")
+    units = answers(output, runtime)
+    missing = [path for path in project.rglob("*.res")
+               if units.get(str(path)) not in (CHECKED, COMPILED)]
+    if missing:
+        raise ValueError(f"{project.name}: not compared: {', '.join(p.name for p in missing)}")
+    print(f"{project.name}: {len(units)} units compared by both checkers")
 
 
 def main():
@@ -250,6 +310,7 @@ def main():
     env = dict(os.environ, RESCRIPT_CHECKER="new", RESCRIPT_FULL_BUILD="1",
                RESCRIPT_RUNTIME=str(args.runtime.resolve()), NO_COLOR="1")
     measured = {}
+    records = {}
     javascript = {}
     for label, project in corpora:
         if not label or any(c.isspace() for c in label):
@@ -281,6 +342,7 @@ def main():
         if args.corpus is None:
             units = {Path(unit).resolve().relative_to(ROOT).as_posix(): reason
                      for unit, reason in units.items()}
+            records[label] = record(Path(project).resolve())
         measured[label] = units
     listed = args.file.with_name(args.file.stem + "_units.txt")
 
@@ -302,6 +364,20 @@ def main():
                                       for unit, reason in sorted(units.items())))
         return 0
     failed = changed = False
+    if args.corpus is None:
+        incremental = {name: value for name, value in env.items() if name != "RESCRIPT_FULL_BUILD"}
+        compared(executable, ROOT / COMPARED, incremental, args.runtime.resolve())
+        for label, project in corpora:
+            subprocess.run([executable, "build", str(Path(project).resolve())],
+                           env=dict(env, RESCRIPT_CHECKER="old"), check=True,
+                           capture_output=True, timeout=300)
+            old = record(Path(project).resolve())
+            wrong, linked = differing_records(old, records[label])
+            failed = failed or bool(wrong)
+            for difference in wrong:
+                print(f"another record than the old checker's: {label} {difference}", file=sys.stderr)
+            print(f"{label}: {len(old[0])} units read and {len(old[1])} items recorded, "
+                  f"{len(wrong)} differ; {linked} digests of interfaces differ")
     if args.corpus is None and args.bsc.exists():
         # After every build of ours, which removes what the OCaml one leaves. Ours go
         # first, so that a file the OCaml build does not write is not compared with itself.

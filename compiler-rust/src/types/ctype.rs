@@ -2852,6 +2852,23 @@ fn update_level_with_gadt_instances(
     Ok(())
 }
 
+/// OCaml `update_level !env`: [`update_level_checked`], or the plain update for
+/// a caller that has no environment and so no declaration to look up.
+fn update_level_in(
+    ctx: &TypeContext,
+    env: Option<&Env>,
+    level: i32,
+    ty: TypeExprRef,
+) -> Result<(), TypeError> {
+    match env {
+        Some(env) => update_level_checked(ctx, env, level, ty),
+        None => {
+            update_level(ctx, level, ty);
+            Ok(())
+        }
+    }
+}
+
 /// OCaml `update_level` (ctype.ml:615-622): first lower levels without
 /// expanding parameterized constructors; if a constructor would escape its
 /// scope, backtrack and retry expanding them. The error is OCaml's
@@ -3052,7 +3069,8 @@ fn lower_plain_levels(ctx: &TypeContext, env: &Env, level: i32, ty: TypeExprRef)
 }
 
 /// Whether `update_level_pass(ctx, env, level, false, ty)` would only write
-/// levels: it meets no constructor and no row name bound above `level`.
+/// levels: it meets no constructor, no row name and no package bound above
+/// `level`.
 /// Reads what that pass reads, writes nothing. For the debug cross-check of
 /// [`lower_plain_levels`].
 fn level_update_is_plain(
@@ -3065,6 +3083,11 @@ fn level_update_is_plain(
     let ty = ctx.repr(ty);
     if ctx.get_level(ty) <= level || !visited.insert(ty) {
         return true;
+    }
+    if let TypeDesc::Tpackage { path, .. } = &*ctx.borrow_desc(ty)
+        && level < path.binding_time()
+    {
+        return false;
     }
     let scoped_path = match &*ctx.borrow_desc(ty) {
         TypeDesc::Tconstr { path, .. } => Some(*path),
@@ -3196,6 +3219,24 @@ fn update_level_pass(
                 }
                 ctx.set_level(ty, level);
                 return update_level_children(ctx, env, level, expand, ty);
+            }
+            // ctype.ml:609-614: a module type bound above the level would
+            // escape its scope, unless it is the name of one that is not.
+            TypeDesc::Tpackage { path, lids, args } if level < path.binding_time() => {
+                let outer = normalize_package_path(ctx, env, path);
+                if outer.same(path) {
+                    return Err(ty);
+                }
+                let (lids, args) = (*lids, *args);
+                ctx.set_desc(
+                    ty,
+                    TypeDesc::Tpackage {
+                        path: outer,
+                        lids,
+                        args,
+                    },
+                );
+                return update_level_pass(ctx, env, level, expand, ty);
             }
             _ => {
                 ctx.set_level(ty, level);
@@ -3605,29 +3646,6 @@ fn resolve_module_type_through_env_path(
         }
         PathView::Pdot(parent, name, _) => {
             let mut persistent_env = in_process_module_resolution_env(ctx);
-            let parent_is_opened_component = env.path_starts_with_opened_component(parent);
-            if parent_is_opened_component {
-                let selected_child_path = Path::pdot(*parent, name.to_string());
-                if let Some((_, sig)) = crate::types::typecore::resolve_module_signature_for_path(
-                    &selected_child_path,
-                    env,
-                    &mut persistent_env,
-                    ctx,
-                ) {
-                    // OCaml compiler/ml/env.ml:1094-1100 value lookup uses
-                    // `lookup_module_descr`, which descends through
-                    // env.ml:781-793's `comp_components`; that does not force
-                    // env.ml:1568's child `comp_modules` thunk. For any path
-                    // whose first dotted component came from an open, reuse
-                    // the selected component signature and leave the
-                    // module-declaration force to env.ml:865-882-equivalent
-                    // callers that actually ask for `find_module`.
-                    return Some(super::decl::ModuleType::MtySignature(std::sync::Arc::new(
-                        sig,
-                    )));
-                }
-            }
-            let mut persistent_env = in_process_module_resolution_env(ctx);
             let parent_alias_target = crate::types::typecore::module_alias_target_for_path(
                 parent,
                 env,
@@ -3645,23 +3663,10 @@ fn resolve_module_type_through_env_path(
             {
                 match &md.md_type {
                     super::decl::ModuleType::MtySignature(_) => {
-                        let parent_is_opened_component =
-                            env.path_starts_with_opened_component(parent);
-                        let preferred_child_path = (!parent_is_opened_component)
-                            .then_some(parent_alias_target.as_ref())
-                            .flatten()
-                            .map(|target_parent_path| {
+                        let preferred_child_path =
+                            parent_alias_target.as_ref().map(|target_parent_path| {
                                 Path::pdot(*target_parent_path, name.to_string())
                             });
-                        // OCaml compiler/ml/env.ml:1094-1100 resolves value
-                        // prefixes through `lookup_module_descr`; for dotted
-                        // opened components that path reads env.ml:781-793's
-                        // selected `comp_components` table. Do not
-                        // immediately rebuild the flattened alias target after
-                        // selecting an opened component path; OCaml only
-                        // forces the selected component module declaration at
-                        // env.ml:865-882 when normalization explicitly asks
-                        // for it.
                         crate::types::typecore::resolve_module_signature_for_path(
                             preferred_child_path.as_ref().unwrap_or(&access_path),
                             env,
@@ -7215,9 +7220,17 @@ fn subtype_concrete_typedecls(
                                 tl1.reverse();
                                 tl2.reverse();
                                 let mut probe = cstrs.clone();
-                                let probed = subtype_list(
-                                    ctx, env, subtypes, trace, crate::types::type_expr::PoolSlice::from(&tl1), crate::types::type_expr::PoolSlice::from(&tl2), &mut probe,
-                                );
+                                let probed = ctx.catching_package_type_errors(|| {
+                                    subtype_list(
+                                        ctx,
+                                        env,
+                                        subtypes,
+                                        trace,
+                                        crate::types::type_expr::PoolSlice::from(&tl1),
+                                        crate::types::type_expr::PoolSlice::from(&tl2),
+                                        &mut probe,
+                                    )
+                                });
                                 // ctype.ml:3900-3901: the probe walks with
                                 // OCaml's one global, which stays as the
                                 // probe left it.
@@ -7261,15 +7274,17 @@ fn subtype_concrete_typedecls(
                     ) =>
                     {
                         let mut probe = cstrs.clone();
-                        let probed = subtype_list(
-                            ctx,
-                            env,
-                            subtypes,
-                            trace,
-                            tl1.into(),
-                            tl2.into(),
-                            &mut probe,
-                        );
+                        let probed = ctx.catching_package_type_errors(|| {
+                            subtype_list(
+                                ctx,
+                                env,
+                                subtypes,
+                                trace,
+                                tl1.into(),
+                                tl2.into(),
+                                &mut probe,
+                            )
+                        });
                         // ctype.ml:3934-3935: the probe walks with OCaml's
                         // one global, which stays as the probe left it.
                         cstrs.univar_floor = probe.univar_floor;
@@ -8476,7 +8491,10 @@ pub(crate) fn enforce_constraints(
     decl: &crate::types::TypeDeclaration,
 ) {
     let unified = try_enforce_constraints(ctx, env, ty, decl);
-    debug_assert!(unified.is_ok(), "enforce_constraints failed to unify");
+    debug_assert!(
+        unified.is_ok() || ctx.package_type_error().is_some(),
+        "enforce_constraints failed to unify"
+    );
 }
 
 /// OCaml `Ctype.enforce_constraints` (ctype.ml:1292-1301), raising `Unify`
@@ -9556,6 +9574,8 @@ fn unify_types(
             let result = match result {
                 Some(result) => result,
                 None if state.mode == UnifyMode::Expression => Err(TypeError::Unify(vec![])),
+                // Not `Not_found` but an exception: no mode goes on after it.
+                None if ctx.package_type_error().is_some() => Err(TypeError::Unify(vec![])),
                 None => ctx
                     .type_list(side1.3)
                     .iter()
@@ -9589,16 +9609,6 @@ fn unify_types(
         (_, TypeDesc::Tlink(link2)) => {
             let link2 = *link2;
             unify(ctx, state, t1, link2)
-        }
-
-        // Tpoly with empty vars: unwrap and retry
-        (TypeDesc::Tpoly { body, vars }, _) if vars.is_empty() => {
-            let body = *body;
-            unify(ctx, state, body, t2)
-        }
-        (_, TypeDesc::Tpoly { body, vars }) if vars.is_empty() => {
-            let body = *body;
-            unify(ctx, state, t1, body)
         }
 
         // Types don't match — try fully expanding type aliases as last resort
@@ -9975,7 +9985,7 @@ fn unify_rows<'a>(
         })));
         // OCaml compiler/ml/ctype.ml:2618 `update_level !env`, before the
         // link.
-        update_level_with_gadt_instances(ctx, state.env(), ctx.get_level(rm), ty)?;
+        update_level_in(ctx, state.env(), ctx.get_level(rm), ty)?;
         link_type(ctx, rm, ty);
         Ok(())
     };
@@ -10183,7 +10193,7 @@ fn unify_row_field(
 
             let more_level = ctx.get_level(ctx.repr(more));
             for ty in tl1_prime.iter().chain(tl2_prime.iter()) {
-                update_level(ctx, more_level, *ty);
+                update_level_in(ctx, state.env(), more_level, *ty)?;
             }
 
             let shared_link = ctx.alloc_row_field(None);
@@ -10238,9 +10248,9 @@ fn unify_row_field(
         ) if !fixed1 => {
             ctx.set_row_field(*e1, f2.clone());
             let more_level = ctx.get_level(ctx.repr(more));
-            // OCaml compiler/ml/ctype.ml:2714 `update_level !env`: a refused
-            // instance leaves the field linked, as there.
-            update_level_with_gadt_instances(ctx, state.env(), more_level, *t2)?;
+            // OCaml compiler/ml/ctype.ml:2710 `update_level !env`: a refused
+            // type leaves the field linked, as there.
+            update_level_in(ctx, state.env(), more_level, *t2)?;
             for t1 in types {
                 if let Err(err) = unify(ctx, state, *t1, *t2) {
                     ctx.clear_row_field(*e1);
@@ -10260,8 +10270,8 @@ fn unify_row_field(
         ) if !fixed2 => {
             ctx.set_row_field(*e2, f1.clone());
             let more_level = ctx.get_level(ctx.repr(more));
-            // OCaml compiler/ml/ctype.ml:2721, as above.
-            update_level_with_gadt_instances(ctx, state.env(), more_level, *t1)?;
+            // OCaml compiler/ml/ctype.ml:2717, as above.
+            update_level_in(ctx, state.env(), more_level, *t1)?;
             for t2 in types {
                 if let Err(err) = unify(ctx, state, *t1, *t2) {
                     ctx.clear_row_field(*e2);

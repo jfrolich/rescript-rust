@@ -8,15 +8,16 @@
 //! share its parameters, as `Ctype.equal` needs (PR#7378).
 //!
 //! What a declaration of the unit cannot have yet is not asked of it: the scan
-//! declines a runtime attribute, an inline record and `..` (`unit::unbuilt`). One of
-//! another unit can have each of them, and no comparison has two of those.
+//! declines an inline record and `..` (`unit::unbuilt`). One of another unit can have
+//! them, and no comparison has two of those.
 
 use std::collections::HashMap;
 
+use super::Stop;
 use super::decl::{
     ABSTRACT, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
     MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, OPEN, PRIVATE, RECORD, RECORD_ARRAY,
-    VARIANT, own_type,
+    STATED, VARIANT, own_type,
 };
 use super::decl_properties::{INJECTIVE, INV, NEG, POS};
 use super::expand::{ExpandMode, MAY_NEG, MAY_POS};
@@ -29,10 +30,11 @@ use super::scope::{Binder, DEPRECATED, POSITIVE, PRIVATIZE, Scopes, WarningKind}
 use super::segment::{
     ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENDED,
     ExtraDescriptor, LiteralRow, RecordRepresentationRow, RowFieldKind, RuntimeConstructorRow,
-    Segment, ShapeRow,
+    Segment,
 };
 use super::unify::Checker;
-use super::{Declined, Stop};
+use super::walk::typetexp::Annot;
+use crate::types::variant_runtime::{Block, BlockType, ConstructorCase, LiteralTag, ValueShape};
 
 /// One way in which two declarations differ (`type_mismatch`), in the order OCaml
 /// reports them. `have` and `want` are positions of members.
@@ -42,7 +44,11 @@ pub enum Difference {
     Privacy,
     Constraint,
     Manifest,
-    /// The wanted one is `@unboxed`.
+    /// `Not_undefined`: the wanted one is `@notUndefined`, and this one can be.
+    NotUndefined,
+    /// `Runtime_annotation`: the wanted one states values of another kind.
+    RuntimeAnnotation,
+    /// One is `@unboxed`.
     Unboxed,
     TagName,
     Kind,
@@ -93,8 +99,10 @@ enum Aligned {
 
 /// [`MemberRow::flags`] of a constructor of a [`Shape`]: its argument is an inline record.
 const INLINE: u32 = 1 << 7;
-/// The same of a member: an attribute gives its name or its tag at run time.
-const RENAMED: u32 = 1 << 1;
+
+/// What a constructor is at run time: its literal or tag, and of one that is its argument
+/// what values that has.
+type Case = (LiteralTag, Option<BlockType>);
 
 /// A declaration while it is compared, of the unit or of another.
 struct Shape {
@@ -105,10 +113,14 @@ struct Shape {
     flags: u8,
     arity: usize,
     unboxed: bool,
-    /// It has a `@tag`.
-    tagged: bool,
-    /// It says what its values are at run time.
-    annotated: bool,
+    /// Its `@tag`.
+    tag_name: Option<String>,
+    /// What it states about its values at run time.
+    shape: ValueShape,
+    /// Of each constructor, or empty: each is represented by its name.
+    cases: Vec<Case>,
+    /// Of each label, its name at run time.
+    names: Vec<Name>,
     manifest: Ty,
     /// The parameters, then the types [`Shape::members`] name.
     types: Vec<Ty>,
@@ -140,8 +152,10 @@ impl Default for Shape {
             flags: 0,
             arity: 0,
             unboxed: false,
-            tagged: false,
-            annotated: false,
+            tag_name: None,
+            shape: ValueShape::Unstated,
+            cases: Vec::new(),
+            names: Vec::new(),
             manifest: Ty(NONE),
             types: Vec::new(),
             members: Vec::new(),
@@ -159,8 +173,10 @@ impl Shape {
             flags,
             arity,
             unboxed,
-            tagged,
-            annotated,
+            tag_name,
+            shape,
+            cases,
+            names,
             manifest,
             types,
             members,
@@ -171,8 +187,10 @@ impl Shape {
         *flags = 0;
         *arity = 0;
         *unboxed = false;
-        *tagged = false;
-        *annotated = false;
+        *tag_name = None;
+        *shape = ValueShape::Unstated;
+        cases.clear();
+        names.clear();
         *manifest = Ty(NONE);
         types.clear();
         members.clear();
@@ -192,6 +210,14 @@ impl Shape {
         &self.types[self.members[member as usize].types()]
     }
 
+    /// What a constructor is at run time. O(1) and its text.
+    fn case(&self, scopes: &Scopes, member: u32) -> Case {
+        self.cases.get(member as usize).cloned().unwrap_or_else(|| {
+            let name = scopes.names.text(self.members[member as usize].name);
+            (LiteralTag::String(name.to_owned()), None)
+        })
+    }
+
     /// The declaration of a type index of the unit or of a predefined variant. 1 step a
     /// member, and one load a type.
     fn read(&mut self, tables: &Tables<'_>, type_index: u32) {
@@ -199,7 +225,18 @@ impl Shape {
         let row = tables.decls.rows[type_index as usize];
         self.own = type_index;
         self.kind = row.kind;
-        self.flags = row.flags & (PRIVATE | IMMEDIATE | RECORD_ARRAY);
+        self.flags = row.flags & (PRIVATE | IMMEDIATE);
+        if row.kind == RECORD && row.flags & STATED == 0 {
+            self.flags |= row.flags & RECORD_ARRAY;
+        }
+        if let Some(represented) = tables.decls.representation(type_index) {
+            self.unboxed = represented.unboxed;
+            if let Some(layout) = &represented.layout {
+                self.unboxed |= layout.unboxed;
+                self.tag_name.clone_from(&layout.matching_facts.tag_name);
+                self.cases.extend(layout.constructors.iter().map(case_of));
+            }
+        }
         self.arity = usize::from(row.arity);
         self.manifest = row.manifest;
         let members = row.members as usize..(row.members + row.member_len) as usize;
@@ -213,9 +250,12 @@ impl Shape {
             self.types
                 .extend_from_slice(arguments(tables.c, member.result));
         }
-        for member in members {
+        for (at, member) in (row.members..).zip(members) {
             #[cfg(test)]
             super::steps::tick();
+            if row.kind == RECORD {
+                self.names.push(tables.decls.runtime_name(at));
+            }
             let types = self.types.len() as u32;
             self.types
                 .extend_from_slice(&tables.decls.types[member.types()]);
@@ -245,14 +285,12 @@ impl Shape {
         let details = pools.type_details[declaration as usize];
         self.arity = usize::from(decl.arity);
         self.unboxed = decl.flags & DECL_UNBOXED != 0;
-        self.annotated = pools.shapes[details.shape as usize] != ShapeRow::Unstated;
+        self.shape = segment.value_shape(details.shape);
         for (bit, flag) in [(DECL_PRIVATE, PRIVATE), (DECL_IMMEDIATE, IMMEDIATE)] {
             if decl.flags & bit != 0 {
                 self.flags |= flag;
             }
         }
-        // The first row of `runtime_constructors` of a variant.
-        let mut tags = NONE;
         self.kind = match decl.kind {
             DeclarationKind::Abstract => ABSTRACT,
             DeclarationKind::Open => OPEN,
@@ -266,8 +304,14 @@ impl Shape {
             DeclarationKind::Variant => {
                 let layout = pools.layouts[details.representation as usize];
                 self.unboxed |= layout.unboxed;
-                self.tagged = layout.tag_name != NONE;
-                tags = layout.constructors.start;
+                if layout.tag_name != NONE {
+                    self.tag_name = Some(segment.text(layout.tag_name).to_owned());
+                }
+                let cases = segment.cases(declaration);
+                if !cases.iter().all(|case| is_plain(segment, case)) {
+                    let cases = cases.iter().map(|&case| foreign_case(segment, case));
+                    self.cases.extend(cases);
+                }
                 VARIANT
             }
         };
@@ -283,15 +327,17 @@ impl Shape {
             let member = segment.members[(decl.members + at) as usize];
             let text = segment.text(member.name);
             let types = roots.len() as u32 - manifest;
-            let flags = if tags == NONE {
+            let flags = if self.kind == RECORD {
                 let label = pools.labels[member.args as usize];
                 roots.push(label.ty);
-                let renamed =
-                    label.runtime_name != NONE && segment.text(label.runtime_name) != text;
+                let name = match label.runtime_name {
+                    NONE => text,
+                    name => segment.text(name),
+                };
+                self.names.push(tables.scopes.names.intern(name));
                 1 << MEMBER_ARGS_SHIFT
                     | if label.mutable { MEMBER_MUTABLE } else { 0 }
                     | if label.optional { MEMBER_OPTIONAL } else { 0 }
-                    | if renamed { RENAMED } else { 0 }
             } else {
                 let constructor = pools.constructors[member.args as usize];
                 let mut flags = match pools.constructor_arguments[constructor.arguments as usize] {
@@ -307,9 +353,6 @@ impl Shape {
                 }
                 if is_deprecated(segment, constructor.attributes) {
                     flags |= MEMBER_WARNS;
-                }
-                if !plain_tag(segment, tags + at, text) {
-                    flags |= RENAMED;
                 }
                 flags
             };
@@ -352,25 +395,53 @@ impl Shape {
     }
 }
 
-/// The arguments of a constructor node. O(1).
+/// The arguments of `ty`, a representative that is a constructor node. O(1).
 fn arguments(c: &Checker, ty: Ty) -> &[Ty] {
-    let node = c.g.nodes[c.g.repr(ty).0 as usize];
+    let node = c.g.nodes[ty.0 as usize];
+    debug_assert_eq!(node.tag(), CONSTR);
     let first = node.b as usize + 1;
     &c.g.lists[first..first + node.arity() as usize]
 }
 
-/// Whether the literal of a row of `runtime_constructors` is `name`, that of its
-/// constructor, which is that of one without `@as`. O(1) and the name.
-fn plain_tag(segment: &Segment, row: u32, name: &str) -> bool {
-    let pools = &segment.signature;
-    let literal = match pools.runtime_constructors[row as usize] {
+/// [`Case`] of a constructor of the unit. O(1) and its text.
+fn case_of(case: &ConstructorCase) -> Case {
+    match case {
+        ConstructorCase::Constant(tag) => (tag.literal.clone(), None),
+        ConstructorCase::Block(Block::Tagged(block)) => (block.tag.literal.clone(), None),
+        ConstructorCase::Block(Block::Untagged { tag, block_type }) => {
+            (tag.literal.clone(), Some(block_type.clone()))
+        }
+    }
+}
+
+/// [`Case`] of a constructor of another unit. O(1), its text, and the ancestors of a class.
+fn foreign_case(segment: &Segment, case: RuntimeConstructorRow) -> Case {
+    match case {
         RuntimeConstructorRow::Constant { literal, .. }
-        | RuntimeConstructorRow::Tagged { literal, .. } => literal,
-        RuntimeConstructorRow::Untagged { .. } => return true,
-    };
-    match pools.literals[literal as usize] {
-        LiteralRow::String(text) => segment.text(text) == name,
-        _ => false,
+        | RuntimeConstructorRow::Tagged { literal, .. } => (segment.literal(literal), None),
+        RuntimeConstructorRow::Untagged {
+            literal,
+            block_type,
+            ..
+        } => (
+            segment.literal(literal),
+            Some(segment.block_type(block_type)),
+        ),
+    }
+}
+
+/// Whether a constructor of another unit is represented by its name, as one without an
+/// attribute. O(1) and the name.
+fn is_plain(segment: &Segment, case: &RuntimeConstructorRow) -> bool {
+    match *case {
+        RuntimeConstructorRow::Constant { name, literal }
+        | RuntimeConstructorRow::Tagged { name, literal, .. } => {
+            match segment.signature.literals[literal as usize] {
+                LiteralRow::String(text) => segment.text(text) == segment.text(name),
+                _ => false,
+            }
+        }
+        RuntimeConstructorRow::Untagged { .. } => false,
     }
 }
 
@@ -534,7 +605,7 @@ impl Declarations {
             let segment = tables.scopes.units[row.unit as usize].segment.clone();
             let origin = Origin {
                 unit: row.unit,
-                spelling: row.spelling,
+                instance: row.instance,
             };
             self.have
                 .translate(tables, &mut self.roots, origin, &segment, row.declaration)?;
@@ -618,13 +689,26 @@ impl Declarations {
         }
         let (have, want) = (&self.have, &self.want);
         // `compare_runtime_annotations`: what the unit's type is at run time.
-        if want.annotated {
-            return Err(Stop::Declined(Declined::RuntimeAnnotation));
+        if want.shape != ValueShape::Unstated {
+            let own = own_type(&mut tables.c.g, have.own, have.params());
+            let mut annot = Annot {
+                c: &mut *tables.c,
+                scopes: &mut *tables.scopes,
+                arena: tables.arena,
+                st: &mut *tables.st,
+                units: &mut *tables.units,
+            };
+            if !tables.decls.has_shape(&mut annot, own, &want.shape)? {
+                return Ok(Some(match want.shape {
+                    ValueShape::NeverUndefined => Difference::NotUndefined,
+                    _ => Difference::RuntimeAnnotation,
+                }));
+            }
         }
         if have.unboxed != want.unboxed && !wanted_abstract {
             return Ok(Some(Difference::Unboxed));
         }
-        if have.tagged != want.tagged && !wanted_abstract {
+        if have.tag_name != want.tag_name && !wanted_abstract {
             return Ok(Some(Difference::TagName));
         }
         match (own_kind, wanted_kind) {
@@ -887,7 +971,7 @@ impl Declarations {
                 self.both(have, want);
                 if !self.equal(tables) {
                     Some(Difference::MemberType { have })
-                } else if (member.flags ^ wanted.flags) & RENAMED != 0 {
+                } else if !self.same_case(tables.scopes, have, want) {
                     Some(Difference::ConstructorTag { have })
                 } else {
                     None
@@ -897,6 +981,22 @@ impl Declarations {
         }
         if reordered {
             self.differences.push(Difference::Order);
+        }
+    }
+
+    /// Whether two constructors of one name are the same at run time
+    /// (`compare_constructors`, 443-470). O(1) and their texts.
+    fn same_case(&self, scopes: &Scopes, have: u32, want: u32) -> bool {
+        if self.have.cases.is_empty() && self.want.cases.is_empty() {
+            return true;
+        }
+        let ((left, left_block), (right, right_block)) =
+            (self.have.case(scopes, have), self.want.case(scopes, want));
+        match (left_block, right_block) {
+            (None, None) => left == right,
+            // One that nothing is known of is the only one with an argument.
+            (Some(left), Some(right)) => left == right || right == BlockType::Unknown,
+            (None, Some(_)) | (Some(_), None) => true,
         }
     }
 
@@ -953,7 +1053,7 @@ impl Declarations {
             if optional {
                 self.differences.push(Difference::Optional { have });
             }
-            if differs & RENAMED != 0 {
+            if self.have.names[have as usize] != self.want.names[want as usize] {
                 self.differences.push(Difference::RuntimeName { have });
             }
             if together {

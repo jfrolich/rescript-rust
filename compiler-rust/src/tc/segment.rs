@@ -1,6 +1,10 @@
 //! Immutable publication pools. Names and paths are indices, never owned per item.
-use super::graph::{Node, Param, Ty};
+use super::graph::{NONE, Node, Param, Ty};
 use super::template::Template;
+use crate::types::variant_runtime::{
+    BlockType, ClassBlocks, ClassName, Instance, LiteralTag, ShapeAllocation, ShapeBlocks,
+    ValueShape,
+};
 
 /// A namespace tag occupies one byte in an export row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +114,76 @@ impl Segment {
         let range = self.signature.strings[index as usize];
         let bytes = range.start as usize..(range.start + range.len) as usize;
         std::str::from_utf8(&self.signature.bytes[bytes]).expect("a segment string is UTF-8")
+    }
+
+    // ----- What a declaration states about its values -----
+
+    /// A class name from its module (`NONE` for a global) and path.
+    fn class_name(&self, module: u32, path: u32) -> ClassName {
+        ClassName {
+            module_: (module != NONE).then(|| self.text(module).to_owned()),
+            path: self.text(path).to_owned(),
+        }
+    }
+
+    /// O(ancestors): a kind. A class or array kind gets fresh block allocations:
+    /// `from_old` keeps no allocation identity.
+    pub(crate) fn block_type(&self, row: u32) -> BlockType {
+        match self.signature.block_types[row as usize] {
+            BlockTypeRow::Number => BlockType::Number,
+            BlockTypeRow::String => BlockType::String,
+            BlockTypeRow::Bigint => BlockType::Bigint,
+            BlockTypeRow::Boolean => BlockType::Boolean,
+            BlockTypeRow::Array => BlockType::Instance(Instance::Array(ShapeAllocation::fresh())),
+            BlockTypeRow::Class {
+                module,
+                name,
+                ancestors,
+            } => BlockType::Instance(Instance::Class {
+                name: self.class_name(module, name),
+                ancestors: self.signature.indices
+                    [ancestors.start as usize..(ancestors.start + ancestors.len) as usize]
+                    .chunks_exact(2)
+                    .map(|pair| self.class_name(pair[0], pair[1]))
+                    .collect(),
+                blocks: ClassBlocks::fresh(ancestors.len as usize / 2),
+            }),
+            BlockTypeRow::Symbol => BlockType::Symbol,
+            BlockTypeRow::Function => BlockType::Function,
+            BlockTypeRow::Object => BlockType::Object,
+            BlockTypeRow::Unknown => BlockType::Unknown,
+        }
+    }
+
+    /// O(1), and the text: what a constructor is at run time, or its tag.
+    pub(crate) fn literal(&self, row: u32) -> LiteralTag {
+        match self.signature.literals[row as usize] {
+            LiteralRow::String(text) => LiteralTag::String(self.text(text).to_owned()),
+            LiteralRow::Int(value) => LiteralTag::Int(value),
+            LiteralRow::Float(text) => LiteralTag::Float(self.text(text).to_owned()),
+            LiteralRow::BigInt(text) => LiteralTag::BigInt(self.text(text).to_owned()),
+            LiteralRow::Bool(value) => LiteralTag::Bool(value),
+            LiteralRow::Null => LiteralTag::Null,
+            LiteralRow::Undefined => LiteralTag::Undefined,
+        }
+    }
+
+    /// O(1): the constructors of a variant as they are at run time.
+    pub(crate) fn cases(&self, declaration: u32) -> &[RuntimeConstructorRow] {
+        let layout = self.signature.type_details[declaration as usize].representation;
+        let cases = self.signature.layouts[layout as usize].constructors;
+        &self.signature.runtime_constructors[cases.start as usize..][..cases.len as usize]
+    }
+
+    /// O(ancestors): what a declaration states about its values.
+    pub(crate) fn value_shape(&self, row: u32) -> ValueShape {
+        match self.signature.shapes[row as usize] {
+            ShapeRow::Unstated => ValueShape::Unstated,
+            ShapeRow::NeverUndefined => ValueShape::NeverUndefined,
+            ShapeRow::Recognized(block_type) => {
+                ValueShape::recognized_as(self.block_type(block_type), ShapeBlocks::fresh())
+            }
+        }
     }
 
     /// O(1): source identity, without changing the instantiation representation.
@@ -295,11 +369,20 @@ pub enum PathRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LongidentRow {
     Ident(u32),
-    Dot { parent: u32, name: u32 },
-    Apply { functor: u32, argument: u32 },
+    Dot {
+        parent: u32,
+        name: u32,
+    },
+    Apply {
+        functor: u32,
+        argument: u32,
+    },
     /// Unresolved component's raw diagnostic index (not a graph reference).
     Unresolved(u32),
-    UnresolvedDot { parent: u32, raw: u32 },
+    UnresolvedDot {
+        parent: u32,
+        raw: u32,
+    },
 }
 
 /// Unlike the sorted lookup index, signature rows retain declaration order.
@@ -410,7 +493,11 @@ pub enum BlockTypeRow {
     Unknown,
     /// A class: its module (`NONE` for a global) and path, and its
     /// ancestors, a range of `indices` holding a module and a path each.
-    Class { module: u32, name: u32, ancestors: Range },
+    Class {
+        module: u32,
+        name: u32,
+        ancestors: Range,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeRow {

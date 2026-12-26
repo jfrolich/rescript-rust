@@ -55,7 +55,7 @@ fn included<T>(
     let mut tables = Tables {
         c: &mut worker.c,
         scopes: &mut worker.scopes,
-        decls: &worker.decls,
+        decls: &mut worker.decls,
         st: &mut worker.st,
         schemes: &worker.w.schemes,
         units: &mut side.units,

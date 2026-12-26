@@ -88,9 +88,8 @@ use crate::types::type_expr::{
     RowFieldRef, TypeArg, TypeArgLabel, TypeArgList, TypeDesc, TypeExprRef, TypeRefList,
 };
 use crate::types::variant_runtime::{
-    Block, BlockType, ClassBlocks, ClassName, Configuration, ConstructorCase, ConstructorReference,
-    Instance,
-    Layout, LayoutRef, LiteralTag, ShapeAllocation, ShapeBlocks, Tag, TaggedBlock, ValueShape,
+    Block, Configuration, ConstructorCase, ConstructorReference, Layout, LayoutRef, LiteralTag, Tag,
+    TaggedBlock,
 };
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
@@ -501,14 +500,6 @@ impl<'s> Rebuild<'s> {
     }
 
     /// O(total length): owned strings of a range of `indices`.
-    /// A class name from its module (`NONE` for a global) and path.
-    fn class_name(&self, module: u32, path: u32) -> ClassName {
-        ClassName {
-            module_: (module != NONE).then(|| self.text(module).to_owned()),
-            path: self.text(path).to_owned(),
-        }
-    }
-
     fn string_list(&self, range: Range) -> Vec<String> {
         slice(&self.pools.indices, range)
             .iter()
@@ -663,7 +654,7 @@ impl<'s> Rebuild<'s> {
                         block_type,
                     } => ConstructorCase::Block(Block::Untagged {
                         tag: self.tag(name, literal),
-                        block_type: self.block_type(block_type),
+                        block_type: self.seg.block_type(block_type),
                     }),
                 })
                 .collect();
@@ -684,59 +675,7 @@ impl<'s> Rebuild<'s> {
     fn tag(&mut self, name: u32, literal: u32) -> Tag {
         Tag {
             name: self.name(name),
-            literal: self.literal(literal),
-        }
-    }
-
-    /// O(1) plus a string copy.
-    fn literal(&self, row: u32) -> LiteralTag {
-        match self.pools.literals[row as usize] {
-            LiteralRow::String(text) => LiteralTag::String(self.text(text).to_owned()),
-            LiteralRow::Int(value) => LiteralTag::Int(value),
-            LiteralRow::Float(text) => LiteralTag::Float(self.text(text).to_owned()),
-            LiteralRow::BigInt(text) => LiteralTag::BigInt(self.text(text).to_owned()),
-            LiteralRow::Bool(value) => LiteralTag::Bool(value),
-            LiteralRow::Null => LiteralTag::Null,
-            LiteralRow::Undefined => LiteralTag::Undefined,
-        }
-    }
-
-    /// O(ancestors). A class or array kind gets fresh block allocations:
-    /// `from_old` keeps no allocation identity.
-    fn block_type(&self, row: u32) -> BlockType {
-        match self.pools.block_types[row as usize] {
-            BlockTypeRow::Number => BlockType::Number,
-            BlockTypeRow::String => BlockType::String,
-            BlockTypeRow::Bigint => BlockType::Bigint,
-            BlockTypeRow::Boolean => BlockType::Boolean,
-            BlockTypeRow::Array => BlockType::Instance(Instance::Array(ShapeAllocation::fresh())),
-            BlockTypeRow::Class {
-                module,
-                name,
-                ancestors,
-            } => BlockType::Instance(Instance::Class {
-                name: self.class_name(module, name),
-                ancestors: slice(&self.pools.indices, ancestors)
-                    .chunks_exact(2)
-                    .map(|pair| self.class_name(pair[0], pair[1]))
-                    .collect(),
-                blocks: ClassBlocks::fresh(ancestors.len as usize / 2),
-            }),
-            BlockTypeRow::Symbol => BlockType::Symbol,
-            BlockTypeRow::Function => BlockType::Function,
-            BlockTypeRow::Object => BlockType::Object,
-            BlockTypeRow::Unknown => BlockType::Unknown,
-        }
-    }
-
-    /// O(ancestors).
-    fn shape(&self, row: u32) -> ValueShape {
-        match self.pools.shapes[row as usize] {
-            ShapeRow::Unstated => ValueShape::Unstated,
-            ShapeRow::NeverUndefined => ValueShape::NeverUndefined,
-            ShapeRow::Recognized(block_type) => {
-                ValueShape::recognized_as(self.block_type(block_type), ShapeBlocks::fresh())
-            }
+            literal: self.seg.literal(literal),
         }
     }
 
@@ -1496,7 +1435,7 @@ impl<'s> Rebuild<'s> {
             } else {
                 TypeRepresentation::Boxed
             },
-            type_shape: self.shape(cold.shape),
+            type_shape: self.seg.value_shape(cold.shape),
             type_inlined_types,
             type_path: self.declared(hot.path, binder),
         }
@@ -1539,7 +1478,7 @@ impl<'s> Rebuild<'s> {
         ConstructorDeclaration {
             cd_id: self.ident(constructor.ident),
             cd_runtime_tag: (constructor.runtime_tag != NONE)
-                .then(|| self.literal(constructor.runtime_tag)),
+                .then(|| self.seg.literal(constructor.runtime_tag)),
             cd_args: self.constructor_arguments(constructor.arguments),
             cd_res: self.opt_root(constructor.result),
             cd_loc: self.loc(constructor.loc),
@@ -1896,6 +1835,9 @@ mod tests {
     use crate::tc::publish::publish;
     use crate::tc::steps;
     use crate::types::shared_store::SharedTypePool;
+    use crate::types::variant_runtime::{
+        BlockType, ClassBlocks, ClassName, Instance, ShapeAllocation, ValueShape,
+    };
 
     const N: u32 = 10_000;
     const UNRESOLVED: StrIdx = StrIdx(u32::MAX);
@@ -3392,7 +3334,7 @@ mod tests {
             LiteralTag::Undefined,
         ];
         for (row, expected) in literals.iter().zip(expected_literals) {
-            assert_eq!(rebuild.literal(*row), expected);
+            assert_eq!(rebuild.seg.literal(*row), expected);
         }
         let class = BlockType::Instance(Instance::Class {
             name: ClassName::global("text"),
@@ -3416,12 +3358,12 @@ mod tests {
         ];
         // Block equality ignores allocation identity, which `from_old` drops.
         for (row, expected) in blocks.iter().zip(expected_blocks) {
-            assert_eq!(rebuild.block_type(*row), expected);
+            assert_eq!(rebuild.seg.block_type(*row), expected);
         }
-        assert_eq!(rebuild.shape(shapes[0]), ValueShape::Unstated);
-        assert_eq!(rebuild.shape(shapes[1]), ValueShape::NeverUndefined);
+        assert_eq!(rebuild.seg.value_shape(shapes[0]), ValueShape::Unstated);
+        assert_eq!(rebuild.seg.value_shape(shapes[1]), ValueShape::NeverUndefined);
         assert_eq!(
-            rebuild.shape(shapes[2]).block_type(),
+            rebuild.seg.value_shape(shapes[2]).block_type(),
             Some(&class),
             "a recognized shape keeps its kind"
         );

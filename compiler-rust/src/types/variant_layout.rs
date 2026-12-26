@@ -12,6 +12,7 @@
 
 use crate::ident::Ident;
 use crate::location::Location;
+use crate::raw_lambda::typeopt::Abstractness;
 use crate::types::PrivateFlag;
 use crate::types::context::TypeContext;
 use crate::types::decl::{
@@ -470,7 +471,7 @@ pub(crate) fn stated_runtime_annotation(
     }
 }
 
-fn annotation_error(err: impl Into<AnnotationError>) -> TypeModError {
+pub(crate) fn annotation_error(err: impl Into<AnnotationError>) -> TypeModError {
     match err.into() {
         AnnotationError::Untagged(loc, error) => {
             TypeModError::AstUntaggedVariantError { loc, error }
@@ -480,12 +481,13 @@ fn annotation_error(err: impl Into<AnnotationError>) -> TypeModError {
 }
 
 /// ast_untagged_variants.ml `check_runtime_annotation`: checks the runtime
-/// annotations of a declaration whose kind is `is_abstract_or_abbreviation`.
+/// annotations of a declaration whose kind is `is_abstract_or_abbreviation`,
+/// and gives the one it has.
 pub(crate) fn check_runtime_annotation<'a>(
     loc: Location,
     is_abstract_or_abbreviation: bool,
     attrs: impl IntoIterator<Item = AnnotationAttribute<'a>>,
-) -> TypeModResult<()> {
+) -> TypeModResult<Option<RuntimeAnnotation>> {
     let attrs: Vec<AnnotationAttribute<'a>> = attrs.into_iter().collect();
     // `@module` and `@scope` say where the class of an `@instanceOf` is
     // found, so they need one.
@@ -506,13 +508,13 @@ pub(crate) fn check_runtime_annotation<'a>(
         )));
     }
     let missing = match &annotation {
-        Some(RuntimeAnnotation::InstanceOf(_)) => return Ok(()),
+        Some(RuntimeAnnotation::InstanceOf(_)) => return Ok(annotation),
         Some(annotation) => MissingClass::OtherAnnotation(runtime_attribute_name(annotation)),
         None if is_abstract_or_abbreviation => MissingClass::NoAnnotation,
         None => MissingClass::RepresentedType,
     };
     match locations.into_iter().next() {
-        None => Ok(()),
+        None => Ok(annotation),
         Some((attribute, attr_loc)) => Err(annotation_error((
             if attr_loc.is_none() { loc } else { attr_loc },
             AstUntaggedVariantError::ClassLocationWithoutClass(attribute, missing),
@@ -529,151 +531,251 @@ fn find_type<'a>(
     crate::types::ctype::lookup_type_decl_for_path(ctx, env, path)
 }
 
-/// variant_layout.ml `value_shape`: the shape stated by the first
-/// declaration on the expansion chain of `t` that states one. `fuel` bounds
-/// the walk, since a recursive group's shapes are resolved before its
-/// abbreviations are checked for cycles.
-pub(crate) fn value_shape(ctx: &TypeContext, env: &Env, t: TypeExprRef) -> ValueShape {
-    let mut t = t;
-    let mut fuel = 100;
-    loop {
-        let t_repr = ctx.repr(t);
-        let path = match &*ctx.get_desc(t_repr) {
-            TypeDesc::Tconstr { path, .. } if fuel > 0 => *path,
-            _ => return ValueShape::Unstated,
+/// What the rules of this file ask about a type. Each checker answers for its
+/// own types.
+pub(crate) trait RuntimeTypes {
+    type Type: Copy;
+    /// What the declaration of `ty` states, or `None` when `ty` is no declared
+    /// type. Its abbreviations are not expanded.
+    fn stated(&mut self, ty: Self::Type) -> Option<ValueShape>;
+    /// `Ctype.try_expand_once_opt`, through private abbreviations.
+    fn expand_once(&mut self, ty: Self::Type) -> Option<Self::Type>;
+    /// The payload kind the structure of `ty`, expanded, gives.
+    fn structure(&mut self, ty: Self::Type) -> Option<BlockType>;
+    /// typeopt.ml `type_cannot_contain_undefined`.
+    fn never_undefined(&mut self, ty: Self::Type) -> bool;
+    /// Whether `ty`, expanded, is a JavaScript object type.
+    fn is_object(&mut self, ty: Self::Type) -> bool;
+    fn abstractness(&mut self, ty: Self::Type) -> Abstractness;
+    /// The identity of a block that a new shape allocates.
+    fn fresh_block(&mut self) -> ShapeAllocation;
+}
+
+/// The types of an environment.
+pub(crate) struct EnvTypes<'a> {
+    pub ctx: &'a TypeContext,
+    pub env: &'a Env,
+}
+
+impl RuntimeTypes for EnvTypes<'_> {
+    type Type = TypeExprRef;
+
+    fn stated(&mut self, ty: TypeExprRef) -> Option<ValueShape> {
+        let path = match &*self.ctx.get_desc(self.ctx.repr(ty)) {
+            TypeDesc::Tconstr { path, .. } => *path,
+            _ => return None,
         };
-        if let Some(decl) = find_type(ctx, env, &path)
-            && decl.type_shape != ValueShape::Unstated
-        {
-            return decl.type_shape.clone();
-        }
-        // `Ctype.try_expand_once_opt`.
-        match crate::types::ctype::expand_abbrev_opt_once(
-            ctx,
-            env,
-            t_repr,
+        let decl = find_type(self.ctx, self.env, &path);
+        Some(decl.map_or(ValueShape::Unstated, |decl| decl.type_shape.clone()))
+    }
+
+    fn expand_once(&mut self, ty: TypeExprRef) -> Option<TypeExprRef> {
+        crate::types::ctype::expand_abbrev_opt_once(
+            self.ctx,
+            self.env,
+            self.ctx.repr(ty),
             crate::types::ctype::Clash::Undo,
-        ) {
-            Ok(Some(expanded)) => {
-                t = expanded;
-                fuel -= 1;
+        )
+        .ok()
+        .flatten()
+    }
+
+    fn structure(&mut self, ty: TypeExprRef) -> Option<BlockType> {
+        let (ctx, env) = (self.ctx, self.env);
+        let expanded = crate::types::ctype::expand_head_opt(ctx, env, ty);
+        let path = match &*ctx.get_desc(expanded) {
+            TypeDesc::Ttuple(_) => {
+                return Some(BlockType::Instance(Instance::Array(
+                    ShapeAllocation::TUPLE_ARRAY,
+                )));
             }
-            Ok(None) | Err(_) => return ValueShape::Unstated,
+            TypeDesc::Tarrow { .. } => return Some(BlockType::Function),
+            TypeDesc::Tobject { .. } => return Some(BlockType::Object),
+            TypeDesc::Tconstr { path, .. } => *path,
+            _ => return None,
+        };
+        match find_type(ctx, env, &path)
+            .as_deref()
+            .map(|decl| &decl.type_kind)
+        {
+            Some(TypeKind::TypeRecord(_, RecordRepresentation::RecordUnboxed(_))) => None,
+            Some(TypeKind::TypeRecord(_, RecordRepresentation::RecordArray)) => Some(
+                BlockType::Instance(Instance::Array(ShapeAllocation::RECORD_ARRAY)),
+            ),
+            Some(TypeKind::TypeRecord(_, _)) => Some(BlockType::Object),
+            _ => None,
         }
+    }
+
+    fn never_undefined(&mut self, ty: TypeExprRef) -> bool {
+        crate::raw_lambda::typeopt::type_cannot_contain_undefined(self.ctx, self.env, ty)
+    }
+
+    fn is_object(&mut self, ty: TypeExprRef) -> bool {
+        let expanded = crate::types::ctype::expand_head_opt(self.ctx, self.env, ty);
+        matches!(&*self.ctx.get_desc(expanded), TypeDesc::Tobject { .. })
+    }
+
+    fn abstractness(&mut self, ty: TypeExprRef) -> Abstractness {
+        crate::raw_lambda::typeopt::abstractness(self.ctx, self.env, ty)
+    }
+
+    fn fresh_block(&mut self) -> ShapeAllocation {
+        self.ctx.fresh_shape_allocation()
     }
 }
 
-/// variant_layout.ml `recognized_as`: the payload kind `t` is declared to
+/// variant_layout.ml `value_shape`: the shape stated by the first
+/// declaration on the expansion chain of `ty` that states one. The bound of 100
+/// ends the walk, since a recursive group's shapes are resolved before its
+/// abbreviations are checked for cycles. One question an expansion.
+pub(crate) fn shape_of<R: RuntimeTypes>(types: &mut R, mut ty: R::Type) -> ValueShape {
+    for _ in 0..100 {
+        match types.stated(ty) {
+            None => return ValueShape::Unstated,
+            Some(ValueShape::Unstated) => {}
+            Some(shape) => return shape,
+        }
+        match types.expand_once(ty) {
+            Some(expanded) => ty = expanded,
+            None => return ValueShape::Unstated,
+        }
+    }
+    ValueShape::Unstated
+}
+
+/// [`shape_of`] a type of `env`.
+pub(crate) fn value_shape(ctx: &TypeContext, env: &Env, t: TypeExprRef) -> ValueShape {
+    shape_of(&mut EnvTypes { ctx, env }, t)
+}
+
+/// variant_layout.ml `recognized_as`: the payload kind `ty` is declared to
 /// have.
-pub(crate) fn recognized_as(ctx: &TypeContext, env: &Env, t: TypeExprRef) -> Option<BlockType> {
-    match value_shape(ctx, env, t) {
+fn recognized_as<R: RuntimeTypes>(types: &mut R, ty: R::Type) -> Option<BlockType> {
+    match shape_of(types, ty) {
         ValueShape::RecognizedAs(shape) => Some(shape.block_type),
         ValueShape::Unstated | ValueShape::NeverUndefined => None,
     }
 }
 
-/// variant_layout.ml `payload_kind`: the payload kind of the values of `t`,
+/// variant_layout.ml `payload_kind`: the payload kind of the values of `ty`,
 /// the one its declarations state or the one its structure gives. A private
 /// abbreviation is expanded like any other. An unboxed record is the value of
 /// its field, so it has no kind of its own.
+pub(crate) fn kind_of<R: RuntimeTypes>(types: &mut R, ty: R::Type) -> Option<BlockType> {
+    recognized_as(types, ty).or_else(|| types.structure(ty))
+}
+
+/// [`kind_of`] a type of `env`.
 pub(crate) fn payload_kind(ctx: &TypeContext, env: &Env, t: TypeExprRef) -> Option<BlockType> {
-    if let Some(declared) = recognized_as(ctx, env, t) {
-        return Some(declared);
+    kind_of(&mut EnvTypes { ctx, env }, t)
+}
+
+/// typeopt.ml `undefinedness`: whether a type can hold `undefined`, as far
+/// as the compiler sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Undefinedness {
+    CannotBeUndefined,
+    Unseen,
+    StandsForAnother,
+    CanBeUndefined,
+}
+
+/// typeopt.ml `undefinedness`: an opaque abstract type or a JavaScript
+/// object type has a representation the compiler does not see. At most three
+/// questions.
+pub(crate) fn undefinedness<R: RuntimeTypes>(types: &mut R, ty: R::Type) -> Undefinedness {
+    if types.never_undefined(ty) {
+        return Undefinedness::CannotBeUndefined;
     }
-    let expanded = crate::types::ctype::expand_head_opt(ctx, env, t);
-    let path = match &*ctx.get_desc(expanded) {
-        TypeDesc::Ttuple(_) => {
-            return Some(BlockType::Instance(Instance::Array(
-                ShapeAllocation::TUPLE_ARRAY,
-            )));
-        }
-        TypeDesc::Tarrow { .. } => return Some(BlockType::Function),
-        TypeDesc::Tobject { .. } => return Some(BlockType::Object),
-        TypeDesc::Tconstr { path, .. } => *path,
-        _ => return None,
-    };
-    match find_type(ctx, env, &path)
-        .as_deref()
-        .map(|decl| &decl.type_kind)
-    {
-        Some(TypeKind::TypeRecord(_, RecordRepresentation::RecordUnboxed(_))) => None,
-        Some(TypeKind::TypeRecord(_, RecordRepresentation::RecordArray)) => Some(
-            BlockType::Instance(Instance::Array(ShapeAllocation::RECORD_ARRAY)),
-        ),
-        Some(TypeKind::TypeRecord(_, _)) => Some(BlockType::Object),
-        _ => None,
+    match types.abstractness(ty) {
+        Abstractness::Opaque => Undefinedness::Unseen,
+        Abstractness::StandsForAnother => Undefinedness::StandsForAnother,
+        Abstractness::NotAbstract if types.is_object(ty) => Undefinedness::Unseen,
+        Abstractness::NotAbstract => Undefinedness::CanBeUndefined,
     }
 }
 
-/// variant_layout.ml `declaration_shape`: the shape a declaration states,
-/// resolved against what the type it abbreviates states in `env`.
+/// variant_layout.ml `declaration_shape`: what `annotation` states of a
+/// declaration, resolved against what the type it abbreviates, `manifest`,
+/// states. The cost of [`shape_of`] it.
+pub(crate) fn annotated_shape<R: RuntimeTypes>(
+    types: &mut R,
+    annotation: Option<RuntimeAnnotation>,
+    manifest: Option<R::Type>,
+) -> ValueShape {
+    match annotation {
+        None => ValueShape::Unstated,
+        Some(RuntimeAnnotation::TypeOf(block_type)) => ValueShape::recognized_as(
+            block_type,
+            ShapeBlocks {
+                block: types.fresh_block(),
+            },
+        ),
+        Some(RuntimeAnnotation::InstanceOf(name)) => {
+            // `class_of_attributes` builds a record of its own.
+            let name_string = ShapeString::Allocation(types.fresh_block());
+            let (ancestors, ancestor_blocks) =
+                match manifest.and_then(|manifest| recognized_as(types, manifest)) {
+                    Some(BlockType::Instance(Instance::Class {
+                        name: inner,
+                        ancestors,
+                        blocks,
+                    })) => {
+                        // An annotation repeating the abbreviated type's, as a
+                        // module alias does, states no new class: its list of
+                        // ancestors is kept. Otherwise a cell holding the
+                        // superclass's name string is put in front of it.
+                        if inner == name {
+                            (ancestors, blocks.ancestors)
+                        } else {
+                            (
+                                std::iter::once(inner).chain(ancestors).collect(),
+                                std::iter::once((types.fresh_block(), blocks.name))
+                                    .chain(blocks.ancestors)
+                                    .collect(),
+                            )
+                        }
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
+            ValueShape::recognized_as(
+                BlockType::Instance(Instance::Class {
+                    name,
+                    ancestors,
+                    blocks: ClassBlocks {
+                        block: types.fresh_block(),
+                        name: name_string,
+                        ancestors: ancestor_blocks,
+                    },
+                }),
+                ShapeBlocks {
+                    block: types.fresh_block(),
+                },
+            )
+        }
+        Some(RuntimeAnnotation::NotUndefined) => {
+            // Restating a kind the abbreviated type is recognized by keeps it.
+            match manifest.map(|manifest| shape_of(types, manifest)) {
+                Some(shape @ ValueShape::RecognizedAs(_)) => shape,
+                _ => ValueShape::NeverUndefined,
+            }
+        }
+    }
+}
+
+/// [`annotated_shape`] of a declaration in `env`.
 pub(crate) fn declaration_shape(
     ctx: &TypeContext,
     env: &Env,
     decl: &TypeDeclaration,
 ) -> TypeModResult<ValueShape> {
-    Ok(
-        match declared_runtime_annotation(ctx, decl).map_err(annotation_error)? {
-            None => ValueShape::Unstated,
-            Some(RuntimeAnnotation::TypeOf(block_type)) => {
-                ValueShape::recognized_as(
-                    block_type,
-                    ShapeBlocks {
-                        block: ctx.fresh_shape_allocation(),
-                    },
-                )
-            }
-            Some(RuntimeAnnotation::InstanceOf(name)) => {
-                // `class_of_attributes` builds a record of its own.
-                let name_string = ShapeString::Allocation(ctx.fresh_shape_allocation());
-                let (ancestors, ancestor_blocks) =
-                    match decl.type_manifest.and_then(|m| recognized_as(ctx, env, m)) {
-                        Some(BlockType::Instance(Instance::Class {
-                            name: inner,
-                            ancestors,
-                            blocks,
-                        })) => {
-                            // An annotation repeating the abbreviated type's, as a
-                            // module alias does, states no new class: its list of
-                            // ancestors is kept. Otherwise a cell holding the
-                            // superclass's name string is put in front of it.
-                            if inner == name {
-                                (ancestors, blocks.ancestors)
-                            } else {
-                                (
-                                    std::iter::once(inner).chain(ancestors).collect(),
-                                    std::iter::once((ctx.fresh_shape_allocation(), blocks.name))
-                                        .chain(blocks.ancestors)
-                                        .collect(),
-                                )
-                            }
-                        }
-                        _ => (Vec::new(), Vec::new()),
-                    };
-                ValueShape::recognized_as(
-                    BlockType::Instance(Instance::Class {
-                        name,
-                        ancestors,
-                        blocks: ClassBlocks {
-                            block: ctx.fresh_shape_allocation(),
-                            name: name_string,
-                            ancestors: ancestor_blocks,
-                        },
-                    }),
-                    ShapeBlocks {
-                        block: ctx.fresh_shape_allocation(),
-                    },
-                )
-            }
-            Some(RuntimeAnnotation::NotUndefined) => {
-                // Restating a kind the abbreviated type is recognized by keeps it.
-                match decl.type_manifest.map(|m| value_shape(ctx, env, m)) {
-                    Some(shape @ ValueShape::RecognizedAs(_)) => shape,
-                    _ => ValueShape::NeverUndefined,
-                }
-            }
-        },
-    )
+    let annotation = declared_runtime_annotation(ctx, decl).map_err(annotation_error)?;
+    Ok(annotated_shape(
+        &mut EnvTypes { ctx, env },
+        annotation,
+        decl.type_manifest,
+    ))
 }
 
 /// variant_layout.ml `resolve_shapes`: the shapes of a group of declarations,
@@ -712,34 +814,34 @@ pub(crate) fn resolve_shapes(
     }
 }
 
-fn invalid_untagged(ctx: &TypeContext, loc: crate::types::DeclLoc, reason: String) -> TypeModError {
-    TypeModError::InvalidUntaggedVariantDefinition {
-        loc: ctx.resolve_loc(loc),
-        reason,
-    }
+/// The cold path of [`check_invariant`]. O(1).
+fn invalid(at: usize, reason: String) -> InvalidLayout {
+    InvalidLayout { at, reason }
 }
 
-/// variant_layout.ml `get_block_type`.
-fn get_block_type(
-    ctx: &TypeContext,
-    env: &Env,
-    cstr: &ConstructorDeclaration,
-) -> TypeModResult<BlockType> {
-    match &cstr.cd_args {
-        ConstructorArguments::CstrTuple(args) => match args.as_slice() {
-            [ty] => Ok(payload_kind(ctx, env, *ty).unwrap_or(BlockType::Unknown)),
-            [_, _, ..] => Err(invalid_untagged(
-                ctx,
-                cstr.cd_loc,
-                format!(
-                    "Constructor {} has more than one argument.",
-                    cstr.cd_id.name()
-                ),
-            )),
-            [] => unreachable!("nullary constructors have no payload shape"),
-        },
-        ConstructorArguments::CstrRecord(_) => Ok(BlockType::Object),
-    }
+/// The payload of a constructor.
+pub(crate) enum Payload<T> {
+    None,
+    One(T),
+    /// More than one argument.
+    Many,
+    /// An inline record.
+    Record,
+}
+
+/// A constructor of a variant that gets a layout.
+pub(crate) struct Case<T> {
+    pub tag: Tag,
+    /// Its `@tag`, with that of the declaration (`process_tag_name`).
+    pub tag_name: Option<String>,
+    pub payload: Payload<T>,
+}
+
+/// `InvalidUntaggedVariantDefinition`, at a constructor.
+pub(crate) struct InvalidLayout {
+    /// The position of the constructor.
+    pub at: usize,
+    pub reason: String,
 }
 
 /// ast_untagged_variants.ml `report_error` of `AtMostOneOfKind`.
@@ -763,19 +865,15 @@ fn at_most_one_of_kind(kind: &BlockType) -> String {
 
 /// variant_layout.ml `check_invariant`: the cases of a variant must be told
 /// apart at run time: nullary cases and tagged blocks by distinct literals,
-/// the untagged payloads of an `@unboxed` variant by distinct kinds.
-fn check_invariant(
-    ctx: &TypeContext,
-    consts: &[(crate::types::DeclLoc, &Tag)],
-    blocks: &[(crate::types::DeclLoc, &Block)],
-) -> TypeModResult<()> {
+/// the untagged payloads of an `@unboxed` variant by distinct kinds. O(cases).
+fn check_invariant(cases: &[ConstructorCase]) -> Result<(), InvalidLayout> {
     use std::collections::{HashMap, HashSet};
     let mut string_literals_consts: HashSet<String> = HashSet::new();
     let mut string_literals_blocks: HashSet<String> = HashSet::new();
     // Keyed by `literal_value_key`, with the spelling of the literal.
     let mut nonstring_literals_consts: HashMap<String, String> = HashMap::new();
     let mut nonstring_literals_blocks: HashMap<String, String> = HashMap::new();
-    let mut check_literal = |is_const: bool, loc: crate::types::DeclLoc, tag: &Tag| {
+    let mut check_literal = |is_const: bool, at: usize, tag: &Tag| {
         let (key, spelling) = match &tag.literal {
             LiteralTag::String(s) => {
                 let set = if is_const {
@@ -784,11 +882,7 @@ fn check_invariant(
                     &mut string_literals_blocks
                 };
                 if !set.insert(s.clone()) {
-                    return Err(invalid_untagged(
-                        ctx,
-                        loc,
-                        format!("Duplicate literal {s}."),
-                    ));
+                    return Err(invalid(at, format!("Duplicate literal {s}.")));
                 }
                 return Ok(());
             }
@@ -806,16 +900,11 @@ fn check_invariant(
         };
         match map.get(&key) {
             Some(earlier) if *earlier == spelling => {
-                return Err(invalid_untagged(
-                    ctx,
-                    loc,
-                    format!("Duplicate literal {spelling}."),
-                ));
+                return Err(invalid(at, format!("Duplicate literal {spelling}.")));
             }
             Some(earlier) => {
-                return Err(invalid_untagged(
-                    ctx,
-                    loc,
+                return Err(invalid(
+                    at,
                     format!("The literal {spelling} is the same JavaScript value as {earlier}."),
                 ));
             }
@@ -824,21 +913,23 @@ fn check_invariant(
         map.insert(key, spelling);
         Ok(())
     };
-    for (loc, tag) in consts {
-        check_literal(true, *loc, tag)?;
+    // The booleans that are cases, as bits.
+    let mut booleans = 0u8;
+    let mut payloads = 0;
+    for (at, case) in cases.iter().enumerate() {
+        match case {
+            ConstructorCase::Constant(tag) => {
+                check_literal(true, at, tag)?;
+                if let LiteralTag::Bool(value) = tag.literal {
+                    booleans |= 1 << u8::from(value);
+                }
+            }
+            ConstructorCase::Block(_) => payloads += 1,
+        }
     }
-    let true_and_false_are_cases = {
-        let key = |b| LiteralTag::Bool(b).value_key();
-        consts
-            .iter()
-            .any(|(_, tag)| tag.literal.value_key() == key(true))
-            && consts
-                .iter()
-                .any(|(_, tag)| tag.literal.value_key() == key(false))
-    };
     // The kinds of the untagged payloads seen so far. A class is identified
     // by its name.
-    let mut kinds: Vec<BlockType> = Vec::new();
+    let mut kinds: HashSet<BlockType> = HashSet::new();
     let kind_key = |kind: &BlockType| match kind {
         BlockType::Instance(Instance::Class { name, blocks, .. }) => {
             BlockType::Instance(Instance::Class {
@@ -852,18 +943,20 @@ fn check_invariant(
         }
         kind => kind.clone(),
     };
-    for (loc, block) in blocks {
+    for (at, case) in cases.iter().enumerate() {
+        let ConstructorCase::Block(block) = case else {
+            continue;
+        };
         match block {
-            Block::Tagged(TaggedBlock { tag, .. }) => check_literal(false, *loc, tag)?,
+            Block::Tagged(TaggedBlock { tag, .. }) => check_literal(false, at, tag)?,
             Block::Untagged {
                 tag,
                 block_type: BlockType::Unknown,
             } => {
                 // No check tells an unknown payload apart from another payload.
-                if blocks.len() != 1 {
-                    return Err(invalid_untagged(
-                        ctx,
-                        *loc,
+                if payloads != 1 {
+                    return Err(invalid(
+                        at,
                         format!(
                             "Case {} has a payload that is not of one of the recognized shapes (object, array, etc). Then it must be the only case with payloads.",
                             tag.name
@@ -875,21 +968,18 @@ fn check_invariant(
                 // Literal cases are matched before payload cases, so a boolean
                 // payload only receives the booleans that are not literal
                 // cases. A partial overlap is allowed.
-                if *block_type == BlockType::Boolean && true_and_false_are_cases {
-                    return Err(invalid_untagged(
-                        ctx,
-                        *loc,
+                if *block_type == BlockType::Boolean && booleans == 0b11 {
+                    return Err(invalid(
+                        at,
                         format!(
                             "Case {} can never match: both true and false are already cases of this variant.",
                             tag.name
                         ),
                     ));
                 }
-                let key = kind_key(block_type);
-                if kinds.contains(&key) {
-                    return Err(invalid_untagged(ctx, *loc, at_most_one_of_kind(block_type)));
+                if !kinds.insert(kind_key(block_type)) {
+                    return Err(invalid(at, at_most_one_of_kind(block_type)));
                 }
-                kinds.push(key);
             }
         }
     }
@@ -909,56 +999,72 @@ pub(crate) fn declared_tag(cstr: &ConstructorDeclaration) -> Tag {
     }
 }
 
-/// variant_layout.ml `layout_from_type_variant`. `process_tag_name` reads a
-/// constructor's `@tag`.
+/// variant_layout.ml `layout_from_type_variant`. For an untagged variant one
+/// question a payload ([`kind_of`]); O(cases) beside.
+pub(crate) fn layout_of<R: RuntimeTypes>(
+    types: &mut R,
+    configuration: Configuration,
+    cases: impl ExactSizeIterator<Item = Case<R::Type>>,
+) -> Result<Layout, InvalidLayout> {
+    let mut constructors = Vec::with_capacity(cases.len());
+    for (at, case) in cases.enumerate() {
+        let Case {
+            tag,
+            tag_name,
+            payload,
+        } = case;
+        let block = match payload {
+            Payload::None => {
+                constructors.push(ConstructorCase::Constant(tag));
+                continue;
+            }
+            _ if !configuration.unboxed => Block::Tagged(TaggedBlock { tag, tag_name }),
+            Payload::One(ty) => Block::Untagged {
+                tag,
+                block_type: kind_of(types, ty).unwrap_or(BlockType::Unknown),
+            },
+            Payload::Record => Block::Untagged {
+                tag,
+                block_type: BlockType::Object,
+            },
+            Payload::Many => {
+                let reason = format!("Constructor {} has more than one argument.", tag.name);
+                return Err(invalid(at, reason));
+            }
+        };
+        constructors.push(ConstructorCase::Block(block));
+    }
+    check_invariant(&constructors)?;
+    Ok(Layout::new(configuration, constructors))
+}
+
+/// [`layout_of`] a declaration of `env`. `tag_names`: the `@tag` of each
+/// constructor.
 pub(crate) fn layout_from_type_variant(
     ctx: &TypeContext,
     env: &Env,
     configuration: Configuration,
     cstrs: &[ConstructorDeclaration],
-    mut process_tag_name: impl FnMut(&ConstructorDeclaration) -> TypeModResult<Option<String>>,
+    tag_names: Vec<Option<String>>,
 ) -> TypeModResult<Layout> {
-    let mut located = Vec::with_capacity(cstrs.len());
-    for cstr in cstrs {
-        let is_nullary =
-            matches!(&cstr.cd_args, ConstructorArguments::CstrTuple(args) if args.is_empty());
-        if is_nullary {
-            located.push((cstr.cd_loc, ConstructorCase::Constant(declared_tag(cstr))));
-        } else {
-            let tag = declared_tag(cstr);
-            let tag_name = process_tag_name(cstr)?;
-            let block = if configuration.unboxed {
-                Block::Untagged {
-                    tag,
-                    block_type: get_block_type(ctx, env, cstr)?,
-                }
-            } else {
-                Block::Tagged(TaggedBlock { tag, tag_name })
-            };
-            located.push((cstr.cd_loc, ConstructorCase::Block(block)));
+    let cases = cstrs.iter().zip(tag_names).map(|(cstr, tag_name)| Case {
+        tag: declared_tag(cstr),
+        tag_name,
+        payload: match &cstr.cd_args {
+            ConstructorArguments::CstrTuple(args) => match args.as_slice() {
+                [] => Payload::None,
+                [ty] => Payload::One(*ty),
+                [_, _, ..] => Payload::Many,
+            },
+            ConstructorArguments::CstrRecord(_) => Payload::Record,
+        },
+    });
+    layout_of(&mut EnvTypes { ctx, env }, configuration, cases).map_err(|error| {
+        TypeModError::InvalidUntaggedVariantDefinition {
+            loc: ctx.resolve_loc(cstrs[error.at].cd_loc),
+            reason: error.reason,
         }
-    }
-    {
-        let consts: Vec<_> = located
-            .iter()
-            .filter_map(|(loc, case)| match case {
-                ConstructorCase::Constant(tag) => Some((*loc, tag)),
-                ConstructorCase::Block(_) => None,
-            })
-            .collect();
-        let blocks: Vec<_> = located
-            .iter()
-            .filter_map(|(loc, case)| match case {
-                ConstructorCase::Block(block) => Some((*loc, block)),
-                ConstructorCase::Constant(_) => None,
-            })
-            .collect();
-        check_invariant(ctx, &consts, &blocks)?;
-    }
-    Ok(Layout::new(
-        configuration,
-        located.into_iter().map(|(_, case)| case).collect(),
-    ))
+    })
 }
 
 /// typedecl.ml `check_manifest_annotation`: an annotation on an abbreviation
@@ -970,13 +1076,25 @@ pub(crate) fn check_manifest_annotation(
     env: &Env,
     decl: &TypeDeclaration,
 ) -> TypeModResult<()> {
-    use crate::raw_lambda::typeopt::{Abstractness, Undefinedness};
     let annotation = declared_runtime_annotation(ctx, decl).map_err(annotation_error)?;
-    let (Some(outer), Some(manifest)) = (annotation, decl.type_manifest) else {
+    let (Some(annotation), Some(manifest)) = (annotation, decl.type_manifest) else {
         return Ok(());
     };
-    let error = |err: AstUntaggedVariantError| Err(annotation_error((loc, err)));
-    let name = runtime_attribute_name(&outer).to_string();
+    let types = &mut EnvTypes { ctx, env };
+    check_annotation_of(types, &annotation, manifest, decl.type_private)
+        .map_err(|error| annotation_error((loc, error)))
+}
+
+/// [`check_manifest_annotation`] of `outer` on an abbreviation of `manifest`.
+/// The cost of [`kind_of`] it, and of its undefinedness or abstractness.
+pub(crate) fn check_annotation_of<R: RuntimeTypes>(
+    types: &mut R,
+    outer: &RuntimeAnnotation,
+    manifest: R::Type,
+    private: PrivateFlag,
+) -> Result<(), AstUntaggedVariantError> {
+    let error = |error: AstUntaggedVariantError| Err(error);
+    let name = runtime_attribute_name(outer).to_string();
     let stands_for_another = || {
         error(AstUntaggedVariantError::RuntimeAnnotationOnTypeParameter(
             name.clone(),
@@ -987,26 +1105,20 @@ pub(crate) fn check_manifest_annotation(
             name.clone(),
         ))
     };
-    match (&outer, payload_kind(ctx, env, manifest)) {
-        (RuntimeAnnotation::NotUndefined, _) => {
-            match crate::raw_lambda::typeopt::undefinedness(ctx, env, manifest) {
-                Undefinedness::CannotBeUndefined | Undefinedness::Unseen => Ok(()),
-                Undefinedness::StandsForAnother => stands_for_another(),
-                Undefinedness::CanBeUndefined => unrelated(),
-            }
-        }
+    match (outer, kind_of(types, manifest)) {
+        (RuntimeAnnotation::NotUndefined, _) => match undefinedness(types, manifest) {
+            Undefinedness::CannotBeUndefined | Undefinedness::Unseen => Ok(()),
+            Undefinedness::StandsForAnother => stands_for_another(),
+            Undefinedness::CanBeUndefined => unrelated(),
+        },
         (RuntimeAnnotation::InstanceOf(_) | RuntimeAnnotation::TypeOf(_), None) => {
-            match crate::raw_lambda::typeopt::abstractness(ctx, env, manifest) {
-                Abstractness::Opaque => match &outer {
+            match types.abstractness(manifest) {
+                Abstractness::Opaque => match outer {
                     // Two public abbreviations of one type would declare its
                     // values instances of two classes.
-                    RuntimeAnnotation::InstanceOf(name)
-                        if decl.type_private == PrivateFlag::Public =>
-                    {
-                        error(AstUntaggedVariantError::ClassOnPublicAbbreviation(
-                            name.to_string(),
-                        ))
-                    }
+                    RuntimeAnnotation::InstanceOf(name) if private == PrivateFlag::Public => error(
+                        AstUntaggedVariantError::ClassOnPublicAbbreviation(name.to_string()),
+                    ),
                     _ => Ok(()),
                 },
                 Abstractness::StandsForAnother => stands_for_another(),
@@ -1038,7 +1150,7 @@ pub(crate) fn check_manifest_annotation(
                 // Every class instance is an object.
                 _ => ("Object".to_string(), Vec::new()),
             };
-            if decl.type_private == PrivateFlag::Public {
+            if private == PrivateFlag::Public {
                 error(AstUntaggedVariantError::SubclassOfPublicAbbreviation(
                     name.to_string(),
                     superclass,
@@ -1049,11 +1161,9 @@ pub(crate) fn check_manifest_annotation(
                 Ok(())
             }
         }
-        (RuntimeAnnotation::InstanceOf(_), Some(BlockType::Instance(Instance::Array(_)))) => {
-            error(AstUntaggedVariantError::SubclassOfArray(
-                runtime_annotation_to_string(&outer),
-            ))
-        }
+        (RuntimeAnnotation::InstanceOf(_), Some(BlockType::Instance(Instance::Array(_)))) => error(
+            AstUntaggedVariantError::SubclassOfArray(runtime_annotation_to_string(outer)),
+        ),
         (RuntimeAnnotation::InstanceOf(_) | RuntimeAnnotation::TypeOf(_), Some(inner)) => {
             let recognized_by = match &inner {
                 BlockType::Instance(Instance::Class { name, .. }) => {
@@ -1066,7 +1176,7 @@ pub(crate) fn check_manifest_annotation(
             };
             error(
                 AstUntaggedVariantError::RuntimeAnnotationContradictsManifest(
-                    runtime_annotation_to_string(&outer),
+                    runtime_annotation_to_string(outer),
                     recognized_by,
                 ),
             )

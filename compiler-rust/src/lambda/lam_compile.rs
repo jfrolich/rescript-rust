@@ -1051,7 +1051,7 @@ impl LambdaCompiler {
             let deps = self.finish_spliced_output(deps, &possible_required_modules);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, asked_modules, error, mut stats, decisions, twice, unsealed, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, asked_modules, error, mut stats, decisions, twice, unsealed, qualified, names, oxc } = candidate;
                     // The exports are the lowering's (bir/lower/export.rs).
                     let unsealed = unit_program(unsealed.program.arena, unsealed.program.block, exports.clone(), None);
                     let mut new = unit_program(j, block, exports, shadow_side_effect);
@@ -1075,6 +1075,21 @@ impl LambdaCompiler {
                     }
                     if new.side_effect.is_none() {
                         new.side_effect = required_module_side_effect_reason(self.module_path_resolver.as_ref(), &new.modules);
+                    }
+                    if let Some(oxc) = oxc {
+                        let unit = self.shadow_unit.as_deref().unwrap_or("_none_");
+                        let locations = self
+                            .source_map_enabled
+                            .then(|| std::sync::Arc::new(self.lam_locs.clone()));
+                        crate::bir::shadow_oxc::compare(
+                            unit,
+                            &oxc,
+                            &new,
+                            &resolver,
+                            self.jsx_preserve,
+                            locations,
+                        )
+                        .expect("RESCRIPT_BACKEND_OXC can be written");
                     }
                     // The decisions of the splice against those of the
                     // tail-call pass on the program that pass would
@@ -6359,7 +6374,7 @@ fn collect_top_level_effect_group_refs(
     }
 }
 
-fn module_side_effect_reason(a: &LamArena, lam: Lam) -> Option<String> {
+pub(crate) fn module_side_effect_reason(a: &LamArena, lam: Lam) -> Option<String> {
     // OCaml `Lam_coercion.flatten` builds top-level groups in source order
     // before `Lam_compile_main.compile_lambda` asks `Lam_compile.no_side_effect`
     // for each group (compiler/core/lam_coercion.ml:179-199,

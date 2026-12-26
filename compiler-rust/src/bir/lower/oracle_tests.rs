@@ -49,9 +49,24 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
     // Both ways of printing JSX: a unit that preserves it does not print
     // the runtime callee of an element.
     for jsx_preserve in [false, true] {
-        if compared_names(unit.clone(), unit_root, resolver, inline, jsx_preserve).is_some() {
+        if compared_names(
+            unit.clone(),
+            unit_root,
+            resolver,
+            inline,
+            jsx_preserve,
+            locations,
+        )
+        .is_some()
+        {
             names_agree_printing(unit.clone(), unit_root, resolver, inline, jsx_preserve);
         }
+    }
+    // On the builder over oxc nodes, whose text is that of a unit: the other
+    // contexts too. `unit_of` returns the value.
+    for &context in contexts.iter().filter(|&&context| context != 4) {
+        let (unit, root) = unit_in(arena.clone(), root, context);
+        compared_names(unit, root, resolver, inline, false, locations);
     }
     let target = Ident::new("result", arena.ident_stamp_bound() + 1, IdentFlags::NONE);
     for direct in [false, true] {
@@ -227,7 +242,7 @@ fn decorated_and_nominal_constructors_in_all_contexts() {
         L::Int(9),
         L::String("tag".into()),
         L::Float("1.25".into()),
-        L::BigInt("-123n".into()),
+        L::BigInt("-123".into()),
         L::Bool(false),
         L::Null,
         L::Undefined,
@@ -401,7 +416,7 @@ fn functions_and_function_attributes_in_all_contexts() {
                     return_unit,
                     async_,
                     one_unit_arg,
-                    directive: Some("use test".into()),
+                    directive: Some("'use test'".into()),
                     ..Default::default()
                 };
                 let root = a.function_(1, &[param], body, attr, LamLoc::NONE);
@@ -809,6 +824,28 @@ fn a_return_conditional_does_not_fold_over_a_statement_form() {
     compare(a, root);
 }
 
+/// js_stmt_make.ml:132 (`string_switch`): a switch on a text is the statements
+/// of its clause, or of the default; a text gets there through an external that
+/// is the identity.
+#[test]
+fn a_switch_on_a_text_is_the_statements_of_its_clause() {
+    use crate::lambda::LamLoc;
+    use crate::lambda::lam_primitive::Primitive as P;
+    for taken in ["a", "b", "c"] {
+        let mut a = LamArena::new();
+        let clause = |a: &mut LamArena, at: i32| {
+            let value = a.const_(C::Int { i: at, comment: None });
+            let effect = a.prim_raw(P::PinitMod, &[value], LamLoc::NONE);
+            let value = a.const_(C::Int { i: 10 * at, comment: None });
+            a.seq_raw(effect, value)
+        };
+        let [first, second, other] = [1, 2, 3].map(|at| clause(&mut a, at));
+        let text = a.const_(C::String(taken.into()));
+        let root = a.string_switch(text, &[("a", first), ("b", second)], Some(other));
+        compare(a, root);
+    }
+}
+
 /// `x && throw 1`, `x || throw 1`: the value of a throw is `undefined`, which is
 /// assigned behind it (compiler/core/lam_compile.ml:1856).
 #[test]
@@ -1113,6 +1150,7 @@ fn inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_sco
     // The splice takes the use of `y`; its declaration stays (P5 makes it
     // the statement `ext()`), and the text is the legacy one.
     assert_eq!(new_text(build, None, &[2, 6]).0, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
+    splice_tests::on_both(build);
     let mut a = LamArena::new();
     let root = build(&mut a);
     let input = bridge::import_lambda(&a, root).unwrap();
@@ -1754,7 +1792,7 @@ fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir
     let out = state.realize(cx, probed);
     let run = state.statements.since(Span { start: out.stmts.start, len: 0 });
     let list = crate::bir::j::rows::Rows::list_id(state.statements.take_list(&mut state.js, &mut state.arena, run));
-    let lowered = state.finish(list, out.finished, Default::default());
+    let lowered = state.finish(list, out.finished);
     lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
     let bridge_j::Exported { mut program, qualified } = bridge_j::export_lowered(&lowered.program).unwrap();
     if order.first() == Some(&2) {
@@ -1776,6 +1814,7 @@ fn printed(program: &JsDepsProgram) -> String {
 fn shadow_rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
     assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3, 4, 5, 2]));
     let (text, marked) = new_text(build, None, &[2, 6]);
+    splice_tests::on_both(build);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     (text, marked)
 }
@@ -1809,6 +1848,7 @@ fn a_parameter_the_splice_replaces_shadows_no_global() {
         a.function_(1, &[arg], inner, Default::default(), LamLoc::NONE)
     };
     let (text, marked) = new_text(build, None, &[2, 6]);
+    splice_tests::on_both(build);
     assert_eq!(text, "\n\n\nfunction run(a) {\n  return ext(a, location);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
     assert_eq!(marked, 0);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
@@ -2013,15 +2053,22 @@ fn a_module_whose_only_reference_the_flatten_rules_drop_does_not_shadow_the_glob
 /// replay did. Panics when the lowering or the pass does not support the
 /// unit.
 fn names_of(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, inline: bool, jsx_preserve: bool) -> (crate::emit::NameStats, names::Replayed) {
-    compared_names(arena, root, resolver, inline, jsx_preserve).expect("the pass supports the unit")
+    compared_names(arena, root, resolver, inline, jsx_preserve, None).expect("the pass supports the unit")
 }
 
 /// `names_of`, or `None` when the pass does not support the unit. Every
 /// module the unit reads gets a path, as in a build: the default resolver
 /// of a test resolves no module of its own, and the pass names a module
 /// that is not imported where it is used, which a built unit does not
-/// have.
-fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, inline: bool, jsx_preserve: bool) -> Option<(crate::emit::NameStats, names::Replayed)> {
+/// have. With `locations` the source maps of the unit are compared too.
+fn compared_names(
+    arena: LamArena,
+    root: Lam,
+    resolver: Option<&crate::js_ir::ModulePathResolver>,
+    inline: bool,
+    jsx_preserve: bool,
+    locations: Option<&crate::lambda::LamLocTable>,
+) -> Option<(crate::emit::NameStats, names::Replayed)> {
     let mut resolver = resolver.cloned().unwrap_or_else(|| {
         crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false)
     });
@@ -2033,7 +2080,8 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         }
     }
     let resolver = &resolver;
-    let mut lowered = lower_for_names(&arena, root, resolver, inline, jsx_preserve);
+    let mut table = locations.cloned();
+    let mut lowered = lower_for_names(&arena, root, resolver, inline, jsx_preserve, table.as_mut());
     // The variables' names are in the arena's column (`State::replay_names`).
     lowered.printed.names = lowered.program.arena.vars.printed.clone();
     let bir = &lowered.program.arena;
@@ -2046,11 +2094,17 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
     let mut program = LambdaCompiler::bir_unit_program(
         exported.program.arena,
         exported.program.block,
-        lowered.exports.clone(),
+        lowered.exported_idents(),
     );
     program.modules = lowered.modules.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
     // The pass runs on qualified references, as in check mode.
     bridge_j::qualify(&mut program, &qualified);
+    // The same unit on the builder over oxc nodes.
+    let mut shadowed = program.clone();
+    shadowed.side_effect = crate::bir::shadow_oxc::side_effect(&arena, root, Some(resolver), &shadowed.modules);
+    let options = Options { locations: table.as_mut(), resolver: Some(resolver), cross_module_inline: inline, jsx_preserve, ..Options::default() };
+    let outcome = crate::bir::shadow_oxc::run(&arena, root, options).expect("a test asks");
+    crate::bir::shadow_oxc::compare("_none_", &outcome, &shadowed, resolver, jsx_preserve, table.map(std::sync::Arc::new)).unwrap();
     let stats = match crate::emit::compare_with_pass(&lowered.printed, &idents, &modules, &free, &program, resolver, jsx_preserve) {
         Ok(stats) => stats,
         Err(reason) => {
@@ -2091,6 +2145,37 @@ fn export_of(a: &mut LamArena, id: Ident) -> Lam {
     a.prim_raw(Primitive::Pmakeblock(TagInfo::ModuleExport(vec![id]), Mutable::Immutable), &[reference], LamLoc::NONE)
 }
 
+/// [`unit_of`] of a function that has `root` in `context`, by the numbers of
+/// [`compare_oracle`]: as an argument, for its effect, as the value of a
+/// declaration or of an assignment.
+fn unit_in(mut a: LamArena, root: Lam, context: u8) -> (LamArena, Lam) {
+    let next = a.ident_stamp_bound() + 10;
+    let (hold, held) = (Ident::new("hold", next, IdentFlags::NONE), Ident::new("held", next + 1, IdentFlags::NONE));
+    let body = match context {
+        0 => {
+            let callee = a.var(hold);
+            call(&mut a, callee, &[root])
+        }
+        1 => {
+            let unit = a.unit();
+            a.seq_raw(root, unit)
+        }
+        2 => {
+            let (callee, first, second) = (a.var(hold), a.var(held), a.var(held));
+            let read = call(&mut a, callee, &[first, second]);
+            a.let_(LetKind::Strict, held, root, read)
+        }
+        3 => {
+            let (initial, read) = (a.const_(C::JsNull), a.var(held));
+            let assignment = a.assign(held, root);
+            let rest = a.seq_raw(assignment, read);
+            a.let_(LetKind::Variable, held, initial, rest)
+        }
+        _ => unreachable!("a context of its own"),
+    };
+    unit_of(a, body)
+}
+
 /// `root` as a unit: a rule test's root reads variables it does not bind,
 /// which no unit does (the pass names such a variable where it is used;
 /// the replay names binders only, `names::replay`). The root becomes the
@@ -2116,16 +2201,33 @@ fn unit_of(mut arena: LamArena, root: Lam) -> (LamArena, Lam) {
 
 /// `root` lowered as a unit (`lower_with`), as `names_of` and
 /// `adopted_nodes_of` read it.
-fn lower_for_names(arena: &LamArena, root: Lam, resolver: &crate::js_ir::ModulePathResolver, inline: bool, jsx_preserve: bool) -> Lowered {
+fn lower_for_names(
+    arena: &LamArena,
+    root: Lam,
+    resolver: &crate::js_ir::ModulePathResolver,
+    inline: bool,
+    jsx_preserve: bool,
+    locations: Option<&mut crate::lambda::LamLocTable>,
+) -> Lowered {
     let input = bridge::import_for_lowering(arena, root).expect("lowering input");
-    lower_with(input, Options { resolver: Some(resolver), cross_module_inline: inline, jsx_preserve, ..Options::default() }).expect("the lowering supports the unit")
+    lower_with(
+        input,
+        Options {
+            locations,
+            resolver: Some(resolver),
+            cross_module_inline: inline,
+            jsx_preserve,
+            ..Options::default()
+        },
+    )
+    .expect("the lowering supports the unit")
 }
 
 /// `Log::adopted_nodes` of `root` lowered as a unit: whether an input
 /// reaches a site of G10 (`names::adopt`).
 fn adopted_nodes_of(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::ModulePathResolver>) -> usize {
     let default = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-    let lowered = lower_for_names(&arena, root, resolver.unwrap_or(&default), false, false);
+    let lowered = lower_for_names(&arena, root, resolver.unwrap_or(&default), false, false, None);
     lowered.program.arena.js_scope.as_ref().expect("lowering scope").names.adopted_nodes
 }
 
@@ -2554,7 +2656,7 @@ fn the_naming_log_agrees_on_the_import_of_a_dropped_external_value() {
     let end = export_of(&mut a, f);
     let root = a.let_(LetKind::Strict, f, function, end);
     let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-    let lowered = lower_for_names(&a, root, &resolver, false, false);
+    let lowered = lower_for_names(&a, root, &resolver, false, false, None);
     assert_eq!(lowered.modules.len(), 1);
     let names: Vec<_> = lowered.program.arena.vars.printed.iter().flatten().map(|name| name.to_string()).collect();
     assert_eq!(names, ["Ext$1"]);
@@ -2588,7 +2690,7 @@ fn an_import_without_a_reference_shadows_no_global() {
         let rest = a.seq_raw(second, end);
         let root = a.seq_raw(first, rest);
         let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-        let lowered = lower_for_names(&a, root, &resolver, false, false);
+        let lowered = lower_for_names(&a, root, &resolver, false, false, None);
         assert_eq!(lowered.modules.len(), 1);
         assert_eq!(lowered.switch_stats.globals_qualified, usize::from(read), "read={read}");
     }
@@ -2679,6 +2781,7 @@ fn the_naming_log_agrees_on_a_closure_dropped_before_the_function_around_it_clos
 /// P1, P3, P4, P5, P2, P6). Returns the text.
 fn shadow_after_substitution(build: impl Fn(&mut LamArena) -> Lam + Copy) -> String {
     let (text, _) = new_text(build, None, &[2, 6]);
+    splice_tests::on_both(build);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     text
 }
@@ -2746,6 +2849,7 @@ fn an_assigned_element_the_substitution_pass_binds_shadows_the_global() {
     };
     let assignable = std::iter::once(x).collect();
     let (text, _) = new_text(build, None, &[2, 6]);
+    splice_tests::on_both(build);
     assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     assert!(text.contains("  let t_0 = x;\n"), "{text}");
     assert!(text.contains("ext(t_0, globalThis.t_0)"), "{text}");
@@ -2873,7 +2977,7 @@ fn shadow_counts(count: usize, build: impl Fn(&mut LamArena, usize) -> Lam) -> (
     let end = export_of(&mut a, run);
     let root = a.let_(LetKind::Strict, run, function, end);
     let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-    let stats = lower_for_names(&a, root, &resolver, false, false).switch_stats;
+    let stats = lower_for_names(&a, root, &resolver, false, false, None).switch_stats;
     (stats.globals_qualified, stats.global_steps)
 }
 

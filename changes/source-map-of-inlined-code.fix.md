@@ -1,0 +1,1 @@
+- A source map follows an edit of another file it points into: code inlined from another module, or its externals. A build after an edit that only moved lines there kept the old positions.

@@ -781,18 +781,37 @@ fn random_units_print_as_the_backend_in_use_prints_them() {
     let seeds = std::env::var("SPLICE_SEEDS").ok().and_then(|seeds| seeds.parse().ok()).unwrap_or(2_000u64);
     // A second range: `SPLICE_FROM`.
     let from = std::env::var("SPLICE_FROM").ok().and_then(|from| from.parse().ok()).unwrap_or(0u64);
+    let mut failures = Failures::default();
     for seed in from..from + seeds {
-        if let Some(unit) = random_unit(seed, false, false) {
+        if let Some(unit) = failures.of(seed, || random_unit(seed, false, false)) {
             changed += usize::from(unit.spliced);
             rested += usize::from(unit.rested);
             dead += usize::from(unit.left_dead);
         }
         if seed % 8 == 0 {
-            random_unit(seed, true, false);
+            failures.of(seed, || random_unit(seed, true, false));
         }
     }
+    failures.none();
     println!("{seeds} units: {changed} spliced, {rested} with a rest, {dead} that differ by what is left dead");
     assert!(changed * 2 > seeds as usize && rested * 5 > seeds as usize && dead * 100 <= seeds as usize, "{changed} {rested} {dead}");
+}
+
+/// The random units of a test that failed. The test goes on to its last unit, so
+/// that a run says how many fail and not only which is the first.
+#[derive(Default)]
+pub(super) struct Failures(Vec<u64>);
+impl Failures {
+    /// What `unit` gives for `seed`; nothing when it panics, which is noted.
+    pub(super) fn of<T: Default>(&mut self, seed: u64, unit: impl FnOnce() -> T) -> T {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(unit)).unwrap_or_else(|_| {
+            self.0.push(seed);
+            T::default()
+        })
+    }
+    pub(super) fn none(self) {
+        assert!(self.0.is_empty(), "{} units fail, of the seeds {:?}", self.0.len(), self.0);
+    }
 }
 
 pub(super) fn id(name: &str, stamp: i32) -> Ident {
@@ -849,6 +868,17 @@ pub(super) fn lowered_from(a: &LamArena, root: Lam) -> Lowered {
     state.complete(Cx::value(), probed)
 }
 
+/// The unit `let run = <build>`, exported, on both implementations of the
+/// interface: equal texts (`shadow_oxc::compare`).
+pub(super) fn on_both(build: impl Fn(&mut LamArena) -> Lam) {
+    let mut a = LamArena::new();
+    let root = build(&mut a);
+    let (unit, root) = unit_of_function(a, root);
+    if compared_names(unit, root, None, false, false, None).is_none() {
+        println!("the naming pass does not support the unit; its texts are compared");
+    }
+}
+
 /// One rule through both pipelines: equal texts after the tail-call pass and
 /// after every pass. Returns the body the first prints for `run`, and how
 /// many calls took a function.
@@ -859,6 +889,7 @@ pub(super) fn rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usiz
     let text = new_text(build, None, &[]).0;
     assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 5], &assignable));
     assert_eq!(new_text(build, None, &[2, 6]).0, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
+    on_both(build);
     let text = text.trim_start().split("\n\nexport").next().unwrap().to_string();
     (text, spliced_by(build).spliced)
 }
@@ -1737,4 +1768,96 @@ pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 6]; 2] {
         assert!(shaken.is_clear(), "the next unit has other rows");
     }
     allocations
+}
+
+/// `build` by [`rule`], and the names of its unit against the naming pass.
+fn rule_and_names(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
+    let mut a = LamArena::new();
+    let root = build(&mut a);
+    let (unit, root) = unit_of_function(a, root);
+    names_agree(unit, root, None, false);
+    rule(build)
+}
+
+/// What a call passes stands in the test of an `if` without statements, and in a
+/// value that is dropped: an effect stays and runs once, and a divisor that
+/// becomes a literal decides whether the division does. The builder reads both
+/// purities of such a value when it applies its rules.
+#[test]
+fn an_argument_in_a_value_nobody_reads_keeps_its_effect() {
+    use crate::lambda::lam_primitive::Primitive as P;
+    for in_test in [false, true] {
+        for passed in ["an effect", "a variable", "zero", "two"] {
+            let build = |a: &mut LamArena| with_f_of(a, |a, _, p, q| {
+                let (one, by) = (a.var(id("b", 2)), a.var(p));
+                let value = a.prim_raw(P::Pdivfloat, &[one, by], LamLoc::NONE);
+                let first = if in_test {
+                    // Its branch is empty once the pure declaration is gone.
+                    let (seven, unit, empty) = (int(a, 7), a.unit(), a.unit());
+                    let branch = a.let_(LetKind::Strict, id("z", 140), seven, unit);
+                    a.if_raw(value, branch, empty)
+                } else {
+                    value
+                };
+                let second = ext_of(a, &[q]);
+                let body = a.seq_raw(first, second);
+                lambda(a, &[p, q], body)
+            }, |a, f| {
+                let first = match passed {
+                    "an effect" => ext_call(a, &[]),
+                    "a variable" => a.var(id("a", 1)),
+                    "zero" => a.const_(C::Float("0.".into())),
+                    _ => a.const_(C::Float("2.".into())),
+                };
+                let second = int(a, 1);
+                call_of(a, f, &[first, second])
+            });
+            let (text, spliced) = rule_and_names(build);
+            assert_eq!(spliced, 1, "{in_test} {passed}: {text}");
+            assert_eq!(text.matches("ext()").count(), usize::from(passed == "an effect"), "{in_test} {passed}: {text}");
+        }
+    }
+}
+
+/// Neither the shake nor the splice asks of each level of a nest what is below
+/// it, though no compound statement's row says it: on both implementations, a
+/// nest of `if`s around a call that is spliced, in a function and at the top.
+#[test]
+fn ten_thousand_nested_statements_are_read_a_few_times_each() {
+    let run = |count: usize| {
+        let mut a = LamArena::new();
+        let nest = |a: &mut LamArena, mut inner: Lam, end: fn(&mut LamArena) -> Lam| {
+            for _ in 0..count {
+                let (test, other) = (a.var(Ident::new("ext", 13, IdentFlags::NONE)), end(a));
+                inner = a.if_raw(test, inner, other);
+            }
+            inner
+        };
+        let function = with_f(&mut a, |a, f| {
+            let called = f_of_a_and_one(a, f);
+            nest(a, called, |a| int(a, 2))
+        });
+        let effect = ext_call(&mut a, &[]);
+        let top = nest(&mut a, effect, |a| a.unit());
+        let run = id("run", 9);
+        let end = export_of(&mut a, run);
+        let rest = a.seq_raw(top, end);
+        let body = a.let_(LetKind::Strict, run, function, rest);
+        let global = js_global(&mut a, "globalThis");
+        let value = member(&mut a, global, "ext");
+        let root = a.let_(LetKind::Strict, Ident::new("ext", 13, IdentFlags::NONE), value, body);
+        let input = || bridge::import_for_lowering(&a, root).unwrap();
+        let rows = lower(input(), None, false).unwrap();
+        assert_eq!(rows.switch_stats.splice.spliced, 1);
+        let allocator = oxc_allocator::Allocator::default();
+        let js = super::super::js_oxc::Oxc::new(&allocator, Default::default());
+        let oxc = lower_on(js, input(), Options::default()).unwrap();
+        assert_eq!(oxc.switch_stats.splice.spliced, 1);
+        [rows.js.steps, oxc.js.b.steps]
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    for (name, small, large) in [("rows", small[0], large[0]), ("oxc", small[1], large[1])] {
+        println!("{name}: {small} {large}");
+        assert!(large <= 10 * small + 100, "{name}: {small} {large}");
+    }
 }

@@ -9005,8 +9005,8 @@ implementations up to the last use of the interface and gives
 **Decision 7: the first refusal is kept.** `Oxc::refused` holds the first
 `Unsupported`; the call that met it returns what it was given, and the unit ends
 with `Err` and that reason, which a test reports as its failure. After part V2
-what can refuse is a source location `oxc_codegen` has no token for (T6y) and raw
-JavaScript where it cannot stand.
+what can refuse is raw JavaScript where it cannot stand, and a source map with more
+rows than a span can number (T6y).
 *Rejected.* `Result` in the interface: every call of the lowering would test it.
 A panic: check mode has to count the units given up and go on.
 
@@ -9025,9 +9025,10 @@ were drafted; each is a fact the row's constructor has.
 - The payload of a bigint is the `StrId` of its digits, zero today:
   `Js::bigint` reads it.
 - `Js::located` and `Js::location` are asked in units without a source map too.
-  The span of a located node is the index of its location in a table of `Oxc`,
-  and the builder refuses one it cannot print only in a unit that has a source
-  map.
+  A located node holds the lowering's handle (`Builder::locate`, "T6y as built"),
+  which `Js::location` gives back. The map is made from the table of the unit's
+  locations as it is after the lowering, which adds those of what it inlines from
+  other modules.
 
 *Rejected.* The member in `fact` and the site found by a search: a site is asked
 for once per reference.
@@ -9312,8 +9313,7 @@ ends in.
 #### T6j: the rules of the primitives
 
 `emit/rules_m.rs`: J-M0 and J-M2 to J-M13, one function for each function of
-`Js` that had its rule on rows only. `project` (J-M11) is still owed: it goes in
-when fields are found by name. J-M1 is in `emit/rules_logic.rs`, J-M14 in
+`Js` that had its rule on rows only. J-M1 is in `emit/rules_logic.rs`, J-M14 in
 `emit/rules_s.rs`.
 
 | Rule | Reads | Gives |
@@ -9324,7 +9324,7 @@ when fields are found by name. J-M1 is in `emit/rules_logic.rs`, J-M14 in
 | J-M4 to J-M6 `int_add`, `int_mul`, `int_pow` | two literals; for `*` a zero beside a value without effect, a power of two | the literal wrapped to 32 bits, `<<`, or the operator and `\| 0` |
 | J-M7, J-M8 `int_lsl`, `int_lsr`, `int_xor`, `int_and` | two literals (not for `&`); a needless `>>> 0` or `\| 0` below | the literal, or the operator with less below it |
 | J-M9, J-M10 `typeof_`, `bnot` | the literal | its type, its complement |
-| J-M11 `poly_var` | a literal without effect | the name or the payload, else the read |
+| J-M11 `project`, `poly_var` | a literal without effect | the element `TagInfo::field_at` finds, `undefined` for a field that is not written, else the read |
 | J-M12 `template` | the strings and templates among the values | one template with their text in it |
 | J-M13 `int_div`, `int_mod` | the divisor; a length by 2 | the literal, `>> 1`, the call that throws for zero, or the operator |
 
@@ -9342,8 +9342,8 @@ when fields are found by name. J-M1 is in `emit/rules_logic.rs`, J-M14 in
    overflowed there in a debug build; they mask now, as a release build did.
 3. *A comma that keeps both parts stays the node it was*, with its location
    (`{x with expression_desc = Seq (u, v)}`); J-M1 is not asked.
-4. *`Ground` has five questions more*: the source of a template, a segment of the
-   one being made, its end, its segments, and the call of
+4. *`Ground` has six questions more*: the source of a template, a segment of the
+   one being made, its end, its segments, the tag of a block, and the call of
    `Primitive_int`, whose import and call information are the lowering's.
 
 #### T6: forms where OCaml's program does not run
@@ -10061,7 +10061,7 @@ too: `%unsafe_to_method` keeps the unit parameter (`raw_lambda/convert.rs`,
   the one `finish_of` gives. A label is an id: `Js` gives its `StrId`.
   `jsx_element` is `jsx` with an `Element` made from the `JsxHeader`.
   `Js::jsx_head` still needs the owner column. `Js` has no span: `locate` and
-  `locate_statement` take one and refuse what has no token. `Js::raw` makes a
+  `locate_statement` take a `LamLoc`. `Js::raw` makes a
   variable for the piece (`new_var_id`), which the replay does not name; a
   variable that is printed without a name fails an assertion of `print`.
 

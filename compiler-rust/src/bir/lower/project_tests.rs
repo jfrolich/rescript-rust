@@ -1,6 +1,6 @@
 //! The block projections and the dead marks (`project.rs`) against the pass
 //! of the backend in use, `lambda/js_pass_flatten_and_mark_dead.rs`.
-use super::splice_tests::{Shape, at_two_sizes, call_of, ext_of, id, int, lambda, legacy_copied, lowered_by, member, new_copied, random_unit, rest_of, rule, unit_from, warm_end};
+use super::splice_tests::{Failures, Shape, at_two_sizes, call_of, ext_of, id, int, lambda, legacy_copied, lowered_by, member, new_copied, random_unit, rest_of, rule, unit_from, warm_end};
 use super::*;
 use crate::lambda::LamLoc;
 
@@ -411,13 +411,15 @@ fn an_item_in_the_tag_of_a_preserved_element_stays() {
         let (run, function) = (id("run", 900), build(&mut a));
         let end = export_of(&mut a, run);
         let root = a.let_(LetKind::Strict, run, function, end);
-        let lowered = lower_for_names(&a, root, &resolver, false, preserve);
+        let lowered = lower_for_names(&a, root, &resolver, false, preserve, None);
         let program = bridge_j::export_lowered(&lowered.program).expect("the lowered program exports").program;
         let text = crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false);
         let legacy = legacy_text_assigning(build, &[1, 3, 4, pass], &Default::default());
         assert_eq!([&text, &legacy].map(|text| text.matches("t[0]").count()), [stay; 2], "{text}\n{legacy}");
         assert!(text.contains("title") && legacy.contains("title"), "{text}\n{legacy}");
         assert_eq!(lowered.switch_stats.projected.projected_reads, 2 - stay);
+        // The same on the builder over oxc nodes.
+        compared_names(a, root, Some(&resolver), false, preserve, None);
     }
 }
 
@@ -456,6 +458,7 @@ fn a_copy_of_a_function_reads_its_own_blocks() {
         let body = group(a, names, body);
         lambda(a, &[first()], body)
     };
+    super::splice_tests::on_both(build);
     let text = new_copied(build, &[]);
     let shared = legacy_copied(build, &[1, 3, 4, 5], &Default::default());
     assert_eq!(text, shared);
@@ -582,6 +585,7 @@ fn an_element_declared_in_a_block_statement_shadows_a_global() {
         };
         rule(build);
         let (text, marked) = new_text(build, None, &[2, 6]);
+        super::splice_tests::on_both(build);
         assert!(marked == 1 && text.contains("ext(t_0$1, globalThis.t_0)") && text.contains("return t_0;"), "{text}");
     }
 }
@@ -686,19 +690,21 @@ fn random_units_with_blocks_print_as_the_backend_in_use_prints_them() {
     let read = |name: &str, default: u64| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default);
     let (seeds, from) = (read("PROJECT_SEEDS", 2_000), read("PROJECT_FROM", 0));
     let (mut compared, mut reads, mut bound, mut programs) = (0, 0, 0, 0);
+    let mut failures = Failures::default();
     for seed in from..from + seeds {
-        if let Some(unit) = random_unit(seed, false, true) {
+        if let Some(unit) = failures.of(seed, || random_unit(seed, false, true)) {
             compared += 1;
             reads += usize::from(unit.projected.projected_reads != 0);
             bound += usize::from(unit.projected.projected_bound != 0);
         }
         if seed % 8 == 0 {
-            random_unit(seed, true, true);
+            failures.of(seed, || random_unit(seed, true, true));
         }
         if seed % 4 == 0 {
-            programs += usize::from(random_program(seed));
+            programs += usize::from(failures.of(seed, || random_program(seed)));
         }
     }
+    failures.none();
     println!("{seeds} units: {compared} compared, {reads} with a read replaced, {bound} with an element declared; {programs} programs of {} changed", seeds.div_ceil(4));
     assert!(reads * 4 > seeds as usize && bound * 4 > seeds as usize && programs * 16 > seeds as usize, "{reads} {bound} {programs}");
 }
@@ -889,6 +895,7 @@ fn a_global_in_a_declaration_that_is_not_printed_is_decided() {
         };
         rule(build);
         let (text, marked) = new_text(build, None, &[2, 6]);
+        super::splice_tests::on_both(build);
         assert!(marked == 1 && text.contains("let location = ext();"), "{text}");
     }
 }

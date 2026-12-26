@@ -38,7 +38,7 @@ use std::cell::OnceCell;
 pub struct Tables<'a> {
     pub c: &'a mut Checker,
     pub scopes: &'a mut Scopes,
-    pub decls: &'a Decls,
+    pub decls: &'a mut Decls,
     pub st: &'a mut AnnotState,
     /// `WalkState::schemes`.
     pub schemes: &'a [Scheme],
@@ -330,7 +330,7 @@ impl Includes {
         let at = binder.0 as usize;
         let origin = Origin {
             unit: pair.unit,
-            spelling: NONE,
+            instance: NONE,
         };
         if row.kind == SignatureKind::Type {
             tables.scopes.mark_type(binder);

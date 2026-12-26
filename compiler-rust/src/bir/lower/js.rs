@@ -58,8 +58,8 @@ pub type Pools = Bir;
 pub struct Mark(pub(crate) u32);
 
 /// What [`Js::references`] finds below an expression: a reference to a
-/// variable or to an imported module with the id of its node (a key: what
-/// [`Js::owner`] climbs from), or a function literal, which is not
+/// variable or to an imported module with the id of its node (a key, see
+/// [`Js::jsx_head`]), or a function literal, which is not
 /// entered. 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found {
@@ -112,6 +112,17 @@ pub enum Replacement {
     Element(u32),
     /// `undefined`.
     Undefined,
+}
+
+/// What [`Js::toward_tag`] says. 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagStep {
+    /// Not yet known: ask for this node.
+    Up(u32),
+    /// The tag is a member or an item, and this is in it.
+    InTag,
+    /// It stands in no tag that is one.
+    Outside,
 }
 
 /// The expression half of the interface.
@@ -171,6 +182,10 @@ pub trait Js {
     fn qualified_of(&self, a: &Pools, r: Self::Ref<'_>) -> Option<(ImportId, Option<StrId>)>;
     /// The name and position of a member read. O(1).
     fn member_of(&self, a: &Pools, r: Self::Ref<'_>) -> Option<(StrId, FieldPos)>;
+    /// The function literal `value` as a method (`@this`): its first parameter,
+    /// if it has one, is what its body calls `this`. Its header says so too.
+    /// O(parameters).
+    fn make_method(&mut self, a: &mut Pools, value: &mut Self::E);
     /// The header of a function literal. O(1).
     fn function_of(&self, a: &Pools, r: Self::Ref<'_>) -> Option<FuncId>;
     /// The `JsId` of a call, an object, a block, a template, a tagged
@@ -202,18 +217,10 @@ pub trait Js {
 
     // ---- Reading by id (T6q) ----
 
-    /// The id of the node that `id` is an operand of, or of the statement
-    /// that holds it; `None` for a node nothing holds. `id` is an
-    /// expression's or a statement's ([`Js::id`], a site's node, a
-    /// variable's binder). O(1).
-    fn owner(&self, a: &Pools, id: u32) -> Option<u32>;
-    /// The kind of the node `id`, an expression's or a statement's. O(1).
-    fn kind_of(&self, a: &Pools, id: u32) -> Kind;
     /// When the node `id` is the runtime callee or the tag of a JSX element
     /// (its first or its second operand): which of the two, and the
     /// element's information. `None` for any other node, an operand of a
-    /// JSX element after its second too. `id` is a key ([`Js::id`], the top
-    /// of a climb with [`Js::owner`]); the element is not handed out. O(1):
+    /// JSX element after its second too. `id` is a key ([`Js::id`]); the element is not handed out. O(1):
     /// one read of the owner and two comparisons, no scan of its operands;
     /// counts no step. An implementation that owns its nodes writes the
     /// fact beside the owner where the element is built. (THREE_TREES
@@ -221,6 +228,15 @@ pub trait Js {
     /// `names.rs`, `Log::unprinted`, the top of the climb from a reference
     /// in a unit that preserves JSX.)
     fn jsx_head(&self, a: &Pools, id: u32) -> Option<(JsxHead, JsId)>;
+    /// The read `x.f`, by any position and of a tag too, whose object is the node
+    /// `id`. O(1); counts no step. (`names.rs`, `Log::unprinted`: the chain
+    /// from a reference to a JSX element.)
+    fn dot_above(&self, a: &Pools, id: u32) -> Option<u32>;
+    /// One turn of the way from the node `id` to the tag of a JSX element it
+    /// stands in, in a unit that preserves JSX: `id` is an operand in a chain of
+    /// reads, or anywhere on the way that the last turn gave. O(1); counts no
+    /// step. (`project.rs`, `in_tag`.)
+    fn toward_tag(&self, a: &Pools, id: u32) -> TagStep;
     /// The read `x[i]` with a literal `i`, or `x.f`, whose object is the
     /// reference with the id `reference`. `None` for a reference that is
     /// anything else, the object of a block's tag ([`Js::dot`] with `tag`)
@@ -249,6 +265,16 @@ pub trait Js {
     /// is next descended. Nothing is allocated once the node storage has its
     /// capacity. (js_pass_flatten_and_mark_dead.ml:270-317; `project.rs`.)
     fn replace_read(&mut self, a: &mut Pools, reference: u32, with: Replacement);
+    /// What [`Js::replace_read`] was given is written: called once after the
+    /// last of them, with every list in place, before anything reads the
+    /// statements again. Nothing on rows, which write at once; an implementation
+    /// that cannot reach a node by its id reads the expressions of the unit, only
+    /// in one that has a replaced read. (`mod.rs`, after `project`: the shake
+    /// asks for the purity and the references of what stands there.)
+    fn write_reads(&mut self, a: &mut Pools);
+    /// The site of the reference with the id `reference` (`scope::Scope::site`).
+    /// O(1).
+    fn site_of(&self, a: &Pools, reference: u32) -> u32;
     /// One above the largest id a node of the unit has now: the size of a
     /// table indexed by id. O(1). (T6q: `project.rs`.)
     fn id_bound(&self, a: &Pools) -> u32;
@@ -429,7 +455,7 @@ pub trait Js {
     fn copy_members(&mut self, a: &mut Pools, r: Self::Ref<'_>, made: impl FnMut(u32)) -> Self::E;
     /// Every reference and every function literal at or below `e`, each
     /// given to `visit` once with the implementation, to read by key
-    /// ([`Js::owner`], [`Js::kind_of`], [`Js::jsx_head`]), and with the
+    /// ([`Js::jsx_head`], [`Js::dot_above`]), and with the
     /// pools: a reference to a variable, a
     /// reference to an imported module, the header of a function literal.
     /// A function literal is not entered. The variable an assignment
