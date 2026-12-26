@@ -717,6 +717,8 @@ tests/tests ModuleType tests/tests/src/modtype_abbreviation_constraint_target.re
 tests/tests ModuleType tests/tests/src/modtype_abbreviation_submodule.res
 tests/tests ModuleType tests/tests/src/modtype_abbreviation_submodule_interface.res
 tests/tests ModuleType tests/tests/src/modtype_abbreviation_submodule_interface.resi
+tests/tests ModuleType tests/tests/src/modtype_name_bound_again.res
+tests/tests Module tests/tests/src/modtype_name_bound_again_test.res
 tests/tests ModuleType tests/tests/src/module_alias_test.res
 tests/tests Compiled tests/tests/src/module_as_class_ffi.res
 tests/tests Checked tests/tests/src/module_as_function.res
@@ -726,6 +728,8 @@ tests/tests Module tests/tests/src/module_lookup_order_items.res
 tests/tests Checked tests/tests/src/module_lookup_order_target.res
 tests/tests Expression tests/tests/src/module_lookup_order_test.res
 tests/tests ModuleType tests/tests/src/module_missing_conversion.res
+tests/tests Checked tests/tests/src/module_named_as_its_file.res
+tests/tests Expression tests/tests/src/module_named_as_its_file_test.res
 tests/tests ModuleType tests/tests/src/module_parameter_test.res
 tests/tests ModuleType tests/tests/src/module_shared_signature.res
 tests/tests Checked tests/tests/src/module_sibling_alias.res
@@ -740,6 +744,9 @@ tests/tests ModuleType tests/tests/src/module_type_of_constrained.res
 tests/tests Expression tests/tests/src/module_type_of_constrained_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_nested_test.res
 tests/tests Checked tests/tests/src/module_type_of_nested_types.res
+tests/tests Checked tests/tests/src/module_type_of_numbering.res
+tests/tests ModuleType tests/tests/src/module_type_of_numbering_copy.res
+tests/tests Module tests/tests/src/module_type_of_numbering_test.res
 tests/tests Expression tests/tests/src/more_poly_variant_test.res
 tests/tests Compiled tests/tests/src/more_uncurry.res
 tests/tests Expression tests/tests/src/move_ref_assignment.res
