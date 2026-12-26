@@ -43,6 +43,9 @@ const CODE_DOUBLE_LITTLE: u8 = 0x0C;
 const CODE_CUSTOM_FIXED: u8 = 0x19;
 const CUSTOM_INT32_ID: &[u8] = b"_i\0";
 
+/// The block a [`OcamlValue::Cycle`] stands for, set when it is read to its end.
+type CycleTarget = Arc<OnceLock<(u8, Weak<[OcamlValue]>)>>;
+
 /// A generic OCaml value read from the Marshal format.
 #[derive(Debug, Clone)]
 pub enum OcamlValue {
@@ -56,7 +59,7 @@ pub enum OcamlValue {
     /// A 64-bit float
     Float(f64),
     /// A block met again below itself ([`OcamlValue::target`]).
-    Cycle(Arc<OnceLock<(u8, Weak<[OcamlValue]>)>>),
+    Cycle(CycleTarget),
 }
 
 /// Owned string contents.
@@ -279,7 +282,7 @@ pub struct MarshalReader {
     obj_table: Vec<OcamlValue>,
     /// The blocks not read to their end that were met again, outermost first:
     /// their indices in `obj_table`, and what their references share.
-    cycles: Vec<(usize, Arc<OnceLock<(u8, Weak<[OcamlValue]>)>>)>,
+    cycles: Vec<(usize, CycleTarget)>,
 }
 
 impl MarshalReader {

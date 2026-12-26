@@ -1712,6 +1712,57 @@ mod tests {
         assert_eq!(args[..], [ty]);
     }
 
+    /// `tests/fixtures/Cyc.cmi` is the file OCaml's compiler writes for
+    ///
+    /// ```rescript
+    /// let rec f = (x: int) => #a(f(x))
+    /// let rec g = (x: int) => {"m": g(x)}
+    /// ```
+    ///
+    /// The variant `f` returns holds itself, and so does the object of `g`.
+    #[test]
+    fn recursive_types_of_an_ocaml_file_are_closed() {
+        use crate::types::decl::SignatureItem;
+        use crate::types::type_expr::{RowField, TypeDesc};
+        let bytes = include_bytes!("../../tests/fixtures/Cyc.cmi");
+        let cmi = crate::cmi::cmi_format::read_cmi_from_bytes(bytes, "Cyc.cmi").unwrap();
+        let ctx = TypeContext::new(Arc::new(crate::context::IdGenerator::new()));
+        let signature = SigReadContext::new(&ctx).read_signature(&cmi.cmi_sign);
+        let result_of = |index: usize| {
+            let SignatureItem::SigValue(_, value) = &signature[index] else {
+                panic!("a value");
+            };
+            let TypeDesc::Tarrow { ret, .. } = *ctx.get_desc(ctx.repr(value.val_type)) else {
+                panic!("a function");
+            };
+            ctx.repr(ret)
+        };
+        let variant = result_of(0);
+        let desc = ctx.get_desc(variant);
+        let TypeDesc::Tvariant(row) = &*desc else {
+            panic!("a variant");
+        };
+        let row = ctx.row_desc(row);
+        let argument = match &row.row_fields[0].1 {
+            RowField::Rpresent(Some(ty)) => *ty,
+            RowField::Reither { types, .. } => types[0],
+            _ => panic!("a tag with an argument"),
+        };
+        assert_eq!(ctx.repr(argument), variant);
+        let object = result_of(1);
+        let TypeDesc::Tobject { fields } = *ctx.get_desc(object) else {
+            panic!("an object");
+        };
+        let TypeDesc::Tfield { typ, .. } = *ctx.get_desc(ctx.repr(fields)) else {
+            panic!("a field");
+        };
+        let mut member = ctx.repr(typ);
+        if let TypeDesc::Tpoly { body, .. } = *ctx.get_desc(member) {
+            member = ctx.repr(body);
+        }
+        assert_eq!(member, object);
+    }
+
     /// `Ast_payload.semantic_string_of_payload` reads braces and backquoted
     /// strings without interpolation; an interpolated one is no string.
     #[test]
