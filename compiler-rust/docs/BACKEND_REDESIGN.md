@@ -414,9 +414,9 @@ layout, the printer makes decisions that change the program text in ways a
 reformat does not absorb. They are listed here because stage S1 must move
 every one of them out of the printer.
 
-Naming (`NameScope`, `add_ident`, `ident_name`, `module_ident_name`,
+Naming (`NameScope`, `add_name`, `add_unstamped_name`, `ident_name`, `module_ident_name`,
 `with_reserved_ident_scope`, `function_reserved_idents`,
-`reserve_idents_in_current_scope`, `reserve_js_names`, `fresh_scoped_name`):
+`reserve_idents_in_current_scope`, `reserve_js_names`):
 
 - An identifier's printed name is chosen the first time it is printed in a
   scope. Its base is `convert_ident_atom(name)` (keyword and operator
@@ -1540,7 +1540,7 @@ Algorithm (each line names the function it replaces):
    scope, use it. Otherwise take the mangled base
    (`convert_ident_atom`), and pick the first of `base`, `base$1`, ... not
    used in the scope and, for suffixed candidates, not reserved
-   (`add_ident`).
+   (`add_name`).
 5. Entering a function: compute its free variables (once per function;
    `FreeVarScratch`), add the function's own binding, sort by `(order, name)`,
    name each in the enclosing scope if unnamed, then open a scope seeded with
@@ -1549,7 +1549,7 @@ Algorithm (each line names the function it replaces):
    where today reserves first (`print_variable_declaration` reserves the
    function's environment before naming the binding), parameters before body,
    `for` variable before bounds, `catch` variable before handler.
-7. Fresh names the printer invents (`fresh_scoped_name`: `i_finish`, the
+7. Fresh names the printer invents (`add_name`: `i_finish`, the
    `this` binding of methods) are created here in the same positions.
 
 Data: `printed: Vec<Name>` indexed by variable; a scope is a small map from

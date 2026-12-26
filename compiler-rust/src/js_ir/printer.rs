@@ -12,6 +12,7 @@ use super::{CallKind, ForDirection, JsRawInfo, ModulePathResolver};
 use crate::binary_ast::ppx::{
     JsExpClassification, JsStmtClassification, classify_js_exp, classify_js_stmt,
 };
+use crate::emit::canonical_suffix;
 use crate::ident::Ident;
 use crate::js_ir::source_map::SourceMapBuilder;
 use crate::lambda::LamLoc;
@@ -21,6 +22,7 @@ use crate::name::Name;
 use crate::types::VariantBlock;
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::borrow::Cow;
+use std::rc::Rc;
 
 /// `Ext_pp_scope.t`: the printed names of one function scope. Lookups of
 /// identifiers printed in an enclosing scope fall through to it, as OCaml's
@@ -28,20 +30,41 @@ use std::borrow::Cow;
 #[derive(Clone, Default)]
 struct NameScope {
     ident_names: HashMap<Ident, Name>,
-    /// Per mangled name, the printed name of each stamp.
+    /// The names given out per mangled name.
     names: HashMap<Name, MangledNames>,
-    /// Every printed name in scope. Identifiers may contain `$`, so a
-    /// suffixed name like `x$1` can equal another identifier's mangled name;
-    /// new names are checked against `used` instead of being assumed fresh.
-    used: HashSet<Name>,
 }
 
-/// `Ext_pp_scope.stamps`: `next` is the first suffix to try; every suffix
-/// below it is assigned or was already taken when skipped.
+/// `Ext_pp_scope.stamps` of one mangled name `x`: which of `x`, `x$1`, `x$2`,
+/// ... are printed names of the scope. It holds no list of them: a stamp that
+/// has a name is found through `NameScope::ident_names`, and a printed name
+/// `x$1` can only be the second one of `x` or the first one of an identifier
+/// that is itself called `x$1`, so OCaml's set of all used names is not needed.
 #[derive(Clone, Default)]
 struct MangledNames {
-    next: usize,
-    stamps: Vec<(i32, Name)>,
+    /// The first suffix to try, 0 for none: every one below it is given out
+    /// or in `skipped`.
+    next: u32,
+    /// The name of stamp 0, which `reserve_idents_in_current_scope` asks for
+    /// without making it visible.
+    unstamped: Option<Name>,
+    /// The suffixes that were taken when they were tried, ascending. Shared
+    /// with the scopes that inherit them; almost always none.
+    skipped: Option<Rc<Vec<u32>>>,
+}
+
+impl MangledNames {
+    /// Whether the name with `suffix` was given out. O(log skipped).
+    fn gave(&self, suffix: u32) -> bool {
+        suffix < self.next
+            && self.skipped.as_ref().is_none_or(|skipped| skipped.binary_search(&suffix).is_err())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Suffixes tried by [`JsPrinter::add_name`] and names inherited by the
+    /// scope of a function, on this thread.
+    static NAMING_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What `level` says besides the precedence of where an expression stands. The
@@ -105,9 +128,6 @@ pub struct JsPrinter<'r> {
     /// `Ext_pp_scope.reserve`: the raw JS names the program refers to, which
     /// a suffixed name must not capture.
     reserved_js_names: HashSet<Name>,
-    /// Stamp of the next fresh identifier (`Ext_ident.create`), counting
-    /// down from -1 so it is distinct from every program identifier.
-    next_fresh_stamp: i32,
     /// Cleared scopes kept for reuse by `with_reserved_ident_scope`.
     spare_name_scopes: Vec<NameScope>,
     /// Module-path resolver used for printing import declarations.
@@ -138,7 +158,6 @@ impl<'r> JsPrinter<'r> {
             indent_str: "  ",
             name_scopes: vec![NameScope::default()],
             reserved_js_names: HashSet::default(),
-            next_fresh_stamp: -1,
             spare_name_scopes: Vec::new(),
             module_path_resolver: None,
             debug: false,
@@ -418,38 +437,65 @@ impl<'r> JsPrinter<'r> {
             .expect("printer must always have a name scope")
     }
 
-    /// `Ext_pp_scope.add_ident`: the printed name of the identifier with
-    /// mangled name `name` and `stamp` in the current scope.
-    fn add_ident(&mut self, name: Name, stamp: i32) -> Name {
-        let scope = self
-            .name_scopes
+    /// `Ext_pp_scope.add_ident` for a stamp that has no name in the current
+    /// scope: the next free one of the mangled name `name`.
+    ///
+    /// Two table lookups when `name` itself is free, and per suffix tried one
+    /// lookup, one more in the raw names, and the spelling of the candidate. A
+    /// suffix is tried once in a scope and those inside it. A scope that skips
+    /// a suffix itself first copies the list of `name`'s skipped suffixes it
+    /// inherited (`Rc::make_mut`), four bytes a suffix.
+    fn add_name(&mut self, name: Name) -> Name {
+        let Self { name_scopes, reserved_js_names, .. } = self;
+        let names = &mut name_scopes
             .last_mut()
-            .expect("printer must always have a name scope");
-        if let Some((_, printed)) = scope
-            .names
-            .get(&name)
-            .and_then(|names| names.stamps.iter().find(|(s, _)| *s == stamp))
-        {
-            return *printed;
-        }
-        let mut i = scope.names.get(&name).map_or(0, |names| names.next);
+            .expect("printer must always have a name scope")
+            .names;
+        let mut suffix = names.get(&name).map_or(0, |given| given.next);
+        let mut skipped = Vec::new();
         let printed = loop {
-            let candidate = if i == 0 {
-                name
+            #[cfg(test)]
+            NAMING_STEPS.with(|steps| steps.set(steps.get() + 1));
+            let (candidate, taken) = if suffix == 0 {
+                let taken = canonical_suffix(&name).is_some_and(|(base, suffix)| {
+                    Name::lookup(base)
+                        .and_then(|base| names.get(&base))
+                        .is_some_and(|given| given.gave(suffix))
+                });
+                (name, taken)
             } else {
-                Name::new(&format!("{name}${i}"))
+                let candidate = Name::new(&format!("{name}${suffix}"));
+                let taken = names.get(&candidate).is_some_and(|given| given.gave(0))
+                    || reserved_js_names.contains(&candidate);
+                (candidate, taken)
             };
-            if !(scope.used.contains(&candidate)
-                || (i > 0 && self.reserved_js_names.contains(&candidate)))
-            {
+            if !taken {
                 break candidate;
             }
-            i += 1;
+            skipped.push(suffix);
+            suffix += 1;
         };
-        let names = scope.names.entry(name).or_default();
-        names.next = i + 1;
-        names.stamps.push((stamp, printed));
-        scope.used.insert(printed);
+        let given = names.entry(name).or_default();
+        given.next = suffix + 1;
+        if !skipped.is_empty() {
+            Rc::make_mut(given.skipped.get_or_insert_default()).extend(skipped);
+        }
+        printed
+    }
+
+    /// `Ext_pp_scope.add_ident` for stamp 0: the name it already has in the
+    /// current scope, or [`Self::add_name`].
+    fn add_unstamped_name(&mut self, name: Name) -> Name {
+        let names = &self.current_name_scope_mut().names;
+        if let Some(printed) = names.get(&name).and_then(|given| given.unstamped) {
+            return printed;
+        }
+        let printed = self.add_name(name);
+        self.current_name_scope_mut()
+            .names
+            .get_mut(&name)
+            .expect("just named")
+            .unstamped = Some(printed);
         printed
     }
 
@@ -461,19 +507,15 @@ impl<'r> JsPrinter<'r> {
     }
 
     fn assign_scoped_ident_name(&mut self, id: &Ident, base: Name) -> Name {
-        let printed = self.add_ident(base, id.stamp());
+        let printed = if id.stamp() == 0 {
+            self.add_unstamped_name(base)
+        } else {
+            self.add_name(base)
+        };
         self.current_name_scope_mut()
             .ident_names
             .insert(*id, printed);
         printed
-    }
-
-    /// The name of a fresh identifier (`Ext_ident.create`), whose stamp no
-    /// other identifier has.
-    fn fresh_scoped_name(&mut self, base: Name) -> Name {
-        let stamp = self.next_fresh_stamp;
-        self.next_fresh_stamp -= 1;
-        self.add_ident(base, stamp)
     }
 
     /// Reserve raw JavaScript names so renamed locals cannot capture them.
@@ -679,7 +721,7 @@ impl<'r> JsPrinter<'r> {
                 // cardinal-based counter).
                 let id_name = self.ident_name(&id);
                 let finish_binding = for_range_finish_needs_binding(a, end).then(|| {
-                    self.fresh_scoped_name(finish_name(id.name_atom().as_str(), &mut String::new()))
+                    self.add_name(finish_name(id.name_atom().as_str(), &mut String::new()))
                 });
 
                 self.write("for ");
@@ -1125,9 +1167,8 @@ impl<'r> JsPrinter<'r> {
                 .find_map(|scope| scope.names.get(&mangled))
                 .cloned()
                 .expect("a function's environment is printed in the enclosing scope");
-            scope
-                .used
-                .extend(names.stamps.iter().map(|(_, printed)| *printed));
+            #[cfg(test)]
+            NAMING_STEPS.with(|steps| steps.set(steps.get() + 1));
             scope.names.insert(mangled, names);
         }
 
@@ -1136,7 +1177,6 @@ impl<'r> JsPrinter<'r> {
         let mut scope = self.name_scopes.pop().expect("pushed above");
         scope.ident_names.clear();
         scope.names.clear();
-        scope.used.clear();
         self.spare_name_scopes.push(scope);
         out
     }
@@ -1279,7 +1319,7 @@ impl<'r> JsPrinter<'r> {
                 // environment, including stamp-0 JS globals, under its
                 // converted name.
                 let base = convert_ident_atom(ident.name_atom());
-                self.add_ident(base, 0);
+                self.add_unstamped_name(base);
             } else {
                 let _ = self.ident_name(ident);
             }
@@ -4158,12 +4198,75 @@ fn print_expression_with_jsx_preserve(a: &JsArena, expr: Expr, jsx_preserve: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ident::IdentFlags;
     use crate::js_ir::arena::*;
     use crate::js_ir::build::{exp as JE, stmt as JS};
     use crate::js_ir::op::{IdentInfo, LengthObject, MutableFlag, PropertyName, UsedStats};
     use crate::js_ir::test_util::{test_fun, test_props};
     use crate::js_ir::{CallInfo, JsRawInfo, ModuleId};
     use crate::lambda::TagInfo;
+
+    fn ident(name: &str, stamp: i32) -> Ident {
+        Ident::new(name, stamp, IdentFlags::NONE)
+    }
+
+    /// A name `x$1` is the second one of `x` or the first one of an identifier
+    /// called `x$1`: whichever comes later in a scope goes on to the next
+    /// suffix, and a function sees only the names it inherits.
+    #[test]
+    fn a_name_with_a_suffix_is_given_out_once() {
+        let j = JsArena::new();
+        let mut printer = JsPrinter::new(&j);
+        let mut name = |name, stamp| printer.ident_name(&ident(name, stamp)).to_string();
+        assert_eq!([name("x", 1), name("x", 2), name("x$1", 3)], ["x", "x$1", "x$1$1"]);
+        assert_eq!([name("y$1", 4), name("y", 5), name("y", 6)], ["y$1", "y", "y$2"]);
+        assert_eq!([name("x", 2), name("y$1", 7), name("y", 8)], ["x$1", "y$1$1", "y$3"]);
+        // `x$2` was not passed over, `y$1` was.
+        printer.with_reserved_ident_scope(&[ident("x", 1), ident("y", 5)], |inner| {
+            let mut name = |name, stamp| inner.ident_name(&ident(name, stamp)).to_string();
+            assert_eq!([name("x", 10), name("x$1", 11), name("x$2", 12)], ["x$2", "x$1$1", "x$2$1"]);
+            assert_eq!([name("y$1", 13), name("y$2", 14), name("y", 15)], ["y$1", "y$2$1", "y$4"]);
+        });
+        assert_eq!(printer.ident_name(&ident("x", 20)).as_str(), "x$2");
+        // `x$1/3` was printed `x$1$1`: a function that knows only that one has
+        // `x$1` free.
+        printer.with_reserved_ident_scope(&[ident("x$1", 3)], |inner| {
+            let mut name = |name, stamp| inner.ident_name(&ident(name, stamp)).to_string();
+            assert_eq!([name("x", 21), name("x", 22)], ["x", "x$1"]);
+        });
+    }
+
+    /// Stamp 0 has one name in a scope and those that inherit it.
+    #[test]
+    fn an_unstamped_identifier_is_reserved_once() {
+        let j = JsArena::new();
+        let mut printer = JsPrinter::new(&j);
+        printer.reserve_idents_in_current_scope(&[ident("x", 0), ident("x", 1), ident("x", 0)]);
+        printer.with_reserved_ident_scope(&[ident("x", 0)], |inner| {
+            inner.reserve_idents_in_current_scope(&[ident("x", 0)]);
+            assert_eq!(inner.ident_name(&ident("x", 2)).as_str(), "x$2");
+        });
+        assert_eq!(printer.ident_name(&ident("x", 3)).as_str(), "x$2");
+    }
+
+    /// `count` functions called `f`, each inside its own scope as well.
+    #[test]
+    fn functions_that_share_a_name_take_three_naming_steps_each() {
+        for count in [1_000, 10_000] {
+            let j = JsArena::new();
+            let mut printer = JsPrinter::new(&j);
+            let before = NAMING_STEPS.with(std::cell::Cell::get);
+            for stamp in 1..=count {
+                printer.with_reserved_ident_scope(&[ident("f", stamp)], |inner| {
+                    inner.ident_name(&ident("f", count + stamp));
+                });
+            }
+            let steps = NAMING_STEPS.with(std::cell::Cell::get) - before;
+            assert_eq!(steps, 3 * count as usize);
+            let last = printer.ident_name(&ident("f", count));
+            assert_eq!(last.as_str(), format!("f${}", count - 1));
+        }
+    }
 
     /// `P.brace_vgroup` (ext_pp.ml:178) closes on a line of its own.
     #[test]

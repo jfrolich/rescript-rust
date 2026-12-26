@@ -2,7 +2,7 @@
 //! 10.22, decisions 110 to 122): the verdict and the warnings of today's checker.
 //! Each verdict of the tables was OCaml's too.
 
-use super::bridge::rows::has_tree;
+use super::bridge::rows::missing;
 use super::decl_oracle::{Library, NewSide, Published, parsed, unit_of};
 use super::report_tests::{new_reports, todays_reports};
 use super::unit::Worker;
@@ -510,7 +510,7 @@ fn what_is_published() {
         let unit = unit_of(&arena, &structure);
         let NewSide { worker, units, .. } = &mut side;
         let mut checked = worker.check_unit(&unit, units).expect(text);
-        assert!(checked.w.modules && !has_tree(&checked, &unit), "{text}");
+        assert!(missing(&checked, &unit).is_some(), "{text}");
         let segment = checked.publish(&unit, None).map(|segment| {
             let items = &segment.signature.ordered_items;
             items.len()

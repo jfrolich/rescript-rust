@@ -3599,14 +3599,8 @@ fn resolve_module_type_through_env_path(
                         }
                     })
                 }
-            } else if let Ok(md) = env.lookup_module(path) {
-                Some(md.md_type.clone())
-            } else if let Ok(md) = env.find_module(name) {
-                Some(md.md_type.clone())
-            } else if let Ok(mtd) = env.find_modtype(name) {
-                mtd.mtd_type.clone()
             } else {
-                None
+                env.lookup_module(path).ok().map(|md| md.md_type.clone())
             }
         }
         PathView::Pdot(parent, name, _) => {

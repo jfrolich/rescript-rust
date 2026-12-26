@@ -1163,7 +1163,7 @@ impl Tables {
 /// The part of `name` before a final `$` and the number after it, when that
 /// is a positive decimal without leading zeros that fits a suffix. Cost:
 /// the bytes of `name`.
-fn canonical_suffix(name: &str) -> Option<(&str, u32)> {
+pub(crate) fn canonical_suffix(name: &str) -> Option<(&str, u32)> {
     let (prefix, suffix) = name.rsplit_once('$')?;
     if suffix.starts_with(|c: char| ('1'..='9').contains(&c))
         && suffix.bytes().all(|c| c.is_ascii_digit())
