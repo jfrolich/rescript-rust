@@ -2725,7 +2725,8 @@ impl PersistentEnv {
                 ctx,
                 &final_env,
                 &crate::types::includemod::simplify_signature(&typed_structure.str_type),
-            );
+            )
+            .ok()?;
         }
 
         let fallback_pers = tctx.persistent_env.take()?;

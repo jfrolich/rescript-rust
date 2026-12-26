@@ -944,24 +944,20 @@ impl ForeignTypes {
     ) -> Result<(), Declined> {
         let segment = &*scopes.units[row.unit as usize].segment;
         let decl = segment.type_declarations[row.declaration as usize];
-        // The row of a spelling is an alias unless it is an abbreviation.
         let info = c.types.info(row.type_index);
         let plain = info.reserved & PLAIN_PARAMS != 0;
-        if row.spelling != NONE && !keeps_its_manifest(decl) {
-            if !plain {
-                declared.start(row.type_index, declared.of[info.manifest as usize]);
-                let bits = c.types.constrained_bits.get(info.manifest as usize);
-                if let Some(&bits @ 1..) = bits {
-                    c.types.set_constrained(row.type_index, bits);
-                }
-            }
-            return Ok(());
-        }
-        if decl.manifest == NONE && plain {
+        // The row of a spelling is an alias unless it is an abbreviation: its manifest is
+        // made. Its parameters are its own, since what a constraint names has the spelling
+        // too (`Subst.type_declaration` of the components, compiler/ml/env.ml:1656-1669).
+        let written = match row.spelling == NONE || keeps_its_manifest(decl) {
+            true => decl.manifest,
+            false => NONE,
+        };
+        if written == NONE && plain {
             return Ok(());
         }
         // One template has the parameters and the manifest.
-        let root = segment.signature.roots[match decl.manifest {
+        let root = segment.signature.roots[match written {
             NONE => decl.params,
             manifest => manifest,
         } as usize];
@@ -973,7 +969,7 @@ impl ForeignTypes {
             let param = self.reference(c, template, param);
             self.params.push(param);
         }
-        let body = match decl.manifest {
+        let body = match written {
             NONE => Ty(NONE),
             _ => self.reference(c, template, root.ty),
         };
@@ -1203,7 +1199,9 @@ impl ForeignTypes {
                         }
                         ExtraDescriptor::Variant(published) => {
                             let published = segment.signature.variants[published as usize];
-                            ExtraDescriptor::Variant(self.variant(c, scopes, source, origin, published, node)?)
+                            ExtraDescriptor::Variant(
+                                self.variant(c, scopes, source, origin, published, node)?,
+                            )
                         }
                         extra @ (ExtraDescriptor::Object
                         | ExtraDescriptor::Nil
@@ -1300,7 +1298,10 @@ impl ForeignTypes {
             path => self.named_in(c, scopes, source, origin, path)?,
         };
         c.extras.variants.push(VariantRow {
-            fields: Range { start, len: fields.len },
+            fields: Range {
+                start,
+                len: fields.len,
+            },
             name,
             ..published
         });

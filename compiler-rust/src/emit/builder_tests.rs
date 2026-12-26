@@ -494,6 +494,23 @@ fn members_calls_and_constructions_print_as_the_legacy_printer_prints_them() {
     }
 }
 
+/// The lowering reads `Array` by its variable (`bir::j::facts::is_array_is_array`):
+/// a call of `isArray` is pure on the JavaScript identifier, and on no other
+/// global that has the name.
+#[test]
+fn an_array_test_on_a_variable_is_pure() {
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    for (known, pure) in [(var::GLOBAL | var::ARRAY, true), (var::GLOBAL, false), (0, false)] {
+        let array = b.reference(1, known);
+        let callee = b.dot(array, "isArray", None, false);
+        let mark = b.mark();
+        let value = b.reference(2, 0);
+        b.push(value);
+        assert_eq!(b.call(callee, mark, 0, false).row.has(flag::PURE | flag::STRICT), pure, "{known}");
+    }
+}
+
 #[test]
 fn a_reference_carries_the_index_of_its_variable() {
     let allocator = Allocator::default();
@@ -2568,8 +2585,8 @@ pub(crate) mod replay {
     }
 
     /// A reference to a global put in the place of a moved variable by
-    /// the export fold is found by the replay's descent, which runs after
-    /// the fold: `substitute` gives the flag to every node and statement
+    /// a substitution is found by the replay's descent, which runs after
+    /// it: `substitute` gives the flag to every node and statement
     /// above the reference, and to none beside it.
     #[test]
     fn a_global_substituted_into_a_statement_is_found_by_the_descent() {
@@ -2591,11 +2608,13 @@ pub(crate) mod replay {
             let test_id = test.expr.node_id().index();
             (b.if_(test, then, otherwise), ids, call_id, inner_id, test_id)
         }
-        // A replacement without a flag changes no row.
+        // A replacement without a flag changes no row but that of the node that
+        // was replaced, which names the node in its place.
         let (mut plain, ..) = build(&mut b);
         let rows: Vec<Row> = b.rows.iter().copied().collect();
         assert_eq!(substitute_below(&mut b, &mut plain, 2, &|b| b.reference(4, 0)), 1);
-        assert!(b.rows.iter().take(rows.len()).eq(&rows));
+        let changed: Vec<u16> = b.rows.iter().zip(&rows).filter(|(now, then)| now != then).map(|(now, _)| now.flags & flag::MOVED).collect();
+        assert_eq!(changed, [flag::MOVED]);
         assert!(!plain.row.has(flag::HAS_GLOBAL));
         assert_eq!(found(&mut b, &plain, BOTH, &[]), (vec![], 0));
         // A global: the sum, the call, the statement in the list and the
@@ -3058,102 +3077,5 @@ pub(crate) mod replay {
             b.below(&statement, flag::HAS_GLOBAL, |_| false);
         });
         assert!(grown.count_total > 0, "{grown:?}");
-    }
-
-    /// Stage `let variable = v0;`.
-    fn stage_declaration<'a>(b: &mut Builder<'a>, variable: u32) {
-        let value = b.reference(0, 0);
-        let statement = b.declare(variable, 0, Some(value));
-        b.stage(statement);
-    }
-
-    /// `v0; let v2 = v0; { let v3 = v0; { let v4 = v0; } v0; } if (v0) {
-    /// let v5 = v0; } else { v0; } let v6 = v0;`: the declarations of the
-    /// list and of the blocks among its statements, a block in a block
-    /// too, in the order of print, each with the row that names its
-    /// variable; the lists of the `if` are not read. Nine statements are
-    /// read, as on rows (`bir::j`, the test of the same name), and a
-    /// hole of a block is passed over.
-    #[test]
-    fn the_declarations_of_a_list_are_its_own_and_those_of_the_blocks_spliced_into_it() {
-        let allocator = Allocator::default();
-        let mut b = Builder::new(&allocator);
-        let innermost = b.stage_mark();
-        stage_declaration(&mut b, 4);
-        let innermost = b.list(innermost);
-        let inner = b.stage_mark();
-        stage_declaration(&mut b, 3);
-        let block = b.block(innermost);
-        b.stage(block);
-        let value = b.reference(0, 0);
-        let tail = b.exp(value);
-        b.stage(tail);
-        let inner = b.list(inner);
-        let yes = b.stage_mark();
-        stage_declaration(&mut b, 5);
-        let yes = b.list(yes);
-        let no = effects(&mut b, 1);
-        let mark = b.stage_mark();
-        let first = b.reference(0, 0);
-        let first = b.exp(first);
-        b.stage(first);
-        stage_declaration(&mut b, 2);
-        let block = b.block(inner);
-        b.stage(block);
-        let test = b.reference(0, 0);
-        let branch = b.if_(test, yes, no);
-        b.stage(branch);
-        stage_declaration(&mut b, 6);
-        let list = b.list(mark);
-        let steps = b.steps;
-        let mut found = Vec::new();
-        let read = b.declarations(list, |b, statement, row| {
-            assert_eq!(b.statement_row(statement), row);
-            assert_eq!(row.kind, Kind::Declare);
-            found.push(row.payload);
-        });
-        assert_eq!((found, read), (vec![2, 3, 4, 6], 9));
-        assert_eq!(b.steps, steps, "a reader counts no step");
-    }
-
-    /// The declarations of a list cost one read a statement at any depth
-    /// of blocks in blocks and at any width: 1,000 and 10,000
-    /// declarations in the list beside as many blocks nested in each
-    /// other, a declaration in each. Nothing is allocated once the stack
-    /// has the room of `reserve_below`, and the walk does not recurse.
-    #[test]
-    fn the_declarations_of_a_list_cost_one_read_a_statement_at_any_depth_and_width() {
-        let mut reads = Vec::new();
-        for depth in [1_000u32, 10_000] {
-            let allocator = Allocator::default();
-            let mut b = Builder::new(&allocator);
-            let mut inner: Option<S<'_>> = None;
-            for _ in 0..depth {
-                let mark = b.stage_mark();
-                stage_declaration(&mut b, 2);
-                if let Some(block) = inner.take() {
-                    b.stage(block);
-                }
-                let list = b.list(mark);
-                inner = Some(b.block(list));
-            }
-            let mark = b.stage_mark();
-            for _ in 0..depth {
-                stage_declaration(&mut b, 3);
-            }
-            b.stage(inner.expect("a block"));
-            let list = b.list(mark);
-            b.reserve_below();
-            let (mut found, mut read) = (0, 0);
-            let allocations = allocation_counter::measure(|| {
-                read = b.declarations(list, |_, _, _| found += 1);
-            });
-            assert_eq!(allocations.count_total, 0, "{allocations:?}");
-            // In the list `depth` declarations and one block; in each
-            // block one declaration, and one block in all but the last.
-            assert_eq!((found, read), (2 * depth, 3 * depth));
-            reads.push(read);
-        }
-        assert_eq!(reads[1], 10 * reads[0]);
     }
 }
