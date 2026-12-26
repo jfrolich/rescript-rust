@@ -12419,15 +12419,17 @@ fn pattern_contains_generalized_constructor(
             // `Env.lookup_all_constructors` on a qualified name marks its head
             // through `lookup_module_descr` (env.ml:1076-1089).
             // typecore.ml:2172: `Env.lookup_all_constructors lid.txt env`,
-            // without `?loc`.
-            mark_open_lid_use(
-                tctx.type_ctx,
-                env,
-                tctx.arena,
-                &lid_txt,
-                crate::types::env::OpenLookupKind::Component,
-                None,
-            );
+            // without `?loc`. A name alone names no module.
+            if is_qualified {
+                mark_open_lid_use(
+                    tctx.type_ctx,
+                    env,
+                    tctx.arena,
+                    &lid_txt,
+                    crate::types::env::OpenLookupKind::Component,
+                    None,
+                );
+            }
             let is_generalized = if is_qualified {
                 lookup_predef_option_constructor(&lid_txt, tctx.arena, env, tctx.type_ctx)
                     .map(|(_, desc)| desc.cstr_generalized)
