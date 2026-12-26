@@ -2,12 +2,12 @@
 //! (CHECKER_REWRITE.md 10.22, decisions 82, 94 and 135). What each asks of its type is shared with the patterns
 //! (`super::super::pattern`). (R5b-2)
 
-use super::super::decl::{MEMBER_ARGS_SHIFT, predefined_index};
+use super::super::decl::{MEMBER_ARGS_SHIFT, MEMBER_INLINE, predefined_index};
 use super::super::graph::{GENERIC, NONE, Node, TUPLE, Ty};
 use super::super::pattern::constructor;
 use super::super::scope::POSITIVE;
 use super::super::Stop;
-use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
+use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, RECORD_REQUIRED, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{DictEntry, ExpressionDesc, SpreadElement, SpreadKind};
 
@@ -172,6 +172,21 @@ impl<'a> Walker<'a> {
             let count = provided as u32;
             return Err(self.refuse(ErrorKind::ConstructorArityMismatch, loc, count));
         }
+        if flags & MEMBER_INLINE != 0 {
+            // 4751-4765.
+            let argument = arena.get_expanded_expr(written[0]);
+            let written = match &argument.pexp_desc {
+                ExpressionDesc::Pexp_ident(_) | ExpressionDesc::Pexp_record((_, None)) => true,
+                ExpressionDesc::Pexp_record((_, Some(spread))) => matches!(
+                    arena.get_expanded_expr(*spread).pexp_desc,
+                    ExpressionDesc::Pexp_ident(_)
+                ),
+                _ => false,
+            };
+            if tuple || !written {
+                return Err(self.refuse(ErrorKind::InlinedRecordExpected, loc, NONE));
+            }
+        }
         self.push_frame(node, FrameKind::Parts, walk);
         let slot = self.w.values.len();
         self.w
@@ -227,7 +242,11 @@ impl<'a> Walker<'a> {
                 _ => unreachable!("an expression with a list of parts"),
             };
             let ty = Ty(self.w.values[slots + state]);
-            return Ok(self.child(part, frame.walk.expect(ty)));
+            let member = self.w.values[base + 1];
+            let inline =
+                member != NONE && self.decls.members[member as usize].flags & MEMBER_INLINE != 0;
+            let record = if inline { RECORD_REQUIRED } else { 0 };
+            return Ok(self.child(part, frame.walk.expect(ty).with(record)));
         }
         let &[flags, member, ty, tag] = &self.w.values[base..slots] else {
             unreachable!("{PARTS} slots");

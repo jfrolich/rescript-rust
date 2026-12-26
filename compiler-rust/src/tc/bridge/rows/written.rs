@@ -7,8 +7,9 @@ use super::super::super::graph::NONE;
 use super::super::super::walk::typetexp::arrow_params;
 use super::super::forms::{Written, asked, written};
 use super::builder::Builder;
-use crate::parse_arena::{CoreTypeIdx, StrIdx};
+use crate::parse_arena::{CoreTypeIdx, LidentIdx, Located, StrIdx};
 use crate::parser::ast;
+use crate::types::path::Path;
 use crate::types::typecore::convert_arg_label_for_ctx;
 use crate::types::typedtree::{ArrowArg, EnvRef, TCoreTypeIdx, TypedCoreType, TypedCoreTypeDesc};
 
@@ -32,6 +33,35 @@ impl Builder<'_, '_> {
             params,
             tree.ptype_manifest.map(|root| self.written_type(root)),
         )
+    }
+
+    /// The records a record spreads, which the reads of the unit are made of: today's
+    /// typed tree has them at the labels they give (`make_typed_spread_label`). The
+    /// variables of an argument are read in the labels. 1 step a spread.
+    pub(super) fn spread_records(
+        &mut self,
+        tree: &ast::TypeDeclaration,
+    ) -> Vec<(Path, Located<LidentIdx>)> {
+        let ast::TypeKind::Ptype_record(labels) = &tree.ptype_kind else {
+            return Vec::new();
+        };
+        let parsed = self.parsed;
+        let spread = labels
+            .iter()
+            .filter(|label| parsed.get_string(label.pld_name.txt) == "...");
+        let mut paths = Vec::new();
+        for label in spread {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            let written = &parsed.get_core_type(label.pld_type).ptyp_desc;
+            let type_index = self.held.annotations[label.pld_type.0 as usize].type_index;
+            if let ast::CoreTypeDesc::Ptyp_constr((lid, _)) = written
+                && type_index != NONE
+            {
+                paths.push((self.types.path(type_index), lid.clone()));
+            }
+        }
+        paths
     }
 
     /// The type written at `root`, as `transl_type_aux` (typetexp.ml:281-588) gives it.

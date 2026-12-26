@@ -110,11 +110,22 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.descriptions.constructor(owner, path, position).clone()
     }
 
+    /// The constructor whose inline record the type `owner` is, if it is one. A binary
+    /// search.
+    pub(super) fn inline(&mut self, owner: u32) -> Option<Arc<ConstructorDescription>> {
+        let member = self.held.decls.constructor_of(owner)?;
+        Some(self.constructor(member))
+    }
+
     /// `Descriptions::label` of a member.
     pub(super) fn label(&mut self, member: u32) -> Arc<LabelDescription> {
         let (owner, position) = self.owner(member);
         let path = self.types.path(owner);
-        self.descriptions.label(owner, path, position).clone()
+        let constructor = self.inline(owner);
+        let inline = constructor.as_deref();
+        self.descriptions
+            .label(owner, path, position, inline)
+            .clone()
     }
 
     /// The value `resolved` that is written `lid`. One of another unit has the path and

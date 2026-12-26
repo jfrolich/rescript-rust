@@ -2,7 +2,8 @@
 use super::graph::{NONE, Node, Param, Ty};
 use super::template::Template;
 use crate::types::variant_runtime::{
-    BlockType, ClassBlocks, ClassName, Instance, ShapeAllocation, ShapeBlocks, ValueShape,
+    BlockType, ClassBlocks, ClassName, Configuration, Instance, LiteralTag, ShapeAllocation,
+    ShapeBlocks, ValueShape,
 };
 
 /// A namespace tag occupies one byte in an export row.
@@ -174,6 +175,45 @@ impl Segment {
         let layout = self.signature.type_details[declaration as usize].representation;
         let cases = self.signature.layouts[layout as usize].constructors;
         &self.signature.runtime_constructors[cases.start as usize..][..cases.len as usize]
+    }
+
+    /// O(1): a row of `literals`.
+    pub(crate) fn literal_tag(&self, row: u32) -> LiteralTag {
+        match self.signature.literals[row as usize] {
+            LiteralRow::String(text) => LiteralTag::String(self.text(text).to_owned()),
+            LiteralRow::Int(value) => LiteralTag::Int(value),
+            LiteralRow::Float(text) => LiteralTag::Float(self.text(text).to_owned()),
+            LiteralRow::BigInt(text) => LiteralTag::BigInt(self.text(text).to_owned()),
+            LiteralRow::Bool(value) => LiteralTag::Bool(value),
+            LiteralRow::Null => LiteralTag::Null,
+            LiteralRow::Undefined => LiteralTag::Undefined,
+        }
+    }
+
+    /// The `@unboxed` and the `@tag` of the declaration of a variant. One comparison an
+    /// attribute.
+    pub(crate) fn configuration(&self, declaration: u32) -> Configuration {
+        let pools = &self.signature;
+        let details = pools.type_details[declaration as usize];
+        let attributes = details.attributes.start as usize..;
+        let attributes = &pools.attributes[attributes][..details.attributes.len as usize];
+        let tag = attributes
+            .iter()
+            .find(|attribute| self.text(attribute.name) == "tag");
+        let tag_name = tag.and_then(|tag| match pools.attribute_payloads[tag.payload as usize] {
+            AttributePayloadRow::Str(text) => Some(self.text(text).to_owned()),
+            AttributePayloadRow::SemanticString(row) => {
+                match pools.semantic_strings[row as usize].value {
+                    SemanticStringValue::Valid(text) => Some(self.text(text).to_owned()),
+                    SemanticStringValue::Missing | SemanticStringValue::Invalid(_) => None,
+                }
+            }
+            _ => None,
+        });
+        Configuration {
+            unboxed: pools.layouts[details.representation as usize].unboxed,
+            tag_name,
+        }
     }
 
     /// O(ancestors): what a declaration states about its values.

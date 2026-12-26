@@ -42,7 +42,7 @@ mod view;
 
 use std::fmt::Write as _;
 
-use crate::tc::segment::Segment;
+use crate::tc::segment::{ConstructorArgumentsRow, DeclarationKind, Segment};
 
 /// The canonical text of the unit `segment` publishes. Initialization costs
 /// O(stored nodes + templates + identifiers log identifiers). Printing costs
@@ -90,9 +90,20 @@ pub(crate) fn exact_signature(segment: &Segment) -> String {
         format!("{start} {stop} {} {}", row.origin, row.ghost)
     };
     let pools = &segment.signature;
+    // Not those of `inlined_records`: a segment may have them again or give the rows of
+    // the declarations.
+    let labels = |start: u32, len: u32| start..start + len;
+    let records = (segment.type_declarations.iter())
+        .filter(|row| row.kind == DeclarationKind::Record && row.member_len != 0)
+        .map(|row| labels(segment.members[row.members as usize].args, row.member_len));
+    let inline = pools.constructor_arguments.iter().map(|row| match row {
+        ConstructorArgumentsRow::Record(range) => labels(range.start, range.len),
+        ConstructorArgumentsRow::Tuple(_) => 0..0,
+    });
+    let labels = records.chain(inline).flatten();
     let places = (pools.values.iter().map(|row| ("value", row.loc)))
         .chain((segment.type_declarations.iter()).map(|row| ("type", row.loc)))
-        .chain(pools.labels.iter().map(|row| ("label", row.loc)))
+        .chain(labels.map(|at| ("label", pools.labels[at as usize].loc)))
         .chain((pools.constructors.iter()).map(|row| ("constructor", row.loc)))
         .chain((pools.attributes.iter()).map(|row| ("attribute", row.loc)))
         .chain((pools.attributes.iter()).map(|row| ("attribute name", row.name_loc)));
@@ -110,7 +121,10 @@ enum Names {
     /// `^` before an item of the unit itself, so that its `array` is not the
     /// predefined one, and no position: today's checker has a module's position in
     /// a type's path when it came by the unit's own signature and none when it came
-    /// by a lookup, and `Path::same` ignores it.
+    /// by a lookup, and `Path::same` ignores it. A node that is no variable has its
+    /// number within one type: whether two types of an item share one says nothing. An
+    /// inline record is written by its name: today's published path of one has the
+    /// unit before it, by which the printer does not find the record.
     Exact,
 }
 
@@ -126,7 +140,7 @@ fn signature_text(segment: &Segment, names: Names) -> String {
         let _ = writeln!(out, "deprecated {reason:?}");
     }
     out.push_str("== printed\n");
-    let printed = printed::Printed::new(&mut graph).run(unit.signature);
+    let printed = printed::Printed::new(&mut graph, names).run(unit.signature);
     out.push_str(&printed);
     out.push_str("\n== items\n");
     items::Items::new(&mut graph, out, names).run(unit.signature)

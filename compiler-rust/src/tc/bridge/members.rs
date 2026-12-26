@@ -43,18 +43,23 @@ impl<'a> Descriptions<'a> {
 
     /// The label at `position` of record `owner`, a type index with the path
     /// `path`. Its `lbl_res` and `lbl_arg` are those of the declaration: a caller
-    /// that needs the types of a use puts them in a copy. O(1); the first time for
-    /// a type 1 step a label.
+    /// that needs the types of a use puts them in a copy. `inline`: the constructor
+    /// whose inline record it is. O(1); the first time for a type 1 step a label.
     pub(crate) fn label(
         &mut self,
         owner: u32,
         path: Path,
         position: u32,
+        inline: Option<&ConstructorDescription>,
     ) -> &Arc<LabelDescription> {
         let first = &mut self.first[owner as usize];
         if *first == NONE {
             *first = self.labels.len() as u32;
-            let (ctx, declared) = (self.ctx, declaration(self.ctx, self.env, path));
+            let ctx = self.ctx;
+            let declared = match inline {
+                Some(constructor) => inline_declaration(constructor),
+                None => declaration(ctx, self.env, path),
+            };
             let result = ctx.new_generic_constr(path, declared.type_params.clone());
             let labels = label_descrs(result, &declared, declared.type_private, ctx, |_| {});
             self.labels.extend(labels.into_iter().map(|label| {
@@ -89,13 +94,28 @@ impl<'a> Descriptions<'a> {
         &self.constructors[(*first + position) as usize]
     }
 
-    /// The representation of the record type `path`, for `{}`. One lookup.
-    pub(crate) fn representation(&self, path: Path) -> RecordRepresentation {
-        match &declaration(self.ctx, self.env, path).type_kind {
+    /// The representation of the record type `path`, or of the inline record of
+    /// `inline`, for `{}`. One lookup.
+    pub(crate) fn representation(
+        &self,
+        path: Path,
+        inline: Option<&ConstructorDescription>,
+    ) -> RecordRepresentation {
+        let declared = match inline {
+            Some(constructor) => inline_declaration(constructor),
+            None => declaration(self.ctx, self.env, path),
+        };
+        match &declared.type_kind {
             TypeKind::TypeRecord(_, representation) => representation.clone(),
             _ => unreachable!("`{{}}` is of a record"),
         }
     }
+}
+
+/// The declaration of the inline record of a constructor. O(1).
+fn inline_declaration(constructor: &ConstructorDescription) -> TypeDeclarationRef<'_> {
+    let declared = constructor.cstr_inlined.as_deref();
+    TypeDeclarationRef::Borrowed(declared.expect("an inline record"))
 }
 
 /// The declaration of a type a member of the unit belongs to. One lookup by the

@@ -12,8 +12,8 @@ use super::super::scope::{Binder, BinderKind, Key, Namespace, RECURSIVE, Resolve
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{
-    ErrorKind, Flow, FrameKind, JSX_COMPONENT, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker,
-    rules,
+    ErrorKind, Flow, FrameKind, JSX_COMPONENT, NONEXPANSIVE, RECORD_ALLOWED, RECORD_REQUIRED,
+    Scheme, Typed, UNUSED, Walk, Walker, rules,
 };
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx, PatIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, FunParam, Loc, PexpFun};
@@ -42,6 +42,20 @@ impl<'a> Walker<'a> {
         walk: Walk,
     ) -> Result<Flow, Stop> {
         let (item, scheme) = self.used_value(lid.txt, lid.loc.0, walk.flags)?;
+        // 2644-2654.
+        let ty = self.annot.c.g.repr(self.w.schemes[scheme as usize].ty);
+        let head = self.annot.c.g.nodes[ty.0 as usize];
+        let inline = head.tag() == CONSTR && self.decls.is_inline(head.a);
+        let required = walk.flags & RECORD_REQUIRED != 0;
+        let escapes = match inline {
+            true => !required && walk.flags & RECORD_ALLOWED == 0,
+            // Another type is a clash below.
+            false => required && matches!(head.tag(), VAR | CONSTR),
+        };
+        if escapes {
+            let loc = self.location(node);
+            return Err(self.refuse(ErrorKind::InlinedRecordEscape, loc, NONE));
+        }
         let rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
         let typed = Typed {
             ty: self.use_scheme(scheme),

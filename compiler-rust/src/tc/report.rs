@@ -2,12 +2,12 @@
 //! CHECKER_REWRITE.md 10.22, decision 118): the rows of `Scopes::warnings`, with
 //! the text OCaml has. A unit without a warning costs nothing here.
 
-use super::decl::{EXN, LABEL_WARNING, NOT_LOCAL};
+use super::decl::{EXN, LABEL_WARNING, LabelOrigin, NOT_LOCAL, PREDEFINED};
 use super::exhaust::check::Found;
 use super::foreign::ForeignType;
 use super::name_table::Name;
 use super::pattern::{FIELD_OPTIONAL, LONG};
-use super::publication::declaration_of;
+use super::publication::{WrittenConstructor, declaration_of, written_constructor};
 use super::scope::{
     Binder, BinderKind, Deprecation, Key, LOCAL_VALUE, NONE, Namespace, PATTERN, PRIVATIZE,
     Resolved, ResolvedKind, Scopes, WarningKind,
@@ -27,6 +27,9 @@ pub struct Reported {
     /// A `locations` handle of the unit, or `NONE`: OCaml prints only the file, as for
     /// a deprecated constructor of a case that a match misses.
     pub loc: u32,
+    /// The handle of the unit and its row of `locations`, when the place is there: that
+    /// of a constructor a spread gives. (R6e)
+    pub elsewhere: Option<[u32; 2]>,
     /// It is configured as an error.
     pub error: bool,
     pub warning: Warning,
@@ -54,6 +57,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
     let name = |name: Name| scopes.names.text(name).to_string();
     let mut out = Vec::with_capacity(scopes.warnings.len());
     for row in &scopes.warnings {
+        let (mut loc, mut elsewhere) = (row.loc, None);
         let warning = match row.kind {
             WarningKind::Deprecated => worker.deprecated(row.a, row.b)?,
             WarningKind::DeprecatedMember => worker.deprecated_member(unit, row.a, row.b)?,
@@ -93,6 +97,24 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
                     0 => "constructor",
                     _ => "label",
                 };
+                match twice.origin {
+                    // `Unknown`, which is written nowhere.
+                    LabelOrigin::Own(owner, _) if (owner as usize) < PREDEFINED.len() => {
+                        loc = unit.arena.none_loc().0;
+                    }
+                    LabelOrigin::Own(owner, at) => {
+                        let tree = declaration_of(&worker.w.groups, unit, owner);
+                        let TypeKind::Ptype_variant(constructors) = &tree.ptype_kind else {
+                            unreachable!("only a constructor has another place")
+                        };
+                        loc = constructors[at as usize].pcd_loc.0;
+                    }
+                    LabelOrigin::Published(at, constructor) => {
+                        let pools = &scopes.units[at as usize].segment.signature;
+                        elsewhere = Some([at, pools.constructors[constructor as usize].loc]);
+                    }
+                    LabelOrigin::Written(_) | LabelOrigin::Kept(_) | LabelOrigin::Inline(..) => {}
+                }
                 Warning::DuplicateDefinitions {
                     kind: kind.to_string(),
                     name: name(twice.name),
@@ -109,7 +131,8 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
             | WarningKind::Preprocessor => return Err(Declined::WarningAttribute),
         };
         out.push(Reported {
-            loc: row.loc,
+            loc,
+            elsewhere,
             error: row.error,
             warning,
         });
@@ -352,10 +375,19 @@ impl Worker {
             ));
         }
         let declaration = declaration_of(&self.w.groups, unit, owner);
-        let TypeKind::Ptype_variant(constructors) = &declaration.ptype_kind else {
-            unreachable!("a constructor's type")
+        let place = (owner, position as u32);
+        let groups = &self.w.groups;
+        let written =
+            written_constructor(&self.decls, &self.scopes, groups, unit, declaration, place);
+        let constructor = match written {
+            WrittenConstructor::Here(_, constructor) => constructor,
+            WrittenConstructor::Published(segment, row) => {
+                let reason = published_reason(segment, row.attributes)?;
+                return Ok(item_deprecated(name, reason));
+            }
+            WrittenConstructor::Predefined => unreachable!("it has no attributes"),
         };
-        let attribute = constructors[position]
+        let attribute = constructor
             .pcd_attributes
             .iter()
             .find(|(name, _)| unit.arena.get_string(name.txt) == "deprecated")

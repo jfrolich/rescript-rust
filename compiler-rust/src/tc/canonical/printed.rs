@@ -341,6 +341,8 @@ pub(super) struct Printed<'g, 's> {
     hidden: Vec<u32>,
     /// The current declaration's inlined records (`printing_context`).
     inlined: Option<Range>,
+    /// Whether a type that is one of these is printed as its record.
+    writes_inlined: bool,
     /// Module names of the persistent-unit prefixes below the unit.
     prefixes: Vec<u32>,
     unit_name: u32,
@@ -364,7 +366,7 @@ pub(super) struct Printed<'g, 's> {
 }
 
 impl<'g, 's> Printed<'g, 's> {
-    pub fn new(g: &'g mut Graph<'s>) -> Self {
+    pub fn new(g: &'g mut Graph<'s>, names: super::Names) -> Self {
         let unit_name = g.v.p.unit.map_or(NONE, |unit| unit.name);
         Printed {
             g,
@@ -382,6 +384,7 @@ impl<'g, 's> Printed<'g, 's> {
             visible: 0,
             hidden: Vec::new(),
             inlined: None,
+            writes_inlined: names == super::Names::Canonical,
             prefixes: Vec::new(),
             unit_name,
             tasks: Vec::new(),
@@ -2082,7 +2085,8 @@ impl<'g, 's> Printed<'g, 's> {
         let details = self.g.v.p.type_details[index as usize];
         let name = self.str(self.g.v.ident(item_ident).name);
         self.reset();
-        let saved_inlined = self.inlined.replace(details.inlined_records);
+        let inlined = self.writes_inlined.then_some(details.inlined_records);
+        let saved_inlined = std::mem::replace(&mut self.inlined, inlined);
         self.filter_params(details.parameter_roots);
         if decl.manifest != NONE {
             let manifest = self.g.v.root_at(decl.manifest);

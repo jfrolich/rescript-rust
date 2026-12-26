@@ -30,7 +30,7 @@ use crate::parser::ast::{
     Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
     ExtensionConstructor, Loc, ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag,
     RecFlag, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration,
-    TypeDeclarationOrigin, TypeKind, ValueBinding, ValueDescription,
+    TypeKind, ValueBinding, ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -295,9 +295,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
         };
         return Err(reason);
     }
-    if declaration.ptype_origin == TypeDeclarationOrigin::Inline_record_definition {
-        return Err(Declined::InlineRecord);
-    }
     if u16::try_from(declaration.ptype_params.len()).is_err() {
         return Err(Declined::Arity);
     }
@@ -313,7 +310,10 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
         // that holds itself through its alias a name (`name_recursion`,
         // 1474-1486).
         let aliased = declaration.ptype_manifest.is_some_and(|root| {
-            matches!(arena.get_core_type(root).ptyp_desc, CoreTypeDesc::Ptyp_alias(_))
+            matches!(
+                arena.get_core_type(root).ptyp_desc,
+                CoreTypeDesc::Ptyp_alias(_)
+            )
         });
         if aliased || !declaration.ptype_cstrs.is_empty() {
             return Err(Declined::PrivateRow);
@@ -342,17 +342,11 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     Ok(())
 }
 
-/// [`unbuilt`] of a constructor. O(1).
+/// [`unbuilt`] of a constructor. O(attributes), and 1 step a field of an inline record.
 fn unbuilt_constructor(
     arena: &ParseArena,
     constructor: &ConstructorDeclaration,
 ) -> Result<(), Declined> {
-    if arena
-        .get_string(constructor.pcd_name.txt)
-        .starts_with("...")
-    {
-        return Err(Declined::VariantSpread);
-    }
     for (name, _) in &constructor.pcd_attributes {
         let reason = match arena.get_string(name.txt) {
             name if changes_warnings(name) => Declined::WarningAttribute,
@@ -361,7 +355,15 @@ fn unbuilt_constructor(
         return Err(reason);
     }
     match &constructor.pcd_args {
-        ConstructorArguments::Pcstr_record(_) => return Err(Declined::InlineRecord),
+        ConstructorArguments::Pcstr_record(labels) => {
+            for label in labels {
+                #[cfg(test)]
+                super::steps::tick();
+                if changes_warnings_any(arena, &label.pld_attributes) {
+                    return Err(Declined::WarningAttribute);
+                }
+            }
+        }
         ConstructorArguments::Pcstr_tuple(arguments) if u16::try_from(arguments.len()).is_err() => {
             return Err(Declined::Arity);
         }
@@ -637,7 +639,11 @@ impl Worker {
         let mut leaving = std::mem::take(&mut self.w.leaving);
         self.collect_exports(names, &mut leaving);
         // The inclusion in the inferred signature comes before the variables.
-        let shown = if fixed { self.shown_row_type(&leaving) } else { None };
+        let shown = if fixed {
+            self.shown_row_type(&leaving)
+        } else {
+            None
+        };
         let not_general = match self.w.weak && shown.is_none() {
             true => self.not_general(&leaving),
             false => None,

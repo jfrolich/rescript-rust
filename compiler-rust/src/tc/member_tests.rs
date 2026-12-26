@@ -111,6 +111,8 @@ fn word(kind: ErrorKind) -> &'static str {
         }
         ErrorKind::WrongName | ErrorKind::NameTypeMismatch => "name",
         ErrorKind::ConstructorArityMismatch => "arity",
+        ErrorKind::InlinedRecordEscape => "escape",
+        ErrorKind::InlinedRecordExpected => "expected",
         ErrorKind::InvalidInterval => "interval",
         ErrorKind::OrPatternVariables => "or-pattern",
         ErrorKind::OrPatternTypeClash => "or-clash",
@@ -403,6 +405,8 @@ fn exceptions_of_another_unit() {
         ("exception G = Two.E".into(), false),
         ("exception E(int)\nlet v = [E(1), F({x: 1})]".into(), true),
         ("let v = Two.Nope".into(), false),
+        ("let v = R({y: 1})".into(), true),
+        ("let v = x => switch x { | R(_) => 1 | _ => 2 }".into(), true),
         ("type r = {a: exn}\nlet v = {a: Two.N}".into(), false),
     ] {
         let today = both.today(&text, &opens);
@@ -416,8 +420,6 @@ fn exceptions_of_another_unit() {
         }
     }
     for (text, reason) in [
-        ("let v = R({y: 1})", "InlineRecord"),
-        ("let v = x => switch x { | R(_) => 1 | _ => 2 }", "InlineRecord"),
         ("let v = x => switch x { | G(n) => n | _ => 2 }", "GadtMatch"),
         ("exception H = G\nlet v = 1", "GadtMatch"),
         ("exception H('a): exn\nlet v = 1", "GadtMatch"),

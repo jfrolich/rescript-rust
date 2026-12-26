@@ -59,8 +59,6 @@ pub enum Declined {
     GadtMatch,
     PrivateRow,
     ExtensibleType,
-    InlineRecord,
-    VariantSpread,
     Reexport,
     PrivateType,
     ObjectType,

@@ -1,7 +1,9 @@
 //! Exceptions: declared, rebound and local (CHECKER_REWRITE.md 10.22, decisions
 //! 129 and 130). (R5b-6)
 
-use super::super::decl::{DeprecatedException, MEMBER_ARGS_SHIFT, MEMBER_WARNS, OPEN};
+use super::super::decl::{
+    DeprecatedException, MEMBER_ARGS_SHIFT, MEMBER_FIELDS, MEMBER_INLINE, MEMBER_WARNS, OPEN,
+};
 use super::super::graph::NONE;
 use super::super::report::reason_of;
 use super::super::scope::Binder;
@@ -16,7 +18,7 @@ impl<'a> Walker<'a> {
     /// `transl_exception` (compiler/ml/typedecl.ml:1898-1918) without the binding:
     /// the member row of the exception. The type variables named before are
     /// forgotten (1899), and the ones its arguments name must be known, so `'a` and
-    /// `_` are errors there. An inline record declines (R6e), and a stated result (R6c).
+    /// `_` are errors there. A stated result declines (R6c).
     ///
     /// Cost: 1 step an argument, its annotation's and its generalization; of
     /// `exception F = E` [`Walker::rebound`].
@@ -28,15 +30,46 @@ impl<'a> Walker<'a> {
             ExtensionConstructorKind::Pext_rebind(lid) => {
                 let member = self.rebound(lid)?;
                 let row = self.decls.members[member as usize];
-                let exception = self.exception_row(declared, row.types, row.types().len())?;
+                let inline = row.flags & MEMBER_INLINE != 0;
+                let (types, fields) = if inline {
+                    let foreign = self.annot.st.foreign.exception_of(member);
+                    let published = foreign.map(|exception| {
+                        let segment = &self.annot.scopes.units[exception.unit as usize].segment;
+                        let first =
+                            super::super::foreign::first_label(segment, exception.extension);
+                        [exception.unit, first]
+                    });
+                    let (types, first) =
+                        self.decls.copied_fields(&mut self.annot, member, published);
+                    (types, Some(first))
+                } else {
+                    (row.types(), None)
+                };
+                let exception =
+                    self.exception_row(declared, types.start as u32, types.len(), fields)?;
                 self.w.rows.rebinds.push([exception, member, lid.loc.0]);
                 return Ok(exception);
             }
             ExtensionConstructorKind::Pext_decl(_, Some(_)) => {
                 return Err(Stop::Declined(Declined::GadtMatch));
             }
-            ExtensionConstructorKind::Pext_decl(ConstructorArguments::Pcstr_record(_), None) => {
-                return Err(Stop::Declined(Declined::InlineRecord));
+            ExtensionConstructorKind::Pext_decl(
+                ConstructorArguments::Pcstr_record(labels),
+                None,
+            ) => {
+                self.annot.c.g.begin_def();
+                self.decls.fields.clear();
+                let (len, _) = self.decls.payload(&mut self.annot, NONE, labels, true)?;
+                self.annot.c.g.end_def();
+                let types = self.decls.types.len() - len as usize;
+                for &ty in &self.decls.types[types..] {
+                    self.annot.c.generalize(ty);
+                }
+                let fields = self.decls.fields.pop().map(|row| row[1]);
+                if let Some(first) = fields {
+                    self.decls.keep_labels(first, labels);
+                }
+                return self.exception_row(declared, types as u32, len as usize, fields);
             }
             ExtensionConstructorKind::Pext_decl(
                 ConstructorArguments::Pcstr_tuple(arguments),
@@ -60,10 +93,11 @@ impl<'a> Walker<'a> {
                 (types as u32, arguments.len())
             }
         };
-        self.exception_row(declared, types, len)
+        self.exception_row(declared, types, len, None)
     }
 
-    /// The row of an exception whose `len` types start at `types`. An attribute is
+    /// The row of an exception whose `len` types start at `types`, those of the labels
+    /// from row `fields` on when it has an inline record (`Decls::lift`). An attribute is
     /// its own: `F` of `exception F = E` has none of `E`'s. A `@deprecated` that is a
     /// record without a `reason` does not warn (`deprecated_of_attrs_with_migrate`,
     /// compiler/ml/builtin_attributes.ml:68-112). O(attributes) and the payload.
@@ -72,6 +106,7 @@ impl<'a> Walker<'a> {
         declared: &ExtensionConstructor,
         types: u32,
         len: usize,
+        fields: Option<u32>,
     ) -> Result<u32, Stop> {
         let arena = self.annot.arena;
         let mut flags = (len as u32) << MEMBER_ARGS_SHIFT;
@@ -79,7 +114,14 @@ impl<'a> Walker<'a> {
             flags |= super::super::foreign::attribute_flag(arena.get_string(attribute.txt));
         }
         let name = self.name(declared.pext_name.txt);
+        if fields.is_some() {
+            flags |= MEMBER_FIELDS;
+        }
         let member = self.decls.exception(name, types, flags);
+        if let Some(first) = fields {
+            self.decls
+                .lift(&mut self.annot, member, first, [false, false], None);
+        }
         if flags & MEMBER_WARNS != 0 {
             match reason_of(arena, &declared.pext_attributes)? {
                 Some((text, migrates)) => {

@@ -56,10 +56,7 @@ const BOTH: &[(&str, Says)] = &[
     ("exception ENN", Nothing),
     ("exception ENN(int, string)", Nothing),
     ("exception ENN = Failure", Nothing),
-    (
-        "exception ENN({f: int})",
-        Walk(Stop::Declined(Declined::InlineRecord)),
-    ),
+    ("exception ENN({f: int})", Nothing),
     ("@deprecated exception ENN", Nothing),
     ("exception ENN = Some", Walk(Stop::Error)),
     ("module type SNN = {}", Scan(Declined::ModuleType)),
@@ -79,9 +76,9 @@ const BOTH: &[(&str, Says)] = &[
     ),
     ("type tNN = {@as(\"g\") f: int}", Checked),
     ("type tNN = {...int, f: int}", Walk(Stop::Error)),
-    ("type tNN = {f: {g: int}}", Scan(Declined::InlineRecord)),
-    ("type tNN = A({x: int})", Scan(Declined::InlineRecord)),
-    ("type tNN = A | ...int", Scan(Declined::VariantSpread)),
+    ("type tNN = {f: {g: int}}", Checked),
+    ("type tNN = A({x: int})", Checked),
+    ("type tNN = A | ...int", Walk(Stop::Error)),
     ("type tNN = | A: tNN", Walk(Stop::Error)),
     ("type rec tNN = | A: tNN", Checked),
     ("@unboxed type tNN = A(int)", Checked),
@@ -257,20 +254,8 @@ fn a_declaration_declines_for_what_is_written_first() {
         ("type t = int = private A".into(), Declined::Reexport),
         ("type t = private A | ...int".into(), Declined::PrivateType),
         (
-            "type t = A | ...int | B({x: int})".into(),
-            Declined::VariantSpread,
-        ),
-        (
-            "type t = A({x: int}) | ...int".into(),
-            Declined::InlineRecord,
-        ),
-        (
-            "type t = | @as(1) A | B: t | C({x: int})".into(),
-            Declined::InlineRecord,
-        ),
-        (
-            "type t<'a> = A | ...int constraint 'a = int".into(),
-            Declined::VariantSpread,
+            "type t = A({@warning(\"-3\") x: int}) | ...int".into(),
+            Declined::WarningAttribute,
         ),
         (
             format!("type t<{}> = int = A", many(65_536)),
@@ -285,7 +270,7 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::PrivateType,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 12]
+    ] as [(String, Declined); 9]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));
@@ -777,11 +762,11 @@ fn a_unit_is_linear() {
         "a type that declines at its last member",
         |n| {
             format!(
-                "type t = {}| A({{x: int}})",
+                "type t = {}| @warning(\"-3\") A",
                 lines(n, |at| format!("| B{at}(int)"))
             )
         },
-        declined(Declined::InlineRecord),
+        declined(Declined::WarningAttribute),
         1,
     );
 }

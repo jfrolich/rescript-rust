@@ -12,7 +12,6 @@
 //! predefined types come first ([`PREDEFINED`]), then the unit's
 //! declarations in the order entered. Nothing here is found by path.
 
-use super::Declined;
 use super::Stop;
 use super::decl_checks::Checks;
 use super::decl_constraints::{Constraints, declared_instance};
@@ -39,8 +38,10 @@ use crate::parser::ast::{
     ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, LabelDeclaration,
     MutableFlag, PrivateFlag, TypeDeclaration, TypeKind,
 };
+use crate::parser::longident::Longident;
 use crate::types::record_runtime::extra_as_attribute;
-use crate::types::typemod::TypeModError;
+use crate::types::typemod::{TypeModError, parsed_tag_name};
+use crate::types::variant_runtime::{Configuration, LiteralTag};
 
 /// The exceptions every unit starts with (`common_initial_env`,
 /// compiler/ml/predef.ml:442-458).
@@ -131,6 +132,12 @@ pub const MEMBER_WARNS: u32 = 16;
 pub const MEMBER_LITERAL: u32 = 32;
 /// A label that `@as` renames: it has a row of [`Decls::renamed`]. (R6e)
 pub const MEMBER_RENAMED: u32 = 64;
+/// A constructor whose argument is an inline record, while its group is checked:
+/// its types are those of the fields, whose rows [`Decls::fields`] has. (R6e)
+pub const MEMBER_FIELDS: u32 = 2;
+/// The same from the end of its group on ([`Decls::lift`]): its one argument is the
+/// type of [`Decls::inlined`]. (R6e)
+pub const MEMBER_INLINE: u32 = 128;
 /// The number of types of the member starts at this bit: 1 for a label,
 /// the arity of a constructor. A constructor is a constant when it is 0,
 /// and that is all its plain layout says of it besides its name
@@ -235,6 +242,8 @@ pub struct DeclWarning {
     /// The row of the declaration that has it again; bit 31 is set for a
     /// label and clear for a constructor.
     pub second: u32,
+    /// Where it stands there: a constructor a spread gives is written elsewhere. (R6e)
+    pub origin: LabelOrigin,
 }
 
 /// A row of [`Decls::deprecated_exceptions`].
@@ -475,9 +484,21 @@ pub struct Decls {
     /// Of the labels with [`MEMBER_RENAMED`], in their order: the row of
     /// `members`, and the name at run time (`ld_runtime_name`). (R6e)
     pub renamed: Vec<(u32, Name)>,
-    /// Of every label of a record with a spread, in their order: the row of
-    /// `members`, and where it is written. (R6e)
+    /// Of every label of a record with a spread and every constructor of a variant
+    /// with one, in their order: the row of `members`, and where it is written. (R6e)
     pub origins: Vec<(u32, LabelOrigin)>,
+    /// Of the group being checked, in their order: the row of a constructor with
+    /// [`MEMBER_FIELDS`] and that of its first field. (R6e)
+    pub fields: Vec<[u32; 2]>,
+    /// The constructors of the variants of the group that have a spread, by their
+    /// positions in the group ([`Decls::expand_spreads`]). (R6e)
+    pub(super) expansions: Vec<(u32, Vec<Spelled>)>,
+    /// The attributes and the place of each label written in the inline record of an
+    /// exception, which one that rebinds it has too. (R6e)
+    pub kept_labels: Vec<(crate::parser::ast::Attributes, u32)>,
+    /// The types of the inline records, in the order of their type indices: such a
+    /// type, and the row of the constructor it is the argument of. (R6e)
+    pub inlined: Vec<[u32; 2]>,
     /// A record of the group being checked was only spreads and is an object
     /// (`type_record_as_object`, compiler/ml/typedecl.ml:1549). (R6e)
     pub record_as_object: bool,
@@ -486,16 +507,49 @@ pub struct Decls {
     pub annotation_error: Option<Box<TypeModError>>,
 }
 
-/// Where a label of a record with a spread is written: what publication and an
-/// error say of it. (R6e)
+impl Spelled {
+    /// O(1): it is not the spread itself.
+    pub(super) fn is_constructor(&self) -> bool {
+        !matches!(self, Spelled::Spread(..))
+    }
+}
+
+/// Where a label of a record with a spread, or a constructor of a variant with one, is
+/// written: what publication and an error say of it. (R6e)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabelOrigin {
     /// In the declaration itself, at this position.
     Written(u32),
     /// In another declaration of the unit, a type index, at the position there.
     Own(u32, u32),
-    /// In another unit, by its handle: a row of its `labels`.
+    /// In another unit, by its handle: a row of its `labels` or `constructors`.
     Published(u32, u32),
+    /// In an exception of the unit: a row of [`Decls::kept_labels`].
+    Kept(u32),
+    /// Of the inline record of this constructor of the unit, at the position there.
+    Inline(u32, u32),
+}
+
+/// A constructor of a variant with a spread, in the order the declaration has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Spelled {
+    /// It is written, at this position.
+    Written(u32),
+    /// The spread at this position itself, called `...a`: no constructor, but a
+    /// name warning 30 knows.
+    Spread(u32, Name),
+    /// The row of `members` of the constructor a spread gives, and where the spread
+    /// is.
+    Given(u32, u32),
+}
+
+/// What the fields between braces are.
+enum Braces {
+    /// The labels from this row of [`Decls::members`] to the last one, whose types are
+    /// the last of [`Decls::types`]; `array`: their names are `0`, `1`, ..
+    Record { first: u32, array: bool },
+    /// Spreads alone, of which one is no record.
+    Object(Ty),
 }
 
 /// A label while the spreads of its record are expanded.
@@ -804,6 +858,10 @@ impl Decls {
             defined,
             renamed,
             origins,
+            fields,
+            expansions,
+            kept_labels,
+            inlined,
             record_as_object: _,
             annotation_error,
         } = self;
@@ -830,6 +888,10 @@ impl Decls {
         defined.clear();
         renamed.clear();
         origins.clear();
+        fields.clear();
+        expansions.clear();
+        kept_labels.clear();
+        inlined.clear();
         *annotation_error = None;
     }
 
@@ -890,6 +952,8 @@ impl Decls {
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
         self.record_as_object = false;
+        self.fields.clear();
+        self.expand_spreads(annot, group)?;
         self.enter(annot, recursive, group)?;
         for (at, declaration) in group.iter().enumerate() {
             self.translate(annot, recursive, at as u32, declaration)?;
@@ -944,7 +1008,123 @@ impl Decls {
         for type_index in self.group..self.group + self.group_len {
             self.install_projection(annot.c, type_index);
         }
+        for at in 0..self.fields.len() {
+            let [member, first] = self.fields[at];
+            let result = annot.c.g.repr(self.members[member as usize].result);
+            let owner = annot.c.g.nodes[result.0 as usize].a;
+            let private = self.rows[owner as usize].flags & PRIVATE != 0;
+            let unboxed = self.representation(owner).is_some_and(|row| row.unboxed);
+            self.lift(annot, member, first, [private, unboxed], None);
+        }
         Ok(())
+    }
+
+    /// The variants of a group with a spread (`expand_variant_spreads`,
+    /// compiler/ml/variant_type_spread.ml:33-135), before the group has names: a spread
+    /// is of a variant declared before it, without parameters, and none of its
+    /// constructors is there already. `bool` and `unit` are none, and both types say the
+    /// same with `@unboxed` and `@tag`.
+    ///
+    /// Cost: a comparison a constructor of the group; for a variant with a spread 1 step
+    /// a constructor, `Annot::find_type` a spread and [`Decls::member_at`] a constructor it
+    /// gives. (R6e)
+    fn expand_spreads(
+        &mut self,
+        annot: &mut Annot<'_>,
+        group: &[TypeDeclaration],
+    ) -> Result<(), Stop> {
+        self.expansions.clear();
+        let arena = annot.arena;
+        let is_spread = |constructor: &ConstructorDeclaration| {
+            arena.get_string(constructor.pcd_name.txt) == "..."
+        };
+        for (at, declaration) in group.iter().enumerate() {
+            let TypeKind::Ptype_variant(constructors) = &declaration.ptype_kind else {
+                continue;
+            };
+            if !constructors.iter().any(is_spread) {
+                continue;
+            }
+            self.new_member_names();
+            for constructor in constructors
+                .iter()
+                .filter(|constructor| !is_spread(constructor))
+            {
+                #[cfg(test)]
+                super::steps::tick();
+                let name = annot
+                    .scopes
+                    .names
+                    .intern(arena.get_string(constructor.pcd_name.txt));
+                self.is_marked(annot, name);
+                self.member_marks[name.0 as usize] = self.member_generation;
+            }
+            let attributes = &declaration.ptype_attributes;
+            let says = |name: &str| {
+                let mut attributes = attributes.iter();
+                attributes.any(|(attribute, _)| arena.get_string(attribute.txt) == name)
+            };
+            let own = Configuration {
+                unboxed: says("unboxed"),
+                tag_name: parsed_tag_name(arena, attributes.iter())
+                    .map_err(|_error| Stop::Error)?,
+            };
+            let mut spelled = Vec::with_capacity(constructors.len());
+            for (place, constructor) in constructors.iter().enumerate() {
+                #[cfg(test)]
+                super::steps::tick();
+                if !is_spread(constructor) {
+                    spelled.push(Spelled::Written(place as u32));
+                    continue;
+                }
+                let ConstructorArguments::Pcstr_tuple(arguments) = &constructor.pcd_args else {
+                    return Err(Stop::Error);
+                };
+                let [ty] = arguments[..] else {
+                    return Err(Stop::Error);
+                };
+                let ty = arena.get_core_type(ty);
+                // OCaml stops with `Not_found` at any other type.
+                let CoreTypeDesc::Ptyp_constr((lid, _)) = &ty.ptyp_desc else {
+                    return Err(Stop::Error);
+                };
+                let lid = arena.get_longident(lid.txt);
+                let (_, owner) = annot.find_type(lid, ty.ptyp_loc.0)?;
+                let run = self.members_of(annot, owner);
+                if run.kind != VARIANT
+                    || run.len == 0
+                    || [predefined_index("bool"), predefined_index("unit")].contains(&owner)
+                    || annot.c.types.info(owner).arity != 0
+                    || self.configuration(annot, owner) != own
+                {
+                    return Err(Stop::Error);
+                }
+                let mut path = Vec::new();
+                spell(arena, lid, &mut path);
+                let name = annot.scopes.names.intern(&format!("...{}", path.join(".")));
+                spelled.push(Spelled::Spread(place as u32, name));
+                for position in 0..run.len {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let member = self.member_at(annot, owner, position)?;
+                    let name = self.members[member as usize].name;
+                    if self.is_marked(annot, name) {
+                        return Err(Stop::Error);
+                    }
+                    self.member_marks[name.0 as usize] = self.member_generation;
+                    spelled.push(Spelled::Given(member, place as u32));
+                }
+            }
+            self.expansions.push((at as u32, spelled));
+        }
+        Ok(())
+    }
+
+    /// The constructors of the variant at `at` of the group when it has a spread. O(1),
+    /// or a binary search.
+    pub(super) fn spelled(&self, at: u32) -> Option<&[Spelled]> {
+        let found = self.expansions.binary_search_by_key(&at, |row| row.0);
+        found.ok().map(|row| &self.expansions[row].1[..])
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
@@ -1057,7 +1237,10 @@ impl Decls {
     /// one. (R6b)
     fn enter_row_types(&mut self, annot: &mut Annot<'_>, group: &[TypeDeclaration]) {
         self.group_rows = annot.c.types.rows.len() as u32;
-        let count = group.iter().filter(|each| is_fixed(annot.arena, each)).count() as u32;
+        let count = group
+            .iter()
+            .filter(|each| is_fixed(annot.arena, each))
+            .count() as u32;
         if count == 0 {
             return;
         }
@@ -1112,7 +1295,8 @@ impl Decls {
                 });
                 let key = Key::new(name, Namespace::Type);
                 let binders = &mut annot.scopes.binders;
-                let binder = binders.push(key, at as u32, declaration.ptype_loc.0, BinderKind::Type);
+                let binder =
+                    binders.push(key, at as u32, declaration.ptype_loc.0, BinderKind::Type);
                 self.uses.bound(at as u32, binder, binders.len());
             }
         }
@@ -1128,7 +1312,9 @@ impl Decls {
             .position(|row| row.members == type_index);
         let row_type = self.group_rows + owned.expect("a fixed type has a row type") as u32;
         let row = self.rows[type_index as usize];
-        let head = c.expand_head(row.manifest, ExpandMode::Safe).map_err(|_clash| Stop::Error)?;
+        let head = c
+            .expand_head(row.manifest, ExpandMode::Safe)
+            .map_err(|_clash| Stop::Error)?;
         let head = c.g.repr(head);
         let node = c.g.nodes[head.0 as usize];
         let end = c.row_rest(head).ok_or(Stop::Error)?;
@@ -1278,11 +1464,20 @@ impl Decls {
         let unboxed = self.says_unboxed(annot.arena, declaration)?;
         match &declaration.ptype_kind {
             TypeKind::Ptype_record(labels) => {
-                let spread = |label: &LabelDeclaration| is_spread(annot.arena, label);
-                if labels.iter().any(spread) {
-                    self.spread_labels(annot, type_index, labels)?;
-                } else {
-                    self.labels(annot, type_index, labels)?;
+                match self.braces(annot, labels, true, true)? {
+                    Braces::Record { first, array } => {
+                        let row = &mut self.rows[type_index as usize];
+                        row.kind = RECORD;
+                        row.members = first;
+                        row.member_len = self.members.len() as u32 - first;
+                        if array {
+                            row.flags |= RECORD_ARRAY;
+                        }
+                    }
+                    Braces::Object(ty) => {
+                        self.rows[type_index as usize].manifest = ty;
+                        self.record_as_object = true;
+                    }
                 }
                 if unboxed && self.rows[type_index as usize].kind == RECORD {
                     self.represent(type_index, true);
@@ -1298,7 +1493,32 @@ impl Decls {
                         .scopes
                         .warn(WarningKind::ConstraintOnGadt, loc.0, NONE, 0);
                 }
-                self.constructors(annot, recursive, type_index, constructors, unboxed, stated)?;
+                match self.spelled(at) {
+                    None => self.constructors(
+                        annot,
+                        recursive,
+                        type_index,
+                        constructors,
+                        unboxed,
+                        stated,
+                    )?,
+                    Some(spelled) => {
+                        let spelled = spelled.to_vec();
+                        self.spread_constructors(
+                            annot,
+                            recursive,
+                            type_index,
+                            constructors,
+                            &spelled,
+                        )?;
+                    }
+                }
+                if self.rows[type_index as usize].flags & STATED != 0 {
+                    let attributes = declaration.ptype_attributes.iter();
+                    let tag_name = parsed_tag_name(annot.arena, attributes);
+                    let row = self.represented.last_mut().expect("the variant's row");
+                    row.tag_name = tag_name.unwrap_or(None);
+                }
             }
             TypeKind::Ptype_abstract | TypeKind::Ptype_open => {}
         }
@@ -1326,6 +1546,26 @@ impl Decls {
         Ok(())
     }
 
+    /// The fields of a record or of a constructor (compiler/ml/typedecl.ml:239-283,
+    /// 660-728), `fixed` as [`Annot::transl_simple_type`] has it. `unique`: a name a
+    /// spread gives twice is refused, which nothing asks of a constructor; there
+    /// the first one is found. [`Decls::labels`] or [`Decls::spread_labels`]. (R6e)
+    fn braces(
+        &mut self,
+        annot: &mut Annot<'_>,
+        labels: &[LabelDeclaration],
+        fixed: bool,
+        unique: bool,
+    ) -> Result<Braces, Stop> {
+        self.new_member_names();
+        if labels.iter().any(|label| is_spread(annot.arena, label)) {
+            return self.spread_labels(annot, labels, fixed, unique);
+        }
+        let first = self.members.len() as u32;
+        let array = self.labels(annot, labels, fixed)?;
+        Ok(Braces::Record { first, array })
+    }
+
     /// `transl_labels` of a record (compiler/ml/typedecl.ml:172-229): first
     /// `Record_runtime.check_duplicated_labels` over all the names
     /// (record_runtime.ml:38-59; `Stop::Error`, `Duplicate_label`, before
@@ -1336,7 +1576,7 @@ impl Decls {
     /// is wrapped, and what is left to take off is a binder none of whose
     /// variables occurs (`{m: 'a. int}`).
     ///
-    /// The record is [`RECORD_ARRAY`] when its names at run time, those `@as`
+    /// Answers whether the record is [`RECORD_ARRAY`]: when its names at run time, those `@as`
     /// gives, are `0`, `1`, .. in order (`Record_runtime.is_array`), optional or
     /// not. A second `@as` with a name is an error (`extra_as_attribute`). A
     /// record with a spread is [`Decls::spread_labels`]'.
@@ -1350,10 +1590,9 @@ impl Decls {
     fn labels(
         &mut self,
         annot: &mut Annot<'_>,
-        type_index: u32,
         labels: &[LabelDeclaration],
-    ) -> Result<(), Stop> {
-        self.start_members(type_index, RECORD);
+        fixed: bool,
+    ) -> Result<bool, Stop> {
         let mut array = !labels.is_empty();
         for (at, label) in labels.iter().enumerate() {
             let mutable = match label.pld_mutable {
@@ -1393,11 +1632,6 @@ impl Decls {
             }
             array = array && is_position(name, at);
         }
-        let row = &mut self.rows[type_index as usize];
-        row.member_len = labels.len() as u32;
-        if array {
-            row.flags |= RECORD_ARRAY;
-        }
         for label in labels {
             #[cfg(test)]
             super::steps::tick();
@@ -1405,14 +1639,14 @@ impl Decls {
                 return Err(Stop::Error);
             }
             let ty = if label.pld_optional {
-                annot.transl_optional(label.pld_type)?
+                annot.transl_optional(label.pld_type, fixed)?
             } else {
-                annot.transl_simple_type(label.pld_type, true)?
+                annot.transl_simple_type(label.pld_type, fixed)?
             };
             let ty = without_empty_binder(annot.c, ty);
             self.types.push(ty);
         }
-        Ok(())
+        Ok(array)
     }
 
     /// The labels of a record with a spread (compiler/ml/typedecl.ml:660-728):
@@ -1432,16 +1666,19 @@ impl Decls {
     fn spread_labels(
         &mut self,
         annot: &mut Annot<'_>,
-        type_index: u32,
         labels: &[LabelDeclaration],
-    ) -> Result<(), Stop> {
+        fixed: bool,
+        unique: bool,
+    ) -> Result<Braces, Stop> {
         let arena = annot.arena;
         let mut written = Vec::with_capacity(labels.len());
-        self.new_member_names();
         for label in labels {
             #[cfg(test)]
             super::steps::tick();
-            let name = annot.scopes.names.intern(arena.get_string(label.pld_name.txt));
+            let name = annot
+                .scopes
+                .names
+                .intern(arena.get_string(label.pld_name.txt));
             let spread = is_spread(arena, label);
             // Before its own name: `@as("x") x` keeps it.
             let runtime = match &label.pld_runtime_name {
@@ -1477,9 +1714,9 @@ impl Decls {
                 return Err(Stop::Error);
             }
             row.ty = if label.pld_optional {
-                annot.transl_optional(label.pld_type)?
+                annot.transl_optional(label.pld_type, fixed)?
             } else {
-                annot.transl_simple_type(label.pld_type, true)?
+                annot.transl_simple_type(label.pld_type, fixed)?
             };
         }
         let mut expanded = Vec::with_capacity(written.len());
@@ -1493,19 +1730,18 @@ impl Decls {
                     return Err(Stop::Error);
                 }
                 let spread: Vec<_> = labels.iter().map(|label| label.pld_type).collect();
-                self.rows[type_index as usize].manifest = annot.transl_spread_object(&spread)?;
-                self.record_as_object = true;
-                return Ok(());
+                return Ok(Braces::Object(annot.transl_spread_object(&spread, fixed)?));
             }
         }
         // A member of another unit was filled on the way: the record's own rows
         // start after those.
-        self.start_members(type_index, RECORD);
-        let mut array = true;
+        self.new_member_names();
+        let first = self.members.len() as u32;
+        let mut array = !expanded.is_empty();
         for (at, row) in expanded.iter().enumerate() {
             #[cfg(test)]
             super::steps::tick();
-            if self.is_marked(annot, row.name) {
+            if self.is_marked(annot, row.name) && unique {
                 return Err(Stop::Error);
             }
             self.member_marks[row.name.0 as usize] = self.member_generation;
@@ -1523,14 +1759,10 @@ impl Decls {
             });
             self.types.push(row.ty);
             self.origins.push((member, row.origin));
-            array = array && is_position(annot.scopes.names.text(row.runtime.unwrap_or(row.name)), at);
+            array =
+                array && is_position(annot.scopes.names.text(row.runtime.unwrap_or(row.name)), at);
         }
-        let row = &mut self.rows[type_index as usize];
-        row.member_len = expanded.len() as u32;
-        if array && !expanded.is_empty() {
-            row.flags |= RECORD_ARRAY;
-        }
-        Ok(())
+        Ok(Braces::Record { first, array })
     }
 
     /// The labels of the record `ty` is, with its arguments for the parameters
@@ -1592,7 +1824,9 @@ impl Decls {
                 name: member.name,
                 runtime,
                 flags: member.flags & (MEMBER_MUTABLE | MEMBER_OPTIONAL),
-                ty: annot.c.substitute_parameters(declared, member.result, &arguments),
+                ty: annot
+                    .c
+                    .substitute_parameters(declared, member.result, &arguments),
                 origin,
             });
         }
@@ -1635,27 +1869,20 @@ impl Decls {
     ) -> Result<(), Stop> {
         self.start_members(type_index, VARIANT);
         let mut types = self.types.len() as u32;
+        let mut braces = false;
         for constructor in constructors {
-            let len = tuple_arguments(constructor)?.len() as u32;
-            let mut flags = len << MEMBER_ARGS_SHIFT;
-            stated |= constructor.pcd_runtime_tag.is_some();
-            for (name, _) in &constructor.pcd_attributes {
-                let name = annot.arena.get_string(name.txt);
-                stated |= matches!(name, "as" | "tag" | "unboxed");
-                flags |= super::foreign::attribute_flag(name);
-            }
-            if flags & MEMBER_WARNS != 0 && !reads_a_reason(annot.arena, constructor)? {
-                flags &= !MEMBER_WARNS;
-            }
-            types += len;
-            if constructor.pcd_res.is_some() {
-                if !recursive {
-                    return Err(Stop::Error);
+            let len = match &constructor.pcd_args {
+                ConstructorArguments::Pcstr_tuple(arguments) => arguments.len() as u32,
+                // Known once the fields are translated.
+                ConstructorArguments::Pcstr_record(_) => {
+                    braces = true;
+                    0
                 }
-                self.rows[type_index as usize].flags |= RESULTS;
-                flags |= MEMBER_RESULT;
-                types += 1;
-            }
+            };
+            let (flags, says) = self.written_flags(annot, recursive, type_index, constructor)?;
+            let flags = flags | len << MEMBER_ARGS_SHIFT;
+            stated |= says;
+            types += len + u32::from(flags & MEMBER_RESULT != 0);
             let first = types - len - u32::from(flags & MEMBER_RESULT != 0);
             self.member(annot, constructor.pcd_name.txt, first, flags)?;
         }
@@ -1663,22 +1890,550 @@ impl Decls {
         if stated {
             self.represent_variant(annot.arena, type_index, constructors, unboxed)?;
         }
-        for constructor in constructors {
+        let first = self.rows[type_index as usize].members;
+        for (member, constructor) in (first..).zip(constructors) {
             if stated {
                 self.constructor_tag(annot.arena, constructor)?;
             }
-            if let Some(result) = constructor.pcd_res {
-                self.stated_constructor(annot, type_index, constructor, result)?;
-                continue;
+            if braces {
+                self.members[member as usize].types = self.types.len() as u32;
             }
-            for &argument in tuple_arguments(constructor)? {
-                #[cfg(test)]
-                super::steps::tick();
-                let ty = annot.transl_simple_type(argument, true)?;
-                self.types.push(ty);
+            match constructor.pcd_res {
+                Some(result) => {
+                    self.stated_constructor(annot, type_index, member, constructor, result)?;
+                }
+                None => self.arguments(annot, member, constructor, true)?,
             }
         }
+        if braces {
+            self.close_gaps(first..first + constructors.len() as u32);
+        }
         Ok(())
+    }
+
+    /// The flags of a constructor as it is written, without the number of its arguments,
+    /// and whether it says what it is at run time. One comparison an attribute.
+    fn written_flags(
+        &mut self,
+        annot: &Annot<'_>,
+        recursive: bool,
+        type_index: u32,
+        constructor: &ConstructorDeclaration,
+    ) -> Result<(u32, bool), Stop> {
+        let mut flags = 0;
+        let mut stated = constructor.pcd_runtime_tag.is_some();
+        for (name, _) in &constructor.pcd_attributes {
+            let name = annot.arena.get_string(name.txt);
+            stated |= matches!(name, "as" | "tag" | "unboxed");
+            flags |= super::foreign::attribute_flag(name);
+        }
+        if flags & MEMBER_WARNS != 0 && !reads_a_reason(annot.arena, constructor)? {
+            flags &= !MEMBER_WARNS;
+        }
+        if constructor.pcd_res.is_some() {
+            if !recursive {
+                return Err(Stop::Error);
+            }
+            self.rows[type_index as usize].flags |= RESULTS;
+            flags |= MEMBER_RESULT;
+        }
+        Ok((flags, stated))
+    }
+
+    /// [`Decls::constructors`] of a variant with a spread (compiler/ml/typedecl.ml:
+    /// 535-642): a constructor a spread gives is the one of its type, with that one's
+    /// types, attributes, tag and stated result, which is then no type of this variant.
+    /// Its inline record is one of this variant. The type of a spread is translated in
+    /// its place, for the uses.
+    ///
+    /// Cost: 2 steps a constructor, 1 a type of a given one, and that of
+    /// [`Decls::constructors`] for the written ones. (R6e)
+    fn spread_constructors(
+        &mut self,
+        annot: &mut Annot<'_>,
+        recursive: bool,
+        type_index: u32,
+        constructors: &[ConstructorDeclaration],
+        spelled: &[Spelled],
+    ) -> Result<(), Stop> {
+        self.start_members(type_index, VARIANT);
+        let first = self.members.len() as u32;
+        let mut tags = Vec::with_capacity(spelled.len());
+        for &row in spelled {
+            match row {
+                Spelled::Spread(..) => continue,
+                Spelled::Written(at) => {
+                    let constructor = &constructors[at as usize];
+                    let (flags, _) =
+                        self.written_flags(annot, recursive, type_index, constructor)?;
+                    let len = match &constructor.pcd_args {
+                        ConstructorArguments::Pcstr_tuple(arguments) => arguments.len() as u32,
+                        ConstructorArguments::Pcstr_record(_) => 0,
+                    };
+                    let flags = flags | len << MEMBER_ARGS_SHIFT;
+                    let origin = (self.members.len() as u32, LabelOrigin::Written(at));
+                    self.origins.push(origin);
+                    self.member(annot, constructor.pcd_name.txt, NONE, flags)?;
+                    tags.push(None);
+                }
+                Spelled::Given(from, _) => {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let row = self.members[from as usize];
+                    let (origin, tag) = self.given(annot, from);
+                    self.origins.push((self.members.len() as u32, origin));
+                    if row.flags & MEMBER_RESULT != 0 {
+                        self.rows[type_index as usize].flags |= RESULTS;
+                    }
+                    self.members.push(MemberRow {
+                        name: row.name,
+                        result: Ty(NONE),
+                        types: NONE,
+                        flags: row.flags & (MEMBER_WARNS | MEMBER_LITERAL | MEMBER_RESULT),
+                    });
+                    tags.push(tag);
+                }
+            }
+        }
+        let len = self.members.len() as u32 - first;
+        self.rows[type_index as usize].member_len = len;
+        // Two constructors at least, or a spread around one: never the value of its
+        // argument. What the constructors a spread gives are at run time is stated.
+        self.represent_variant(annot.arena, type_index, constructors, false)?;
+        let mut members = first..first + len;
+        for &row in spelled {
+            if let Spelled::Spread(at, _) = row {
+                let ConstructorArguments::Pcstr_tuple(ty) = &constructors[at as usize].pcd_args
+                else {
+                    unreachable!("`expand_spreads`");
+                };
+                annot.transl_simple_type(ty[0], true)?;
+                continue;
+            }
+            let member = members.next().expect("a row a constructor");
+            self.members[member as usize].types = self.types.len() as u32;
+            match row {
+                Spelled::Spread(..) => unreachable!("left above"),
+                Spelled::Written(at) => {
+                    let constructor = &constructors[at as usize];
+                    self.constructor_tag(annot.arena, constructor)?;
+                    match constructor.pcd_res {
+                        Some(result) => {
+                            self.stated_constructor(annot, type_index, member, constructor, result)?
+                        }
+                        None => self.arguments(annot, member, constructor, true)?,
+                    }
+                }
+                Spelled::Given(from, _) => {
+                    let tag = tags[(member - first) as usize].take();
+                    let row = self.represented.last_mut().expect("the variant's row");
+                    row.tags.push(tag);
+                    self.give(annot, from, member);
+                }
+            }
+        }
+        self.close_gaps(first..first + len);
+        Ok(())
+    }
+
+    /// The types of the constructor `from`, which a spread gives, are those of `member`
+    /// too. 1 step a type.
+    fn give(&mut self, annot: &mut Annot<'_>, from: u32, member: u32) {
+        let row = self.members[from as usize];
+        let (types, flags) = if row.flags & MEMBER_INLINE != 0 {
+            let labels = self.published_labels(annot, from);
+            let (types, first) = self.copied_fields(annot, from, labels);
+            self.fields.push([member, first]);
+            (types, MEMBER_FIELDS)
+        } else {
+            let first = self.types.len();
+            for at in row.types() {
+                #[cfg(test)]
+                super::steps::tick();
+                self.types.push(self.types[at]);
+            }
+            (first..self.types.len(), 0)
+        };
+        if let Some(stated) = row.stated() {
+            self.types.push(self.types[stated]);
+        }
+        let row = &mut self.members[member as usize];
+        row.types = types.start as u32;
+        row.flags |= flags | (types.len() as u32) << MEMBER_ARGS_SHIFT;
+    }
+
+    /// The inline record of a constructor of another unit there: the unit and the first
+    /// row of its `labels`. `None` for one of this unit. A binary search.
+    fn published_labels(&self, annot: &Annot<'_>, member: u32) -> Option<[u32; 2]> {
+        let (unit, row) = self.published_constructor(annot, member)?;
+        let pools = &annot.scopes.units[unit as usize].segment.signature;
+        let arguments = pools.constructors[row as usize].arguments;
+        match pools.constructor_arguments[arguments as usize] {
+            super::segment::ConstructorArgumentsRow::Record(labels) => Some([unit, labels.start]),
+            super::segment::ConstructorArgumentsRow::Tuple(_) => unreachable!("an inline record"),
+        }
+    }
+
+    /// The unit of a constructor of a variant of another unit and its row of
+    /// `constructors` there. A binary search.
+    fn published_constructor(&self, annot: &Annot<'_>, member: u32) -> Option<(u32, u32)> {
+        let (owner, position) = self.place_of(&annot.c.g, member);
+        let run = self.known_members(owner);
+        if run.row == NONE {
+            return None;
+        }
+        let row = annot.st.foreign.rows[run.row as usize];
+        let segment = &*annot.scopes.units[row.unit as usize].segment;
+        let first = segment.type_declarations[row.declaration as usize].members;
+        Some((row.unit, segment.members[(first + position) as usize].args))
+    }
+
+    /// Where the constructor `member`, which a spread gives, is written, and its tag at
+    /// run time when it has one of its own (`cd_runtime_tag`). Two binary searches.
+    fn given(&self, annot: &Annot<'_>, member: u32) -> (LabelOrigin, Option<LiteralTag>) {
+        if let Some((unit, row)) = self.published_constructor(annot, member) {
+            let segment = &*annot.scopes.units[unit as usize].segment;
+            let tag = segment.signature.constructors[row as usize].runtime_tag;
+            let tag = (tag != NONE).then(|| segment.literal_tag(tag));
+            return (LabelOrigin::Published(unit, row), tag);
+        }
+        let (owner, position) = self.place_of(&annot.c.g, member);
+        let origin = match self.origin(owner, position) {
+            LabelOrigin::Written(position) => LabelOrigin::Own(owner, position),
+            other => other,
+        };
+        let represented = self.representation(owner);
+        let tag = represented.and_then(|row| row.tags[position as usize].clone());
+        (origin, tag)
+    }
+
+    /// What the declaration of the variant `owner` says of all its constructors, which
+    /// a layout does not have when none has an argument. O(1) and two binary searches; of
+    /// another unit one comparison an attribute.
+    fn configuration(&self, annot: &Annot<'_>, owner: u32) -> Configuration {
+        let run = self.known_members(owner);
+        if run.row != NONE {
+            let row = annot.st.foreign.rows[run.row as usize];
+            let segment = &*annot.scopes.units[row.unit as usize].segment;
+            return segment.configuration(row.declaration);
+        }
+        let row = match self.row_of(owner).flags & STATED {
+            0 => None,
+            _ => self.representation(owner),
+        };
+        Configuration {
+            unboxed: row
+                .is_some_and(|row| row.layout.as_ref().is_some_and(|layout| layout.unboxed)),
+            tag_name: row.and_then(|row| row.tag_name.clone()),
+        }
+    }
+
+    /// The types of the arguments of `member` (`transl_constructor_arguments`,
+    /// compiler/ml/typedecl.ml:239-283). Spreads alone, one of no record, are one
+    /// argument, an object. 1 step an argument and its annotation's, or
+    /// [`Decls::braces`].
+    fn arguments(
+        &mut self,
+        annot: &mut Annot<'_>,
+        member: u32,
+        constructor: &ConstructorDeclaration,
+        fixed: bool,
+    ) -> Result<(), Stop> {
+        let labels = match &constructor.pcd_args {
+            ConstructorArguments::Pcstr_tuple(arguments) => {
+                for &argument in arguments {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let ty = annot.transl_simple_type(argument, fixed)?;
+                    self.types.push(ty);
+                }
+                return Ok(());
+            }
+            ConstructorArguments::Pcstr_record(labels) => labels,
+        };
+        let (len, flags) = self.payload(annot, member, labels, fixed)?;
+        let row = &mut self.members[member as usize];
+        row.types = self.types.len() as u32 - len;
+        row.flags |= flags;
+        Ok(())
+    }
+
+    /// The types of an inline record, the last of [`Decls::types`]: how many, and the
+    /// flags of its constructor, which has or gets the row `member`.
+    /// [`Decls::braces`]. (R6e)
+    pub(super) fn payload(
+        &mut self,
+        annot: &mut Annot<'_>,
+        member: u32,
+        labels: &[LabelDeclaration],
+        fixed: bool,
+    ) -> Result<(u32, u32), Stop> {
+        Ok(match self.braces(annot, labels, fixed, false)? {
+            Braces::Record { first, .. } => {
+                let len = self.members.len() as u32 - first;
+                self.fields.push([member, first]);
+                (len, MEMBER_FIELDS | len << MEMBER_ARGS_SHIFT)
+            }
+            Braces::Object(ty) => {
+                self.types.push(ty);
+                (1, 1 << MEMBER_ARGS_SHIFT)
+            }
+        })
+    }
+
+    /// The types of the constructors `members` stand one after the other again: a
+    /// spread of a record of another unit filled its labels between them. Nothing
+    /// when none did, else 1 step a type.
+    fn close_gaps(&mut self, members: std::ops::Range<u32>) {
+        let rows = &self.members[members.start as usize..members.end as usize];
+        if rows
+            .windows(2)
+            .all(|pair| pair[0].end() == pair[1].types as usize)
+        {
+            return;
+        }
+        for member in members {
+            let row = self.members[member as usize];
+            self.members[member as usize].types = self.types.len() as u32;
+            for at in row.types().start..row.end() {
+                #[cfg(test)]
+                super::steps::tick();
+                self.types.push(self.types[at]);
+            }
+        }
+    }
+
+    /// The inline record of the constructor `member` becomes a type, whose labels are
+    /// the rows from `first` on and which is then the constructor's one argument
+    /// (`constructor_args`, compiler/ml/datarepr.ml:64-97). Its parameters are the
+    /// variables of its fields, in the order they were made. `target`: the same type of
+    /// the declaration this one is an alias's spelling of.
+    ///
+    /// No name finds it: its labels are met through its type alone. Cost: 2 steps a
+    /// field, 1 a parameter and [`Decls::variables_of`]. (R6e)
+    pub(super) fn lift(
+        &mut self,
+        annot: &mut Annot<'_>,
+        member: u32,
+        first: u32,
+        [private, unboxed]: [bool; 2],
+        target: Option<u32>,
+    ) {
+        let row = self.members[member as usize];
+        let (types, stated) = (row.types(), row.stated().map(|at| self.types[at]));
+        debug_assert!(row.flags & MEMBER_FIELDS != 0);
+        let c = &mut *annot.c;
+        let params = self.variables_of(c, types.clone());
+        let type_index = match target {
+            Some(target) => super::foreign::alias_row(c, target),
+            None => super::foreign::inline_row(c, params.len()),
+        };
+        let (plain, constrained) = shape_of_params(c, &params);
+        if !plain {
+            c.types.rows[type_index as usize].reserved &= !PLAIN_PARAMS;
+            annot.st.declared.add(type_index, &params);
+        }
+        if let Some(bits) = constrained {
+            c.types.set_constrained(type_index, bits);
+        }
+        let own = own_type(&mut c.g, type_index, &params);
+        for at in 0..types.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let label = &mut self.members[first as usize + at];
+            label.types = (types.start + at) as u32;
+            label.result = own;
+        }
+        self.rows.resize(type_index as usize, NO_DECL);
+        self.rows.push(DeclRow {
+            kind: RECORD,
+            flags: if private { PRIVATE } else { 0 },
+            arity: params.len() as u16,
+            params: self.params.len() as u32,
+            manifest: Ty(NONE),
+            members: first,
+            member_len: types.len() as u32,
+            name: row.name,
+            loc: NONE,
+        });
+        if unboxed {
+            self.represent(type_index, true);
+        }
+        self.params.extend_from_slice(&params);
+        self.inlined.push([type_index, member]);
+        let types = self.types.len() as u32;
+        self.types.push(own);
+        self.types.extend(stated);
+        let kept = row.flags & ((1 << MEMBER_ARGS_SHIFT) - 1) & !MEMBER_FIELDS;
+        self.members[member as usize] = MemberRow {
+            types,
+            flags: kept | MEMBER_INLINE | 1 << MEMBER_ARGS_SHIFT,
+            ..row
+        };
+    }
+
+    /// `free_vars ~param:true` (compiler/ml/datarepr.ml:21-41) of the types `types` of
+    /// [`Decls::types`]: a row that can grow is itself one, and not its variable. In the
+    /// order of the nodes. 1 step a node and 1 a child.
+    fn variables_of(&mut self, c: &mut Checker, types: std::ops::Range<usize>) -> Vec<Ty> {
+        let met = self.marks(1);
+        let mut waiting = self.types[types].to_vec();
+        let mut found = Vec::new();
+        while let Some(ty) = waiting.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            let ty = c.g.repr(ty);
+            if std::mem::replace(self.mark(c, ty), met) == met {
+                continue;
+            }
+            let node = c.g.nodes[ty.0 as usize];
+            if node.tag() == VAR || c.is_variant(node) && c.children_of_row(node, &mut waiting) {
+                found.push(ty);
+                continue;
+            }
+            if c.is_variant(node) {
+                continue;
+            }
+            let mut at = 0;
+            while let Some(child) = c.child(node, at) {
+                waiting.push(child);
+                at += 1;
+            }
+        }
+        found.sort_unstable_by_key(|ty| ty.0);
+        found
+    }
+
+    /// Whether a type is an inline record. O(1): the declaration of one alone has no
+    /// place.
+    pub fn is_inline(&self, type_index: u32) -> bool {
+        let row = self.row_of(type_index);
+        row.kind == RECORD && row.loc == NONE
+    }
+
+    /// The constructor the inline record `type_index` is the argument of, if it is one.
+    /// A binary search.
+    pub fn constructor_of(&self, type_index: u32) -> Option<u32> {
+        let rows = &self.inlined;
+        let at = rows.binary_search_by_key(&type_index, |row| row[0]).ok()?;
+        Some(rows[at][1])
+    }
+
+    /// The type that is the argument of `member`, which has [`MEMBER_INLINE`]. O(1).
+    pub fn inline_type(&self, g: &Graph, member: u32) -> u32 {
+        let row = self.members[member as usize];
+        debug_assert!(row.flags & MEMBER_INLINE != 0);
+        g.nodes[self.types[row.types().start].0 as usize].a
+    }
+
+    /// The labels from row `first` on are those of an exception, written `labels`: what
+    /// a publication says of them is kept ([`Decls::kept_labels`]). 1 step a label.
+    pub(super) fn keep_labels(&mut self, first: u32, labels: &[LabelDeclaration]) {
+        for at in 0..self.members.len() as u32 - first {
+            #[cfg(test)]
+            super::steps::tick();
+            let LabelOrigin::Written(written) = origin_of(&self.origins, first + at, at) else {
+                continue;
+            };
+            let label = &labels[written as usize];
+            let kept = LabelOrigin::Kept(self.kept_labels.len() as u32);
+            self.kept_labels
+                .push((label.pld_attributes.clone(), label.pld_loc.0));
+            match self
+                .origins
+                .binary_search_by_key(&(first + at), |row| row.0)
+            {
+                Ok(row) => self.origins[row].1 = kept,
+                Err(end) => self.origins.insert(end, (first + at, kept)),
+            }
+        }
+    }
+
+    /// The fields of the inline record of `member` once more, for a rebound exception and
+    /// for the variant it is spread in, whose record is a type of its own
+    /// (compiler/ml/typedecl.ml:1755-1770, 570-600): the range of their types and the first
+    /// of their labels. `published`: the unit it is declared in, another one, and the
+    /// first row of its `labels` there. 1 step a field.
+    pub(super) fn copied_fields(
+        &mut self,
+        annot: &mut Annot<'_>,
+        member: u32,
+        published: Option<[u32; 2]>,
+    ) -> (std::ops::Range<usize>, u32) {
+        let (types, _) = self.declared_types(&annot.c.g, member);
+        let record = self.rows[self.inline_type(&annot.c.g, member) as usize];
+        let Scopes { names, units, .. } = &mut *annot.scopes;
+        let (first, first_type) = (self.members.len() as u32, self.types.len());
+        for at in 0..types.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let from = record.members + at as u32;
+            let mut label = self.members[from as usize];
+            let (origin, runtime) = match published {
+                Some([unit, first]) => {
+                    let segment = &*units[unit as usize].segment;
+                    let row = first + at as u32;
+                    let runtime = match segment.signature.labels[row as usize].runtime_name {
+                        NONE => None,
+                        text => Some(names.intern(segment.text(text))),
+                    };
+                    (LabelOrigin::Published(unit, row), runtime)
+                }
+                None => {
+                    let renamed = label.flags & MEMBER_RENAMED != 0;
+                    let origin = match origin_of(&self.origins, from, at as u32) {
+                        LabelOrigin::Written(at) => LabelOrigin::Inline(member, at),
+                        other => other,
+                    };
+                    (origin, renamed.then(|| self.runtime_name(from)))
+                }
+            };
+            let to = self.members.len() as u32;
+            self.origins.push((to, origin));
+            if let Some(runtime) = runtime {
+                label.flags |= MEMBER_RENAMED;
+                self.renamed.push((to, runtime));
+            }
+            self.members.push(label);
+            self.types.push(self.types[types.start + at]);
+        }
+        (first_type..self.types.len(), first)
+    }
+
+    /// The types the constructor `member` was declared with: those of the fields of
+    /// an inline record. Their range in [`Decls::types`], and whether they are fields.
+    /// O(1).
+    pub fn declared_types(&self, g: &Graph, member: u32) -> (std::ops::Range<usize>, bool) {
+        let row = self.members[member as usize];
+        if row.flags & MEMBER_INLINE == 0 {
+            return (row.types(), row.flags & MEMBER_FIELDS != 0);
+        }
+        let record = self.rows[self.inline_type(g, member) as usize];
+        let first = match record.member_len {
+            0 => 0,
+            _ => self.members[record.members as usize].types as usize,
+        };
+        (first..first + record.member_len as usize, true)
+    }
+
+    /// Where the field at `position` of the inline record of `member` is written, while
+    /// its group is checked. The cost of [`Decls::is_mutable_field`]. (R6e)
+    pub(super) fn field_origin(&self, member: u32, position: u32) -> LabelOrigin {
+        let row = self.fields.binary_search_by_key(&member, |row| row[0]);
+        let first = self.fields[row.expect("a row for each flag")][1];
+        origin_of(&self.origins, first + position, position)
+    }
+
+    /// Whether the type at `at` of the arguments of `member` is that of a mutable field,
+    /// while its group is checked. O(1), and of an inline record a binary search of those
+    /// of the group.
+    pub(super) fn is_mutable_field(&self, member: u32, at: usize) -> bool {
+        if self.members[member as usize].flags & MEMBER_FIELDS == 0 {
+            return false;
+        }
+        let row = self.fields.binary_search_by_key(&member, |row| row[0]);
+        let first = self.fields[row.expect("a row for each flag")][1] as usize;
+        self.members[first + at].flags & MEMBER_MUTABLE != 0
     }
 
     /// The arguments of a constructor and the result it states
@@ -1693,18 +2448,14 @@ impl Decls {
         &mut self,
         annot: &mut Annot<'_>,
         type_index: u32,
+        member: u32,
         constructor: &ConstructorDeclaration,
         result: CoreTypeIdx,
     ) -> Result<(), Stop> {
         let global_level = annot.st.vars.global_level;
         let aside = annot.st.vars.narrow();
         annot.st.vars.reset(annot.c.g.level);
-        for &argument in tuple_arguments(constructor)? {
-            #[cfg(test)]
-            super::steps::tick();
-            let ty = annot.transl_simple_type(argument, false)?;
-            self.types.push(ty);
-        }
+        self.arguments(annot, member, constructor, false)?;
         let ty = annot.transl_simple_type(result, false)?;
         let head = annot.c.g.repr(ty);
         let node = annot.c.g.nodes[head.0 as usize];
@@ -1809,6 +2560,10 @@ impl Decls {
     pub fn duplicates(&mut self, scopes: &mut Scopes, group: &[TypeDeclaration]) {
         for (index, declaration) in group.iter().enumerate() {
             let type_index = self.group + index as u32;
+            if !self.expansions.is_empty() && self.spelled(index as u32).is_some() {
+                self.duplicates_of_spread(scopes, index as u32, declaration);
+                continue;
+            }
             let row = self.rows[type_index as usize];
             let members = row.members as usize..(row.members + row.member_len) as usize;
             let table = match row.kind {
@@ -1848,6 +2603,7 @@ impl Decls {
                     name: member.name,
                     first,
                     second,
+                    origin: LabelOrigin::Written(at),
                 });
             }
         }
@@ -1861,8 +2617,65 @@ impl Decls {
             for member in &self.members[members] {
                 #[cfg(test)]
                 super::steps::tick();
-                table[member.name.0 as usize] = NONE;
+                // A label of a spread was not entered.
+                if let Some(first) = table.get_mut(member.name.0 as usize) {
+                    *first = NONE;
+                }
             }
+        }
+        for (_, spelled) in &self.expansions {
+            for row in spelled {
+                if let Spelled::Spread(_, name) = row {
+                    self.first_constructor[name.0 as usize] = NONE;
+                }
+            }
+        }
+    }
+
+    /// [`Decls::duplicates`] of the variant at `at` of the group, which has a spread: the
+    /// spread has a name there too (compiler/ml/variant_type_spread.ml:61), and a
+    /// constructor it gives has the place of its own declaration. 1 step a constructor.
+    fn duplicates_of_spread(
+        &mut self,
+        scopes: &mut Scopes,
+        at: u32,
+        declaration: &TypeDeclaration,
+    ) {
+        let TypeKind::Ptype_variant(constructors) = &declaration.ptype_kind else {
+            unreachable!("a variant");
+        };
+        let type_index = self.group + at;
+        let mut members = self.rows[type_index as usize].members..;
+        for at in 0..self.spelled(at).expect("asked").len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = self.spelled(type_index - self.group).expect("asked")[at];
+            let (place, name, origin) = match row {
+                Spelled::Spread(place, name) => (place, name, LabelOrigin::Written(place)),
+                Spelled::Written(place) | Spelled::Given(_, place) => {
+                    let member = members.next().expect("a row a constructor");
+                    let name = self.members[member as usize].name;
+                    (place, name, origin_of(&self.origins, member, NONE))
+                }
+            };
+            if name.0 as usize >= self.first_constructor.len() {
+                self.first_constructor
+                    .resize(scopes.names.len() as usize, NONE);
+            }
+            let first = self.first_constructor[name.0 as usize];
+            if first == NONE {
+                self.first_constructor[name.0 as usize] = type_index;
+                continue;
+            }
+            let warning = self.warnings.len() as u32;
+            let loc = constructors[place as usize].pcd_loc.0;
+            scopes.warn(WarningKind::DuplicateMember, loc, warning, 0);
+            self.warnings.push(DeclWarning {
+                name,
+                first,
+                second: type_index,
+                origin,
+            });
         }
     }
 
@@ -1935,10 +2748,11 @@ impl Decls {
             #[cfg(test)]
             super::steps::tick();
             let row = self.rows[at as usize];
-            if row.manifest.0 == NONE {
+            let manifest = c.types.info(at).manifest;
+            // Also a record that is an object: its stub has none until `newenv`.
+            if row.manifest.0 == NONE || manifest == NONE {
                 continue;
             }
-            let manifest = c.types.info(at).manifest;
             let roots = c.types.manifests[manifest as usize].params as usize;
             let (first, arity) = (row.params as usize, usize::from(row.arity));
             c.types.roots[roots..roots + arity].copy_from_slice(&self.params[first..first + arity]);
@@ -2150,15 +2964,6 @@ pub(super) fn own_type(g: &mut Graph, type_index: u32, params: &[Ty]) -> Ty {
     })
 }
 
-/// O(1): the arguments of a constructor that is no inline record, which
-/// `unbuilt` has declined.
-fn tuple_arguments(constructor: &ConstructorDeclaration) -> Result<&[CoreTypeIdx], Stop> {
-    match &constructor.pcd_args {
-        ConstructorArguments::Pcstr_tuple(arguments) => Ok(arguments),
-        ConstructorArguments::Pcstr_record(_) => Err(Stop::Declined(Declined::InlineRecord)),
-    }
-}
-
 /// The first constructor of a group that states its result (`enter_type`,
 /// compiler/ml/typedecl.ml:67-77). O(constructors): asked when a group is refused.
 #[cold]
@@ -2337,6 +3142,25 @@ pub(super) fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, Option<u
     (plain, constrained)
 }
 
+/// The components of a path (`Longident.flatten`). A path of a type has no application.
+/// O(components).
+fn spell<'a>(arena: &'a ParseArena, mut lid: &'a Longident, out: &mut Vec<&'a str>) {
+    loop {
+        match lid {
+            Longident::Lident(name) => {
+                out.push(arena.get_string(*name));
+                break;
+            }
+            Longident::Ldot(prefix, name) => {
+                out.push(arena.get_string(*name));
+                lid = prefix;
+            }
+            Longident::Lapply(..) => unreachable!("the type was found"),
+        }
+    }
+    out.reverse();
+}
+
 /// Bind a declaration in the current scope and ask for its unused warning
 /// (`Env.add_type ~check:true`, compiler/ml/typedecl.ml:101, 1584;
 /// `check_usage`, compiler/ml/env.ml:1774-1788): not for a ghost location,
@@ -2361,7 +3185,7 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<DeclRow>(), 28);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
-        assert_eq!(std::mem::size_of::<DeclWarning>(), 12);
+        assert_eq!(std::mem::size_of::<DeclWarning>(), 24);
         assert_eq!(std::mem::size_of::<DeclError>(), 20);
     }
 

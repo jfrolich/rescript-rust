@@ -11,8 +11,8 @@
 
 use super::Stop;
 use super::decl::{
-    ABSTRACT, DeclErrorKind, DeclRow, Decls, MEMBER_RESULT, MemberRow, NOT_LOCAL, OPEN, PRIVATE,
-    RECORD, RECORD_ARRAY, STATED, VARIANT, predefined_index,
+    ABSTRACT, DeclErrorKind, DeclRow, Decls, MEMBER_FIELDS, MEMBER_RESULT, MemberRow, NOT_LOCAL,
+    OPEN, PRIVATE, RECORD, RECORD_ARRAY, STATED, Spelled, VARIANT, predefined_index,
 };
 use super::decl_properties::is_constant_variant;
 use super::expand::ExpandMode;
@@ -30,16 +30,16 @@ use crate::parser::ast::{
 use crate::raw_lambda::typeopt::Abstractness;
 use crate::types::PrivateFlag;
 use crate::types::typemod::{
-    TypeModError, ast_untagged_variant_error, check_declaration_runtime_annotation,
-    check_unboxed_on_constructors, check_unboxed_type_attributes, parsed_tag_name,
-    process_constructor_tag,
+    AstUntaggedVariantError, TypeModError, ast_untagged_variant_error,
+    check_declaration_runtime_annotation, check_unboxed_on_constructors,
+    check_unboxed_type_attributes, parsed_tag_name, process_constructor_tag,
 };
 use crate::types::variant_layout::{
     Case, Payload, RuntimeAnnotation, RuntimeTypes, annotated_shape, annotation_error,
     check_annotation_of, is_annotation_attribute, layout_of, shape_of,
 };
 use crate::types::variant_runtime::{
-    BlockType, ClassName, Configuration, ConstructorCase, Instance, Layout, LiteralTag,
+    Block, BlockType, ClassName, Configuration, ConstructorCase, Instance, Layout, LiteralTag,
     ShapeAllocation, ShapeBlocks, Tag, ValueShape,
 };
 
@@ -62,6 +62,8 @@ pub struct Represented {
     pub unboxed: bool,
     /// `cd_runtime_tag` of each constructor; empty for a record.
     pub tags: Vec<Option<LiteralTag>>,
+    /// The `@tag` of the declaration of a variant, which one that spreads it has too.
+    pub tag_name: Option<String>,
     /// Of a variant, once the group is closed ([`Decls::lay_out`]).
     pub layout: Option<Layout>,
     /// Of an unboxed type, what decides whether it is immediate.
@@ -188,13 +190,14 @@ impl<'a, 'b> Types<'a, 'b> {
             .then(|| self.annot.c.extras.descriptors[node.a as usize])
     }
 
-    /// The argument of the constructor at `position` of `owner`, or the field of a
-    /// record, as declared. `Decls::member_at`, whose decline is kept.
+    /// The argument of the constructor at `position` of `owner`, the first field of an
+    /// inline record, or the field of a record, as declared. `Decls::member_at`, whose decline is kept.
     fn argument(&mut self, owner: u32, position: u32) -> Option<(MemberRow, Ty)> {
         match self.decls.member_at(self.annot, owner, position) {
             Ok(member) => {
+                let (types, _) = self.decls.declared_types(&self.annot.c.g, member);
                 let member = self.decls.members[member as usize];
-                Some((member, self.decls.types[member.types().start]))
+                Some((member, self.decls.types[types.start]))
             }
             Err(stop) => {
                 self.stop = Some(stop);
@@ -337,7 +340,15 @@ impl<'a, 'b> Types<'a, 'b> {
         let members = &self.decls.members[row.members as usize..][..row.member_len as usize];
         let names = members.iter();
         let names = names.map(|member| self.annot.scopes.names.text(member.name));
-        if is_option_or_unit(names, |at| Some(members[at].types().len())) {
+        let declared = |at: usize| {
+            let member = row.members + at as u32;
+            self.decls.declared_types(&self.annot.c.g, member)
+        };
+        let len = |at| {
+            let (types, fields) = declared(at);
+            (!fields).then_some(types.len())
+        };
+        if is_option_or_unit(names, len) {
             return false;
         }
         let Some(layout) = self.decls.layout(type_index) else {
@@ -349,7 +360,10 @@ impl<'a, 'b> Types<'a, 'b> {
             let tag = match case {
                 ConstructorCase::Constant(tag) => tag,
                 ConstructorCase::Block(block) => {
-                    if block.is_untagged() {
+                    // Only a record of one field is that field.
+                    if block.is_untagged()
+                        && !matches!(declared(at), (types, true) if types.len() != 1)
+                    {
                         payloads.push(at as u32);
                     }
                     block.tag()
@@ -585,6 +599,7 @@ impl Decls {
             type_index,
             unboxed,
             tags: Vec::new(),
+            tag_name: None,
             layout: None,
             content: Content::Pointer,
         });
@@ -638,7 +653,9 @@ impl Decls {
 
     /// The layouts of the variants of the group that have none by their names
     /// alone (compiler/ml/typedecl.ml:1625-1649), and the contents of the unboxed
-    /// types. `layout_of`, 1 step a constructor, and [`Types::content`].
+    /// types. `layout_of`, 1 step a constructor, and [`Types::content`]. Before the
+    /// layout of a variant [`Decls::tag_conflict`] of each inline record, also of the
+    /// variants without a row here, in the order of the declarations (1633).
     fn lay_out(
         &mut self,
         annot: &mut Annot<'_>,
@@ -646,7 +663,11 @@ impl Decls {
         rows: std::ops::Range<usize>,
     ) -> Result<(), Stop> {
         let arena = annot.arena;
+        // The rows of `fields` whose constructors are judged.
+        let mut judged = 0;
         for at in rows {
+            let first = self.rows[self.represented[at].type_index as usize].members;
+            self.plain_conflicts(annot, group, &mut judged, first)?;
             let Represented {
                 type_index,
                 unboxed,
@@ -662,24 +683,54 @@ impl Decls {
                     .iter()
                     .filter(|(name, _)| arena.get_string(name.txt) == "tag")
                     .collect();
-                let mut cases = Vec::with_capacity(constructors.len());
+                let spelled = self.spelled(type_index - self.group);
+                let spread = spelled.is_some();
+                let mut spelled = spelled
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|row| row.is_constructor());
+                let mut cases = Vec::with_capacity(tags.len());
                 let mut failed = None;
-                for ((constructor, literal), member) in
-                    constructors.iter().zip(tags).zip(row.members..)
-                {
+                for (at, (literal, member)) in tags.iter().zip(row.members..).enumerate() {
                     #[cfg(test)]
                     super::steps::tick();
-                    let own = constructor.pcd_attributes.iter();
-                    let tag_name = match parsed_tag_name(arena, declared.iter().copied().chain(own))
+                    let written = spelled
+                        .next()
+                        .copied()
+                        .unwrap_or(Spelled::Written(at as u32));
+                    let tag_name = match written {
+                        Spelled::Spread(..) => unreachable!("no constructor"),
+                        Spelled::Written(at) => {
+                            let own = constructors[at as usize].pcd_attributes.iter();
+                            match parsed_tag_name(arena, declared.iter().copied().chain(own)) {
+                                Ok(tag_name) => tag_name,
+                                Err(error) => {
+                                    failed = Some((row.loc, NONE, error));
+                                    break;
+                                }
+                            }
+                        }
+                        Spelled::Given(from, _) => self.given_tag_name(annot, from),
+                    };
+                    if let Some(&[of, first]) = self.fields.get(judged)
+                        && of == member
                     {
-                        Ok(tag_name) => tag_name,
-                        Err(error) => {
-                            failed = Some(error);
+                        judged += 1;
+                        let tag = tag_name.as_deref();
+                        if let Some(error) = self.tag_conflict(annot, member, first, tag) {
+                            let loc = match written {
+                                Spelled::Written(at) => constructors[at as usize].pcd_loc,
+                                _ => declaration.ptype_loc,
+                            };
+                            let error = ast_untagged_variant_error(arena.to_location(loc), error);
+                            failed = Some((loc.0, member, error));
                             break;
                         }
-                    };
-                    let name = arena.get_string(constructor.pcd_name.txt);
-                    let types = self.members[member as usize].types();
+                    }
+                    let name = self.members[member as usize].name;
+                    let name = annot.scopes.names.text(name);
+                    let row = self.members[member as usize];
+                    let types = row.types();
                     cases.push(Case {
                         tag: Tag {
                             name: crate::name::Name::new(name),
@@ -690,14 +741,20 @@ impl Decls {
                         },
                         tag_name,
                         payload: match types.len() {
+                            _ if row.flags & MEMBER_FIELDS != 0 => Payload::Record,
                             0 => Payload::None,
                             1 => Payload::One(self.types[types.start]),
                             _ => Payload::Many,
                         },
                     });
                 }
-                if let Some(error) = failed {
-                    return Err(self.refuse_annotation(row.loc, error));
+                if let Some((loc, member, error)) = failed {
+                    let stop = self.refuse_annotation(loc, error);
+                    // The reporter finds the place of one a spread gives by its row.
+                    if let Some(error) = &mut self.error {
+                        error.definition = member;
+                    }
+                    return Err(stop);
                 }
                 let says_unboxed = declaration
                     .ptype_attributes
@@ -712,10 +769,20 @@ impl Decls {
                 match layout_of(&mut types, configuration, cases.into_iter()) {
                     Ok(layout) => self.represented[at].layout = Some(layout),
                     Err(error) => {
-                        let loc = arena.to_location(constructors[error.at].pcd_loc);
+                        // The reporter finds the place of one a spread gives by its row.
+                        let member = row.members + error.at as u32;
+                        let loc = match spread {
+                            true => declaration.ptype_loc,
+                            false => constructors[error.at].pcd_loc,
+                        };
+                        let loc = arena.to_location(loc);
                         let reason = error.reason;
                         let error = TypeModError::InvalidUntaggedVariantDefinition { loc, reason };
-                        return Err(self.refuse_annotation(row.loc, error));
+                        let stop = self.refuse_annotation(row.loc, error);
+                        if let Some(error) = &mut self.error {
+                            error.definition = member;
+                        }
+                        return Err(stop);
                     }
                 }
             }
@@ -734,7 +801,96 @@ impl Decls {
                 self.represented[at].content = content;
             }
         }
+        self.plain_conflicts(annot, group, &mut judged, NONE)
+    }
+
+    /// [`Decls::tag_conflict`] of the inline records from row `judged` of `fields` on,
+    /// of constructors before row `end`: those of variants that have no `@tag` and no
+    /// spread. 1 step an inline record and those of `tag_conflict`.
+    fn plain_conflicts(
+        &mut self,
+        annot: &Annot<'_>,
+        group: &[TypeDeclaration],
+        judged: &mut usize,
+        end: u32,
+    ) -> Result<(), Stop> {
+        while let Some(&[member, first]) = self.fields.get(*judged)
+            && member < end
+        {
+            #[cfg(test)]
+            super::steps::tick();
+            *judged += 1;
+            let Some(error) = self.tag_conflict(annot, member, first, None) else {
+                continue;
+            };
+            // Cold: the declaration of the constructor.
+            let (row, declaration) = (self.rows[self.group as usize..].iter().zip(group))
+                .find(|(row, _)| {
+                    row.kind == VARIANT
+                        && (row.members..row.members + row.member_len).contains(&member)
+                })
+                .expect("the variant of a constructor");
+            let TypeKind::Ptype_variant(constructors) = &declaration.ptype_kind else {
+                unreachable!("a variant");
+            };
+            let loc = constructors[(member - row.members) as usize].pcd_loc;
+            let error = ast_untagged_variant_error(annot.arena.to_location(loc), error);
+            return Err(self.refuse_annotation(loc.0, error));
+        }
         Ok(())
+    }
+
+    /// `check_tag_field_conflicts` (compiler/ml/ast_untagged_variants.ml:585-612) of the
+    /// constructor `member`, whose fields start at row `first`: one has at run time the
+    /// name of the field that holds the tag, `tag_name` or else the constructor's own
+    /// name. 1 step a field, and a binary search for one with a name of its own there.
+    fn tag_conflict(
+        &self,
+        annot: &Annot<'_>,
+        member: u32,
+        first: u32,
+        tag_name: Option<&str>,
+    ) -> Option<AstUntaggedVariantError> {
+        let names = &annot.scopes.names;
+        let row = self.members[member as usize];
+        for field in first..first + row.types().len() as u32 {
+            #[cfg(test)]
+            super::steps::tick();
+            let runtime = self.runtime_name(field);
+            let same = match tag_name {
+                Some(tag_name) => names.text(runtime) == tag_name,
+                None => runtime == row.name,
+            };
+            if same {
+                return Some(AstUntaggedVariantError::TagFieldNameConflict {
+                    constructor_name: names.text(row.name).to_owned(),
+                    field_name: names.text(self.members[field as usize].name).to_owned(),
+                    runtime_value: names.text(runtime).to_owned(),
+                });
+            }
+        }
+        None
+    }
+
+    /// The name of the field with the tag of the constructor `member`, which a spread
+    /// gives, as the layout of its own variant has it. Two binary searches.
+    fn given_tag_name(&self, annot: &Annot<'_>, member: u32) -> Option<String> {
+        let (owner, position) = self.place_of(&annot.c.g, member);
+        let run = self.known_members(owner);
+        if run.row != NONE {
+            let row = annot.st.foreign.rows[run.row as usize];
+            let segment = &*annot.scopes.units[row.unit as usize].segment;
+            return match segment.cases(row.declaration)[position as usize] {
+                RuntimeConstructorRow::Tagged { tag_name, .. } if tag_name != NONE => {
+                    Some(segment.text(tag_name).to_owned())
+                }
+                _ => None,
+            };
+        }
+        match &self.layout(owner)?.constructors[position as usize] {
+            ConstructorCase::Block(Block::Tagged(tagged)) => tagged.tag_name.clone(),
+            ConstructorCase::Block(Block::Untagged { .. }) | ConstructorCase::Constant(_) => None,
+        }
     }
 
     /// The error of an annotation, for the reporter. Cold.
@@ -782,7 +938,7 @@ impl Decls {
     /// is left, so a declaration is resolved after the one its manifest leads to.
     /// A shape has no error, so when it is computed cannot be seen.
     ///
-    /// Cost: two tests for a unit that states nothing. Else two binary searches; the
+    /// Cost: three tests for a unit that states nothing and has no inline record. Else two binary searches; the
     /// cost of [`Decls::lay_out`]; and for each annotated declaration
     /// two walks of its manifest's expansions up to the next that
     /// states a shape, at most 100 (`shape_of`), and the check.
@@ -795,7 +951,7 @@ impl Decls {
         let stated = self.stated.partition_point(|row| row.type_index < first)..self.stated.len();
         let rows = &self.represented;
         let represented = rows.partition_point(|row| row.type_index < first)..rows.len();
-        if stated.is_empty() && represented.is_empty() {
+        if stated.is_empty() && represented.is_empty() && self.fields.is_empty() {
             return Ok(());
         }
         // An expansion can bind a variable of a use, as in `check_constraints`.

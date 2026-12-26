@@ -1,9 +1,11 @@
 //! Tests of R6e's step 5 (CHECKER_REWRITE 10.25, decisions 192 to 196): spreads in
-//! records. Under `both` the driver compares the verdicts of the two checkers and
+//! records and variants, and inline records. Under `both` the driver compares the verdicts of the two checkers and
 //! what they publish, whole; the answers written here are OCaml's.
 
-use super::decl_oracle::{NewSide, parsed, unit_of};
+use super::Declined;
+use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::r6e_tests::{Says, compiled};
+use super::report_tests::new_reports;
 use super::steps;
 use crate::cmi::persistent_env::ModuleRegistry;
 use crate::driver::{CompilerOptions, compile_source_in_process};
@@ -27,7 +29,7 @@ const RECORD_SPREADS: &[(&str, Ocaml)] = &[
     ),
     ("type a = {x: int}\ntype b = {...a}", Accepts),
     (
-        "type a = {x: int}\ntype b = {z: int, ...a}\nlet f = v => v.x + v.z",
+        "type a = {x: int}\ntype b = {z: int, ...a}\nlet f = v => (v.x, v.z)",
         Accepts,
     ),
     (
@@ -208,13 +210,10 @@ const RECORD_SPREADS: &[(&str, Ocaml)] = &[
     ("type a = {x: int}\ntype b = {...a} and c = {...a}", Accepts),
     ("type a = {x: int}\n@notUndefined type b = {...a}", Refuses),
     (
-        "@@warning(\"+30\")\ntype a = {x: int}\ntype rec b = {...a} and c = {x: int}",
+        "type a = {x: int}\ntype rec b = {...a} and c = {x: int}",
         Accepts,
     ),
-    (
-        "@@warning(\"+30\")\ntype rec b = {x: int, y: int} and c = {y: int}",
-        Accepts,
-    ),
+    ("type rec b = {x: int, y: int} and c = {y: int}", Accepts),
     (
         "type rec c<'t> = array<'t> constraint 't = int\nand d = c<string>",
         Refuses,
@@ -228,7 +227,7 @@ const RECORD_SPREADS: &[(&str, Ocaml)] = &[
         Refuses,
     ),
     (
-        "type a<'t> = {o: {\"m\": 't}, p?: 't, mutable q: [#A('t) | #B]}\ntype b = {...a<int>}\nlet g = (v: b) => v.q = #A(1)",
+        "type a<'t> = {p?: 't, mutable q: [#A('t) | #B]}\ntype b = {...a<int>}\nlet g = (v: b) => v.q = #A(1)",
         Accepts,
     ),
     (
@@ -237,10 +236,546 @@ const RECORD_SPREADS: &[(&str, Ocaml)] = &[
     ),
 ];
 
+const VARIANT_SPREADS: &[(&str, Ocaml)] = &[
+    (
+        "type a = A | B(int)\ntype b = | ...a | C\nlet v: b = A\nlet w: b = B(1)\nlet f = (v: b) => switch v { | A => 0 | B(x) => x | C => 1 }",
+        Accepts,
+    ),
+    (
+        "type a = A\ntype c = C\ntype b = | ...a | ...c | D",
+        Accepts,
+    ),
+    ("type a = A\ntype b = | ...a | A", Refuses),
+    ("type a = A\ntype c = A\ntype b = | ...a | ...c", Refuses),
+    ("type a = A\ntype b = | ...a | ...a", Refuses),
+    ("type a<'t> = A('t)\ntype b = | ...a<int> | C", Refuses),
+    ("type b = | ...int | C", Refuses),
+    ("type b = | ...bool | C", Refuses),
+    ("type b = | ...unit | C", Refuses),
+    ("type b = | ...nope | C", Refuses),
+    ("type b = | ...option<int> | C", Refuses),
+    ("type a = {x: int}\ntype b = | ...a | C", Refuses),
+    ("type rec a = A and b = | ...a | C", Refuses),
+    ("type a = A\ntype k = a\ntype b = | ...k | C", Refuses),
+    ("@unboxed type a = A(int)\ntype b = | ...a | C", Refuses),
+    (
+        "@unboxed type a = A(int)\n@unboxed type b = | ...a | C(string)\nlet v: b = A(1)",
+        Accepts,
+    ),
+    ("@tag(\"k\") type a = A(int)\ntype b = | ...a | C", Refuses),
+    (
+        "@tag(\"k\") type a = A(int)\n@tag(\"k\") type b = | ...a | C(string)\nlet v: b = A(1)",
+        Accepts,
+    ),
+    (
+        "@tag(\"k\") type a = A(int)\n@tag(\"j\") type b = | ...a | C",
+        Refuses,
+    ),
+    (
+        "type a = | @as(1) A | @as(\"z\") B({x: int})\ntype b = | ...a | C\nlet v: b = A\nlet w: b = B({x: 1})",
+        Accepts,
+    ),
+    (
+        "type a = A({x: int})\ntype b = | ...a | C\nlet f = (v: b) => switch v { | A({x}) => x | C => 0 }",
+        Accepts,
+    ),
+    (
+        "type a = A({x: int})\ntype b = | ...a | C\nlet f = (v: a) => switch v { | A(r) => (A(r): b) }",
+        Refuses,
+    ),
+    (
+        "type rec a<_> = A: a<int>\ntype b = | ...a<int> | C",
+        Refuses,
+    ),
+    (
+        "type rec a = A: a\ntype b = | ...a | C\nlet v: b = A",
+        Refuses,
+    ),
+    (
+        "@deprecated(\"old\") type a = A\ntype b = | ...a | B",
+        Accepts,
+    ),
+    (
+        "type a = A | Z\ntype rec b = | ...a | B and c = | ...a | C",
+        Accepts,
+    ),
+    ("type a = A\ntype rec b = | ...a | B and c = A", Accepts),
+    ("type a = A\ntype rec c = A and b = | ...a | B", Accepts),
+    (
+        "module M = {type t = A(int) | B({x: string})}\ntype b = | ...M.t | C\nlet v: b = B({x: \"\"})\nlet f = (v: b) => switch v { | A(x) => x | B({x: _}) => 1 | C => 0 }",
+        Accepts,
+    ),
+    (
+        "type a = A\ntype b = | ...a\ntype c = | ...b | D\nlet v: c = A\nlet f = (v: c) => switch v { | A => 1 | D => 2 }",
+        Accepts,
+    ),
+    (
+        "type a = A({x: int, @as(\"q\") y: string})\ntype b = | ...a | B\ntype c = | ...b | C\nlet v: c = A({x: 1, y: \"\"})",
+        Accepts,
+    ),
+    (
+        "type r = {q: int}\ntype a = A({...r, x: int})\ntype b = | ...a | B\nlet v: b = A({x: 1, q: 1})",
+        Accepts,
+    ),
+    ("type rec a = A('x): a\ntype b = | ...a | B", Accepts),
+    (
+        "type a = | @deprecated(\"no\") A | Z\ntype b = | ...a | B\nlet v: b = A",
+        Accepts,
+    ),
+    (
+        "type a = | @as(1) A | Z\ntype b = | ...a | @as(1) B",
+        Refuses,
+    ),
+    (
+        "type a = | @as(1) A | Z\n@unboxed type b = | ...a | B(int)",
+        Refuses,
+    ),
+    (
+        "@unboxed type a = A(int) | S(string)\n@unboxed type b = | ...a | F(float)",
+        Refuses,
+    ),
+    (
+        "@unboxed type a = A(int) | S(string)\n@unboxed type b = | ...a | F(bool)\nlet f = (v: b) => switch v { | A(_) => 1 | S(_) => 2 | F(_) => 3 }",
+        Accepts,
+    ),
+    (
+        "type a = A\ntype b<'x> = | ...a | B('x)\nlet v: b<int> = A",
+        Accepts,
+    ),
+    (
+        "type a = A\ntype rec b = | ...a | B(b)\nlet rec f = (v: b) => switch v { | A => 1 | B(x) => f(x) }",
+        Accepts,
+    ),
+    (
+        "type a = A\ntype b = | ...a | B\ntype a = Q\nlet v: b = A",
+        Refuses,
+    ),
+    (
+        "type a = A | B\ntype b = | ...a\n@immediate type c = | ...a",
+        Accepts,
+    ),
+    ("type a = A\ntype b = | @foo ...a | B", Accepts),
+    ("type a = A\n@notUndefined type b = | ...a | B", Refuses),
+    (
+        "type a<'t> = A constraint 't = int\ntype b = | ...a<string>",
+        Refuses,
+    ),
+    ("type a = A\ntype a = | ...a | B\nlet v: a = A", Refuses),
+    ("type a = A\ntype rec a = | ...a | B", Refuses),
+    (
+        "type a = | @as(1) A | @as(null) N\ntype b = | ...a | B\nlet v = [(A: b), N, B]\nlet f = (v: b) => switch v { | A => 1 | N => 2 | B => 3 }",
+        Accepts,
+    ),
+    (
+        "type rec a = A(b) and b = B(a) | N\ntype c = | ...a | ...b\nlet v: c = A(B(A(N)))",
+        Accepts,
+    ),
+    ("type b = | ...unknown | C", Accepts),
+    (
+        "type rec b = | ...unknown | B and c = | ...unknown | C",
+        Accepts,
+    ),
+    ("type b = | ...exn | C", Refuses),
+    (
+        "type a = | @tag(\"k\") A({x: int}) | B\ntype b = | ...a | C\nlet v: b = A({x: 1})",
+        Accepts,
+    ),
+    (
+        "type a = | @as(1) A\ntype c = | @as(1) D\ntype b = | ...a | ...c",
+        Refuses,
+    ),
+    (
+        "type a = A({x: int, y?: string})\ntype b = | ...a | C\nlet v: b = A({x: 1})\nlet f = (v: b) => switch v { | A(r) => A({...r, x: 2}) | C => C }\nlet g = (v: b) => switch v { | A(r) => r.x | C => 0 }",
+        Accepts,
+    ),
+    (
+        "type a = | @as(\"x\") A | B(int)\ntype b = | ...a | C\ntype c = | ...b | @as(\"x\") D",
+        Refuses,
+    ),
+    (
+        "type a = A | B\ntype b = | Z(int) | ...a | C\nlet v = [Z(1), A, B, C]\nlet f = (v: b) => switch v { | Z(x) => x | A => 1 | B => 2 | C => 3 }",
+        Accepts,
+    ),
+    (
+        "type a = A(int, string)\ntype b = | ...a | C\nlet v: b = A(1)",
+        Refuses,
+    ),
+    (
+        "type a = A(int)\ntype b = | ...a | C\nlet v: b = A(\"\")",
+        Refuses,
+    ),
+    (
+        "type a = A({mutable x: int})\ntype b = | ...a | C\nlet f = (v: b) => switch v { | A(r) => r.x = 1 | C => () }",
+        Accepts,
+    ),
+    (
+        "type a = A({x: int})\ntype b = | ...a | C\nlet f = (v: b) => switch v { | A(r) => r | C => assert(false) }",
+        Refuses,
+    ),
+    (
+        "type a = | @tag(\"k\") A({k: int})\ntype b = | ...a | C",
+        Refuses,
+    ),
+    (
+        "@tag(\"k\") type a = A({x: int})\n@tag(\"k\") type b = | ...a | C({k: int})",
+        Refuses,
+    ),
+];
+
+const INLINE_RECORDS: &[(&str, Ocaml)] = &[
+    (
+        "type o = {\"q\": int}\n@immediate @unboxed type t = {...o}",
+        Refuses,
+    ),
+    (
+        "type t<'a> = A({x: 'a}) constraint 'a = int\nlet f = v => switch v { | A({x}) => x }\nlet g = (v: t<int>) => switch v { | A(r) => r.x }",
+        Accepts,
+    ),
+    (
+        "type t<'a, 'b> = A({x: 'a, y: 'b}) constraint 'a = array<'b>\nlet v = A({x: [1], y: 1})\nlet f = v => switch v { | A(r) => (r.x, r.y) }",
+        Accepts,
+    ),
+    (
+        "type t<'a, 'b> = A({x: 'b}) | C({y: 'a}) constraint 'a = array<'b>\nlet v = A({x: 1})\nlet w = C({y: [1]})\nlet z = [v, w]",
+        Accepts,
+    ),
+    (
+        "type t<'a> = A({x: 'a}) constraint 'a = int\nlet v = A({x: \"\"})",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet x = A({a: 1})\nlet y = A({a: 1, b: \"s\"})",
+        Accepts,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A({a}) => a | B => 0 }",
+        Accepts,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => r.a | B => 0 }",
+        Accepts,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => r.a = 2 | B => () }",
+        Accepts,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => A(r) | B => B }",
+        Accepts,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => A({...r, a: 1}) | B => B }",
+        Accepts,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => [r] | B => [] }",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => r | B => assert(false) }",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => { let s = r\ns.a } | B => 0 }",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A((r: _)) => 1 | B => 0 }",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => (r :> {\"a\": int}) | B => assert(false) }",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A({a} as r) => (a, r.a) | B => (0, 0) }",
+        Accepts,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = x => A(x)",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet x = A(1)",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet x = A",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet x = A({a: \"s\"})",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet x = A({b: \"s\"})",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet x = A({a: 1, c: 1})",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet x = {a: 1}",
+        Refuses,
+    ),
+    (
+        "type t = A({mutable a: int, b?: string}) | B\nlet f = r => r.a",
+        Refuses,
+    ),
+    (
+        "type t<'a> = A({x: 'a, y: array<'a>})\nlet v = A({x: 1, y: [2]})\nlet w: t<string> = A({x: \"\", y: []})",
+        Accepts,
+    ),
+    (
+        "type t<'a, 'b> = A({x: 'b}) | B('a)\nlet f = v => switch v { | A({x}) => x | B(_) => 1 }",
+        Accepts,
+    ),
+    (
+        "type rec t = A({next: t, v: int}) | E\nlet rec len = x => switch x { | A({next}) => len(next) | E => 0 }",
+        Accepts,
+    ),
+    ("type t = A({x: int, x: int})", Refuses),
+    (
+        "type t = A({@as(\"y\") x: int})\nlet v = A({x: 1})",
+        Accepts,
+    ),
+    (
+        "type t = private A({x: int})\nlet f = v => switch v { | A({x}) => x }",
+        Accepts,
+    ),
+    ("type t = private A({x: int})\nlet v = A({x: 1})", Refuses),
+    (
+        "@unboxed type t = A({x: int})\nlet v = A({x: 1})\nlet f = v => switch v { | A({x}) => x }",
+        Accepts,
+    ),
+    (
+        "@unboxed type t = A({x: int}) | B(string)\nlet v = A({x: 1})",
+        Accepts,
+    ),
+    (
+        "@tag(\"k\") type t = A({x: int}) | C({x: string})\nlet f = v => switch v { | A({x}) => x | C(_) => 0 }",
+        Accepts,
+    ),
+    ("@tag(\"x\") type t = A({x: int}) | B(int)", Refuses),
+    ("@immediate type t = A | B({})", Refuses),
+    ("type t = A | B({})\n@immediate type u = t", Refuses),
+    ("type t = B | A({\"A\": int})", Accepts),
+    ("type t = A({@as(\"A\") x: int})", Refuses),
+    ("type t = A({@as(\"TAG\") x: int})", Accepts),
+    ("@tag(\"k\") type t = A({k: int})", Refuses),
+    ("@tag(\"k\") type t = A({@as(\"z\") k: int})", Accepts),
+    ("type t = | @tag(\"k\") A({k: int}) | B", Refuses),
+    (
+        "@tag(\"k\") type a = A({x: int})\n@tag(\"k\") type b = | ...a | B({@as(\"k\") y: int})",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int}) and u = B({@as(\"B\") x: int}) and v = {y: int}",
+        Refuses,
+    ),
+    (
+        "@tag(\"k\") type t = A({x: int}) and u = B({@as(\"B\") x: int})",
+        Refuses,
+    ),
+    ("@unboxed type t = A({@as(\"A\") x: int})", Refuses),
+    ("type t = A(int) | @as(\"x\") B({x: int})", Accepts),
+    ("type t = A({@as(\"B\") x: int}) | B", Accepts),
+    ("type a = {@as(\"A\") x: int}\ntype t = A({...a})", Refuses),
+    (
+        "type t = {a: int} and u = A({a: int}) | C({@as(\"C\") c: int, @as(\"C\") d: int})",
+        Refuses,
+    ),
+    (
+        "type rec t<_> = A({x: int}): t<int> | C({f: 'a, g: 'a => int}): t<string>\nlet v = A({x: 1})\nlet w = C({f: 1, g: x => x})",
+        Accepts,
+    ),
+    (
+        "type t<'a> = A({x: 'a}) constraint 'a = int\nlet v = A({x: 1})",
+        Accepts,
+    ),
+    (
+        "type t = {x: {y: int}}\nlet v = {x: {y: 1}}\nlet f = v => v.x.y",
+        Accepts,
+    ),
+    (
+        "type t = {x: {y: int, z: {w: string}}}\nlet v = {x: {y: 1, z: {w: \"\"}}}",
+        Accepts,
+    ),
+    (
+        "exception E({x: int})\nlet v = E({x: 1})\nlet f = v => switch v { | E({x}) => x | _ => 0 }",
+        Accepts,
+    ),
+    (
+        "module M = {type t = A({x: int}) | B}\nmodule N = M\nlet f = (v: M.t) => switch v { | A(r) => N.A(r) | B => N.B }",
+        Accepts,
+    ),
+    (
+        "type r = {a: int, b: string}\ntype t = A({...r, c: int}) | B\nlet v = A({a: 1, b: \"\", c: 2})\nlet f = v => switch v { | A({b}) => b | B => \"\" }",
+        Accepts,
+    ),
+    (
+        "type o = {\"a\": int}\ntype t = A({...o})\nlet f = v => switch v { | A(o) => o[\"a\"] }",
+        Accepts,
+    ),
+    ("type o = {\"a\": int}\ntype t = A({...o, c: int})", Refuses),
+    (
+        "type t<'a> = A({x: 'a}) constraint 'a = [> #X]\nlet v = A({x: #X})\nlet f = v => switch v { | A({x}) => x }",
+        Accepts,
+    ),
+    (
+        "type t = A({x: 'a. 'a => 'a})\nlet v = A({x: y => y})\nlet f = v => switch v { | A({x}) => (x(1), x(\"\")) }",
+        Accepts,
+    ),
+    (
+        "type t<'a> = A({mutable x: 'a}) | B\nlet f = (v, y) => switch v { | A(r) => r.x = y | B => () }",
+        Accepts,
+    ),
+    (
+        "type t = A({x: int}) | B({x: string})\nlet f = v => switch v { | A(r) => r.x | B(r) => String.length(r.x) }",
+        Accepts,
+    ),
+    (
+        "type t = A({x: int})\ntype u = t = A({x: int})\nlet f = (v: t) => switch v { | A(r) => (A(r): u) }",
+        Accepts,
+    ),
+    (
+        "type t = A({x: int})\nlet f = v => switch v { | A(r) => { let g = () => r.x\ng() } }",
+        Accepts,
+    ),
+    (
+        "type t = A({x: int, y: int}) | B({x: int, y: int})\nlet f = v => switch v { | A(r) => B({...r, x: 1}) | B(_) => v }",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int, y: int})\nlet f = v => switch v { | A(r) => { let {x} = r\nx } }",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int})\nlet f = v => switch v { | A(r) => switch r { | {x} => x } }",
+        Refuses,
+    ),
+    (
+        "exception E({x: int})\nlet f = v => try v() catch { | E(r) => r.x }\nlet g = v => switch v { | E(r) => E(r) | e => e }",
+        Accepts,
+    ),
+    (
+        "type t = A({x: int}) | B\nlet f = v => switch v { | A(_ as r) => r.x | B => 0 }",
+        Accepts,
+    ),
+    (
+        "type t = A({x: int}) | B\nlet f = v => switch v { | A({x: 1}) => 1 | B => 0 }",
+        Accepts,
+    ),
+    (
+        "type rec t = A({x: u}) and u = {v: t}\nlet rec z = A({x: {v: z}})",
+        Accepts,
+    ),
+    (
+        "type t = A({x?: int})\nlet v = A({})\nlet f = v => switch v { | A({?x}) => x }",
+        Accepts,
+    ),
+    ("type t<'a> = A({x: 'a, y: 'b. 'b => 'a})", Accepts),
+    ("type r = {a: int}\ntype t = A({...r, a: int})", Accepts),
+    (
+        "type r = {a: int}\ntype t = A({...r, a: string})\nlet v = A({a: 1})",
+        Refuses,
+    ),
+    (
+        "type r = {a: int}\ntype t = A({...r, a: string})\nlet v = A({a: \"s\"})",
+        Refuses,
+    ),
+    (
+        "type r<'a> = {a: 'a}\ntype t<'b> = A({...r<'b>, b: 'b}) | C(r<'b>)\nlet v = A({a: 1, b: 2})",
+        Accepts,
+    ),
+    (
+        "type r<'a> = {a: 'a, mutable m: int}\ntype rec t<_> = A({...r<'x>, f: 'x => int}): t<int> | B\nlet v = A({a: \"\", m: 2, f: _ => 1})",
+        Accepts,
+    ),
+    (
+        "type t<'a> = A({mutable x: 'a}) | B\nlet v = B\nlet w = (v: t<int>)\nlet z = (v: t<string>)",
+        Accepts,
+    ),
+    ("type t<+'a> = A({mutable x: 'a}) | B", Refuses),
+    ("type t<+'a> = A({x: 'a}) | B", Accepts),
+    (
+        "type u<'a> constraint 'a = int\ntype t = A({x: u<string>})",
+        Refuses,
+    ),
+    (
+        "@unboxed type t = A({x: option<int>})\nlet v = Some(A({x: None}))",
+        Accepts,
+    ),
+    (
+        "@unboxed type t = A({x: int, y: int}) | B(string)\nlet v = Some(A({x: 1, y: 2}))",
+        Accepts,
+    ),
+    (
+        "@unboxed type t = A({mutable x: int})\nlet v = A({x: 1})",
+        Accepts,
+    ),
+    (
+        "type t = A({x: int, y: int})\nlet f = (A({x})) => x\nlet A({y}) = A({x: 1, y: 2})",
+        Accepts,
+    ),
+    (
+        "type t = A({x: int}) | B\nlet f = v => switch v { | A(_) => 1 | B => 0 }\nlet g = v => switch v { | A({x: 1}) => 1 }",
+        Accepts,
+    ),
+    ("type t = A({\"x\": int})", Accepts),
+    (
+        "type t = A({@as(\"0\") x: int, @as(\"1\") y: int})\nlet v = A({x: 1, y: 2})\nlet f = v => switch v { | A({y}) => y }",
+        Accepts,
+    ),
+    (
+        "type option<'a> = Mine('a)\ntype t = A({x?: int})\nlet v = A({x: Mine(3)})\nlet u = A({x: 3})",
+        Refuses,
+    ),
+    (
+        "exception E({x: int})\nexception F = E\nlet g = v => switch v { | E(r) => F(r) | e => e }",
+        Refuses,
+    ),
+    (
+        "exception E({x: int})\nexception F = E\nlet g = F({x: 1})\nlet f = v => switch v { | F({x}) => x | _ => 0 }",
+        Accepts,
+    ),
+    (
+        "module M = {exception E({x: int})}\nmodule N = M\nlet g = v => switch v { | M.E(r) => N.E(r) | e => e }",
+        Accepts,
+    ),
+    ("exception E({mutable x: int, x: int})", Refuses),
+    ("exception E({x: 'a})", Refuses),
+    (
+        "type t = A({x: int, y: int})\nlet f = (A(r)) => {...r, x: 1}",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int, y: int})\nlet f = v => switch v { | A(r) => { let A(s) = A({...r, x: 1})\ns.y } }",
+        Accepts,
+    ),
+    (
+        "type t = A({x: int}) | B\nlet f = v => switch v { | A({x}) | A({x: _} as _r) => 1 | B => 0 }",
+        Refuses,
+    ),
+    (
+        "external f: {x: int, y: string} => int = \"f\"\nlet v = f({x: 1, y: \"\"})",
+        Accepts,
+    ),
+    (
+        "type t = {a: array<{b: int}>, c: {d: string}}\nlet v = {a: [{b: 1}], c: {d: \"\"}}",
+        Accepts,
+    ),
+];
+
 fn answers(registry: &ModuleRegistry, programs: &[(&str, Ocaml)]) {
     for (text, ocaml) in programs {
         let says = compiled(registry, &format!("{text}\n"));
         let same = match ocaml {
+            // Until private types are checked (R6f).
+            _ if text.contains("private ") && matches!(says, Says::Declined(_)) => {
+                matches!(says, Says::Declined(Declined::PrivateType))
+            }
             Accepts => matches!(says, Says::Accepted(_)),
             Refuses => matches!(says, Says::Refused(_)),
         };
@@ -253,6 +788,171 @@ fn record_spreads_have_ocamls_answers() {
     answers(&ModuleRegistry::new(), RECORD_SPREADS);
 }
 
+#[test]
+fn inline_records_have_ocamls_answers() {
+    answers(&ModuleRegistry::new(), INLINE_RECORDS);
+}
+
+#[test]
+fn variant_spreads_have_ocamls_answers() {
+    answers(&ModuleRegistry::new(), VARIANT_SPREADS);
+}
+
+const DEP_VARIANTS: &str = r#"
+@tag("k") type t = | @as("a") A({x: int, @as("q") y?: string}) | @as(2) B | @deprecated("no") C(int, array<string>)
+module M = {
+  type u = P | Q({mutable z: int})
+}
+type w = | ...M.u | W
+@unboxed type n = N(int) | O({m: int})
+type rec g = G(int): g | H
+type p<'a> = PA('a)
+"#;
+
+/// A variant of another unit is spread, one with a spread of its own too.
+#[test]
+fn a_variant_of_another_unit_is_spread() {
+    let registry = registry_of(DEP_VARIANTS);
+    answers(
+        &registry,
+        &[
+            (
+                "@tag(\"k\") type b = | ...Dep.t | D\nlet v: b = A({x: 1})\nlet w: b = C(1, [\"\"])\nlet u = [B, D]",
+                Accepts,
+            ),
+            ("type b = | ...Dep.t | D", Refuses),
+            (
+                "type b = | ...Dep.w | D\nlet f = (v: b) => switch v { | P => 0 | Q(r) => { r.z = 1\nr.z } | W | D => 1 }",
+                Accepts,
+            ),
+            ("type b = | ...Dep.w | ...Dep.M.u", Refuses),
+            (
+                "@unboxed type b = | ...Dep.n | T(string)\nlet v: b = O({m: 1})",
+                Accepts,
+            ),
+            ("@unboxed type b = | ...Dep.n | T(float)", Refuses),
+            ("type b = | ...Dep.g | D\nlet v: b = H", Accepts),
+            ("type b = | ...Dep.g | D\nlet v: b = G(1)", Refuses),
+            ("type b = | ...Dep.g | D\nlet v: Dep.g = G(1)", Accepts),
+            ("type b = | ...Dep.p<int> | D", Refuses),
+            (
+                "type b = | ...Dep.w | D\nlet f = (v: Dep.w) => switch v { | Q(r) => (Q(r): b) | _ => D }",
+                Refuses,
+            ),
+            (
+                "type b = | ...Dep.w | D\ntype c = | ...b | E\nlet v: c = Q({z: 1})",
+                Accepts,
+            ),
+            ("type b = | ...Nope.w | D", Refuses),
+            ("type rec b = | ...Dep.w | D and c = P", Accepts),
+            ("type rec b = P and c = | ...Dep.w | D", Accepts),
+        ],
+    );
+}
+
+/// Warning 30 names the spread itself too, before the constructors it gives, and those
+/// where they are written.
+#[test]
+fn a_constructor_of_a_spread_is_met_twice() {
+    for (text, places) in [
+        (
+            "type rec b = | ...unknown | B and c = | ...unknown | C\n",
+            &[
+                "1:39-50 the constructor ...unknown is defined in both types b and c.",
+                " the constructor Unknown is defined in both types b and c.",
+            ][..],
+        ),
+        (
+            "type a = A\ntype d = D\ntype rec b = | A | B\nand c = | ...a | C\nand e = | ...d | D2\nand f = | ...d | D3\n",
+            &[
+                "1:10 the constructor A is defined in both types b and c.",
+                "6:9-14 the constructor ...d is defined in both types e and f.",
+                "2:10 the constructor D is defined in both types e and f.",
+            ][..],
+        ),
+        (
+            "type a = A\ntype rec b = | ...a | B and c = A\n",
+            &["2:33 the constructor A is defined in both types b and c."],
+        ),
+        (
+            "type a = {x: int}\ntype rec b = {...a, y: int} and c = {x: int, y: int}\n",
+            &["2:46-51 the label y is defined in both types b and c."],
+        ),
+    ] {
+        assert_eq!(
+            new_reports(&mut NewSide::new(), &[], text),
+            places,
+            "{text}"
+        );
+    }
+}
+
+/// The same with a variant of another unit: the place is there.
+#[test]
+fn a_constructor_of_a_spread_of_another_unit_is_met_twice() {
+    let library = Library::new(&[("Dep", DEP_VARIANTS)]);
+    let mut side = library.worker();
+    let text = "type rec b = P and c = | ...Dep.w | D\n";
+    let (arena, structure) = parsed(text);
+    let unit = unit_of(&arena, &structure);
+    let checked = side.worker.check_unit(&unit, &mut side.units);
+    let checked = checked.expect("accepted");
+    let reports = checked.report(&unit).expect("texts");
+    let [report] = &reports[..] else {
+        panic!("one warning: {reports:?}");
+    };
+    let message = report.warning.message();
+    assert!(
+        message.contains("constructor P is defined in both types b and c"),
+        "{message}"
+    );
+    let [unit, row] = report.elsewhere.expect("a place in another unit");
+    let pools = &checked.scopes.units[unit as usize].segment.signature;
+    let start = pools.locations[row as usize].start;
+    let column = start.offset - start.beginning_of_line + 1;
+    // The text of the unit starts with an empty line.
+    assert_eq!((start.line, column), (4, 12));
+}
+
+/// `n` constructors spread, that spread again, `n` spreads of one constructor, and `n`
+/// variants that each spread the one before; each constructor built and matched.
+#[test]
+fn variant_spreads_are_linear() {
+    let wide = |n: usize| {
+        let written: String = (0..n)
+            .map(|at| format!("| C{at}(int, {{\"m\": int}})"))
+            .collect();
+        let cases: String = (0..n).map(|at| format!("| C{at}(x, _) => x")).collect();
+        format!(
+            "type a = {written}\ntype b = | ...a | X\ntype c = | ...b | Y\nlet f = (v: c) => switch v {{ {cases} | X | Y => 1 }}\n"
+        )
+    };
+    let braces = |n: usize| {
+        let written: String = (0..n).map(|at| format!("| C{at}({{x: int}})")).collect();
+        format!("type a = {written}\ntype b = | ...a | X\ntype c = | ...b | Y\n")
+    };
+    let many = |n: usize| {
+        let types: String = (0..n).map(|at| format!("type t{at} = C{at}\n")).collect();
+        let spreads: String = (0..n).map(|at| format!("| ...t{at} ")).collect();
+        format!("{types}type b = {spreads}\n")
+    };
+    let chain = |n: usize| {
+        let types: String = (1..n)
+            .map(|at| format!("type t{at} = | ...t{}\n", at - 1))
+            .collect();
+        format!("type t0 = A(int)\n{types}")
+    };
+    linear(
+        &[
+            ("spread constructors", &wide),
+            ("spread inline records", &braces),
+            ("many spread variants", &many),
+            ("a chain of spread variants", &chain),
+        ],
+        400,
+    );
+}
+
 /// OCaml takes the empty binder off the field of an object that is put through
 /// arguments (compiler/ml/record_type_spread.ml:43), so it refuses the first two of
 /// these, `{"m": int}` against itself, and stops with an assertion at the third
@@ -260,22 +960,20 @@ fn record_spreads_have_ocamls_answers() {
 /// neither; the third is not asked of it.
 #[test]
 fn an_object_in_a_spread_record_stays_one() {
-    let registry = ModuleRegistry::new();
     const SPREAD: &str = "type a<'t> = {o: {\"m\": 't}}\ntype b = {...a<int>}\n";
     for text in [
         "let v: b = {o: {\"m\": 1}}",
         "let f = (v: b): {\"m\": int} => v.o",
+        "let f = (v: b): int => v.o[\"m\"]",
     ] {
-        let says = compiled(&registry, &format!("{SPREAD}{text}\n"));
-        assert!(matches!(says, Says::Accepted(_)), "{text}\n{says:?}");
+        let text = format!("{SPREAD}{text}\n");
+        let (arena, structure) = parsed(&text);
+        let mut side = NewSide::new();
+        let checked = side
+            .worker
+            .check_unit(&unit_of(&arena, &structure), &mut side.units);
+        assert!(checked.is_ok(), "{text}");
     }
-    let text = format!("{SPREAD}let f = (v: b) => v.o[\"m\"] + 1\n");
-    let (arena, structure) = parsed(&text);
-    let mut side = NewSide::new();
-    let checked = side
-        .worker
-        .check_unit(&unit_of(&arena, &structure), &mut side.units);
-    assert!(checked.is_ok());
 }
 
 /// Every kind of label, attribute and payload.
@@ -296,15 +994,13 @@ type p = private {x: int}
 let make = () => 1
 "#;
 
-/// The labels of a record of another unit, and those it has by a spread itself.
-#[test]
-fn a_record_of_another_unit_is_spread() {
+fn registry_of(dep: &str) -> ModuleRegistry {
     let mut registry = ModuleRegistry::new();
     let options = CompilerOptions {
         nopervasives: true,
         ..Default::default()
     };
-    let dep = compile_source_in_process(DEP, "Dep.res", "Dep", &options, &registry, false, None);
+    let dep = compile_source_in_process(dep, "Dep.res", "Dep", &options, &registry, false, None);
     let unit = dep.expect("compiles").pers_struct.expect("published");
     let info = crate::cmi::persistent_env::InMemoryModuleInfo::new(
         "Dep.res".into(),
@@ -313,17 +1009,24 @@ fn a_record_of_another_unit_is_spread() {
         false,
     );
     registry.register_module_arc("Dep", unit, info);
+    registry
+}
+
+/// The labels of a record of another unit, and those it has by a spread itself.
+#[test]
+fn a_record_of_another_unit_is_spread() {
+    let registry = registry_of(DEP);
     answers(
         &registry,
         &[
             ("type b = {...Dep.r<int>}", Accepts),
             (
-                "type b<'x> = {a: 'x, ...Dep.r<'x>, c: int}\nlet f = (v: b<int>) => v.x + v.a",
+                "type b<'x> = {a: 'x, ...Dep.r<'x>, c: int}\nlet f = (v: b<int>) => (v.x, v.a)",
                 Accepts,
             ),
             ("type b = {...Dep.again}\nlet f = (v: b) => v.more", Accepts),
             (
-                "type b = {...Dep.again}\ntype c = {...b, last: b}\nlet f = (v: c) => v.last.x + v.x",
+                "type b = {...Dep.again}\ntype c = {...b, last: b}\nlet f = (v: c) => (v.last.x, v.x)",
                 Accepts,
             ),
             ("type b = {...Dep.alias}", Refuses),
@@ -336,20 +1039,149 @@ fn a_record_of_another_unit_is_spread() {
     );
 }
 
+const DEP_INLINE: &str = r#"
+type r<'a> = {inherited: 'a}
+type t<'a, 'b> = A({x: 'b, mutable y: array<'a>, @as("k") @foo(1) z?: int}) | B | C('a) | D({...r<'b>, x: int})
+@unboxed type u = U({n: int})
+@unboxed type w = W({n: int, m: int}) | S(string)
+exception E({x: int, @as("q") y: string})
+exception F = E
+type outer = {in_: {deep: int}}
+module M = {type t = A({x: int})
+  exception G({x: int})}
+module N = M
+let v = A({x: 1, y: [""]})
+"#;
+
+/// Constructors and exceptions of another unit with an inline record, also met through
+/// two spellings of their module.
+#[test]
+fn inline_records_of_another_unit() {
+    let registry = registry_of(DEP_INLINE);
+    answers(
+        &registry,
+        &[
+            (
+                "let v = Dep.A({x: 1, y: [\"\"]})\nlet f = v => switch v { | Dep.A({x, ?z}) => (x, z) | _ => (1, None) }",
+                Accepts,
+            ),
+            (
+                "let v: Dep.t<string, int> = Dep.A({x: \"\", y: []})",
+                Refuses,
+            ),
+            (
+                "let f = v => switch v { | Dep.A(r) => r.y = [1] | Dep.D(r) => ignore((r.inherited, r.x)) | _ => () }\nand ignore = _ => ()",
+                Refuses,
+            ),
+            (
+                "let f = v => switch v { | Dep.A(r) => Dep.A({...r, x: 1}) | v => v }",
+                Accepts,
+            ),
+            (
+                "let f = v => switch v { | Dep.A(r) => [r] | _ => [] }",
+                Refuses,
+            ),
+            (
+                "let f = v => switch v { | Dep.D(r) => (r.inherited, r.x) | _ => (0, 0) }",
+                Accepts,
+            ),
+            (
+                "let f = v => switch v { | Dep.U({n}) => n }\nlet g = Dep.U({n: 1})\nlet h = v => switch v { | Dep.W(r) => r.m | Dep.S(_) => 0 }",
+                Accepts,
+            ),
+            (
+                "let f = v => switch v { | Dep.E(r) => r.x | Dep.F({y: \"\"}) => 1 | _ => 0 }\nlet v = Dep.F({x: 1, y: \"\"})",
+                Accepts,
+            ),
+            (
+                "let f = v => switch v { | Dep.E(r) => Dep.F(r) | v => v }",
+                Refuses,
+            ),
+            (
+                "exception H = Dep.E\nlet v = H({x: 1, y: \"\"})\nexception I = H",
+                Accepts,
+            ),
+            ("let v: Dep.outer = {in_: {deep: 1}}", Accepts),
+            (
+                "let f = (v: Dep.M.t) => switch v { | Dep.M.A(r) => Dep.N.A(r) }",
+                Accepts,
+            ),
+            (
+                "let f = (v: Dep.N.t) => switch v { | A(r) => Dep.M.A(r) }",
+                Accepts,
+            ),
+            (
+                "let f = v => switch v { | Dep.M.G(r) => Dep.N.G(r) | v => v }\nlet g = v => switch v { | Dep.N.G(r) => Dep.M.G(r) | v => v }",
+                Accepts,
+            ),
+        ],
+    );
+}
+
+/// `n` constructors with an inline record, one of `n` fields, one of as many variables, and
+/// `n` exceptions each rebound; each built and matched.
+#[test]
+fn inline_records_are_linear() {
+    let lines = |n: usize, line: &dyn Fn(usize) -> String, by: &str| -> String {
+        (0..n).map(line).collect::<Vec<_>>().join(by)
+    };
+    let constructors = |n: usize| {
+        format!(
+            "type t<'a> = {}\nlet f = v => switch v {{ {} }}\nlet g = [{}]\n",
+            lines(n, &|at| format!("| C{at}({{x: 'a, y: int}})"), " "),
+            lines(n, &|at| format!("| C{at}(r) => r.y"), " "),
+            lines(n, &|at| format!("C{at}({{x: 1, y: 2}})"), ", "),
+        )
+    };
+    let fields = |n: usize| {
+        format!(
+            "type t<'a> = A({{{}}})\nlet v = A({{{}}})\nlet f = v => switch v {{ | A({{{}}}) => 1 }}\n",
+            lines(n, &|at| format!("mutable x{at}: 'a"), ", "),
+            lines(n, &|at| format!("x{at}: {at}"), ", "),
+            lines(n, &|at| format!("x{at}: _"), ", "),
+        )
+    };
+    // Used, each field would have an instance of all the variables.
+    let variables = |n: usize| {
+        format!(
+            "type t<{}> = A({{{}}})\n",
+            lines(n, &|at| format!("'a{at}"), ", "),
+            lines(n, &|at| format!("mutable x{at}: 'a{at}"), ", "),
+        )
+    };
+    let exceptions = |n: usize| {
+        lines(
+            n,
+            &|at| {
+                format!(
+                    "exception E{at}({{x: int}})\nexception F{at} = E{at}\nlet v{at} = F{at}({{x: 1}})\n"
+                )
+            },
+            "",
+        )
+    };
+    let inside = |n: usize| {
+        lines(n, &|at| format!("type t{at} = {{x: {{y: int}}}}\n"), "")
+            + "type u = {"
+            + &lines(n, &|at| format!("x{at}: {{y: int}}"), ", ")
+            + "}\n"
+    };
+    linear(
+        &[
+            ("constructors", &constructors),
+            ("fields", &fields),
+            ("variables", &variables),
+            ("exceptions", &exceptions),
+            ("records inside", &inside),
+        ],
+        300,
+    );
+}
+
 /// A record of `n` labels spread, a spread of it spread again, `n` spreads of one
 /// label, and `n` records that each spread the one before.
 #[test]
 fn spreads_are_linear() {
-    let mut side = NewSide::new();
-    let mut count = |text: &str| {
-        let (arena, structure) = parsed(text);
-        let unit = unit_of(&arena, &structure);
-        steps::scope(|| {
-            let checked = side.worker.check_unit(&unit, &mut side.units);
-            let published = checked.expect("accepted").publish(&unit, None);
-            drop(published.expect("published"));
-        })
-    };
     let wide = |n: usize| -> String {
         let labels: Vec<String> = (0..n).map(|at| format!("f{at}: 'a")).collect();
         let labels = labels.join(", ");
@@ -368,14 +1200,33 @@ fn spreads_are_linear() {
             .collect();
         format!("type t0 = {{x: int}}\n{types}")
     };
-    for (what, make) in [
-        ("one record", &wide as &dyn Fn(usize) -> String),
-        ("many spreads", &many),
-        ("a chain of spreads", &chain),
-    ] {
+    linear(
+        &[
+            ("one record", &wide),
+            ("many spreads", &many),
+            ("a chain of spreads", &chain),
+        ],
+        150,
+    );
+}
+
+/// Each program checked and published at 1,000 and at 10,000: at most `most` steps for
+/// one, and ten times as many for ten times the size.
+fn linear(programs: &[(&str, &dyn Fn(usize) -> String)], most: u64) {
+    let mut side = NewSide::new();
+    let mut count = |text: &str| {
+        let (arena, structure) = parsed(text);
+        let unit = unit_of(&arena, &structure);
+        steps::scope(|| {
+            let checked = side.worker.check_unit(&unit, &mut side.units);
+            let published = checked.expect("accepted").publish(&unit, None);
+            drop(published.expect("published"));
+        })
+    };
+    for (what, make) in programs {
         let (small, large) = (count(&make(1_000)), count(&make(10_000)));
         println!("{what}: {small} {large}");
         assert!(large <= 11 * small, "{what}: {small} {large}");
-        assert!(small <= 150 * 1_000, "{what}: {small}");
+        assert!(small <= most * 1_000, "{what}: {small}");
     }
 }

@@ -1015,7 +1015,7 @@ impl Annot<'_> {
     ///
     /// Cost: that of the annotation, the 3 steps of [`Annot::find_type`] and
     /// one node.
-    pub fn transl_optional(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
+    pub fn transl_optional(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Stop> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
         let loc = self.arena.get_core_type(root).ptyp_loc.0;
@@ -1028,13 +1028,14 @@ impl Annot<'_> {
         if self.c.types.info(type_index).arity != 1 {
             return Err(Stop::Error);
         }
+        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
         let before = self.sizes();
-        let ty = self.transl_type(root, Policy::Fixed)?;
+        let ty = self.transl_type(root, policy)?;
         let base = self.st.values.len();
         self.st.values.push(ty);
         let result = self.constructor(type_index, base);
         self.st.values.truncate(base);
-        self.globalize(true)?;
+        self.globalize(fixed)?;
         if self.may_fix(before) {
             self.fix_univars(before[0]);
         }
@@ -1046,14 +1047,15 @@ impl Annot<'_> {
     /// `spread` inherited, translated as [`Annot::transl_simple_type`] does under
     /// the fixed policy. The tree has no such node. The cost of the annotations and
     /// of `Annot::inherit_fields`. (R6e)
-    pub fn transl_spread_object(&mut self, spread: &[CoreTypeIdx]) -> Result<Ty, Stop> {
+    pub fn transl_spread_object(&mut self, spread: &[CoreTypeIdx], fixed: bool) -> Result<Ty, Stop> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
+        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
         let before = self.sizes();
         let base = self.st.values.len();
         self.enter_row(&[]);
         for &ty in spread {
-            let ty = self.transl_type(ty, Policy::Fixed)?;
+            let ty = self.transl_type(ty, policy)?;
             self.st.values.push(ty);
             if let Err(stop) = self.inherit_fields() {
                 self.st.values.clear();
@@ -1064,7 +1066,7 @@ impl Annot<'_> {
         }
         let ty = self.leave_object(ClosedFlag::Closed);
         self.st.values.truncate(base);
-        self.globalize(true)?;
+        self.globalize(fixed)?;
         if self.may_fix(before) {
             self.fix_univars(before[0]);
         }

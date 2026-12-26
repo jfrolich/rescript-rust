@@ -666,15 +666,7 @@ impl<'s> Rebuild<'s> {
 
     /// O(1) plus a string copy.
     fn literal(&self, row: u32) -> LiteralTag {
-        match self.pools.literals[row as usize] {
-            LiteralRow::String(text) => LiteralTag::String(self.text(text).to_owned()),
-            LiteralRow::Int(value) => LiteralTag::Int(value),
-            LiteralRow::Float(text) => LiteralTag::Float(self.text(text).to_owned()),
-            LiteralRow::BigInt(text) => LiteralTag::BigInt(self.text(text).to_owned()),
-            LiteralRow::Bool(value) => LiteralTag::Bool(value),
-            LiteralRow::Null => LiteralTag::Null,
-            LiteralRow::Undefined => LiteralTag::Undefined,
-        }
+        self.seg.literal_tag(row)
     }
 
     /// O(stored nodes + slots): first assign dense offsets by publication

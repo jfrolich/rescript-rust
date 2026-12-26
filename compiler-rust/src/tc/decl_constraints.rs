@@ -12,14 +12,16 @@
 //! meets again. No instance is made and nothing is bound.
 
 use super::{Declined, Stop};
-use super::decl::{DeclErrorKind, Decls, LabelOrigin, capture_manifest, shape_of_params, variable};
+use super::decl::{
+    DeclErrorKind, Decls, LabelOrigin, MEMBER_FIELDS, capture_manifest, shape_of_params, variable,
+};
 use super::expand::{ABBREV, ExpandMode, PLAIN_PARAMS, PRIVATE};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor};
 use super::unify::Checker;
 use super::walk::typetexp::Annot;
 use crate::parse_arena::CoreTypeIdx;
-use crate::parser::ast::{ConstructorArguments, TypeDeclaration, TypeKind};
+use crate::parser::ast::{ConstructorArguments, LabelDeclaration, TypeDeclaration, TypeKind};
 
 /// A use of a constructor without `expand::PLAIN_PARAMS`, and the location
 /// of the member or manifest it is written in.
@@ -84,6 +86,21 @@ impl Constraints {
         *escaped = false;
         settled.clear();
         *unplaced = None;
+    }
+}
+
+/// `get_loc` (compiler/ml/typedecl.ml:829-833): the type of a label as it is written;
+/// a spread one has no place here. O(1).
+fn label_loc(annot: &Annot<'_>, labels: &[LabelDeclaration], origin: LabelOrigin) -> u32 {
+    match origin {
+        LabelOrigin::Written(at) => {
+            let ty = labels[at as usize].pld_type;
+            annot.arena.get_core_type(ty).ptyp_loc.0
+        }
+        LabelOrigin::Own(..)
+        | LabelOrigin::Published(..)
+        | LabelOrigin::Kept(_)
+        | LabelOrigin::Inline(..) => NONE,
     }
 }
 
@@ -267,33 +284,50 @@ impl Decls {
         self.constraints.uses.clear();
         let met = self.marks(1);
         let row = self.rows[type_index as usize];
-        let mut at = self.types_of(row).start;
+        let mut next = self.types_of(row).start;
         let loc = |annot: &Annot<'_>, ty: CoreTypeIdx| annot.arena.get_core_type(ty).ptyp_loc.0;
-        let mut member = |decls: &mut Decls, annot: &mut Annot<'_>, loc: u32| {
-            let ty = decls.types[at];
-            at += 1;
+        let member = |decls: &mut Decls, annot: &mut Annot<'_>, next: &mut usize, loc: u32| {
+            let ty = decls.types[*next];
+            *next += 1;
             decls.uses_in(annot, ty, loc, met);
         };
         match &declaration.ptype_kind {
             TypeKind::Ptype_record(labels) => {
                 for position in 0..row.member_len {
-                    // `get_loc` (829-833): a spread label has no place here.
-                    let loc = match self.origin(type_index, position) {
-                        LabelOrigin::Written(at) => loc(annot, labels[at as usize].pld_type),
-                        LabelOrigin::Own(..) | LabelOrigin::Published(..) => NONE,
-                    };
-                    member(self, annot, loc);
+                    let loc = label_loc(annot, labels, self.origin(type_index, position));
+                    member(self, annot, &mut next, loc);
                 }
             }
+            // The types of a constructor a spread gives were checked with its own variant.
             TypeKind::Ptype_variant(constructors) => {
-                for constructor in constructors {
-                    if let ConstructorArguments::Pcstr_tuple(arguments) = &constructor.pcd_args {
-                        for &argument in arguments {
-                            member(self, annot, loc(annot, argument));
+                for position in 0..row.member_len {
+                    let LabelOrigin::Written(written) = self.origin(type_index, position) else {
+                        continue;
+                    };
+                    let at = row.members + position;
+                    let constructor = &constructors[written as usize];
+                    next = self.members[at as usize].types as usize;
+                    match &constructor.pcd_args {
+                        ConstructorArguments::Pcstr_tuple(arguments) => {
+                            for &argument in arguments {
+                                member(self, annot, &mut next, loc(annot, argument));
+                            }
+                        }
+                        ConstructorArguments::Pcstr_record(labels) => {
+                            let row = self.members[at as usize];
+                            if row.flags & MEMBER_FIELDS == 0 {
+                                // An object (872-879).
+                                member(self, annot, &mut next, loc(annot, labels[0].pld_type));
+                            } else {
+                                for position in 0..row.types().len() as u32 {
+                                    let origin = self.field_origin(at, position);
+                                    member(self, annot, &mut next, label_loc(annot, labels, origin));
+                                }
+                            }
                         }
                     }
                     if let Some(result) = constructor.pcd_res {
-                        member(self, annot, loc(annot, result));
+                        member(self, annot, &mut next, loc(annot, result));
                     }
                 }
             }

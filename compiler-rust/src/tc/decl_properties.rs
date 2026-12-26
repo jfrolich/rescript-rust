@@ -7,7 +7,7 @@
 //! the seven bits of a row or a parameter is set once.
 
 use super::decl::{
-    ABSTRACT, Decls, DeclErrorKind, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
+    ABSTRACT, Decls, DeclErrorKind, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_FIELDS, MEMBER_MUTABLE, PRIVATE, VARIANT,
 };
 use super::decl_runtime::Content;
 use super::expand::{ABBREV, ExpandMode, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS};
@@ -926,7 +926,8 @@ impl Decls {
     /// or when it is a closed variant whose tags have no argument.
     /// `type t = |` is no syntax, so no variant without constructors gets here;
     /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration,
-    /// 1 a tag of a manifest that is a variant, and a binary search of the
+    /// 1 a tag of a manifest that is a variant, a binary search of the inline records
+    /// of the group for a variant, and one of the
     /// declarations that say what they are at run time; O(members) for a variant
     /// with stated results.
     fn immediacies(&mut self, c: &mut Checker) -> Result<(), Stop> {
@@ -939,8 +940,15 @@ impl Decls {
                 VARIANT if row.states_results() => self.members
                     [row.members as usize..(row.members + row.member_len) as usize]
                     .iter()
-                    .all(|member| member.types().is_empty()),
-                VARIANT => row.member_len != 0 && self.types_of(row).is_empty(),
+                    .all(|member| member.types().is_empty() && member.flags & MEMBER_FIELDS == 0),
+                // `A({})` is no constant: `Cstr_record []` is not `Cstr_tuple []` (1374).
+                VARIANT => {
+                    let members = row.members..row.members + row.member_len;
+                    let next = self.fields.partition_point(|field| field[0] < members.start);
+                    let record = self.fields.get(next);
+                    let record = record.is_some_and(|field| members.contains(&field[0]));
+                    row.member_len != 0 && self.types_of(row).is_empty() && !record
+                }
                 ABSTRACT => row.manifest.0 == NONE && row.flags & MARKED_IMMEDIATE != 0,
                 _ => false,
             };
@@ -1060,8 +1068,9 @@ impl Decls {
                 continue;
             }
             let mutable = member.flags & MEMBER_MUTABLE != 0;
-            for at in member.types() {
-                let flow = self.flow(c, marks, start, self.types[at]);
+            for (field, ty) in member.types().enumerate() {
+                let flow = self.flow(c, marks, start, self.types[ty]);
+                let mutable = mutable || self.is_mutable_field(at, field);
                 let variance = if mutable { FULL } else { COVARIANT };
                 self.properties.raise(flow, variance);
             }
@@ -1124,9 +1133,11 @@ impl Decls {
                 stated: Stated { variable, ..stated },
             });
         }
-        for at in row.types() {
-            let flow = self.flow(c, marks, start, self.types[at]);
-            self.properties.raise(flow, COVARIANT);
+        for (field, ty) in row.types().enumerate() {
+            let flow = self.flow(c, marks, start, self.types[ty]);
+            // `for_constr` (1277-1282).
+            let mutable = self.is_mutable_field(member, field);
+            self.properties.raise(flow, if mutable { FULL } else { COVARIANT });
         }
         // Without a type among the arguments of the result there is no variable
         // to deduce (1190-1194), only existentials.

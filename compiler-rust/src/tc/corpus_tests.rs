@@ -20,7 +20,8 @@ use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
 use crate::driver::{
-    CheckerChoice, CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
+    CheckerChoice, CompilerOptions, compile_source_in_process,
+    typecheck_interface_source_in_process,
 };
 use crate::parse_arena::{CoreTypeIdx, ModExprIdx, ModTypeIdx, ParseArena};
 use crate::parser::ast::*;
@@ -132,11 +133,66 @@ pub(crate) struct Counts {
     /// group, so the signature does not have it.
     pub verdict_only: u32,
     pub different: Vec<String>,
+    /// Of `same`, those that share other nodes among the types of their members.
+    pub shared_otherwise: Vec<String>,
     pub declined: BTreeMap<String, u32>,
     pub passed: BTreeMap<Passed, u32>,
     /// Of `same` and `verdict_only`, those with a path of more than one
     /// component or a type of another unit, which declined before R5a-2b.
     pub newly: u32,
+}
+
+/// A canonical text with each node that is no variable written out where it is met
+/// again, but for one inside itself. O(the text written out).
+fn unshared(text: &str) -> String {
+    let mut out = String::new();
+    let mut nodes: BTreeMap<&str, String> = BTreeMap::new();
+    let mut open: Vec<Option<(&str, usize)>> = Vec::new();
+    let mut rest = text;
+    let mut quoted = false;
+    while let Some(first) = rest.chars().next() {
+        let after = &rest[first.len_utf8()..];
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let (number, behind) = after.split_at(digits);
+        rest = after;
+        match first {
+            '\\' if quoted => {
+                out.push(first);
+                let next = after.chars().next().expect("an escaped character");
+                out.push(next);
+                rest = &after[next.len_utf8()..];
+            }
+            '"' => {
+                quoted = !quoted;
+                out.push(first);
+            }
+            _ if quoted => out.push(first),
+            '&' if digits != 0 && behind.starts_with('(') => {
+                open.push(Some((number, out.len())));
+                out.push('(');
+                rest = &behind[1..];
+            }
+            '@' if digits != 0 => {
+                match nodes.get(number) {
+                    Some(node) => out.push_str(node),
+                    None => out.push_str(&format!("@{number}")),
+                }
+                rest = behind;
+            }
+            '(' => {
+                open.push(None);
+                out.push(first);
+            }
+            ')' => {
+                out.push(first);
+                if let Some(Some((number, start))) = open.pop() {
+                    nodes.insert(number, out[start..].to_owned());
+                }
+            }
+            _ => out.push(first),
+        }
+    }
+    out
 }
 
 /// The declarations of a canonical signature by path, each as its own lines
@@ -272,7 +328,7 @@ impl Walk<'_> {
     fn open(&mut self, lid: crate::parse_arena::LidentIdx) {
         let structure = self.module(lid).filter(|(_, module)| {
             let NewSide { worker, units, .. } = &mut *self.side;
-        let scopes = &mut worker.scopes;
+            let scopes = &mut worker.scopes;
             matches!(
                 scopes.module_shape(*module, units),
                 Ok(ModuleShape::Structure(_))
@@ -290,7 +346,7 @@ impl Walk<'_> {
             .and_then(|lid| self.module(lid))
             .and_then(|(_, module)| {
                 let NewSide { worker, units, .. } = &mut *self.side;
-        let scopes = &mut worker.scopes;
+                let scopes = &mut worker.scopes;
                 match scopes.module_shape(module, units) {
                     Ok(ModuleShape::Structure(table)) => Some(table),
                     _ => None,
@@ -728,7 +784,10 @@ impl Corpus {
         let old = internalize_pers_struct(published.clone(), &ctx);
         let canonical =
             crate::types::canonical_sig::canonical_signature(&ctx, name, &old.ps_sig, None, None);
-        let old = declarations(&without_positions(&stage_text(&canonical, Stage::Properties)));
+        let old = declarations(&without_positions(&stage_text(
+            &canonical,
+            Stage::Properties,
+        )));
         let mut parser = Parser::new(name, text);
         let (structure, signature) = if implementation {
             (module::parse_structure(&mut parser), Vec::new())
@@ -809,9 +868,24 @@ impl Corpus {
                 .iter()
                 .filter(|(path, _)| !nothing_published && last[path] == at);
             for (path, text) in published {
-                if old.get(path) != Some(text) {
+                // What a publication adds to the declaration, last: the other inline
+                // records of the group (`members_compile_as_todays` compares those).
+                let old_text = old.get(path).map(|old| {
+                    let end = old
+                        .find("\n  inlined record ")
+                        .map_or(old.len(), |at| at + 1);
+                    &old[..end]
+                });
+                if old_text != Some(text.as_str()) {
+                    if old
+                        .get(path)
+                        .is_some_and(|old| unshared(old) == unshared(text))
+                    {
+                        counts.shared_otherwise.push(format!("{name}: {path}"));
+                        continue;
+                    }
                     same = false;
-                    let old = old.get(path).map_or("nothing", String::as_str);
+                    let old = old_text.unwrap_or("nothing");
                     counts
                         .different
                         .push(format!("{name}: {path}\ntoday {old}new   {text}"));
@@ -889,6 +963,14 @@ fn the_declarations_of_the_real_sources_agree() {
                 counts.different.is_empty(),
                 "{what}: {}",
                 counts.different.join("\n")
+            );
+            // What two constructors spread is one node on today's side, and has a copy in
+            // each here.
+            let mut otherwise = counts.shared_otherwise.iter();
+            assert!(
+                otherwise.all(|name| name.contains("Record_type_spread: ")),
+                "{what}: {:?}",
+                counts.shared_otherwise
             );
             assert_eq!(counts.refused_files, refused, "{what}");
             let judged = counts.same + counts.verdict_only;

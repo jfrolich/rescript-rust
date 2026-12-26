@@ -603,6 +603,54 @@ fn a_parameter_with_a_default_compiles_as_todays() {
     compile_as_todays(&library, &[&["Pervasives"]], DEFAULTS);
 }
 
+/// Inline records, of this unit and of another, and spreads of records and variants
+/// (CHECKER_REWRITE 10.25, decisions 192 to 196).
+const MEMBERS: &[&str] = &[
+    "type t = A({mutable a: int, @as(\"k\") b?: string}) | B\nlet x = A({a: 1})\nlet y = A({a: 1, b: \"s\"})\nlet f = x => switch x { | A({a, ?b}) => (a, b) | B => (0, None) }",
+    "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => {\n  let () = r.a = 2\n  A({...r, b: \"c\"})\n} | B => B }\nlet g = x => switch x { | A(r) => A(r) | B => B }",
+    "@unboxed type t = A({x: int, y: string}) | S(string)\nlet f = x => switch x { | A({x, y}) => (x, y) | S(y) => (0, y) }\nlet v = [A({x: 1, y: \"\"}), S(\"a\")]",
+    "@tag(\"k\") type t<'a> = | @as(1) A({x: 'a}) | @as(\"z\") B({x: array<'a>}) | C\nlet f = x => switch x { | A({x}) => [x] | B({x}) => x | C => [] }",
+    "type t = {x: {y: int, z: {w: string}}}\nlet v = {x: {y: 1, z: {w: \"a\"}}}\nlet f = v => v.x.z.w",
+    "let f = (v: Low.t<int>) => switch v { | A({x, ?z}) => (x, z) | B(_) => (1, None) }\nlet v = Low.A({x: 1, y: [\"\"]})\nlet g = v => switch v { | Low.A(r) => Low.A({...r, x: 2}) | v => v }",
+    "type a = | @as(1) A | @as(\"z\") B({x: int, @as(\"q\") y: string}) | C(int, string)\ntype b = | ...a | D\ntype c = | E | ...b\nlet v: array<c> = [A, B({x: 1, y: \"\"}), C(1, \"a\"), D, E]\nlet f = (v: c) => switch v { | A => 1 | B({x}) => x | C(x, _) => x | D | E => 2 }",
+    "@unboxed type a = A(int) | S(string)\n@unboxed type b = | ...a | F(bool)\nlet v: b = A(1)\nlet f = (v: b) => switch v { | A(_) => 1 | S(_) => 2 | F(_) => 3 }",
+    "type b = | ...Low.t2 | D\nlet v: array<b> = [P, Q({z: 1}), D]\nlet f = (v: b) => switch v { | P | D => 0 | Q({z}) => z }",
+];
+
+const SPREAD_RECORDS: &[&str] = &[
+    "type a = {x: int, @as(\"k\") y?: string}\ntype b<'a> = {...a, z: 'a}\ntype c = {...b<int>, w: b<string>}\nlet v = {x: 1, z: 2, w: {x: 1, y: \"b\", z: \"\"}}\nlet f = v => (v.w.y, v.z)",
+    "type b = {...Low.r<int>, more: string}\nlet v = {a: 1, more: \"\"}\nlet f = v => v.a",
+];
+
+#[test]
+fn members_compile_as_todays() {
+    let library = Library::new(&[(
+        "Low",
+        "type t<'a> = A({x: 'a, y: array<string>, @as(\"k\") z?: int}) | B('a)\ntype r<'a> = {@as(\"q\") a: 'a}\ntype t2 = | @as(3) P | Q({mutable z: int})",
+    )]);
+    compile_as_todays(&library, &[&[]], MEMBERS);
+    // The new road has nodes of its own for each declaration; on today's a label that a
+    // spread gives has the nodes of the record it is of, which the fingerprint counts.
+    let mut wrong = Vec::new();
+    for text in SPREAD_RECORDS {
+        let compile = |checker| {
+            let options = options(checker, &[], "-a");
+            let unit = outcome(&library.registry, &options, false, text);
+            let (mut unit, _) = unit.unwrap_or_else(|error| panic!("{text}\n{error}"));
+            unit.fingerprint = 0;
+            unit
+        };
+        let old = compile(CheckerChoice::Old);
+        let _ = (compiled(), last());
+        let new = compile(CheckerChoice::New);
+        assert!(compiled(), "{text}\n--- by the old road");
+        if old != new {
+            wrong.push(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}"));
+        }
+    }
+    none_differs(&wrong);
+}
+
 /// What an `async` function and an `await` are rewritten to in OCaml has a tree when it is
 /// written: a call. (R5b-6)
 #[test]

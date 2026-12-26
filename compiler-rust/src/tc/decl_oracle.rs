@@ -12,7 +12,8 @@
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
 use super::decl::{
-    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED,
+    ABSTRACT, DeclRow, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_INLINE, MEMBER_MUTABLE,
+    MEMBER_OPTIONAL, MEMBER_RENAMED,
     MemberRow, PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::expand::IMMEDIATE_TYPE;
@@ -2446,9 +2447,9 @@ impl NewSide {
         if row.manifest.0 != NONE {
             roots.push(row.manifest);
         }
-        for member in &members {
+        for (at, member) in members.iter().enumerate() {
             roots.extend(member.stated().map(|at| self.decls.types[at]));
-            roots.extend_from_slice(&self.decls.types[member.types()]);
+            roots.extend_from_slice(&self.decls.types[self.declared_types(row, at)]);
         }
         let mut printed = self.print(&roots, Nodes::Declaration).into_iter();
         if row.manifest.0 != NONE {
@@ -2530,24 +2531,8 @@ impl NewSide {
                 } else {
                     "  record RecordRegular\n"
                 });
-                for (at, member) in members.into_iter().enumerate() {
-                    let runtime = (member.flags & MEMBER_RENAMED != 0).then(|| {
-                        let name = self.decls.runtime_name(row.members + at as u32);
-                        self.scopes.names.text(name)
-                    });
-                    let mutability = if member.flags & MEMBER_MUTABLE != 0 {
-                        "Mutable"
-                    } else {
-                        "Immutable"
-                    };
-                    let optional = member.flags & MEMBER_OPTIONAL != 0;
-                    let _ = writeln!(
-                        out,
-                        "    label {} runtime={runtime:?} {mutability} optional={optional}: {}",
-                        self.scopes.names.text(member.name),
-                        printed.next().unwrap()
-                    );
-                }
+                let types: Vec<String> = printed.by_ref().take(members.len()).collect();
+                self.labels(out, type_index, "    ", &types);
             }
             VARIANT => {
                 let named: Vec<(&str, bool)> = members
@@ -2572,13 +2557,48 @@ impl NewSide {
                         None => String::new(),
                     };
                     let _ = writeln!(out, "    constructor {name} tag={tag:?}{result}");
-                    let args: Vec<String> = printed.by_ref().take(member.types().len()).collect();
+                    let types = self.declared_types(row, at).len();
+                    let args: Vec<String> = printed.by_ref().take(types).collect();
+                    if member.flags & MEMBER_INLINE != 0 {
+                        out.push_str("      args record\n");
+                        let record = self.decls.inline_type(&self.c.g, row.members + at as u32);
+                        self.labels(out, record, "        ", &args);
+                        continue;
+                    }
                     if !args.is_empty() {
                         let _ = writeln!(out, "      args ({})", args.join(", "));
                     }
                 }
             }
             kind => panic!("no slice of R5a makes the kind {kind}"),
+        }
+    }
+
+    /// The types member `at` of the declaration `row` is declared with: those of the
+    /// fields of an inline record.
+    fn declared_types(&self, row: DeclRow, at: usize) -> std::ops::Range<usize> {
+        let member = row.members + at as u32;
+        self.decls.declared_types(&self.c.g, member).0
+    }
+
+    /// The lines of the labels of a record, whose types are `types`.
+    fn labels(&self, out: &mut String, record: u32, indent: &str, types: &[String]) {
+        let row = self.decls.row_of(record);
+        for (at, ty) in types.iter().enumerate() {
+            let at = row.members + at as u32;
+            let member = self.decls.members[at as usize];
+            let runtime = (member.flags & MEMBER_RENAMED != 0)
+                .then(|| self.scopes.names.text(self.decls.runtime_name(at)));
+            let mutability = match member.flags & MEMBER_MUTABLE {
+                0 => "Immutable",
+                _ => "Mutable",
+            };
+            let _ = writeln!(
+                out,
+                "{indent}label {} runtime={runtime:?} {mutability} optional={}: {ty}",
+                self.scopes.names.text(member.name),
+                member.flags & MEMBER_OPTIONAL != 0,
+            );
         }
     }
 

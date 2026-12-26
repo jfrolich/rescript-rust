@@ -41,6 +41,7 @@ pub(crate) struct Types<'a> {
     /// By type index: the binder of a type of the unit and of its first member
     /// (`Members::binders`).
     own: &'a [[u32; 2]],
+    decls: &'a Decls,
     /// By type index: the path, once a type named it.
     paths: Vec<Option<Path>>,
     /// Scratch of a path: its components, the last one first.
@@ -97,6 +98,7 @@ impl<'a> Types<'a> {
             queue: Vec::new(),
             paths: vec![None; c.types.rows.len()],
             own: &decls.uses.binders,
+            decls,
             g: &mut c.g,
             extras: &c.extras,
             scopes,
@@ -236,10 +238,20 @@ impl<'a> Types<'a> {
 
     /// The path of a type: an identifier for one of the unit and a predefined one,
     /// for one of another unit the path it has there or the alias it is spelled
-    /// through. O(1) once known, before that its components.
+    /// through, for an inline record that of its type and the constructor. O(1) once
+    /// known, before that its components.
     pub(crate) fn path(&mut self, type_index: u32) -> Path {
         let at = type_index as usize;
         if let Some(path) = self.paths[at] {
+            return path;
+        }
+        // `Pdot (t, "A")` (compiler/ml/datarepr.ml:171). A unit that uses an exception
+        // is not bridged.
+        if let Some(member) = self.decls.constructor_of(type_index) {
+            let (owner, _) = self.place_of(self.decls, member);
+            let name = self.decls.members[member as usize].name;
+            let path = Path::pdot(self.path(owner), self.scopes.names.text(name));
+            self.paths[at] = Some(path);
             return path;
         }
         let path = match (

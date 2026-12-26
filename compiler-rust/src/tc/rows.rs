@@ -1901,6 +1901,48 @@ impl Checker {
         }
     }
 
+    /// The types of the variant `node` pushed on `out`, those of the whole chain of its
+    /// row, and whether that ends in a variable and can grow (`static_row`,
+    /// compiler/ml/btype.ml:149-158). One that cannot is asked nothing of its end; a
+    /// row whose end is no variable has that among its types. O(slots + chains) and 1
+    /// step a variant node but the first. (R6e)
+    pub(super) fn children_of_row(&mut self, node: Node, out: &mut Vec<Ty>) -> bool {
+        let (last, end_node, more) = self.end_of_row(node);
+        let mut either = false;
+        let mut node = node;
+        loop {
+            self.each_row_type(node, |ty, slot| {
+                if slot != RowSlot::More {
+                    out.push(ty);
+                }
+            });
+            let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+                unreachable!("a variant node");
+            };
+            let row = self.extras.variants[row as usize];
+            let fields = row.fields.start as usize..(row.fields.start + row.fields.len) as usize;
+            either |= self.extras.row_fields[fields].iter().any(|&field| {
+                let now = field_repr(&self.g, node.b, node.arity(), field);
+                matches!(now.kind, RowFieldKind::Either { .. })
+            });
+            if node == end_node {
+                break;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            let next = self.g.repr(self.g.lists[(node.b + row.more) as usize]);
+            node = self.g.nodes[next.0 as usize];
+        }
+        if last.closed && !either {
+            return false;
+        }
+        let open = self.g.nodes[more.0 as usize].tag() == VAR;
+        if !open {
+            out.push(more);
+        }
+        open
+    }
+
     /// `merge_row_fields` (compiler/ml/ctype.ml:380-386) of the two rows
     /// in `extras.row_scratch[first..]`, `left` fields then the right
     /// ones. Returns how many pairs there are; afterwards the scratch

@@ -4,8 +4,8 @@
 //! other units, translated one at a time. (R5b-2)
 
 use super::decl::{
-    Decls, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow,
-    NOT_LOCAL, OPEN, RECORD, STATED, VARIANT,
+    Decls, EXN, MEMBER_ARGS_SHIFT, MEMBER_FIELDS, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS,
+    MemberRow, NOT_LOCAL, OPEN, RECORD, STATED, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::{ForeignException, Named};
@@ -15,9 +15,9 @@ use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
 use super::pattern::FIELD_OPTIONAL;
 use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, POSITIVE, Resolved,
-    ResolvedKind, TableId, UNIT_MASK, WarningKind,
+    ResolvedKind, Scopes, TableId, UNIT_MASK, WarningKind,
 };
-use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD, Segment};
+use super::segment::{ConstructorArgumentsRow, DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD, Segment};
 use super::template::RELATIVE;
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
@@ -402,8 +402,58 @@ impl Decls {
                 )
                 .map_err(Stop::Declined)?;
             self.members[at as usize] = filled;
+            if filled.flags & MEMBER_FIELDS != 0 {
+                let segment = &annot.scopes.units[row.unit as usize].segment;
+                let declared = segment.type_declarations[row.declaration as usize];
+                let constructor = segment.members[(declared.members + position) as usize].args;
+                let constructor = segment.signature.constructors[constructor as usize];
+                let published = [row.unit, constructor.arguments];
+                let info = annot.c.types.info(owner);
+                let target = match info.flags & ALIAS {
+                    0 => None,
+                    _ => {
+                        let member = self.member_at(annot, info.manifest, position)?;
+                        Some(self.inline_type(&annot.c.g, member))
+                    }
+                };
+                self.inline_labels(annot, at, published, [run.private, run.unboxed], target);
+            }
         }
         Ok(at)
+    }
+
+    /// The inline record of the constructor `member` of another unit, a type of this
+    /// one: its labels are those of the row `arguments` of the unit `unit`
+    /// ([`Decls::lift`]). One `NameTable::intern` a label. (R6e)
+    fn inline_labels(
+        &mut self,
+        annot: &mut Annot<'_>,
+        member: u32,
+        [unit, arguments]: [u32; 2],
+        facts: [bool; 2],
+        target: Option<u32>,
+    ) {
+        let Scopes { names, units, .. } = &mut *annot.scopes;
+        let segment = &*units[unit as usize].segment;
+        let pools = &segment.signature;
+        let ConstructorArgumentsRow::Record(labels) =
+            pools.constructor_arguments[arguments as usize]
+        else {
+            unreachable!("the types of fields");
+        };
+        let first = self.members.len() as u32;
+        for label in &pools.labels[labels.start as usize..(labels.start + labels.len) as usize] {
+            let name = pools.identifiers[label.ident as usize].name;
+            let mutable = if label.mutable { MEMBER_MUTABLE } else { 0 };
+            let optional = if label.optional { MEMBER_OPTIONAL } else { 0 };
+            // `Decls::lift` writes the types.
+            self.members.push(MemberRow {
+                name: names.intern(segment.text(name)),
+                flags: mutable | optional | 1 << MEMBER_ARGS_SHIFT,
+                ..UNFILLED
+            });
+        }
+        self.lift(annot, member, first, facts, target);
     }
 
     /// The row of an exception of another unit, `at`, which so far names its place
@@ -432,7 +482,38 @@ impl Decls {
             flags,
             ..row
         };
+        if flags & MEMBER_FIELDS != 0 {
+            let segment = &annot.scopes.units[exception.unit as usize].segment;
+            let arguments = segment.signature.extensions[exception.extension as usize].arguments;
+            let target = match exception.spelling {
+                NONE => None,
+                _ => {
+                    let own = ForeignException { spelling: NONE, ..exception };
+                    let member = self.exception_member(annot, own, row.flags);
+                    self.member_at(annot, EXN, member)?;
+                    Some(self.inline_type(&annot.c.g, member))
+                }
+            };
+            let published = [exception.unit, arguments];
+            self.inline_labels(annot, at, published, [false, false], target);
+        }
         Ok(())
+    }
+
+    /// The row of an exception of another unit, which [`Decls::member_at`] fills;
+    /// `name` is its text there. One hash.
+    fn exception_member(&mut self, annot: &mut Annot<'_>, exception: ForeignException, name: u32) -> u32 {
+        let foreign = &mut annot.st.foreign;
+        let (row, new) = foreign.exception(exception, self.members.len() as u32);
+        if new {
+            self.members.push(MemberRow {
+                result: Ty(self.exn),
+                types: foreign.exceptions.len() as u32 - 1,
+                flags: name,
+                ..UNFILLED
+            });
+        }
+        row
     }
 
     /// The type a member in use belongs to and its position there, as
@@ -662,6 +743,13 @@ impl<'a> Walker<'a> {
             }
         }
         pairs[start..].sort_unstable();
+        // Of two labels of one name, which a spread can give an inline record, the
+        // first is found.
+        for at in start + 1..pairs.len() {
+            if pairs[at][0] == pairs[at - 1][0] {
+                pairs[at][1] = pairs[at - 1][1];
+            }
+        }
         indexes[slot] = Index {
             start: start as u32,
             len: run.len,
@@ -854,16 +942,7 @@ impl<'a> Walker<'a> {
                         extension,
                         spelling,
                     };
-                    let members = &mut self.decls.members;
-                    let (row, new) = foreign.exception(exception, members.len() as u32);
-                    if new {
-                        members.push(MemberRow {
-                            result: Ty(self.decls.exn),
-                            types: foreign.exceptions.len() as u32 - 1,
-                            flags: name,
-                            ..UNFILLED
-                        });
-                    }
+                    let row = self.decls.exception_member(&mut self.annot, exception, name);
                     return Ok((EXN, row));
                 }
                 // The runs of the declarations are in their order; one without

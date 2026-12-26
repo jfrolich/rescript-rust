@@ -3,8 +3,8 @@
 //! decisions 88, 94 and 95). (R5b-2)
 
 use super::decl::{
-    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT, RECORD,
-    predefined_index, variable,
+    MEMBER_ARGS_SHIFT, MEMBER_INLINE, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL,
+    MEMBER_RESULT, RECORD, predefined_index, variable,
 };
 use super::decl_constraints::is_polymorphic;
 use super::expand::ExpandMode;
@@ -1082,6 +1082,9 @@ impl<'a> Walker<'a> {
             let count = provided as u32;
             return Err(self.refuse(ErrorKind::ConstructorArityMismatch, loc, count));
         }
+        if flags & MEMBER_INLINE != 0 {
+            self.no_constraint(written[0])?;
+        }
         self.w.values.extend_from_slice(&[member, NONE]);
         self.construct_types(member, expected)
             .map_err(|_clash| self.pattern_clash(loc))?;
@@ -1094,6 +1097,29 @@ impl<'a> Walker<'a> {
                 .map_err(|_clash| self.pattern_clash(arguments.loc.0))?;
         }
         self.next_part()
+    }
+
+    /// `check_non_escaping` (compiler/ml/typecore.ml:1600-1610) of the payload of a
+    /// constructor with an inline record, whose type nobody may write. 1 step an
+    /// alternative and an alias. (R6e)
+    fn no_constraint(&mut self, pattern: PatIdx) -> Result<(), Stop> {
+        let arena = self.annot.arena;
+        let mut waiting = vec![pattern];
+        while let Some(pattern) = waiting.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            let pattern = arena.get_pat(pattern);
+            match &pattern.ppat_desc {
+                PatternDesc::Ppat_or(left, right) => waiting.extend([*right, *left]),
+                PatternDesc::Ppat_alias(below, _) => waiting.push(*below),
+                PatternDesc::Ppat_constraint(..) => {
+                    let loc = pattern.ppat_loc.0;
+                    return Err(self.refuse(ErrorKind::InlinedRecordEscape, loc, NONE));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// A warning at `loc`. O(1).

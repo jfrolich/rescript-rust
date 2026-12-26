@@ -340,9 +340,13 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         let fields = self.parsed.expr_field_list(fields);
         if fields.is_empty() {
             let path = self.types.path(resolved);
+            let constructor = self.inline(resolved);
+            let representation = self
+                .descriptions
+                .representation(path, constructor.as_deref());
             return ExpressionDesc::Texp_record {
                 fields: self.typed.push_record_fields([]),
-                empty_representation: Some(Box::new(self.descriptions.representation(path))),
+                empty_representation: Some(Box::new(representation)),
                 extended_expression: None,
             };
         }

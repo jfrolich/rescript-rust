@@ -443,12 +443,6 @@ fn what_is_not_built_declines_under_its_name() {
             assert_eq!(side.judge(&text), Verdict::Declined(reason), "{text}");
         }
     }
-    for (text, reason) in [
-        ("type t = {x: int, y: {z: int}}", InlineRecord),
-        ("type rec t = {x: int, y: {z: t}}", InlineRecord),
-    ] {
-        assert_eq!(side.judge(text), Verdict::Declined(reason), "{text}");
-    }
 }
 
 /// Every name is read before any type (compiler/ml/typedecl.ml:173-176): a

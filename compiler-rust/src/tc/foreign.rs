@@ -33,10 +33,12 @@
 
 use super::Declined;
 use super::decl::{
-    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
-    MEMBER_WARNS, MemberRow, capture_manifest, own_type, shape_of_params,
+    MEMBER_ARGS_SHIFT, MEMBER_FIELDS, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL,
+    MEMBER_RESULT, MEMBER_WARNS, MemberRow, capture_manifest, own_type, shape_of_params,
 };
-use super::expand::{ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVATE, TypeInfo};
+use super::expand::{
+    ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, LOCAL, PLAIN_PARAMS, PRIVATE, TypeInfo,
+};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::names::{ModuleShape, ModuleStep, PathErrorKind, PathWalk, READ, TypeTarget};
@@ -652,8 +654,8 @@ impl ForeignTypes {
     /// `Checker::instance_constructor`).
     ///
     /// Cost: 1 step, 1 a parameter, 1 a node of the member's types and the
-    /// entry of the types they name; whatever the number of members. An inline
-    /// record declines. (R5b-2)
+    /// entry of the types they name; whatever the number of members. Of an inline
+    /// record they are the types of its fields, with `MEMBER_FIELDS`. (R5b-2)
     #[allow(clippy::too_many_arguments)]
     pub fn member(
         &mut self,
@@ -683,12 +685,7 @@ impl ForeignTypes {
             }
             DeclarationKind::Variant => {
                 let constructor = pools.constructors[published.args as usize];
-                let ConstructorArgumentsRow::Tuple(roots) =
-                    pools.constructor_arguments[constructor.arguments as usize]
-                else {
-                    return Err(Declined::InlineRecord);
-                };
-                let mut flags = 0;
+                let (roots, mut flags) = argument_roots(segment, constructor.arguments);
                 if constructor.result != NONE {
                     flags |= MEMBER_RESULT;
                 }
@@ -700,11 +697,7 @@ impl ForeignTypes {
                 if flags & MEMBER_WARNS != 0 && !has_reason(segment, constructor.attributes) {
                     flags &= !MEMBER_WARNS;
                 }
-                (
-                    roots.start..roots.start + roots.len,
-                    constructor.result,
-                    flags,
-                )
+                (roots, constructor.result, flags)
             }
             DeclarationKind::Abstract | DeclarationKind::Open => {
                 unreachable!("a type without members")
@@ -787,8 +780,7 @@ impl ForeignTypes {
 
     /// An exception of another unit translated for this one, as
     /// [`ForeignTypes::member`] does a constructor: its name, the first of its types
-    /// in `types` and its flags. An inline record declines (R6e), and a stated result
-    /// (R6c).
+    /// in `types` and its flags. A stated result declines (R6c).
     ///
     /// Cost: 1 step, 1 a node of its types and the entry of the types they name.
     /// (R5b-6)
@@ -811,16 +803,12 @@ impl ForeignTypes {
         let segment = &*units[exception.unit as usize].segment;
         let pools = &segment.signature;
         let row = pools.extensions[exception.extension as usize];
-        let ConstructorArgumentsRow::Tuple(roots) =
-            pools.constructor_arguments[row.arguments as usize]
-        else {
-            return Err(Declined::InlineRecord);
-        };
+        let (roots, mut flags) = argument_roots(segment, row.arguments);
         // `exception E('a): exn`: what a pattern binds to the `'a` is an existential.
         if row.result != NONE {
             return Err(Declined::GadtMatch);
         }
-        let mut flags = roots.len << MEMBER_ARGS_SHIFT;
+        flags |= (roots.end - roots.start) << MEMBER_ARGS_SHIFT;
         let attributes = row.attributes.start as usize..;
         for attribute in &pools.attributes[attributes][..row.attributes.len as usize] {
             flags |= attribute_flag(segment.text(attribute.name));
@@ -831,11 +819,11 @@ impl ForeignTypes {
         let name = names.intern(segment.text(name));
         self.begin();
         let first = types.len() as u32;
-        if roots.len != 0 {
+        if !roots.is_empty() {
             // The roots of an exception are of one template.
             let template = pools.roots[roots.start as usize].template;
             let template = segment.templates[template as usize];
-            for root in roots.start..roots.start + roots.len {
+            for root in roots {
                 let ty = self.reference(c, template, pools.roots[root as usize].ty);
                 types.push(ty);
             }
@@ -1350,6 +1338,37 @@ fn has_reason(segment: &Segment, attributes: super::segment::Range) -> bool {
     )
 }
 
+/// The first row of `labels` of the inline record of an exception. O(1).
+pub(super) fn first_label(segment: &Segment, extension: u32) -> u32 {
+    let pools = &segment.signature;
+    let arguments = pools.extensions[extension as usize].arguments;
+    match pools.constructor_arguments[arguments as usize] {
+        ConstructorArgumentsRow::Record(labels) => labels.start,
+        ConstructorArgumentsRow::Tuple(_) => unreachable!("an inline record"),
+    }
+}
+
+/// The roots of the arguments of a constructor, or of the fields of its inline
+/// record, which one flag tells. The roots of labels follow each other, as they are
+/// written together (`FromOld::labels`, `publication`). O(1). (R6e)
+fn argument_roots(segment: &Segment, arguments: u32) -> (std::ops::Range<u32>, u32) {
+    let pools = &segment.signature;
+    match pools.constructor_arguments[arguments as usize] {
+        ConstructorArgumentsRow::Tuple(roots) => (roots.start..roots.start + roots.len, 0),
+        ConstructorArgumentsRow::Record(labels) if labels.len == 0 => (0..0, MEMBER_FIELDS),
+        ConstructorArgumentsRow::Record(labels) => {
+            let first = pools.labels[labels.start as usize].ty;
+            let last = pools.labels[(labels.start + labels.len) as usize - 1].ty;
+            assert_eq!(
+                last - first,
+                labels.len - 1,
+                "the types of the fields are together"
+            );
+            (first..last + 1, MEMBER_FIELDS)
+        }
+    }
+}
+
 /// The bit of `MemberRow::flags` an attribute of a constructor sets. O(1).
 pub(super) fn attribute_flag(name: &str) -> u32 {
     match name {
@@ -1434,11 +1453,35 @@ fn declaration_row(c: &mut Checker, segment: &Segment, decl: TypeDecl) -> u32 {
     push_row(c, info, occurs, injective)
 }
 
+/// The row of an inline record with `arity` parameters, all of variance `full`
+/// (compiler/ml/datarepr.ml:81-96). 1 step and 1 a parameter. (R6e)
+pub(super) fn inline_row(c: &mut Checker, arity: usize) -> u32 {
+    #[cfg(test)]
+    super::steps::tick();
+    let occurs = c.types.occurs.len() as u32;
+    let mut injective = 0;
+    for parameter in 0..arity {
+        #[cfg(test)]
+        super::steps::tick();
+        c.types.occurs.push(super::decl_properties::FULL);
+        injective |= 1u32.checked_shl(parameter as u32).unwrap_or(0);
+    }
+    let info = TypeInfo {
+        manifest: NONE,
+        scope: 0,
+        newtype: NONE,
+        arity: arity as u16,
+        flags: LOCAL | DATATYPE,
+        reserved: PLAIN_PARAMS,
+    };
+    push_row(c, info, occurs, injective)
+}
+
 /// A new row for a spelling of the type `target`: `expand::ALIAS`, whose
 /// manifest is that type index. OCaml finds the declaration through the alias
 /// (`Env.find_type`), so what is asked of a type without expanding it, its
 /// kind, arity, variance and immediacy, is the declaration's. 1 step.
-fn alias_row(c: &mut Checker, target: u32) -> u32 {
+pub(super) fn alias_row(c: &mut Checker, target: u32) -> u32 {
     #[cfg(test)]
     super::steps::tick();
     let of = c.types.rows[target as usize];

@@ -833,10 +833,7 @@ impl<'a> Walker<'a> {
                     VARIANT => {
                         // `List.for_all (cd_res <> None)`.
                         for position in 0..run.len {
-                            let member = match self.member(node.a, position) {
-                                Err(Stop::Declined(Declined::InlineRecord)) => return Ok(None),
-                                member => member?,
-                            };
+                            let member = self.member(node.a, position)?;
                             if self.decls.members[member as usize].flags & MEMBER_RESULT == 0 {
                                 return Ok(None);
                             }

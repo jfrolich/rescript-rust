@@ -316,6 +316,9 @@ pub enum ErrorKind {
     NameTypeMismatch,
     /// `a`: how many arguments are written.
     ConstructorArityMismatch,
+    /// `Inlined_record_escape` and `Inlined_record_expected`. (R6e)
+    InlinedRecordEscape,
+    InlinedRecordExpected,
     InvalidInterval,
     /// `a`: the `Name`, as of the next.
     OrPatternVariables,
