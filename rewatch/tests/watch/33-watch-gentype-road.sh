@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # GenType and the new type checker (compiler-rust/docs/CHECKER_REWRITE.md, 10.24): a module
 # is compiled from what the new checker made of it as long as no annotated module reaches
-# it. When one does, the old checker compiles it again, so that its declarations are there.
+# it. One it reaches is compiled again, so that its declarations are there: the old checker
+# compiles the annotated one, the new checker the others (decision 177).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/../utils.sh"
@@ -70,7 +71,8 @@ state compiled Base Alias Unused Output
 success "Without an annotation every module is compiled by the new checker"
 
 edit src/Output.res '@genType let id = (x: Alias.t<int>) => x'
-state kept Base Alias Output
+state kept Output
+state compiled Base Alias
 grep -q "from './Alias.gen'" src/Output.gen.tsx
 state compiled Unused
 success "An annotation has the modules it reaches compiled with their declarations"

@@ -16,6 +16,20 @@
       "unsupported": {}
     }
   },
+  "known-fallbacks": {
+    "js-bridge": {
+      "fixtures": {
+        ".parity-cache/js-output-fixtures/sources/commonjs_tests_js_output_parity_fixtures_default_at_two_checks.res/rust/default_at_two_checks.res": "shared non-leaf JS node",
+        ".parity-cache/js-output-fixtures/sources/cross-module-opt_tests_js_output_parity_fixtures_default_at_two_checks.res/rust/default_at_two_checks.res": "shared non-leaf JS node",
+        ".parity-cache/js-output-fixtures/sources/debug_tests_js_output_parity_fixtures_default_at_two_checks.res/rust/default_at_two_checks.res": "shared non-leaf JS node",
+        ".parity-cache/js-output-fixtures/sources/esmodule_tests_js_output_parity_fixtures_default_at_two_checks.res/rust/default_at_two_checks.res": "shared non-leaf JS node",
+        ".parity-cache/js-output-fixtures/sources/no-cross-module-opt_tests_js_output_parity_fixtures_default_at_two_checks.res/rust/default_at_two_checks.res": "shared non-leaf JS node",
+        ".parity-cache/js-output-fixtures/sources/noassert_tests_js_output_parity_fixtures_default_at_two_checks.res/rust/default_at_two_checks.res": "shared non-leaf JS node",
+        ".parity-cache/js-output-fixtures/sources/noheader_tests_js_output_parity_fixtures_default_at_two_checks.res/rust/default_at_two_checks.res": "shared non-leaf JS node",
+        ".parity-cache/js-output-fixtures/sources/unsafe_tests_js_output_parity_fixtures_default_at_two_checks.res/rust/default_at_two_checks.res": "shared non-leaf JS node"
+      }
+    }
+  },
   "lambda-alias": {
     "fixtures": {
       "identical": 609,

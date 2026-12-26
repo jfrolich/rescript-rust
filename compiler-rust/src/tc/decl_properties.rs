@@ -7,9 +7,9 @@
 //! the seven bits of a row or a parameter is set once.
 
 use super::decl::{
-    ABSTRACT, Decls, DeclErrorKind, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, STATED,
-    VARIANT,
+    ABSTRACT, Decls, DeclErrorKind, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
 };
+use super::decl_runtime::Content;
 use super::expand::{ABBREV, ExpandMode, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS};
 use super::graph::{ARROW, CONSTR, NONE, Node, TUPLE, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind};
@@ -473,6 +473,22 @@ pub(super) fn is_immediate(arena: &ParseArena, attributes: &[Attribute]) -> bool
         .any(|(name, _)| arena.get_string(name.txt) == "immediate")
 }
 
+/// Whether a type is a closed polymorphic variant whose tags have no argument
+/// (`maybe_pointer_type`, compiler/ml/ctype.ml:4572-4580). 1 step a tag.
+pub(super) fn is_constant_variant(c: &mut Checker, ty: Ty) -> bool {
+    let ty = c.g.repr(ty);
+    let node = c.g.nodes[ty.0 as usize];
+    let mut constant = true;
+    let row = c.read_row(node, |_, field| {
+        constant &= match field.kind {
+            RowFieldKind::Present => field.first.0 == NONE,
+            RowFieldKind::Either { constant, .. } => constant,
+            RowFieldKind::Absent => true,
+        };
+    });
+    constant && row.is_some_and(|(closed, _)| closed)
+}
+
 /// `is_hash` (compiler/ml/typedecl.ml:1360-1362). O(1).
 fn is_hash(arena: &ParseArena, declaration: &TypeDeclaration) -> bool {
     arena.get_string(declaration.ptype_name.txt).starts_with('#')
@@ -909,9 +925,10 @@ impl Decls {
     /// and that one is done before it ([`super::decl_checks::Checks::finished`]),
     /// or when it is a closed variant whose tags have no argument.
     /// `type t = |` is no syntax, so no variant without constructors gets here;
-    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration
-    /// and 1 a tag of a manifest that is a variant; O(members) for a variant with
-    /// stated results.
+    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration,
+    /// 1 a tag of a manifest that is a variant, and a binary search of the
+    /// declarations that say what they are at run time; O(members) for a variant
+    /// with stated results.
     fn immediacies(&mut self, c: &mut Checker) -> Result<(), Stop> {
         let group = self.group..self.group + self.group_len;
         for type_index in group.clone() {
@@ -919,7 +936,7 @@ impl Decls {
             super::steps::tick();
             let row = self.rows[type_index as usize];
             let immediate = match row.kind {
-                VARIANT if row.flags & STATED != 0 => self.members
+                VARIANT if row.states_results() => self.members
                     [row.members as usize..(row.members + row.member_len) as usize]
                     .iter()
                     .all(|member| member.types().is_empty()),
@@ -931,6 +948,25 @@ impl Decls {
                 self.set_immediate(c, type_index);
             }
         }
+        // An unboxed type is what its content is (1368-1372), which is no
+        // abbreviation and not unboxed: it is known by now.
+        let first = group.start;
+        let rows = self
+            .represented
+            .partition_point(|row| row.type_index < first);
+        for at in rows..self.represented.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = &self.represented[at];
+            let immediate = match row.content {
+                Content::Constructor(at) => c.types.info(at).reserved & IMMEDIATE_TYPE != 0,
+                Content::Constant => true,
+                Content::Pointer => false,
+            };
+            if immediate {
+                self.set_immediate(c, row.type_index);
+            }
+        }
         for at in 0..self.checks.finished.len() {
             #[cfg(test)]
             super::steps::tick();
@@ -940,17 +976,7 @@ impl Decls {
             // `maybe_pointer_type` (compiler/ml/ctype.ml:4559-4581).
             let immediate = match node.tag() {
                 CONSTR => c.types.info(node.a).reserved & IMMEDIATE_TYPE != 0,
-                _ => {
-                    let mut constant = true;
-                    let row = c.read_row(node, |_, field| {
-                        constant &= match field.kind {
-                            RowFieldKind::Present => field.first.0 == NONE,
-                            RowFieldKind::Either { constant, .. } => constant,
-                            RowFieldKind::Absent => true,
-                        };
-                    });
-                    constant && row.is_some_and(|(closed, _)| closed)
-                }
+                _ => is_constant_variant(c, manifest),
             };
             if immediate {
                 self.set_immediate(c, type_index);
@@ -979,7 +1005,7 @@ impl Decls {
         let definition = match row.kind {
             ABSTRACT if row.manifest.0 == NONE => Definition::None,
             ABSTRACT => Definition::Manifest,
-            _ if row.flags & STATED != 0 => Definition::Constructors,
+            _ if row.states_results() => Definition::Constructors,
             _ => Definition::Datatype,
         };
         for (position, &(_, written)) in declaration.ptype_params.iter().enumerate() {
@@ -1049,7 +1075,7 @@ impl Decls {
                 flows: [start, end],
             });
         }
-        if row.flags & STATED != 0 {
+        if row.states_results() {
             for at in row.members..row.members + row.member_len {
                 self.stated_flows(c, type_index, at, first)?;
             }

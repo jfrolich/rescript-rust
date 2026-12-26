@@ -286,12 +286,6 @@ fn what_is_not_built_declines_under_its_name() {
     use Declined::*;
     let mut side = NewSide::new();
     for (body, reason) in [
-        ("A | @as(\"b\") B", VariantRuntime),
-        ("A | @as(1) B(int)", VariantRuntime),
-        ("A | @tag(\"b\") B(int)", VariantRuntime),
-        ("A | @as([1]) B", VariantRuntime),
-        ("A | @unboxed B(int)", Unboxed),
-        ("A | @foo @unboxed B(int)", Unboxed),
         ("A | @foo @ppwarning(\"x\") B(int)", WarningAttribute),
         ("A | B({x: int})", InlineRecord),
         ("A | ...k", VariantSpread),
@@ -305,12 +299,6 @@ fn what_is_not_built_declines_under_its_name() {
         ] {
             assert_eq!(side.judge(&text), Verdict::Declined(reason), "{text}");
         }
-    }
-    for (text, reason) in [
-        ("@unboxed type t = A(int)", Unboxed),
-        ("@tag(\"kind\") type t = A | B(int)", VariantRuntime),
-    ] {
-        assert_eq!(side.judge(text), Verdict::Declined(reason), "{text}");
     }
 }
 

@@ -1,0 +1,5 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/package_constraint_inner_module_type_compared.res[0m
+
+  This module type is not a signature

@@ -295,8 +295,36 @@ fn warnings_are_ocamls() {
     }
 }
 
-/// The records of another unit, which have what declines in this one: `@as`, `@unboxed`
-/// and a record stored as an array.
+/// `@as`, `@unboxed` and a record stored as an array, in this unit.
+#[test]
+fn annotated_records_have_ocamls_answer() {
+    const ANNOTATED: &str = "type src = {a: int, b: string, c: bool}
+type rst = {b: string, c: bool}
+@unboxed type one = {b: string}
+type arr = {@as(\"0\") b: string, @as(\"1\") c: bool}
+type ren = {@as(\"bb\") b: string, c: bool}
+type rensrc = {a: int, @as(\"bb\") b: string, c: bool}
+type arrsrc = {a: int, @as(\"0\") b: string, @as(\"1\") c: bool}
+type allarr = {@as(\"0\") a: int, @as(\"1\") b: string, @as(\"2\") c: bool}";
+    let mut both = Both::over(&[]);
+    for (text, expected) in [
+        ("({a, ...ren as r}: src) => (a, r)", "9:17-19"),
+        ("({a, ...rst as r}: rensrc) => (a, r)", "9:17-19"),
+        ("({a, ...ren as r}: rensrc) => (a, r.b)", "accepted"),
+        ("({a, ...arr as r}: arrsrc) => (a, r)", "9:17-19"),
+        ("({a, ...arr as r}: src) => (a, r)", "9:17-19"),
+        ("({a, ...rst as r}: arrsrc) => (a, r)", "9:17-19"),
+        ("({a, ...one as r}: src) => (a, r)", "9:17-19"),
+        ("({...one as r}: one) => r", "9:14-16"),
+        ("({b, ...one as r}: one) => r", "9:17-19"),
+        ("({a, ...rst as r}: allarr) => (a, r)", "9:17-19"),
+    ] {
+        both_say(&mut both, &format!("{ANNOTATED}\nlet f = {text}"), expected);
+    }
+}
+
+/// The same of another unit, with what still declines in this one: private records and
+/// re-exports.
 #[test]
 fn records_of_another_unit_have_ocamls_answer() {
     let mut both = Both::over(&[
@@ -616,17 +644,20 @@ fn a_rest_is_linear() {
     linear("n fields and a rest of another unit", types, there, 75);
 }
 
-/// The steps of a record pattern without a rest, to which `rest.rs` adds none. A field
-/// costs its `_` and a search by name.
+/// The steps of a record pattern without a rest above those of `_`, to which `rest.rs`
+/// adds none. A field costs its `_` and a search by name.
 #[test]
 fn a_record_without_a_rest_costs_nothing_more() {
     let mut side = Library::new(&[]).worker();
     let mut steps_of = |fields: usize| {
         let names = ["a", "b", "c", "d", "e", "f"];
         let labels = names.map(|name| format!("{name}: int")).join(", ");
-        let written = names[..fields].iter().map(|name| format!("{name}: _"));
-        let written = written.collect::<Vec<_>>().join(", ");
-        let text = format!("type t = {{{labels}}}\nlet f = ({{{written}, _}}: t) => 1");
+        let written = names[..fields].iter().map(|name| format!("{name}: _, "));
+        let pattern = match fields {
+            0 => "_".to_string(),
+            _ => format!("{{{}_}}", written.collect::<String>()),
+        };
+        let text = format!("type t = {{{labels}}}\nlet f = ({pattern}: t) => 1");
         let (arena, structure) = parse(&text).expect("a program");
         let unit = super::decl_oracle::unit_of(&arena, &structure);
         let mut result = Ok(());
@@ -635,7 +666,8 @@ fn a_record_without_a_rest_costs_nothing_more() {
         side.worker.reset();
         steps
     };
-    let steps = [1, 2, 3, 4, 5].map(&mut steps_of);
+    let any = steps_of(0);
+    let steps = [1, 2, 3, 4, 5].map(|fields| steps_of(fields) - any);
     println!("{steps:?} steps with 1 to 5 fields");
-    assert_eq!(steps, [214, 241, 269, 298, 328]);
+    assert_eq!(steps, [53, 80, 108, 137, 167]);
 }
