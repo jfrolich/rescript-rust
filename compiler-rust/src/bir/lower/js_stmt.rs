@@ -143,9 +143,8 @@ pub trait JsStmt: Js {
     /// counts no step. (`splice.rs`, `open_list`: what stands in the place of
     /// a dead declaration.)
     fn stmt_location(&self, a: &Pools, s: &Self::S) -> Option<LamLoc>;
-    /// The id of the statement, read in place: what [`Js::owner`] gives for
-    /// its value, the id it has once a block holds it, and a key for
-    /// [`Js::kind_of`]. It does not change while
+    /// The id of the statement, read in place: the id it has once a
+    /// block holds it. It does not change while
     /// the statement lives, and no other live statement has it. O(1): on
     /// rows the row; on the builder the `node_id` of the owned node, one
     /// load. (T6x-a: the statement stack keys its empty-block table by it,
@@ -238,11 +237,13 @@ pub trait JsStmt: Js {
         label: Option<StrId>,
         awaited: bool,
     ) -> Self::S;
-    /// `switch (scrutinee) { ...actions }` as given (not J-S4): `actions`
+    /// `switch (scrutinee) { ...actions }`; on a literal the statements of
+    /// its clause without the `break` that ends them (J-S4). `actions`
     /// holds one statement per clause of `header`, the default last, each
     /// a block ([`JsStmt::block_of`]: a debug build of rows checks it, and
     /// [`JsStmt::body`] takes the list of each); `string` says the keys
-    /// are strings. One step per action.
+    /// are strings. One step per action; on a literal also the release of
+    /// the clauses not taken.
     fn switch(&mut self, a: &mut Pools, scrutinee: Self::E, actions: Self::L, header: SwitchId, string: bool) -> Self::S;
     /// `try { body } catch (exception) { handler } finally { finaliser }`:
     /// a handler with its exception variable, a finaliser, or both.
@@ -281,26 +282,6 @@ pub trait JsStmt: Js {
     /// reader). Panics on a statement that is not a `Block`. For tests.
     #[cfg(test)]
     fn block_ids(&self, a: &Pools, s: &Self::S, sink: impl FnMut(u32));
-    /// The number of statements of the block statement `block`. O(1); counts
-    /// no step (a reader). Panics on a statement that is not a `Block`. For
-    /// tests.
-    #[cfg(test)]
-    fn block_len(&self, a: &Pools, block: &Self::S) -> u32;
-    /// Statement `index` of the block statement `block`, read where it is:
-    /// `read` is given it by reference, as [`JsStmt::with_stmt_at`] gives a
-    /// statement of a list in flight, and what it returns is returned. A
-    /// block the statement stack holds is not a list in flight: its
-    /// statements are its own and stay in it. The caller holds `block`;
-    /// the block owns the statement. A reference into the statement
-    /// ([`JsStmt::value_of`]) does not outlive `read`.
-    ///
-    /// O(1) and whatever `read` costs: the statement is found by its
-    /// position, and no other statement of the block is read. Counts no
-    /// step; allocates nothing. Panics on a statement that is not a
-    /// `Block` and when `index` is not below [`JsStmt::block_len`]. For
-    /// tests.
-    #[cfg(test)]
-    fn with_block_stmt<R>(&self, a: &Pools, block: &Self::S, index: u32, read: impl FnOnce(&Self::S) -> R) -> R;
     /// The variable the statement binds: that of a `Declare` or a `Rest`,
     /// the variable of a range loop (with or without a first value: the
     /// loop names it) and of a loop over an iterable, the exception of a
@@ -328,7 +309,10 @@ pub trait JsStmt: Js {
     /// bound. The variable is the loop's own ([`JsStmt::binder`]) for a
     /// `ForRange`; for a `ForRangeExisting` it is the variable of its
     /// target when that is a reference, `None` otherwise. `None` for a
-    /// statement that is no range loop. The bound is not handed out: the
+    /// statement that is no range loop. A bound that prints as
+    /// `globalThis.name` ([`JsStmt::below`]) is a `Dot`, for OCaml has
+    /// written the member read before it names (js_pass_external_shadow.ml),
+    /// so the loop computes it once. The bound is not handed out: the
     /// caller asks only whether it is a number or a reference. O(1): on
     /// rows the row and the operation of its bound; on an implementation
     /// that owns its nodes the statement's row of facts, which holds
@@ -336,6 +320,10 @@ pub trait JsStmt: Js {
     /// behind the interface", decision 7: `names.rs`, `Replay::finish`,
     /// the cached bound of a range loop.)
     fn range_of(&self, a: &Pools, s: &Self::S) -> Option<(Option<VarId>, Kind)>;
+    /// `name` is that of the variable the range loop `s` computes its bound into.
+    /// O(1). Nothing on rows, whose printer counts the loops. (`names.rs`,
+    /// `Replay::finish`.)
+    fn keep_finish(&mut self, a: &Pools, s: &Self::S, name: crate::name::Name);
     /// The number of statement lists the statement holds, in print order:
     /// one for a `Block` (its statements), a `While` and each loop (the
     /// body); one or two for an `If` (the then-list, and the else-list
@@ -465,7 +453,7 @@ pub trait JsStmt: Js {
     fn below(&mut self, a: &mut Pools, s: &mut Self::S, want: u16, visit: impl FnMut(Below) -> bool) -> u32;
     /// The function literal of `header`, by its id, while it is live: `None`
     /// once it was released, and for a header no literal has. The id is a key
-    /// ([`Js::owner`] climbs from it). O(1); counts no step. (`shake.rs`, the
+    /// ([`Js::jsx_head`]). O(1); counts no step. (`shake.rs`, the
     /// debug check of its walk; `names.rs`, whether a scope is still there.)
     fn literal(&self, a: &Pools, header: FuncId) -> Option<u32>;
     /// Every reference and every function literal of the statement `s`, in its
@@ -481,6 +469,17 @@ pub trait JsStmt: Js {
     /// statement as wide and as deep. Counts no step. (`shake.rs`: what a
     /// statement that is no root refers to.)
     fn references_in(&mut self, a: &Pools, s: &Self::S, visit: impl FnMut(Found)) -> u32;
+    /// The ids of the references and of the function literals in some statements
+    /// of the unit and in the bodies of those literals: in the statements with
+    /// the ids `values.0` and in the declarations of the variables `values.1`,
+    /// both ascending. `visit` is given each id and says whether a literal is
+    /// entered. The order is the implementation's. Every list of the unit is in
+    /// its place.
+    ///
+    /// One step per node read, which is returned. An implementation that cannot
+    /// reach a statement by its id also looks at each statement of the unit.
+    /// (`project.rs`: what stands in a value that the pass does not map.)
+    fn inside(&mut self, a: &Pools, values: (&[u32], &[VarId]), visit: impl FnMut(u32) -> bool) -> u32;
     /// What refers to an imported module in the statement `s`, in the order of
     /// print, in its lists and in the bodies of its function literals too,
     /// until `visit` returns true. Returns the nodes read. No list of `s` is

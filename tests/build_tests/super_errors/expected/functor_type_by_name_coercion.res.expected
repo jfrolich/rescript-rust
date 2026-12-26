@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/functor_type_by_name_coercion.res[0m:[2m12:12-31[0m
+
+  10 [2m│[0m module F = (Make: T) => {
+  11 [2m│[0m   module M = Make(Arg)
+  [1;31m12[0m [2m│[0m   let v = ([1;31mM.v :> array<string>[0m)
+  13 [2m│[0m }
+  14 [2m│[0m 
+
+  Type M.t = Make(Arg).t is not a subtype of array<string> 
+  Type Arg.t = int is not compatible with type string

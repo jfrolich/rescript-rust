@@ -1,7 +1,7 @@
 //! The shake (`shake.rs`) against the pass of the backend in use,
 //! `lambda/js_shake.rs`, on whole programs: declarations and statements at the
 //! top level, some exported.
-use super::splice_tests::{Shape, call_of, ext_of, id, int, lambda, unit_from, warm_end};
+use super::splice_tests::{Failures, Shape, call_of, ext_of, id, int, lambda, unit_from, warm_end};
 use super::super::shake::Shaken;
 use super::*;
 use crate::lambda::LamLoc;
@@ -253,16 +253,29 @@ fn held_loop(a: &mut LamArena, i: Ident, of: Ident, body: Lam) -> Lam {
 /// other }` over a variant without tags whose literal 42 no clause names: `other`
 /// prints under `x === 42` and at the end.
 fn printed_twice(a: &mut LamArena, x: Ident, other: Lam) -> Lam {
+    use crate::types::{VariantBlockType as Kind, VariantLiteralTag};
+    let kinds = vec![Kind::Number, Kind::Object];
+    untagged_switch(a, x, (vec![VariantLiteralTag::Int(42)], kinds.clone()), kinds, other)
+}
+
+/// `switch x { | named[0](_) => ext("n") | named[1](_) => ext("o") | _ => other }`
+/// over the variant without tags that has `literals` and `kinds`.
+fn untagged_switch(
+    a: &mut LamArena,
+    x: Ident,
+    (literal_tags, block_types): (Vec<crate::types::VariantLiteralTag>, Vec<crate::types::VariantBlockType>),
+    named: Vec<crate::types::VariantBlockType>,
+    other: Lam,
+) -> Lam {
     use crate::lambda::lam_constant::Constant;
     use crate::lambda::{SwitchDispatch, SwitchKey};
-    use crate::types::{VariantBlock, VariantBlockType, VariantConstructorCase as Case, VariantLiteralTag, VariantMatchingFacts, VariantTag};
-    let kinds = vec![VariantBlockType::Number, VariantBlockType::Object];
-    let blocks: Vec<_> = kinds
-        .iter()
-        .map(|kind| {
-            let name = format!("{kind:?}");
+    use crate::types::{VariantBlock, VariantConstructorCase as Case, VariantLiteralTag, VariantMatchingFacts, VariantTag};
+    let blocks: Vec<_> = named
+        .into_iter()
+        .map(|block_type| {
+            let name = format!("{block_type:?}");
             let tag = VariantTag { name: crate::name::Name::new(&name), literal: VariantLiteralTag::String(name) };
-            SwitchKey::Constructor(Case::Block(VariantBlock::Untagged { tag, block_type: kind.clone() }))
+            SwitchKey::Constructor(Case::Block(VariantBlock::Untagged { tag, block_type }))
         })
         .collect();
     let clauses = ["n", "o"].map(|text| {
@@ -270,7 +283,7 @@ fn printed_twice(a: &mut LamArena, x: Ident, other: Lam) -> Lam {
         ext_call(a, &[argument])
     });
     let actions = a.add_list(&[clauses[0], clauses[1], other]);
-    let facts = VariantMatchingFacts { tag_name: None, literal_tags: vec![VariantLiteralTag::Int(42)], block_types: kinds };
+    let facts = VariantMatchingFacts { tag_name: None, literal_tags, block_types };
     let header = a.add_switch(false, [], false, blocks, true, SwitchDispatch::Variant(facts));
     let scrutinee = a.var(x);
     a.switch_raw(scrutinee, actions, header)
@@ -348,6 +361,66 @@ fn a_local_keeps_the_name_of_the_global_it_shadows() {
         }, "a global a local shadows");
         assert!(text.contains("(globalThis.location,") && text.contains("let location = ") && text.contains(printed), "{text}");
     }
+}
+
+/// `location => { for i in 0 to <the global> { ext(i, location) } }`: the bound
+/// prints as `globalThis.location`, a read of a member, which the loop computes
+/// once under a name of its own.
+#[test]
+fn a_bound_read_from_global_this_has_a_name() {
+    let [f, ..] = F();
+    let (location, i) = (id("location", 60), id("i", 61));
+    let (text, _) = shaken(|a| {
+        let (from, to) = (int(a, 0), js_global(a, "location"));
+        let body = ext_of(a, &[i, location]);
+        let body = a.for_(i, from, to, crate::lambda::DirectionFlag::Upto, body);
+        let function = lambda(a, &[location], body);
+        (vec![declare(f, function)], vec![f])
+    }, "a bound a parameter shadows");
+    assert!(text.contains("i_finish = globalThis.location; i <= i_finish;"), "{text}");
+}
+
+/// A clause that stands once as the default and once for a literal is compiled
+/// for each (compiler/core/lam_compile.ml:983), so the variable the lowering
+/// makes in it is another one in each place. Sharing it fails.
+#[test]
+fn a_clause_for_a_literal_and_the_default_has_two_temporaries() {
+    let [f, _, _, x, y] = F();
+    let (text, _) = shaken(|a| {
+        let (tried, caught) = (ext_call(a, &[]), int(a, 1));
+        let value = a.try_(tried, id("e", 60), caught);
+        let other = ext_call(a, &[value]);
+        let body = printed_twice(a, x, other);
+        let function = lambda(a, &[x], body);
+        let one = int(a, 1);
+        (vec![declare(y, one), declare(f, function)], vec![f, y])
+    }, "a clause with a temporary");
+    assert!(["let tmp;", "let tmp$1;"].iter().all(|name| text.matches(name).count() == 1), "{text}");
+}
+
+/// A default that is reached by two checks is one block in OCaml
+/// (compiler/core/lam_compile.ml:983), so the variable the lowering makes in it
+/// is one in both places and both print `tmp`. Another variable in each place
+/// prints `tmp$1`.
+#[test]
+fn a_default_behind_two_checks_has_one_temporary() {
+    use crate::types::{ClassBlocks, ShapeAllocation, VariantBlockType as Kind, VariantInstance};
+    let [f, _, _, x, _] = F();
+    let (text, _) = shaken(|a| {
+        let (tried, caught) = (ext_call(a, &[]), int(a, 1));
+        let value = a.try_(tried, id("e", 60), caught);
+        let other = ext_call(a, &[value]);
+        let array = Kind::Instance(VariantInstance::Array(ShapeAllocation::TUPLE_ARRAY));
+        let class = Kind::Instance(VariantInstance::Class { name: "Date".into(), ancestors: vec![], blocks: ClassBlocks::fresh(0) });
+        let named = vec![class, Kind::Function];
+        // An array goes to the default before the class is asked for, an object
+        // behind the function.
+        let kinds = vec![array, named[0].clone(), named[1].clone(), Kind::Object];
+        let body = untagged_switch(a, x, (vec![], kinds), named, other);
+        let function = lambda(a, &[x], body);
+        (vec![declare(f, function)], vec![f])
+    }, "a default behind two checks");
+    assert_eq!((text.matches("let tmp;").count(), text.matches("tmp$1").count()), (2, 0), "{text}");
 }
 
 #[test]
@@ -497,7 +570,7 @@ fn a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own() {
         assert_eq!(names, [name, "Primitive_option$1"]);
         let modules = lowered.modules.iter().map(|import| lowered.program.arena.pools.j_modules[import.index()].clone()).collect();
         let exported = bridge_j::export_lowered(&lowered.program).unwrap().program;
-        let mut unit = LambdaCompiler::bir_unit_program(exported.program.arena, exported.program.block, lowered.exports.clone());
+        let mut unit = LambdaCompiler::bir_unit_program(exported.program.arena, exported.program.block, lowered.exported_idents());
         unit.modules = modules;
         let text = crate::js_ir::print_deps_program_with_directives_and_options(&unit, Some(&paths), &[], false, false, false);
         let main = "globalThis.ext = () => 5;\nconst unit = require(\"./Unit.js\");\nconsole.log(unit.x, unit.y);\n";
@@ -825,7 +898,7 @@ fn two_declarations_of_one_identifier_live_together() {
             }
             let len = statements.len() as u32;
             let list = state.js.list(&mut state.arena, len, statements.into_iter());
-            let lowered = state.finish(list, out.finished, Default::default());
+            let lowered = state.finish(list, out.finished);
             let done = lowered.switch_stats.shaken;
             lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
             let program = bridge_j::export_lowered(&lowered.program).unwrap().program;
@@ -973,19 +1046,24 @@ fn random_programs_print_as_the_backend_in_use_prints_them() {
     let (seeds, from) = (read("SHAKE_SEEDS", 1_000), read("SHAKE_FROM", 0));
     use crate::lambda::js_pass_tailcall_inline::WITHOUT_DEAD;
     let (mut removing, mut statements, mut edges, mut differ) = (0, 0, 0, 0);
+    let mut failures = Failures::default();
     for seed in from..from + seeds {
         let (build, what) = (|a: &mut LamArena| random_program(a, seed), format!("seed {seed}"));
-        let (_, done) = shaken_pair(build, &what).unwrap_or_else(|_| {
-            differ += 1;
-            WITHOUT_DEAD.set(true);
-            let alike = shaken_unit(build, &what);
-            WITHOUT_DEAD.set(false);
-            alike
+        let done = failures.of(seed, || {
+            let (_, done) = shaken_pair(build, &what).unwrap_or_else(|_| {
+                differ += 1;
+                WITHOUT_DEAD.set(true);
+                let alike = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shaken_unit(build, &what)));
+                WITHOUT_DEAD.set(false);
+                alike.unwrap_or_else(|failed| std::panic::resume_unwind(failed))
+            });
+            done
         });
         removing += usize::from(done.shaken_removed != 0);
         statements += done.shaken_removed;
         edges += usize::from(done.shaken_edges != 0);
     }
+    failures.none();
     println!("{seeds} programs: {removing} lose a statement, {statements} in all, {edges} with an edge followed, {differ} differ by what is left dead");
     assert!(removing * 2 > seeds as usize && edges * 8 > seeds as usize && differ * 100 <= seeds as usize, "{removing} {edges} {differ}");
 }
