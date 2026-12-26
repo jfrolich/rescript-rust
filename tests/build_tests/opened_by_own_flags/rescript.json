@@ -1,0 +1,9 @@
+{
+  "name": "opened_by_own_flags",
+  "sources": "src",
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false
+  },
+  "suffix": ".mjs"
+}
