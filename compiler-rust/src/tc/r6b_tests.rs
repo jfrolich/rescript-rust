@@ -591,6 +591,32 @@ const PATTERNS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 | _ => 2 }", Some((ErrorKind::NonGeneralizable, "2:5"))),
 ];
 
+/// A program for each place where OCaml asks `static_row` that one reaches (the table in
+/// CHECKER_REWRITE.md), as [`EXPRESSIONS`]: a row that a match closed has a variable at
+/// its end, which counts for nothing.
+const STATIC_ROWS: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    // The end of a unification, ctype.ml:2629.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\nlet r = {contents: #a}\nlet w = [q, r]", None),
+    // A tag written where the row has it.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\nlet w = [q.contents, #a]", None),
+    // A coercion, ctype.ml:3503.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\nlet w = (q.contents :> [#a | #b])", None),
+    // A copy of the type matched, subst.ml:192.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\nlet f = x => switch (q.contents, x) { | (#a, #b) => 1 | (#a, #c) => 2 }\nlet g = (x: [< #b | #c]) => switch (q, x) { | (y, #b) => y.contents | (y, #c) => y.contents }", None),
+    // A tag that is absent later, typecore.ml:2398.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 | #b => 2 }\nlet w = (q.contents: [#a])", Some((ErrorKind::PatternTypeClash, "3:41-42"))),
+    // The parameters of an abbreviation, ctype.ml:2433.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\ntype t<'a> = [#x('a)]\nlet f = (x: t<'z>, y: 'z) => y\nlet w = f(#x(q.contents), q.contents)", None),
+    // The name of a declared row, datarepr.ml:305.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\ntype t = [#a]\nlet f = (x: t) => switch x { | #...t as y => (x, y) }\nlet w = f(q.contents)", None),
+    // In a field that is polymorphic.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\ntype p<'r> = {f: 'a. 'a => 'r}\nlet w = {f: _ => q.contents}", None),
+    // Inside a row.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a({contents: #b})}\nlet v = switch q.contents { | #a(x) => switch x.contents { | #b => 1 } }", None),
+    // Inside a row, still open.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a({contents: #b})}\nlet v = switch q.contents { | #a(_) => 1 }", Some((ErrorKind::NonGeneralizable, "2:5"))),
+];
+
 /// Three and more uses of one value (decision 151), and the names of row
 /// variables, which a copy keeps, as [`EXPRESSIONS`].
 const USES: &[(&str, Option<(ErrorKind, &str)>)] = &[
@@ -922,6 +948,11 @@ fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
 #[test]
 fn expressions_have_ocamls_verdict_and_todays_types() {
     as_ocaml(EXPRESSIONS);
+}
+
+#[test]
+fn static_rows_have_ocamls_verdict_and_todays_types() {
+    as_ocaml(STATIC_ROWS);
 }
 
 #[test]

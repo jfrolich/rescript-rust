@@ -18338,9 +18338,11 @@ let f = switch x {
     /// parameter before it, come first.
     #[test]
     fn an_existential_after_a_thousand_names_keeps_its_level() {
-        // `type_expect_with_recarg` calls itself for the rest of each `let`, so 1,100 of
-        // them need more than a test's stack in a debug build. This is the stack of a
-        // worker of the build (`STACK_SIZE`, rewatch/src/build/pools.rs).
+        // `type_expect_with_recarg` calls itself for the rest of each `let`, 3 frames of
+        // about 2 KB together in a release build (21 MB for 10,000 of them) and 8 of more
+        // than 30 KB in a debug build, where a test's own stack is too small for 1,100.
+        // This is the stack of a worker of the build (`STACK_SIZE`,
+        // rewatch/src/build/pools.rs); a debug build overflows it between 6,000 and 8,000.
         std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
             .spawn(|| {

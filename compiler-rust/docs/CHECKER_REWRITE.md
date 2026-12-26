@@ -1393,6 +1393,11 @@ may land without lowering a count from R5c on), the two hard measurement
 gates (R7, R9), and the rule that the bridge's converters are lazy and
 therefore visible in a profile whenever something still needs them.
 
+**Costs of today's checker that go with it in R8c** and are not repaired before: it calls itself for
+the rest of each `let` (`type_expect_with_recarg`, 21 MB of a worker's 256 for 10,000 in a release
+build; a debug build stops between 6,000 and 8,000); a scope of n `let`s and an array pattern of n
+names are quadratic, 11.5 G instructions at 10,000 and 7.5 G at 2,000. OCaml takes 1.1 and 0.4.
+
 **The order is forced** except for two freedoms: R6a to R6g can be built in
 parallel by different workers once R5c has landed, and R9a to R9c can
 start after R7 on the old checker's side of `TypeFacts` if workers are
@@ -16349,25 +16354,29 @@ the row, so a variable there counts for nothing. Annotations and `unify_row` end
 in `Tnil`; only the end of a match leaves one whose rest is a variable
 (`close_variant` and `finalize_variant`), so only types of values have it.
 
-| OCaml | Here | Asked |
-|---|---|---|
-| `closed_schema_rec`, ctype.ml:4302 | `push_closing_children`, for `closed_schema` and `closed_expanding` | was missing: `let q = {contents: #a}` and `switch q.contents {| #a => 1}` was refused as not generalizable |
-| `free_vars_rec`, ctype.ml:421 | `Decls::visit`, `Decls::flows_of` | not needed: types of a declaration end in `Tnil` |
-| the same, in `closed_parameterized_type`, ctype.ml:2433 | `closed_over` | not needed: an expansion has a match's row only through an argument, whose nodes are marked first |
-| the same, for the types of a package, typemod.ml:1228, 1393 | none yet | R6d has to ask: a package type can hold the type of a value |
-| `reify`, ctype.ml:1841 | `reify_row` | yes |
-| `unify_row`, ctype.ml:2629 | `row_end` in `rows.rs`; the shortcuts `unify_tag` and `known_tag` leave such a row to it | yes; `known_tag` did not: `q.contents = #a` after that match published a variable where OCaml has `Tnil` |
-| `moregen_occur`, `moregen_row`, `rigidify_rec`, `eqtype_row`, ctype.ml:2904, 3046, 3143, 3333 | the same names in `relate.rs` | yes |
-| `build_subtype`, ctype.ml:3503 | `relate.rs`, one node on the way down | yes |
-| `nondep_type_rec`, ctype.ml:4456 | none yet | functors, not built |
-| `typexp`, subst.ml:192 | `duplicate_type` | yes |
-| `build_or_pat`, typecore.ml:673 | `row_of_type` | yes |
-| `check_absent_variant`, typecore.ml:2398 | `check_absent` | yes |
-| inherited tags, the end of a row, typetexp.ml:496, 537 | `inherit_tags`, `leave_row` | yes |
-| `set_fixed_row`, typedecl.ml:150 | `set_fixed_row` | yes: a static row is refused |
-| `free_vars` of a constructor, datarepr.ml:35 | the declaration walks | not needed, as in a declaration above |
-| `set_row_name`, datarepr.ml:305 | the row's name comes with the type's expansion | not needed: a declared static row ends in `Tnil`; names compared with OCaml's `.cmi` |
-| `proxy`, btype.ml:185, printtyp.ml:527 | `canonical/{view,normalize,printed}.rs` | yes |
+| OCaml | Here | Asked | Rests on |
+|---|---|---|---|
+| `closed_schema_rec`, ctype.ml:4302 | `push_closing_children`, for `closed_schema` and `closed_expanding` | was missing: `let q = {contents: #a}` and `switch q.contents {\| #a => 1}` was refused as not generalizable | program |
+| `free_vars_rec`, ctype.ml:421 | `Decls::visit`, `Decls::flows_of` | not needed: types of a declaration end in `Tnil` | reading: no program can have one |
+| the same, in `closed_parameterized_type`, ctype.ml:2433 | `closed_over` | not needed: an expansion has a match's row only through an argument, whose nodes are marked first | program |
+| the same, for the types of a package, typemod.ml:1228, 1393 | none yet | R6d has to ask: a package type can hold the type of a value | |
+| `reify`, ctype.ml:1841 | `reify_row` | yes | reading: `(type t, ..)` declines until R6c |
+| `unify_row`, ctype.ml:2629 | `row_end` in `rows.rs`; the shortcuts `unify_tag` and `known_tag` leave such a row to it | yes; `known_tag` did not: `q.contents = #a` after that match published a variable where OCaml has `Tnil` | program |
+| `moregen_occur`, `moregen_row`, `rigidify_rec`, `eqtype_row`, ctype.ml:2904, 3046, 3143, 3333 | the same names in `relate.rs` | yes | reading: only R6d calls them; `r3_tests.rs` compares them with today's |
+| `build_subtype`, ctype.ml:3503 | `relate.rs`, one node on the way down | yes | program |
+| `nondep_type_rec`, ctype.ml:4456 | none yet | functors, not built | |
+| `typexp`, subst.ml:192 | `duplicate_type` | yes | program |
+| `build_or_pat`, typecore.ml:673 | `row_of_type` | yes | program |
+| `check_absent_variant`, typecore.ml:2398 | `check_absent` | yes | program |
+| inherited tags, the end of a row, typetexp.ml:496, 537 | `inherit_tags`, `leave_row` | yes | program |
+| `set_fixed_row`, typedecl.ml:150 | `set_fixed_row` | yes: a static row is refused | program |
+| `free_vars` of a constructor, datarepr.ml:35 | the declaration walks | not needed, as in a declaration above | reading: no program can have one |
+| `set_row_name`, datarepr.ml:305 | the row's name comes with the type's expansion | not needed: a declared static row ends in `Tnil`; names compared with OCaml's `.cmi` | program |
+| `proxy`, btype.ml:185, printtyp.ml:527 | `canonical/{view,normalize,printed}.rs` | yes | reading: published types and errors were compared, not this case |
+
+The programs are `STATIC_ROWS`, `PATTERNS` and `FIXED` in `r6b_tests.rs`. Two were compared with
+OCaml's `.cmi` only (`#...t` and `[t]` on such a row), since today's checker publishes a name there
+that OCaml does not.
 
 **Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. A type written `| ...a | C` declines (`VariantSpread`, R6e), so its pattern
 `...a` is reached by no program with such a type: R6e runs the pattern's programs too. `private` without a row variable: R6f. A tag's or a field's warning attribute:
