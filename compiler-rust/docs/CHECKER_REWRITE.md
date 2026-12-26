@@ -16806,8 +16806,8 @@ need no node are taken out of `enter_ident`; the others exist.
 | `Value` | the lookup and uses of `enter_ident`, `use_scheme`, skeleton, `unify` with the instance on the left | the skeleton applies it and it is no arrow of that many parameters after `expand_head`; an external whose primitive reads its syntax, or with an optional parameter |
 | `Type` | `Annot::find_type`; with a variable, one unification | it has parameters: a plan names no such type |
 | `Label`, read or updated | `Walker::label`, `plain_label`, two unifications | |
-| `Label`, built | `Scopes::find`, the owner of the first candidate | that record is private. That the labels are all of one record, in order, is the plan's: it writes those of the declaration before it, with one variable for the record |
-| `Label` of an inline record | `Walker::label` with the type of the record | |
+| `Label`, built | `Scopes::find`, the owner of the first candidate | it is not the label at the field's position of the one record; that record is private; a label is left over. The plan writes the labels of its declaration, but in a group without `rec` a name both have is the earlier declaration's, which can have more |
+| `Label` of an inline record | `Walker::label` with the type of the record | it is not at the field's position; a label is left over |
 | `Constructor` | `Scopes::find` for a plain name, `Walker::constructor` for a path; `construct_types` | not of the owner stated; another arity; a result of its own; private where it is built |
 | `Literal` | `pattern::literal`, one unification | |
 | `Equal` | two skeletons, one unification | |
@@ -16818,11 +16818,6 @@ need no node are taken out of `enter_ident`; the others exist.
 
      - *A parameter of a `Type` is constrained.* Every `Type` is written with arity 0, which is still asked (and is a
        debug assertion), so there is no parameter.
-     - *A label belongs to another record than the one before it.* The labels of a record share one variable for the
-       record (`record.rs`, `variant.rs`), so the unification with it fails.
-     - *A label is not at the field's position, or one is left over.* The plan writes one obligation for each label of
-       the declaration, in its order, and the item follows that declaration directly: no other record of these labels
-       can come between, and a recursive group has no plan. The names then give the positions.
      - *The function left after the applied arguments has not one parameter more* (a debug assertion). The obligation
        of that value has asked for its number of parameters.
 
