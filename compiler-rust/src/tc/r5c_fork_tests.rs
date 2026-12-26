@@ -890,6 +890,9 @@ fn gentype_reads_the_declarations_as_they_are_written() {
             "Tuple",
         ),
         ("type t = (list<int> as 'l, 'l)", "\"l\""),
+        // One alias twice: its two types become one node, and each keeps its path.
+        ("type t = (Far.mine as 'x, int as 'x)", "mine"),
+        ("type t = (int as 'x, Far.mine as 'x)", "mine"),
         (
             "type rec t<'a> = array<u<'a>> and u<'b> = {next: option<t<'b>>}",
             "\"b\"",
