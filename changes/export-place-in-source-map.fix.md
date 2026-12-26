@@ -1,0 +1,1 @@
+- Rust compiler: name the right file in the source map for an external of another file that is exported through a signature or an include.
