@@ -2067,8 +2067,9 @@ impl Decls {
 
     /// Every type of one declaration: its parameters, then its manifest, then
     /// its members. A variable that no parameter holds is `Unbound_type_var`
-    /// (`closed_type_decl`, compiler/ml/ctype.ml:453-477). 1 step a
-    /// parameter and a member's type, and [`Decls::visit`].
+    /// (`closed_type_decl`, compiler/ml/ctype.ml:453-477), but not in a
+    /// constructor that states its result (461-462). 1 step a parameter and a
+    /// member's type, and [`Decls::visit`].
     fn visit_declaration(&mut self, c: &mut Checker, type_index: u32) -> Result<(), Stop> {
         let row = self.rows[type_index as usize];
         // Three of the parameters' walk, two more for the rest: a node of a
@@ -2081,9 +2082,16 @@ impl Decls {
         if row.manifest.0 != NONE {
             self.visit(c, row.manifest, first, first + 3, false)?;
         }
-        for at in self.types_of(row) {
-            let ty = self.types[at];
-            self.visit(c, ty, first, first + 3, true)?;
+        for at in row.members..row.members + row.member_len {
+            let member = self.members[at as usize];
+            let unbound = self.checks.unbound;
+            for at in member.types().chain(member.stated()) {
+                let ty = self.types[at];
+                self.visit(c, ty, first, first + 3, true)?;
+            }
+            if member.stated().is_some() {
+                self.checks.unbound = unbound;
+            }
         }
         Ok(())
     }

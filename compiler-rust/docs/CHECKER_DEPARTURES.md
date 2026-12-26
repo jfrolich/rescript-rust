@@ -9693,19 +9693,11 @@ only by types that hold the fields themselves, as in the programs above.
   `package_univar_pairs_value` and `package_univar_pairs_record_field`, and
   `tests/tests/src/package_univar_pairs_{accepted,shapes,interface}`.
 - `ba06b60a0`: the manifests of two type declarations are compared by
-  `includemod`'s own walk (`type_exprs_equal_for_inclusion_inner`), where
-  OCaml calls `Ctype.equal` (includecore.ml:154-157); the walk matched
-  universal variables by name whatever its package arm had done (a trace
-  showed the package arm, then the universal variables, of the manifest
-  walk). The walk now keeps a flag beside its pairs (`ManifestWalk`,
-  includemod.rs:4423) that the package arm sets when the inclusion check
-  compared an item (4659) and each polymorphic body restores at its exit.
-  Fixtures: the super_errors_multi `package_univar_pairs_manifest` and
-  `package_univar_pairs_manifest_inner_body`.
-  Superseded: `includemod` no longer has a walk of its own. It calls
-  `ctype::equal` where includecore.ml calls `Ctype.equal`, and the list of
-  universal pairs is that of `equal` (`EqtypeState::univars`). The walk,
-  `ManifestWalk` and `ForgottenUnivars` below are deleted; the fixtures stay.
+  `ctype::equal`, as includecore.ml:154-157 calls `Ctype.equal`; the list of
+  universal pairs is that of `equal` (`EqtypeState::univars`), which a package
+  arm empties. A walk of `includemod`'s own had matched universal variables by
+  name whatever its package arm had done. Fixtures: the super_errors_multi
+  `package_univar_pairs_manifest` and `package_univar_pairs_manifest_inner_body`.
 
 - `24f95b9af` (found in review): OCaml's coercion between two variant
   types probes each constructor's arguments with `subtype_list` on the
@@ -9724,16 +9716,12 @@ only by types that hold the fields themselves, as in the programs above.
 - `841ee5c3d` (found in review): in `Ctype.equal` a body entered after the
   emptying puts its own pairs in front of the empty list (`enter_poly`,
   ctype.ml:1656-1672, from the arm at 3264-3265), and a `Tpoly` without
-  binders is no body (3262-3263). `ManifestWalk` kept one flag set inside
-  such a body (a trace showed `forgotten=true` at the inner `('b, 'b)`
-  where OCaml's `unify_univar` read the inner body's 2 entries), so
+  binders is no body (3262-3263). So
   `type u = {"f": 'a. (module(S), {"g": 'b. ('b, 'b)})}` against the same
-  with `T` was refused where OCaml and trunk accept it. The walk now keeps,
-  from the first check on, the left binders of the bodies entered since
-  and the index from which they pair (`ForgottenUnivars`); its table of
-  related pairs answers first, as OCaml's `eqtype` does, so
-  `'a. (module(S), {"g": 'b. ('b, module(S), 'b)})` stays accepted. The
-  accepted manifests are in `tests/tests/src/package_univar_pairs_interface`.
+  with `T` is accepted, and so is
+  `'a. (module(S), {"g": 'b. ('b, module(S), 'b)})`, whose variables `eqtype`
+  finds in its table of related pairs first. The accepted manifests are in
+  `tests/tests/src/package_univar_pairs_interface`.
 
 Every place in `compiler-rust/src/types` where a walk that holds universal
 pairs is copied, rebuilt, snapshotted or run on a state that is thrown away
@@ -30011,9 +29999,24 @@ cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`
 `type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which OCaml
 overflows its stack too.
 
+A report can print without end too. The variant that `M.c` constrains its
+parameter to is named `M.c<itself>`:
+
+```rescript
+module M = {type c<'a> = 'a constraint 'a = [#a]}
+external x: M.c<[#a]> => M.c<[#a]> = "x"
+let y: M.c<[#a]> = x
+```
+
+OCaml prints the arguments a call is missing without marking their loops
+(`print_arguments`, typecore.ml:897-907) and its compiler does not end. Ours
+marks them when the type would not end: "This call is missing an argument of
+type M.c<(M.c<'a> as 'a)>", the form of every other report of such a type.
+
 Library tests in `src/driver.rs`, since OCaml has no answer to compare a fixture
 with: `a_cycle_met_while_a_constraint_is_expanded_is_refused`,
-`a_cycle_through_a_constraint_and_many_aliases_is_refused`. Where
+`a_cycle_through_a_constraint_and_many_aliases_is_refused`,
+`a_missing_argument_that_contains_itself_prints_its_loop`. Where
 OCaml answers, the answer is the same, in `super_errors/fixtures`:
 `cyclic_constraint_names_its_user.res`,
 `cyclic_constraint_dropped_structured.res`,
@@ -30564,3 +30567,25 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   Where `'b` occurs, as in `{h?: 'b. 'b => 'b}`, all three refuse. Not repaired in
   today's checker. With the switch such code is refused: it belongs in the
   changelog of the switch. The quantifier can be left out.
+
+## V — a match with hundreds of existentials stops the compiler
+
+- **V-1, open.** Today's checker panics where OCaml accepts: a `switch` with 400 arms, each
+  with an existential of its own. 334 arms are accepted; OCaml accepts 1,001. The panic is in
+  `types/ctype.rs`, "lower_args failed to lower an argument type". The program for `n`:
+
+  ```python
+  print("type rec e =")
+  for i in range(n): print(f" | C{i}('a, 'a => int): e")
+  print("let t = x => switch x {")
+  for i in range(n): print(f" | C{i}(a, g) => g(a)")
+  print("}")
+  ```
+
+  The same with one constructor `C('a, 'a => int): e` under `n` arms `(0, C(a, g))`, `(1, C(a, g))`
+  and so on. Without a use of the existential value 1,001 arms are accepted.
+
+  *Cause, not proved.* Both compilers put 1,000 stamps between the level of the match and
+  that of its bodies ("up to 1000 existentials", compiler/ml/typecore.ml:4821-4824). Here an
+  arm takes three stamps, so from the 334th on an existential would look younger than the
+  level it is used at.
