@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/let_locally_abstract_record_pattern_type.res[0m:[2m2:27-32[0m
+
+  1 [2m│[0m let f = r => {
+  [1;31m2[0m [2m│[0m   let {contents}: type a. [1;31mnosuch[0m<a> = r
+  3 [2m│[0m   contents
+  4 [2m│[0m }
+
+  This type constructor, `nosuch`, can't be found.
+  If you wanted to write a recursive type, don't forget the `rec` in `type rec`
