@@ -933,7 +933,8 @@ impl<'a> Walker<'a> {
                     | BinderKind::Module
                     | BinderKind::ModuleAlias
                     | BinderKind::FunctorParameter
-                    | BinderKind::ModuleType => unreachable!("{NOT_A_MEMBER}"),
+                    | BinderKind::ModuleType
+                    | BinderKind::ModuleTypeName => unreachable!("{NOT_A_MEMBER}"),
                 }
             }
             ResolvedKind::Import(row) => {

@@ -5,14 +5,17 @@
 //! {module N = {..}}}` nests items in expressions in items. The unit's are the frame
 //! at the bottom. What needs no expression is done in [`Walker::next_item`]'s loop.
 
+use super::super::decl::VARIANT;
 use super::super::expand::Scope;
 use super::super::graph::{CONSTR, NONE, Ty, VAR};
 use super::super::include::Tables;
 use super::super::module::{ModuleItem, Structure};
 use super::super::names::{ModuleShape, PathError, PathErrorKind};
 use super::super::report::read_module_deprecation;
-use super::super::scope::{Binder, Key, Namespace, WarningKind};
-use super::super::unit::{Built, Group, Item, Items, ModuleForm, built_module, scan_group};
+use super::super::scope::{Binder, Key, Namespace, POSITIVE, WarningKind};
+use super::super::unit::{
+    Built, Group, Item, Items, ModuleForm, built_module, is_signature, scan_group,
+};
 use super::super::{Declined, Stop, foreign};
 use super::expr::UNIT;
 use super::typetexp::AnnotState;
@@ -20,6 +23,7 @@ use super::{
     BoundLens, ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker,
 };
 use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, ModExprIdx};
+use crate::parser::Longident;
 use crate::parser::ast::{
     Attributes, ExpressionDesc, ExtensionConstructor, ExtensionConstructorKind, Loc,
     OpenDescription, OverrideFlag, StringLoc, TypeDeclaration, TypeKind,
@@ -164,10 +168,15 @@ impl<'a> Walker<'a> {
                 self.end_expression_item(node, child)?;
             }
             Waiting::Module => {
-                open.flags &= child.flags;
                 let form = self.item.module(self.annot.arena);
                 let form = form.expect("a module was asked for");
-                let binder = self.bind_structure(form.name, form.loc, form.attributes)?;
+                let binder = match form.is_type {
+                    true => self.bind_module_type(form, false, self.w.table.0)?,
+                    false => {
+                        open.flags &= child.flags;
+                        self.bind_structure(form.name, form.loc, form.attributes)?
+                    }
+                };
                 self.w.modules.push(binder);
             }
         }
@@ -203,7 +212,7 @@ impl<'a> Walker<'a> {
                 }
                 Item::Declared(value, loc) => self.declared_value(value, loc)?,
                 Item::Derived(idx) => self.derived_item(idx)?,
-                item @ (Item::Module(_) | Item::ModuleOf(_)) => {
+                item @ (Item::Module(_) | Item::ModuleOf(_) | Item::ModuleType(_)) => {
                     open.waiting = Waiting::Module;
                     self.module_item(item.module(arena).expect("a module"))?;
                 }
@@ -346,6 +355,9 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        if is_signature(open.node) {
+            self.build_constructors(first);
+        }
         // `check_abbrev` of each (compiler/ml/typedecl.ml:1674), the last step of a group.
         for (type_index, declaration) in (first..).zip(group) {
             if declaration.ptype_manifest.is_some()
@@ -388,6 +400,21 @@ impl<'a> Walker<'a> {
             structure: open.node,
         });
         Ok(())
+    }
+
+    /// Nobody is told that a constructor of a signature is never built
+    /// (`is_in_signature`, compiler/ml/env.ml:1826): those of the group from `first` on
+    /// count as built. 1 step each.
+    fn build_constructors(&mut self, first: u32) {
+        for type_index in first..first + self.decls.group_len {
+            let row = self.decls.rows[type_index as usize];
+            if row.kind == VARIANT {
+                let [_, binder] = self.decls.uses.binders[type_index as usize];
+                for at in 0..row.member_len {
+                    self.annot.scopes.mark(Binder(binder + at), POSITIVE);
+                }
+            }
+        }
     }
 
     /// `Declarations::reexport` of a type of the unit, and its cost.
@@ -437,16 +464,29 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    /// `Pstr_module` and `Psig_module` (compiler/ml/typemod.ml:1546, 831): a name once a
-    /// structure, asked before the module is read. A structure is entered, a path is done.
+    /// `Pstr_module`, `Psig_module` and `transl_modtype_decl`
+    /// (compiler/ml/typemod.ml:1546, 831, 923): a name once a structure, asked before the
+    /// module is read. A structure is entered, a path is done.
     fn module_item(&mut self, form: ModuleForm<'a>) -> Result<(), Stop> {
-        let key = Key::new(self.name(form.name.txt), Namespace::Module);
+        let namespace = match form.is_type {
+            true => Namespace::ModuleType,
+            false => Namespace::Module,
+        };
+        let key = Key::new(self.name(form.name.txt), namespace);
         let names = self.w.structures.last().expect("an item is checked").names;
         if self.annot.scopes.declared_in(names, key).is_some() {
             let loc = form.name.loc.0;
             return Err(self.refuse(ErrorKind::RepeatedName, loc, key.0));
         }
         match form.built {
+            Built::Abstract => {
+                let binder = self.bind_module_type(form, false, NONE)?;
+                self.w.modules.push(binder);
+            }
+            Built::Path(lid) if form.is_type => {
+                let binder = self.name_module_type(form, lid)?;
+                self.w.modules.push(binder);
+            }
             Built::Path(lid) => {
                 // As the types of `type_item`.
                 if self.w.weak {
@@ -496,6 +536,64 @@ impl<'a> Walker<'a> {
         let binder = self.annot.scopes.bind_module(item, self.w.table);
         self.annot.st.foreign.own.name(binder.0);
         read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
+        Ok(binder)
+    }
+
+    /// A module type; `items` as `Scopes::bind_module_type` has them. Its structure ended
+    /// last when it has one.
+    fn bind_module_type(
+        &mut self,
+        form: ModuleForm<'_>,
+        is_name: bool,
+        items: u32,
+    ) -> Result<Binder, Stop> {
+        let name = self.name(form.name.txt);
+        let scopes = &mut *self.annot.scopes;
+        let binder = scopes.bind_module_type(name, form.loc, is_name, items);
+        if !is_name && items != NONE {
+            self.annot.st.foreign.own.name(binder.0);
+        }
+        read_module_deprecation(self.annot.arena, scopes, binder, form.attributes)?;
+        Ok(binder)
+    }
+
+    /// `module type T = S` (`Typetexp.find_modtype`): `S` and the modules of its path are
+    /// used. The cost of `Annot::find_path`.
+    fn name_module_type(
+        &mut self,
+        form: ModuleForm<'_>,
+        lid: &Loc<LidentIdx>,
+    ) -> Result<Binder, Stop> {
+        let loc = lid.loc.0;
+        let path = self.annot.arena.get_longident(lid.txt);
+        let last = Key::new(self.annot.component(path)?, Namespace::ModuleType);
+        let found = match path {
+            Longident::Lident(_) => {
+                self.annot.st.modules.clear();
+                self.annot.find_in_scope(last, loc)
+            }
+            _ => self.annot.find_path(Namespace::ModuleType, path, loc),
+        };
+        let found = match found {
+            Err(Stop::Error) => {
+                let unbound = self.annot.st.unbound.expect("written with the error");
+                let kind = match unbound.error.kind {
+                    PathErrorKind::Unbound => ErrorKind::UnboundModuleType,
+                    _ => ErrorKind::UnboundModule,
+                };
+                return Err(self.refuse(kind, unbound.loc, unbound.error.word()));
+            }
+            found => found?,
+        };
+        let AnnotState {
+            modules, foreign, ..
+        } = &mut *self.annot.st;
+        self.annot.scopes.use_path(modules, found, last, loc);
+        let instance = foreign.path_instance(self.annot.scopes, modules, found.layer);
+        let binder = self.bind_module_type(form, true, found.item.0)?;
+        if instance != NONE {
+            self.w.alias_names.push((binder.0, instance));
+        }
         Ok(binder)
     }
 
@@ -655,6 +753,7 @@ impl<'a> Walker<'a> {
         let slots = [self.annot.c.g.level, vars.global_level, vars.narrow()];
         self.w.values.extend_from_slice(&slots);
         match built {
+            Built::Abstract => unreachable!("a module type"),
             Built::Structure(node) => {
                 self.enter_structure(node, walk.infer(), true);
                 self.next_item()

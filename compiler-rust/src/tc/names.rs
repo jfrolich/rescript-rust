@@ -123,6 +123,17 @@ pub enum ModulePlace {
     Declared { unit: u32, row: u32 },
 }
 
+/// What the name of a module type leads to once every name is followed: two are one module
+/// type when their places are equal. 16 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleTypePlace {
+    /// Its declaration, never a whole unit.
+    pub place: ModulePlace,
+    /// Its items: the [`TableId`] for one of this unit, a row of
+    /// `SignaturePools::signatures` for one of another; [`NONE`] when it is abstract.
+    pub items: u32,
+}
+
 /// The answer for a module R4 cannot list, about component 0: the caller
 /// that knows the component rewrites it.
 const UNSUPPORTED: PathError = module_error(PathErrorKind::Unsupported);
@@ -306,7 +317,7 @@ impl Scopes {
         module: Resolved,
         source: &mut dyn UnitSource,
     ) -> Result<ModuleShape, PathError> {
-        let (shape, _) = self.follow(At::Resolved(module), source)?;
+        let (shape, _) = self.follow(At::Resolved(module), &mut None, source)?;
         Ok(shape)
     }
 
@@ -318,7 +329,7 @@ impl Scopes {
         module: Resolved,
         source: &mut dyn UnitSource,
     ) -> Result<ModulePlace, PathError> {
-        let (_, place) = self.follow(At::Resolved(module), source)?;
+        let (_, place) = self.follow(At::Resolved(module), &mut None, source)?;
         place.ok_or(module_error(PathErrorKind::Abstract))
     }
 
@@ -334,15 +345,59 @@ impl Scopes {
             path,
             module_type: false,
         };
-        let (_, place) = self.follow(at, source)?;
+        let (_, place) = self.follow(at, &mut None, source)?;
         place.ok_or(module_error(PathErrorKind::Abstract))
+    }
+
+    /// Which module type `item` is, its names followed. The errors and the cost of
+    /// [`Scopes::module_shape`]; one inside of a module of a named module type, and one of
+    /// a functor, is [`PathErrorKind::Unsupported`].
+    pub fn module_type_place(
+        &mut self,
+        item: Resolved,
+        source: &mut dyn UnitSource,
+    ) -> Result<ModuleTypePlace, PathError> {
+        self.followed_type(At::Resolved(item), source)
+    }
+
+    /// [`Scopes::module_type_place`] of row `path` of `signature.paths` of `unit`.
+    pub fn published_type_place(
+        &mut self,
+        unit: u32,
+        path: u32,
+        source: &mut dyn UnitSource,
+    ) -> Result<ModuleTypePlace, PathError> {
+        let at = At::Path {
+            unit,
+            path,
+            module_type: true,
+        };
+        self.followed_type(at, source)
+    }
+
+    fn followed_type(
+        &mut self,
+        at: At,
+        source: &mut dyn UnitSource,
+    ) -> Result<ModuleTypePlace, PathError> {
+        let mut found = None;
+        let answer = self.follow(at, &mut found, source);
+        // An abstract one is found, and has no shape.
+        match (found, answer) {
+            (Some(found), _) => Ok(found),
+            (None, Err(error)) => Err(error),
+            (None, Ok(_)) => Err(UNSUPPORTED),
+        }
     }
 
     /// [`Scopes::module_shape`] from any place a path can be at, with its
     /// cost, and which module it is: `None` when the way went through a named module type.
+    /// `module_type_found` is set to the module type the way ends in, unless it went through a
+    /// module of a named one.
     fn follow(
         &mut self,
         mut at: At,
+        module_type_found: &mut Option<ModuleTypePlace>,
         source: &mut dyn UnitSource,
     ) -> Result<(ModuleShape, Option<ModulePlace>), PathError> {
         // The components of the dependencies' paths still to be read, the
@@ -355,6 +410,8 @@ impl Scopes {
         // The way went on to a named module type: it says what the module has, and not
         // which it is.
         let mut settled = false;
+        // It went through a module of a named module type.
+        let mut through = false;
         loop {
             let shape = match at {
                 At::Resolved(resolved) => match resolved.kind() {
@@ -381,6 +438,22 @@ impl Scopes {
                                 at = At::Resolved(Resolved(payload));
                                 continue;
                             }
+                            BinderKind::ModuleTypeName => {
+                                #[cfg(test)]
+                                super::steps::tick();
+                                at = At::Resolved(Resolved(payload));
+                                continue;
+                            }
+                            BinderKind::ModuleType => {
+                                *module_type_found = Some(ModuleTypePlace {
+                                    place: ModulePlace::Own(binder),
+                                    items: payload,
+                                });
+                                if payload == NONE {
+                                    return Err(module_error(PathErrorKind::Abstract));
+                                }
+                                ModuleShape::Abstract(TableId(payload))
+                            }
                             _ => return Err(UNSUPPORTED),
                         }
                     }
@@ -392,7 +465,9 @@ impl Scopes {
                     }
                     ResolvedKind::Import(row) => {
                         let member = self.imported_members[row as usize];
-                        if Key(member.key).namespace() != Namespace::Module as u32 {
+                        let namespace = Key(member.key).namespace();
+                        let module_type = namespace == Namespace::ModuleType as u32;
+                        if namespace != Namespace::Module as u32 && !module_type {
                             return Err(UNSUPPORTED);
                         }
                         let unit = member.origin & UNIT_MASK;
@@ -400,7 +475,7 @@ impl Scopes {
                         at = At::Declaration {
                             unit,
                             row: item.payload,
-                            module_type: false,
+                            module_type,
                         };
                         continue;
                     }
@@ -415,6 +490,19 @@ impl Scopes {
                     }
                     let pools = &self.units[unit as usize].segment.signature;
                     let declared = pools.modules[row as usize].module_type;
+                    if module_type && depth == 0 && !through {
+                        let items = match pools.module_types.get(declared as usize) {
+                            None => Some(NONE),
+                            Some(&ModuleTypeRow::Signature(signature)) => Some(signature),
+                            Some(_) => None,
+                        };
+                        if let Some(items) = items {
+                            *module_type_found = Some(ModuleTypePlace {
+                                place: ModulePlace::Declared { unit, row },
+                                items,
+                            });
+                        }
+                    }
                     if declared == NONE {
                         // An abstract module type has no members.
                         return Err(module_error(PathErrorKind::Abstract));
@@ -483,6 +571,7 @@ impl Scopes {
             // The next component of a dependency's path, read from the
             // module just found: one search.
             depth -= 1;
+            through |= matches!(shape, ModuleShape::Abstract(_));
             at = self.read_component(shape, pending[depth])?;
         }
     }
@@ -805,7 +894,7 @@ impl Scopes {
         while let Some(name) = walk.names.pop() {
             #[cfg(test)]
             super::steps::tick();
-            let table = match self.follow(at, source)?.0 {
+            let table = match self.follow(at, &mut None, source)?.0 {
                 ModuleShape::Structure(table) => table,
                 ModuleShape::Abstract(_) => return Err(module_error(PathErrorKind::Abstract)),
                 ModuleShape::Functor => return Err(MISSING),

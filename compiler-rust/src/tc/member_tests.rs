@@ -141,7 +141,7 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::RecursivePattern | ErrorKind::RecursiveValue => "recursive",
         ErrorKind::PrivateType => "private",
         ErrorKind::RecordSyntaxOnDict | ErrorKind::FieldAccessOnDict => "dict",
-        ErrorKind::UnboundType => "unbound",
+        ErrorKind::UnboundType | ErrorKind::UnboundModuleType => "unbound",
         ErrorKind::TypeArityMismatch
         | ErrorKind::UnboundTypeVariable
         | ErrorKind::InvalidVariableName

@@ -577,7 +577,7 @@ impl Annot<'_> {
     }
 
     /// The type a name alone finds in scope. 1 step, plus the open layers.
-    fn find_in_scope(&mut self, key: Key, loc: u32) -> Result<Found, Stop> {
+    pub(super) fn find_in_scope(&mut self, key: Key, loc: u32) -> Result<Found, Stop> {
         let unbound = PathError {
             kind: PathErrorKind::Unbound,
             component: 0,
@@ -663,7 +663,7 @@ impl Annot<'_> {
     /// The [`Name`] of the last component of a path; a functor application
     /// declines (`Declined::FunctorApplication`). O(1): one
     /// [`StrNames::name`].
-    fn component(&mut self, lid: &Longident) -> Result<Name, Stop> {
+    pub(super) fn component(&mut self, lid: &Longident) -> Result<Name, Stop> {
         match lid {
             Longident::Lident(text) | Longident::Ldot(_, text) => {
                 Ok(self.st.strs.name(self.arena, &mut self.scopes.names, *text))

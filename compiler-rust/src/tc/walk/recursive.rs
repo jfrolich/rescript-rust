@@ -113,6 +113,7 @@ fn makes_values(arena: &ParseArena, module: ModExprIdx) -> bool {
                 | Item::Evaluated(..)
                 | Item::Derived(_)
                 | Item::Module(_)
+                | Item::ModuleType(_)
                 | Item::Declined(_)
         )
     })

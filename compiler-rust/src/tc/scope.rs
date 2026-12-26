@@ -131,8 +131,11 @@ pub enum BinderKind {
     ModuleAlias,
     /// A functor's parameter. Payload: its [`TableId`].
     FunctorParameter,
-    /// A module type. Payload: its row.
+    /// A module type. Payload: the [`TableId`] of its items, or [`NONE`] when it is
+    /// abstract.
     ModuleType,
+    /// `module type T = S`. Payload: the [`Resolved`] of `S`.
+    ModuleTypeName,
 }
 
 impl BinderKind {
@@ -157,7 +160,7 @@ impl BinderKind {
             BinderKind::Module | BinderKind::ModuleAlias | BinderKind::FunctorParameter => {
                 Namespace::Module
             }
-            BinderKind::ModuleType => Namespace::ModuleType,
+            BinderKind::ModuleType | BinderKind::ModuleTypeName => Namespace::ModuleType,
         }
     }
 }
@@ -246,7 +249,8 @@ impl BinderKind {
             | BinderKind::Index
             | BinderKind::Label
             | BinderKind::FunctorParameter
-            | BinderKind::ModuleType => JsField::No,
+            | BinderKind::ModuleType
+            | BinderKind::ModuleTypeName => JsField::No,
         }
     }
 }
@@ -1273,6 +1277,26 @@ impl Scopes {
         };
         let first = row.first as usize;
         (&pool[..first + row.len as usize], first)
+    }
+
+    /// How many values, types, exceptions, modules and module types `table` has, two of one
+    /// name as one and the `t#row` of a type not counted. 1 step a member.
+    pub fn count_items(&self, table: TableId) -> u32 {
+        let (pool, first) = self.rows(table);
+        let mut last = NONE;
+        let items = pool[first..].iter().filter(|member| {
+            #[cfg(test)]
+            super::steps::tick();
+            let again = std::mem::replace(&mut last, member.key) == member.key;
+            let key = Key(member.key);
+            let kind = key.namespace();
+            !again
+                && kind != Namespace::Constructor as u32
+                && kind != Namespace::Label as u32
+                && !(kind == Namespace::Type as u32
+                    && self.names.text(key.name()).ends_with("#row"))
+        });
+        items.count() as u32
     }
 
     /// The binding a lookup of `key` finds (`IdTbl.find_name`,

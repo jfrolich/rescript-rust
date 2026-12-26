@@ -114,7 +114,8 @@ fn shown(side: &mut NewSide, have: &str) -> String {
             Some(
                 Mismatch::Value { have, .. }
                 | Mismatch::Exception { have, .. }
-                | Mismatch::Module { have, .. },
+                | Mismatch::Module { have, .. }
+                | Mismatch::ModuleType { have, .. },
             ) => {
                 format!("differs {}", name(have.0))
             }

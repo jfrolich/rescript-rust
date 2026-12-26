@@ -948,6 +948,693 @@ fn a_module_of_another_unit_is_included_item_by_item() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The interface of a unit with module types.
+const TYPES: &str = "module type S = {type t\n\
+let x: t}\n\
+module type R = {let x: int}\n\
+module type Abs\n\
+module type Abs2\n\
+module M: {module type N = {let y: int}\n\
+type u = int\n\
+let x: int}\n\
+let x: int";
+
+/// The interface of a unit with modules of named module types.
+const NAMED: &str = "module type W = {module type I}\n\
+module X: W\n\
+module Y: W\n\
+module type G = {module type I = {let a: int}}\n\
+module Z: G";
+
+/// The same of what is nested, stated or private; the unit is [`NAMED`].
+#[test]
+fn what_is_in_module_types_is_compared_both_ways() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "module type S = {type t}",
+            "module type S = {@notUndefined type t}",
+            Accepted,
+        ),
+        (
+            "module type S = {@notUndefined type t}",
+            "module type S = {type t}",
+            Accepted,
+        ),
+        (
+            "module type S = {@notUndefined type t}",
+            "module type S = {@notUndefined type t}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t = int}",
+            "module type S = {@notUndefined type t = int}",
+            Accepted,
+        ),
+        (
+            "module type T = Dep.Z.I",
+            "module type T = {let a: int}",
+            Accepted,
+        ),
+        (
+            "module type S = {module A = Dep.X}",
+            "module type S = {module A: {}}",
+            Refused,
+        ),
+        (
+            "module N: {module type S = {type t = private int}}",
+            "module M = {module type S = {type t = private int}}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module type S = {type t = private int\nmodule N: {type t = private int}}",
+            "module type S = {type t = private int\nmodule N: {type t = private int}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module M: {let x: int\nlet y: int}}",
+            "module type S = {module M: {let x: int}}",
+            Refused,
+        ),
+        (
+            "module type S = {module M: {let x: int}}",
+            "module type S = {module M: {let x: int\nlet y: int}}",
+            Refused,
+        ),
+        (
+            "module type S = {module B: {}\nmodule A = B}",
+            "module type S = {module B: {}\nmodule A = B}",
+            Accepted,
+        ),
+        (
+            "module type S = {module B: {}\nmodule A: {}}",
+            "module type S = {module B: {}\nmodule A = B}",
+            Refused,
+        ),
+        (
+            "module type S = {module B: {}\nmodule A = B}",
+            "module type S = {module B: {}\nmodule A: {}}",
+            Refused,
+        ),
+        (
+            "module type S = {module type N}",
+            "module type S = {module type N = {}}",
+            Refused,
+        ),
+        (
+            "module type S = {module type N = {}}",
+            "module type S = {module type N}",
+            Refused,
+        ),
+        (
+            "module type S = {module type N}",
+            "module type S = {module type N}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type N\nmodule type P = N}",
+            "module type S = {module type N\nmodule type P = N}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type N\nmodule type P = N}",
+            "module type S = {module type N\nmodule type P}",
+            Refused,
+        ),
+        (
+            "module type S = {module type N\nmodule type P}",
+            "module type S = {module type N\nmodule type P = N}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private {..\"a\": int}}",
+            "module type S = {type t = private {..\"a\": int}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t = private [> #a | #b]}",
+            "module type S = {type t = private [> #a]}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private [> #a]}",
+            "module type S = {type t = private [> #a | #b]}",
+            Refused,
+        ),
+        (
+            "module type S = {@unboxed type t = A(int)}",
+            "module type S = {@unboxed type t = A(int)}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t = A | B(int)\nlet x: t}",
+            "module type S = {type t = A | B(int)\nlet x: t}",
+            Accepted,
+        ),
+        (
+            "module type S = {type r = {a: int}\ntype q = r = {a: int}}",
+            "module type S = {type r = {a: int}\ntype q = {a: int}}",
+            Refused,
+        ),
+        (
+            "module type S = {type r = {a: int}\ntype q = {a: int}}",
+            "module type S = {type r = {a: int}\ntype q = r = {a: int}}",
+            Refused,
+        ),
+        (
+            "module type S = {module K: {module B: {}\nmodule A = B}}",
+            "module type S = {module K: {module B: {}\nmodule A: {}}}",
+            Refused,
+        ),
+        (
+            "module type S = {module K: {module B: {}}\nmodule A = K.B}",
+            "module type S = {module K: {module B: {}}\nmodule A = K.B}",
+            Accepted,
+        ),
+        (
+            "module type S = {module M: {type t}}",
+            "module type S = {module M: {type t = int}}",
+            Refused,
+        ),
+        (
+            "module type S = {module M: {type t\nlet x: int}}",
+            "module type S = {module M: {let x: int}}",
+            Refused,
+        ),
+        (
+            "module type S = {module M: {let x: int}}",
+            "module type S = {module M: {type t\nlet x: int}}",
+            Refused,
+        ),
+        (
+            "module type S = {module M: {let f: int => int}}",
+            "module type S = {module M: {let f: 'a => 'a}}",
+            Refused,
+        ),
+        (
+            "module type S = {module M: {type t = private int}\ntype u = private M.t}",
+            "module type S = {module M: {type t = private int}\ntype u = private M.t}",
+            Accepted,
+        ),
+        (
+            "module type S = {module M: {let f: int => int}}",
+            "module type S = {module M: {external f: int => int = \"f\"}}",
+            Refused,
+        ),
+        (
+            "module type S = {module M: {module B: {}}\nmodule A = M.B}",
+            "module type S = {module M: {module B: {}}\nmodule A: {}}",
+            Refused,
+        ),
+    ] {
+        let answer = match expected {
+            // It is in a module of a named module type.
+            _ if interface.contains("Dep.Z") => Err(Stop::Declined(Declined::AbstractModule)),
+            _ if implementation.contains("Dep.X") => Err(Stop::Declined(Declined::AbstractModule)),
+            Accepted => Ok(()),
+            Refused | NoInterface => Err(Stop::Error),
+        };
+        let mut library = Library::new(&[]);
+        library
+            .add_interface("Dep", NAMED, &old_options())
+            .expect("accepted");
+        let found = verdict_in(library, interface, implementation);
+        if found != (expected, Some(Ok(answer))) {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {found:?}, not {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two modules of one module type share the rows of the module types in it: which of them a
+/// name of another unit means is not known.
+#[test]
+fn module_types_of_modules_of_one_module_type_are_not_one() {
+    let mut library = Library::new(&[]);
+    library
+        .add_interface("Dep", NAMED, &old_options())
+        .expect("accepted");
+    let names = "module type X = Dep.X.I\nmodule type Y = Dep.Y.I";
+    library
+        .add_interface("Far", names, &old_options())
+        .expect("accepted");
+    let interface = "module type T = Far.X";
+    let (verdict, answer) = verdict_in(library, interface, "module type T = Far.Y");
+    assert_eq!(verdict, Refused);
+    assert!(
+        matches!(answer, Some(Ok(Err(Stop::Declined(_))))),
+        "{answer:?}"
+    );
+}
+
+/// Without an interface all of a module type is exported.
+#[test]
+fn a_unit_exports_its_module_types() {
+    let text = "module type S = {type t = A | B\nlet x: int\nmodule M: {let y: int}\nmodule type T = {type u}\nexception E}";
+    let (arena, structure) = parsed(text);
+    let warnings = WarningConfig::new();
+    let unit = Unit {
+        warnings: &warnings,
+        ..unit_of(&arena, &structure)
+    };
+    let mut side = Library::new(&[]).worker();
+    assert_eq!(reports_of(&mut side, &unit, text), Vec::<String>::new());
+}
+
+fn types_library() -> Library {
+    let mut library = Library::new(&[]);
+    library
+        .add_interface("Dep", TYPES, &old_options())
+        .expect("accepted");
+    library
+}
+
+/// Two module types are equal when each is included in the other, with their runtime items
+/// in one order (`check_modtype_equiv`, compiler/ml/includemod.ml:426).
+#[test]
+fn module_types_are_compared_both_ways() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "module type S = {type t\nlet x: t}",
+            "module type S = {type t\nlet x: t}",
+            Accepted,
+        ),
+        ("module type S = {}", "module type S = {}", Accepted),
+        (
+            "module type S = {let x: int\nlet y: int}",
+            "module type S = {let x: int}",
+            Refused,
+        ),
+        (
+            "module type S = {let x: int}",
+            "module type S = {let x: int\nlet y: int}",
+            Refused,
+        ),
+        (
+            "module type S = {let x: int\nlet y: int}",
+            "module type S = {let y: int\nlet x: int}",
+            Refused,
+        ),
+        (
+            "module type S = {type a\ntype b}",
+            "module type S = {type b\ntype a}",
+            Accepted,
+        ),
+        (
+            "module type S = {type a\nlet x: int}",
+            "module type S = {let x: int\ntype a}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t}",
+            "module type S = {type t = int}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = int}",
+            "module type S = {type t}",
+            Refused,
+        ),
+        (
+            "module type S = {let f: 'a => 'a}",
+            "module type S = {let f: 'b => 'b}",
+            Accepted,
+        ),
+        (
+            "module type S = {let f: int => int}",
+            "module type S = {let f: 'a => 'a}",
+            Refused,
+        ),
+        (
+            "module type S = {let f: 'a => 'a}",
+            "module type S = {let f: int => int}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = A | B}",
+            "module type S = {type t = A | B}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t = B | A}",
+            "module type S = {type t = A | B}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private int}",
+            "module type S = {type t = private int}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t = private int}",
+            "module type S = {type t = int}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = int}",
+            "module type S = {type t = private int}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private A}",
+            "module type S = {type t = A}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private [> #a]}",
+            "module type S = {type t = private [> #a]}",
+            Accepted,
+        ),
+        (
+            "module type S = {external f: int => int = \"f\"}",
+            "module type S = {external f: int => int = \"f\"}",
+            Accepted,
+        ),
+        (
+            "module type S = {let f: int => int}",
+            "module type S = {external f: int => int = \"f\"}",
+            Refused,
+        ),
+        (
+            "module type S = {external f: int => int = \"f\"}",
+            "module type S = {let f: int => int}",
+            Refused,
+        ),
+        (
+            "module type S = {external f: int => int = \"f\"\nlet x: int}",
+            "module type S = {let x: int\nexternal f: int => int = \"f\"}",
+            Accepted,
+        ),
+        (
+            "module type S = {exception E(int)}",
+            "module type S = {exception E(int)}",
+            Accepted,
+        ),
+        (
+            "module type S = {exception E(int)}",
+            "module type S = {exception E(string)}",
+            Refused,
+        ),
+        (
+            "module type S = {module M: {type t\nlet x: t}}",
+            "module type S = {module M: {type t\nlet x: t}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module M: {let x: int\nlet y: int}}",
+            "module type S = {module M: {let y: int\nlet x: int}}",
+            Refused,
+        ),
+        (
+            "module type S = {module type N = {let x: int}}",
+            "module type S = {module type N = {let x: int}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type N = {let x: int}}",
+            "module type S = {module type N = {let x: string}}",
+            Refused,
+        ),
+        (
+            "module type S = {type t<+'a>}",
+            "module type S = {type t<+'a>}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t<'a>}",
+            "module type S = {type t<+'a>}",
+            Refused,
+        ),
+        (
+            "module type S = {type t<+'a>}",
+            "module type S = {type t<'a>}",
+            Refused,
+        ),
+        (
+            "module type S = {let x: int\nlet x: string}",
+            "module type S = {let x: string}",
+            Accepted,
+        ),
+        (
+            "module type S = {let x: string}",
+            "module type S = {let x: int\nlet x: string}",
+            Accepted,
+        ),
+        (
+            "module type S = {let x: int\nlet x: string}",
+            "module type S = {let x: int\nlet x: string}",
+            Accepted,
+        ),
+        (
+            "module type S = {@immediate type t}",
+            "module type S = {@immediate type t}",
+            Accepted,
+        ),
+        (
+            "module type S = {@immediate type t}",
+            "module type S = {type t}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = int\ntype u = t}",
+            "module type S = {type t = int\ntype u = int}",
+            Accepted,
+        ),
+        (
+            "type t = A\nmodule type S = {let x: t}",
+            "type t = A\nmodule type S = {let x: t}",
+            Accepted,
+        ),
+        (
+            "type t\nmodule type S = {let x: t}",
+            "type t = A\nmodule type S = {let x: t}",
+            Accepted,
+        ),
+        (
+            "type t = int\nmodule type S = {let x: int}",
+            "type t = int\nmodule type S = {let x: t}",
+            Accepted,
+        ),
+        (
+            "type t\nmodule type S = {let x: int}",
+            "type t = int\nmodule type S = {let x: t}",
+            Accepted,
+        ),
+        ("module type S", "module type S = {let x: int}", Accepted),
+        ("module type S = {}", "let x = 1", Refused),
+        (
+            "module type S = {let x: int}\nmodule type T = S",
+            "module type S = {let x: int}\nmodule type T = S",
+            Accepted,
+        ),
+        (
+            "module type S = {let x: int}\nmodule type T = {let x: int}",
+            "module type S = {let x: int}\nmodule type T = S",
+            Accepted,
+        ),
+        (
+            "module type S = {let x: int}\nmodule type T = S",
+            "module type S = {let x: int}\nmodule type T = {let x: int}",
+            Accepted,
+        ),
+        (
+            "module type S\nmodule type T = S",
+            "module type S = {}\nmodule type T = S",
+            Accepted,
+        ),
+        (
+            "module type S\nmodule type T = S",
+            "module type S = {}\nmodule type T = {}",
+            Accepted,
+        ),
+        (
+            "module type S = {let x: int}\nmodule type T = S",
+            "module type S = {let x: int}\nmodule type T = {}",
+            Refused,
+        ),
+        (
+            "module type S = {let x: int}\nmodule type T = S\nmodule type U = T",
+            "module type U = {let x: int}\nmodule type T = U\nmodule type S = T",
+            Accepted,
+        ),
+        ("module type T = S", "let x = 1", NoInterface),
+        ("let x: int", "module type T = S\nlet x = 1", Refused),
+        ("module type T = Dep.S", "module type T = Dep.S", Accepted),
+        (
+            "module type T = {type t\nlet x: t}",
+            "open Dep\nmodule type T = S",
+            Accepted,
+        ),
+        (
+            "module type T = {type t\nlet x: int}",
+            "open Dep\nmodule type T = S",
+            Refused,
+        ),
+        ("module type T = Dep.R", "module type T = Dep.S", Refused),
+        (
+            "module type T = Dep.Abs",
+            "module type T = Dep.Abs",
+            Accepted,
+        ),
+        ("module type T = Dep.Abs", "module type T = {}", Refused),
+        (
+            "module type T = Dep.Abs",
+            "module type T = Dep.Abs2",
+            Refused,
+        ),
+        (
+            "module type T = Dep.S",
+            "module D = Dep\nmodule type T = D.S",
+            Accepted,
+        ),
+        (
+            "module type T = Dep.Abs",
+            "module D = Dep\nmodule type T = D.Abs",
+            Accepted,
+        ),
+        (
+            "module type T = Dep.M.N",
+            "module type T = {let y: int}",
+            Accepted,
+        ),
+        (
+            "module M: {module type S = {let x: int}}",
+            "module M = {module type S = {let x: int}}",
+            Accepted,
+        ),
+        (
+            "module M: {module type S = {let x: int}}",
+            "module M = {module type S = {}}",
+            Refused,
+        ),
+        (
+            "module M: {type t\nmodule type S = {let x: t}}",
+            "module M = {type t = int\nmodule type S = {let x: int}}",
+            Accepted,
+        ),
+        (
+            "module N: {module type S = {let x: int}}",
+            "module M = {module type S = {let x: int}}\nmodule N = M",
+            Accepted,
+        ),
+        (
+            "module N: {module type S = {type t\nlet x: t}}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {module type S = {type t\nlet x: int}}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {module type S = Dep.S}",
+            "module N = Dep",
+            Accepted,
+        ),
+        ("module N: {module type Abs}", "module N = Dep", Accepted),
+        (
+            "module N: {module type Abs = Dep.Abs}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module M: {module type S = {let x: int}\nmodule type T = S}",
+            "module M = {module type S = {let x: int}\nmodule type T = S}",
+            Accepted,
+        ),
+        (
+            "module type S = {type c<'a> = {mutable v: 'a}\nlet r: c<int>}\ntype c<'a> = {mutable v: 'a}\nlet r: c<option<int>>",
+            "module type S = {type c<'a> = {mutable v: 'a}\nlet r: c<int>}\ntype c<'a> = {mutable v: 'a}\nlet r = {v: None}",
+            Accepted,
+        ),
+        (
+            "module type S = {}",
+            "module type S = {}\nmodule type S = {}",
+            Refused,
+        ),
+        (
+            "type t",
+            "module type S = {type t = int}\ntype t = int",
+            Accepted,
+        ),
+        (
+            "module type S = {module A = Dep}",
+            "module type S = {module A = Dep}",
+            Accepted,
+        ),
+        (
+            "module type S = {module A: {let x: int}}",
+            "module type S = {module A = Dep.M}",
+            Refused,
+        ),
+        (
+            "type rec t = A(array<t>)\nmodule type S = {type rec u = B(array<u>)}",
+            "type rec t = A(array<t>)\nmodule type S = {type rec u = B(array<u>)}",
+            Accepted,
+        ),
+        (
+            "module type S = {open Dep.M\nlet z: u}",
+            "module type S = {let z: Dep.M.u}",
+            Accepted,
+        ),
+        (
+            "module type S = {let x: t\ntype t}",
+            "let x = 1",
+            NoInterface,
+        ),
+        ("module type S = {type t\ntype t}", "let x = 1", NoInterface),
+    ] {
+        // The wanted one is another signature, and the interface does not write it out.
+        let declines = [
+            ("module type T = S", "module type T = {"),
+            ("module type T = Dep.R", "module type T = Dep.S"),
+            ("module type T = Dep.M.N", "{let y: int}"),
+        ];
+        let declines = declines
+            .iter()
+            .any(|(want, have)| interface.contains(want) && implementation.contains(have));
+        let answer = match expected {
+            _ if declines => Err(Stop::Declined(Declined::ModuleType)),
+            Accepted => Ok(()),
+            Refused | NoInterface => Err(Stop::Error),
+        };
+        let found = verdict_in(types_library(), interface, implementation);
+        if found != (expected, Some(Ok(answer))) {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {found:?}, not {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A name for a module type of another unit is published as it is written, through an alias
+/// or an open.
+#[test]
+fn names_of_module_types_are_published() {
+    for text in [
+        "module type T = Dep.S",
+        "module type T = Dep.M.N\nmodule type U = Dep.Abs",
+        "module D = Dep\nmodule type T = D.S\nmodule type U = D.M.N",
+        "open Dep\nmodule type T = S\nmodule type U = M.N",
+        "module D = Dep\nopen D\nmodule type T = S\nmodule E = D.M\nmodule type U = E.N",
+        "module D = Dep\nopen D.M\nmodule type T = N",
+        "module K = {module D = Dep}\nmodule type T = K.D.M.N\nmodule type W = {module A = K.D\nlet x: A.M.u}",
+    ] {
+        let library = types_library();
+        let registry = &library.registry;
+        let _ = last();
+        let compiled =
+            compile_source_in_process(text, "Case.res", "Case", &both(), registry, false, None);
+        assert!(compiled.is_ok(), "{text}: {}", compiled.err().expect("no"));
+        assert_eq!(last(), Some(Ok(Ok(()))), "{text}");
+    }
+}
+
 /// Of two values of one name in the interface of another unit, a module of it has the later.
 #[test]
 fn the_later_of_two_values_of_another_unit_is_included() {
@@ -1192,11 +1879,10 @@ fn a_module_of_an_interface_that_changes_warnings_declines() {
     }
 }
 
-/// What an interface does not show of a module is unused, and what it shows without its
-/// `@deprecated` is told, at the file.
-#[test]
-fn an_inclusion_warns_of_the_items_of_modules() {
-    let list = "-a+3+32+34+37+38+60";
+/// The warnings of each implementation against its interface, in order: the first line of
+/// each, or only the names for those of an inclusion. All but those are compared with
+/// today's too.
+fn check_warnings(list: &str, library: fn() -> Library, cases: &[(&str, &str, &[&str])]) {
     let mut warnings = WarningConfig::new();
     warnings.parse(list).expect("a list");
     warnings.parse_as_error("-a").expect("a list");
@@ -1205,189 +1891,8 @@ fn an_inclusion_warns_of_the_items_of_modules() {
         warning_error_specs: vec!["-a".to_string()],
         ..old_options()
     };
-    for (interface, implementation, expected) in [
-        (
-            "module M: {let x: int}",
-            "module M = {let y = 2\nlet x = 1}",
-            &["1:17 unused value y."],
-        ),
-        (
-            "module M: {let x: int}",
-            "module M = {type t = A | B\nlet x = 1}",
-            &[
-                "1:13-26 unused type t.",
-                "1:13-26 unused constructor A.",
-                "1:13-26 unused constructor B.",
-            ],
-        ),
-        (
-            "module M: {type t}",
-            "module M = {type t = A | B}",
-            &[
-                "1:13-26 unused constructor A.",
-                "1:13-26 unused constructor B.",
-            ],
-        ),
-        (
-            "module M: {let x: int}",
-            "module M = {module N = {let z = 1}\nlet x = 1}",
-            &["1:29 unused value z.", "1:20-34 unused module N."],
-        ),
-        (
-            "module M: {}",
-            "module M = {let x = 1}",
-            &["1:17 unused value x."],
-        ),
-        (
-            "module M: {type t = A | B}",
-            "module M = {type t = A | B}",
-            &[],
-        ),
-        (
-            "module M: {type t = private A | B}",
-            "module M = {type t = A | B}",
-            &[
-                "1:13-26 constructor A is never used to build values.",
-                "1:13-26 constructor B is never used to build values.",
-            ],
-        ),
-        (
-            "module M: {let x: int}",
-            "module M = {@deprecated(\"old\") let x = 1}",
-            &[" deprecated: x"],
-        ),
-        (
-            "module M: {@deprecated(\"old\") let x: int}",
-            "module M = {@deprecated(\"old\") let x = 1}",
-            &[],
-        ),
-        (
-            "module M: {type t}",
-            "module M = {@deprecated(\"old\") type t = int}",
-            &[" deprecated: t"],
-        ),
-        (
-            "module M: {let x: int}",
-            "@deprecated(\"old\") module M = {let x = 1}",
-            &[" deprecated: M"],
-        ),
-        (
-            "@deprecated(\"old\") module M: {let x: int}",
-            "@deprecated(\"old\") module M = {let x = 1}",
-            &[],
-        ),
-        (
-            "module M: {module N: {let x: int}}",
-            "module M = {@deprecated(\"old\") module N = {@deprecated(\"old\") let x = 1}}",
-            &[" deprecated: N", " deprecated: x"],
-        ),
-        (
-            "module M: {let f: int => int}",
-            "module M = {@deprecated(\"old\") external f: int => int = \"f\"}",
-            &[" deprecated: f"],
-        ),
-        (
-            "module M: {let x: int}\nlet y: int",
-            "@deprecated(\"old\") let y = 1\n@deprecated(\"old\") module M = {@deprecated(\"old\") let x = 1}",
-            &[" deprecated: M", " deprecated: x", " deprecated: y"],
-        ),
-        // Below an alias.
-        (
-            "module N: {let x: int}",
-            "module M = {let y = 2\nlet x = 1}\nmodule N = M",
-            &["1:17 unused value y."],
-        ),
-        (
-            "module N: {type t}",
-            "module M = {type t = A | B\ntype u = int}\nmodule N = M",
-            &[
-                "1:13-26 unused constructor A.",
-                "1:13-26 unused constructor B.",
-                "2:1-12 unused type u.",
-            ],
-        ),
-        (
-            "module N: {type t = A | B}",
-            "module M = {type t = A | B\ntype u = int}\nmodule N = M",
-            &["2:1-12 unused type u."],
-        ),
-        (
-            "module N: {}",
-            "module M = {module I = {let z = 1}}\nmodule N = M",
-            &["1:29 unused value z.", "1:20-34 unused module I."],
-        ),
-        (
-            "module N: {module I: {}}",
-            "module M = {module I = {let z = 1}}\nmodule N = M",
-            &["1:29 unused value z."],
-        ),
-        (
-            "let x: int",
-            "module M = {let x = 1}\nmodule N = M\nlet x = 1",
-            &["1:17 unused value x.", "2:8-12 unused module N."],
-        ),
-        (
-            "module N: {let x: int}",
-            "module M = {let x = 1}\n@deprecated(\"old\") module N = M",
-            &[" deprecated: N"],
-        ),
-        (
-            "module M: {}\nmodule N = M",
-            "module M = {}\n@deprecated(\"old\") module N = M",
-            &[" deprecated: N"],
-        ),
-        (
-            "module N: {let x: int}",
-            "@deprecated(\"old\") module M = {let x = 1}\nmodule N = M",
-            &["2:12 deprecated: module M"],
-        ),
-        (
-            "module N: {let x: int}",
-            "module M = {@deprecated(\"old\") let x = 1}\nmodule N = M",
-            &[" deprecated: x"],
-        ),
-        (
-            "module M: {let x: int}\nmodule N = M",
-            "module M = {let x = 1\nlet h = 2}\nmodule N = M",
-            &["2:5 unused value h."],
-        ),
-        (
-            "module M: {type t}\nmodule N = M",
-            "module M = {type t = A}\nmodule N = M",
-            &["1:13-22 unused constructor A."],
-        ),
-        // Of another unit, whose constructors are not told as unused.
-        (
-            "module N: {type t\nmodule M: {}\nlet old: int}",
-            "module N = Dep",
-            &[" deprecated: t", " deprecated: M", " deprecated: old"],
-        ),
-        (
-            "module N: {type dc = DA | DB}",
-            "module N = Dep",
-            &[" deprecated: DA", " deprecated: DB"],
-        ),
-        ("module N: {type dc}", "module N = Dep", &[]),
-        (
-            "module N: {external e: int => int = \"e\"}",
-            "module N = Dep",
-            &[" deprecated: e"],
-        ),
-        ("module N: {exception X}", "module N = Dep", &[]),
-        (
-            "module N: {@deprecated let old: int\n@deprecated type t}",
-            "module N = Dep",
-            &[],
-        ),
-    ] as [(&str, &str, &[&str]); 33]
-    {
-        const DEP: &str = r#"@deprecated("old") let old = 1
-@deprecated type t = int
-@deprecated("m") module M = {}
-type dc = @deprecated("no") DA | @deprecated DB
-@deprecated external e: int => int = "e"
-@deprecated("x") exception X"#;
-        let mut library = Library::new(&[("Dep", DEP)]);
+    for &(interface, implementation, expected) in cases {
+        let mut library = library();
         library
             .add_interface("Case", interface, &old_options())
             .expect(interface);
@@ -1437,12 +1942,361 @@ type dc = @deprecated("no") DA | @deprecated DB
         let today = todays_reports_of(&library, &options, implementation, true);
         let lines = new.iter().map(|report| report.lines().next().unwrap_or(""));
         assert_eq!(lines.collect::<Vec<_>>(), expected, "{implementation}");
-        assert_eq!(new, today, "{implementation}");
+        // Today's says nothing of the use of a deprecated module type
+        // (compiler/ml/typetexp.ml:144).
+        let missed = "2:17 deprecated: S";
+        if expected != [missed] {
+            assert_eq!(new, today, "{implementation}");
+        }
     }
 }
 
-/// Twice as much is twice the steps: modules side by side, one in another, and the items of
-/// one in reverse. Binary searches and sorts are the rest.
+/// What an interface does not show of a module is unused, and what it shows without its
+/// `@deprecated` is told, at the file.
+#[test]
+fn an_inclusion_warns_of_the_items_of_modules() {
+    const DEP: &str = r#"@deprecated("old") let old = 1
+@deprecated type t = int
+@deprecated("m") module M = {}
+type dc = @deprecated("no") DA | @deprecated DB
+@deprecated external e: int => int = "e"
+@deprecated("x") exception X"#;
+    check_warnings(
+        "-a+3+32+34+37+38+60",
+        || Library::new(&[("Dep", DEP)]),
+        &[
+            (
+                "module M: {let x: int}",
+                "module M = {let y = 2\nlet x = 1}",
+                &["1:17 unused value y."],
+            ),
+            (
+                "module M: {let x: int}",
+                "module M = {type t = A | B\nlet x = 1}",
+                &[
+                    "1:13-26 unused type t.",
+                    "1:13-26 unused constructor A.",
+                    "1:13-26 unused constructor B.",
+                ],
+            ),
+            (
+                "module M: {type t}",
+                "module M = {type t = A | B}",
+                &[
+                    "1:13-26 unused constructor A.",
+                    "1:13-26 unused constructor B.",
+                ],
+            ),
+            (
+                "module M: {let x: int}",
+                "module M = {module N = {let z = 1}\nlet x = 1}",
+                &["1:29 unused value z.", "1:20-34 unused module N."],
+            ),
+            (
+                "module M: {}",
+                "module M = {let x = 1}",
+                &["1:17 unused value x."],
+            ),
+            (
+                "module M: {type t = A | B}",
+                "module M = {type t = A | B}",
+                &[],
+            ),
+            (
+                "module M: {type t = private A | B}",
+                "module M = {type t = A | B}",
+                &[
+                    "1:13-26 constructor A is never used to build values.",
+                    "1:13-26 constructor B is never used to build values.",
+                ],
+            ),
+            (
+                "module M: {let x: int}",
+                "module M = {@deprecated(\"old\") let x = 1}",
+                &[" deprecated: x"],
+            ),
+            (
+                "module M: {@deprecated(\"old\") let x: int}",
+                "module M = {@deprecated(\"old\") let x = 1}",
+                &[],
+            ),
+            (
+                "module M: {type t}",
+                "module M = {@deprecated(\"old\") type t = int}",
+                &[" deprecated: t"],
+            ),
+            (
+                "module M: {let x: int}",
+                "@deprecated(\"old\") module M = {let x = 1}",
+                &[" deprecated: M"],
+            ),
+            (
+                "@deprecated(\"old\") module M: {let x: int}",
+                "@deprecated(\"old\") module M = {let x = 1}",
+                &[],
+            ),
+            (
+                "module M: {module N: {let x: int}}",
+                "module M = {@deprecated(\"old\") module N = {@deprecated(\"old\") let x = 1}}",
+                &[" deprecated: N", " deprecated: x"],
+            ),
+            (
+                "module M: {let f: int => int}",
+                "module M = {@deprecated(\"old\") external f: int => int = \"f\"}",
+                &[" deprecated: f"],
+            ),
+            (
+                "module M: {let x: int}\nlet y: int",
+                "@deprecated(\"old\") let y = 1\n@deprecated(\"old\") module M = {@deprecated(\"old\") let x = 1}",
+                &[" deprecated: M", " deprecated: x", " deprecated: y"],
+            ),
+            // Below an alias.
+            (
+                "module N: {let x: int}",
+                "module M = {let y = 2\nlet x = 1}\nmodule N = M",
+                &["1:17 unused value y."],
+            ),
+            (
+                "module N: {type t}",
+                "module M = {type t = A | B\ntype u = int}\nmodule N = M",
+                &[
+                    "1:13-26 unused constructor A.",
+                    "1:13-26 unused constructor B.",
+                    "2:1-12 unused type u.",
+                ],
+            ),
+            (
+                "module N: {type t = A | B}",
+                "module M = {type t = A | B\ntype u = int}\nmodule N = M",
+                &["2:1-12 unused type u."],
+            ),
+            (
+                "module N: {}",
+                "module M = {module I = {let z = 1}}\nmodule N = M",
+                &["1:29 unused value z.", "1:20-34 unused module I."],
+            ),
+            (
+                "module N: {module I: {}}",
+                "module M = {module I = {let z = 1}}\nmodule N = M",
+                &["1:29 unused value z."],
+            ),
+            (
+                "let x: int",
+                "module M = {let x = 1}\nmodule N = M\nlet x = 1",
+                &["1:17 unused value x.", "2:8-12 unused module N."],
+            ),
+            (
+                "module N: {let x: int}",
+                "module M = {let x = 1}\n@deprecated(\"old\") module N = M",
+                &[" deprecated: N"],
+            ),
+            (
+                "module M: {}\nmodule N = M",
+                "module M = {}\n@deprecated(\"old\") module N = M",
+                &[" deprecated: N"],
+            ),
+            (
+                "module N: {let x: int}",
+                "@deprecated(\"old\") module M = {let x = 1}\nmodule N = M",
+                &["2:12 deprecated: module M"],
+            ),
+            (
+                "module N: {let x: int}",
+                "module M = {@deprecated(\"old\") let x = 1}\nmodule N = M",
+                &[" deprecated: x"],
+            ),
+            (
+                "module M: {let x: int}\nmodule N = M",
+                "module M = {let x = 1\nlet h = 2}\nmodule N = M",
+                &["2:5 unused value h."],
+            ),
+            (
+                "module M: {type t}\nmodule N = M",
+                "module M = {type t = A}\nmodule N = M",
+                &["1:13-22 unused constructor A."],
+            ),
+            // Of another unit, whose constructors are not told as unused.
+            (
+                "module N: {type t\nmodule M: {}\nlet old: int}",
+                "module N = Dep",
+                &[" deprecated: t", " deprecated: M", " deprecated: old"],
+            ),
+            (
+                "module N: {type dc = DA | DB}",
+                "module N = Dep",
+                &[" deprecated: DA", " deprecated: DB"],
+            ),
+            ("module N: {type dc}", "module N = Dep", &[]),
+            (
+                "module N: {external e: int => int = \"e\"}",
+                "module N = Dep",
+                &[" deprecated: e"],
+            ),
+            ("module N: {exception X}", "module N = Dep", &[]),
+            (
+                "module N: {@deprecated let old: int\n@deprecated type t}",
+                "module N = Dep",
+                &[],
+            ),
+        ],
+    );
+}
+
+/// What is in a module type is unused like what is in a module, but its constructors and
+/// exceptions are not told. An item is told as deprecated whichever side says so, and once
+/// for each time OCaml compares the two.
+#[test]
+fn module_types_warn_as_ocaml_does() {
+    check_warnings(
+        "-a+3+32+33+34+37+38+44+60",
+        types_library,
+        &[
+            (
+                "let x: int",
+                "module type S = {type t = A | B\nlet x: int\nmodule M: {type u}\nexception E}\nlet x = 1",
+                &[
+                    "1:18-31 unused type t.",
+                    "2:1-10 unused value x.",
+                    "3:12-17 unused type u.",
+                    "3:8-18 unused module M.",
+                ],
+            ),
+            (
+                "module type S = {type t = A | B\nlet x: int\nmodule M: {type u}}",
+                "module type S = {type t = A | B\nlet x: int\nmodule M: {type u}}",
+                &[],
+            ),
+            (
+                "module type S",
+                "module type S = {type t = A | B\nlet x: int\nmodule M: {type u}}",
+                &[
+                    "1:18-31 unused type t.",
+                    "2:1-10 unused value x.",
+                    "3:12-17 unused type u.",
+                    "3:8-18 unused module M.",
+                ],
+            ),
+            (
+                "module type S = {type t = private A}",
+                "module type S = {type t = private A}",
+                &[],
+            ),
+            (
+                "let x: int",
+                "module M = {type t = int}\nmodule type S = {let x: M.t}\nlet x = 1",
+                &["2:18-27 unused value x."],
+            ),
+            (
+                "let x: int",
+                "module type S = {open Dep\nlet x: int}\nlet x = 1",
+                &["1:18-25 unused open Dep.", "2:1-10 unused value x."],
+            ),
+            (
+                "let x: int",
+                "module type S = {open Dep.M\nlet x: u}\nlet x = 1",
+                &["2:1-8 unused value x."],
+            ),
+            ("let x: int", "open Dep\nmodule type T = S\nlet x = 1", &[]),
+            (
+                "let x: int",
+                "module type S = {}\nopen Dep\nmodule type T = S\nlet x = 1",
+                &[
+                    "2:1-8 this open statement shadows the module type identifier S (which is later used)",
+                ],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") module type S = {}\nmodule type T = S\nlet x = 1",
+                &["2:17 deprecated: S"],
+            ),
+            (
+                "let x: int",
+                "@deprecated module type S = {}\nmodule type T = S\nlet x = 1",
+                &["2:17 deprecated: S"],
+            ),
+            (
+                "module type S = {}",
+                "@deprecated(\"d\") module type S = {}",
+                &[" deprecated: S"],
+            ),
+            (
+                "@deprecated(\"d\") module type S = {}",
+                "@deprecated(\"d\") module type S = {}",
+                &[],
+            ),
+            (
+                "module type S = {let x: int\ntype t}",
+                "module type S = {@deprecated(\"d\") let x: int\n@deprecated(\"e\") type t}",
+                &[" deprecated: x", " deprecated: t"],
+            ),
+            (
+                "module type S = {@deprecated(\"d\") let x: int\n@deprecated(\"e\") type t}",
+                "module type S = {let x: int\ntype t}",
+                &[" deprecated: x", " deprecated: t"],
+            ),
+            (
+                "module type S = {type t = A}",
+                "module type S = {type t = @deprecated(\"d\") A}",
+                &[" deprecated: A"],
+            ),
+            (
+                "module type S = {type t = @deprecated(\"d\") A}",
+                "module type S = {type t = A}",
+                &[" deprecated: A"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"m\") module M = {module type S = {}}\nmodule type T = M.S\nlet x = 1",
+                &["2:17-19 deprecated: module M"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"m\") type t = int\nmodule type S = {let y: t}\nlet x = 1",
+                &["2:25 deprecated: t", "2:18-25 unused value y."],
+            ),
+            (
+                "let x: int",
+                "module M = {module type S = {}}\nlet x = 1",
+                &["1:8-31 unused module M."],
+            ),
+            (
+                "module type T = {}",
+                "module M = {module type S = {}}\nmodule type T = M.S",
+                &[],
+            ),
+            (
+                "module M: {module type S = {}}",
+                "module M = {module type S = {}\nlet y = 1}",
+                &["2:5 unused value y."],
+            ),
+            (
+                "module type S = {module type N = {let x: int}}",
+                "module type S = {module type N = {@deprecated(\"d\") let x: int}}",
+                &[" deprecated: x", " deprecated: x"],
+            ),
+            (
+                "module type S = {module type N = {module type O = {@deprecated(\"e\") let y: int}\nlet x: int}}",
+                "module type S = {module type N = {module type O = {let y: int}\n@deprecated(\"d\") let x: int}}",
+                &[
+                    " deprecated: y",
+                    " deprecated: x",
+                    " deprecated: y",
+                    " deprecated: y",
+                    " deprecated: y",
+                    " deprecated: x",
+                ],
+            ),
+            (
+                "module type S = {module M: {let x: int}}",
+                "module type S = {@deprecated(\"m\") module M: {@deprecated(\"d\") let x: int}}",
+                &[" deprecated: M", " deprecated: x"],
+            ),
+        ],
+    );
+}
+
+/// Twice as much is twice the steps: modules and module types side by side, one in another,
+/// and the items of a module in reverse. Binary searches and sorts are the rest.
 #[test]
 fn an_inclusion_of_modules_is_linear() {
     // The parser and today's checker call themselves for a module in another.
@@ -1488,8 +2342,14 @@ fn compare_steps() {
         format!("module M{open} {{{lines}}}")
     };
     let (of, is) = ((":", ": int"), (" =", " = 1"));
+    // Each is compared both ways, and once.
+    let types = |text: String| {
+        let text = text.replace("module M", "module type M");
+        steps_of(&text, &text)
+    };
     let sizes = |n: u32| {
         [
+            types(beside(n, " =", ": int")),
             steps_of(&beside(n, of.0, of.1), &beside(n, is.0, is.1)),
             steps_of(&nested(n / 10, of.0, of.1), &nested(n / 10, is.0, is.1)),
             steps_of(
@@ -1502,4 +2362,7 @@ fn compare_steps() {
         // The searches have at most 4 steps more a look-up.
         assert!(large <= 14 * small, "{small} {large}");
     }
+    // Today's checker, which reads the interface, takes twice as long a level.
+    let [small, large] = [5, 10].map(|n| types(nested(n, " =", ": int")));
+    assert!(large <= 3 * small, "{small} {large}");
 }
