@@ -1176,7 +1176,7 @@ fn validate_name(text: &str, name: Name) -> u32 {
 /// grouped (one read of the arena's table of grouped arrows,
 /// `ParseArena::nary_arrow_args_slice`), or the one parameter. O(1)
 /// plus that read; no step.
-pub(super) fn arrow_params<'p>(arena: &'p ParseArena, first: &'p TypeArg) -> &'p [TypeArg] {
+pub(in crate::tc) fn arrow_params<'p>(arena: &'p ParseArena, first: &'p TypeArg) -> &'p [TypeArg] {
     arena
         .nary_arrow_args_slice(first)
         .unwrap_or(std::slice::from_ref(first))
