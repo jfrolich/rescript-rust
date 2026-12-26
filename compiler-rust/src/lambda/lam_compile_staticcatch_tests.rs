@@ -933,7 +933,7 @@ fn js_pipeline_keeps_single_case_staticcatch_unit_handler_as_fallthrough_guard()
         ),
     );
 
-    let deps = compiler.compile_deps_program(&lam);
+    let deps = compiler.compile_simplified_lam(&lam);
     let rendered = print_deps_program(&deps, None);
     assert!(
         rendered.contains("if (action === \"One\") {"),

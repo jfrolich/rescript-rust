@@ -2317,7 +2317,7 @@ fn unit_return_function_flips_effect_guard_into_early_return() {
         ),
     );
 
-    let deps = compiler.compile_deps_program(&lam);
+    let deps = compiler.compile_simplified_lam(&lam);
     let rendered = print_deps_program(&deps, None);
     // OCaml compiles the assignment as a statement whatever the
     // continuation (`compile_assign`), so the tail `else` is
@@ -2366,7 +2366,7 @@ fn unit_return_function_with_for_loop_tail_keeps_negative_guard() {
         ),
     );
 
-    let deps = compiler.compile_deps_program(&lam);
+    let deps = compiler.compile_simplified_lam(&lam);
     let rendered = print_deps_program(&deps, None);
     assert!(
         rendered.contains("if (!cond) {"),
@@ -2415,7 +2415,7 @@ fn unit_return_function_with_else_for_loop_tail_keeps_negative_guard() {
         ),
     );
 
-    let deps = compiler.compile_deps_program(&lam);
+    let deps = compiler.compile_simplified_lam(&lam);
     let rendered = print_deps_program(&deps, None);
     assert!(
         rendered.contains("if (cond) {"),
@@ -2428,6 +2428,10 @@ fn unit_return_function_with_else_for_loop_tail_keeps_negative_guard() {
     assert!(
         !rendered.contains("if (!cond) {"),
         "unexpected inverted positive guard for else-loop unit tail:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("} else {"),
+        "expected the loop after the early return, not in an else:\n{rendered}"
     );
 }
 
@@ -2471,7 +2475,7 @@ fn unit_return_function_with_local_while_tail_keeps_negative_guard() {
         ),
     );
 
-    let deps = compiler.compile_deps_program(&lam);
+    let deps = compiler.compile_simplified_lam(&lam);
     let rendered = print_deps_program(&deps, None);
     assert!(
         rendered.contains("if (!cond) {"),
