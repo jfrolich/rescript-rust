@@ -25,7 +25,9 @@ use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, RowFi
 use super::unit::{Checked, Items, Opens, Unit, Worker};
 use super::walk::typetexp::Annot;
 use super::{Declined, Stop};
-use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
+use crate::cmi::persistent_env::{
+    CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
+};
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
@@ -2248,6 +2250,22 @@ pub(crate) struct Library {
     pub segments: Vec<(String, Arc<Segment>)>,
 }
 
+/// A unit of a package with JavaScript, which a unit of another package can import: one of
+/// no package has to be a file, and the compile of a unit that uses it ends without
+/// JavaScript.
+fn in_package(info: InMemoryModuleInfo) -> InMemoryModuleInfo {
+    let output = |module_system| CmjPackageInfo {
+        module_system,
+        path: ".".into(),
+        suffix: ".js".into(),
+    };
+    info.with_package("library".into(), "library".into(), Some(".js".into()))
+        .with_package_outputs(vec![
+            output(CmjPackageModuleSystem::EsModule),
+            output(CmjPackageModuleSystem::CommonJs),
+        ])
+}
+
 impl Library {
     /// Compile `units`, name and source, in order: each can name those
     /// before it.
@@ -2273,7 +2291,7 @@ impl Library {
             library.registry.register_module_arc(
                 name,
                 unit,
-                InMemoryModuleInfo::new(file.into(), true, Default::default(), false),
+                in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
             );
         }
         library
