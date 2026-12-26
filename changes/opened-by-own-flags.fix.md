@@ -1,0 +1,1 @@
+- Fix a build that could stop with "The module or file X can't be found", or leave a file unchecked after a change of `X`, when the file names `X` only in the `-open` of its own `@@config`.
