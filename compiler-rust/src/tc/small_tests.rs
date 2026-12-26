@@ -541,6 +541,36 @@ fn the_errors_of_exceptions_have_ocamls_place() {
             "E",
         ),
         ("exception F = Some", RebindWrongType, "Some"),
+        (
+            "exception X([> #a])",
+            UnboundVariableInExtension,
+            "exception X([> #a])",
+        ),
+        (
+            "exception X([> #a] as 'a)",
+            UnboundVariableInExtension,
+            "exception X([> #a] as 'a)",
+        ),
+        (
+            "exception X([< #a | #b])",
+            UnboundVariableInExtension,
+            "exception X([< #a | #b])",
+        ),
+        (
+            "exception X({..})",
+            UnboundVariableInExtension,
+            "exception X({..})",
+        ),
+        (
+            "exception X({..\"a\": int})",
+            UnboundVariableInExtension,
+            "exception X({..\"a\": int})",
+        ),
+        (
+            "exception X([#a | #b], array<[> #a]>)",
+            UnboundVariableInExtension,
+            "exception X([#a | #b], array<[> #a]>)",
+        ),
         ("exception F = Nope", UnboundConstructor, "Nope"),
         ("exception F = M.E", UnboundModule, "M.E"),
         (

@@ -440,6 +440,14 @@ fn exceptions_and_loops_around_structures() {
                 true,
             ),
             ("module M = {exception E = Nope}", false),
+            // A variable without a name.
+            ("module M = {exception E([> #a])}", false),
+            ("let f = () => {exception E([> #a])\n1}", false),
+            ("type t = [#a]\nexception E([> t])", false),
+            (
+                "exception E([#a], {\"a\": int}, int => int)\nexception F = E",
+                true,
+            ),
             // A loop goes on in a module in it, and ends at a function.
             (
                 "let f = () => while true {module M = {let x = {break}}\n()}",

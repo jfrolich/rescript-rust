@@ -1879,6 +1879,19 @@ impl Decls {
         Ok(())
     }
 
+    /// Whether the types from `first` on of `Decls::types`, the arguments of an
+    /// exception, have no variable (`closed_extension_constructor`,
+    /// compiler/ml/ctype.ml:479-489). [`Decls::visit`].
+    pub(super) fn no_variable(&mut self, c: &mut Checker, first: usize) -> Result<bool, Stop> {
+        let marks = self.marks(6);
+        self.checks.unbound = false;
+        for at in first..self.types.len() {
+            let ty = self.types[at];
+            self.visit(c, ty, marks, marks + 3, false)?;
+        }
+        Ok(!std::mem::take(&mut self.checks.unbound))
+    }
+
     /// The nodes below `root` that this walk has not met. A node met below
     /// itself is a cycle (`Recursive_abbrev`, `Cycle_in_def`: `check` of
     /// `check_well_founded`, compiler/ml/typedecl.ml:933-986). The argument

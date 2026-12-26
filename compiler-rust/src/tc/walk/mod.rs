@@ -372,6 +372,8 @@ pub enum ErrorKind {
     TaggedTemplateNonTag,
     /// `exception F = C` where `C` is no exception; at `C`.
     RebindWrongType,
+    /// `exception X([> #a])`; at the exception.
+    UnboundVariableInExtension,
     /// A second exception of one name among the items of a unit; `a`: the `Name`.
     RepeatedExtension,
     // Polymorphic variants and objects. (R6b)
