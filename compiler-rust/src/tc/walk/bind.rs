@@ -423,7 +423,8 @@ impl<'a> Walker<'a> {
             loc,
         });
         let ty = self.w.pats.rows[pat as usize].ty;
-        check_binding(self, ty, loc, first)
+        check_binding(self, ty, loc, first)?;
+        Ok(())
     }
 
     /// `type_let` after the bodies (compiler/ml/typecore.ml:5138-5145): the level
