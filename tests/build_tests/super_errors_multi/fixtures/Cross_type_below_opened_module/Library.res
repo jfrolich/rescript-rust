@@ -1,0 +1,3 @@
+module Copy = {
+  include Origin
+}

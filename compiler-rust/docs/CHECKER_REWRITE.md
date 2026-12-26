@@ -2050,6 +2050,34 @@ included) and slice R7 (24,000 with the bridge still there). R9 removes
 the bridge: about 3% of a build, 3,000 a line, which is why R7's gate is
 24,000 and R9's is 20,000.
 
+**Two measures that are not to be compared.** 10.22 and the gate of R5c both give today's checker against
+the new one, for different work:
+
+| | Work | Today, a line | New, a line | |
+|---|---|---:|---:|---:|
+| the check alone | the check of a unit, its end and its warnings, on a worker that has read the units it names. Today's builds the typed tree in it | 48,581 | 11,486 | 24% |
+| the whole road | that, publication, the bridge's reading of units, and the contexts and typed tree the bridge makes for the lowering | 24,933 | 22,762 | 91% |
+
+The first is over 985 units of the application, 25,981 lines, as the check stood with table 1 of 10.22. The second is over the
+38 units, 791 lines, that were compiled to JavaScript from the new checker on 26 December; with the bridge as it was
+first built it was 110%. The units differ too, so not even today's columns agree.
+
+The gate of R5c is on the whole road: at most 60% of today's. The *first use*, what the first check of a unit costs beyond
+a later one, has its own bound: not above today's. It is never added to the others, because on a real build it can
+only be bounded from above (10.22). Without the kernel's part, in user instructions under cachegrind, the new one is
+below today's for each of the 19 sources of `tc_units` (run 51869671779): by 1.2 to 2.2 million a unit, and by 14 to 16 million where
+the unit has 10,000 lines or reads a unit of 1,000 values that today's converts then. The making of the new
+worker, once a thread, is not in it. As figures of their own, first check less a later one, in millions a unit (three
+runs, 51889078451, 51889080970, 51889083681, which differ by up to 0.5):
+
+| Source | today | new |
+|---|---:|---:|
+| 1,000 lines, no other unit | 1.4 to 1.8 | 0.0 to 0.4 |
+| 1,000 values of another unit, each named once | 15.9 to 16.2 | 1.6 to 1.8 |
+| the same through an alias | 3.5 to 3.6 | 1.9 to 2.0 |
+
+The making of the worker is at most 0.3 million there, no more than two runs differ by.
+
 ### 7.2 What stands between the design and the budget
 
 Nothing in the contract. Three things in the engineering:
@@ -15093,9 +15121,19 @@ unit; *new* is check, end of the unit, and warnings.
 53,904 a line, new 20,920 (0.388): check 12,112, publication 1,559, first use 2,391, units read and
 environment 4,450, typed tree 409. The tree is made for 38 units of 791 lines only. Over those it costs
 13,447 a line, with the new check at 3,972 and today's at 19,684: there the new road is about as dear.
-Two corrections from a later build of the same commit. The check is 11,988: the other 124 were the counters
-for the next paragraph. *First use* is not a stable figure: it came out at 562 there, against 2,391. The total
-of the new checker is therefore between 18,512 and 20,920, 0.35 to 0.39 of today's.
+Two corrections. The check is 11,988: the other 124 were the counters for the next paragraph. And the *first use*
+of one run says nothing: the same binary gave 18 to 313 million instructions a build, on one thread and with the
+units in the same order. The counter includes what the kernel does to give the process memory. On this machine,
+which is short of it, that changes from run to run; a page fault alone is about 9,000 instructions. Keeping freed
+memory in the process did not steady it. It only adds, so the figure of a unit is its least over ten runs:
+
+| Instructions a line, commit 23aa8ad2e1 | today | new | new, with table 1 below |
+|---|---:|---:|---:|
+| check, end of the unit, warnings | 48,581 | 11,980 | 11,486 |
+| first use | 2,383 | 1,079 | 866 |
+
+The least still falls with more runs (new: 1,352 with five), so it is an upper limit. The check repeats within 0.1%. The two
+are stated apart.
 
 *What a derived unit costs.* 345 units, 468 plans, 1,242 fields, 264 constructors. A least squares fit of
 the check (R2 0.92, median residual 11%; weighted by 1/cost 0.89 and 7%) gives
@@ -15177,6 +15215,13 @@ and the notes of an open do not change. 5 changes how `use_open` learns that not
 The units a path reads are logged by its first walk in the unit, and a second log of them adds nothing. A key of 4
 includes the head binder because a new value gives no new environment. The payload of a recursive module's binder
 changes after its environment is made: the module slice has to give a new environment there, or 3 may not keep it.
+
+*Table 1 as measured* (`Scopes::segment_names`): the check goes from 11,980 to 11,486 a line, 494 less, 88% of the limit above
+less the 16% for the counters (560). By size: 6.3% in units of 1 to 9 lines, 4.2% to 49, 3.1% to 99, 1.6% to 299, 0.8% in longer ones. All 1,043 units keep
+their verdict and signature. It stays.
+On the CI meter (runs 51889078451 without, 51889080970 with): 1,089 of 10,410 a line less where each line names a value of
+another unit for the first time, 1,103 of 10,808 through an alias, and 25 to 125 less elsewhere, 66 in a unit of 10,000 lines. A
+string's index is compared with the number of its unit's strings in a release build too: over the 19 sources that is -2 a line, give or take 4.
 
 *Repeated obligations.* Of 17,141 value obligations 12,135 repeat a value (by its declaration) and a skeleton of their
 unit; by the written name it is 11,773. None is without a type variable on both sides: every skeleton has a variable of its
@@ -15292,7 +15337,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
 | an inline record that escapes | typecore.ml:2646 | R6e |
-| `{x, ...rest}` in a pattern | typecore.ml:1702-1771 | declines (`RecordRest`); no slice has it yet |
+| `{x, ...rest}` in a pattern | typecore.ml:1702-1771 | built, decisions 340-347; typed again in a counterexample: 345, not built |
 
 **What an undone attempt leaves.** `Checker::restore` puts back what was written to a
 node, and forgets the memorized expansions when something was. No pool is cut: a node
@@ -15843,6 +15888,7 @@ Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
 | `B((a, b))` is `B(a, b)` | 1318 | both, both ways | `B(_, _, _)` |
 | duplicate label after the types | 1201 | | `{a: 1, a: "", b: 1}` is a type clash |
 | R6c OWNS: the head of a GADT pattern first (`unify_head_only`) | 1285, 1565 | `(type a, x: g<a>) => switch x { \| I(_) => 1 .. }` | the same with `x: a`, or an abstract `M.t`. Today's checker never had it |
+| R6c OWNS: a rest under an equation (decision 346) | typecore_record_rest.ml:136 | `(type b, e: eq<b, string>, x: pair<int, b>) => switch e { \| Refl => {let {left: _, ...right<b> as r} = x; (r.right, r.right ++ "!")} }` | the rest returned from the case at the equation's type |
 
 **Errors and warnings.** Kind and place of every error above are compared with OCaml; the text of a clash is R8c's.
 Warnings 9, 23, 28, 41, 52, 111 here. 40 and 42 do not exist in this compiler (compiler/ext/warnings.ml).
@@ -15864,6 +15910,47 @@ and or-patterns, left and right, in both drivers; one use, and n uses, of a type
 this one, in scope and not; n types with one label, the label used n times with a known type, the one
 declared first as the one declared last: linear, where OCaml walks the candidates by age.
 The bytes of a type of thousands of constructors of which few are used are measured too.
+
+#### The rest of a record pattern as built: `{a, ...R.t<..> as rest}`
+
+`src/tc/rest.rs`, `rest_tests.rs`. Line numbers are compiler/ml/typecore_record_rest.ml's.
+
+340. **Place.** `Walker::next_field` calls `record_rest` once, after the last field: a label written twice,
+     then the record with the expected type (typecore.ml:1753), then the rest. With a rest there is no
+     warning 9 (1746). A record without one pays the test whether it has one.
+341. **Order of the errors, and their places** (L: the name of the type; P: the pattern; R: the whole rest). No
+     annotation, or none of the form `T<..>`: R. Then at L: the type, the number of its arguments, private, its
+     parameters with the arguments, private again behind an abbreviation, no record, unboxed, stored as an array. The source:
+     unboxed or mutable, P. A field both written and in the rest: R. A field in neither: R. Then a field of the
+     rest at a time, at L: not in the source, another runtime name, another type.
+342. **The type is a generic node** `T<args>` (`newgenty`, 136) and its arguments keep their level, so each use
+     copies the node and shares the arguments. `let {b: _, ...g as r} = {b: None, c: None}` gives an `r` for
+     `g<option<int>>` and for `g<option<string>>`; a parameter that no field uses is one weak variable. What
+     is unified with a field's record is a node of the current level over the same arguments.
+     The rest's type is not the type of a pattern (typecore.ml:5144), so a `let` does not generalize an argument
+     that no field uses, also when the right side is a value. At the end of an item such an argument goes to the
+     level of the unit, as `Ctype.init_def` between the items of a structure does (typemod.ml:1696): a later
+     `let` cannot generalize it. Inside a function it can. And of nested annotations in a pattern the outer one's
+     names are taken first (typecore.ml:1874), with or without a rest: this gives the place of a clash.
+     The names a `let` exports are in the order of `bound_idents` (typedtree.ml:494-513): the rest before the
+     names in the fields of its record, all others as they are typed. Its place is kept before the first field.
+343. **An unknown source** (`x => {let {...n as r} = x; ..}`) is unified with the rest's type, at L, and the rest's
+     declaration is the source. A source that is a variant stops OCaml with an assertion (87); here it is the error for an
+     annotation of another form, at P, as in today's checker.
+344. **Fields go by position in the source**, found by name through the index of 97: a binary search a field where
+     OCaml walks a list. Two spellings of a type have rows of their own, so rows are never compared. Two
+     polymorphic fields are unified as such, without an instance.
+345. **Typed again in a counterexample: designed, not built.** OCaml types the rest again against `T<_, ..>`
+     (parmatch.ml:1960), which can make a case impossible, and says warning 112 again, at the name. Until then the
+     binder is kept and nothing else is asked, and a unit with a warning 112 declines (`RestOverlap`).
+     `T` will be the type itself; OCaml looks its name up again.
+346. **GADT rows.** A GADT constructor in a pattern declines, so no rest is typed under an equation yet. Nothing here is
+     special to them. HANDED TO R6c: `record_rest_gadt_test.res` (accepted) and
+     `super_errors/record_rest_gadt_escape.res` (refused) must give OCaml's answer once the constructor is taken. Without 342
+     the first is refused at its second use of the rest.
+347. **What declines** does so for its own reason: inline records of this unit (R6e). `@as` on a field and `@unboxed` are
+     read here, of this unit and of another. Owed to R6e with inline records: the tag is one more of the labels
+     the rest leaves out (108-117), which `bridge/rows/patterns.rs` fills from the fields written.
 
 #### R5b-5 as designed: structures, aliases, opens, local modules, warnings, `@deprecated`
 
