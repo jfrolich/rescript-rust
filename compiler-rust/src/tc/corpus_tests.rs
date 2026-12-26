@@ -119,6 +119,17 @@ pub(crate) enum Passed {
     Hidden,
 }
 
+/// The unit compiled; why it was refused is in the output of a test that fails.
+fn compiled<E: std::fmt::Display>(
+    name: &str,
+    result: Result<Option<Arc<PortablePersStruct>>, E>,
+) -> Option<Arc<PortablePersStruct>> {
+    result.unwrap_or_else(|error| {
+        println!("{name} is refused: {error}");
+        None
+    })
+}
+
 /// What the groups of a corpus said.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Counts {
@@ -670,7 +681,7 @@ impl Corpus {
                     text,
                     false,
                     options,
-                    result.ok().and_then(|result| result.pers_struct),
+                    compiled(&name, result.map(|result| result.pers_struct)),
                 );
             }
             if let Some(text) = &unit.implementation {
@@ -690,7 +701,7 @@ impl Corpus {
                     text,
                     true,
                     options,
-                    result.ok().and_then(|result| result.pers_struct),
+                    compiled(&name, result.map(|result| result.pers_struct)),
                 );
                 if unit.interface.is_none() {
                     published = own;

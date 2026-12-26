@@ -17,7 +17,7 @@ pub(super) const RAISED: &str =
     "-a+3+8+9+11+12+20+21+23+26+27+28+30+32+33+34+35+37+38+39+43+44+45+52+56+57+60+111";
 
 /// `line:first-last` as both compilers print it; nothing for a place that is none.
-fn place(arena: &ParseArena, loc: u32) -> String {
+pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
     if loc == NONE {
         return String::new();
     }
@@ -35,7 +35,7 @@ fn place(arena: &ParseArena, loc: u32) -> String {
 
 /// The lines of a message that say something, without what is before and after
 /// them.
-fn said<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+pub(super) fn said<'a>(lines: impl Iterator<Item = &'a str>) -> String {
     let lines = lines.map(str::trim).filter(|line| !line.is_empty());
     lines.collect::<Vec<_>>().join("\n")
 }

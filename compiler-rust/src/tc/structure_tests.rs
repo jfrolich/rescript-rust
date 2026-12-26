@@ -601,19 +601,21 @@ fn the_row_of_a_fixed_type_in_modules() {
 fn what_is_published() {
     // Nothing with a module or an `open` has a typed tree, whatever is published.
     for (text, published) in [
-        ("open Dep\ntype a = int\nlet b = v\ntype c = int", true),
-        ("type a = int\nlet b = {open Dep\nv}\ntype c = int", true),
-        ("module M = {let x = 1}\nlet y = 1", false),
-        ("%%private(let x = 1)", false),
-        ("let f = () => {module N = Dep\n1}", false),
+        ("open Dep\ntype a = int\nlet b = v\ntype c = int", Some(3)),
+        ("type a = int\nlet b = {open Dep\nv}\ntype c = int", Some(3)),
+        ("module M = {let x = 1}\nlet y = 1", Some(3)),
+        ("module N = Dep\nlet y = N.v", Some(2)),
+        // A hidden module is no item, nor is what is in it.
+        ("%%private(let x = 1)", Some(0)),
+        ("let f = () => {module N = Dep\n1}", None),
         // The exception of a local module is no item of the unit.
         (
             "type a = int\nlet f = () => {module M = {exception E}\nM.E}\nexception E(int)",
-            true,
+            Some(3),
         ),
         (
             "type a = int\nlet f = () => {module M = {type t = A\nlet x = 1}\nM.x}\ntype b = string",
-            true,
+            Some(3),
         ),
     ] {
         let library = Library::new(&[("Dep", DEP)]);
@@ -627,12 +629,7 @@ fn what_is_published() {
             let items = &segment.signature.ordered_items;
             items.len()
         });
-        let expected = if published {
-            Ok(3)
-        } else {
-            Err(Declined::Module)
-        };
-        assert_eq!(segment, expected, "{text}");
+        assert_eq!(segment, published.ok_or(Declined::Module), "{text}");
     }
 }
 

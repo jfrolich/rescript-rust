@@ -445,6 +445,24 @@ impl ForeignTypes {
         }
     }
 
+    /// [`ForeignTypes::module_instance`] without the signature: no unit is read for it,
+    /// as for an alias (`Typetexp.lookup_module ~load:false`,
+    /// compiler/ml/typemod.ml:1264). A load a module, and [`Instances::enter`] from the
+    /// first alias on.
+    pub fn path_instance(&mut self, scopes: &Scopes, modules: &[Found], open: u32) -> u32 {
+        let layer = modules.first().map_or(open, |module| module.layer);
+        let mut instance = match layer {
+            NONE => NONE,
+            layer => scopes.opens[layer as usize].root,
+        };
+        for module in modules {
+            if let Some(step) = scopes.module_step(module.item) {
+                instance = self.instances.enter(instance, step);
+            }
+        }
+        instance
+    }
+
     /// The spelling of the last of `modules`, the modules of a path in order
     /// (`Scopes::type_path`), or `NONE` when none is an alias: what a type
     /// read from it is spelled with, and `scope::Open::root` of an open of
@@ -461,16 +479,7 @@ impl ForeignTypes {
         modules: &[Found],
         open: u32,
     ) -> u32 {
-        let layer = modules.first().map_or(open, |module| module.layer);
-        let mut instance = match layer {
-            NONE => NONE,
-            layer => scopes.opens[layer as usize].root,
-        };
-        for module in modules {
-            if let Some(step) = scopes.module_step(module.item) {
-                instance = self.instances.enter(instance, step);
-            }
-        }
+        let instance = self.path_instance(scopes, modules, open);
         if instance != NONE
             && self.instances.signature(instance) == NONE
             && let Some(module) = modules.last()

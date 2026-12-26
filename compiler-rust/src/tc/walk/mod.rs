@@ -412,6 +412,45 @@ pub struct Ignored {
     pub loc: u32,
 }
 
+/// The rows of the items of the modules that ended, for their publication: those of one
+/// module are together, in the order of its items. (R6d; CHECKER_REWRITE.md 10.28,
+/// decision 302)
+#[derive(Default)]
+pub struct Ended {
+    /// By the end of the module, so that `table` rises.
+    pub structures: Vec<EndedStructure>,
+    pub exports: Vec<Binder>,
+    pub item_ends: Vec<u32>,
+    pub extensions: Vec<Binder>,
+    pub modules: Vec<Binder>,
+    pub arities: Vec<u32>,
+    pub deprecated: Vec<DeprecatedLet>,
+}
+
+/// A module that ended.
+#[derive(Clone, Copy, Debug)]
+pub struct EndedStructure {
+    /// Its members.
+    pub table: TableId,
+    /// Its syntax (`Items::inside`).
+    pub node: u32,
+    /// The first binder made in it; that of the module comes after the last.
+    pub first_binder: u32,
+    /// Where its rows begin; they go up to those of the next one.
+    pub first: BoundLens,
+}
+
+/// A length of each pool of [`Ended`], or of the same pools of [`WalkState`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoundLens {
+    pub exports: u32,
+    pub item_ends: u32,
+    pub extensions: u32,
+    pub modules: u32,
+    pub arities: u32,
+    pub deprecated: u32,
+}
+
 /// A binding of a `let` item that has a `@deprecated`: 12 bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct DeprecatedLet {
@@ -468,26 +507,32 @@ pub struct WalkState {
     pub table: TableId,
     /// The groups of types of the unit and its modules, in the order checked.
     pub groups: Vec<Group>,
-    /// For each item of the unit itself that binds values, in order: the length of
-    /// `exports` after it.
+    /// What the modules that ended left. The six pools below are of the open structures,
+    /// the innermost last; at the end only the unit's are in them.
+    pub ended: Ended,
+    /// For each item that binds values, in order: the length of `exports` after it.
     pub item_ends: Vec<u32>,
-    /// The binder of each exception of the unit itself, in the order of its items.
-    /// (R5b-6)
+    /// The binder of each exception, in the order of the items. (R5b-6)
     pub extensions: Vec<Binder>,
+    /// The binder of each module, in the order of the items.
+    pub modules: Vec<Binder>,
+    /// The binder of each alias of this unit whose path goes through another alias, or is
+    /// one, and the instance that is its path. The binders rise.
+    pub alias_names: Vec<(u32, u32)>,
     pub js_names: JsNames,
     /// The `t#row` of the fixed types, their binders ascending. (R6b)
     pub fixed_rows: Vec<FixedRow>,
     /// Kept from one use to the next, its content for none.
     pub(super) leaving: Leaving,
-    /// The unit has something no publication is built for: a module, or a type
-    /// spelled through one.
+    /// The unit has something no publication is built for: an alias that is a `let
+    /// module`, through which a type can be spelled.
     pub unpublished: bool,
     /// The unit exports a value whose name is not [`NameTable::is_plain`], which can be
     /// that of another in JavaScript.
     ///
     /// [`NameTable::is_plain`]: super::name_table::NameTable::is_plain
     pub odd_names: bool,
-    /// The values the items of the unit itself bound, in order.
+    /// The values the items bound, in order.
     pub exports: Vec<Binder>,
     /// The bindings of items that are `@deprecated`, in order.
     pub deprecated: Vec<DeprecatedLet>,
@@ -552,7 +597,153 @@ pub struct WalkState {
     pub always_again: bool,
 }
 
+impl Ended {
+    /// Forget the unit. O(1) a pool.
+    fn reset(&mut self) {
+        let Ended {
+            structures,
+            exports,
+            item_ends,
+            extensions,
+            modules,
+            arities,
+            deprecated,
+        } = self;
+        structures.clear();
+        exports.clear();
+        item_ends.clear();
+        extensions.clear();
+        modules.clear();
+        arities.clear();
+        deprecated.clear();
+    }
+}
+
+/// The rows of the items of one structure.
+pub struct Bound<'a> {
+    /// Those of more than this structure: its own begin at `first_export`, and
+    /// `item_ends` and `deprecated` count in all.
+    pub exports: &'a [Binder],
+    pub first_export: u32,
+    pub item_ends: &'a [u32],
+    pub extensions: &'a [Binder],
+    pub modules: &'a [Binder],
+    pub arities: &'a [u32],
+    pub deprecated: &'a [DeprecatedLet],
+}
+
 impl WalkState {
+    /// The rows of row `at` of `Ended::structures`, or for [`NONE`] of the unit, which is
+    /// checked to its end. O(1).
+    pub fn bound(&self, at: u32) -> Bound<'_> {
+        let ended = &self.ended;
+        let Some(row) = ended.structures.get(at as usize) else {
+            return Bound {
+                exports: &self.exports,
+                first_export: 0,
+                item_ends: &self.item_ends,
+                extensions: &self.extensions,
+                modules: &self.modules,
+                arities: &self.arities,
+                deprecated: &self.deprecated,
+            };
+        };
+        let first = row.first;
+        let next = ended.structures.get(at as usize + 1).map(|row| row.first);
+        fn run<T>(pool: &[T], first: u32, next: Option<u32>) -> &[T] {
+            &pool[first as usize..next.map_or(pool.len(), |next| next as usize)]
+        }
+        Bound {
+            exports: &ended.exports,
+            first_export: first.exports,
+            item_ends: run(
+                &ended.item_ends,
+                first.item_ends,
+                next.map(|at| at.item_ends),
+            ),
+            extensions: run(
+                &ended.extensions,
+                first.extensions,
+                next.map(|at| at.extensions),
+            ),
+            modules: run(&ended.modules, first.modules, next.map(|at| at.modules)),
+            arities: run(&ended.arities, first.arities, next.map(|at| at.arities)),
+            deprecated: run(
+                &ended.deprecated,
+                first.deprecated,
+                next.map(|at| at.deprecated),
+            ),
+        }
+    }
+
+    /// Where the rows of the next item will stand. O(1).
+    fn bound_lens(&self) -> BoundLens {
+        BoundLens {
+            exports: self.exports.len() as u32,
+            item_ends: self.item_ends.len() as u32,
+            extensions: self.extensions.len() as u32,
+            modules: self.modules.len() as u32,
+            arities: self.arities.len() as u32,
+            deprecated: self.deprecated.len() as u32,
+        }
+    }
+
+    /// The structure `node`, whose rows are those from `from` on and whose members are
+    /// `table`, ends: they are `ended`'s when it is `published`, else dropped. 1 step a
+    /// row moved, each once.
+    fn end_bound(&mut self, node: u32, first_binder: u32, from: BoundLens, published: bool) {
+        if published {
+            let ended = &mut self.ended;
+            let first = BoundLens {
+                exports: ended.exports.len() as u32,
+                item_ends: ended.item_ends.len() as u32,
+                extensions: ended.extensions.len() as u32,
+                modules: ended.modules.len() as u32,
+                arities: ended.arities.len() as u32,
+                deprecated: ended.deprecated.len() as u32,
+            };
+            #[cfg(test)]
+            (from.exports as usize..self.exports.len()).for_each(|_| super::steps::tick());
+            let table = self.table;
+            ended.structures.push(EndedStructure {
+                table,
+                node,
+                first_binder,
+                first,
+            });
+            // Both count in `exports`.
+            let moved = |at: u32| at - from.exports + first.exports;
+            let ends = &self.item_ends[from.item_ends as usize..];
+            ended.item_ends.extend(ends.iter().map(|&end| moved(end)));
+            let runs = &self.deprecated[from.deprecated as usize..];
+            ended
+                .deprecated
+                .extend(runs.iter().map(|run| DeprecatedLet {
+                    start: moved(run.start),
+                    end: moved(run.end),
+                    binding: run.binding,
+                }));
+            ended
+                .exports
+                .extend_from_slice(&self.exports[from.exports as usize..]);
+            ended
+                .extensions
+                .extend_from_slice(&self.extensions[from.extensions as usize..]);
+            ended
+                .modules
+                .extend_from_slice(&self.modules[from.modules as usize..]);
+            ended
+                .arities
+                .extend_from_slice(&self.arities[from.arities as usize..]);
+        }
+        self.exports.truncate(from.exports as usize);
+        self.item_ends.truncate(from.item_ends as usize);
+        self.extensions.truncate(from.extensions as usize);
+        self.modules.truncate(from.modules as usize);
+        self.arities.truncate(from.arities as usize);
+        self.deprecated.truncate(from.deprecated as usize);
+    }
+
     /// Give the last scheme its rule. Amortized O(1).
     fn set_rule(&mut self, scheme: u32, rule: u8) {
         debug_assert_eq!(scheme as usize + 1, self.schemes.len());
@@ -576,8 +767,11 @@ impl WalkState {
             structures,
             table: _,
             groups,
+            ended,
             item_ends,
             extensions,
+            modules,
+            alias_names,
             js_names: _,
             fixed_rows,
             leaving: _,
@@ -624,6 +818,9 @@ impl WalkState {
         groups.clear();
         item_ends.clear();
         extensions.clear();
+        modules.clear();
+        alias_names.clear();
+        ended.reset();
         fixed_rows.clear();
         *unpublished = false;
         *odd_names = false;

@@ -15,7 +15,9 @@ use super::super::unit::{Built, Group, Item, Items, built_module, scan_group};
 use super::super::{Declined, Stop, foreign};
 use super::expr::UNIT;
 use super::typetexp::AnnotState;
-use super::{ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
+use super::{
+    BoundLens, ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker,
+};
 use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, ModExprIdx};
 use crate::parser::ast::{
     Attributes, ExpressionDesc, ExtensionConstructor, ExtensionConstructorKind, Loc, ModuleBinding,
@@ -32,7 +34,7 @@ enum Waiting {
     Module,
 }
 
-/// A structure whose items are being checked: 32 bytes, a row of
+/// A structure whose items are being checked: 60 bytes, a row of
 /// [`super::WalkState::structures`], the innermost last.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenStructure {
@@ -57,6 +59,10 @@ pub struct OpenStructure {
     scoped: bool,
     /// [`super::WalkState::weak`] outside of it.
     weak: bool,
+    /// It is no part of what the unit publishes: in a `let module`.
+    hidden: bool,
+    /// Where the rows of its items begin.
+    bound: BoundLens,
 }
 
 impl<'a> Walker<'a> {
@@ -93,11 +99,11 @@ impl<'a> Walker<'a> {
         self.item = items.item(self.annot.arena, open.next as usize - 1);
     }
 
-    /// `binder` is a value of the unit, in the order of its exports. O(1).
+    /// `binder` is a value of the innermost structure, in the order of its exports. O(1).
     pub(in crate::tc) fn export(&mut self, binder: Binder) {
         let scopes = &self.annot.scopes;
         let name = Key(scopes.binders.key[binder.0 as usize]).name();
-        self.w.odd_names |= !scopes.names.is_plain(name);
+        self.w.odd_names |= self.in_unit() && !scopes.names.is_plain(name);
         self.w.exports.push(binder);
     }
 
@@ -136,6 +142,8 @@ impl<'a> Walker<'a> {
             local,
             scoped: local || weak || outer,
             weak,
+            hidden: local || self.w.structures.last().is_some_and(|open| open.hidden),
+            bound: self.w.bound_lens(),
         });
     }
 
@@ -154,11 +162,12 @@ impl<'a> Walker<'a> {
                 let Item::Module(binding) = self.item else {
                     unreachable!("a module was asked for");
                 };
-                self.bind_structure(
+                let binder = self.bind_structure(
                     &binding.pmb_name,
                     binding.pmb_loc.0,
                     &binding.pmb_attributes,
                 )?;
+                self.w.modules.push(binder);
             }
         }
         self.next_item()
@@ -239,6 +248,8 @@ impl<'a> Walker<'a> {
             row.end = row.end.min(end);
         }
         self.w.table = self.annot.scopes.leave_structure(open.names);
+        self.w
+            .end_bound(open.node, open.names.first, open.bound, !open.hidden);
         self.w.structures.pop();
         self.outer_item();
         if self.w.weak {
@@ -357,9 +368,7 @@ impl<'a> Walker<'a> {
         }
         let items = self.unit.inside(self.annot.arena, open.node);
         let binder = self.exception_item(declared, matches!(items, Items::Implementation(_)))?;
-        if self.in_unit() {
-            self.w.extensions.push(binder);
-        }
+        self.w.extensions.push(binder);
         if let ExtensionConstructorKind::Pext_decl(..) = declared.pext_kind {
             let open = self.w.structures.last_mut().expect("an item is checked");
             open.flags = 0;
@@ -376,13 +385,11 @@ impl<'a> Walker<'a> {
             let loc = binding.pmb_name.loc.0;
             return Err(self.refuse(ErrorKind::RepeatedName, loc, key.0));
         }
-        if self.in_unit() {
-            self.w.unpublished = true;
-        }
         match built_module(self.annot.arena, binding.pmb_expr).map_err(Stop::Declined)? {
             Built::Path(lid) => {
                 let (name, loc) = (&binding.pmb_name, binding.pmb_loc.0);
-                self.bind_alias(name, loc, &binding.pmb_attributes, lid)?;
+                let binder = self.bind_alias(name, loc, &binding.pmb_attributes, lid)?;
+                self.w.modules.push(binder);
             }
             Built::Structure => {
                 let walk = self.w.frames.last().expect("the structure's").walk;
@@ -416,25 +423,30 @@ impl<'a> Walker<'a> {
         name: &StringLoc,
         loc: u32,
         attributes: &Attributes,
-    ) -> Result<(), Stop> {
+    ) -> Result<Binder, Stop> {
         let item = self.module_row(name, loc, attributes);
         let binder = self.annot.scopes.bind_module(item, self.w.table);
-        read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)
+        read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
+        Ok(binder)
     }
 
-    /// `module N = M`. A type spelled through a module of this unit is not published
-    /// yet.
+    /// `module N = M`, `M` as it is written: an alias on the way is not followed.
     fn bind_alias(
         &mut self,
         name: &StringLoc,
         loc: u32,
         attributes: &Attributes,
         lid: &Loc<LidentIdx>,
-    ) -> Result<(), Stop> {
-        self.w.unpublished = true;
+    ) -> Result<Binder, Stop> {
         let item = self.module_row(name, loc, attributes);
         self.spell_module(lid)?;
-        let AnnotState { path, modules, .. } = &mut *self.annot.st;
+        let AnnotState {
+            path,
+            modules,
+            foreign,
+            ..
+        } = &mut *self.annot.st;
+        modules.clear();
         let units = &mut *self.annot.units;
         let bound = self
             .annot
@@ -442,7 +454,12 @@ impl<'a> Walker<'a> {
             .bind_alias(item, path, lid.loc.0, modules, units);
         match bound {
             Ok(binder) => {
-                read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)
+                let instance = foreign.path_instance(self.annot.scopes, modules, NONE);
+                if instance != NONE {
+                    self.w.alias_names.push((binder.0, instance));
+                }
+                read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
+                Ok(binder)
             }
             Err(error) => Err(self.no_module(error, lid.loc.0)),
         }
@@ -565,6 +582,7 @@ impl<'a> Walker<'a> {
             }
             Built::Path(lid) => {
                 self.annot.scopes.enter();
+                self.w.unpublished = true;
                 self.bind_alias(&parts.0, NONE, &Attributes::new(), lid)?;
                 Ok(self.let_module_body(NONEXPANSIVE))
             }
@@ -680,7 +698,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<OpenStructure>(), 32);
+        assert_eq!(std::mem::size_of::<OpenStructure>(), 60);
         assert_eq!(std::mem::size_of::<crate::tc::unit::Items<'_>>(), 24);
     }
 }

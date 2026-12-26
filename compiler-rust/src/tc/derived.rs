@@ -314,14 +314,10 @@ impl<'a> Walker<'a> {
             let loc = arena.none_loc().0;
             let binder = scopes.binders.push(key, scheme, loc, BinderKind::Let);
             scopes.bind(binder);
-            if self.in_unit() {
-                self.export(binder);
-            }
+            self.export(binder);
             self.w.derived.bindings[item.bindings.start as usize + at] = binder;
         }
-        if self.in_unit() {
-            self.w.item_ends.push(self.w.exports.len() as u32);
-        }
+        self.w.item_ends.push(self.w.exports.len() as u32);
         self.w.values.truncate(base);
         self.set_environment();
         Ok(())

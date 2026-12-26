@@ -8,19 +8,23 @@ use super::decl::PREDEFINED;
 use super::decl_oracle::{
     Group, Library, NewSide, Published, Rng, Verdict, generate, generate_abbreviations,
     generate_mutual, generate_mutual_variants, generate_optional, generate_records, generate_ring,
-    generate_signs, generate_variants, generate_wild, opening, parsed, source, todays_exact,
-    unit_of,
+    generate_signs, generate_variants, generate_wild, old_options, opening, parsed, source,
+    todays_exact, unit_of,
 };
 use super::expand::MEMO_PRIVATE;
 use super::graph::CONSTR;
 use super::r5a2b_tests::{LIBRARY, generate_named, text_at};
+use super::report_tests::{place, said};
 use super::scope::WarningKind;
-use super::segment::{ExportKind, RowFieldRow, Segment};
+use super::segment::{
+    ExportKind, ModuleTypeRow, PathRow, RowFieldRow, Segment, SignatureKind, UNIT_SCOPE,
+};
 use super::unit::{Opens, Unit, Worker};
 use super::walk_oracle::{self, Around};
-use super::{Stop, member_oracle, steps};
+use super::{Declined, Stop, member_oracle, steps};
 use crate::binary_ast::ppx::is_builtin_rank0_type_name;
 use crate::cmi::persistent_env::ModuleRegistry;
+use crate::driver::compile_source_in_process;
 use std::sync::Arc;
 
 /// What `text` publishes, or why it stops.
@@ -88,6 +92,365 @@ fn agreed(
         agreed += 1;
     }
     agreed
+}
+
+/// Programs with modules, each accepted by both checkers.
+const MODULES: &[&str] = &[
+    // A type by its identifier in its module and those in it, by a path outside.
+    "type o = O\nmodule M = {type t = A | B(o)\nlet x = A\nmodule N = {type u = U(t)\nlet y = (U(x), O)}\nlet z = N.y}\nlet q = (M.x, M.N.y, M.z)",
+    // The same type named by the unit, then in a later module, then by the unit.
+    "module M = {type t = T}\nlet a = M.T\nmodule N = {type t = T\nlet b = (M.T, T)\nlet c = a}\nlet d = (N.b, a)",
+    "module M = {module N = {module O = {type t = T}\nlet a = O.T}\nlet b = N.a}\nlet c = M.b",
+    // The last value of a name; types and values of one name.
+    "module M = {let x = 1\nlet x = \"a\"\ntype x = X}\nlet x = M.x\nlet x = (x, M.X)",
+    "module M = {}\nmodule N = {module M = {}}",
+    "module M = {type rec t<'a> = {a: 'a, b: option<t<'a>>} and u = U(int)\nlet f = x => x.a}\nlet g = M.f",
+    "module M = {exception E(int)\ntype t = T\nexception F(t)}\nexception G(M.t)",
+    "module M = {external f: int => string = \"%f\"\nexternal g: string = \"%g\"}\nlet y = M.f",
+    "module M = {@deprecated(\"d\") let x = 1\nlet y = 2}\n@deprecated(\"m\") module N = {let z = 1}",
+    // `t#row`.
+    "module M = {type t = private [> #a]\nlet f = (x: t) => x}\nlet g = M.f",
+    "module M = {module N = {type t = private {..\"a\": int}}\nlet f = (x: N.t) => x}\nlet g = M.f",
+    // Aliases, of modules and of aliases, as they are written.
+    "module M = {module N = {let x = 1}}\nmodule A = M\nmodule B = A.N\nmodule C = M.N\nmodule D = C",
+    "module M = {module N = {}\nmodule O = N}\nopen M\nmodule A = N\nmodule B = O",
+    // A `let module` leaves nothing, before and after items of its unit and of a module.
+    "module M = {let x = {module L = {type t = T\nlet y = 1\nexception E}\nL.y}\nlet z = \"a\"}\nlet w = {module K = {let v = 1}\nK.v}\nexception E",
+    "%%private(let x = 1)\nmodule M = {%%private(let y = 1)\nlet z = (x, y)}\nlet v = M.z",
+];
+
+#[test]
+fn modules_publish_todays_text() {
+    let registry = ModuleRegistry::new();
+    let mut side = NewSide::new();
+    let mut wrong = Vec::new();
+    for text in MODULES {
+        let old = todays_answer(&registry, text);
+        let new = published(&mut side, text).map(|segment| exact_signature(&segment));
+        match (old, new) {
+            (Ok(old), Ok(new)) if old == new => {}
+            (Ok(old), Ok(new)) => {
+                let (before, after) = first_line(&old, &new);
+                wrong.push(format!("{text}\ntoday: {before}\nnew:   {after}"));
+            }
+            (old, new) => {
+                let (old, new) = (old.map(drop), new.map(drop));
+                wrong.push(format!("{text}\ntoday: {old:?}\nnew:   {new:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// A private row in a module and one of the same name in a module in it.
+const PRIVATE_ROWS: &str = "\
+module M = {
+type t = private [> #a]
+external x: t = \"%x\"
+let f = (x: t) => x
+module N = {
+type t = private [> #a]
+external y: t = \"%y\"
+}
+external h: (N.t, t) => (N.t, t) = \"%h\"
+}
+module A = M";
+
+/// The item of the signature `at` a path names, from the unit on: `Err` with what is wrong.
+fn item_at(segment: &Segment, path: u32) -> Result<u32, String> {
+    let pools = &segment.signature;
+    let mut names = Vec::new();
+    let mut row = path;
+    let root = loop {
+        match pools.paths[row as usize] {
+            PathRow::Dot { parent, name, .. } => {
+                names.push(name);
+                row = parent;
+            }
+            PathRow::Ident(ident) => break pools.identifiers[ident as usize],
+            PathRow::Apply { .. } => return Err("an application".to_string()),
+        }
+    };
+    if root.scope != UNIT_SCOPE {
+        return Err(format!("starts at {}", segment.text(root.name)));
+    }
+    let mut signature = 0;
+    while let Some(name) = names.pop() {
+        let items = pools.signatures[signature as usize];
+        let mut items = items.start..items.start + items.len;
+        let named = |&at: &u32| {
+            let ident = pools.ordered_items[at as usize].ident;
+            segment.text(pools.identifiers[ident as usize].name) == segment.text(name)
+        };
+        let at = items
+            .find(named)
+            .ok_or_else(|| format!("no {}", segment.text(name)))?;
+        if names.is_empty() {
+            return Ok(at);
+        }
+        let module = pools.modules[pools.ordered_items[at as usize].declaration as usize];
+        match pools.module_types[module.module_type as usize] {
+            ModuleTypeRow::Signature(inner) => signature = inner,
+            other => return Err(format!("{other:?}")),
+        }
+    }
+    Err("the unit".to_string())
+}
+
+/// The path of `t#row` leads from the unit to the item OCaml's identifier names in the
+/// `.cmi` (the row of `t` ends in `Pident t#row`, the item before `t`), though two
+/// modules have one of the name.
+#[test]
+fn the_path_of_a_private_row_leads_to_its_item() {
+    let mut side = NewSide::new();
+    let top = "type t = private [> #a]\n".to_string() + PRIVATE_ROWS;
+    let segment = published(&mut side, &top).expect("published");
+    let pools = &segment.signature;
+    let mut rows = 0;
+    for (at, item) in pools.ordered_items.iter().enumerate() {
+        let name = segment.text(pools.identifiers[item.ident as usize].name);
+        if item.kind != SignatureKind::Type || name != "t#row" {
+            continue;
+        }
+        rows += 1;
+        let path = segment.type_declarations[item.declaration as usize].path;
+        assert_eq!(item_at(&segment, path), Ok(at as u32));
+        // The manifest of the item after it ends in that path.
+        let owner = pools.ordered_items[at + 1];
+        assert_eq!(
+            segment.text(pools.identifiers[owner.ident as usize].name),
+            "t"
+        );
+        let nodes = segment.template_nodes.iter().chain(&segment.nodes);
+        let named = nodes
+            .filter(|node| node.tag() == CONSTR && node.a == path)
+            .count();
+        assert!(named > 0, "row {rows}");
+    }
+    assert_eq!(rows, 3);
+}
+
+/// A value whose type ends in the `t#row` of a module it is not in is of that type, in the
+/// `.cmi` of OCaml too: only the declaration of `t` has the row.
+#[test]
+fn a_value_that_ends_in_a_private_row_is_of_its_type() {
+    let module = "module M = {type t = private [> #a]\nexternal x: t = \"%x\"}\n";
+    let object = "module M = {type t = private {..\"k\": int}\nexternal x: t = \"%x\"}\n";
+    let mut side = NewSide::new();
+    for (text, uses) in [
+        (format!("{module}let z = (M.x :> [> #a])"), 1),
+        (format!("{module}let z = [(M.x :> [> #a])]\nlet y = z"), 2),
+        (format!("{object}let z = (M.x :> {{..\"k\": int}})"), 1),
+        (
+            format!("module P = {{{module}let z = (M.x :> [> #a])}}\nlet w = P.z"),
+            2,
+        ),
+        (format!("{module}module N = {{let z = (M.x :> [> #a])}}"), 1),
+    ] {
+        let segment = published(&mut side, &text).unwrap_or_else(|stop| panic!("{text}\n{stop:?}"));
+        let pools = &segment.signature;
+        let count = |wanted: &str| {
+            let nodes = segment.template_nodes.iter().chain(&segment.nodes);
+            let paths = nodes
+                .filter(|node| node.tag() == CONSTR)
+                .map(|node| pools.paths[node.a as usize]);
+            let through = paths.filter(|path| match *path {
+                PathRow::Dot { name, .. } => segment.text(name) == wanted,
+                _ => false,
+            });
+            through.count()
+        };
+        assert_eq!((count("t#row"), count("t") >= uses), (1, true), "{text}");
+    }
+}
+
+/// Programs over [`PRIVATE_ROWS`], and where and with what text OCaml refuses them.
+const USES_OF_PRIVATE_ROWS: &[(&str, Option<(&str, &str)>)] = &[
+    ("let r = Lib.M.f(Lib.M.x)\nlet q: Lib.M.t = r", None),
+    ("let r = Lib.M.h(Lib.M.N.y, Lib.M.x)", None),
+    ("let r = (Lib.M.x :> [> #a])", None),
+    ("let r = (Lib.M.N.y :> [> #a])", None),
+    (
+        "let r = (Lib.M.N.y :> [> #a | #b])",
+        Some((
+            "1:10-33",
+            "Type Lib.M.N.t is not a subtype of [> #a | #b]\nThe first polymorphic variant is closed and doesn't include the constructor: #b.\nPossible solutions:\n- Either make the first variant open so it can accept additional constructors. To do this, make sure the type starts with [> instead of [\n- Or add the missing constructor to it.",
+        )),
+    ),
+    (
+        "let r = Lib.M.f(Lib.M.N.y)",
+        Some((
+            "1:17-25",
+            "This has type: Lib.M.N.t\nBut this function argument is expecting: Lib.M.t",
+        )),
+    ),
+    (
+        "let r = Lib.M.h(Lib.M.x, Lib.M.x)",
+        Some((
+            "1:17-23",
+            "This has type: Lib.M.t\nBut this function argument is expecting: Lib.M.N.t",
+        )),
+    ),
+    ("let r = Lib.A.f(Lib.M.x)\nlet q: Lib.M.t = r", None),
+    ("let r = Lib.A.h(Lib.M.N.y, Lib.A.x)", None),
+    (
+        "let r = Lib.A.f(Lib.A.N.y)",
+        Some((
+            "1:17-25",
+            "This has type: Lib.A.N.t\nBut this function argument is expecting: Lib.A.t",
+        )),
+    ),
+    (
+        "module A = Lib.M\nlet r = A.f(Lib.M.x)\nlet q: Lib.M.N.t = r",
+        Some((
+            "3:20",
+            "This has type: A.t\nBut it's expected to have type: Lib.M.N.t",
+        )),
+    ),
+    (
+        "module type S = module type of Lib.M\nlet f = (m: module(S)) => {module X = unpack(m)\nX.h(X.N.y, X.x)}",
+        Some((
+            "3:1-15",
+            "This has type: (X.N.t, X.t)\nBut it's expected to have type: 'a\nThe type constructor X.N.t#row would escape its scope\nPossible solutions:\n- These types are compatible at runtime. You can use the coercion operator to convert to the expected type: (X.h(X.N.y, X.x) :> (X.N.t, X.t))",
+        )),
+    ),
+    (
+        "module type S = module type of Lib.M\nmodule X: S = Lib.M\nlet r = X.f(Lib.M.x)",
+        Some((
+            "3:13-19",
+            "This has type: Lib.M.t\nBut this function argument is expecting: X.t",
+        )),
+    ),
+    ("let r = switch Lib.M.x { | #a => 1 | _ => 2 }", None),
+    ("let r = Lib.M.f(#a)", None),
+    (
+        "let r: int = Lib.M.N.y",
+        Some((
+            "1:14-22",
+            "This has type: Lib.M.N.t\nBut it's expected to have type: int",
+        )),
+    ),
+    (
+        "let r = [Lib.M.x, Lib.M.N.y]",
+        Some((
+            "1:19-27",
+            "This array item has type: Lib.M.N.t\nBut this array is expected to have items of type: Lib.M.t\nArrays can only contain items of the same type.\nPossible solutions:\n- Convert all values in the array to the same type.\n- Use a tuple, if your array is of fixed length. Tuples can mix types freely, and compiles to a JavaScript array. Example of a tuple: `let myTuple = (10, \"hello\", 15.5, true)",
+        )),
+    ),
+];
+
+/// Another unit reads the segment the new checker wrote, and answers as OCaml does. The
+/// texts are today's checker's, which reads the same: the two publications are equal.
+#[test]
+fn another_unit_uses_private_rows_of_modules() {
+    let library = Library::new(&[("Lib", PRIVATE_ROWS)]);
+    let mut side = NewSide::new();
+    let (arena, structure) = parsed(PRIVATE_ROWS);
+    let unit = Unit {
+        name: "Lib",
+        ..unit_of(&arena, &structure)
+    };
+    let own = {
+        let mut checked = side
+            .worker
+            .check_unit(&unit, &mut side.units)
+            .expect("accepted");
+        checked.publish(&unit, None).expect("published")
+    };
+    // As one unit of one name: the text has the names of the files.
+    let old = todays_answer(&library.registry, PRIVATE_ROWS).expect("accepted");
+    let new = published(&mut side, PRIVATE_ROWS).expect("published");
+    assert_same_text(PRIVATE_ROWS, &old, &new);
+    side.units.list = vec![("Lib".to_string(), Arc::new(own))];
+    let options = old_options();
+    let mut wrong = Vec::new();
+    for &(text, refused) in USES_OF_PRIVATE_ROWS {
+        let registry = &library.registry;
+        let old =
+            compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None);
+        let old = old.err().map(|error| plain(&error.to_string()));
+        // The one message that quotes the program: there is no file here to quote. A build
+        // of the program prints OCaml's.
+        let expected = refused.map(|(place, message)| {
+            let message = message.replace("(X.h(X.N.y, X.x) :> (X.N.t, X.t))", ":>");
+            format!("Case.res:{place}\n{message}")
+        });
+        if old != expected {
+            wrong.push(format!("{text}\ntoday {old:?}\nOCaml {expected:?}"));
+        }
+        let (arena, structure) = parsed(text);
+        let unit = unit_of(&arena, &structure);
+        let new = side.worker.walk(&unit, &mut side.units);
+        let error = side.worker.w.error.take();
+        side.worker.reset();
+        // Module types are not built yet (CHECKER_REWRITE.md 10.28, step 2).
+        if text.starts_with("module type") {
+            assert_eq!(new, Err(Stop::Declined(Declined::ModuleType)), "{text}");
+            continue;
+        }
+        let new = match new {
+            Ok(()) => None,
+            Err(Stop::Error) => {
+                let error = error.expect("an error");
+                Some(place(&arena, error.loc))
+            }
+            Err(stop) => panic!("{text}\n{stop:?}"),
+        };
+        if new.as_deref() != refused.map(|(place, _)| place) {
+            wrong.push(format!("{text}\nnew {new:?}\nOCaml {refused:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// An error as it is printed, without colors, the frame of the source and what is before
+/// the place.
+fn plain(error: &str) -> String {
+    let mut text = String::new();
+    for (at, part) in error.split('\u{1b}').enumerate() {
+        text += if at == 0 {
+            part
+        } else {
+            part.split_once('m').expect("a color").1
+        };
+    }
+    let lines = text.lines().filter(|line| !line.contains(['│', '┆']));
+    said(lines.skip_while(|line| !line.contains("Case.res:")))
+}
+
+/// Modules side by side, each naming the one before; in each other, each with a type its
+/// value has; and many items in one.
+#[test]
+fn modules_are_published_in_linear_steps() {
+    let shapes: [fn(usize) -> String; 3] = [
+        |n| {
+            let later =
+                (1..n).map(|i| format!("module M{i} = {{type t = T(M{}.t)\nlet x = 1}}\n", i - 1));
+            "module M0 = {type t = T}\n".to_string() + &later.collect::<String>()
+        },
+        |n| "module M = {type t = T\nlet x = T\n".repeat(n) + &"}".repeat(n),
+        |n| {
+            let items: String = (0..n).map(|i| format!("let x{i} = 1\n")).collect();
+            format!("module M = {{{items}}}")
+        },
+    ];
+    for (at, shape) in shapes.into_iter().enumerate() {
+        let steps = [1_000, 10_000].map(|n| {
+            let text = shape(n);
+            // The parser recurses in the depth of a module.
+            let thread = std::thread::Builder::new().stack_size(1 << 30);
+            let (arena, structure) = thread.spawn(move || parsed(&text)).unwrap().join().unwrap();
+            let unit = unit_of(&arena, &structure);
+            let mut side = NewSide::new();
+            let mut checked = side
+                .worker
+                .check_unit(&unit, &mut side.units)
+                .expect("accepted");
+            steps::scope(|| drop(checked.publish(&unit, None).expect("published")))
+        });
+        // Binary searches in a table and among the modules are the logarithm.
+        assert!(steps[1] <= 14 * steps[0], "shape {at}: {steps:?}");
+    }
 }
 
 /// Every class but the expansions of a group's own types, which today's

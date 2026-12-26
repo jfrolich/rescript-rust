@@ -297,6 +297,16 @@ impl Checker {
     /// and the ARGUMENTS THEMSELVES (`tl` is not substituted), else `None`.
     /// One step a field of an object, a node of a chain of variants.
     pub(super) fn fixed_row_name(&mut self, source: Ty) -> Option<Node> {
+        let last = self.constructor_of_row(source)?;
+        match self.types.row_owner(last.a) {
+            NONE => None,
+            owner => Some(self.owner_of_row(last, owner)),
+        }
+    }
+
+    /// The constructor the row of `source`, a variant or an object, ends in. One step a
+    /// field of an object, a node of a chain of variants.
+    pub(super) fn constructor_of_row(&mut self, source: Ty) -> Option<Node> {
         let node = self.g.nodes[source.0 as usize];
         let mut end = match self.extras.descriptors[node.a as usize] {
             ExtraDescriptor::Object => self.g.repr(self.g.lists[node.b as usize]),
@@ -312,20 +322,23 @@ impl Checker {
             end = self.g.repr(self.g.lists[last.b as usize + 1]);
             last = self.g.nodes[end.0 as usize];
         }
-        if last.tag() != CONSTR {
-            return None;
-        }
-        let owner = self.types.row_owner(last.a);
-        if owner == NONE {
-            return None;
-        }
+        (last.tag() == CONSTR).then_some(last)
+    }
+
+    /// `owner` with the arguments of `last`, its `t#row`. O(arguments).
+    pub(super) fn owner_of_row(&mut self, last: Node, owner: u32) -> Node {
         let b = self.g.lists.len() as u32;
         self.g.lists.push(Ty(NONE));
         for index in 0..last.arity() {
             let argument = self.g.lists[(last.b + 1 + index) as usize];
             self.g.lists.push(argument);
         }
-        Some(Node { head: CONSTR | last.arity() << 8, level: GENERIC, a: owner, b })
+        Node {
+            head: CONSTR | last.arity() << 8,
+            level: GENERIC,
+            a: owner,
+            b,
+        }
     }
 
     /// The outer `moregen` (compiler/ml/ctype.ml:3087-3090: `Must empty
