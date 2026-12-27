@@ -127,7 +127,8 @@ fn declaration<'a>(ctx: &'a TypeContext, env: &'a Env, path: Path) -> TypeDeclar
 
 /// An external of the unit: its declared type, and the primitive the publication
 /// writes for it (`publication::Value`). It may not be published, when a later
-/// value has its name. `arity` is its row of `WalkState::arities`. O(its description) and
+/// value has its name. `arity` is its row of `WalkState::arities`, `loc` the place of `tree`:
+/// each use of an external of a module is at it in a source map. O(its description) and
 /// [`Types::convert`].
 pub(crate) fn external(
     types: &mut Types<'_>,
@@ -135,6 +136,7 @@ pub(crate) fn external(
     tree: &ast::ValueDescription,
     ty: Ty,
     arity: u32,
+    loc: DeclLoc,
 ) -> ValueDescription {
     let (prim_name, prim_kind) = match &tree.pval_prim {
         Some(PrimitiveRepr::PrimName(name)) => {
@@ -161,8 +163,8 @@ pub(crate) fn external(
     ValueDescription {
         val_type: types.convert(ty),
         val_kind: ValueKind::ValPrim(Arc::new(primitive)),
-        // The lowering reads neither of the three.
-        val_loc: DeclLoc::none(),
+        val_loc: loc,
+        // The lowering reads neither of the two, and GenType only those of what is published.
         val_attributes: Default::default(),
         val_path: None,
     }

@@ -334,7 +334,8 @@ pub(crate) fn tree<T: Tree>(
                         let ty = held.w.schemes[binders.payload[at] as usize].ty;
                         let value = match arity {
                             Some(arity) => {
-                                external(&mut builder.types, unit.arena, tree, ty, arity)
+                                let loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
+                                external(&mut builder.types, unit.arena, tree, ty, arity, loc)
                             }
                             None => regular(builder.types.convert(ty)),
                         };
