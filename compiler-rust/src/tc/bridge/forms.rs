@@ -14,7 +14,8 @@ use crate::parse_arena::{
 };
 use crate::parser::ast::{
     Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun,
-    RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
+    PexpTaggedTemplate, PexpTemplate, RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding,
+    ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -48,7 +49,6 @@ pub(crate) enum Missing {
     LocallyAbstractType,
     Sequence,
     Jsx,
-    Template,
     Dict,
     LiteralSpread,
     Loop,
@@ -91,6 +91,8 @@ pub(in crate::tc) enum Form<'a> {
     SetField(ExprIdx, Located<LidentIdx>, ExprIdx),
     Tuple(ExprList),
     Array(ExprList),
+    Template(&'a PexpTemplate),
+    Tagged(&'a PexpTaggedTemplate),
 }
 
 /// Whether each `let` has its type beside the pattern, if any, and none of its own
@@ -148,6 +150,8 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_setfield(set) => return Ok(Form::SetField(set.0, set.1, set.2)),
         Parsed::Pexp_tuple(parts) => return Ok(Form::Tuple(*parts)),
         Parsed::Pexp_array(parts) => return Ok(Form::Array(*parts)),
+        Parsed::Pexp_template(template) => return Ok(Form::Template(template)),
+        Parsed::Pexp_tagged_template(template) => return Ok(Form::Tagged(template)),
         Parsed::Pexp_variant(_) => Missing::PolyVariant,
         Parsed::Pexp_object_get(_)
         | Parsed::Pexp_object_set(_)
@@ -155,7 +159,6 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_coerce(_) => Missing::Coercion,
         Parsed::Pexp_sequence(..) => Missing::Sequence,
         Parsed::Pexp_jsx_element(_) => Missing::Jsx,
-        Parsed::Pexp_template(_) | Parsed::Pexp_tagged_template(_) => Missing::Template,
         Parsed::Pexp_dict(_) => Missing::Dict,
         Parsed::Pexp_spread(..) => Missing::LiteralSpread,
         Parsed::Pexp_await(_) => Missing::Async,

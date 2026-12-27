@@ -16992,6 +16992,9 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     from the walk's pool, which has the splits and the implicit `Some`, by the root of each
     parse node. A value of another unit has the path the checker resolved (179). The variable `<l>Opt` of a parameter with a
     default gets its number after every binder of the unit, where today's gets it between them.
+    *Templates* (`Form::Template`, `Form::Tagged`, `rows/templates.rs`): the values are the children, the tag
+    before them. The text comes from the parse tree: of a template decoded, which the walk checked, of a
+    tagged one as written, since there an escape may mean nothing.
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
     order of `Binder`, exported or not, and the rows of the publication take them (its

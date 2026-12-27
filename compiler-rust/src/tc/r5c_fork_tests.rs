@@ -298,7 +298,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
-    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
+    use Missing::{Exception, ExtensionPattern, Sequence, Try};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
@@ -375,7 +375,9 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let f = g => try g() catch { | _ => 1 }", Try),
         ("let f = c => while c() { () }", Loop),
         ("let f = g => { g(); 1 }", Sequence),
-        ("let f = x => `a${x}`", Template),
+        // A template has a tree, what is in it has none.
+        ("let f = x => `a${(x :> string)}`", Coercion),
+        ("let f = x => dict{\"a\": `a${x}`}", Dict),
         ("let x = dict{\"a\": 1}", Dict),
         ("let f = x => [1, ...x]", LiteralSpread),
         ("let f = x => assert(x)", Assert),
@@ -776,6 +778,30 @@ fn a_written_promise_compiles_as_todays() {
         "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
     ];
     compile_as_todays(&library, &[&[]], &texts);
+}
+
+/// Templates and tagged ones. The last three have a letter of two bytes, which the source
+/// has as two characters, an escape that means nothing, which only a tag may have, and
+/// attributes.
+const TEMPLATES: &[&str] = &[
+    "let a = ``\nlet b = `x`\nlet c = `a b`",
+    "let f = (x, y) => `a${x}b${y}`\nlet g = (x, y) => `${x}${y}`\nlet h = x => `${x}`",
+    "let g = x => `${`${x}`}`\nlet h = g(`1`)\nlet i = `a${`b`}c${\"d\"}`",
+    "let f = (g, x) => `${g(x)}${switch x { | Some(y) => y | None => `none` }}${if g(None) > \"\" { \"1\" } else { `2` }}`",
+    "type r = {s: string}\nlet f = (r, n) => {s: `${r.s}, ${(n: string)}`}\nlet g = r => (`${r.s}`, [`a`, r.s])",
+    "let f = x => switch x { | `a` => 1 | \"b\" => 2 | _ => 3 }",
+    "let f = (~x=`d`, y) => `${x}:${y}`\nlet g = f(~x=\"a\", _)\nlet h = f(\"b\")",
+    "@module(\"m\") external tag: taggedTemplate<int, string> = \"tag\"\nlet f = x => tag`a${x}b${1}`\nlet g = tag``",
+    "let f = (tag: taggedTemplate<'a, 'b>, x) => (tag`${x}`, tag``)\nlet g = (p, x) => { let t: taggedTemplate<string, int> = p(x); t`${x}${`in ${x}`}` }",
+    "let c = `\u{c3}\u{a9}\\n\\u{1F600} \\\\ \"q\" 'r' \\` \\${`\nlet f = x => `\n  \u{c3}\u{a9}${x}\n\t`",
+    "@module(\"m\") external tag: taggedTemplate<int, string> = \"tag\"\nlet f = x => tag`\\u${x}\\x`",
+    "let f = (g, x) => (@a `a${x}`, @b g`${@c x}`)",
+];
+
+#[test]
+fn a_template_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], TEMPLATES);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for

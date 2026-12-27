@@ -141,6 +141,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Tuple(parts) | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
             }
+            Form::Template(template) => self.children(template.values.iter().copied()),
+            Form::Tagged(template) => {
+                self.child(template.tag);
+                self.children(template.values.iter().copied());
+            }
         }
     }
 
@@ -266,6 +271,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             }
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
+            Form::Template(template) => self.template(template, made),
+            Form::Tagged(template) => self.tagged_template(template, made),
         };
         let typed = Expression::new(desc, expression.pexp_loc, ty, self.env);
         let typed = self.typed.with_exp_attributes(typed, attributes);

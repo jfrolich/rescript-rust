@@ -5,6 +5,7 @@
 mod builder;
 mod expressions;
 mod patterns;
+mod templates;
 mod written;
 
 use self::builder::Builder;
