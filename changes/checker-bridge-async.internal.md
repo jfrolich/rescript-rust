@@ -1,0 +1,1 @@
+- Rust compiler: the new checker's typed tree has `async` functions and `await`, so a unit with them is compiled from it.

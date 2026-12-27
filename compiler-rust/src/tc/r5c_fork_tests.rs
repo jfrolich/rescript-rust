@@ -281,6 +281,8 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
             for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
                 let mut options = options(CheckerChoice::Old, opens, "-a");
                 options.output_module_format = Some(format);
+                // In the JavaScript, so a location that differs is seen.
+                options.source_map = SourceMapMode::Inline;
                 match compared(&library.registry, options, false, text, None) {
                     Ok(Road::New) => {}
                     Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
@@ -368,7 +370,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
+    use Missing::{Assert, Dict, LiteralSpread, LocalException, Loop};
     use Missing::{Coercion, LocalModule, Module, Object};
     use Missing::{Exception, ExtensionPattern, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
@@ -454,8 +456,10 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let x = dict{\"a\": 1}", Dict),
         ("let f = x => [1, ...x]", LiteralSpread),
         ("let f = x => assert(x)", Assert),
-        ("let f = async x => x", Async),
-        ("let f = async p => await p", Async),
+        // Around and in what has a tree.
+        ("let f = async (p, c) => { while c() { await p }; 1 }", Loop),
+        ("let f = async p => try await p catch { | _ => 1 }", Try),
+        ("let f = async p => assert(await p)", Assert),
         // An alias publishes nothing, a local one neither.
         ("let f = () => {module M = Far\n1}", Module),
     ];
@@ -853,6 +857,98 @@ fn a_written_promise_compiles_as_todays() {
     compile_as_todays(&library, &[&[]], &texts);
 }
 
+/// `async` and `await`.
+const ASYNC: &[&str] = &[
+    "let f = async p => await p",
+    "let f = async () => 1",
+    "let f = async (a, b) => (a, b)",
+    "let f = async (~a, ~b=1, ~c=?, d) => (a, b, c, d)\nlet g = async () => await f(~a=1, 2)",
+    // The first parameter, where the call of the body stands: a pattern, with a default.
+    "let f = async ((a, b)) => (await a, b)",
+    "let f = async ({contents: x}) => await x",
+    "let f = async (~a=1, ~b=a, ()) => (a, b)",
+    "let f = async (~a as (x, y)=(1, 2), ()) => (x, y)",
+    "let f = async (~p, ~n=await p, ()) => n",
+    "let f = async (a: promise<int>): int => await a",
+    "let f: int => promise<int> = async x => x",
+    "type t<'a> = int => promise<'a>\nlet f: t<string> = async _ => \"\"",
+    // Every place an expression has.
+    "let f = async (g, p) => g(await p, ~l=await p, ~m=?await p)",
+    "let f = async (g, p) => (await g)(await p)",
+    "let f = async p => if await p { 1 } else { 2 }",
+    "let f = async (c, p, q) => c ? await p : await q",
+    "let f = async (p, q) => switch await p { | Some(x) if await q(x) => await x | Some(_) => 1 | None => (await p, 1) > (None, 0) ? 1 : 2 }",
+    "let f = async p => switch await p { | true => 1 | false => 2 }",
+    "type r = {a: int, b?: int}\nlet f = async (p, q) => {a: await p, b: await q}\nlet g = async (p, r) => {...await r, a: await p}\nlet h = async (p, q) => {a: await p, b: ?(await q)}",
+    "type r = {mutable a: int}\nlet f = async (r: promise<r>, p) => { (await r).a = await p; (await r).a }",
+    "let f = async (p, q) => [await p, await q]\nlet g = async (p, q) => (await p, Some(await q))",
+    "let f = async (p, g) => (await p)->g\nlet h = async (p, g) => await p->g\nlet i = async (p, g) => await (p->g)",
+    "let f = async (p, q) => await p + await q",
+    "let f = async p => { let x = await p; let {contents: y} = await x; let (z, _) = await y; z }",
+    "let f = async p => { let _ = await p; await p; ignore(await p); await p }",
+    "let f = async (p: promise<promise<int>>) => await (await p)",
+    "let f = async p => await {await p}",
+    "let f = async p => @a await @b p",
+    "let f = async p => @a ((await (p: promise<int>)) + 1)",
+    // One in another, and one that is given.
+    "let f = async p => async q => (await p, await q)",
+    "let f = async xs => { let g = async x => await x; await g(await g(xs)) }",
+    "let f = g => g(async x => await x)\nlet h = (g, p) => g(async () => await p, ~l=async (a, b) => (a, await b))",
+    "let f = async p => x => (x, p)\nlet g = async p => { let h = await p; h(1, 2) }",
+    "let rec f = async n => n > 0 ? await f(n + -1) : 0",
+    "let rec f = async n => n > 0 ? await g(n + -1) : 0\nand g = async n => await f(n)",
+    "let rec f = (n, p) => n > 0 ? h(n + -1, p) : p\nand h = async (n, p) => { let g = () => (n, p); ignore(g); await f(n, p) }",
+    "let f = async (n, p) => { let rec g = async n => n > 0 ? await g(n + -1) : await p; await g(n) }",
+    // At the top.
+    "external p: promise<int> = \"p\"\nlet x = await p\nlet y = await p + x\nignore(await p)",
+    "external p: promise<int> = \"p\"\n(await p)->ignore\nlet (a, b) = (await p, async () => await p)",
+    // Below an `open`, and with one as the operand.
+    "open Primitive_promise\nlet f = async p => await p\nlet g = async p => { open Primitive_promise\nawait unsafe_async(await p) }",
+    "let f = async p => await {open Primitive_promise\np}",
+    // Beside a call of the externals that is written, and one of a result that is no value.
+    "let f = async p => await Primitive_promise.unsafe_async(await p)",
+    "let f = async g => await g()\nlet h = async g => { await g(); () }",
+    "let f = async () => ()\nlet g = async () => await f()\nlet h = f",
+    "@inline let f = async x => x\nlet g = () => f(1)\nlet h = async () => { let y = await f(2); y }",
+    "let f = @directive(\"'use server'\") async x => await x",
+    "let f = async (. x) => await x",
+];
+
+/// The runtime's operators, references and promises.
+fn runtime() -> [(&'static str, String); 2] {
+    let ignore = "external ignore: 'a => unit = \"%ignore\"";
+    [
+        ("Pervasives", format!("{OPERATORS}\n{ignore}")),
+        ("Primitive_promise", PROMISES.to_string()),
+    ]
+}
+
+#[test]
+fn a_promise_compiles_as_todays() {
+    let units = runtime();
+    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
+    compile_as_todays(&library, &[&["Pervasives"]], ASYNC);
+}
+
+/// A unit of the name of the runtime's whose values are no externals: the tree has only
+/// calls of externals.
+#[test]
+fn a_promise_without_the_runtime_goes_by_the_old_road() {
+    let values = "external magic: 'a => 'b = \"%identity\"\n\
+                  let unsafe_async: 'a => promise<'a> = x => magic(x)\n\
+                  let unsafe_await: promise<'a> => 'a = x => magic(x)";
+    let library = Library::new(&[("Primitive_promise", values)]);
+    for text in ["let f = async x => x", "let f = async p => await p"] {
+        let _ = kept();
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, options, false, text, None) {
+            Ok(road) => assert!(road == Road::Old, "{text}"),
+            Err(difference) => panic!("{difference}"),
+        }
+        assert_eq!(kept(), Some(Missing::Async), "{text}");
+    }
+}
+
 /// `e; e`. The first three are of the series of R5b-6.
 const SEQUENCES: &[&str] = &[
     "let f = g => { g(); g(); 1 }",
@@ -927,6 +1023,7 @@ const OPENS: &[&str] = &[
 fn opened_units() -> Library {
     Library::new(&[
         ("Pervasives", OPERATORS),
+        ("Primitive_promise", PROMISES),
         (
             "Low",
             "type t = A | B(int)\ntype r = {p: int}\nlet a = 1\nlet f = (~l, x) => (l, x)\nlet make = () => {p: 1}\nmodule In = {type u = D(int) | E\nlet deep = 2}",
@@ -1565,7 +1662,7 @@ fn the_new_road_is_linear() {
 fn linear() {
     let registry = opened_units().registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 11] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 13] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -1602,6 +1699,13 @@ fn linear() {
         ("opens", &|at| {
             format!("open Low\nlet x{at} = {{open Low\na}}\n")
         }),
+        ("async functions", &|at| {
+            format!("let f{at} = async p => await p\n")
+        }),
+        ("awaits", &|at| match at {
+            0 => "let f = async g => {\n".to_string(),
+            _ => format!("await g({at})\n"),
+        }),
     ];
     for (shape, line) in shapes {
         let [small, large] = [1_000, 10_000].map(|n| {
@@ -1612,7 +1716,7 @@ fn linear() {
             match shape {
                 "cases" => text.push_str("| _ => 0\n}\n"),
                 "elements" => text.push(']'),
-                "statements" => text.push_str("}\n"),
+                "statements" | "awaits" => text.push_str("}\n"),
                 _ => {}
             }
             println!("{shape} {n}");

@@ -84,7 +84,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         match asked(forms::expression(parsed, &expression.pexp_desc)) {
             Form::Ident(_) | Form::Constant(_) => {}
             Form::Braces(braces) => self.child(braces.expr),
-            Form::Constraint(inner) => self.child(inner),
+            Form::Constraint(inner) | Form::Await(inner) => self.child(inner),
             Form::Open(_, _, body) => self.child(body),
             Form::Let(_, bindings, below) => {
                 let bindings = parsed.vb_list(bindings);
@@ -182,6 +182,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 *self.typed.expr_mut(made[0]) = body;
                 return made[0];
             }
+            Form::Await(operand) => return self.awaited(operand, made[0], ty),
             Form::Ident(lid) => {
                 let (path, value) = self.value(Resolved(row.resolved));
                 ExpressionDesc::Texp_ident(path, lid, value)
@@ -288,7 +289,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     }
 
     /// A node without attributes. O(1).
-    fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
+    pub(super) fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
         let typed = Expression::new(desc, loc, ty, self.env);
         self.typed.push_expr(typed)
     }
@@ -510,8 +511,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 fp_has_default: false,
             });
         }
+        let mut body = match fun.is_async {
+            true => self.async_body(&written[0], prepared.map(|prepared| &prepared[0]), body),
+            false => body,
+        };
         // 4178-4190: the first default is the outermost.
-        let mut body = body;
         for binding in lets.into_iter().rev() {
             let ty = self.typed.expr(body).exp_type;
             let bindings = self.typed.push_value_bindings([binding]);
@@ -521,7 +525,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         ExpressionDesc::Texp_function {
             params: self.typed.push_function_params(params),
             body,
-            async_: false,
+            async_: fun.is_async,
         }
     }
 

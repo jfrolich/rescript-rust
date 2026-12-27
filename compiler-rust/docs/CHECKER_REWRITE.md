@@ -17013,7 +17013,10 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     `open` (`Form::Open`, `ItemForm::Open`): nothing looks a name up in the tree, so an open is there only for the
     item reads and for editor tools. A local one is the body with `Texp_open` in `exp_extra`; its path is in
     `ExprRow::resolved`. That of an item is found by its place in `Scopes::opens`, whose rows are in the order of the
-    walk.
+    walk;
+    `async` functions and `await`, calls of `unsafe_async` and `unsafe_await` as OCaml's front end writes them (`rows/promises.rs`):
+    the walk asks only for the unit of the two (134), so their externals are looked up there once a unit, and a unit
+    whose `Primitive_promise` has other values by these names takes the old road (`Missing::Async`).
 
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
