@@ -5304,7 +5304,9 @@ fn transl_recmodule_modtypes<'a>(
     let mut dcl1 = Vec::with_capacity(decls.len());
     for ((name, name_loc, mty_idx, attrs, mb_loc), id) in decls.iter().zip(mod_ids.iter()) {
         let typed_mty = without_warnings(tctx, |tctx| {
-            transl_modtype(tctx, &env0, arena, arena.get_mod_type(*mty_idx))
+            with_warning_scope(tctx, arena, attrs, true, |tctx| {
+                transl_modtype(tctx, &env0, arena, arena.get_mod_type(*mty_idx))
+            })
         })?;
         dcl1.push(crate::types::typedtree::TypedModuleDeclaration {
             md_id: *id,
@@ -5341,7 +5343,10 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut dcl2 = Vec::with_capacity(decls.len());
     for ((name, name_loc, mty_idx, attrs, mb_loc), id) in decls.iter().zip(mod_ids.iter()) {
-        let typed_mty = transl_modtype(tctx, &env1, arena, arena.get_mod_type(*mty_idx))?;
+        // typemod.ml:965.
+        let typed_mty = with_warning_scope(tctx, arena, attrs, true, |tctx| {
+            transl_modtype(tctx, &env1, arena, arena.get_mod_type(*mty_idx))
+        })?;
         dcl2.push(crate::types::typedtree::TypedModuleDeclaration {
             md_id: *id,
             md_name: Located {
@@ -12394,7 +12399,21 @@ fn type_module_type_of<'a>(
 
 /// Translate a parsed module type to a typed module type.
 /// This creates the structural tree needed for sexp output.
+///
+/// It runs in the warning scope of the module type's attributes
+/// (typemod.ml:728).
 fn transl_modtype<'a>(
+    tctx: &mut TypeCheckContext<'a>,
+    env: &Env,
+    arena: &'a ParseArena,
+    smty: &crate::parser::ast::ModuleType,
+) -> TypeModResult<crate::types::typedtree::ModuleType> {
+    with_warning_scope(tctx, arena, &smty.pmty_attributes, true, |tctx| {
+        transl_modtype_unscoped(tctx, env, arena, smty)
+    })
+}
+
+fn transl_modtype_unscoped<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
     arena: &'a ParseArena,
@@ -12736,8 +12755,11 @@ fn transl_signature_items<'a>(
             PSigDesc::Psig_module(md) => {
                 let name_str = arena.get_string(md.pmd_name.txt).to_string();
                 let id = ctx.create_ident(&name_str);
+                // typemod.ml:835.
                 let typed_mty =
-                    transl_modtype(tctx, &sig_env, arena, arena.get_mod_type(md.pmd_type))?;
+                    with_warning_scope(tctx, arena, &md.pmd_attributes, true, |tctx| {
+                        transl_modtype(tctx, &sig_env, arena, arena.get_mod_type(md.pmd_type))
+                    })?;
                 // Add module to sig_env so subsequent items (Psig_open etc.) can find it.
                 // This matches OCaml's transl_sig: `let newenv = Env.enter_module_declaration id md env`.
                 // OCaml compiler/ml/typemod.ml:806-834 uses the
@@ -12832,8 +12854,11 @@ fn transl_signature_items<'a>(
                 })
             }
             PSigDesc::Psig_include(incl) => {
+                // typemod.ml:888.
                 let typed_mty =
-                    transl_modtype(tctx, &sig_env, arena, arena.get_mod_type(incl.pincl_mod))?;
+                    with_warning_scope(tctx, arena, &incl.pincl_attributes, true, |tctx| {
+                        transl_modtype(tctx, &sig_env, arena, arena.get_mod_type(incl.pincl_mod))
+                    })?;
                 let include_sig = freshened_signature_from_module_type(
                     tctx,
                     &sig_env,
@@ -16108,8 +16133,10 @@ fn type_structure_item<'a>(
             for ((name, name_loc, inner_expr, _, attrs, mb_loc), decl) in
                 rec_bindings.iter().zip(dcl2.iter())
             {
-                let typed_inner =
-                    type_module_expr(tctx, &rec_env, arena, arena.get_mod_expr(*inner_expr))?;
+                // typemod.ml:1620.
+                let typed_inner = with_warning_scope(tctx, arena, attrs, true, |tctx| {
+                    type_module_expr(tctx, &rec_env, arena, arena.get_mod_expr(*inner_expr))
+                })?;
                 body_bindings.push((
                     name.clone(),
                     *name_loc,
