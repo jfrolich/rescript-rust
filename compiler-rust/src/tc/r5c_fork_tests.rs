@@ -298,7 +298,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     use Missing::{Assert, Async, LiteralSpread, LocalException};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
-    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
+    use Missing::{Exception, ExtensionPattern, Sequence, Template};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
@@ -372,7 +372,10 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("exception E(int)\nlet x = E(1)", Exception),
         ("exception F = Not_found", Exception),
         ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
-        ("let f = g => try g() catch { | _ => 1 }", Try),
+        (
+            "let f = g => try g() catch { | Not_found => 1 | _ => 2 }",
+            ExtensionPattern,
+        ),
         ("let f = g => { g(); 1 }", Sequence),
         ("let f = x => `a${x}`", Template),
         ("let f = x => [1, ...x]", LiteralSpread),
@@ -818,6 +821,34 @@ fn a_loop_compiles_as_todays() {
     let runtime = format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\"");
     let library = Library::new(&[("Pervasives", &runtime)]);
     compile_as_todays(&library, &[&["Pervasives"]], LOOPS);
+}
+
+const TRIES: &[&str] = &[
+    "let f = g => try g() catch { | _ => 1 }",
+    "let h = g => try g() catch { | e => (e, 1) }",
+    "let f = (g, h, p, q) => try g(1) catch { | e if p(e) => 2 | _ if q(g(3)) => 4 | e => h(e) }",
+    "let f = g => try g() catch { | _ => 1 } finally { g()->ignore }",
+    "let f = (g, h, k) => try g() catch { | e => h(e) } finally { k(g()) }",
+    "let f = (g, h) => try g() finally { h() }",
+    "let f = (g, h) => try { try g() catch { | e => h(e) } } catch { | _ => 2 }",
+    "let f = (g, h) => try g() catch { | e => try h(e) catch { | _ => 1 } }",
+    "let f = (g, x) => { let y = try g(x) catch { | _ => x }\n(y, x) }",
+    "let f = (c, g) => while c() { try { if g() { break } } catch { | _ => continue } }",
+    "let f = (c, g) => c ? @a try g() catch { | _ => 1 } : 2",
+];
+
+/// A `try` whose handlers name no exception: guards, `finally`, and one in another.
+#[test]
+fn a_try_compiles_as_todays() {
+    let runtime = format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\"");
+    let library = Library::new(&[
+        ("Pervasives", &runtime),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], TRIES);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for

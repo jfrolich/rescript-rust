@@ -53,7 +53,6 @@ pub(crate) enum Missing {
     Raw,
     Regexp,
     Todo,
-    Try,
     Assert,
     LocalException,
     LocalModule,
@@ -91,6 +90,8 @@ pub(in crate::tc) enum Form<'a> {
     Array(ExprList),
     Dict(&'a [DictEntry]),
     Loop(Loop),
+    /// The body, the handlers and `finally`.
+    Try(ExprIdx, CaseList, Option<ExprIdx>),
 }
 
 /// A loop, or a jump in one.
@@ -162,6 +163,9 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_tuple(parts) => return Ok(Form::Tuple(*parts)),
         Parsed::Pexp_array(parts) => return Ok(Form::Array(*parts)),
         Parsed::Pexp_dict(entries) => return Ok(Form::Dict(entries)),
+        Parsed::Pexp_try((body, cases, finally)) => {
+            return Ok(Form::Try(*body, *cases, *finally));
+        }
         Parsed::Pexp_break => return Ok(Form::Loop(Loop::Break)),
         Parsed::Pexp_continue => return Ok(Form::Loop(Loop::Continue)),
         Parsed::Pexp_while(condition, body) => {
@@ -190,7 +194,6 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_raw(_) => Missing::Raw,
         Parsed::Pexp_regexp(_) => Missing::Regexp,
         Parsed::Pexp_todo(_) => Missing::Todo,
-        Parsed::Pexp_try(_) => Missing::Try,
         Parsed::Pexp_assert(_) => Missing::Assert,
         Parsed::Pexp_letexception(_) => Missing::LocalException,
         Parsed::Pexp_newtype(_) => Missing::LocallyAbstractType,

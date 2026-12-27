@@ -3,6 +3,7 @@
 //! parse tree, facts from the worker, declarations from the publication.
 
 mod builder;
+mod cases;
 mod dict;
 mod expressions;
 mod loops;

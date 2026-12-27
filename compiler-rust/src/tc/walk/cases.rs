@@ -125,7 +125,6 @@ impl<'a> Walker<'a> {
     /// `Pexp_try` (compiler/ml/typecore.ml:2909-2940): the body, the handlers, then
     /// `finally`. So the body says what the handlers are to be.
     pub(super) fn enter_try(&mut self, node: ExprIdx, body: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Try, walk);
         self.child(body, walk.expect(walk.expected))
     }
