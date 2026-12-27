@@ -381,8 +381,8 @@ pub(crate) enum Op {
     /// 1 of the second field) at the current level: an open row whose one
     /// field is `Reither (_, _, true, ref None)`, with the operand as its
     /// argument when bit 2 is set. With bit 3 the row is over the row
-    /// variable of the operand, when that is a variant: two variants with
-    /// one row variable. [`PARTIAL`].
+    /// variable of the operand, when that is a variant with one: two variants
+    /// with one row variable. [`PARTIAL`].
     Tag(u16, u8),
 }
 
@@ -1131,9 +1131,10 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                     follow.push(if rng.below(2) == 0 { Op::Generalize(next) } else { Op::GeneralizeStructure(next) });
                     Op::Tag(a, rng.below(8) as u8)
                 }
-                // Two variants over one row variable, copied together. No
-                // other operation of a case sees them: the plain copy
-                // makes two variants of them, OCaml's one (section 8.14).
+                // Two variants over one row variable, copied together by
+                // each of the copies, and a tag given to the first of the
+                // two in the copy: OCaml's copy has one variant, so the
+                // other has the tag too (section 8.14). The case ends there.
                 9 | 10 => {
                     let mut end = vec![Op::BeginDef, Op::Instance(value)];
                     let part = next + 1;
@@ -1148,7 +1149,19 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                         1 => Op::GeneralizeStructure(part + 2),
                         _ => Op::Var,
                     });
-                    end.push(Op::Partial(part + 2));
+                    let (copied, source) = (part + 3, part + 2);
+                    match rng.below(4) {
+                        0 => end.push(Op::Partial(source)),
+                        copy => {
+                            end.push(if copy == 1 { Op::Correct(source) } else { Op::Copy(source) });
+                            end.extend([
+                                Op::Copy(copied),
+                                Op::Child(copied + 1, 0),
+                                Op::Tag(a, rng.below(8) as u8),
+                                Op::Unify(copied + 2, copied + 3),
+                            ]);
+                        }
+                    }
                     ops.extend(end);
                     return ops;
                 }
@@ -1750,7 +1763,12 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
                 let operand = operands[operand as usize];
                 let row_more = match *ctx.get_desc(ctx.repr(operand)) {
                     TypeDesc::Tvariant(row) if flags & 8 != 0 => {
-                        ctx.repr(crate::types::btype::row_more(ctx, &ctx.row_desc(row)))
+                        let more = ctx.repr(crate::types::btype::row_more(ctx, &ctx.row_desc(row)));
+                        if matches!(&*ctx.get_desc(more), TypeDesc::Tvar(..)) {
+                            more
+                        } else {
+                            ctx.new_var(None)
+                        }
                     }
                     _ => ctx.new_var(None),
                 };
@@ -2643,8 +2661,11 @@ impl New {
                 let c = &mut self.checker;
                 let root = c.g.repr(operand);
                 let node = c.g.nodes[root.0 as usize];
-                let more = if flags & 8 != 0 && c.is_variant(node) {
-                    c.end_of_row(node).2
+                let end = (flags & 8 != 0 && c.is_variant(node)).then(|| c.end_of_row(node).2);
+                let more = if let Some(end) = end
+                    && c.g.nodes[end.0 as usize].tag() == VAR
+                {
+                    end
                 } else {
                     let level = c.g.level;
                     c.g.push(Node { head: super::graph::VAR, level, a: NONE, b: 0 })

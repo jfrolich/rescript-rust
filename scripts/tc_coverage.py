@@ -93,6 +93,7 @@ REASONS = [
     "MissingType",
     "ModulePath",
     "ExpansionLimit",
+    "ConstrainedRecursion",
 ]
 
 
