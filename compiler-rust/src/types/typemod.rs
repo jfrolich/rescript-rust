@@ -6160,14 +6160,17 @@ fn lookup_module_path_for_module_expr<'a>(
 }
 
 /// Look up a module-type path by longident in the module-type namespace.
-/// This mirrors OCaml `Typetexp.find_modtype` / `transl_modtype_longident`.
+/// This mirrors `Env.lookup_modtype` (env.ml:1022-1036): the path and the
+/// attributes of the declaration, and nothing reported.
+/// Cost: one environment lookup; a copy of the attributes, which most module
+/// types have none of.
 pub fn lookup_modtype_path_by_lid(
     lid: &crate::parser::longident::Longident,
     arena: &ParseArena,
     env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-) -> Option<Path> {
+) -> Option<(Path, Vec<crate::types::decl::Attribute>)> {
     use crate::parser::longident::Longident;
 
     match lid {
@@ -6177,13 +6180,13 @@ pub fn lookup_modtype_path_by_lid(
             // is `Pident id`, an opened one `Pdot (root, name, pos)`.
             env.find_modtype_with_path(modtype_name)
                 .ok()
-                .map(|(path, _)| path)
+                .map(|(path, mtd)| (path, mtd.mtd_attributes.clone()))
         }
         Longident::Ldot(prefix, submodtype_idx) => {
             let submodtype_name = arena.get_string(*submodtype_idx);
             // env.ml:1091-1099: `Pdot (p, s, pos)` around the path
             // `lookup_module_descr` returns for the prefix.
-            if let Some(path) = crate::types::typecore::with_module_descr_for_lid(
+            if let Some(found) = crate::types::typecore::with_module_descr_for_lid(
                 prefix,
                 arena,
                 env,
@@ -6192,19 +6195,20 @@ pub fn lookup_modtype_path_by_lid(
                 |lookup_path, components| {
                     components
                         .lookup_qualified_modtype(submodtype_name, ctx)
-                        .map(|_| {
-                            ctx.create_ast_dotted(
+                        .map(|(_, mtd)| {
+                            let path = ctx.create_ast_dotted(
                                 arena,
                                 *lookup_path,
                                 *submodtype_idx,
                                 crate::types::path::NOPOS,
-                            )
+                            );
+                            (path, mtd.mtd_attributes)
                         })
                 },
             )
             .flatten()
             {
-                return Some(path);
+                return Some(found);
             }
             let parent_path = lookup_module_path_by_lid(prefix, arena, env, pers_env, ctx)?;
             crate::types::typecore::lookup_modtype_in_resolved_path(
@@ -6214,19 +6218,27 @@ pub fn lookup_modtype_path_by_lid(
                 pers_env,
                 ctx,
             )
-            .map(|(resolved_parent_path, _)| Path::pdot(resolved_parent_path, submodtype_name))
+            .map(|(resolved_parent_path, mtd)| {
+                (Path::pdot(resolved_parent_path, submodtype_name), mtd.mtd_attributes)
+            })
         }
         Longident::Lapply(_, _) => None,
     }
 }
 
+/// `find_component Env.lookup_modtype` of `Typetexp.find_modtype`
+/// (typetexp.ml:138-143): the module type or the error of its absence. A
+/// deprecated one is the caller's to report, with
+/// `typecore::note_modtype_use`: OCaml's approximation of a recursive module's
+/// type runs without warnings (typemod.ml:584-585).
+/// Cost: that of `lookup_modtype_path_by_lid`.
 fn lookup_modtype_path_or_error(
     tctx: &mut TypeCheckContext<'_>,
     lid: &crate::parser::longident::Longident,
     loc: LocIdx,
     arena: &ParseArena,
     env: &Env,
-) -> TypeModResult<Path> {
+) -> TypeModResult<(Path, Vec<crate::types::decl::Attribute>)> {
     // `Env.lookup_modtype` (env.ml:1022-1036) only goes through
     // `lookup_module_descr` for the module prefix of a dotted path; a bare
     // name is looked up among module types.
@@ -6237,10 +6249,10 @@ fn lookup_modtype_path_or_error(
             TypeCoreError::IllegalReferenceToRecursiveModule { loc },
         ));
     }
-    if let Some(path) =
+    if let Some(found) =
         lookup_modtype_path_by_lid(lid, arena, env, &mut tctx.persistent_env, tctx.type_ctx)
     {
-        return Ok(path);
+        return Ok(found);
     }
     // `Typetexp.find_modtype` narrows the error to an unbound module prefix
     // (typetexp.ml `find_component` / `narrow_unbound_lid_error`).
@@ -9903,7 +9915,7 @@ fn translate_module_type_to_decl_with_typed_hint<'a>(
                 crate::types::env::OpenLookupKind::Modtype,
                 None,
             );
-            let path = lookup_modtype_path_or_error(tctx, &longident, mty.pmty_loc, arena, env)?;
+            let (path, _) = lookup_modtype_path_or_error(tctx, &longident, mty.pmty_loc, arena, env)?;
             Ok(DeclMty::MtyIdent(path))
         }
         PMtyDesc::Pmty_functor(args) => {
@@ -10295,7 +10307,7 @@ fn approx_modtype_rec<'a>(
                 crate::types::env::OpenLookupKind::Modtype,
                 Some(mty.pmty_loc),
             );
-            let path = lookup_modtype_path_or_error(tctx, &longident, mty.pmty_loc, arena, env)?;
+            let (path, _) = lookup_modtype_path_or_error(tctx, &longident, mty.pmty_loc, arena, env)?;
             Ok(DeclMty::MtyIdent(path))
         }
         PMtyDesc::Pmty_alias(lid) => {
@@ -12406,7 +12418,9 @@ fn transl_modtype<'a>(
                 crate::types::env::OpenLookupKind::Modtype,
                 Some(smty.pmty_loc),
             );
-            let path = lookup_modtype_path_or_error(tctx, &longident, smty.pmty_loc, arena, env)?;
+            let (path, attributes) =
+                lookup_modtype_path_or_error(tctx, &longident, smty.pmty_loc, arena, env)?;
+            crate::types::typecore::note_modtype_use(tctx, smty.pmty_loc, &path, &attributes)?;
             TMtyDesc::Tmty_ident(path, *lid)
         }
         PMtyDesc::Pmty_signature(sig_items) => {

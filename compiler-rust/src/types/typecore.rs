@@ -4206,14 +4206,14 @@ fn transl_type_aux(
                 crate::types::env::OpenLookupKind::Modtype,
                 Some(loc),
             );
-            let pack_path = match crate::types::typemod::lookup_modtype_path_by_lid(
+            let (pack_path, attributes) = match crate::types::typemod::lookup_modtype_path_by_lid(
                 &longident,
                 tctx.arena,
                 env,
                 &mut tctx.persistent_env,
                 ctx,
             ) {
-                Some(path) => path,
+                Some(found) => found,
                 None => {
                     let alternatives = crate::types::typemod::unbound_modtype_alternatives(
                         &longident,
@@ -4230,6 +4230,10 @@ fn transl_type_aux(
                 }
             };
 
+            // OCaml finds the module type twice, in the constrained type below
+            // and by itself after the fields (typetexp.ml:575, 578), and both
+            // report a deprecated one.
+            note_modtype_use(tctx, loc, &pack_path, &attributes)?;
             // typetexp.ml:572-576: translate the module type
             // `create_package_mty true` builds, whose `with type` constraints
             // go through `merge_constraint`.
@@ -4260,6 +4264,8 @@ fn transl_type_aux(
                 lids.push(tctx.resolve_lid(field_lid.txt).clone());
                 args.push(field_type_ref);
             }
+
+            note_modtype_use(tctx, loc, &pack_path, &attributes)?;
 
             let package_ty = ctx.new_type(TypeDesc::Tpackage {
                 path: pack_path,
@@ -8477,6 +8483,25 @@ pub(crate) fn note_type_use(
         Some(crate::types::context::DeprecatedContext::Reference),
     )?;
     if let Some(warning) = deprecated_warning_for_type(path, decl)
+        .map_err(|loc| invalid_escape_at(tctx.type_ctx, loc))?
+    {
+        tctx.report_warning(loc, warning);
+    }
+    Ok(())
+}
+
+/// What the use of a looked-up module type records (typetexp.ml:144,
+/// `check_deprecated` without a context). Look-ups the checker makes for
+/// itself do not go through here.
+/// Cost: O(1) plus a scan of the declaration's attributes.
+pub(crate) fn note_modtype_use(
+    tctx: &mut TypeCheckContext<'_>,
+    loc: LocIdx,
+    path: &Path,
+    attributes: &[crate::types::decl::Attribute],
+) -> TypeCoreResult<()> {
+    record_deprecated_used(tctx, loc, attributes, None)?;
+    if let Some(warning) = deprecated_warning_for_path(path, attributes)
         .map_err(|loc| invalid_escape_at(tctx.type_ctx, loc))?
     {
         tctx.report_warning(loc, warning);
