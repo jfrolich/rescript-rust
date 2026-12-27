@@ -30787,25 +30787,3 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   compares exactly first, then without the sharing of closed nodes: functions, tuples and
   constructors with nothing else below them. It prints and counts those, at most 1 of 3,000. Every
   other test, and `RESCRIPT_CHECKER=both`, is exact. Held by `equal_names_are_shared_otherwise`.
-
-- **Z-2, to be repaired.** The new checker also shares where OCaml and today's checker do not, without an
-  operator:
-
-  ```rescript
-  // Enc.res
-  external string: string => JSON.t = "%identity"
-  external run: (string => unit) => unit = "r"
-  let same = (a: 'a, b: 'a) => ()
-  // Case.res
-  let f = status => {
-    Enc.run(e => Enc.same(status, Enc.string(e)))
-    Enc.string("")
-  }
-  ```
-
-  The parameter and the result are one node in the new checker and two in the others. Cause known:
-  `type_statement` expands the head of each statement (compiler/ml/typecore.ml:4784), which goes
-  through `check_abbrev_env` (compiler/ml/ctype.ml:1163) also for a `unit`, and so forgets the
-  expansions of the function around the first call. `Walker::leave_statement` returns before that
-  for a type that is `unit`. The repair follows. Until then the count of the generated test cannot
-  tell this from Z-1.

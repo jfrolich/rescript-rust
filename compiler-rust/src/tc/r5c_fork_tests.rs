@@ -286,7 +286,7 @@ pub(super) fn both_or_refused(
 /// [`both_or_refused`], and when the two differ, once more without the sharing of closed
 /// nodes in what is published (CHECKER_DEPARTURES.md, Z-1). The caller counts those, as
 /// this does not say why two nodes are one: the operand of an operator and a step of
-/// today's checker are known, and so is a statement of type `unit`, which is to be repaired (Z-2).
+/// today's checker are known.
 pub(super) fn both_but_for_sharing(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
@@ -417,6 +417,74 @@ fn equal_names_are_shared_otherwise() {
             both(registry, options.clone(), false, text).is_err(),
             "{text}"
         );
+    }
+}
+
+/// Which names are one node after a function that has a scope of its own: an instance
+/// links to the node the expansion memo holds (compiler/ml/ctype.ml:779), and OCaml
+/// forgets that at the next expansion in another environment (1163), also where there is
+/// nothing to expand. Whether the two `t` are one is read from OCaml's `.cmi`.
+///
+/// Wrong bodies: `Walker::leave_statement`, `Walker::construct_types` and, for `{}`,
+/// `Walker::enter_record` without `Checker::check_env`.
+#[test]
+fn a_scope_that_is_left_shares_no_name() {
+    let mut library = Library::new(&[
+        ("Real", "type t = Null | Text(string)"),
+        ("Json", "type t = Real.t"),
+    ]);
+    let enc = "external string: string => Json.t = \"%identity\"
+external run: (string => unit) => unit = \"r\"
+let same = (a: 'a, b: 'a) => ()
+type opt = {x?: int}
+type v = A | B
+external then: (string => unit, 'a) => 'a = \"a\"
+external with: (string => unit, 'b, 'a) => 'a = \"b\"
+external option: (string => unit, option<int>, 'a) => 'a = \"c\"
+external list: (string => unit, list<int>, 'a) => 'a = \"d\"
+external record: (string => unit, opt, 'a) => 'a = \"e\"
+external constant: (string => unit, v, 'a) => 'a = \"f\"";
+    let options = options(CheckerChoice::Old, &[], "-a");
+    library.add("Enc", enc, &options).expect("a library");
+    let same = "e => Enc.same(a, Enc.string(e))";
+    let end = "Enc.string(\"\")";
+    for (body, shared) in [
+        // A statement.
+        (format!("{{ Enc.run({same}); {end} }}"), false),
+        (
+            format!("{{ Enc.run({same}); Enc.run({same}); {end} }}"),
+            false,
+        ),
+        (
+            format!("{{ while false {{ Enc.run({same}) }}; {end} }}"),
+            false,
+        ),
+        (
+            format!("{{ for _ in 0 to 1 {{ Enc.run({same}) }}; {end} }}"),
+            false,
+        ),
+        (format!("{{ Enc.same(a, Enc.string(\"\")); {end} }}"), true),
+        // An argument between them.
+        (format!("Enc.then({same}, {end})"), true),
+        (format!("Enc.with({same}, 1, {end})"), true),
+        (format!("Enc.constant({same}, A, {end})"), true),
+        (format!("Enc.option({same}, None, {end})"), false),
+        (format!("Enc.option({same}, Some(1), {end})"), false),
+        (format!("Enc.list({same}, list{{}}, {end})"), false),
+        (format!("Enc.record({same}, {{}}, {end})"), false),
+    ] {
+        let text = format!("let f = a => {body}");
+        let same = both(&library.registry, options.clone(), false, &text);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!(same.road, Road::New, "{text}");
+        let unit = outcome(&library.registry, &options, false, &text)
+            .expect("compiled")
+            .0;
+        let ocaml = match shared {
+            true => "value f: &0((&1(Json.t)) => @1)\n",
+            false => "value f: &0((&1(Json.t)) => &2(Json.t))\n",
+        };
+        assert!(unit.signature.contains(ocaml), "{text}\n{}", unit.signature);
     }
 }
 
