@@ -291,6 +291,10 @@ pub(super) fn both(
         && old.reads.is_subset(&new.reads)
         && old.stored == new.stored
     {
+        println!(
+            "reads by name of the new road alone: {}",
+            new.reads.len() - old.reads.len()
+        );
         new.reads.clone_from(&old.reads);
     }
     if old != new {
@@ -405,9 +409,8 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Async, LiteralSpread};
-    use Missing::{Coercion, HiddenMember, HiddenModule, LocalModule, Object};
-    use Missing::{PatternSpread, PolyVariant, Template};
+    use Missing::{Async, Coercion, HiddenMember, HiddenModule, LocalModule, Object};
+    use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
             "Far",
@@ -462,18 +465,21 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
             PolyVariant,
         ),
         (
-            "module M = {let x = 1}\nmodule N = {let f = x => assert(x)}",
-            Assert,
+            "module M = {let x = 1}\nmodule N = {let f = async x => x}",
+            Async,
         ),
         // Below an open, of either kind.
         ("open Far\nlet x = o", Object),
         ("let f = () => {open Far\ntag}", PolyVariant),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
-        // In a sequence, after one with a tree.
-        ("let f = (g, x) => { let y = `a${x}`; g(y); y }", Template),
-        ("let f = x => `a${x}`", Template),
-        ("let f = x => [1, ...x]", LiteralSpread),
-        ("let f = x => assert(x)", Assert),
+        // These have a tree, what is in them has none.
+        (
+            "let f = (g, x) => { let y = `a${(x :> string)}`; g(y); y }",
+            Coercion,
+        ),
+        ("let f = x => `a${(x :> string)}`", Coercion),
+        ("let f = x => [1, ...(x :> array<int>)]", Coercion),
+        ("let f = x => assert((x :> bool))", Coercion),
         ("let f = async x => x", Async),
         ("let f = async p => await p", Async),
         // An alias publishes nothing, a local one neither.
@@ -1216,6 +1222,8 @@ const MODULES: &[&str] = &[
     "module L = Low\ntype t = L.t",
     // Two written types around one expression, the inner one lost with its node.
     "module L = Low\nmodule M = {type t = L.t}\nlet x = ({(A: L.t)}: M.t)\nmodule I = L.In\nlet y = ({(E: I.u)}: Low.In.u)",
+    // A template, and raw code, which the parser makes a module of its own.
+    "module M = {let x = \"a\"\nlet t = `b${x}`\nlet r: int = %raw(\"1\")\nmodule N = {let f = () => (t, r)}}\nlet y = (M.t, M.r, M.N.f())",
     // Exceptions: the place of what is after one, one from inside, beside, below and through
     // an alias, before and after its module has ended, and one of its name in another.
     "module M = {exception E(int)\nlet a = 1\nexception F = E\nlet b = E(2)\nlet f = x => switch x { | E(n) => n | F(_) => a | _ => 0 }}\nlet y = (M.a, M.b, M.E(3), M.F(4))\nlet g = x => switch x { | M.E(n) => n | _ => M.f(x) }\nmodule N = M\nlet z = N.E(5)\nexception G = N.F",
@@ -1717,6 +1725,80 @@ fn generated_forms_of_control_compile_as_todays() {
         println!("{form}: {with}");
         assert!(with >= 100, "{form}: {with}");
     }
+}
+
+/// Templates and tagged ones. The last three have a letter of two bytes, which the source
+/// has as two characters, an escape that means nothing, which only a tag may have, and
+/// attributes.
+const TEMPLATES: &[&str] = &[
+    "let a = ``\nlet b = `x`\nlet c = `a b`",
+    "let f = (x, y) => `a${x}b${y}`\nlet g = (x, y) => `${x}${y}`\nlet h = x => `${x}`",
+    "let g = x => `${`${x}`}`\nlet h = g(`1`)\nlet i = `a${`b`}c${\"d\"}`",
+    "let f = (g, x) => `${g(x)}${switch x { | Some(y) => y | None => `none` }}${if g(None) > \"\" { \"1\" } else { `2` }}`",
+    "type r = {s: string}\nlet f = (r, n) => {s: `${r.s}, ${(n: string)}`}\nlet g = r => (`${r.s}`, [`a`, r.s])",
+    "let f = x => switch x { | `a` => 1 | \"b\" => 2 | _ => 3 }",
+    "let f = (~x=`d`, y) => `${x}:${y}`\nlet g = f(~x=\"a\", _)\nlet h = f(\"b\")",
+    "@module(\"m\") external tag: taggedTemplate<int, string> = \"tag\"\nlet f = x => tag`a${x}b${1}`\nlet g = tag``",
+    "let f = (tag: taggedTemplate<'a, 'b>, x) => (tag`${x}`, tag``)\nlet g = (p, x) => { let t: taggedTemplate<string, int> = p(x); t`${x}${`in ${x}`}` }",
+    "let c = `\u{c3}\u{a9}\\n\\u{1F600} \\\\ \"q\" 'r' \\` \\${`\nlet f = x => `\n  \u{c3}\u{a9}${x}\n\t`",
+    "@module(\"m\") external tag: taggedTemplate<int, string> = \"tag\"\nlet f = x => tag`\\u${x}\\x`",
+    "@module(\"m\") external tag: taggedTemplate<int, string> = \"tag\"\nlet f = x => tag`a\\n${x}\\t\\u{41}\\`\\${`",
+    "let f = (g, x) => (@a `a${x}`, @b g`${@c x}`)",
+];
+
+#[test]
+fn a_template_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], TEMPLATES);
+}
+
+/// Arrays and lists with spreads.
+const SPREADS: &[&str] = &[
+    "let f = x => [1, ...x]\nlet g = (x, y) => [...x, 1, 2, ...y, ...x, 3]\nlet h = x => [...x]",
+    "let f = (x, y) => [...[...x, 1], ...[y]]\nlet g = (x, y) => [...[], ...x, ...[y]]",
+    "let f = x => list{...x, 1}\nlet g = (x, y) => list{1, ...x, 2, 3, ...y, ...x}",
+    "let f = (x, y) => list{...x, ...y}\nlet g = (x, y) => list{y, ...x, y, 2, y}\nlet h = x => list{1, 2, ...x}",
+    "let f = (g, x) => [g(1), ...x, g(2), ...switch g(3) { | y if y > 1 => [y] | _ => [] }]",
+    "let f = (g, x, y) => (@a [@b g(y), ...@c y], @d list{@e 1, ...@f x, @g 2})",
+    "type t<'a> = {l: list<'a>, a: array<list<int>>}\nlet f = r => {l: list{...r.l, 1, ...r.l}, a: [list{1}, ...r.a, list{...r.l, 2}]}",
+    "let f = x => switch list{...x, 1, ...x} { | list{a, ..._} => a | list{} => 0 }",
+];
+
+#[test]
+fn a_literal_with_spreads_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        ("Primitive_array", "let spread = (a: array<array<'a>>) => a"),
+        ("Primitive_list", "let spread = (a: array<list<'a>>) => a"),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], SPREADS);
+}
+
+/// `assert`. `assert(false)` has any type.
+const ASSERTS: &[&str] = &[
+    "let f = x => assert(x)\nlet g = () => assert(1 > 2)\nlet h = () => assert(false)",
+    "let f = c => c ? 1 : assert(false)\nlet g = x => switch x { | Some(y) => `${y}` | None => assert(false) }",
+    "let f = (g, x) => { let _ = assert(g(x)); let y = @a assert(x > 1); y }",
+];
+
+#[test]
+fn an_assertion_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], ASSERTS);
+}
+
+/// The code of `%raw`: a value, functions, of a type of its own and in other forms.
+const RAWS: &[&str] = &[
+    "let x: int = %raw(`1 + 2`)\nlet f: (int, int) => int = %raw(`function (a, b) { return a + b }`)\nlet y = f(x, 2)",
+    "let f = x => {\n  let g: string => string = %raw(\"a => a\")\n  `${g(x)}${%raw(\"'3'\")}`\n}\nlet g = () => (%raw(\"undefined\"): option<int>)",
+    "let x: string = %raw(`'a'`)\nlet y: string = %raw(`'\u{c3}\u{a9}'`)",
+    "let f: 'a. 'a => 'a = %raw(`x => x`)\nlet g = (f(1), f(`a`))\nlet h = %raw(`null`)",
+];
+
+#[test]
+fn raw_code_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], RAWS);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for
@@ -2425,14 +2507,15 @@ fn linear() {
             })
         });
         println!("{shape}: {small} {large}");
-        // Whether a value of a module is hidden is asked before and at its publication, a
-        // binary search of the module's members each time: 4 steps more at ten times as many.
-        let searches = match shape {
-            "values of a module" => 2 * 4 * 10_000,
+        // Whether a value of a module is hidden is asked by `rows::missing` and by the
+        // publication: a binary search of the module's members each, which has at most this
+        // many steps. All other steps of the shape are linear, as every other shape is whole.
+        let searches = |values: u64| match shape {
+            "values of a module" => 2 * values * u64::from(values.ilog2() + 1),
             _ => 0,
         };
         // What a unit costs whatever its size is no part of a line.
-        let bound = 10 * small + 1_000 + searches;
+        let bound = 10 * (small - searches(1_000)) + searches(10_000) + 1_000;
         assert!(large <= bound, "{shape}: {small} {large}");
     }
 }

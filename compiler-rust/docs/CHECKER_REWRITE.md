@@ -17033,6 +17033,12 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     exceptions (`Form::LetException`, `ItemForm::Exception`, the constructor and the cases of one). An exception of
     the unit has the path of its binder, one of another unit that of its declaration. `exception F = E` has types of
     its own (compiler/ml/typedecl.ml:1704); which `E` it is `Rows::rebinds` says.
+    *Templates* (`Form::Template`, `Form::Tagged`, `rows/templates.rs`): the values are the children, the tag
+    before them. The text comes from the parse tree: of a template decoded, which the walk checked, of a
+    tagged one as written, since there an escape may mean nothing.
+    *Arrays and lists with spreads* (`Form::Spread`, `rows/spreads.rs`): the elements are the children. The tree has the
+    parts that are concatenated (`Ast_spread.parts`, ast_spread.ml:47): what is spread, and literals of the items
+    between, which no row has. They get the type of the whole.
 
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
