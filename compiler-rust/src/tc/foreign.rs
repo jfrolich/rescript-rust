@@ -281,6 +281,14 @@ pub struct ForeignTypes {
     /// `NONE`. The entries are kept for the worker, what they hold is the
     /// unit's: [`ForeignTypes::reset`] takes back what `rows` lists.
     slots: Vec<u32>,
+    /// Where the entries of each unit in `path_types` start, as `bases`.
+    path_bases: Bases,
+    /// By [`Bases::entry`] of a `paths` row: the type index of what it names in a type
+    /// read without an alias before it, or `NONE`. As in `slots` the entries are the
+    /// worker's and what they hold is the unit's, listed in `paths`.
+    path_types: Vec<u32>,
+    /// The entries of `path_types` this unit wrote.
+    paths: Vec<u32>,
     /// The types entered in this unit.
     pub rows: Vec<ForeignType>,
     /// The entries of `slots` that name a type this unit declares
@@ -323,14 +331,24 @@ pub struct ForeignTypes {
 }
 
 impl ForeignTypes {
+    /// The lengths of the tables by path.
+    #[cfg(test)]
+    pub fn path_lengths(&self) -> [usize; 2] {
+        [self.path_types.len(), self.paths.len()]
+    }
+
     /// Forget the unit: the entries it wrote, by its own list, and the list.
-    /// O(types entered + exceptions named + values used + what `instances` has), 1 step each; no pool is freed. `bases`, `slots` and
+    /// O(types entered + exceptions named + values used + what `instances` has and
+    /// paths read), 1 step each; no pool is freed. `bases`, `slots` and
     /// `predefined` are the worker's, `forward` is dated by `generation`,
     /// which only grows. The pattern names every field.
     pub fn reset(&mut self) {
         let ForeignTypes {
             bases,
             slots,
+            path_bases: _,
+            path_types,
+            paths,
             rows,
             stand_ins,
             value_slots,
@@ -362,6 +380,11 @@ impl ForeignTypes {
                 slots[at.expect("a row has an entry") as usize] = NONE;
             }
         }
+        for at in paths.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            path_types[at as usize] = NONE;
+        }
         for at in stand_ins.drain(..) {
             #[cfg(test)]
             super::steps::tick();
@@ -382,6 +405,7 @@ impl ForeignTypes {
     pub fn live(&self) -> usize {
         let named = |slots: &[u32]| slots.iter().filter(|&&slot| slot != NONE).count();
         named(&self.slots)
+            + named(&self.path_types)
             + named(&self.value_slots)
             + self.instances.live()
             + self.exception_rows.len()
@@ -1146,10 +1170,50 @@ impl ForeignTypes {
     /// A path that starts in the signature that declares the type or value has
     /// the spelling of `origin` before it, any other is as published
     /// (`prefix_idents`, compiler/ml/env.ml:1506-1555: what an outer
-    /// signature declares was given its unit's path before). Its cost is
+    /// signature declares was given its unit's path before).
+    ///
+    /// Cost: 1 step for a path this unit has read when `origin` has no instance:
+    /// what it names is then decided by the row alone (R5b-1, CHECKER_REWRITE.md
+    /// 10.22). Else [`ForeignTypes::walk_named`]. The first time a worker asks for a
+    /// unit, an entry for each of its `paths` rows is filled with `NONE`.
+    fn named_in(
+        &mut self,
+        c: &mut Checker,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        origin: Origin,
+        path: u32,
+    ) -> Result<u32, Declined> {
+        if origin.instance != NONE {
+            return self.walk_named(c, scopes, source, origin, path);
+        }
+        let at = match self.path_bases.entry(origin.unit, path) {
+            Some(at) => at as usize,
+            None => {
+                let first = self.path_types.len();
+                let segment = &scopes.units[origin.unit as usize].segment;
+                self.path_bases.set(origin.unit, first as u32);
+                self.path_types
+                    .resize(first + segment.signature.paths.len(), NONE);
+                first + path as usize
+            }
+        };
+        let known = self.path_types[at];
+        if known != NONE {
+            #[cfg(test)]
+            super::steps::tick();
+            return Ok(known);
+        }
+        let named = self.walk_named(c, scopes, source, origin, path)?;
+        self.path_types[at] = named;
+        self.paths.push(at as u32);
+        Ok(named)
+    }
+
+    /// [`ForeignTypes::named_in`] by the path itself. Its cost is
     /// `Scopes::published_type`, [`Instances::enter`] a module from the
     /// first alias on, and [`ForeignTypes::row`].
-    fn named_in(
+    fn walk_named(
         &mut self,
         c: &mut Checker,
         scopes: &mut Scopes,
@@ -1393,16 +1457,18 @@ fn shared_node(segment: &Segment, parent: Option<u32>, ty: Ty) -> Ty {
 mod bases {
     use super::NONE;
 
-    /// By unit of the worker: the first of its entries in `ForeignTypes::slots`, or
-    /// `NONE` while no unit this worker checked entered a type of it, by whatever
-    /// spelling. The field is this module's, so that nobody counts from an
-    /// absent base: `NONE + 11` is entry 10, the one of another declaration.
+    /// By unit of the worker: the first of its entries in `ForeignTypes::slots`, one a
+    /// declaration, or in `ForeignTypes::path_types`, one a `paths` row. `NONE` while
+    /// no unit this worker checked needed one, by whatever spelling. The field
+    /// is this module's, so that nobody counts from an absent base: `NONE + 11` is
+    /// entry 10, the one of another declaration.
     #[derive(Default)]
     pub(super) struct Bases(Vec<u32>);
 
     impl Bases {
-        /// The entry of a declaration, or `None` while its unit has none. O(1):
-        /// one load and its bounds test.
+        /// The entry of a declaration or a path, or `None` while its unit has none.
+        /// O(1): one load and its bounds test. A row past the unit's last would be
+        /// an entry of another unit: the callers read theirs from its segment.
         #[inline]
         pub(super) fn entry(&self, unit: u32, declaration: u32) -> Option<u32> {
             let base = self.0.get(unit as usize).copied().unwrap_or(NONE);
