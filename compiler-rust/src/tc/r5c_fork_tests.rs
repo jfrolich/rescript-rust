@@ -694,6 +694,7 @@ fn named_units() -> Library {
             "Primitive_exceptions",
             "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
         ),
+        ("Primitive_promise", PROMISES),
     ])
 }
 
@@ -712,6 +713,7 @@ fn a_body_has_the_type_of_the_whole() {
         let same = both(&library.registry, plain.clone(), false, text);
         let same = same.unwrap_or_else(|difference| panic!("{difference}"));
         println!("{:?} {:?}: {text}", same.road, same.answer);
+        assert_eq!(same.error, None, "{text}");
     }
 }
 
