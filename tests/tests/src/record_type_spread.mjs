@@ -22,6 +22,22 @@ let DeepSub = {
   }
 };
 
+let Original = {};
+
+let inner = {
+  name: "b"
+};
+
+let ofModule = {
+  inner: inner
+};
+
+let Kinds = {};
+
+function sameKind(a, b) {
+  return a === b;
+}
+
 let v = {
   y: 3,
   x: 3
@@ -65,6 +81,17 @@ let v3 = {
   d: undefined
 };
 
+let Alias;
+
+let throughAlias = {
+  inner: {
+    name: "a"
+  },
+  count: 1
+};
+
+let KindsAlias;
+
 export {
   getY,
   getX,
@@ -75,5 +102,13 @@ export {
   v1,
   v2,
   v3,
+  Original,
+  Alias,
+  throughAlias,
+  inner,
+  ofModule,
+  Kinds,
+  KindsAlias,
+  sameKind,
 }
 /* No side effect */
