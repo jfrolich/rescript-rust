@@ -101,6 +101,48 @@ fn a_type_declared_in_a_module_type_has_no_path() {
     }
 }
 
+/// The modules around the types are walked once, not once a type, through an alias too.
+#[test]
+fn whether_types_have_a_path_is_linear() {
+    const DEPTH: usize = 50;
+    for alias in [false, true] {
+        for n in [1_000u64, 10_000] {
+            let mut dep: String = (0..DEPTH)
+                .map(|at| format!("module M{at} = {{\n"))
+                .collect();
+            dep.extend((0..n).map(|at| format!("type t{at}\n")));
+            dep.push_str(&"}\n".repeat(DEPTH));
+            dep.push_str("module K = M0\n");
+            let library = Library::new(&[("Dep", &dep)]);
+            let mut side = library.worker();
+            let first = if alias { "K" } else { "M0" };
+            let inner: String = (1..DEPTH).map(|at| format!(".M{at}")).collect();
+            let mut text = format!("open Dep.{first}{inner}\n");
+            text.extend((0..n).map(|at| format!("type u{at} = t{at}\n")));
+            let asked = walked(&mut side, &[], &text, |side| {
+                let worker = &mut side.worker;
+                // One through an alias has a row for its declaration as well.
+                let rows = worker.st.foreign.rows.len() as u64;
+                assert!((n..=2 * n).contains(&rows), "{rows}");
+                let steps = [(); 2].map(|()| {
+                    steps::scope(|| {
+                        let publisher = &mut worker.publisher;
+                        assert!(publisher.names_all(&worker.scopes, &worker.st.foreign));
+                    })
+                });
+                (rows, steps)
+            });
+            let (rows, [first, again]) = asked.expect("checked");
+            println!("alias {alias}, {n}, {rows} rows: {first} {again}");
+            let depth = DEPTH as u64;
+            assert!(
+                first <= rows + 4 * depth && again <= rows + 2 * depth,
+                "{first} {again}"
+            );
+        }
+    }
+}
+
 /// The exported values of the unit held, in order: binder and type.
 fn exported(side: &NewSide) -> Vec<(Binder, Ty)> {
     let worker = &side.worker;
