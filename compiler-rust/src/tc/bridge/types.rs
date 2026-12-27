@@ -21,6 +21,7 @@ use crate::name::Name;
 use crate::types::context::TypeContext;
 use crate::types::decl_loc::DeclLoc;
 use crate::types::path::Path;
+use crate::types::predef;
 use crate::types::type_expr::{TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
 
 /// No node: the null reference of `TypeExprRef` is that of a real one.
@@ -121,6 +122,16 @@ impl<'a> Types<'a> {
         let name = Key(self.scopes.binders.key[binder.0 as usize]).name();
         let stamp = unit_stamp(stamp_of(self.scopes, binder.0));
         Ident::new(self.name(name), stamp, IdentFlags::NONE)
+    }
+
+    /// The path of an exception of the unit or a predefined one, by its binder. As
+    /// [`Types::ident`]; a predefined one is found by its name.
+    pub(crate) fn exception_path(&self, binder: Binder) -> Path {
+        if binder.0 >= self.scopes.frozen.binders {
+            return Path::pident(self.ident(binder));
+        }
+        let name = Key(self.scopes.binders.key[binder.0 as usize]).name();
+        Path::pident(predef::exception(self.scopes.names.text(name)))
     }
 
     /// How many type indices there are. O(1).

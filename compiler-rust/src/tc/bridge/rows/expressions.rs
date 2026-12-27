@@ -4,13 +4,17 @@
 use super::super::super::decl::{MEMBER_ARGS_SHIFT, MEMBER_OPTIONAL, predefined_index};
 use super::super::super::graph::NONE;
 use super::super::super::pattern::literal;
-use super::super::super::scope::Resolved;
+use super::super::super::scope::{Binder, Resolved};
 use super::super::super::walk::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
-use super::super::forms::{self, Form, asked};
+use super::super::forms::{self, Form, PatForm, asked};
 use super::builder::{Builder, noloc};
-use crate::parse_arena::{ExprIdx, LocIdx};
-use crate::parser::ast::{self, ExpressionDesc as Parsed, FunParam, PexpFun, RecFlag};
+use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, Located, PosIdx};
+use crate::parser::ast::{
+    self, DictEntry, ExpressionDesc as Parsed, FunParam, PexpFun, RecFlag, SpreadElement,
+    SpreadKind,
+};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
+use crate::string_literal::template_from_source;
 use crate::types::asttypes::ArgLabel;
 use crate::types::decl_loc::DeclLoc;
 use crate::types::path::Path;
@@ -20,12 +24,13 @@ use crate::types::typecore::{
     convert_arg_label_for_ctx, make_none_constructor, make_some_constructor,
 };
 use crate::types::typedtree::{
-    ApplyArg, Case, Expression, ExpressionDesc, FunctionParam, Partial, Pattern, PatternDesc,
-    TExprIdx, TPatIdx, TVbList, ValueBinding,
+    ApplyArg, Case, DictEntry as TypedDictEntry, Expression, ExpressionDesc, FunctionParam,
+    Partial, Pattern, PatternDesc, TExprIdx, TPatIdx, TVbList, ValueBinding,
 };
 use std::sync::Arc;
 
 const OPTION: u32 = predefined_index("option");
+const LIST: u32 = predefined_index("list");
 /// The bit of `ExprRow::resolved` of a match (`walk::cases::switch_row`).
 const PARTIAL: u32 = 1 << 31;
 
@@ -141,6 +146,36 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Tuple(parts) | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
             }
+            Form::Break | Form::Continue => {}
+            Form::Sequence(first, second) | Form::While(first, second) => {
+                self.children([first, second]);
+            }
+            Form::For(_, [low, high], _, body) => self.children([low, high, body]),
+            Form::ForOf(_, collection, body, _) => self.children([collection, body]),
+            Form::Template(template) => self.children(template.values.iter().copied()),
+            Form::Tagged(template) => {
+                self.child(template.tag);
+                self.children(template.values.iter().copied());
+            }
+            Form::Dict(entries) => self.children(entries.iter().map(|entry| match entry {
+                DictEntry::Pdict_entry(_, value) | DictEntry::Pdict_spread(value) => *value,
+            })),
+            Form::Spread(_, elements) => {
+                let elements = parsed.spread_element_list(elements);
+                self.children(elements.iter().map(|element| element.expr()));
+            }
+            Form::Assert(condition) => self.child(condition),
+            Form::Try(body, cases, finally) => {
+                self.child(body);
+                for case in parsed.case_list(cases) {
+                    self.children(case.pc_guard);
+                    self.child(case.pc_rhs);
+                }
+                self.children(finally);
+            }
+            Form::LetException(_, below) => self.child(below),
+            // The walk typed the whole and nothing in it.
+            Form::Raw(..) => {}
         }
     }
 
@@ -219,20 +254,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 ExpressionDesc::Texp_ifthenelse(made[0], made[1], Some(made[2]))
             }
             Form::Match(_, cases) => {
-                let written = parsed.case_list(cases);
-                let mut cases = Vec::with_capacity(written.len());
-                let mut rest = made[1..].iter().copied();
-                for case in written {
-                    let root = self.root(case.pc_lhs);
-                    cases.push(Case {
-                        c_lhs: self.pattern(root),
-                        c_guard: case.pc_guard.map(|_| rest.next().expect("a guard")),
-                        c_rhs: rest.next().expect("a body"),
-                    });
-                }
-                let cases = self.typed.push_cases(cases);
+                let [values, exceptions] = self.cases(parsed.case_list(cases), &made[1..]);
                 let partial = partial(row.resolved & PARTIAL != 0);
-                ExpressionDesc::Texp_match(made[0], cases, TCaseList::EMPTY, partial)
+                ExpressionDesc::Texp_match(made[0], values, exceptions, partial)
             }
             Form::Construct(lid, parts) => {
                 let (_, tuple) = self.arguments(node, parsed.expr_list(parts.txt));
@@ -266,6 +290,76 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             }
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
+            Form::Sequence(..) => ExpressionDesc::Texp_sequence(made[0], made[1]),
+            Form::Break => ExpressionDesc::Texp_break,
+            Form::Continue => ExpressionDesc::Texp_continue,
+            Form::While(..) => ExpressionDesc::Texp_while(made[0], made[1]),
+            Form::For(index, _, direction, _) => {
+                let index = self.root(index);
+                let ident = self.loop_variable(index, "_for");
+                let index = self.pattern(index);
+                ExpressionDesc::Texp_for(ident, index, made[0], made[1], direction, made[2])
+            }
+            Form::ForOf(variable, _, _, awaits) => {
+                let written = Box::new(parsed.get_pat(variable).clone());
+                let root = self.root(variable);
+                if awaits {
+                    let ident = self.loop_variable(root, "_for_await_of");
+                    ExpressionDesc::Texp_for_await_of(ident, written, made[0], made[1])
+                } else {
+                    let ident = self.loop_variable(root, "_for_of");
+                    ExpressionDesc::Texp_for_of(ident, written, made[0], made[1])
+                }
+            }
+            Form::Template(template) => {
+                let segments = template.source_segments.iter().map(|source| {
+                    template_from_source(parsed.get_string(source.txt))
+                        .expect("the walk refused the text")
+                });
+                ExpressionDesc::Texp_template {
+                    segments: segments.collect(),
+                    values: self.typed.push_expr_list(made),
+                }
+            }
+            Form::Tagged(template) => {
+                let sources = template.raw_sources.iter();
+                ExpressionDesc::Texp_tagged_template {
+                    tag: made[0],
+                    raw_sources: sources
+                        .map(|source| parsed.get_string(source.txt).to_string())
+                        .collect(),
+                    values: self.typed.push_expr_list(&made[1..]),
+                }
+            }
+            Form::Dict(entries) => {
+                let entries = entries.iter().zip(made).map(|(entry, &value)| match entry {
+                    DictEntry::Pdict_entry(key, _) => TypedDictEntry::Tdict_entry(
+                        Located {
+                            txt: parsed.get_string(key.txt).to_string(),
+                            loc: key.loc,
+                        },
+                        value,
+                    ),
+                    DictEntry::Pdict_spread(_) => TypedDictEntry::Tdict_spread(value),
+                });
+                ExpressionDesc::Texp_dict(self.typed.push_dict_entries(entries))
+            }
+            Form::Spread(kind, elements) => {
+                let elements = parsed.spread_element_list(elements);
+                let parts = self.spread_parts(kind, elements, made, ty);
+                ExpressionDesc::Texp_spread(kind, self.typed.push_expr_list(&parts))
+            }
+            Form::Assert(_) => ExpressionDesc::Texp_assert(made[0]),
+            Form::Try(_, cases, finally) => {
+                let [handlers, _] = self.cases(parsed.case_list(cases), &made[1..]);
+                let finally = finally.map(|_| *made.last().expect("a finally"));
+                ExpressionDesc::Texp_try(made[0], handlers, finally)
+            }
+            Form::LetException(declared, _) => {
+                let declared = self.local_exception(declared, row.resolved);
+                ExpressionDesc::Texp_letexception(declared, made[0])
+            }
+            Form::Raw(module, code) => self.raw(module, code, ty),
         };
         let typed = Expression::new(desc, expression.pexp_loc, ty, self.env);
         let typed = self.typed.with_exp_attributes(typed, attributes);
@@ -273,9 +367,124 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     }
 
     /// A node without attributes. O(1).
-    fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
+    pub(super) fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
         let typed = Expression::new(desc, loc, ty, self.env);
         self.typed.push_expr(typed)
+    }
+
+    /// The cases of a `switch` or a `try`, whose guards and bodies `made` starts with: those
+    /// of the values and those of the exceptions (`split_cases`,
+    /// compiler/ml/typecore.ml:2870-2876). 1 step a case and [`Builder::pattern`].
+    fn cases(&mut self, written: &[ast::Case], made: &[TExprIdx]) -> [TCaseList; 2] {
+        let mut values = Vec::with_capacity(written.len());
+        let mut exceptions = Vec::new();
+        let mut made = made.iter().copied();
+        for case in written {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            let (pattern, list) = match self.parsed.get_pat(case.pc_lhs).ppat_desc {
+                ast::PatternDesc::Ppat_exception(below) => (below, &mut exceptions),
+                _ => (case.pc_lhs, &mut values),
+            };
+            let root = self.root(pattern);
+            list.push(Case {
+                c_lhs: self.pattern(root),
+                c_guard: case.pc_guard.map(|_| made.next().expect("a guard")),
+                c_rhs: made.next().expect("a body"),
+            });
+        }
+        [values, exceptions].map(|cases| self.typed.push_cases(cases))
+    }
+
+    /// The variable of a loop, at `root` of the pool; `_` is a new one named `unnamed`
+    /// (compiler/ml/typecore.ml:3441, 3506). O(1).
+    fn loop_variable(&self, root: u32, unnamed: &str) -> crate::ident::Ident {
+        let pat = self.held.w.pats.rows[root as usize];
+        match asked(forms::pattern(pat)) {
+            PatForm::Variable => self.types.ident(Binder(pat.a)),
+            _ => self.ctx.create_ident(unnamed),
+        }
+    }
+
+    /// The arrays or lists of type `ty` that a literal with spreads concatenates
+    /// (`Ast_spread.parts`, compiler/ml/ast_spread.ml:47): what is spread, and between
+    /// them a literal of the items, which a list puts before the next spread. `made` are the
+    /// elements. The walk typed those and none of these literals, whose places are
+    /// ghosts. 1 step an element.
+    fn spread_parts(
+        &mut self,
+        kind: SpreadKind,
+        elements: &[SpreadElement],
+        made: &[TExprIdx],
+        ty: TypeExprRef,
+    ) -> Vec<TExprIdx> {
+        let parsed = self.parsed;
+        let place = |element: &SpreadElement| parsed.get_expr(element.expr()).pexp_loc;
+        let mut parts = Vec::new();
+        // The first item since the last spread.
+        let mut from = 0;
+        for (at, element) in elements.iter().enumerate() {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            let spread = matches!(element, SpreadElement::Pspread(_));
+            if !spread && at + 1 < elements.len() {
+                continue;
+            }
+            let end = if spread { at } else { at + 1 };
+            let items = &made[from..end];
+            match kind {
+                SpreadKind::Spread_array => {
+                    if let ([first, ..], [.., last]) = (&elements[from..end], &elements[from..end])
+                    {
+                        let (start, _) = self.span(place(first));
+                        let (_, stop) = self.span(place(last));
+                        let desc = ExpressionDesc::Texp_array(self.typed.push_expr_list(items));
+                        let loc = parsed.push_typecheck_ghost_span(start, stop);
+                        parts.push(self.node(desc, loc, ty));
+                    }
+                    if spread {
+                        parts.push(made[at]);
+                    }
+                }
+                SpreadKind::Spread_list => {
+                    let (_, stop) = self.span(place(element));
+                    let mut tail = if spread {
+                        made[at]
+                    } else {
+                        let loc = parsed.push_typecheck_ghost_span(stop, stop);
+                        self.list_part(parsed.expr_nil(), 0, &[], loc, ty)
+                    };
+                    for (item, &value) in elements[from..end].iter().zip(items).rev() {
+                        let (start, _) = self.span(place(item));
+                        let loc = parsed.push_typecheck_ghost_span(start, stop);
+                        tail = self.list_part(parsed.expr_cons(), 1, &[value, tail], loc, ty);
+                    }
+                    parts.push(tail);
+                }
+            }
+            from = at + 1;
+        }
+        parts
+    }
+
+    /// Where a location starts and ends. O(1).
+    fn span(&self, loc: LocIdx) -> (PosIdx, PosIdx) {
+        (self.parsed.loc_start_idx(loc), self.parsed.loc_end_idx(loc))
+    }
+
+    /// `[]` or `::`, the constructor at `position` of a list, of `parts`. O(1).
+    fn list_part(
+        &mut self,
+        lid: LidentIdx,
+        position: u32,
+        parts: &[TExprIdx],
+        loc: LocIdx,
+        ty: TypeExprRef,
+    ) -> TExprIdx {
+        let constructor = self.constructor_of(LIST, position);
+        let parts = self.typed.push_expr_list(parts);
+        let desc = ExpressionDesc::Texp_construct(Located { txt: lid, loc }, constructor, parts);
+        self.node(desc, loc, ty)
     }
 
     /// The bindings of an item, bodies included.

@@ -5,16 +5,18 @@
 //! the types has to say here whether it has a tree, and one said to have a tree does not
 //! compile until the builders make it. A form without one sends the unit by the old road.
 
-use super::super::pattern::{IMPLICIT_OPTION, Pat, PatKind, REST};
+use super::super::pattern::{EXTENSION, IMPLICIT_OPTION, Pat, PatKind, REST};
 use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
+use super::super::walk::raw::{RawCode, raw_code};
 use crate::parse_arena::{
     CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
-    StrIdx, TypeList, VbList,
+    PatIdx, SpreadElementList, StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun,
-    RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
+    Attributes, Constant, CoreTypeDesc, DictEntry, DirectionFlag, ExpressionDesc as Parsed,
+    ExtensionConstructor, PexpApply, PexpBraces, PexpFun, PexpTaggedTemplate, PexpTemplate,
+    RecFlag, SpreadKind, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -36,8 +38,6 @@ pub(crate) enum Missing {
     Coercion,
     /// A pattern `...t` or `#...t`.
     PatternSpread,
-    /// A pattern on an extensible type.
-    ExtensionPattern,
     /// A mark on a pattern that [`pattern`] does not know.
     PatternMark,
     /// A module as a value, or its type.
@@ -46,18 +46,9 @@ pub(crate) enum Missing {
     Substitution,
     Async,
     LocallyAbstractType,
-    Sequence,
     Jsx,
-    Template,
-    Dict,
-    LiteralSpread,
-    Loop,
-    Raw,
     Regexp,
     Todo,
-    Try,
-    Assert,
-    LocalException,
     LocalModule,
     LocalOpen,
     Extension,
@@ -65,10 +56,7 @@ pub(crate) enum Missing {
     Module,
     /// `open M`, as an item.
     Open,
-    /// An exception: the item, and what no function here sees, `Rows::unbridged`. That is
-    /// a `switch` with a case `exception _` or `exception e`, whose pattern has no mark, so
-    /// that it would be a case of the value, and an exception that is built, `Not_found`
-    /// or `Failure("")`, which is a constructor by its syntax. (R5b-6)
+    /// The unit names an exception of another one.
     Exception,
     /// The walk declined the item.
     Item,
@@ -91,6 +79,24 @@ pub(in crate::tc) enum Form<'a> {
     SetField(ExprIdx, Located<LidentIdx>, ExprIdx),
     Tuple(ExprList),
     Array(ExprList),
+    Sequence(ExprIdx, ExprIdx),
+    Break,
+    Continue,
+    While(ExprIdx, ExprIdx),
+    /// The index, the bounds and the body.
+    For(PatIdx, [ExprIdx; 2], DirectionFlag, ExprIdx),
+    /// The variable, the collection, the body, and whether it is `for await`.
+    ForOf(PatIdx, ExprIdx, ExprIdx, bool),
+    Template(&'a PexpTemplate),
+    Tagged(&'a PexpTaggedTemplate),
+    Dict(&'a [DictEntry]),
+    Spread(SpreadKind, SpreadElementList),
+    Assert(ExprIdx),
+    /// The body, the handlers and `finally`.
+    Try(ExprIdx, CaseList, Option<ExprIdx>),
+    LetException(&'a ExtensionConstructor, ExprIdx),
+    /// The module of a `%raw` and what is in it.
+    Raw(&'a StringLoc, RawCode<'a>),
 }
 
 /// Whether each `let` has its type beside the pattern, if any, and none of its own
@@ -108,7 +114,7 @@ fn plain(arena: &ParseArena, bindings: &[ValueBinding]) -> Result<(), Missing> {
 
 /// O(1); a function one lookup, a `let` one a binding.
 pub(in crate::tc) fn expression<'a>(
-    arena: &ParseArena,
+    arena: &'a ParseArena,
     desc: &'a Parsed,
 ) -> Result<Form<'a>, Missing> {
     Err(match desc {
@@ -148,32 +154,44 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_setfield(set) => return Ok(Form::SetField(set.0, set.1, set.2)),
         Parsed::Pexp_tuple(parts) => return Ok(Form::Tuple(*parts)),
         Parsed::Pexp_array(parts) => return Ok(Form::Array(*parts)),
+        Parsed::Pexp_sequence(first, rest) => return Ok(Form::Sequence(*first, *rest)),
+        Parsed::Pexp_break => return Ok(Form::Break),
+        Parsed::Pexp_continue => return Ok(Form::Continue),
+        Parsed::Pexp_while(condition, body) => return Ok(Form::While(*condition, *body)),
+        Parsed::Pexp_for(parts) => {
+            let (index, low, high, direction, body) = **parts;
+            return Ok(Form::For(index, [low, high], direction, body));
+        }
+        Parsed::Pexp_for_of(parts) => return Ok(Form::ForOf(parts.0, parts.1, parts.2, false)),
+        Parsed::Pexp_for_await_of(parts) => {
+            return Ok(Form::ForOf(parts.0, parts.1, parts.2, true));
+        }
+        Parsed::Pexp_template(template) => return Ok(Form::Template(template)),
+        Parsed::Pexp_tagged_template(template) => return Ok(Form::Tagged(template)),
+        Parsed::Pexp_dict(entries) => return Ok(Form::Dict(entries)),
+        Parsed::Pexp_spread(kind, elements) => return Ok(Form::Spread(*kind, *elements)),
+        Parsed::Pexp_assert(condition) => return Ok(Form::Assert(*condition)),
+        Parsed::Pexp_try((body, cases, finally)) => {
+            return Ok(Form::Try(*body, *cases, *finally));
+        }
+        Parsed::Pexp_letexception(parts) => return Ok(Form::LetException(&parts.0, parts.1)),
+        Parsed::Pexp_letmodule(parts) => match raw_code(arena, parts) {
+            Some(code) => return Ok(Form::Raw(&parts.0, code)),
+            None => Missing::LocalModule,
+        },
         Parsed::Pexp_variant(_) => Missing::PolyVariant,
         Parsed::Pexp_object_get(_)
         | Parsed::Pexp_object_set(_)
         | Parsed::Pexp_object_literal(_) => Missing::Object,
         Parsed::Pexp_coerce(_) => Missing::Coercion,
-        Parsed::Pexp_sequence(..) => Missing::Sequence,
         Parsed::Pexp_jsx_element(_) => Missing::Jsx,
-        Parsed::Pexp_template(_) | Parsed::Pexp_tagged_template(_) => Missing::Template,
-        Parsed::Pexp_dict(_) => Missing::Dict,
-        Parsed::Pexp_spread(..) => Missing::LiteralSpread,
         Parsed::Pexp_await(_) => Missing::Async,
-        Parsed::Pexp_break
-        | Parsed::Pexp_continue
-        | Parsed::Pexp_while(..)
-        | Parsed::Pexp_for(_)
-        | Parsed::Pexp_for_of(_)
-        | Parsed::Pexp_for_await_of(_) => Missing::Loop,
-        Parsed::Pexp_raw(_) => Missing::Raw,
+        // The pass before the checker takes it.
+        Parsed::Pexp_raw(_) => Missing::Extension,
         Parsed::Pexp_regexp(_) => Missing::Regexp,
         Parsed::Pexp_todo(_) => Missing::Todo,
-        Parsed::Pexp_try(_) => Missing::Try,
-        Parsed::Pexp_assert(_) => Missing::Assert,
-        Parsed::Pexp_letexception(_) => Missing::LocalException,
         Parsed::Pexp_newtype(_) => Missing::LocallyAbstractType,
         Parsed::Pexp_pack(_) => Missing::Package,
-        Parsed::Pexp_letmodule(_) => Missing::LocalModule,
         Parsed::Pexp_open(_) => Missing::LocalOpen,
         Parsed::Pexp_extension(_) => Missing::Extension,
     })
@@ -196,21 +214,25 @@ pub(in crate::tc) enum PatForm {
 }
 
 /// The marks of a pattern (`Pat::flags`) the tree has no node for, and why.
-const MARKS: [(u8, Missing); 4] = {
-    use super::super::pattern::{EXTENSION, FROM_SPREAD, TAGGED, TYPE_SPREAD};
+const MARKS: [(u8, Missing); 3] = {
+    use super::super::pattern::{FROM_SPREAD, TAGGED, TYPE_SPREAD};
     [
         (FROM_SPREAD, Missing::PatternSpread),
         (TYPE_SPREAD, Missing::PatternSpread),
         (TAGGED, Missing::PolyVariant),
-        (EXTENSION, Missing::ExtensionPattern),
     ]
 };
 
-/// O(1). Of the marks two have a tree: the implicit `Some`, whose row is the constructor's,
-/// and the `...rest` of a record, which the record's node has.
+/// O(1). Of the marks three have a tree: the implicit `Some`, whose row is the constructor's,
+/// the `...rest` of a record, which the record's node has, and that of an exception.
 /// Any other bit, one this file does not know as well, has none.
 pub(in crate::tc) fn pattern(pat: Pat) -> Result<PatForm, Missing> {
-    let with_tree = IMPLICIT_OPTION | if pat.kind == PatKind::Record { REST } else { 0 };
+    let with_tree = IMPLICIT_OPTION
+        | match pat.kind {
+            PatKind::Record => REST,
+            PatKind::Construct => EXTENSION,
+            _ => 0,
+        };
     let marks = pat.flags & !with_tree;
     if marks != 0 {
         let known = MARKS.iter().find(|mark| marks & mark.0 != 0);
@@ -286,6 +308,7 @@ pub(in crate::tc) enum ItemForm<'a> {
     Values(RecFlag, &'a [ValueBinding]),
     Evaluated(ExprIdx, &'a Attributes),
     Declared(&'a ValueDescription),
+    Exception(&'a ExtensionConstructor),
     Nothing,
 }
 
@@ -301,11 +324,11 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
             return Ok(ItemForm::Evaluated(expression, attributes));
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
+        Item::Exception(declared) => return Ok(ItemForm::Exception(declared)),
         Item::Nothing => return Ok(ItemForm::Nothing),
         Item::Derived(_) => Missing::Derived,
         Item::Module(_) => Missing::Module,
         Item::Open(_) => Missing::Open,
-        Item::Exception(_) => Missing::Exception,
         Item::Declined(_) => Missing::Item,
     })
 }

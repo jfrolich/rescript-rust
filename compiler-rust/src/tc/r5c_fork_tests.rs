@@ -296,14 +296,13 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
+    use Missing::{Async, Exception};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
-    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
             "Far",
-            "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
+            "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]\nexception E",
         ),
         ("Primitive_promise", PROMISES),
         // What the JavaScript of the programs imports.
@@ -311,7 +310,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
             "Primitive_exceptions",
             "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
         ),
-        ("Primitive_array", "let spread = (a: array<'a>) => a"),
     ]);
     let texts = [
         ("let x = #a", PolyVariant),
@@ -347,38 +345,10 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("open Far\nlet x = 1", Open),
         ("let f = () => {open Far\n1}", LocalOpen),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
-        // A `switch` with a tree, but for the cases of exceptions: they would be cases of
-        // the value. Only a named exception marks its pattern.
-        (
-            "let f = g => switch g() { | exception _ => 1 | n => n }",
-            Exception,
-        ),
-        (
-            "let f = g => switch g() { | n => (n, None) | exception e => (0, Some(e)) }",
-            Exception,
-        ),
-        (
-            "let f = g => switch g() { | exception _ => 1 | true => 2 | false => 3 }",
-            Exception,
-        ),
-        (
-            "let f = g => switch g() { | exception Not_found => 1 | n => n }",
-            ExtensionPattern,
-        ),
-        // Constructors by their syntax.
-        ("let x = Not_found", Exception),
-        ("let x = Failure(\"a\")", Exception),
-        ("exception E(int)", Exception),
-        ("exception E(int)\nlet x = E(1)", Exception),
-        ("exception F = Not_found", Exception),
-        ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
-        ("let f = g => try g() catch { | _ => 1 }", Try),
-        ("let f = c => while c() { () }", Loop),
-        ("let f = g => { g(); 1 }", Sequence),
-        ("let f = x => `a${x}`", Template),
-        ("let x = dict{\"a\": 1}", Dict),
-        ("let f = x => [1, ...x]", LiteralSpread),
-        ("let f = x => assert(x)", Assert),
+        // Those of another unit, wherever one is named.
+        ("let x = Far.E", Exception),
+        ("exception F = Far.E", Exception),
+        ("let f = g => try g() catch { | Far.E => 1 }", Exception),
         ("let f = async x => x", Async),
         ("let f = async p => await p", Async),
         // An alias publishes nothing, a local one neither.
@@ -442,8 +412,9 @@ fn a_mark_the_tree_does_not_know_has_no_form() {
         .err()
     };
     let marked = |flags| of(PatKind::Any, flags);
-    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | EXTENSION;
-    // A `...rest` has a tree at a record only.
+    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED;
+    // A `...rest` has a tree at a record only, an exception where a constructor is.
+    assert_eq!(of(PatKind::Construct, EXTENSION), None);
     assert_eq!(of(PatKind::Record, REST), None);
     assert_eq!((marked(0), marked(IMPLICIT_OPTION)), (None, None));
     for bit in (0..8).map(|at| 1u8 << at) {
@@ -717,6 +688,105 @@ fn a_written_promise_compiles_as_todays() {
         "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
     ];
     compile_as_todays(&library, &[&[]], &texts);
+}
+
+/// Sequences, loops, templates, dicts, literals with spreads and `assert`. (R5b-6)
+const SMALL: &[&str] = &[
+    "let f = g => { g(); g(); 1 }",
+    "let f = g => { let _ = g(1); g(2); let x = g(3); x }",
+    "let f = (g, c) => { if c { g() }; { g(); () }; (g(), 2) }",
+    "let f = (c, g) => while c() { g() }",
+    "let f = (c, g) => { while true { if c() { break }; if g() { continue }; ignore(g()) }; 1 }",
+    "let f = g => for i in 0 to 3 { g(i) }",
+    "let f = (g, a, b) => { for _ in a(1) downto b(2) { g() }; for _ in 0 to 1 { for _ in 1 to 2 { g() } } }",
+    "let f = (g, n) => for i in 0 to n { let i = (i, n); for j in 0 to 1 { g((i, j)) } }",
+    "let f = (g, n) => for i in 0 to n { g(() => i) }",
+    "let f = (g, xs: array<int>) => for x of xs { if x > 1 { continue }; g(x) }",
+    "let f = (g, xs: iterable<string>) => { for _ of xs { g() }; for _ of xs { g(); break } }",
+    "let f = (g, xs: asyncIterable<int>) => for await x of xs { g(x) }",
+    "let f = (g, xs: asyncIterable<int>) => for await _ of xs { g() }",
+    "let _for = 1\nlet f = g => for _ in 0 to _for { g(_for) }",
+    "let a = ``\nlet b = `x`\nlet c = `é\\n\\u{1F600} \\\\ \"q\" 'r'`",
+    "let f = (x, y) => `a${x}\\n${y}é`\nlet g = x => `${`${x}`}`\nlet h = f(`1`, \"2\")",
+    "@module(\"m\") external tag: taggedTemplate<int, string> = \"tag\"\nlet f = x => tag`a${x}\\nb${1}`\nlet g = tag`\\u`",
+    "let f = (tag: taggedTemplate<'a, 'b>, x) => (tag`${x}`, tag``)",
+    "let x: dict<int> = dict{}\nlet y = dict{\"a\": 1, \"b-c\": 2}\nlet f = z => dict{\"a\": z, ...y, \"é\": 3, ...x}",
+    "let f = x => [1, ...x]\nlet g = (x, y) => [...x, 1, 2, ...y, ...x, 3]\nlet h = x => [...x]\nlet i = (x, y) => [...[...x, 1], ...[y]]",
+    "let f = x => list{...x, 1}\nlet g = (x, y) => list{1, ...x, 2, 3, ...y, ...x}\nlet h = (x, y) => list{...x, ...y}\nlet i = x => list{...x, x, 2, x}",
+    "let f = x => assert(x)\nlet g = () => { assert(1 > 2); 1 }\nlet h = () => assert(false)\nlet i = c => c ? 1 : assert(false)",
+    "let f = (g, x) => { @a g(x); (@b `a${x}`, @c [...@d [x], x], @e dict{\"a\": x}) }",
+];
+
+#[test]
+fn a_small_construct_compiles_as_todays() {
+    let library = Library::new(&[
+        (
+            "Pervasives",
+            &format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\""),
+        ),
+        ("Primitive_array", "let spread = (a: array<array<'a>>) => a"),
+        ("Primitive_list", "let spread = (a: array<list<'a>>) => a"),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], SMALL);
+}
+
+/// Exceptions, `try`, `exception` cases and `%raw`. (R5b-6)
+const EXCEPTIONS: &[&str] = &[
+    "let x = Not_found\nlet y = Failure(\"a\")\nlet z = [x, y, End_of_file, Invalid_argument(\"b\")]",
+    "exception E(int)\nlet x = E(1)\nlet f = e => switch e { | E(n) if n > 1 => n | E(1 | 2) => 3 | E(n) => n | _ => 0 }",
+    "exception E(int, string)\nexception P((int, string))\nexception N\nlet f = e => switch e { | E(n, _) | P((n, _)) => n | P(p) => {\n  let (n, _) = p\n  n\n} | N => 1 | Failure(_) => 2 | _ => 0 }\nlet x = (E(1, \"a\"), P((1, \"a\")), P(1, \"b\"), N)",
+    "exception E(int)\nexception F = E\nexception G = Not_found\nexception H = F\nlet f = (a, b) => switch a { | F(n) | H(n) => n | G => 1 | _ => b }\nlet x = [F(1), G, H(2)]",
+    "exception Failure(int)\nlet x = Failure(1)\nlet f = e => switch e { | Failure(n) => n | _ => 0 }",
+    "let f = x => {\n  exception E(int)\n  x(E(1))\n}\nlet g = x => {\n  exception E(string)\n  exception F = E\n  exception E(int)\n  try x(E(1), F(\"a\")) catch { | E(n) => n | F(_) => 2 | _ => 0 }\n}",
+    "let f = g => try g() catch { | _ => 1 }\nlet h = g => try g() catch { | e => (e, 1) }",
+    "let f = (g, p) => try g() catch { | Not_found => 1 | Failure(s) if p(s) => 2 | Failure(\"x\" | \"y\") => 4 | _ => 3 }",
+    "let f = g => try g() catch { | Not_found => 1 } finally { ignore(g()) }",
+    "let f = (g, h) => {\n  try g() finally { h() }\n  1\n}",
+    "let f = g => try { try g() catch { | Not_found => 1 } } catch { | Failure(_) => 2 }",
+    "let f = (g, c) => while c() { try { if g() { break } } catch { | Not_found => continue | _ => () } }",
+    "let f = g => switch g() { | exception _ => 1 | n => n }",
+    "let f = g => switch g() { | n => (n, None) | exception e => (0, Some(e)) }",
+    "let f = g => switch g() { | exception _ => 1 | true => 2 | false => 3 }",
+    "let f = (g, p) => switch g() { | exception Not_found => 1 | n if p(n) => n | exception Failure(s) if p(2) => p(3) ? 1 : 0 | _ => 5 | exception (End_of_file | Division_by_zero) => 6 }",
+    "let f = g => switch g() { | (a, b) => a + b | exception Invalid_argument(_) => 0 }",
+    "exception A\nlet f = g => {\n  let r = switch g() { | exception A => None | x => Some(x) }\n  switch r { | Some(x) => x | None => 1 }\n}",
+    "let x: int = %raw(`1 + 2`)\nlet f: (int, int) => int = %raw(`function (a, b) { return a + b }`)\nlet y = f(x, 2)",
+    "let f = x => {\n  let g: int => int = %raw(\"a => a\")\n  g(x) + %raw(\"3\")\n}\nlet g = () => (%raw(\"undefined\"): option<int>)",
+    "let x: string = %raw(`'a'`)",
+];
+
+#[test]
+fn an_exception_compiles_as_todays() {
+    let library = Library::new(&[
+        (
+            "Pervasives",
+            &format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\""),
+        ),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], EXCEPTIONS);
+}
+
+/// An exception that an interface declares.
+#[test]
+fn an_exception_of_an_interface_compiles_as_todays() {
+    let library = Library::new(&[]);
+    let mut wrong = Vec::new();
+    for text in [
+        "exception E",
+        "type t = A\nexception E(t, int)\nlet x: exn\nexception F(string)",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, options, true, text, None) {
+            Ok(Road::New | Road::Unlinked) => {}
+            Ok(Road::Old) => wrong.push(format!("{text}\n--- by the old road")),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for
