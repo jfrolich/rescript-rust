@@ -12,13 +12,13 @@ tests/tests GadtMatch 1
 tests/tests Include 42
 tests/tests InlineRecord 37
 tests/tests Module 102
-tests/tests ModuleType 101
+tests/tests ModuleType 102
 tests/tests NamedVariant 1
 tests/tests Newtype 14
 tests/tests ObjectType 1
 tests/tests PackageType 1
 tests/tests PolyType 1
-tests/tests PolyVariantType 1
+tests/tests PolyVariantType 4
 tests/tests RecordSpread 6
 tests/tests RecursiveModule 8
 tests/tests VariantSpread 3

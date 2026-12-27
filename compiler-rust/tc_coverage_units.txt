@@ -320,6 +320,10 @@ tests/tests Compiled tests/tests/src/const_defs_test.res
 tests/tests Checked tests/tests/src/const_test.res
 tests/tests Compiled tests/tests/src/constant_constructor_equality.res
 tests/tests Compiled tests/tests/src/constant_switch_break.res
+tests/tests PolyVariantType tests/tests/src/constrained_tag_deduced.res
+tests/tests PolyVariantType tests/tests/src/constrained_tag_interface.res
+tests/tests PolyVariantType tests/tests/src/constrained_tag_interface.resi
+tests/tests ModuleType tests/tests/src/constrained_tag_interface_use.res
 tests/tests PolyVariantType tests/tests/src/constrained_variant_name.res
 tests/tests Checked tests/tests/src/constrained_variant_name_alias.res
 tests/tests ModuleType tests/tests/src/constrained_variant_name_test.res
