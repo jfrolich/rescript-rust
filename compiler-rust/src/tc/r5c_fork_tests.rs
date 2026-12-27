@@ -653,6 +653,35 @@ fn an_expression_compiles_as_todays() {
     }
 }
 
+/// The body of a case has the type of the whole, whichever of two equal names its own type
+/// has (compiler/ml/typecore.ml:4169).
+const EQUAL_NAMES: &[&str] = &[
+    "let f = c => switch c { | 1 => 1 | 2 => (2: Op.num) | _ => (3: Op.In.num) }",
+    "let f = (c, p: Op.num) => switch c { | 1 => p | 2 => (p: Op.In.num) | _ => 3 }",
+    "let f = (g, p: Op.num) => try p catch { | _ if g() => (1: Op.In.num) | _ => 2 }",
+    "let f = (g, p: Op.num) => switch g() { | exception _ => (1: Op.In.num) | 1 => p | n => n }",
+    "let f = (c, p: Op.num) => [switch c { | 1 => p | _ => { let x: Op.In.num = 1; x } }, 2]",
+];
+
+/// Units with types to name: `num` in two modules, and an abbreviation without its argument.
+fn named_units() -> Library {
+    Library::new(&[
+        (
+            "Op",
+            "type num = int\ntype drop<'a> = string\nmodule In = {type num = int}",
+        ),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ])
+}
+
+#[test]
+fn the_body_of_a_case_has_the_type_of_the_whole() {
+    compile_as_todays(&named_units(), &[&[]], EQUAL_NAMES);
+}
+
 /// Only the `None` made for an argument that is left out is compared without its type: one
 /// that is written has it, as an argument beside such a one and anywhere else.
 #[test]
