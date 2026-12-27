@@ -1,0 +1,1 @@
+- Accept the spread of a record of a module of the same file when the record is named through an alias of the module (`module N = M` and `{...N.t, y: int}`), and when a field has a type that the module declares: `module M = {type u = U type t = {x: u}}`, `type q = {...M.t}` and `{x: M.U}`.

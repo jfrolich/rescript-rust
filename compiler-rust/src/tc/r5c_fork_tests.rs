@@ -22,7 +22,9 @@ use crate::cmi::portable_types::{
     remap_signature_refs, signature_fingerprint,
 };
 use crate::context::IdGenerator;
-use crate::driver::checker_probe::{Answer, compiled, kept, last, read};
+use crate::driver::checker_probe::{
+    Answer, ask_node_types, compiled, kept, last, node_types, read,
+};
 use crate::driver::{
     CheckerChoice, CompilerOptions, compile_source_in_process,
     typecheck_interface_source_in_process,
@@ -33,6 +35,7 @@ use crate::parser::ast::{ExpressionDesc, StructureItemDesc};
 use crate::parser::code_frame::without_styles;
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
+use crate::types::node_types::{MADE_NONE, NodeTypes};
 use crate::types::thread_store::stores_made;
 use crate::types::type_expr::TypeExprRef;
 use std::collections::BTreeSet;
@@ -51,6 +54,10 @@ pub(super) struct Outcome {
     /// A road may load a unit the other does not when both read an item of it.
     whole: Vec<String>,
     reads: BTreeSet<String>,
+    /// What GenType makes of the unit and says of it, when `CompilerOptions` asks.
+    gentype: String,
+    /// The types of the nodes of the typed tree, those GenType reads apart.
+    types: NodeTypes,
 }
 
 /// Every reference of a published graph, by index of its node.
@@ -124,7 +131,8 @@ pub(super) fn outcome(
     interface: bool,
     text: &str,
 ) -> Result<(Outcome, Option<u64>), String> {
-    let (unit, javascript, warnings, loaded, reads) = if interface {
+    ask_node_types();
+    let (unit, javascript, warnings, loaded, reads, gentype) = if interface {
         let done =
             typecheck_interface_source_in_process(text, "Case.resi", "Case", options, registry);
         let done = done.map_err(|error| error.to_string())?;
@@ -135,6 +143,7 @@ pub(super) fn outcome(
             done.warnings,
             done.loaded_units,
             done.unit_reads,
+            format!("{:#?}", done.gentype),
         )
     } else {
         let done =
@@ -147,6 +156,7 @@ pub(super) fn outcome(
             done.warnings,
             loaded,
             reads,
+            format!("{:#?}", done.gentype),
         )
     };
     let unit = unit.expect("published");
@@ -164,6 +174,8 @@ pub(super) fn outcome(
             .filter(|unit| !read.contains_key(&crate::name::Name::new(unit)))
             .collect(),
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
+        gentype,
+        types: node_types().expect("the types of an accepted unit"),
     };
     Ok((outcome, followed))
 }
@@ -270,7 +282,7 @@ pub(super) fn both(
 }
 
 /// All that differ are told at once.
-fn none_differs(wrong: &[String]) {
+pub(super) fn none_differs(wrong: &[String]) {
     let count = wrong.len();
     assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
 }
@@ -371,10 +383,9 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Dict, LiteralSpread, LocalException, Loop};
+    use Missing::{Assert, LiteralSpread};
     use Missing::{Coercion, LocalModule, Module, Object};
-    use Missing::{Exception, ExtensionPattern, Template, Try};
-    use Missing::{PatternSpread, PolyVariant};
+    use Missing::{PatternSpread, PolyVariant, Template};
     let library = Library::new(&[
         (
             "Far",
@@ -423,43 +434,12 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("open Far\nlet x = o", Object),
         ("let f = () => {open Far\ntag}", PolyVariant),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
-        // A `switch` with a tree, but for the cases of exceptions: they would be cases of
-        // the value. Only a named exception marks its pattern.
-        (
-            "let f = g => switch g() { | exception _ => 1 | n => n }",
-            Exception,
-        ),
-        (
-            "let f = g => switch g() { | n => (n, None) | exception e => (0, Some(e)) }",
-            Exception,
-        ),
-        (
-            "let f = g => switch g() { | exception _ => 1 | true => 2 | false => 3 }",
-            Exception,
-        ),
-        (
-            "let f = g => switch g() { | exception Not_found => 1 | n => n }",
-            ExtensionPattern,
-        ),
-        // Constructors by their syntax.
-        ("let x = Not_found", Exception),
-        ("let x = Failure(\"a\")", Exception),
-        ("exception E(int)", Exception),
-        ("exception E(int)\nlet x = E(1)", Exception),
-        ("exception F = Not_found", Exception),
-        ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
-        ("let f = g => try g() catch { | _ => 1 }", Try),
-        ("let f = c => while c() { () }", Loop),
-        // In a sequence, before and after one with a tree.
-        ("let f = (g, c) => { g(); while c() { () }; 1 }", Loop),
+        // In a sequence, after one with a tree.
         ("let f = (g, x) => { let y = `a${x}`; g(y); y }", Template),
         ("let f = x => `a${x}`", Template),
-        ("let x = dict{\"a\": 1}", Dict),
         ("let f = x => [1, ...x]", LiteralSpread),
         ("let f = x => assert(x)", Assert),
         // Around and in what has a tree.
-        ("let f = async (p, c) => { while c() { await p }; 1 }", Loop),
-        ("let f = async p => try await p catch { | _ => 1 }", Try),
         ("let f = async p => assert(await p)", Assert),
         // An alias publishes nothing, a local one neither.
         ("let f = () => {module M = Far\n1}", Module),
@@ -522,8 +502,9 @@ fn a_mark_the_tree_does_not_know_has_no_form() {
         .err()
     };
     let marked = |flags| of(PatKind::Any, flags);
-    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | EXTENSION;
-    // A `...rest` has a tree at a record only.
+    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED;
+    // A `...rest` has a tree at a record only, an exception where a constructor is.
+    assert_eq!(of(PatKind::Construct, EXTENSION), None);
     assert_eq!(of(PatKind::Record, REST), None);
     assert_eq!((marked(0), marked(IMPLICIT_OPTION)), (None, None));
     for bit in (0..8).map(|at| 1u8 << at) {
@@ -669,6 +650,225 @@ fn an_expression_compiles_as_todays() {
         assert!(compiled(), "by the old road");
         let javascript = unit.expect("compiles").0.javascript;
         assert!(javascript.contains(import), "{javascript}");
+    }
+}
+
+/// The body of a case or a function has the type of the whole, whichever of two equal names
+/// its own type has (compiler/ml/typecore.ml:4906, 4169), and a `try` that of its body
+/// (2933).
+const EQUAL_NAMES: &[&str] = &[
+    "let f = c => switch c { | 1 => 1 | 2 => (2: Op.num) | _ => (3: Op.In.num) }",
+    "let f = (c, p: Op.num) => switch c { | 1 => p | 2 => (p: Op.In.num) | _ => 3 }",
+    "let f = (g, p: Op.num) => try p catch { | _ if g() => (1: Op.In.num) | _ => 2 }",
+    "let f = (g, p: Op.num) => switch g() { | exception _ => (1: Op.In.num) | 1 => p | n => n }",
+    "let f = (c, p: Op.num) => [switch c { | 1 => p | _ => { let x: Op.In.num = 1; x } }, 2]",
+    "let f = (g, p: Op.In.num): Op.num => try p catch { | _ if g() => (1: Op.In.num) | _ => 2 }",
+    "let f = (g, p: Op.In.num) => ({try p catch { | _ => g }}: Op.num)",
+    "let f = (r: ref<int>): Op.num => { let {contents} = r\n(contents: Op.In.num) }",
+    // Functions: with a result, below a written type, for an abbreviation, and one in one.
+    "let f = (x): Op.num => (x: Op.In.num)",
+    "let f: int => Op.num = x => (x: Op.In.num)",
+    "let f: Op.fn = x => (x: Op.In.num)",
+    "let f = (c, g: Op.fn) => c ? g : x => (x: Op.In.num)",
+    "let f = (g: (int => Op.num) => int) => g(x => (x: Op.In.num))",
+    "let f: int => int => Op.num = x => y => switch x { | 1 => (y: Op.In.num) | _ => x }",
+    "let f: 'a. ('a, int) => Op.num = (_, x) => (x: Op.In.num)",
+    // What is around the body has the type, not what is in it.
+    "let f = (g, p): Op.num => { g()\n(p: Op.In.num) }",
+    "let f: int => Op.num = p => { open Op.In\n(p: num) }",
+    "let f: int => Op.num = p => { exception E\nlet q: Op.In.num = p\nq }",
+    "let f: int => Op.num = p => {{(p: Op.In.num)}}",
+    // Defaults.
+    "let f = (~a: Op.num={(1: Op.In.num)}, ()) => a",
+    "let f = (~a={(1: Op.In.num)}, ~b: Op.num=a, ()): Op.num => a > b ? a : b",
+];
+
+/// Units with types to name: `num` in two modules, and an abbreviation without its argument.
+fn named_units() -> Library {
+    Library::new(&[
+        (
+            "Op",
+            "type num = int\ntype fn = int => num\ntype drop<'a> = string\nmodule In = {type num = int}",
+        ),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ])
+}
+
+#[test]
+fn a_body_has_the_type_of_the_whole() {
+    let mut library = named_units();
+    let plain = options(CheckerChoice::Old, &[], "-a");
+    (library.add("Pervasives", OPERATORS, &plain)).expect("a library");
+    compile_as_todays(&library, &[&["Pervasives"]], EQUAL_NAMES);
+    // By whichever road the checker lets them go.
+    for text in [
+        "type rec t<'a> = I(int): t<int> | S(string): t<string>\nlet f = (x: t<int>): Op.num => switch x { | I(n) => (n: Op.In.num) }",
+        "let f = async (x): Op.num => (x: Op.In.num)",
+        "type rec t<'a> = I(int): t<int> | S(string): t<string>\nlet f: t<int> => Op.num = (I(n)) => (n: Op.In.num)",
+    ] {
+        let same = both(&library.registry, plain.clone(), false, text);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        println!("{:?} {:?}: {text}", same.road, same.answer);
+    }
+}
+
+/// `Op.num` and `Op.In.num`, each written once, in every place a type is written in.
+const NAMED: &[(&str, Road)] = &[
+    // Two for one expression, whose node has one type in the end.
+    ("let f = g => g(({(0: Op.In.num)}: Op.num))", Road::New),
+    (
+        "let f = (g, p) => g(({(p: Op.In.num)}: Op.num), 1)",
+        Road::New,
+    ),
+    ("let x = ({(0: Op.num)}: Op.In.num)", Road::New),
+    (
+        "let f = () => { let _ = ({({(0: Op.In.num)}: Op.num)}: int); 1 }",
+        Road::New,
+    ),
+    ("let x: Op.num = ({(1: Op.In.num)}: int)", Road::New),
+    (
+        "let f = () => { open Op.In\n({ open Op\n(1: num) }: num) }",
+        Road::New,
+    ),
+    (
+        "let f = (c, p: Op.num) => switch c { | 1 => p | 2 => ({(p: Op.In.num)}: int) | _ => 3 }",
+        Road::New,
+    ),
+    // Parameters, results, defaults and patterns.
+    ("let f = (): Op.num => {(1: Op.In.num)}", Road::New),
+    ("let f = (~a: Op.In.num=({(1: Op.num)})) => a", Road::New),
+    ("let f = (p: Op.num): Op.In.num => p", Road::New),
+    (
+        "let g = ((x: Op.In.num, y): (Op.num, int)) => (x, y)",
+        Road::New,
+    ),
+    (
+        "let f = (c: Op.num) => switch c { | (1: Op.In.num) => 2 | _ => 3 }",
+        Road::New,
+    ),
+    (
+        "let f = ((Some(_: Op.In.num) | None): option<Op.num>) => 1",
+        Road::New,
+    ),
+    ("let x: Op.num = { let (y: Op.In.num) = 1\ny }", Road::New),
+    (
+        "let f: 'a. ('a, Op.num) => Op.In.num = (_, n) => n",
+        Road::New,
+    ),
+    // An argument that the abbreviation leaves out, alone and below another type.
+    (
+        "let f = (x: Op.drop<Op.In.num>, y: Op.num) => (x, y)",
+        Road::New,
+    ),
+    (
+        "let f = g => g(({(\"a\": Op.drop<(Op.num, array<Op.In.num>)>)}: string))",
+        Road::New,
+    ),
+    // Declarations and externals.
+    (
+        "type t = {a: Op.num, b: Op.drop<Op.In.num>}\nlet f = x => x.a",
+        Road::New,
+    ),
+    (
+        "type t<'a> = A(Op.num) | B('a) constraint 'a = Op.In.num\nlet x = 1",
+        Road::New,
+    ),
+    (
+        "external f: Op.num => Op.In.num = \"f\"\nlet g = f",
+        Road::New,
+    ),
+    (
+        "@val external f: Op.drop<Op.num> => array<Op.In.num> = \"f\"\nlet x = 1",
+        Road::New,
+    ),
+    ("exception E(Op.num, Op.In.num)", Road::New),
+    (
+        "let f = () => { exception E(Op.num, Op.In.num)\n1 }",
+        Road::New,
+    ),
+    // These have no tree yet: today's road reads them.
+    ("let f = (x: Op.num) => (x :> Op.In.num)", Road::Old),
+    ("let f = x => (x: Op.num :> Op.In.num)", Road::Old),
+    (
+        "let f = () => { module M = {type t = (Op.num, Op.In.num)}\n1 }",
+        Road::Old,
+    ),
+    (
+        "let f = (type a, x: a, y: Op.num): Op.In.num => y",
+        Road::Old,
+    ),
+    (
+        "module type S = {type t}\nlet f = (x: module(S with type t = Op.In.num), y: Op.num) => (x, y)",
+        Road::Old,
+    ),
+];
+
+/// A build compiles a unit again when a type it names is another one, so the unit reads each
+/// type that is written, also one that no node of the tree has in the end.
+#[test]
+fn every_type_that_is_written_is_read() {
+    let library = named_units();
+    let mut wrong = Vec::new();
+    for &(text, road) in NAMED {
+        let mut options = options(CheckerChoice::Old, &[], "-a");
+        match both(&library.registry, options.clone(), false, text) {
+            Ok(same) if same.road == road && same.error.is_none() => {}
+            Ok(same) => wrong.push(format!("{text}\n--- {:?} {:?}", same.road, same.error)),
+            Err(difference) => wrong.push(difference),
+        }
+        // Of today's road too, so that the two do not leave out the same.
+        for checker in [CheckerChoice::Old, CheckerChoice::New] {
+            options.checker = checker;
+            let Ok((unit, _)) = outcome(&library.registry, &options, false, text) else {
+                continue;
+            };
+            for name in [
+                "segs: [\"num\"], kind: Type",
+                "segs: [\"In\", \"num\"], kind: Type",
+            ] {
+                if !unit.reads.iter().any(|read| read.contains(name)) {
+                    wrong.push(format!("{text}\n--- {name} is not read"));
+                }
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// Only the `None` made for an argument that is left out is compared without its type: one
+/// that is written has it, as an argument beside such a one and anywhere else.
+#[test]
+fn a_none_that_is_written_is_compared_with_its_type() {
+    let library = Library::new(&[]);
+    let text = "let f = (~a: option<int>=?, ~b: option<string>=?, x: int) => (a, b, x)\n\
+                let y = f(~a=?None, 1)\n\
+                let z = f(~b=?None, 2)\n\
+                let w: option<bool> = None";
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let same = both(&library.registry, options.clone(), false, text);
+    let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+    assert!(same.road == Road::New);
+    for checker in [CheckerChoice::Old, CheckerChoice::New] {
+        let options = CompilerOptions {
+            checker,
+            ..options.clone()
+        };
+        let unit = outcome(&library.registry, &options, false, text).expect(text);
+        let nones = unit.0.types.other.iter().map(String::as_str);
+        let nones: Vec<&str> = nones
+            .filter(|line| *line == MADE_NONE || line.starts_with("Texp_construct"))
+            .collect();
+        let expected = [
+            "Texp_construct: option(int(),)",
+            MADE_NONE,
+            MADE_NONE,
+            "Texp_construct: option(string(),)",
+            "Texp_construct: option(bool(),)",
+        ];
+        assert_eq!(nones, expected);
     }
 }
 
@@ -924,14 +1124,27 @@ const ASYNC: &[&str] = &[
     "@inline let f = async x => x\nlet g = () => f(1)\nlet h = async () => { let y = await f(2); y }",
     "let f = @directive(\"'use server'\") async x => await x",
     "let f = async (. x) => await x",
+    // With the loops, `try` and exceptions.
+    "let f = async (p, c) => { while c() { await p }; 1 }",
+    "let f = async (p, g) => { for i in await p to await g(1) { ignore(await g(i)) }; for i of [await g(2)] { if i > 1 { break }; ignore(await g(i)) } }",
+    "let f = async p => try await p catch { | Not_found => await p | _ => 1 }",
+    "let f = async (p, q) => switch await p { | exception _ => await q | x => x }",
+    "let f = async p => { exception E(int)\np->ignore\nE(await p) }",
+    "let f = async p => dict{\"a\": await p}",
+    "let f = async (g, h, xs) => { for await x of xs { if await g(x) { break }; for await _ of await h(x) { continue } } }",
 ];
 
-/// The runtime's operators, references and promises.
-fn runtime() -> [(&'static str, String); 2] {
+/// The runtime's operators, references, promises and exceptions.
+fn runtime() -> [(&'static str, String); 3] {
     let ignore = "external ignore: 'a => unit = \"%ignore\"";
     [
         ("Pervasives", format!("{OPERATORS}\n{ignore}")),
         ("Primitive_promise", PROMISES.to_string()),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name"
+                .to_string(),
+        ),
     ]
 }
 
@@ -1078,6 +1291,448 @@ fn an_open_of_an_interface_is_as_todays() {
         }
     }
     none_differs(&wrong);
+}
+
+const DICTS: &[&str] = &[
+    "let x: dict<int> = dict{}\nlet y = dict{\"a\": 1, \"b-c\": 2}\nlet z = (x, y)",
+    // A spread first, last, alone and twice, and a key twice.
+    "let f = (x, y) => dict{\"a\": y, ...x, \"\u{c3}\u{a9}\": y, ...x}",
+    "let f = x => dict{...x}\nlet g = (x, y) => dict{...x, ...y, \"a\": 1, \"a\": 2}",
+    "let f = (g, h, x) => dict{\"a\": g(x), ...h(2), \"b\": g(x + 1)}\nlet k = (h, x) => dict{\"a\": dict{\"c\": x}, ...h(2), \"b\": dict{}}",
+    "let f = x => {\n  let d = @a dict{\"a\": (x, 1), \"b\": (x, 2)}\n  dict{...d, \"__proto__\": (x, 3)}\n}",
+    "let f = d => switch d { | dict{\"a\": x} => dict{\"b\": x, ...d} | d => d }",
+    "type t = {d: dict<string>}\nlet x = {d: dict{\"a\": \"b\"}}\nlet f = c => c ? dict{\"a\": 1} : dict{}",
+];
+
+/// Entries and spreads of a dict, in the order they are evaluated.
+#[test]
+fn a_dict_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], DICTS);
+}
+
+const LOOPS: &[&str] = &[
+    "let f = (c, g) => while c() { g() }",
+    "let f = (c, g) => while true { if c() { break } else if g() { continue } else { g()->ignore } }",
+    "let f = g => for i in 0 to 3 { g(i) }\nlet h = g => for i in 3 downto 0 { g(i) }",
+    "let f = (g, a, b) => for _ in a(1) downto b(2) { for _ in 0 to 1 { for _ in 1 to 2 { g() } } }",
+    // The variable is taken by a closure, hidden in the body, and used after.
+    "let f = (g, n) => for i in 0 to n { g(() => i) }",
+    "let f = (g, n) => for i in 0 to n { let i = (i, n); for j in 0 to 1 { g((i, j)) } }",
+    "let f = (g, i) => for i in i to i + 1 { g(i) }",
+    "let f = (g, xs: array<int>) => for x of xs { if x > 1 { continue } else { g(x) } }",
+    "let f = (g, xs: iterable<string>) => for _ of xs { for x of xs { if g(x) { break } } }",
+    "let f = (g, xs) => for x of g(xs) { for y of x { while y { break } } }",
+    "let _for = 1\nlet f = g => for _ in 0 to _for { g(_for) }",
+    "let _for_of = [1]\nlet f = g => for _ of _for_of { g(_for_of) }",
+    "let f = (c, g) => c ? @a while c { g(1) } : for i in 0 to 1 { switch i { | 0 => break | _ => g(i) } }",
+];
+
+/// Every loop, with a name and without one, and the jumps, below each other. Those in
+/// an `async` function are in [`ASYNC`].
+#[test]
+fn a_loop_compiles_as_todays() {
+    let runtime = format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\"");
+    let library = Library::new(&[("Pervasives", &runtime)]);
+    compile_as_todays(&library, &[&["Pervasives"]], LOOPS);
+}
+
+const TRIES: &[&str] = &[
+    "let f = g => try g() catch { | _ => 1 }",
+    "let h = g => try g() catch { | e => (e, 1) }",
+    "let f = (g, h, p, q) => try g(1) catch { | e if p(e) => 2 | _ if q(g(3)) => 4 | e => h(e) }",
+    "let f = g => try g() catch { | _ => 1 } finally { g()->ignore }",
+    "let f = (g, h, k) => try g() catch { | e => h(e) } finally { k(g()) }",
+    "let f = (g, h) => try g() finally { h() }",
+    "let f = (g, h) => try { try g() catch { | e => h(e) } } catch { | _ => 2 }",
+    "let f = (g, h) => try g() catch { | e => try h(e) catch { | _ => 1 } }",
+    "let f = (g, x) => { let y = try g(x) catch { | _ => x }\n(y, x) }",
+    "let f = (c, g) => while c() { try { if g() { break } } catch { | _ => continue } }",
+    "let f = (c, g) => c ? @a try g() catch { | _ => 1 } : 2",
+];
+
+/// A `try` whose handlers name no exception: guards, `finally`, and one in another.
+#[test]
+fn a_try_compiles_as_todays() {
+    let runtime = format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\"");
+    let library = Library::new(&[
+        ("Pervasives", &runtime),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], TRIES);
+}
+
+/// Exceptions declared, rebound, built and matched, in a `try` and in a `switch`.
+const EXCEPTIONS: &[&str] = &[
+    "let x = Not_found\nlet y = Failure(\"a\")\nlet z = [x, y, End_of_file, Invalid_argument(\"b\")]",
+    "exception E(int)\nlet x = E(1)\nlet f = e => switch e { | E(n) if n > 1 => n | E(1 | 2) => 3 | E(n) => n | _ => 0 }",
+    "exception E(int, string)\nexception P((int, string))\nexception N\nlet f = e => switch e { | E(n, _) | P((n, _)) => n | P(p) => {\n  let (n, _) = p\n  n\n} | N => 1 | Failure(_) => 2 | _ => 0 }\nlet x = (E(1, \"a\"), P((1, \"a\")), P(1, \"b\"), N)",
+    "exception E(int)\nexception F = E\nexception G = Not_found\nexception H = F\nlet f = (a, b) => switch a { | F(n) | H(n) => n | G => 1 | _ => b }\nlet x = [F(1), G, H(2)]",
+    "exception Failure(int)\nlet x = Failure(1)\nlet f = e => switch e { | Failure(n) => n | _ => 0 }",
+    "let f = x => {\n  exception E(int)\n  x(E(1))\n}\nlet g = x => {\n  exception E(string)\n  exception F = E\n  exception E(int)\n  try x(E(1), F(\"a\")) catch { | E(n) => n | F(_) => 2 | _ => 0 }\n}",
+    "let f = g => try g() catch { | _ => 1 }\nlet h = g => try g() catch { | e => (e, 1) }",
+    "let f = (g, p) => try g() catch { | Not_found => 1 | Failure(s) if p(s) => 2 | Failure(\"x\" | \"y\") => 4 | _ => 3 }",
+    "let f = g => try g() catch { | Not_found => 1 } finally { ignore(g()) }",
+    "let f = (g, h) => (try g() catch { | Not_found => h() } finally { h()->ignore }, 1)",
+    "let f = g => try { try g() catch { | Not_found => 1 } } catch { | Failure(_) => 2 }",
+    "let f = (g, c) => while c() { try { if g() { break } } catch { | Not_found => continue | _ => () } }",
+    "let f = g => switch g() { | exception _ => 1 | n => n }",
+    "let f = g => switch g() { | n => (n, None) | exception e => (0, Some(e)) }",
+    "let f = g => switch g() { | exception _ => 1 | true => 2 | false => 3 }",
+    "let f = (g, p) => switch g() { | exception Not_found => 1 | n if p(n) => n | exception Failure(s) if p(2) => p(3) ? 1 : 0 | _ => 5 | exception (End_of_file | Division_by_zero) => 6 }",
+    "let f = g => switch g() { | (a, b) => a + b | exception Invalid_argument(_) => 0 }",
+    "exception A\nlet f = g => {\n  let r = switch g() { | exception A => None | x => Some(x) }\n  switch r { | Some(x) => x | None => 1 }\n}",
+    // Those of another unit: by its path, through an alias and from an open.
+    "let x = Far.E\nlet f = g => try g() catch { | Far.E => 1 | Far.M.P(n, _) => n | Near.F(_) => 2 }",
+    "exception F = Far.E\nexception G = Near.P\nlet x = [F, G(1, Far.t), Near.P(2, Far.t), Far.M.P(3, Far.t)]\nlet f = e => switch e { | F => 1 | G(n, _) => n | _ => 0 }",
+    "let f = g => switch g() { | exception Far.M.F(s) => s | exception (Near.F(s) | Failure(s)) => s | s => s }",
+];
+
+#[test]
+fn an_exception_compiles_as_todays() {
+    let library = Library::new(&[
+        (
+            "Pervasives",
+            &format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\""),
+        ),
+        (
+            "Far",
+            "type t = T\nlet t = T\nexternal none: int = \"%none\"\nexception E\nmodule M = {\n  let x = 1\n  exception P(int, t)\n  exception F(string)\n}",
+        ),
+        ("Near", "module M = Far.M\ninclude Far.M"),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], EXCEPTIONS);
+}
+
+/// An exception that an interface declares.
+#[test]
+fn an_exception_of_an_interface_compiles_as_todays() {
+    let library = Library::new(&[]);
+    let mut wrong = Vec::new();
+    for text in [
+        "exception E",
+        "type t = A\nexception E(t, int)\nlet x: exn\nexception F(string)",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, options, true, text, None) {
+            Ok(Road::New | Road::Unlinked) => {}
+            Ok(Road::Old) => wrong.push(format!("{text}\n--- by the old road")),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// Programs of the forms of control below each other, all well typed: an `int` or a `unit`
+/// at every place.
+pub(super) struct Control {
+    /// With sequences, opens of `Op`, written types and annotations of GenType among them.
+    meeting: bool,
+    rng: decl_oracle::Rng,
+    /// The names in scope of type `int`, and how many were made.
+    ints: Vec<String>,
+    made: usize,
+    looping: bool,
+}
+
+impl Control {
+    fn pick(&mut self, texts: &[&'static str]) -> &'static str {
+        texts[self.rng.below(texts.len() as u64) as usize]
+    }
+
+    fn name(&mut self) -> String {
+        self.made += 1;
+        // One in three has the name of one before it.
+        match self.rng.below(3) {
+            0 if !self.ints.is_empty() => self.used(),
+            _ => format!("x{}", self.made),
+        }
+    }
+
+    fn used(&mut self) -> String {
+        let at = self.rng.below(self.ints.len() as u64) as usize;
+        self.ints[at].clone()
+    }
+
+    /// `below` with `name` in scope.
+    fn under(&mut self, name: &str, below: impl FnOnce(&mut Self) -> String) -> String {
+        self.ints.push(name.to_string());
+        let text = below(self);
+        self.ints.pop();
+        text
+    }
+
+    /// The text of an exception with an argument that `name` is.
+    fn raised(&mut self, argument: &str) -> String {
+        let head = self.pick(&["E", "F", "G", "Far.M.F", "Near.F", "Far.H"]);
+        format!("{head}({argument})")
+    }
+
+    /// Handlers, or cases of exceptions, each after `before`.
+    fn handlers(&mut self, depth: u32, before: &str) -> String {
+        let mut out = String::new();
+        for _ in 0..1 + self.rng.below(3) {
+            let name = self.name();
+            let (pattern, body) = match self.rng.below(4) {
+                0 => {
+                    let head = self.pick(&[
+                        "Not_found",
+                        "Far.E",
+                        "N",
+                        "Failure(\"a\")",
+                        "End_of_file | N",
+                    ]);
+                    (format!("({head})"), self.int(depth))
+                }
+                1 => ("Failure(_)".to_string(), self.int(depth)),
+                _ => {
+                    let pattern = self.raised(&name);
+                    let guard = match self.rng.below(3) {
+                        0 => format!(" if {name} > {}", self.rng.below(5)),
+                        _ => String::new(),
+                    };
+                    let body = self.under(&name, |of| of.int(depth));
+                    (format!("{pattern}{guard}"), body)
+                }
+            };
+            out.push_str(&format!("| {before}{pattern} => {body} "));
+        }
+        if self.rng.below(2) == 0 {
+            out.push_str(&format!("| {before}_ => {} ", self.int(depth)));
+        }
+        out
+    }
+
+    fn int(&mut self, depth: u32) -> String {
+        let choice = self.rng.below(match (depth, self.meeting) {
+            (0, _) => 3,
+            (_, false) => 12,
+            (_, true) => 20,
+        });
+        let below = depth.saturating_sub(1);
+        match choice {
+            12 | 13 => format!("{{ show(0); {}; {} }}", self.unit(below), self.int(below)),
+            14 | 15 => {
+                let (open, body) = (self.open(), self.under("op", |of| of.int(below)));
+                // `((` starts the parameters of a function.
+                format!("{{ {open}\n({{{body}}}: num) }}")
+            }
+            16 => format!("({{{}}}: Op.num)", self.int(below)),
+            18 | 19 => {
+                let (value, name) = (self.int(below), self.name());
+                let (given, result) = (
+                    self.pick(&["", ": Op.num", ": Op.In.num"]),
+                    self.pick(&["", ": Op.num", ": Op.In.num"]),
+                );
+                // A jump does not leave a function.
+                let looping = std::mem::replace(&mut self.looping, false);
+                let body = self.under(&name, |of| of.int(below));
+                self.looping = looping;
+                match choice {
+                    18 => format!("(({name}{given}){result} => {{ {body} }})({value})"),
+                    _ => format!(
+                        "{{ let fn = (~{name}{given}={{ {value} }}, ()){result} => {{ {body} }}; fn() }}"
+                    ),
+                }
+            }
+            17 => {
+                let (value, name) = (self.int(below), self.name());
+                let body = self.under(&name, |of| of.int(below));
+                format!("{{ let {name}: Op.num = {value}; {body} }}")
+            }
+            0 => format!("{}", self.rng.below(9)),
+            1 | 2 if !self.ints.is_empty() => self.used(),
+            1 | 2 => "1".to_string(),
+            3 => format!("({} + {})", self.int(below), self.int(below)),
+            4 => format!(
+                "({} > {} ? {} : {})",
+                self.int(below),
+                self.int(below),
+                self.int(below),
+                self.int(below)
+            ),
+            5 => {
+                let argument = self.int(below);
+                format!("raise({})", self.raised(&argument))
+            }
+            6 | 7 => {
+                // A jump does not leave a `finally`.
+                let (body, handlers) = (self.int(below), self.handlers(below, ""));
+                let looping = std::mem::replace(&mut self.looping, false);
+                let end = match self.rng.below(3) {
+                    0 => format!(" finally {{ {} }}", self.unit(below)),
+                    _ => String::new(),
+                };
+                self.looping = looping;
+                format!("(try {body} catch {{ {handlers}}}{end})")
+            }
+            8 | 9 => {
+                let (matched, name) = (self.int(below), self.name());
+                let value = self.under(&name, |of| of.int(below));
+                let handlers = self.handlers(below, "exception ");
+                match self.rng.below(2) {
+                    0 => format!("(switch {matched} {{ {handlers}| {name} => {value} }})"),
+                    _ => format!("(switch {matched} {{ | 1 => 2 {handlers}| {name} => {value} }})"),
+                }
+            }
+            10 => {
+                let kind = self.pick(&["E(int)", "F = E", "G = Far.M.F", "E(int)"]);
+                format!("{{ exception {kind}\n{} }}", self.int(below))
+            }
+            _ => {
+                let name = self.name();
+                let (one, other) = (self.int(below), self.int(below));
+                let spread = self.pick(&["", "...d, ", "...dict{\"b\": 1}, "]);
+                let found = self.under(&name, |of| of.int(below));
+                format!(
+                    "(switch dict{{{spread}\"a\": {one}, \"c\": {other}}} {{ | dict{{\"a\": {name}}} => {found} | _ => 0 }})"
+                )
+            }
+        }
+    }
+
+    /// Every module opened has `num`, `op`, and an exception that hides one of the unit.
+    fn open(&mut self) -> &'static str {
+        self.pick(&["open Op", "open! Op.In", "open Op\nopen In", "open Same"])
+    }
+
+    fn unit(&mut self, depth: u32) -> String {
+        let choice = self.rng.below(match (depth, self.meeting) {
+            (0, _) => 2,
+            (_, false) => 8,
+            (_, true) => 12,
+        });
+        let below = depth.saturating_sub(1);
+        match choice {
+            8 | 9 => format!("{{ show(0); {}; {} }}", self.unit(below), self.unit(below)),
+            10 | 11 => {
+                let (open, body) = (self.open(), self.under("op", |of| of.unit(below)));
+                format!("{{ {open}\n{body} }}")
+            }
+            0 if self.looping => self.pick(&["break", "continue"]).to_string(),
+            0 | 1 => format!("show({})", self.int(below)),
+            2 => format!("if {} > 1 {{ {} }}", self.int(below), self.unit(below)),
+            3 => {
+                let handlers =
+                    self.pick(&["| _ => ()", "| Not_found => ()", "| E(_) => () | N => ()"]);
+                format!("try {{ {} }} catch {{ {handlers} }}", self.unit(below))
+            }
+            _ => {
+                let name = self.name();
+                let first = self.int(below);
+                let looping = std::mem::replace(&mut self.looping, true);
+                let body = match choice {
+                    // A `while` binds nothing.
+                    4 => self.unit(below),
+                    _ => self.under(&name, |of| of.unit(below)),
+                };
+                self.looping = looping;
+                match choice {
+                    4 => format!("while {first} > 1 {{ {body} }}"),
+                    5 => format!("for {name} in {first} to 3 {{ {body} }}"),
+                    6 => format!("for {name} in 3 downto {first} {{ {body} }}"),
+                    _ => format!("for {name} of [{first}, 2] {{ {body} }}"),
+                }
+            }
+        }
+    }
+
+    pub(super) fn program(seed: u64, meeting: bool) -> String {
+        let mut of = Control {
+            meeting,
+            rng: decl_oracle::Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            ints: Vec::new(),
+            made: 0,
+            looping: false,
+        };
+        let mut out = "exception E(int)\nexception F = E\nexception G(int)\nexception N\nlet d = dict{\"a\": 1}\n".to_string();
+        for at in 0..1 + of.rng.below(3) {
+            let depth = 2 + of.rng.below(3) as u32;
+            let name = format!("p{at}");
+            if meeting {
+                if of.rng.below(3) == 0 {
+                    out.push_str(&format!("{}\n", of.open()));
+                    of.ints.push("op".to_string());
+                }
+                out.push_str(of.pick(&["", "@genType "]));
+            }
+            let body = match of.rng.below(2) {
+                0 => of.under(&name, |of| of.int(depth)),
+                _ => of.under(&name, |of| of.unit(depth)),
+            };
+            out.push_str(&format!("let f{at} = {name} => {{ {body} }}\n"));
+        }
+        out
+    }
+}
+
+/// What the programs of [`Control`] use.
+pub(super) fn control_library() -> Library {
+    let runtime = format!(
+        "{OPERATORS}\nexternal raise: exn => 'a = \"%raise\"\n@val external show: int => unit = \"show\""
+    );
+    Library::new(&[
+        ("Pervasives", &runtime),
+        (
+            "Far",
+            "exception E\nexception H(int)\nmodule M = {\n  let x = 1\n  exception F(int)\n}",
+        ),
+        ("Near", "include Far.M"),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ])
+}
+
+/// Every form is met by the new road with every other below it.
+#[test]
+fn generated_forms_of_control_compile_as_todays() {
+    let library = control_library();
+    let (mut taken, mut wrong) = (Vec::new(), Vec::new());
+    for seed in 0..3_000 {
+        let text = Control::program(seed, false);
+        let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+        match both(&library.registry, options, false, &text) {
+            Ok(Same {
+                road: Road::New,
+                error: None,
+                ..
+            }) => taken.push(text),
+            Ok(_) => {}
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    println!("{} of 3000 by the new road", taken.len());
+    none_differs(&wrong);
+    assert!(taken.len() >= 1_500, "{}", taken.len());
+    for form in [
+        "while ",
+        " to ",
+        " downto ",
+        " of [",
+        "break",
+        "continue",
+        "try ",
+        "finally",
+        "| exception ",
+        "{ exception ",
+        "dict{",
+        "Far.H",
+        "Near.F",
+        "raise(",
+    ] {
+        let with = taken.iter().filter(|text| text.contains(form)).count();
+        println!("{form}: {with}");
+        assert!(with >= 100, "{form}: {with}");
+    }
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for
@@ -1672,9 +2327,13 @@ fn the_new_road_is_linear() {
 }
 
 fn linear() {
-    let registry = opened_units().registry;
+    let mut library = opened_units();
+    let exceptions = "let internalToException = (e: exn) => e";
+    let plain = options(CheckerChoice::Old, &[], "-a");
+    (library.add("Primitive_exceptions", exceptions, &plain)).expect("a library");
+    let registry = library.registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 13] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 20] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -1718,6 +2377,30 @@ fn linear() {
             0 => "let f = async g => {\n".to_string(),
             _ => format!("await g({at})\n"),
         }),
+        ("exceptions", &|at| {
+            format!("exception E{at}(int)\nexception F{at} = E{at}\nlet x{at} = F{at}(1)\n")
+        }),
+        ("local exceptions", &|at| {
+            format!("let l{at} = x => {{ exception E(int)\nx(E({at})) }}\n")
+        }),
+        ("loops", &|at| {
+            format!("let f{at} = g => for i in 0 to {at} {{ g(i) }}\n")
+        }),
+        ("tries", &|at| {
+            format!("let f{at} = g => try g() catch {{ | Not_found => 1 | _ => 2 }}\n")
+        }),
+        ("handlers", &|at| match at {
+            0 => "let f = g => try g() catch {\n| Not_found => 0\n".to_string(),
+            _ => format!("| Failure(\"a{at}\") => {at}\n"),
+        }),
+        ("cases of exceptions", &|at| match at {
+            0 => "let f = g => switch g() {\n| exception Not_found => 0\n".to_string(),
+            _ => format!("| exception Failure(\"a{at}\") => {at}\n"),
+        }),
+        ("entries", &|at| match at {
+            0 => "let d = dict{\"a\": 0".to_string(),
+            _ => format!(", \"a{at}\": {at}"),
+        }),
     ];
     for (shape, line) in shapes {
         let [small, large] = [1_000, 10_000].map(|n| {
@@ -1726,7 +2409,8 @@ fn linear() {
                 text = text.replace("type t =", "type rec t =");
             }
             match shape {
-                "cases" => text.push_str("| _ => 0\n}\n"),
+                "cases" | "handlers" | "cases of exceptions" => text.push_str("| _ => 0\n}\n"),
+                "entries" => text.push('}'),
                 "elements" => text.push(']'),
                 "statements" | "awaits" => text.push_str("}\n"),
                 _ => {}
@@ -1885,14 +2569,6 @@ fn gentype_reads_the_declarations_as_they_are_written() {
         assert_eq!(kept(), Some(why), "{text}");
         assert_eq!(old, new, "{text}");
     }
-    // An annotated unit needs its values as well.
-    declarations(
-        &library.registry,
-        CheckerChoice::New,
-        &[],
-        "@genType type t = int",
-    );
-    assert!(!compiled());
 }
 
 /// 1 step a node of a written type and what `Types::convert` costs. The nested type is

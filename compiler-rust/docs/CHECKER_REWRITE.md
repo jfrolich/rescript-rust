@@ -16868,6 +16868,14 @@ offer_unit_to_checker
     compiler's. A unit accepted and not compiled this way is logged as `tc-kept`, with the reason. Not offered are
     the callers that write a typed tree or give it to a tool, and a compile that reads one
     (`driver::tree_reader`).
+
+    *The types of the tree's nodes* are those of today's, for every expression and pattern
+    (`types/node_types.rs`, compared by the tests of the fork), but for two:
+    (1) the `None` made for an optional argument that is left out has the type `option<'a>`,
+    today's that of the parameter. The checker keeps no type of it. A reader of the types of
+    expressions has to be given one before it leaves the old road: the dumps and the tools
+    are such readers, GenType is none. (2) A tuple with an expected type that is an
+    abbreviation keeps the abbreviation, where today's has the tuple.
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
     gets a continuation with the `Checked` and the `Segment`. It ends before
     `finish` starts, so no worker is borrowed while a unit is lowered.
@@ -16912,9 +16920,10 @@ offer_unit_to_checker
     The compiler does not see a new meaning of a node that has a tree already. Four of those
     are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a `let`
     that has one, a mark of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not,
-    has no tree), and a new field of `PexpFun`. Two the walk tells `rows::missing`
-    (`Rows::unbridged`): a `switch` with a case `exception _` or `exception e`, whose pattern has no
-    mark, and an exception that is built, `Not_found`, a constructor by its syntax.
+    has no tree), and a new field of `PexpFun`. What only the walk knows it tells `rows::missing`
+    (`Rows::unbridged`). An exception is one of those meanings, and has a tree: `Not_found` is a constructor by
+    its syntax, and a case `exception _` has a pattern without a mark, so the builders ask the member and the
+    list of the cases.
     `Primitive_promise.unsafe_async(e)` written by hand is a call as any other and has a tree.
     Whoever teaches the checker a GADT constructor or an inline record asks for it there. A member
     or a declaration with a new representation is not seen either: for that the JavaScript is
@@ -16972,7 +16981,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the annotated units of the build's plan (`plan_gentype`), and of those they reach for the written declarations (177) |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when one of the last two asks. GenType asks for the annotated units of the build's plan (`plan_gentype`) and those they reach, and has the written types from the new road (177) |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.
@@ -16994,6 +17003,13 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     the types that the types of the rows reach. The bridge makes it from the unit's
     graph, 1 step a node with a mark by node. Not from all of `ForeignTypes`: that also has
     what manifests name, and a build would rebuild more units than today's.
+    The types of the nodes are not all that is read. A type that is written is read where its name is resolved
+    (`Annot::use_type`, which notes it in `ForeignTypes::named`), whatever becomes of it: a node has one type, and in
+    `({(0: M.t)}: u)` it is `u`. Without this read a build after a change of `M.t` accepted what a clean one refuses.
+    Values, constructors, labels and opens have their resolution in the rows, and so in the tree.
+    The body of a function or a case gets an instance of the type expected of it, as OCaml's does
+    (compiler/ml/typecore.ml:4169, 4906; `Walker::give_type`): of two equal names the reads and the tools have to see
+    the same.
 
 **From rows to the tree** (`bridge/rows.rs`).
 
@@ -17013,10 +17029,14 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     `open` (`Form::Open`, `ItemForm::Open`): nothing looks a name up in the tree, so an open is there only for the
     item reads and for editor tools. A local one is the body with `Texp_open` in `exp_extra`; its path is in
     `ExprRow::resolved`. That of an item is found by its place in `Scopes::opens`, whose rows are in the order of the
-    walk;
-    `async` functions and `await`, calls of `unsafe_async` and `unsafe_await` as OCaml's front end writes them (`rows/promises.rs`):
+    walk.
+    `async` functions and `await` are calls of `unsafe_async` and `unsafe_await` as OCaml's front end writes them (`rows/promises.rs`):
     the walk asks only for the unit of the two (134), so their externals are looked up there once a unit, and a unit
     whose `Primitive_promise` has other values by these names takes the old road (`Missing::Async`).
+    `dict{..}` (`Form::Dict`), loops with `break` and `continue` (`Form::Loop`), `try` (`Form::Try`) and
+    exceptions (`Form::LetException`, `ItemForm::Exception`, the constructor and the cases of one). An exception of
+    the unit has the path of its binder, one of another unit that of its declaration. `exception F = E` has types of
+    its own (compiler/ml/typedecl.ml:1704); which `E` it is `Rows::rebinds` says.
 
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
@@ -17075,14 +17095,17 @@ source map. The output is today's.
     meanwhile gets an empty store. The bridge's own context lived until the tree was built, so every unit opened
     `Pervasives` and `Stdlib` from nothing. `check_unit` drops it before it calls `read`; a test counts the stores.
 
-177. **GenType reads the declarations of a unit that is only reached as they are written.** An
-    annotated unit takes the old road; of one without an annotation GenType reads the type declarations alone
-    (`main::register_type_declarations`), and `rows::tree` gives them (`TreeReader::Declarations`). Fields,
-    constructors and attributes come from the publication and the parse tree. The names of the parameters and
-    the manifest are built from the syntax (`rows/written.rs`), the path of a constructor from the row of its annotation node, where
+177. **GenType reads a unit as it is written.** Of a unit without an annotation that an annotated one reaches it
+    reads the type declarations (`main::register_type_declarations`); of an annotated one also the types of its
+    values, the names of its parameters and the types of its externals. `rows::tree` gives all of them
+    (`TreeReader::GenType`), so neither is kept for GenType. Values, parameters, fields,
+    constructors and attributes come from the tree the lowering gets. The names of the parameters of a declaration, its
+    manifest and the type of an external are built from the syntax (`rows/written.rs`), the path of a constructor from the row of its annotation node, where
     `Annot::find_type` left the type index (`CoreTypeRow::type_index`): no second lookup, so a name that an
-    open or a later declaration has too is the one it was there. 1 step a node, only when GenType asks; the
+    open or a later declaration has too is the one it was there. One `_` for every argument is repeated, as
+    typetexp.ml:360-365 does. 1 step a node, only when GenType asks; the
     lowering keeps a placeholder. A form without a tree (`forms::written`) has kept the unit on the old road before.
+    Tests: `r5c_gentype_tests`.
 
 178. **A label is copied when it is asked for.** The array of a record's descriptions is made once and shared
     with the context's table (`TypeContext::alloc_label_family`). `Descriptions::label` copies the one label a node

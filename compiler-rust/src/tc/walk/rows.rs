@@ -87,7 +87,8 @@ pub struct Rows {
     /// The exceptions that are another one (`exception F = E`): the member row of
     /// `F`, that of `E` and where `E` is written (`Text_rebind`). (R5b-6)
     pub rebinds: Vec<[u32; 3]>,
-    /// The unit has a construct of R5b-6, which `bridge/rows` does not make yet.
+    /// The unit has an `async` function or an `await`, a template, a literal with a spread,
+    /// an `assert` or raw code, which `bridge/rows` does not make yet (R5b-6).
     pub unbridged: bool,
     /// Two words for each field a record expression writes, in the order of the
     /// declaration: its member, and its place among those written.
@@ -143,6 +144,16 @@ impl Rows {
             Some(slot) => self.shared[slot as usize],
             None => self.exprs[node.0 as usize],
         }
+    }
+
+    /// The type of a node that was left is `ty`, not its own: another name of an equal
+    /// type (`Walker::give_type`). O(1).
+    pub fn set_type(&mut self, node: ExprIdx, ty: Ty) {
+        let row = match node.0.checked_sub(SHARED_EXPRESSION_BASE) {
+            Some(slot) => &mut self.shared[slot as usize],
+            None => &mut self.exprs[node.0 as usize],
+        };
+        row.ty = ty;
     }
 
     /// Whether `node` had a row before; its type can still be missing then

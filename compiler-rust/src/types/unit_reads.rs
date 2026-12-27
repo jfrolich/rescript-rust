@@ -311,12 +311,14 @@ impl<'a> TastIterator<'a> for Collector<'a> {
 
 /// The reads of an implementation; `opens` are the modules opened by the
 /// command line and by the file's own `@@config`, as the checker resolved them
-/// (`TypeCheckContext::command_line_opens`).
+/// (`TypeCheckContext::command_line_opens`), and `named` the types the source names,
+/// when the tree does not have them all (`TypeCheckContext::named_types`).
 pub fn structure_reads(
     ctx: &TypeContext,
     ta: &TypedArena,
     structure: &Structure,
     opens: &[Path],
+    named: &[Path],
 ) -> Vec<UnitRead> {
     let mut collector = Collector {
         ctx,
@@ -331,16 +333,20 @@ pub fn structure_reads(
     for path in opens {
         collector.opened(path);
     }
+    for path in named {
+        collector.path(path, Kind::Type);
+    }
     collector.structure(structure);
     collector.out
 }
 
-/// The reads of an interface.
+/// The reads of an interface, as [`structure_reads`].
 pub fn signature_reads(
     ctx: &TypeContext,
     ta: &TypedArena,
     signature: &TypedSignature,
     opens: &[Path],
+    named: &[Path],
 ) -> Vec<UnitRead> {
     let mut collector = Collector {
         ctx,
@@ -354,6 +360,9 @@ pub fn signature_reads(
     };
     for path in opens {
         collector.opened(path);
+    }
+    for path in named {
+        collector.path(path, Kind::Type);
     }
     collector.signature(signature);
     collector.out
