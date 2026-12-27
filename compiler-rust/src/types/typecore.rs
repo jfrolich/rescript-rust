@@ -4592,6 +4592,9 @@ fn extract_type_from_pat_variant_spread(
     };
     let spread_ty = ctx.new_generic_constr(spread_path, vec![]);
 
+    // `!env` (typecore.ml:758): with the equations of the pattern so far.
+    let refined = pattern_env(tctx, env);
+    let env = refined.as_ref().unwrap_or(env);
     crate::types::ctype::subtype_now(ctx, env, spread_ty, expected_ty).map_err(|err| {
         not_subtype_error(tctx.type_ctx, env, lid.loc, err, spread_ty, expected_ty)
     })?;

@@ -18441,6 +18441,23 @@ let f = switch x {
         );
     }
 
+    /// `...n` is compared with the matched type under the equations of the
+    /// pattern before it.
+    #[test]
+    fn a_spread_pattern_sees_the_equations_before_it() {
+        under_an_equation(
+            &[
+                "(type a, e: eq<a, n>, x: a) => switch (e, x) { | (Refl, ...n as y) => 1 }",
+                "(type a, e: eq<big, a>, x: a) => switch (e, x) { | (Refl, ...n) => 1 | _ => 2 }",
+            ],
+            &[
+                "(type a, e: eq<a, n>, x: a) => switch (e, x) { | (Refl, ...big as y) => 1 | _ => 2 }",
+                "(type a, e: eq<a, int>, x: a) => switch (e, x) { | (Refl, ...n) => 1 | _ => 2 }",
+                "(type a, x: a) => switch x { | ...n => 1 | _ => 2 }",
+            ],
+        );
+    }
+
     /// Any default is enough, however short: typing its match makes the next
     /// identifiers' stamps more than 1000 larger (`set_current_time`), so those of a
     /// later parameter's existentials are past the levels reserved for them.
