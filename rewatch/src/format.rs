@@ -93,7 +93,19 @@ fn get_files_in_scope() -> Result<Vec<String>> {
     // Format walks all source files regardless of feature selection.
     let packages = packages::make(&None, &project_context, false, false, None)?;
     let mut files: Vec<String> = Vec::new();
-    let packages_to_format = project_context.get_scoped_local_packages();
+    let mut packages_to_format = project_context.get_scoped_local_packages();
+    if let Some(project_context::MonoRepoContext::MonorepoRoot { .. }) = &project_context.monorepo_context
+        && let Some(root) = packages.values().find(|package| package.is_root)
+    {
+        // A folder under two names is a package of one of them, by which
+        // the package tree has renamed the dependency on the other.
+        let dependencies = root.config.get_dependency_names().into_iter();
+        packages_to_format.extend(
+            dependencies
+                .chain(root.config.get_dev_dependency_names())
+                .filter(|name| packages.get(name).is_some_and(|package| package.is_local_dep)),
+        );
+    }
 
     for (_package_name, package) in packages {
         if packages_to_format.contains(&package.name)
