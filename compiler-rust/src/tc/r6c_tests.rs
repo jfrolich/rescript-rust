@@ -2194,3 +2194,34 @@ fn a_spread_of_one_constructor_is_where_it_is_written() {
         side.reset();
     }
 }
+
+/// OCaml's verdict on these hangs on a memo (K-4 of docs/CHECKER_DEPARTURES.md): it
+/// refuses each but the second, which is the first with an expansion in the last body.
+#[test]
+fn a_leftover_expansion_refuses_nothing() {
+    let before = "type rec w<_> = Int: w<int> | Str: w<string>\n";
+    let programs = [
+        "let f = (type b, w: w<b>, u): (int => b) => switch w { | Int => _ => 1 | _ => _ => u }",
+        "let f = (type b, w: w<b>, u): (int => b) => switch w { | Int => _ => 1 | _ => _ => { let _ = ([1]: array<int>); u } }",
+        "let f = (type b, w: w<b>, u): (int => b) => switch w { | _ if false => _ => u | Int => _ => 1 | Str => _ => \"\" }",
+        "let f = (type b, w: w<b>, u): (int => int => b) => switch w { | Int => _ => _ => 1 | _ => _ => _ => u }",
+    ];
+    let mut side = NewSide::new();
+    side.worker.w.stated_matches = true;
+    for text in programs {
+        let checked = side.check(&format!("{before}{text}\n"));
+        assert!(checked.is_ok(), "{text}: {checked:?}");
+        side.reset();
+    }
+    // OCaml refuses these with an empty cache too: without and with the expansion.
+    let refused = [
+        "let f = (type b, w: w<b>, u: b): (int => b) => switch w { | Int => _ => 1 | _ => _ => u }",
+        "let f = (type b, w: w<b>, u: b): (int => b) => switch w { | Int => _ => 1 | _ => _ => { let _ = ([1]: array<int>); u } }",
+        "let f = (type b, w: w<b>, x: b) => switch w { | Int => x | _ => 1 }",
+    ];
+    for text in refused {
+        let checked = side.check(&format!("{before}{text}\n"));
+        assert!(matches!(checked, Err(Stop::Error)), "{text}: {checked:?}");
+        side.reset();
+    }
+}

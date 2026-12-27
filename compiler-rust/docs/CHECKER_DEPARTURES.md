@@ -30274,6 +30274,42 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   No fixture for these: the harnesses record OCaml's answer
   (`a_rest_does_not_hide_a_missing_case`).
 
+- **K-4, kept: a leftover of OCaml's cache refuses a valid match.** Only the new checker
+  accepts it; today's has OCaml's answer.
+
+  ```rescript
+  type rec g<_> = Int: g<int> | Str: g<string>
+  let f = (type b, w: g<b>, u): (int => b) => switch w { | Int => _ => 1 | _ => _ => u }
+  ```
+
+  OCaml, at `_ => 1`: "This instance of b is ambiguous: it would escape the scope of its
+  equation". It accepts the same program with an unrelated line in the last body:
+
+  ```rescript
+  let f = (type b, w: g<b>, u): (int => b) => switch w {
+    | Int => _ => 1
+    | _ => _ => { let _ = plus(1, 2); u }
+  }
+  ```
+
+  Here both are accepted. The condition: accepted only where OCaml itself accepts once its
+  cache is empty. With `u: b` written out OCaml refuses both forms, and so does the new
+  checker.
+
+  Two nodes of one constructor without arguments are linked, which brings the left one to
+  no other level, unless one has an expansion in its cache (`has_cached_expansion`,
+  ctype.ml:2247-2257). The `b` of the first body has one, `int`, found under the equation.
+  The cache is emptied by the next expansion that is asked in another environment
+  (`check_abbrev_env`, ctype.ml:1163-1167), and here none is asked between the first body
+  and the comparison of the bodies. Then both are brought to the level of `u`, which is
+  outside the match. It needs a function: its expected type is lowered in place, where any
+  other construct compares with a copy (typecore.ml:3978-3983). Here the memos go when the
+  case is left. Both nodes are `b`, so nothing of the equation escapes.
+
+  With `RESCRIPT_CHECKER=both` such a unit stops the build, since the two checkers disagree.
+
+  Test: `a_leftover_expansion_refuses_nothing`.
+
 ## L — the unit's own name
 
 - **L-1, kept.** `-open Own.M`, where `Own` is the unit being compiled. In a
