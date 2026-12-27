@@ -6121,9 +6121,19 @@ mod tests {
         let failed = ops.iter().position(|op| matches!(op, Op::Gadt(..))).unwrap();
         assert!(matches!(ops[failed], Op::Gadt(0, 2, 1)), "{ops:?}");
         ops.truncate(failed + 1);
-        assert!(compare(seed, &program, plan, &ops, Fault::None).is_err());
+        // The operands at the end of the case; a form has them after each
+        // failure too, which is before the expansion.
+        let ends = |ops: &[Op]| {
+            let end = |form: &str| form.rsplit_once("\n0 = ").unwrap().1.to_string();
+            let (old, new) = (run_old(&program, plan, ops), run_new(&program, plan, ops, Fault::None));
+            assert_eq!((old.failed, new.failed), (Some(failed), Some(failed)));
+            (end(&old.form), end(&new.form))
+        };
+        let (old, new) = ends(&ops);
+        assert_ne!(old, new);
         ops.push(Op::Expand(0));
-        compare(seed, &program, plan, &ops, Fault::None).unwrap_or_else(|e| panic!("{e}"));
+        let (old, new) = ends(&ops);
+        assert_eq!(old, new);
     }
 
     /// The acceptance test of pattern mode on generated cases (section
