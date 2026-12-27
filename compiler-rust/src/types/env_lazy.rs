@@ -1014,6 +1014,20 @@ fn scan_child_component_from_signature(
 }
 
 impl QualifiedModuleComponents {
+    /// These components, just built, with the environment `components_of_module`
+    /// is given (compiler/ml/env.ml:1637): a child module's declaration names
+    /// what is bound around the module, too. Cost: one clone of `env`, two
+    /// words and a reference count.
+    pub(crate) fn in_environment(self, env: &super::env::Env) -> Self {
+        if let ChildComponentScanState::Pending(cursor) =
+            &mut *self.tables.child_component_scan.borrow_mut()
+        {
+            debug_assert!(cursor.next_index == 0, "a child was asked for before");
+            cursor.working_env = Some(env.clone());
+        }
+        self
+    }
+
     pub(crate) fn new(
         access_path: Path,
         signature: Signature,
@@ -1916,6 +1930,7 @@ pub(crate) fn force_component_module_declaration_thunk(
     (id, md)
 }
 
+/// Never true in about 16,000 generated programs and `tests/tests`; OCaml has no counterpart.
 fn access_path_is_direct_opened_component(env: &super::env::Env, access_path: &Path) -> bool {
     // OCaml compiler/core/res_compmisc.ml:56-62 opens implicit modules via
     // compiler/ml/env.ml:1874-1877, which adds opened component bindings
@@ -2557,29 +2572,24 @@ impl StoredModuleComponents {
     }
 
     /// The declared module type, scraped as `components_of_module_maker`
-    /// (compiler/ml/env.ml:1640) does before it asks for a functor: `S0: T0`
+    /// (compiler/ml/env.ml:1641) does before it asks for a functor: `S0: T0`
     /// is a functor when `T0` is the name of a functor type. It is read in the
     /// environment that holds the items before this module, so the modules
-    /// around it are still to be named in what comes back, unless the path was
-    /// placed first; the flag says which.
+    /// around it are still to be named in what comes back.
     ///
-    /// Cost: that of [`placed_in_loaded_unit`], and one lookup per name or
-    /// alias followed.
+    /// Cost: one lookup per name or alias followed.
     fn scrape_declared_path(
         &self,
         pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
         ctx: &super::context::TypeContext,
-    ) -> Option<(ModuleType, bool)> {
-        let path = self.module_decl.md_type.ident_or_alias_path()?;
-        let placed = placed_in_loaded_unit(self, path);
-        let path = placed.unwrap_or(*path);
-        let declared = match &self.module_decl.md_type {
-            ModuleType::MtyAlias(presence, _) => ModuleType::MtyAlias(*presence, Arc::new(path)),
-            _ => ModuleType::MtyIdent(path),
-        };
-        let scraped =
-            super::typemod::scrape_alias_module_type(&declared, &self.seed_env, pers_env, ctx)?;
-        Some((scraped, placed.is_some()))
+    ) -> Option<ModuleType> {
+        self.module_decl.md_type.ident_or_alias_path()?;
+        super::typemod::scrape_alias_module_type(
+            &self.module_decl.md_type,
+            &self.seed_env,
+            pers_env,
+            ctx,
+        )
     }
 
     pub(crate) fn instantiate_functor_result_for_application(
@@ -2601,15 +2611,14 @@ impl StoredModuleComponents {
             return Some(cached);
         }
         let scraped;
-        let (functor, around) = match &self.module_decl.md_type {
-            written @ ModuleType::MtyFunctor { .. } => (written, self.parent_context.as_ref()),
+        let functor = match &self.module_decl.md_type {
+            written @ ModuleType::MtyFunctor { .. } => written,
             _ => {
-                let placed;
-                (scraped, placed) = self.scrape_declared_path(pers_env, ctx)?;
-                let around = self.parent_context.as_ref().filter(|_| !placed);
-                (&scraped, around)
+                scraped = self.scrape_declared_path(pers_env, ctx)?;
+                &scraped
             }
         };
+        let around = self.parent_context.as_ref();
         let ModuleType::MtyFunctor { param, result, .. } = functor else {
             return None;
         };

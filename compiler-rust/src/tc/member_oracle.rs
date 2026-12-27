@@ -1966,7 +1966,7 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 48] = [
+pub(crate) const KINDS: [(&str, &str); 49] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
@@ -1993,6 +1993,7 @@ pub(crate) const KINDS: [(&str, &str); 48] = [
     ("belongs to", "name"),
     ("Multiple definition of the extension", "repeated"),
     ("but was expected to be of type", "rebind"),
+    ("is unbound in this extension constructor", "variable"),
     // A clash with a function (`This has type` for any other).
     ("This call is missing arguments", "clash"),
     ("can't be found", "unbound"),

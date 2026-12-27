@@ -7,7 +7,7 @@ use super::decl_oracle::*;
 use super::expand::{ALIAS, DATATYPE, IMMEDIATE_TYPE, INHERITS, TypeTable};
 use super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::names::{PathErrorKind, RECURSIVE_MODULE};
-use super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes, WarningKind};
+use super::scope::{BinderKind, Key, Namespace, Resolved, Scopes, WarningKind};
 use super::segment::{
     ChildTable, DeclarationKind, ExportItem, ExportKind, IdentRow, ItemStatus, ModuleTypeRow,
     PathRow, Range, RecStatus, SchemeRoot, Segment, SignatureItemRow, SignatureKind, TypeDecl,
@@ -878,42 +878,6 @@ fn what_declines_has_its_name() {
     ));
 }
 
-/// A module of this unit with the type `t`, and an alias of it.
-#[test]
-fn a_type_of_the_unit_through_an_alias_declines() {
-    let mut worker = NewSide::new();
-    let judge = |worker: &mut NewSide, path: &str| {
-        worker.scopes.enter();
-        let scopes = &mut worker.scopes;
-        let int = Key::new(scopes.names.intern("int"), Namespace::Type);
-        let int = scopes.find(int);
-        let ResolvedKind::Binder(int) = int.unwrap().item.kind() else {
-            panic!("a predefined type")
-        };
-        let t = Key::new(scopes.names.intern("t"), Namespace::Type);
-        let own = scopes.binders.push(
-            t,
-            scopes.binders.payload[int.0 as usize],
-            NONE,
-            BinderKind::Type,
-        );
-        let table = scopes.table_from(&[(t, own)]);
-        let m = Key::new(scopes.names.intern("M"), Namespace::Module);
-        let module = scopes.binders.push(m, table.0, NONE, BinderKind::Module);
-        scopes.bind(module);
-        let n = Key::new(scopes.names.intern("N"), Namespace::Module);
-        let alias = Resolved::binder(module).0;
-        let alias = scopes.binders.push(n, alias, NONE, BinderKind::ModuleAlias);
-        scopes.bind(alias);
-        worker.judge(&format!("type a = {path}\n"))
-    };
-    assert!(matches!(judge(&mut worker, "M.t"), Verdict::Accepted(_)));
-    assert_eq!(
-        judge(&mut worker, "N.t"),
-        Verdict::Declined(Declined::AliasedLocalType)
-    );
-}
-
 /// `check_deprecated` at `lid.loc` (compiler/ml/typetexp.ml:98-107): of each
 /// module on the way and of the type, where the type is USED; the types its
 /// manifest names are nobody's use here.
@@ -1556,10 +1520,10 @@ fn a_built_segment_is_a_compiled_one() {
 /// checks of the next recursive group walk what it added
 /// (`Decls::check_recursion`), which expands nothing.
 ///
-/// PINS A QUADRATIC, in the expansion: each of n different abbreviations walks
-/// the memo list of those above it, twice (`Checker::inherit`,
-/// `Checker::inherited_expansion`; CHECKER_REWRITE 8.6), as OCaml's `find_repr`
-/// and `find_expans` do (compiler/ml/ctype.ml:720, btype.ml:612).
+/// To expand it is linear too: each of n different abbreviations would walk the
+/// memo list of those above it, twice, as OCaml's `find_repr` and `find_expans`
+/// do (compiler/ml/ctype.ml:720, btype.ml:612), but a type without an entry
+/// there is not looked for (`Chains::has`).
 #[test]
 fn a_chain_that_passes_an_argument() {
     let libraries = [1_000, 10_000].map(|n| (n, argument_chain(n)));
@@ -1576,12 +1540,11 @@ fn a_chain_that_passes_an_argument() {
             let next = "type rec b<'a> = array<c<'a>> and c<'a> = array<'a>\n";
             steps(n, &format!("{}{next}", named(n)))
         });
-        let expanded = steps(
-            1_000,
-            &format!("type a = ({module}.c999<string> as 'x, int as 'x)\n"),
-        );
-        println!("a chain of 1,000 to {module} expanded: {expanded}");
-        assert!((1_000_000..1_100_000).contains(&expanded), "{expanded}");
+        assert_linear(&format!("a chain to {module} expanded"), 60, |n| {
+            let last = n - 1;
+            let text = format!("type a = ({module}.c{last}<string> as 'x, int as 'x)\n");
+            steps(n, &text)
+        });
     }
 }
 
@@ -1687,11 +1650,13 @@ fn a_path_of_n_components_is_linear() {
         let mut annot = worker.parts(&arena).1;
         let mut found = Ok((0, 0));
         let steps = steps::scope(|| found = annot.find_type(&path, 0));
-        let expected = match root {
-            "Top" => Ok((type_.0, 0)),
-            _ => Err(Stop::Declined(Declined::AliasedLocalType)),
-        };
-        assert_eq!(found, expected);
+        let (item, type_index) = found.expect("the type");
+        assert_eq!(item, type_.0);
+        assert_eq!(
+            type_index == 0,
+            root == "Top",
+            "a row of its own by an alias"
+        );
         // Dropping a boxed path recurses.
         std::mem::forget(path);
         steps

@@ -29916,19 +29916,20 @@ type f<'a, 'b> = 'b constraint 'a = ('b, option<'c>)
 | `type rec t<'a> = m<un<int, 'a>, u<'a>> and u<'a> = int` | "Constraints are not satisfied" | accepts, `t<int>` is `int` |
 | `type rec t<'a> = f<(int, option<int>), t<'a>>` | "The type abbreviation t is cyclic" | accepts, `t<int>` is `int` |
 | `type rec t<'a, 'b> = int => int constraint 'a = t<'b, int>` | "The implementation does not match the interface", of a file without one | accepts, as today's checker does |
-| `type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>`, then `t<array<int>, string>` | "Constraints are not satisfied" | accepts, the use is `array<string>` |
 | `type rec s<'p> = int constraint 'p = int and t<'p> = int constraint 'p = s<array<'y>>`, then `t<s<int>>` | "s<int> should be an instance of s<array<'a>>" | accepts: a use of no instance in a constraint is its body, `int` |
 | `type rec t = c<u> and u = c<t>` | accepts, `t` is `int` | refuses: `t` is `u` is `t` |
 | `type rec t = ci<int, fl<(int, int), t>>`, with `ci<'a, 'b> = (int as 'b)` and `fl<'a, 'b> = 'b constraint 'a = ('b, int)` | accepts, `t` is `int` | refuses, as today's checker does: `t` is `fl<_, t>` is `t` |
-| `type rec t<'a, 'b> = int constraint 'a = t<'b, 'x> and r = {x: t<int, string>}` | accepts | refuses: "Constraints are not satisfied" |
+| `type rec t0<'p> = 'x constraint 'p = i<'x> and t1<'p> = i<'x> constraint 'p = t0<'x>` | "a type variable cannot be deduced" | accepts: both sides are `'x`, as OCaml accepts them in two declarations |
+| `type rec s<'q> = string constraint 'q = int and t<'p> = ('y, string) constraint 'p = (int, s<'y>)` | the same; with the parts of both pairs turned round it accepts | accepts: `s<'y>` makes `'y` an `int` |
+| `type rec t0<'p> = t2<int> and t2<'p> = int constraint 'p = t0<bool>` | "type t0<bool> should be t0<'p>" | accepts: `t0<_>` is `int`, whatever its argument |
+
+`RESCRIPT_CHECKER=both` knows no departures: it fails a unit that one checker
+accepts and the other refuses, listed here or not. No file of the corpus is one.
 
 Each program accepted here has an expansion that ends, which
 `finite_expansions_ocaml_calls_a_cycle` reads for each form that gives a cycle.
 `c<u>` and `c<t>` have none;
-OCaml refuses it with one member, `type rec t = c<t>`. In the last, `t<'b, 'x>`
-is a type only where `'b` is a `t<_, _>`, which `string` is not. OCaml refuses
-the same use in the next declaration, and in the same group when the body is
-`array<'b>` (`a_use_ocaml_refuses_one_declaration_later`).
+OCaml refuses it with one member, `type rec t = c<t>`.
 
 ## H — signs of parameters
 
@@ -29992,11 +29993,24 @@ stack and refuses the group as cyclic at 200 of a build worker's 256 MB, where
 it would end the whole build. No number of expansions is a limit: a group that
 ends within the stack is accepted.
 
-The new checker refuses the same group with "The type abbreviation t2 is
-cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`
-(`a_constraint_that_leads_back_is_cyclic` in `r5a8_tests.rs`). It also refuses
+Where it decides such groups, in tests, the new checker refuses the same one
+with "The type abbreviation t2 is cyclic", at `t2`, which is OCaml's answer for
+`t2 = t1<t2>` (`a_constraint_that_leads_back_is_cyclic` in `r5a8_tests.rs`). It also refuses
 `type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which OCaml
 overflows its stack too.
+
+Neither compiler ends on this group:
+
+```rescript
+type rec t<'b, 'c> = int constraint 'b = t<'q, array<'c>>
+and v<'v> = 'v constraint 'v = ('x, t<'x, 's>)
+```
+
+The types grow inside one expansion: in 40 s a debug build had unified fewer
+than 9 parameters, none in an expansion of what an expansion had made. So
+neither a number of expansions nor their depth stops it, and nothing here does.
+The new checker declines the group, as every recursive one with a constraint
+(CHECKER_REWRITE 10.21, decision 74), so a build with it does not end either.
 
 A report can print without end too. The variant that `M.c` constrains its
 parameter to is named `M.c<itself>`:
@@ -30169,7 +30183,8 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   unreachable". Here: warning 9 only. `m({a: 3, b: 1})` takes the second case.
   Without the rest in the first case OCaml does not report warning 56 either.
   The JavaScript is the same. It came with record rest patterns, and the
-  compiler here never had it.
+  compiler here never had it. Both checkers here do this
+  (`rest_match_tests.rs` for the new one).
 
   No fixture: the harnesses record OCaml's answer, which has the wrong warning.
 
@@ -30270,6 +30285,9 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   *Warning 112 is given once.* A field bound with `?` that is also in the rest
   is reported at the pattern. OCaml reports it at the same place once more for
   each example it types.
+
+  *Both checkers here do this*: today's in `conv_counter_example`, the new one in
+  `Exhaust::keeps_rest` (CHECKER_REWRITE.md 10.22, decision 345).
 
   No fixture for these: the harnesses record OCaml's answer
   (`a_rest_does_not_hide_a_missing_case`).
@@ -30589,3 +30607,40 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   that of its bodies ("up to 1000 existentials", compiler/ml/typecore.ml:4821-4824). Here an
   arm takes three stamps, so from the 334th on an existential would look younger than the
   level it is used at.
+
+## W — the warnings of an operand that OCaml types twice
+
+- **W-1, kept: a warning is said once a place.** OCaml types the operand of a unified
+  operator that did not decide a second time, with the expected type
+  (`translate_unified_ops`, compiler/ml/typecore.ml:4369-4487), and says its warnings
+  again; nested to the right, 2^n times. The new checker types each operand once. Run
+  with OCaml, `dep` being deprecated:
+
+  | Program | OCaml | New checker |
+  |---|---|---|
+  | `let a = 1 + dep` | 3 twice | once |
+  | `let a = 1 + (2 + dep)` | 3 four times | once |
+  | `let a = dep + 1` | 3 once | once |
+  | `let f = () => 1 + {let x = 2` newline `3}` | 26 twice | once |
+  | `let f = (a: int, y) => a + switch y {\| 1 => 2}` | 8 twice | once |
+
+  The rule: a row equal in number, place and text to an earlier one is not said again.
+  Everything else about warnings is OCaml's, their order too, and with warnings as errors
+  the verdict is the same.
+
+  In one shape the second typing has another text for warning 8: the left operand is a
+  match on polymorphic variants whose default case is guarded, and the right operand
+  closes the same row.
+
+  ```rescript
+  external magic: 'a => 'b = "%identity"
+  let f = x => (switch x {| #A => magic(1) | _ if false => magic(3)}) + {let _ = (x: [#A | #B])
+  1}
+  ```
+
+  OCaml names `#"<some other tag>"` and then, at the same place, `#B`. The new checker
+  says the first, as both do for the same match bound by a `let`.
+
+  `nested_values::compare_rows`, by which `RESCRIPT_CHECKER=both` and the tests compare,
+  allows this and no more. A further text it lets through is logged as
+  `tc-further-text`. Test: `an_operand_says_its_warnings_once`.

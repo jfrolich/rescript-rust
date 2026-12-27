@@ -30,6 +30,12 @@ pub fn assigned_variables(lam: &Lambda) -> ahash::AHashSet<crate::ident::Ident> 
     assigned
 }
 
+/// Whether `lam` holds an assignment, in a nested function or anywhere else.
+/// Cost: at most one step per node; no allocation.
+pub fn has_assignment(lam: &Lambda) -> bool {
+    matches!(lam, Lambda::Lassign(..)) || shallow_exists(lam, &mut |child| has_assignment(child))
+}
+
 /// [`assigned_variables`] over a term of the Lambda arena.
 pub fn arena_assigned_variables(
     a: &crate::lambda::arena::LamArena,

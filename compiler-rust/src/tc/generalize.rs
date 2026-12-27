@@ -3,7 +3,7 @@
 //! that is not generic. (R5b-1)
 
 use super::expand::{ABBREV, ALIAS, ExpandMode};
-use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Ty, VAR};
+use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, Ty, VAR};
 use super::segment::EXTENDED;
 use super::unify::Checker;
 use crate::fast_hash::AHashSet;
@@ -131,9 +131,28 @@ impl Checker {
             if node.tag() == CONSTR && node.arity() != 0 && node.head & EXTENDED == 0 {
                 expands = expands || self.types.info(node.a).flags & (ABBREV | ALIAS) != 0;
             }
-            self.push_lowering_children(node);
+            self.push_closing_children(ty, node);
         }
         !open || expands && self.closed_expanding(roots.collect())
+    }
+
+    /// The children of `ty` that [`Checker::closed_schema`] asks: of a row its types,
+    /// and its rest only when the row is not static (compiler/ml/ctype.ml:4299-4302).
+    /// The rest of a match's closed row stays a variable, and no program can add to it.
+    /// O(arity); for a row O(its fields and chain).
+    fn push_closing_children(&mut self, ty: Ty, node: Node) {
+        if !self.is_variant(node) {
+            return self.push_lowering_children(node);
+        }
+        let base = self.g.work.len();
+        let (static_row, _, _, more) = self.row_children(ty, node);
+        while self.g.work.len() > base {
+            let child = self.g.work.pop().expect("above the base");
+            self.push_lowering(child);
+        }
+        if !static_row {
+            self.push_lowering(more);
+        }
     }
 
     /// `Mtype.lower_nongen` (compiler/ml/mtype.ml:362): the variables of `roots` that
@@ -264,7 +283,7 @@ impl Checker {
                 work.push(END);
             }
             let base = self.frames.len();
-            self.push_lowering_children(node);
+            self.push_closing_children(ty, node);
             work.extend(self.frames.drain(base..).map(|frame| frame.left));
         }
         true
