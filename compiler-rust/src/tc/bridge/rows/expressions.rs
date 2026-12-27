@@ -151,6 +151,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 self.child(template.tag);
                 self.children(template.values.iter().copied());
             }
+            // The walk typed the whole and nothing in it.
+            Form::Raw(..) => {}
         }
     }
 
@@ -284,6 +286,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Assert(_) => ExpressionDesc::Texp_assert(made[0]),
             Form::Template(template) => self.template(template, made),
             Form::Tagged(template) => self.tagged_template(template, made),
+            Form::Raw(module, code) => self.raw(module, code, ty),
         };
         let typed = Expression::new(desc, expression.pexp_loc, ty, self.env);
         let typed = self.typed.with_exp_attributes(typed, attributes);

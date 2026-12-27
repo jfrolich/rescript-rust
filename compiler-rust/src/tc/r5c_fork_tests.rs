@@ -839,6 +839,20 @@ fn an_assertion_compiles_as_todays() {
     compile_as_todays(&library, &[&["Pervasives"]], ASSERTS);
 }
 
+/// The code of `%raw`: a value, functions, of a type of its own and in other forms.
+const RAWS: &[&str] = &[
+    "let x: int = %raw(`1 + 2`)\nlet f: (int, int) => int = %raw(`function (a, b) { return a + b }`)\nlet y = f(x, 2)",
+    "let f = x => {\n  let g: string => string = %raw(\"a => a\")\n  `${g(x)}${%raw(\"'3'\")}`\n}\nlet g = () => (%raw(\"undefined\"): option<int>)",
+    "let x: string = %raw(`'a'`)\nlet y: string = %raw(`'\u{c3}\u{a9}'`)",
+    "let f: 'a. 'a => 'a = %raw(`x => x`)\nlet g = (f(1), f(`a`))\nlet h = %raw(`null`)",
+];
+
+#[test]
+fn raw_code_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], RAWS);
+}
+
 /// What the programs use of the runtime: the unified operators, where their rule asks for
 /// them, and references.
 const OPERATORS: &str = "type ref<'a> = {mutable contents: 'a}\n\

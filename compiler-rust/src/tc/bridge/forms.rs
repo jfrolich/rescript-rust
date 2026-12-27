@@ -8,6 +8,7 @@
 use super::super::pattern::{IMPLICIT_OPTION, Pat, PatKind, REST};
 use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
+use super::super::walk::raw::{RawCode, raw_code};
 use crate::parse_arena::{
     CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
     SpreadElementList, StrIdx, TypeList, VbList,
@@ -93,6 +94,8 @@ pub(in crate::tc) enum Form<'a> {
     Assert(ExprIdx),
     Template(&'a PexpTemplate),
     Tagged(&'a PexpTaggedTemplate),
+    /// `%raw`, and the name of the module it is written with.
+    Raw(&'a StringLoc, RawCode<'a>),
 }
 
 /// Whether each `let` has its type beside the pattern, if any, and none of its own
@@ -110,7 +113,7 @@ fn plain(arena: &ParseArena, bindings: &[ValueBinding]) -> Result<(), Missing> {
 
 /// O(1); a function one lookup, a `let` one a binding.
 pub(in crate::tc) fn expression<'a>(
-    arena: &ParseArena,
+    arena: &'a ParseArena,
     desc: &'a Parsed,
 ) -> Result<Form<'a>, Missing> {
     Err(match desc {
@@ -176,7 +179,10 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_letexception(_) => Missing::LocalException,
         Parsed::Pexp_newtype(_) => Missing::LocallyAbstractType,
         Parsed::Pexp_pack(_) => Missing::Package,
-        Parsed::Pexp_letmodule(_) => Missing::LocalModule,
+        Parsed::Pexp_letmodule(parts) => match raw_code(arena, parts) {
+            Some(code) => return Ok(Form::Raw(&parts.0, code)),
+            None => Missing::LocalModule,
+        },
         Parsed::Pexp_open(_) => Missing::LocalOpen,
         Parsed::Pexp_extension(_) => Missing::Extension,
     })
