@@ -1,0 +1,1 @@
+- Rust compiler: publish a polymorphic variant tag as required when a constraint made it so. Another file could leave the tag out of the type's argument without an error, and could be refused an argument that is valid.

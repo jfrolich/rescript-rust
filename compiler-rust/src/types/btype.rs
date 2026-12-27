@@ -83,6 +83,16 @@ pub fn row_field_repr(ctx: &TypeContext, field: &RowField) -> RowField {
     }
 }
 
+/// [`row_field_repr`] without a copy of a field that has no link to follow. O(the links).
+pub fn row_field_repr_ref<'f>(ctx: &TypeContext, field: &'f RowField) -> Cow<'f, RowField> {
+    match field {
+        RowField::Reither { link, .. } if ctx.get_row_field(*link).is_some() => {
+            Cow::Owned(row_field_repr(ctx, field))
+        }
+        _ => Cow::Borrowed(field),
+    }
+}
+
 /// Whether the field is `Rabsent`, following `Reither` links.
 pub fn row_field_is_absent(ctx: &TypeContext, field: &RowField) -> bool {
     match field {

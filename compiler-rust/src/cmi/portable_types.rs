@@ -21,6 +21,7 @@ use std::sync::Arc;
 use crate::parse_arena::ParseArena;
 use crate::parser::longident::Longident;
 use crate::types::asttypes::{ArgLabel, Located};
+use crate::types::btype;
 use crate::types::context::TypeContext;
 use crate::types::decl::{
     ConstructorArguments, ConstructorDeclaration, ExtensionConstructor, LabelDeclaration,
@@ -1690,8 +1691,10 @@ impl<'a, 'f, S: SignatureSink> TypeGraphSerializer<'a, 'f, S> {
         }
     }
 
+    /// The link is not written, so the field is what it leads to (`Btype.copy_row`,
+    /// compiler/ml/btype.ml:371).
     fn serialize_row_field(&mut self, rf: &RowField) -> PortableRowField {
-        match rf {
+        match &*btype::row_field_repr_ref(self.ctx, rf) {
             RowField::Rpresent(opt) => {
                 PortableRowField::Rpresent(opt.map(|t| self.serialize_type(t)))
             }
