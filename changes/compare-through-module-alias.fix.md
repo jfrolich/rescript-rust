@@ -1,0 +1,1 @@
+- Compare values with `===` when their type is an abbreviation of an enumeration that is named through an alias of a module of the same file: `module N = M`, `type kind = N.u` and `a == b` called the runtime's structural comparison.
