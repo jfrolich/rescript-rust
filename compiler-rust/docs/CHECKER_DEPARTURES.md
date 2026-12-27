@@ -30673,6 +30673,82 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   arguments because it follows names only; `not_json` (`tc/derived.rs`) sees that such a type is
   not the JSON type. Held by `a_name_of_an_applied_type_keeps_the_plan_and_no_place`.
 
+## Y — coercions of a polymorphic variant to a variant, `string` or `int`
+
+- **Y-1, repaired here: OCaml's answer is unsound.** A tag whose name is a number is that
+  number at run time (`Ext_string.is_valid_hash_number`, by which the tag is written too):
+  `#1` and `#"1"` are `1`, `#0` is `0`; `#"01"`, `#"-1"` and `#"1.0"` are strings, and a
+  number outside int32 is refused where it is written. OCaml compares the name with the text
+  of the constructor (compiler/ml/variant_coercion.ml:248-268), so it accepts
+
+  ```rescript
+  type target = | @as("1") One | @as("2") Two
+  let f = (x: [#1 | #2]) => (x :> target)
+  ```
+
+  and `f(#1)` is `1`, which no case of a match on `target` is. Nor does it ask whether the
+  constructor has a payload:
+
+  ```rescript
+  type target = P(int) | Q(string)
+  let f = (x: [#P]) => (x :> target)
+  ```
+
+  `f(#P)` is the string `"P"`, and a match on it takes the arm of `Q` with the payload
+  `undefined`. Here each tag that OCaml accepts must also be a case at run time
+  (`tag_has_a_case`, `src/types/ctype.rs`):
+
+  - a constructor without a payload whose name or `@as` is the value, a text for a text and a
+    number for a number;
+  - in an unboxed variant, a payload of the type `string` for a text, `int` or `float` for a
+    number, `unknown` for both.
+
+  The payload's type counts as it is after its public abbreviations are expanded. An abstract
+  type is no case, nor a private abbreviation: the value is not one its module made. A tag with
+  a payload coerces to no variant, as in OCaml.
+
+  | Tags | Target | Here |
+  |---|---|---|
+  | `#1` | `@unboxed` `Text(string) \| Num(int)` | accepted |
+  | `#1` | `@unboxed` `Text(string)` | refused |
+  | `#1`, `#2` | `@unboxed` `@as(1) One \| Text(string)` | refused, for `#2` |
+  | `#Obj` | `@unboxed` `Obj({y: int}) \| Text(string)` | accepted, it is a `Text` |
+  | `#Obj` | `@unboxed` `Obj({y: int})` | refused |
+  | `#1` | `@unboxed` `@as("1") One \| Any(unknown)` | accepted, it is an `Any` |
+  | `#1` | `@unboxed` `@as("1") One \| Own(M.t)`, `M.t` abstract | refused |
+
+  Nothing that OCaml refuses is accepted: `#1` to `string`, to `@as(1)` alone and to `Num(int)`
+  alone.
+
+- **Y-2, kept.** A tag that a constraint of another file makes required coerces:
+
+  ```rescript
+  // A.res
+  type s<'x> constraint 'x = [> #A]
+  type c<'b> = {p: option<s<'b>>, q: 'b} constraint 'b = [< #A]
+  type k<'b> = K(option<s<'b>>, 'b) constraint 'b = [< #A]
+  let make = (): c<_> => {p: None, q: #A}
+  // B.res
+  let field = (x: A.c<_>) => (x.q :> string)
+  let constructor = x => switch x { | A.K(_, q) => (q :> string) }
+  let call = () => (A.make().q :> string)
+  let closed = (x: A.c<[#A]>) => (x.q :> string)
+  ```
+
+  OCaml refuses the four, `[#A] is not a subtype of string`. Its coercion reads the tag as the
+  row holds it (compiler/core/matching_polyfill.ml:29-49), its `.cmi` keeps the link by which
+  the constraint made the tag required, and `#A` behind a link does not count. Ours publishes
+  what the link leads to. In one file both refuse, by the same rule. OCaml is not of one mind:
+  the type of `let r = () => ref(make().q)` in `A.res` is a copy without the link, and there
+  `(A.r().contents :> string)` is accepted.
+
+  The answer is the one for the same row written out, Y-1 included: the row says that every tag
+  is there and has no payload. A tag that is only possible stays refused.
+
+  No fixture for what is accepted here or refused by Y-1: the harnesses record OCaml's answer.
+  Test: `tests/build_tests/coercion_of_tags`. The refusal in one file is the fixture
+  super_errors `coercion_required_tag_same_file`.
+
 ## Z — which equal names are one node
 
 - **Z-1, kept.** What a unit publishes says for each type whether two places have one node or two

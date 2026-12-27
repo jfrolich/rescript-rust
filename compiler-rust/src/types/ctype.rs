@@ -5472,8 +5472,58 @@ fn variant_constructor_matches_polyvariant_label(
     constructor.cd_id.name() == label
 }
 
+/// Whether a tag without a payload is one of the variant's cases at run time. OCaml compares
+/// texts only (variant_coercion.ml:248-268): it takes `#A` for `A(int)`, whose values are
+/// objects, and `#1`, a number, for `@as("1")` and for a `string` payload. A match on the
+/// coerced value then finds no case, or reads a payload that is not there.
+///
+/// The cases are a constructor without a payload that is represented by the value, and in an
+/// unboxed variant a payload whose type holds it: `string` for a text, `int` or `float` for a
+/// number, `unknown` for both. The payload's type is expanded as far as it is public; any other
+/// type, such as an abstract one, does not say that the value is one of its own.
+///
+/// Cost: O(constructors), and in an unboxed variant one expansion a payload.
+fn tag_has_a_case(
+    ctx: &TypeContext,
+    env: &Env,
+    constructors: &[crate::types::decl::ConstructorDeclaration],
+    label: &str,
+    unboxed: bool,
+) -> bool {
+    use crate::types::VariantLiteralTag;
+    use crate::types::decl::ConstructorArguments;
+    use crate::types::predef::{path_float, path_int, path_string, path_unknown};
+    let number = crate::types::typecore::hash_number_as_i32(label);
+    let value = match number {
+        Some(number) => VariantLiteralTag::Int(number.into()),
+        None => VariantLiteralTag::String(label.to_owned()),
+    };
+    let holds_the_value = |payload| match &*ctx.get_desc(expand_head(ctx, env, payload)) {
+        TypeDesc::Tconstr { path, .. } if path.same(&path_unknown()) => true,
+        TypeDesc::Tconstr { path, .. } if number.is_some() => {
+            path.same(&path_int()) || path.same(&path_float())
+        }
+        TypeDesc::Tconstr { path, .. } => path.same(&path_string()),
+        _ => false,
+    };
+    constructors
+        .iter()
+        .any(|constructor| match &constructor.cd_args {
+            ConstructorArguments::CstrTuple(args) => match args.as_slice() {
+                [] => crate::types::variant_runtime::same_literal_value(
+                    &crate::types::variant_layout::declared_tag(constructor).literal,
+                    &value,
+                ),
+                [payload] => unboxed && holds_the_value(*payload),
+                _ => false,
+            },
+            ConstructorArguments::CstrRecord(_) => false,
+        })
+}
+
 fn can_coerce_polyvariant_to_variant(
     ctx: &TypeContext,
+    env: &Env,
     row: &RowDesc,
     constructors: &[crate::types::decl::ConstructorDeclaration],
     unboxed: bool,
@@ -5494,6 +5544,7 @@ fn can_coerce_polyvariant_to_variant(
                     unboxed,
                 )
             })
+            && tag_has_a_case(ctx, env, constructors, label, unboxed)
     })
 }
 
@@ -6623,6 +6674,7 @@ fn subtype_rec(
                 && let crate::types::TypeKind::TypeVariant(constructors, _) = &decl.type_kind
                 && can_coerce_polyvariant_to_variant(
                     ctx,
+                    env,
                     &row,
                     constructors,
                     variant_runtime_configuration(ctx, &decl).unboxed,
@@ -12864,7 +12916,7 @@ fn compute_variance_rec(
             let row_fields = row.row_fields.clone();
             let row_more = row.row_more;
             for (_, field) in &row_fields {
-                match field {
+                match &*btype::row_field_repr_ref(ctx, field) {
                     RowField::Rpresent(Some(ty)) => {
                         compute_variance_rec(ctx, env, visited, vari, *ty);
                     }

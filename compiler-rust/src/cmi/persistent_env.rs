@@ -6463,7 +6463,7 @@ fn substitute_type_expr_path(
                 }
                 work_stack.push(row.row_more);
                 for field in &row.row_fields {
-                    match &field.1 {
+                    match &*crate::types::btype::row_field_repr_ref(ctx, &field.1) {
                         crate::types::type_expr::RowField::Rpresent(Some(t)) => {
                             work_stack.push(*t);
                         }
@@ -6618,14 +6618,16 @@ pub fn type_expr_mentions_path_prefixes(
                 row.row_name.as_ref().is_some_and(|(p, args)| {
                     hit(p) || args.iter().any(|a| walk(*a, prefixes, ctx, visited))
                 }) || walk(row.row_more, prefixes, ctx, visited)
-                    || row.row_fields.iter().any(|(_, field)| match field {
-                        crate::types::type_expr::RowField::Rpresent(Some(t)) => {
-                            walk(*t, prefixes, ctx, visited)
+                    || row.row_fields.iter().any(|(_, field)| {
+                        match &*crate::types::btype::row_field_repr_ref(ctx, field) {
+                            crate::types::type_expr::RowField::Rpresent(Some(t)) => {
+                                walk(*t, prefixes, ctx, visited)
+                            }
+                            crate::types::type_expr::RowField::Reither { types, .. } => {
+                                types.iter().any(|t| walk(*t, prefixes, ctx, visited))
+                            }
+                            _ => false,
                         }
-                        crate::types::type_expr::RowField::Reither { types, .. } => {
-                            types.iter().any(|t| walk(*t, prefixes, ctx, visited))
-                        }
-                        _ => false,
                     })
             }
             TypeDesc::Tpackage { path, args, .. } => {
@@ -7092,7 +7094,7 @@ fn rewrite_type_expr_prefix(
             }
             rewrite_type_expr_prefix(row.row_more, old_root, new_prefix, ctx, visited);
             for field in &row.row_fields {
-                match &field.1 {
+                match &*crate::types::btype::row_field_repr_ref(ctx, &field.1) {
                     crate::types::type_expr::RowField::Rpresent(Some(t)) => {
                         rewrite_type_expr_prefix(*t, old_root, new_prefix, ctx, visited);
                     }
@@ -7874,7 +7876,7 @@ fn rewrite_type_expr_by_path_prefix_in(
             }
             rewrite_type_expr_by_path_prefix_in(row.row_more, old_prefix, new_prefix, ctx, visited);
             for field in &row.row_fields {
-                match &field.1 {
+                match &*crate::types::btype::row_field_repr_ref(ctx, &field.1) {
                     crate::types::type_expr::RowField::Rpresent(Some(t)) => {
                         rewrite_type_expr_by_path_prefix_in(
                             *t, old_prefix, new_prefix, ctx, visited,
@@ -7992,7 +7994,7 @@ fn rewrite_type_expr_by_path_prefixes(
             }
             rewrite_type_expr_by_path_prefixes(row.row_more, prefixes, ctx, visited);
             for field in &row.row_fields {
-                match &field.1 {
+                match &*crate::types::btype::row_field_repr_ref(ctx, &field.1) {
                     crate::types::type_expr::RowField::Rpresent(Some(t)) => {
                         rewrite_type_expr_by_path_prefixes(*t, prefixes, ctx, visited);
                     }

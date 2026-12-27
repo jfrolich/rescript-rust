@@ -18572,7 +18572,7 @@ fn pack_type_contains_local_module_dependency(
         TypeDesc::Tvariant(row) => {
             let row = &ctx.row_desc(row);
             for (_, field) in &row.row_fields {
-                match field {
+                match &*crate::types::btype::row_field_repr_ref(ctx, field) {
                     RowField::Rpresent(Some(ty)) => {
                         if pack_type_contains_local_module_dependency(
                             ctx, env, pers_env, *ty, visited,
@@ -21552,12 +21552,19 @@ where
             TypeDesc::Tlink(target) => CopyTypeExprPlan::Tlink(*target),
             TypeDesc::Tsubst(target) => CopyTypeExprPlan::Tsubst(*target),
             TypeDesc::Tvariant(row) => {
-                let row = ctx.row_desc(*row);
+                // The whole row, as `Subst.typexp` copies it (compiler/ml/subst.ml:180).
+                let row = crate::types::btype::row_repr(ctx, &ctx.row_desc(*row));
                 CopyTypeExprPlan::Tvariant {
                 row_fields: row
                     .row_fields
                     .iter()
                     .map(|(label, field)| {
+                        let now = crate::types::btype::row_field_repr_ref(ctx, field);
+                        let field = match &*now {
+                            // As the row holds it (`| _ -> fi`, compiler/ml/btype.ml:378).
+                            RowField::Rpresent(None) | RowField::Rabsent => field,
+                            now => now,
+                        };
                         let field = match field {
                             RowField::Rpresent(ty) => CopyRowFieldPlan::Rpresent(*ty),
                             RowField::Reither {
@@ -24751,14 +24758,14 @@ fn force_type_paths_for_lookup_from_type(
         TypeDesc::Tvariant(row) => {
             let row = ctx.row_desc(row);
             force_type_paths_for_lookup_from_type(ctx, env, pers_env, row.row_more, seen);
-            for (_label, field) in row.row_fields {
-                match field {
+            for (_label, field) in &row.row_fields {
+                match &*crate::types::btype::row_field_repr_ref(ctx, field) {
                     RowField::Rpresent(Some(ty)) => {
-                        force_type_paths_for_lookup_from_type(ctx, env, pers_env, ty, seen);
+                        force_type_paths_for_lookup_from_type(ctx, env, pers_env, *ty, seen);
                     }
                     RowField::Reither { types, .. } => {
                         for ty in types {
-                            force_type_paths_for_lookup_from_type(ctx, env, pers_env, ty, seen);
+                            force_type_paths_for_lookup_from_type(ctx, env, pers_env, *ty, seen);
                         }
                     }
                     RowField::Rpresent(None) | RowField::Rabsent => {}
@@ -25312,7 +25319,7 @@ fn qualify_module_local_type_paths_in_place(
         TypeDesc::Tvariant(row) => {
             let row = &ctx.row_desc(row);
             for (_label, field) in &row.row_fields {
-                match field {
+                match &*crate::types::btype::row_field_repr_ref(ctx, field) {
                     RowField::Rpresent(Some(ty)) => {
                         qualify_module_local_type_paths_in_place(
                             ctx,
