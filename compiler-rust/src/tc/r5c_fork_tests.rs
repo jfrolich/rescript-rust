@@ -380,10 +380,10 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
+    use Missing::{Assert, Async, LiteralSpread};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
-    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
+    use Missing::{Sequence, Template};
     let library = Library::new(&[
         (
             "Far",
@@ -431,36 +431,8 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("open Far\nlet x = 1", Open),
         ("let f = () => {open Far\n1}", LocalOpen),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
-        // A `switch` with a tree, but for the cases of exceptions: they would be cases of
-        // the value. Only a named exception marks its pattern.
-        (
-            "let f = g => switch g() { | exception _ => 1 | n => n }",
-            Exception,
-        ),
-        (
-            "let f = g => switch g() { | n => (n, None) | exception e => (0, Some(e)) }",
-            Exception,
-        ),
-        (
-            "let f = g => switch g() { | exception _ => 1 | true => 2 | false => 3 }",
-            Exception,
-        ),
-        (
-            "let f = g => switch g() { | exception Not_found => 1 | n => n }",
-            ExtensionPattern,
-        ),
-        // Constructors by their syntax.
-        ("let x = Not_found", Exception),
-        ("let x = Failure(\"a\")", Exception),
-        ("exception E(int)", Exception),
-        ("exception E(int)\nlet x = E(1)", Exception),
-        ("exception F = Not_found", Exception),
-        ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
-        ("let f = g => try g() catch { | _ => 1 }", Try),
-        ("let f = c => while c() { () }", Loop),
         ("let f = g => { g(); 1 }", Sequence),
         ("let f = x => `a${x}`", Template),
-        ("let x = dict{\"a\": 1}", Dict),
         ("let f = x => [1, ...x]", LiteralSpread),
         ("let f = x => assert(x)", Assert),
         ("let f = async x => x", Async),
@@ -526,8 +498,9 @@ fn a_mark_the_tree_does_not_know_has_no_form() {
         .err()
     };
     let marked = |flags| of(PatKind::Any, flags);
-    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | EXTENSION;
-    // A `...rest` has a tree at a record only.
+    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED;
+    // A `...rest` has a tree at a record only, an exception where a constructor is.
+    assert_eq!(of(PatKind::Construct, EXTENSION), None);
     assert_eq!(of(PatKind::Record, REST), None);
     assert_eq!((marked(0), marked(IMPLICIT_OPTION)), (None, None));
     for bit in (0..8).map(|at| 1u8 << at) {
@@ -894,6 +867,386 @@ fn a_written_promise_compiles_as_todays() {
         "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
     ];
     compile_as_todays(&library, &[&[]], &texts);
+}
+
+const DICTS: &[&str] = &[
+    "let x: dict<int> = dict{}\nlet y = dict{\"a\": 1, \"b-c\": 2}\nlet z = (x, y)",
+    // A spread first, last, alone and twice, and a key twice.
+    "let f = (x, y) => dict{\"a\": y, ...x, \"\u{c3}\u{a9}\": y, ...x}",
+    "let f = x => dict{...x}\nlet g = (x, y) => dict{...x, ...y, \"a\": 1, \"a\": 2}",
+    "let f = (g, h, x) => dict{\"a\": g(x), ...h(2), \"b\": g(x + 1)}\nlet k = (h, x) => dict{\"a\": dict{\"c\": x}, ...h(2), \"b\": dict{}}",
+    "let f = x => {\n  let d = @a dict{\"a\": (x, 1), \"b\": (x, 2)}\n  dict{...d, \"__proto__\": (x, 3)}\n}",
+    "let f = d => switch d { | dict{\"a\": x} => dict{\"b\": x, ...d} | d => d }",
+    "type t = {d: dict<string>}\nlet x = {d: dict{\"a\": \"b\"}}\nlet f = c => c ? dict{\"a\": 1} : dict{}",
+];
+
+/// Entries and spreads of a dict, in the order they are evaluated.
+#[test]
+fn a_dict_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], DICTS);
+}
+
+const LOOPS: &[&str] = &[
+    "let f = (c, g) => while c() { g() }",
+    "let f = (c, g) => while true { if c() { break } else if g() { continue } else { g()->ignore } }",
+    "let f = g => for i in 0 to 3 { g(i) }\nlet h = g => for i in 3 downto 0 { g(i) }",
+    "let f = (g, a, b) => for _ in a(1) downto b(2) { for _ in 0 to 1 { for _ in 1 to 2 { g() } } }",
+    // The variable is taken by a closure, hidden in the body, and used after.
+    "let f = (g, n) => for i in 0 to n { g(() => i) }",
+    "let f = (g, n) => for i in 0 to n { let i = (i, n); for j in 0 to 1 { g((i, j)) } }",
+    "let f = (g, i) => for i in i to i + 1 { g(i) }",
+    "let f = (g, xs: array<int>) => for x of xs { if x > 1 { continue } else { g(x) } }",
+    "let f = (g, xs: iterable<string>) => for _ of xs { for x of xs { if g(x) { break } } }",
+    "let f = (g, xs) => for x of g(xs) { for y of x { while y { break } } }",
+    "let _for = 1\nlet f = g => for _ in 0 to _for { g(_for) }",
+    "let _for_of = [1]\nlet f = g => for _ of _for_of { g(_for_of) }",
+    "let f = (c, g) => c ? @a while c { g(1) } : for i in 0 to 1 { switch i { | 0 => break | _ => g(i) } }",
+];
+
+/// Every loop, with a name and without one, and the jumps, below each other. Those of
+/// `for await` are in an `async` function, which has no form yet.
+#[test]
+fn a_loop_compiles_as_todays() {
+    let runtime = format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\"");
+    let library = Library::new(&[("Pervasives", &runtime)]);
+    compile_as_todays(&library, &[&["Pervasives"]], LOOPS);
+}
+
+const TRIES: &[&str] = &[
+    "let f = g => try g() catch { | _ => 1 }",
+    "let h = g => try g() catch { | e => (e, 1) }",
+    "let f = (g, h, p, q) => try g(1) catch { | e if p(e) => 2 | _ if q(g(3)) => 4 | e => h(e) }",
+    "let f = g => try g() catch { | _ => 1 } finally { g()->ignore }",
+    "let f = (g, h, k) => try g() catch { | e => h(e) } finally { k(g()) }",
+    "let f = (g, h) => try g() finally { h() }",
+    "let f = (g, h) => try { try g() catch { | e => h(e) } } catch { | _ => 2 }",
+    "let f = (g, h) => try g() catch { | e => try h(e) catch { | _ => 1 } }",
+    "let f = (g, x) => { let y = try g(x) catch { | _ => x }\n(y, x) }",
+    "let f = (c, g) => while c() { try { if g() { break } } catch { | _ => continue } }",
+    "let f = (c, g) => c ? @a try g() catch { | _ => 1 } : 2",
+];
+
+/// A `try` whose handlers name no exception: guards, `finally`, and one in another.
+#[test]
+fn a_try_compiles_as_todays() {
+    let runtime = format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\"");
+    let library = Library::new(&[
+        ("Pervasives", &runtime),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], TRIES);
+}
+
+/// Exceptions declared, rebound, built and matched, in a `try` and in a `switch`.
+const EXCEPTIONS: &[&str] = &[
+    "let x = Not_found\nlet y = Failure(\"a\")\nlet z = [x, y, End_of_file, Invalid_argument(\"b\")]",
+    "exception E(int)\nlet x = E(1)\nlet f = e => switch e { | E(n) if n > 1 => n | E(1 | 2) => 3 | E(n) => n | _ => 0 }",
+    "exception E(int, string)\nexception P((int, string))\nexception N\nlet f = e => switch e { | E(n, _) | P((n, _)) => n | P(p) => {\n  let (n, _) = p\n  n\n} | N => 1 | Failure(_) => 2 | _ => 0 }\nlet x = (E(1, \"a\"), P((1, \"a\")), P(1, \"b\"), N)",
+    "exception E(int)\nexception F = E\nexception G = Not_found\nexception H = F\nlet f = (a, b) => switch a { | F(n) | H(n) => n | G => 1 | _ => b }\nlet x = [F(1), G, H(2)]",
+    "exception Failure(int)\nlet x = Failure(1)\nlet f = e => switch e { | Failure(n) => n | _ => 0 }",
+    "let f = x => {\n  exception E(int)\n  x(E(1))\n}\nlet g = x => {\n  exception E(string)\n  exception F = E\n  exception E(int)\n  try x(E(1), F(\"a\")) catch { | E(n) => n | F(_) => 2 | _ => 0 }\n}",
+    "let f = g => try g() catch { | _ => 1 }\nlet h = g => try g() catch { | e => (e, 1) }",
+    "let f = (g, p) => try g() catch { | Not_found => 1 | Failure(s) if p(s) => 2 | Failure(\"x\" | \"y\") => 4 | _ => 3 }",
+    "let f = g => try g() catch { | Not_found => 1 } finally { ignore(g()) }",
+    "let f = (g, h) => (try g() catch { | Not_found => h() } finally { h()->ignore }, 1)",
+    "let f = g => try { try g() catch { | Not_found => 1 } } catch { | Failure(_) => 2 }",
+    "let f = (g, c) => while c() { try { if g() { break } } catch { | Not_found => continue | _ => () } }",
+    "let f = g => switch g() { | exception _ => 1 | n => n }",
+    "let f = g => switch g() { | n => (n, None) | exception e => (0, Some(e)) }",
+    "let f = g => switch g() { | exception _ => 1 | true => 2 | false => 3 }",
+    "let f = (g, p) => switch g() { | exception Not_found => 1 | n if p(n) => n | exception Failure(s) if p(2) => p(3) ? 1 : 0 | _ => 5 | exception (End_of_file | Division_by_zero) => 6 }",
+    "let f = g => switch g() { | (a, b) => a + b | exception Invalid_argument(_) => 0 }",
+    "exception A\nlet f = g => {\n  let r = switch g() { | exception A => None | x => Some(x) }\n  switch r { | Some(x) => x | None => 1 }\n}",
+    // Those of another unit: by its path, through an alias and from an open.
+    "let x = Far.E\nlet f = g => try g() catch { | Far.E => 1 | Far.M.P(n, _) => n | Near.F(_) => 2 }",
+    "exception F = Far.E\nexception G = Near.P\nlet x = [F, G(1, Far.t), Near.P(2, Far.t), Far.M.P(3, Far.t)]\nlet f = e => switch e { | F => 1 | G(n, _) => n | _ => 0 }",
+    "let f = g => switch g() { | exception Far.M.F(s) => s | exception (Near.F(s) | Failure(s)) => s | s => s }",
+];
+
+#[test]
+fn an_exception_compiles_as_todays() {
+    let library = Library::new(&[
+        (
+            "Pervasives",
+            &format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\""),
+        ),
+        (
+            "Far",
+            "type t = T\nlet t = T\nexternal none: int = \"%none\"\nexception E\nmodule M = {\n  let x = 1\n  exception P(int, t)\n  exception F(string)\n}",
+        ),
+        ("Near", "module M = Far.M\ninclude Far.M"),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], EXCEPTIONS);
+}
+
+/// An exception that an interface declares.
+#[test]
+fn an_exception_of_an_interface_compiles_as_todays() {
+    let library = Library::new(&[]);
+    let mut wrong = Vec::new();
+    for text in [
+        "exception E",
+        "type t = A\nexception E(t, int)\nlet x: exn\nexception F(string)",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, options, true, text, None) {
+            Ok(Road::New | Road::Unlinked) => {}
+            Ok(Road::Old) => wrong.push(format!("{text}\n--- by the old road")),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// Programs of the forms of control below each other, all well typed: an `int` or a `unit`
+/// at every place.
+struct Control {
+    rng: decl_oracle::Rng,
+    /// The names in scope of type `int`, and how many were made.
+    ints: Vec<String>,
+    made: usize,
+    looping: bool,
+}
+
+impl Control {
+    fn pick(&mut self, texts: &[&'static str]) -> &'static str {
+        texts[self.rng.below(texts.len() as u64) as usize]
+    }
+
+    fn name(&mut self) -> String {
+        self.made += 1;
+        // One in three has the name of one before it.
+        match self.rng.below(3) {
+            0 if !self.ints.is_empty() => self.used(),
+            _ => format!("x{}", self.made),
+        }
+    }
+
+    fn used(&mut self) -> String {
+        let at = self.rng.below(self.ints.len() as u64) as usize;
+        self.ints[at].clone()
+    }
+
+    /// `below` with `name` in scope.
+    fn under(&mut self, name: &str, below: impl FnOnce(&mut Self) -> String) -> String {
+        self.ints.push(name.to_string());
+        let text = below(self);
+        self.ints.pop();
+        text
+    }
+
+    /// The text of an exception with an argument that `name` is.
+    fn raised(&mut self, argument: &str) -> String {
+        let head = self.pick(&["E", "F", "G", "Far.M.F", "Near.F", "Far.H"]);
+        format!("{head}({argument})")
+    }
+
+    /// Handlers, or cases of exceptions, each after `before`.
+    fn handlers(&mut self, depth: u32, before: &str) -> String {
+        let mut out = String::new();
+        for _ in 0..1 + self.rng.below(3) {
+            let name = self.name();
+            let (pattern, body) = match self.rng.below(4) {
+                0 => {
+                    let head = self.pick(&[
+                        "Not_found",
+                        "Far.E",
+                        "N",
+                        "Failure(\"a\")",
+                        "End_of_file | N",
+                    ]);
+                    (format!("({head})"), self.int(depth))
+                }
+                1 => ("Failure(_)".to_string(), self.int(depth)),
+                _ => {
+                    let pattern = self.raised(&name);
+                    let guard = match self.rng.below(3) {
+                        0 => format!(" if {name} > {}", self.rng.below(5)),
+                        _ => String::new(),
+                    };
+                    let body = self.under(&name, |of| of.int(depth));
+                    (format!("{pattern}{guard}"), body)
+                }
+            };
+            out.push_str(&format!("| {before}{pattern} => {body} "));
+        }
+        if self.rng.below(2) == 0 {
+            out.push_str(&format!("| {before}_ => {} ", self.int(depth)));
+        }
+        out
+    }
+
+    fn int(&mut self, depth: u32) -> String {
+        let choice = self.rng.below(if depth == 0 { 3 } else { 12 });
+        let below = depth.saturating_sub(1);
+        match choice {
+            0 => format!("{}", self.rng.below(9)),
+            1 | 2 if !self.ints.is_empty() => self.used(),
+            1 | 2 => "1".to_string(),
+            3 => format!("({} + {})", self.int(below), self.int(below)),
+            4 => format!(
+                "({} > {} ? {} : {})",
+                self.int(below),
+                self.int(below),
+                self.int(below),
+                self.int(below)
+            ),
+            5 => {
+                let argument = self.int(below);
+                format!("raise({})", self.raised(&argument))
+            }
+            6 | 7 => {
+                // A jump does not leave a `finally`.
+                let (body, handlers) = (self.int(below), self.handlers(below, ""));
+                let looping = std::mem::replace(&mut self.looping, false);
+                let end = match self.rng.below(3) {
+                    0 => format!(" finally {{ {} }}", self.unit(below)),
+                    _ => String::new(),
+                };
+                self.looping = looping;
+                format!("(try {body} catch {{ {handlers}}}{end})")
+            }
+            8 | 9 => {
+                let (matched, name) = (self.int(below), self.name());
+                let value = self.under(&name, |of| of.int(below));
+                let handlers = self.handlers(below, "exception ");
+                match self.rng.below(2) {
+                    0 => format!("(switch {matched} {{ {handlers}| {name} => {value} }})"),
+                    _ => format!("(switch {matched} {{ | 1 => 2 {handlers}| {name} => {value} }})"),
+                }
+            }
+            10 => {
+                let kind = self.pick(&["E(int)", "F = E", "G = Far.M.F", "E(int)"]);
+                format!("{{ exception {kind}\n{} }}", self.int(below))
+            }
+            _ => {
+                let name = self.name();
+                let (one, other) = (self.int(below), self.int(below));
+                let spread = self.pick(&["", "...d, ", "...dict{\"b\": 1}, "]);
+                let found = self.under(&name, |of| of.int(below));
+                format!(
+                    "(switch dict{{{spread}\"a\": {one}, \"c\": {other}}} {{ | dict{{\"a\": {name}}} => {found} | _ => 0 }})"
+                )
+            }
+        }
+    }
+
+    fn unit(&mut self, depth: u32) -> String {
+        let choice = self.rng.below(if depth == 0 { 2 } else { 8 });
+        let below = depth.saturating_sub(1);
+        match choice {
+            0 if self.looping => self.pick(&["break", "continue"]).to_string(),
+            0 | 1 => format!("show({})", self.int(below)),
+            2 => format!("if {} > 1 {{ {} }}", self.int(below), self.unit(below)),
+            3 => {
+                let handlers =
+                    self.pick(&["| _ => ()", "| Not_found => ()", "| E(_) => () | N => ()"]);
+                format!("try {{ {} }} catch {{ {handlers} }}", self.unit(below))
+            }
+            _ => {
+                let name = self.name();
+                let first = self.int(below);
+                let looping = std::mem::replace(&mut self.looping, true);
+                let body = match choice {
+                    // A `while` binds nothing.
+                    4 => self.unit(below),
+                    _ => self.under(&name, |of| of.unit(below)),
+                };
+                self.looping = looping;
+                match choice {
+                    4 => format!("while {first} > 1 {{ {body} }}"),
+                    5 => format!("for {name} in {first} to 3 {{ {body} }}"),
+                    6 => format!("for {name} in 3 downto {first} {{ {body} }}"),
+                    _ => format!("for {name} of [{first}, 2] {{ {body} }}"),
+                }
+            }
+        }
+    }
+
+    fn program(seed: u64) -> String {
+        let mut of = Control {
+            rng: decl_oracle::Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            ints: Vec::new(),
+            made: 0,
+            looping: false,
+        };
+        let mut out = "exception E(int)\nexception F = E\nexception G(int)\nexception N\nlet d = dict{\"a\": 1}\n".to_string();
+        for at in 0..1 + of.rng.below(3) {
+            let depth = 2 + of.rng.below(3) as u32;
+            let name = format!("p{at}");
+            let body = match of.rng.below(2) {
+                0 => of.under(&name, |of| of.int(depth)),
+                _ => of.under(&name, |of| of.unit(depth)),
+            };
+            out.push_str(&format!("let f{at} = {name} => {{ {body} }}\n"));
+        }
+        out
+    }
+}
+
+/// Every form is met by the new road with every other below it.
+#[test]
+fn generated_forms_of_control_compile_as_todays() {
+    let runtime = format!(
+        "{OPERATORS}\nexternal raise: exn => 'a = \"%raise\"\n@val external show: int => unit = \"show\""
+    );
+    let library = Library::new(&[
+        ("Pervasives", &runtime),
+        (
+            "Far",
+            "exception E\nexception H(int)\nmodule M = {\n  let x = 1\n  exception F(int)\n}",
+        ),
+        ("Near", "include Far.M"),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ]);
+    let (mut taken, mut wrong) = (Vec::new(), Vec::new());
+    for seed in 0..3_000 {
+        let text = Control::program(seed);
+        let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+        match both(&library.registry, options, false, &text) {
+            Ok(Same {
+                road: Road::New,
+                error: None,
+                ..
+            }) => taken.push(text),
+            Ok(_) => {}
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    println!("{} of 3000 by the new road", taken.len());
+    none_differs(&wrong);
+    assert!(taken.len() >= 1_500, "{}", taken.len());
+    for form in [
+        "while ",
+        " to ",
+        " downto ",
+        " of [",
+        "break",
+        "continue",
+        "try ",
+        "finally",
+        "| exception ",
+        "{ exception ",
+        "dict{",
+        "Far.H",
+        "Near.F",
+        "raise(",
+    ] {
+        let with = taken.iter().filter(|text| text.contains(form)).count();
+        println!("{form}: {with}");
+        assert!(with >= 100, "{form}: {with}");
+    }
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for

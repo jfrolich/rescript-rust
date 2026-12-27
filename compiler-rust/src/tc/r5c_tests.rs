@@ -23,7 +23,7 @@ use crate::types::context::TypeContext;
 use crate::types::decl::{ConstructorKind, Signature, SignatureItem, ValueDescription, ValueKind};
 use crate::types::decl_loc::DeclLoc;
 use crate::types::env::{Env, initial_env};
-use crate::types::path::PathView;
+use crate::types::path::{Path, PathView};
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
 use crate::types::typecore::TypeCheckContext;
 use std::collections::BTreeMap;
@@ -366,15 +366,7 @@ fn a_value_of_another_unit_has_the_path_it_is_found_by() {
         let (mut types, held) = Types::split(&mut side.worker, &ctx);
         let mut paths = Vec::new();
         for &row in held.values {
-            let mut path = types.value_path(row);
-            let mut names = Vec::new();
-            while let PathView::Pdot(parent, name, position) = path.view() {
-                names.push(format!("{name} {position}"));
-                path = *parent;
-            }
-            names.push(path.name().to_string());
-            names.reverse();
-            paths.push(names.join(", "));
+            paths.push(components(types.value_path(row)));
         }
         paths
     };
@@ -396,6 +388,58 @@ fn a_value_of_another_unit_has_the_path_it_is_found_by() {
     let opens = ["Mid.K".to_string()];
     let opened = walked(&mut side, &opens, "let u = (x, Low.N.x)", paths);
     assert_eq!(opened.unwrap(), ["Mid, K 1, x 0", "Low, N 2, x 0"]);
+}
+
+/// The same of the exceptions of other units, which have a place at run time.
+#[test]
+fn an_exception_of_another_unit_has_the_path_it_is_found_by() {
+    let library = Library::new(&[
+        (
+            "Low",
+            "external e: int => int = \"e\"\nlet a = 1\nexception F\ntype t\nmodule N = {\n  external g: int => int = \"g\"\n  let x = 1\n  exception G(int)\n}\nexception H",
+        ),
+        ("Mid", "let z = 1\nmodule K = Low.N\nmodule L = Low"),
+    ]);
+    let paths = |side: &mut NewSide| {
+        let worker = &side.worker;
+        let members = 0..worker.decls.members.len() as u32;
+        let foreign = |&member: &u32| {
+            worker.decls.is_extension(member) && worker.st.foreign.exception_of(member).is_some()
+        };
+        let members: Vec<u32> = members.filter(foreign).collect();
+        let ctx = context();
+        let (mut types, held) = Types::split(&mut side.worker, &ctx);
+        let mut paths = Vec::new();
+        for member in members {
+            let name = held.decls.members[member as usize].name;
+            paths.push(components(types.exception_path(None, member, name)));
+        }
+        paths
+    };
+    let mut side = library.worker();
+    let text =
+        "let u = (Low.F, Low.N.G(1), Low.H)\nlet v = (Mid.K.G(1), Mid.L.F, Mid.L.N.G(2), Low.F)";
+    let expected = [
+        "Low, F 1",
+        "Low, N 2, G 1",
+        "Low, H 3",
+        "Mid, K 1, G 1",
+        "Mid, L 2, F 1",
+        "Mid, L 2, N -1, G 1",
+    ];
+    assert_eq!(walked(&mut side, &[], text, paths).unwrap(), expected);
+}
+
+/// The components of a path from the unit on, each with its place.
+fn components(mut path: Path) -> String {
+    let mut names = Vec::new();
+    while let PathView::Pdot(parent, name, position) = path.view() {
+        names.push(format!("{name} {position}"));
+        path = *parent;
+    }
+    names.push(path.name().to_string());
+    names.reverse();
+    names.join(", ")
 }
 
 /// Two uses of one node stay one node, two nodes of one type stay two, and a cycle
