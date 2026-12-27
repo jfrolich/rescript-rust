@@ -956,20 +956,38 @@ fn scan_child_component_from_signature(
                 let child_access_path =
                     ctx.dotted_from_ident(access_path.clone(), *id, runtime_pos as i32);
                 let strengthen_source = source_prefix.filter(|source| !source.same(access_path));
-                let stored = {
-                    let working_env = cursor.working_env_mut();
+                let env_decl =
+                    strengthened_child_env_decl(md, *id, strengthen_source, runtime_pos, ctx);
+                // The items of `signature` name outer ones by path.
+                let parent_context = Some(enclosing.clone());
+                let working_env = cursor.working_env_mut();
+                let stored = if access_path.has_persistent_head() {
                     working_env.add_module_with_component_context(
                         *id,
-                        strengthened_child_env_decl(md, *id, strengthen_source, runtime_pos, ctx),
+                        env_decl,
                         md.clone(),
                         child_access_path,
-                        // The items of `signature` name outer ones by path.
-                        Some(enclosing.clone()),
+                        parent_context,
                     );
-                    working_env
-                        .local_module_components_shared(&Path::pident(*id))
-                        .map(|stored| (runtime_pos, stored))
-                };
+                    working_env.local_module_components_shared(&Path::pident(*id))
+                } else {
+                    // Two tables a child, as in `build_local_module_components`:
+                    // what the parent gives out is at the access path
+                    // (env.ml:1573-1578), what the items after it name is at
+                    // the child's own identifier (env.ml:1579). A path of a
+                    // unit is bound everywhere and serves for both; one that
+                    // starts at a module of this compilation (`O.N.H`) is not
+                    // bound in the environment of `O`'s own items.
+                    let stored = Rc::new(StoredModuleComponents::new_with_parent_context(
+                        working_env.clone(),
+                        child_access_path,
+                        md.clone(),
+                        parent_context,
+                    ));
+                    working_env.add_module(*id, env_decl);
+                    Some(stored)
+                }
+                .map(|stored| (runtime_pos, stored));
                 if let (Some(source), Some((_, stored))) = (source_prefix, &stored) {
                     let _ = stored.source_prefix.set(ctx.dotted_from_ident(
                         source.clone(),
@@ -1019,11 +1037,11 @@ impl QualifiedModuleComponents {
     /// what is bound around the module, too. Cost: one clone of `env`, two
     /// words and a reference count.
     pub(crate) fn in_environment(self, env: &super::env::Env) -> Self {
-        if let ChildComponentScanState::Pending(cursor) =
-            &mut *self.tables.child_component_scan.borrow_mut()
-        {
-            debug_assert!(cursor.next_index == 0, "a child was asked for before");
-            cursor.working_env = Some(env.clone());
+        match &mut *self.tables.child_component_scan.borrow_mut() {
+            ChildComponentScanState::Pending(cursor) if cursor.next_index == 0 => {
+                cursor.working_env = Some(env.clone());
+            }
+            _ => unreachable!("a child was asked for before"),
         }
         self
     }

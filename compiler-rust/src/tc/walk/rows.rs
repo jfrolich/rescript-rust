@@ -17,7 +17,8 @@ pub struct ExprRow {
     /// `ForeignTypes::values`; the member of a field or a
     /// constructor; `cases::switch_row` of a match; of a record its first word
     /// in [`Rows::fields`], and of `{}` its type index; of a function its first
-    /// entry in [`Rows::partial`] when a parameter's pattern can fail; [`NONE`]
+    /// entry in [`Rows::partial`] when a parameter's pattern can fail; of a local
+    /// `open` its path, a row of `Scopes::paths`; [`NONE`]
     /// for every other node.
     pub resolved: u32,
 }

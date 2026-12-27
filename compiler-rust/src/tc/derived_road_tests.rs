@@ -30,7 +30,7 @@ fn deriving(checker: CheckerChoice) -> CompilerOptions {
 }
 
 /// Every shape a codec has: the same JavaScript, publication and reads, by the new road.
-const UNITS: &[&str] = &[
+pub(super) const UNITS: &[&str] = &[
     "@spice type t = {x: int}",
     "@spice type t = {label: string, value: array<option<int>>}\nlet x = t_encode({label: \"a\", value: []})",
     "@spice type t = {a: option<string>, b?: int, c: Null.t<float>}",

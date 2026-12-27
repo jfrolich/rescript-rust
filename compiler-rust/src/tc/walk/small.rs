@@ -109,7 +109,6 @@ impl<'a> Walker<'a> {
 
     /// `Pexp_sequence` (3331-3353). State 0 is the statement, 1 the rest.
     pub(super) fn enter_sequence(&mut self, node: ExprIdx, first: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Sequence, walk);
         self.statement(first, walk)
     }

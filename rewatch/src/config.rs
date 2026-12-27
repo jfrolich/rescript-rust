@@ -421,6 +421,13 @@ impl Dependency {
         }
     }
 
+    pub fn set_name(&mut self, new: &str) {
+        match self {
+            Dependency::Shorthand(name) => new.clone_into(name),
+            Dependency::Qualified(q) => new.clone_into(&mut q.name),
+        }
+    }
+
     /// `Some(list)` restricts to those features; `None` means "all features" for this dep.
     pub fn features(&self) -> Option<&Vec<String>> {
         match self {

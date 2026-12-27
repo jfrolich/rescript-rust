@@ -654,7 +654,7 @@ where
                 let answered = Some(Answered { segment: published.map(std::sync::Arc::new), compared });
                 return Accepted { answered, typed: None };
             }
-            let written = matches!(unit.whole_tree, Some(TreeReader::Declarations));
+            let written = matches!(unit.whole_tree, Some(TreeReader::GenType));
             if let Some(reader) = unit.whole_tree && !written {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {reader:?}");
                 return Accepted { answered: None, typed: None };
@@ -703,11 +703,14 @@ where
 #[cfg(test)]
 pub(crate) mod checker_probe {
     use crate::tc::bridge::forms::Missing;
+    use crate::types::node_types::NodeTypes;
     use std::cell::RefCell;
     pub(crate) type Answer = Result<Result<(), crate::tc::Stop>, String>;
     thread_local! {
         static LAST: RefCell<Option<Answer>> = const { RefCell::new(None) };
         static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
+        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static TYPES: RefCell<Option<NodeTypes>> = const { RefCell::new(None) };
         static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static UNMARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -747,6 +750,24 @@ pub(crate) mod checker_probe {
     /// [`Read`] of the last implementation compiled to JavaScript.
     pub(crate) fn read() -> Read {
         READ.take()
+    }
+
+    /// Have the next compile that types a tree keep [`node_types`] of it.
+    pub(crate) fn ask_node_types() {
+        ASKED.set(true);
+        TYPES.set(None);
+    }
+
+    pub(super) fn set_types(types: impl FnOnce() -> NodeTypes) {
+        if ASKED.get() {
+            TYPES.set(Some(types()));
+        }
+    }
+
+    /// The types in the tree of the last unit that was accepted since they were asked for.
+    pub(crate) fn node_types() -> Option<NodeTypes> {
+        ASKED.set(false);
+        TYPES.take()
     }
 
     pub(super) fn set_kept(missing: Missing) {
@@ -10796,14 +10817,12 @@ where
 }
 
 /// Who reads every type of a typed tree, or how a type is written. Only today's checker
-/// gives that, but for [`TreeReader::Declarations`]; the name is the reason logged as `tc-kept`.
+/// gives that, but for [`TreeReader::GenType`]; the name is the reason logged as `tc-kept`.
 #[derive(Clone, Copy, Debug)]
 enum TreeReader {
-    /// GenType, for a unit with an annotation.
+    /// GenType, for a unit with an annotation or one that such a unit reaches: how its type
+    /// declarations and its externals are written, which `bridge::rows::tree` gives.
     GenType,
-    /// GenType, for a unit without one that such a unit reaches: how its type declarations
-    /// are written, which `bridge::rows::tree` gives (`main::register_type_declarations`).
-    Declarations,
     /// `-dtypedtree` and the captured intermediates.
     Dump,
     /// A reader of typed trees, and the callers that compile one file or a module.
@@ -10814,17 +10833,14 @@ enum TreeReader {
 ///
 /// GenType looks at no tree of a unit that the build's plan says nobody needs
 /// (`gentype::main`, `unneeded_artifact`): it removes a stale file, by its path.
-fn tree_reader(options: &CompilerOptions, arena: &ParseArena) -> Option<TreeReader> {
+fn tree_reader(options: &CompilerOptions) -> Option<TreeReader> {
     let dumped = |kind: &DumpKind| matches!(kind, DumpKind::TypedTree | DumpKind::TypedTreeLocs);
     if options.typed_trees.is_some() {
         Some(TreeReader::Tool)
     } else if options.capture_intermediates || options.dumps.iter().any(dumped) {
         Some(TreeReader::Dump)
     } else if options.gentype_config.is_some() && !options.check_only && options.gentype_declarations_needed {
-        match arena.has_gentype_annotations() {
-            true => Some(TreeReader::GenType),
-            false => Some(TreeReader::Declarations),
-        }
+        Some(TreeReader::GenType)
     } else {
         None
     }
@@ -11246,7 +11262,7 @@ fn compile_until_js(
             frontend_warning_specs: &frontend_warning_specs,
             derived_plans: options.derived_path.plans_off().is_none(),
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(has_interface),
-            whole_tree: tree_reader(options, arena) },
+            whole_tree: tree_reader(options) },
         UnitSyntax::new(arena, structure, options),
         fallback,
         |tctx, env, syntax| type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -11480,6 +11496,13 @@ fn compile_until_js(
         }
     }
 
+    #[cfg(test)]
+    checker_probe::set_types(|| crate::types::node_types::of_structure(
+        type_ctx,
+        &tctx.typed,
+        &typed_structure,
+        options.gentype_config.is_some(),
+    ));
     let unit_reads = if options.collect_unit_reads {
         crate::types::unit_reads::structure_reads(
             type_ctx,
@@ -12359,7 +12382,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false),
-            whole_tree: tree_reader(options, arena) },
+            whole_tree: tree_reader(options) },
         // An interface has no derived item that can fall back.
         UnitSyntax::new(arena, signature, options),
         None,
@@ -12400,6 +12423,13 @@ pub fn typecheck_preprocessed_signature_in_process(
             ));
         }
     };
+    #[cfg(test)]
+    checker_probe::set_types(|| crate::types::node_types::of_signature(
+        type_ctx,
+        &tctx.typed,
+        &typed_signature,
+        options.gentype_config.is_some(),
+    ));
     let unit_reads = if options.collect_unit_reads {
         crate::types::unit_reads::signature_reads(
             type_ctx,
