@@ -105,6 +105,11 @@ fn a_type_declared_in_a_module_type_has_no_path() {
 /// The modules around the types are walked once, not once a type, through an alias too.
 #[test]
 fn whether_types_have_a_path_is_linear() {
+    let thread = std::thread::Builder::new().stack_size(1 << 30);
+    thread.spawn(have_a_path).unwrap().join().unwrap();
+}
+
+fn have_a_path() {
     const DEPTH: usize = 50;
     for alias in [false, true] {
         for n in [1_000u64, 10_000] {

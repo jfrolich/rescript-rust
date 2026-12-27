@@ -70,7 +70,9 @@ pub(crate) enum Missing {
     /// The walk declined the item.
     Item,
     /// A type of another unit that is declared in a module type there, so that no path
-    /// from the unit names it. The checker declines these (`Declined::AbstractModule`).
+    /// from the unit names it. The checker declines a path to one
+    /// (`Declined::AbstractModule`), but not through an alias of the module around it,
+    /// whose declaration is entered beside the type the alias spells.
     Unnamed,
 }
 
