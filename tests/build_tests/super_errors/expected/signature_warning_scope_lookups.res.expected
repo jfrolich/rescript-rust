@@ -1,0 +1,24 @@
+
+  [1;33mWarning number 3[0m
+  [36m/.../fixtures/signature_warning_scope_lookups.res[0m:[2m27:13-17[0m
+
+  25 [2m│[0m 
+  26 [2m│[0m module type Control = {
+  [1;33m27[0m [2m│[0m   let loud: [1;33mOld.t[0m
+  28 [2m│[0m   open A
+  29 [2m│[0m   let x: t
+
+  deprecated: module Old
+use B
+
+
+  [1;33mWarning number 44[0m
+  [36m/.../fixtures/signature_warning_scope_lookups.res[0m:[2m28:3-8[0m
+
+  26 [2m│[0m module type Control = {
+  27 [2m│[0m   let loud: Old.t
+  [1;33m28[0m [2m│[0m   [1;33mopen A[0m
+  29 [2m│[0m   let x: t
+  30 [2m│[0m }
+
+  this open statement shadows the type identifier t (which is later used)

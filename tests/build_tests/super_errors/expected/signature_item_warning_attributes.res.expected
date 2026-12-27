@@ -1,0 +1,36 @@
+
+  [1;33mWarning number 3[0m
+  [36m/.../fixtures/signature_item_warning_attributes.res[0m:[2m29:13-15[0m
+
+  27 [2m│[0m 
+  28 [2m│[0m module type Control = {
+  [1;33m29[0m [2m│[0m   let loud: [1;33mold[0m
+  30 [2m│[0m   open A
+  31 [2m│[0m }
+
+  deprecated: old
+  use int
+
+
+  [1;33mWarning number 3[0m
+  [36m/.../fixtures/signature_item_warning_attributes.res[0m:[2m33:51-53[0m
+
+  31 [2m│[0m }
+  32 [2m│[0m 
+  [1;33m33[0m [2m│[0m module type Substituted = {type z} with type z := [1;33mold[0m
+  34 [2m│[0m 
+
+  deprecated: old
+  use int
+
+
+  [1;33mWarning number 33[0m
+  [36m/.../fixtures/signature_item_warning_attributes.res[0m:[2m30:3-8[0m
+
+  28 [2m│[0m module type Control = {
+  29 [2m│[0m   let loud: old
+  [1;33m30[0m [2m│[0m   [1;33mopen A[0m
+  31 [2m│[0m }
+  32 [2m│[0m 
+
+  unused open A.
