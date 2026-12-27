@@ -80,3 +80,12 @@ let throughAlias: throughAlias = {inner: {name: "a"}, count: 1}
 type ofModule = {...Original.outer}
 let inner: Original.inner = {name: "b"}
 let ofModule: ofModule = {inner: inner}
+
+// The abbreviation of an enumeration of a module, through an alias of the module, is
+// compared as the enumeration is: with ===.
+module Kinds = {
+  type kind = First | Second
+}
+module KindsAlias = Kinds
+type kind = KindsAlias.kind
+let sameKind = (a: kind, b: kind) => a == b

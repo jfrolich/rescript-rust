@@ -32,6 +32,12 @@ let ofModule = {
   inner: inner
 };
 
+let Kinds = {};
+
+function sameKind(a, b) {
+  return a === b;
+}
+
 let v = {
   y: 3,
   x: 3
@@ -84,6 +90,8 @@ let throughAlias = {
   count: 1
 };
 
+let KindsAlias;
+
 export {
   getY,
   getX,
@@ -99,5 +107,8 @@ export {
   throughAlias,
   inner,
   ofModule,
+  Kinds,
+  KindsAlias,
+  sameKind,
 }
 /* No side effect */
