@@ -6,9 +6,12 @@ use super::decl_oracle::{
     self, Group, Library, Rng, generate, generate_optional, generate_records, generate_variants,
     generate_wild,
 };
+use super::derived_road_tests::UNITS;
+use super::derived_tests::{OWNER, tagged_library};
 use super::r5c_fork_tests::{Road, Same, both, none_differs, options};
 use super::steps;
 use super::walk_oracle::{self, Around};
+use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::driver::checker_probe::compiled;
 use crate::driver::{
@@ -216,6 +219,36 @@ fn an_annotated_component_compiles_as_todays() {
         "@genType.import(\"./There\") @react.component\nexternal make: (~name: string, ~n: int=?) => React.element = \"There\"",
     ];
     annotated(&library, &options, &texts, Road::New);
+}
+
+/// A type with codecs: GenType writes the type, and nothing of a codec
+/// (`translate_structure_item`).
+#[test]
+fn an_annotated_derived_item_compiles_as_todays() {
+    let _alone = alone();
+    let options = CompilerOptions {
+        spice_ppx: true,
+        ..gentyped(&["Lib", "Owner"])
+    };
+    let texts: Vec<String> = (UNITS.iter())
+        .map(|text| {
+            let lines = text.lines().map(|line| format!("@genType {line}\n"));
+            lines.collect()
+        })
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    for lib in [RECORD_LIBRARY, tagged_library().as_str()] {
+        let library = Library::new(&[("Lib", lib), ("Owner", OWNER)]);
+        let mut wrong = Vec::new();
+        for text in &texts {
+            match both(&library.registry, options.clone(), false, text) {
+                Ok(same) if same.road == Road::New && same.error.is_none() => {}
+                Ok(same) => wrong.push(format!("{text}\n--- {:?} {:?}", same.road, same.error)),
+                Err(difference) => wrong.push(difference),
+            }
+        }
+        none_differs(&wrong);
+    }
 }
 
 /// The generated file and the JavaScript of a unit with an interface.
