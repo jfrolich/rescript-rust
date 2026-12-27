@@ -26946,11 +26946,9 @@ fn build_functor_application_components(
         pers_env,
         ctx,
     );
-    Some(crate::types::env_lazy::QualifiedModuleComponents::new(
-        *module_path,
-        sig,
-        ctx,
-    ))
+    let components =
+        crate::types::env_lazy::QualifiedModuleComponents::new(*module_path, sig, ctx);
+    Some(components.in_environment(env))
 }
 
 /// The world's view of unit `ps`, adopted by this compilation under `key`
