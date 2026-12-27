@@ -145,6 +145,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 let elements = parsed.spread_element_list(elements);
                 self.children(elements.iter().map(|element| element.expr()));
             }
+            Form::Assert(condition) => self.child(condition),
             Form::Template(template) => self.children(template.values.iter().copied()),
             Form::Tagged(template) => {
                 self.child(template.tag);
@@ -280,6 +281,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 let parts = self.spread_parts(kind, elements, made, ty);
                 ExpressionDesc::Texp_spread(kind, self.typed.push_expr_list(&parts))
             }
+            Form::Assert(_) => ExpressionDesc::Texp_assert(made[0]),
             Form::Template(template) => self.template(template, made),
             Form::Tagged(template) => self.tagged_template(template, made),
         };

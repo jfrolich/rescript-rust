@@ -296,7 +296,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Async, Dict, LocalException, Loop};
+    use Missing::{Async, Dict, LocalException, Loop};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
     use Missing::{Exception, ExtensionPattern, Sequence, Try};
     use Missing::{PatternSpread, PolyVariant};
@@ -380,7 +380,7 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let f = x => dict{\"a\": `a${x}`}", Dict),
         ("let x = dict{\"a\": 1}", Dict),
         ("let f = x => [1, ...(x :> array<int>)]", Coercion),
-        ("let f = x => assert(x)", Assert),
+        ("let f = x => assert((x :> bool))", Coercion),
         ("let f = async x => x", Async),
         ("let f = async p => await p", Async),
         // An alias publishes nothing, a local one neither.
@@ -824,6 +824,19 @@ fn a_literal_with_spreads_compiles_as_todays() {
         ("Primitive_list", "let spread = (a: array<list<'a>>) => a"),
     ]);
     compile_as_todays(&library, &[&["Pervasives"]], SPREADS);
+}
+
+/// `assert`. `assert(false)` has any type.
+const ASSERTS: &[&str] = &[
+    "let f = x => assert(x)\nlet g = () => assert(1 > 2)\nlet h = () => assert(false)",
+    "let f = c => c ? 1 : assert(false)\nlet g = x => switch x { | Some(y) => `${y}` | None => assert(false) }",
+    "let f = (g, x) => { let _ = assert(g(x)); let y = @a assert(x > 1); y }",
+];
+
+#[test]
+fn an_assertion_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], ASSERTS);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for

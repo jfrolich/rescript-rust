@@ -238,7 +238,6 @@ impl<'a> Walker<'a> {
 
     /// `Pexp_assert` (3774-3792). One node.
     pub(super) fn enter_assert(&mut self, node: ExprIdx, condition: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Assert, walk);
         let bool = self.nullary(BOOL);
         self.child(condition, walk.expect(bool))
