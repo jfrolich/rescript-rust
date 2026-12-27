@@ -775,6 +775,9 @@ pub struct Scopes {
     pub notes: Vec<ShadowNote>,
     /// Per unit.
     pub paths: Vec<PathStep>,
+    /// The rows of `paths` that are a module of this unit with nothing before it, which
+    /// rise, and its binder. Per unit.
+    pub own_roots: Vec<(u32, Binder)>,
     /// By binder, ascending. Per unit.
     pub deprecations: Vec<Deprecation>,
     /// The binders whose `@deprecated` says nothing at a use, being a record without a
@@ -1033,6 +1036,7 @@ impl Scopes {
         self.opens.truncate(frozen.opens as usize);
         self.notes.clear();
         self.paths.clear();
+        self.own_roots.clear();
         self.deprecations.clear();
         self.quiet_deprecations.clear();
         for row in self.passed.drain(..) {

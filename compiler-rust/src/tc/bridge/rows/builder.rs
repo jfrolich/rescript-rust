@@ -14,7 +14,7 @@ use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, PatIdx};
 use crate::types::context::TypeContext;
 use crate::types::decl::{ConstructorDescription, LabelDescription, ValueDescription, ValueKind};
 use crate::types::env::Env;
-use crate::types::path::Path;
+use crate::types::path::{NOPOS, Path};
 use crate::types::typedtree::{EnvRef, TExprIdx, TPatIdx, TypedArena};
 use std::sync::Arc;
 
@@ -35,6 +35,9 @@ pub(super) struct Builder<'b, 'a> {
     imports: Vec<Option<(Path, Arc<ValueDescription>)>>,
     /// Of every identifier that is no external: nobody reads more of it.
     regular: Arc<ValueDescription>,
+    /// By binder, for a value or a module of a module that has ended: that module and the
+    /// place it has there at run time. Empty for a unit without a module.
+    members: Vec<(u32, i32)>,
     /// `Rows::calls` by node; of a node typed twice the last row is last.
     calls: Vec<CallRow>,
     /// Scratch of the two loops, empty between uses.
@@ -66,8 +69,13 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         #[cfg(test)]
         calls.iter().for_each(|_| crate::tc::steps::tick());
         calls.sort_by_key(|call| call.node.0);
+        let members = match held.w.ended.structures.is_empty() {
+            true => 0,
+            false => held.scopes.binders.kind.len(),
+        };
         Builder {
             ctx,
+            members: vec![(NONE, NOPOS); members],
             descriptions: Descriptions::new(ctx, initial, types.type_count()),
             types,
             held,
@@ -89,6 +97,36 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     /// The external that `binder` is, for the identifiers after it. O(1).
     pub(super) fn declare(&mut self, binder: Binder, value: &ValueDescription) {
         self.externals.push((binder, Arc::new(value.clone())));
+    }
+
+    /// `binder` is in `module`, which has ended: from here on it is named through it. O(1).
+    pub(super) fn end_member(&mut self, binder: Binder, module: Binder, position: i32) {
+        self.members[binder.0 as usize] = (module.0, position);
+    }
+
+    /// The path of a value or a module of the unit from where the tree is now: through the
+    /// modules around it that have ended. 1 step a module.
+    fn own_path(&self, binder: Binder) -> Path {
+        let (mut at, mut names) = (binder, Vec::new());
+        while let Some(&(module, position)) = self.members.get(at.0 as usize)
+            && module != NONE
+        {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            names.push((self.types.ident(at), position));
+            at = Binder(module);
+        }
+        let root = Path::pident(self.types.ident(at));
+        let names = names.into_iter().rev();
+        names.fold(root, |path, (name, position)| {
+            Path::pdot_pos(path, name.name(), position)
+        })
+    }
+
+    /// The path of an `open`, row `at` of `Scopes::paths`: as the checker resolved it,
+    /// through the open it was found by. 1 step a component, and one binary search.
+    pub(super) fn open_path(&self, at: u32) -> Path {
+        super::open_path(self.held.scopes, at, |binder| self.types.ident(binder))
     }
 
     /// The type index a member belongs to and its place there. O(1).
@@ -119,12 +157,13 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     }
 
     /// The value an identifier stands for. No name is looked up: the checker has resolved
-    /// it (decision 179). O(1); an external of the unit one binary search, a value of
+    /// it (decision 179). O(1); a value of the unit `Builder::own_path`, an external of it
+    /// one binary search, a value of
     /// another unit [`Builder::import`] once.
     pub(super) fn value(&mut self, resolved: Resolved) -> (Path, Arc<ValueDescription>) {
         match resolved.kind() {
             ResolvedKind::Binder(binder) => {
-                let path = Path::pident(self.types.ident(binder));
+                let path = self.own_path(binder);
                 let kind = self.held.scopes.binders.kind[binder.0 as usize];
                 match kind {
                     BinderKind::External => {}

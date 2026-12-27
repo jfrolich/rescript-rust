@@ -8,7 +8,6 @@ use super::super::super::scope::Resolved;
 use super::super::super::walk::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
 use super::super::forms::{self, Form, asked};
 use super::builder::{Builder, noloc};
-use super::open_path;
 use crate::parse_arena::{ExprIdx, LocIdx};
 use crate::parser::ast::{self, ExpressionDesc as Parsed, FunParam, PexpFun, RecFlag};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
@@ -174,7 +173,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             // The body, with what was opened for it, which the item reads name
             // (compiler/ml/typecore.ml:3809).
             Form::Open(hides, lid, _) => {
-                let path = open_path(self.held.scopes, row.resolved);
+                let path = self.open_path(row.resolved);
                 let extra = ExpExtra::Texp_open(hides, path, lid, EnvRef::NONE);
                 let mut body = self.typed.expr(made[0]).clone();
                 let extra = (extra, expression.pexp_loc, attributes);

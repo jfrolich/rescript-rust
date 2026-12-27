@@ -369,7 +369,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
-    use Missing::{Coercion, LocalModule, Module, Object};
+    use Missing::{Coercion, HiddenMember, HiddenModule, LocalModule, Object};
     use Missing::{Exception, ExtensionPattern, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
@@ -413,9 +413,23 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let g = Far.tag", PolyVariant),
         ("let y = Far.o", Object),
         ("let f = (x: Far.t) => x", PolyVariant),
-        ("module M = {let x = 1}\nlet y = M.x", Module),
-        ("module M = Far\nlet x = 1", Module),
-        ("%%private(let x = 1)\nlet y = x", Module),
+        ("%%private(let x = 1)\nlet y = x", HiddenModule),
+        ("module N = {%%private(let x = 1)\nlet y = x}", HiddenModule),
+        ("module M = {let x = 1\nlet x = 2}", HiddenMember),
+        (
+            "module M = {module N = {let x = 1\nexternal x: int = \"x\"}}",
+            HiddenMember,
+        ),
+        // In a module, at any depth.
+        ("module M = {exception E}", Exception),
+        (
+            "module M = {module N = {let x = #a}\nlet y = 1}",
+            PolyVariant,
+        ),
+        (
+            "module M = {let x = 1}\nmodule N = {let f = x => assert(x)}",
+            Assert,
+        ),
         // Below an open, of either kind.
         ("open Far\nlet x = o", Object),
         ("let f = () => {open Far\ntag}", PolyVariant),
@@ -457,7 +471,7 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let f = async x => x", Async),
         ("let f = async p => await p", Async),
         // An alias publishes nothing, a local one neither.
-        ("let f = () => {module M = Far\n1}", Module),
+        ("let f = () => {module M = Far\n1}", LocalModule),
     ];
     for (text, missing) in texts {
         let _ = kept();
@@ -923,6 +937,53 @@ const OPENS: &[&str] = &[
     "let f = x => {let r = {...{open Low\nmake()}, p: 1}\nr.p + x}\nlet y = Low.f(~l={open Low\na}, 1)",
     "let rec g = n => {open Low\nif n > a { g(a) } else { n }}",
 ];
+
+/// Modules of the unit, on the units of [`opened_units`].
+const MODULES: &[&str] = &[
+    "module M = {let x = 1}",
+    "module M = {let x = 1}\nlet y = M.x",
+    "module M = {}\nlet y = 1",
+    // The places of what is in one: types and externals have none.
+    "module M = {type t = A | B(int)\nlet a = B(1)\nexternal id: 'a => 'a = \"%identity\"\nmodule N = {let b = id(2)\nlet c = (a, b)}\nlet d = N.c\nlet e = N.b}\nlet y = (M.N.c, M.e, M.id(M.d), M.a)",
+    // From inside, from beside and from below.
+    "let x = 1\nmodule M = {let y = x\nlet x = y\nmodule N = {let z = (x, y)}\nlet f = () => N.z}\nlet z = (x, M.x, M.N.z, M.f())",
+    "module M = {module N = {module O = {let x = 1\nlet f = y => (x, y)}\nlet g = O.f}\nlet h = N.O.f(N.g)}\nlet i = M.N.O.x",
+    // Two of one name, and a value of the name of one in another.
+    "module M = {let x = 1}\nlet a = M.x\nmodule N = {module M = {let x = 2}\nlet b = M.x}\nlet c = (M.x, N.M.x)",
+    "module A = {let x = 1}\nmodule B = {let x = A.x\nlet y = x}\nlet x = (A.x, B.x, B.y)",
+    // Types, their members and patterns.
+    "module M = {type r = {mutable p: int, q?: string}\ntype t = A(r) | C\nlet mk = p => A({p: p})}\nlet f = (x: M.t) => switch x { | A({p}) => p | C => 0 }\nlet g = (r: M.r) => {...r, p: 2}\nlet h = (r: M.r) => { r.p = 3\nr.q }\nlet i = f(M.mk(1))",
+    "module T = {type t = int\ntype u<'a> = {v: 'a, w: t}\nmodule S = {type t = u<string>\nlet s: t = {v: \"\", w: 1}}}\nlet y: T.S.t = {...T.S.s, w: 2}\ntype z = T.u<T.t>",
+    "module M = {@unboxed type t = I(int) | S(string)\n@as(\"x\") type u = @as(1) X | @as(\"y\") Y\nlet a = (I(1), X)}\nlet f = x => switch x { | M.I(n) => n | S(_) => 0 }",
+    // Externals, `@inline`, functions.
+    "module M = {@module(\"./m\") external f: (~a: int=?, int) => int = \"f\"\n@val external v: int = \"v\"\n@inline let c = 7\n@inline let i = x => (x, x)\nlet g = f(~a=1, v)}\nlet y = M.f(2)\nlet z = (M.v, M.c, M.i(3), M.f)",
+    "module M = {let rec f = x => g(x)\nand g = x => f(x)\nlet (a, b) = (1, 2)\nlet _ = f\nlet () = ignore(a)\nignore(b)}\nlet h = (M.f, M.g, M.a, M.b)",
+    "module M = {let f = (~a, ~b=1, ()) => (a, b)}\nlet g = M.f(~a=2, ())\nlet h = M.f(~b=2, ...)",
+    // What is never read, and what has effects.
+    "module M = {let x = ref(1)\nx := 2}\nmodule N = {let f = () => M.x}",
+    "@a module M = @b {@@c\n@d let x = 1}\n@@e",
+    // Opened.
+    "module M = {type t = A | B\nlet a = 1\nmodule N = {let deep = A}}\nopen M\nlet x = (a, A)\nopen N\nlet y = deep\nlet f = () => {open M.N\ndeep}",
+    "module M = {module N = {let a = 1}\nopen N\nlet b = a\nlet f = () => {open N\na}}\nlet c = {open M\n(b, f())}",
+    "open Low\nmodule M = {open In\nlet x = (a, deep)\ntype v = t}\nlet y: M.v = A",
+    // Aliases: of a unit, of a module of one, and of one's own; types through each.
+    "module L = Low",
+    "module L = Low\nlet x = L.a\nlet y = L.In.deep\nlet f = (r: L.r) => r.p\nlet z: L.t = B(1)",
+    "module I = Low.In\nlet x = (I.deep, I.D(1))\nlet f = x => switch x { | I.D(n) => n | E => 0 }",
+    "module H = High\nlet x = (H.Same.a, H.Inner.deep)\nmodule S = H.Same\nlet y: S.t = S.A",
+    "module M = {module L = Low\nmodule I = L.In\nlet x = I.deep}\nlet y = (M.L.a, M.I.deep, M.x)\nmodule N = M.L\nlet z = N.make().p",
+    "module M = {type t = A\nlet x = A\nmodule K = {let k = 1}}\nmodule N = M\nlet y: N.t = N.x\nmodule O = N.K\nlet z = (O.k, N.K.k)",
+    "module L = Low\nopen L\nlet x = a\nlet f = () => {open L.In\ndeep}",
+    // No value is read through it: whether the unit is imported.
+    "module L = Low\ntype t = L.t",
+];
+
+/// Structures and aliases, in both kinds of module and below an open of the command line.
+#[test]
+fn a_module_of_the_unit_compiles_as_todays() {
+    let opens: [&[&str]; 2] = [&["Pervasives"], &["Pervasives", "Low"]];
+    compile_as_todays(&opened_units(), &opens, MODULES);
+}
 
 fn opened_units() -> Library {
     Library::new(&[
@@ -1391,6 +1452,19 @@ fn an_implementation_and_its_interface_compile_as_todays() {
             "let y = Case.one",
             true,
         ),
+        // Modules that are not shown, before and after what is.
+        (
+            "let y: int\nlet z: int",
+            "module M = {let x = 1}\nlet y = M.x\nmodule N = {module O = M\nlet w = O.x}\nlet z = N.w",
+            "let y = Case.y",
+            true,
+        ),
+        (
+            "type t\nlet a: t",
+            "module M = {type t = A\nlet a = A}\ntype t = M.t\nlet a = M.a",
+            "let y = Case.a",
+            true,
+        ),
         // A name JavaScript does not have.
         ("let \\\"a-b\": int", "let \\\"a-b\" = 1", "let y = 1", true),
         ("let x: string", "let x = 1", "let y = 1", false),
@@ -1565,7 +1639,7 @@ fn the_new_road_is_linear() {
 fn linear() {
     let registry = opened_units().registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 11] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 13] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -1602,6 +1676,15 @@ fn linear() {
         ("opens", &|at| {
             format!("open Low\nlet x{at} = {{open Low\na}}\n")
         }),
+        ("modules", &|at| {
+            format!(
+                "module M{at} = {{type t = A\nmodule N = {{let a = A}}\nmodule L = Low}}\nlet x{at} = (M{at}.N.a, M{at}.L.a)\n"
+            )
+        }),
+        ("values of a module", &|at| match at {
+            0 => "module M = {\nlet v0 = 1\n".to_string(),
+            _ => format!("let v{at} = v0\n"),
+        }),
     ];
     for (shape, line) in shapes {
         let [small, large] = [1_000, 10_000].map(|n| {
@@ -1612,7 +1695,7 @@ fn linear() {
             match shape {
                 "cases" => text.push_str("| _ => 0\n}\n"),
                 "elements" => text.push(']'),
-                "statements" => text.push_str("}\n"),
+                "statements" | "values of a module" => text.push_str("}\n"),
                 _ => {}
             }
             println!("{shape} {n}");

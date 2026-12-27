@@ -34,6 +34,8 @@ pub(crate) struct Types<'a> {
     extras: &'a Extras,
     scopes: &'a Scopes,
     foreign: &'a ForeignTypes,
+    /// `WalkState::alias_names`.
+    aliases: &'a [(u32, u32)],
     publisher: &'a mut Publisher,
     /// By node of the worker: its node in `ctx`, or [`UNMADE`].
     forward: Vec<TypeExprRef>,
@@ -108,6 +110,7 @@ impl<'a> Types<'a> {
             extras: &c.extras,
             scopes,
             foreign: &st.foreign,
+            aliases: &w.alias_names,
             publisher,
             components: Vec::new(),
             children: Vec::new(),
@@ -124,6 +127,11 @@ impl<'a> Types<'a> {
         let name = Key(self.scopes.binders.key[binder.0 as usize]).name();
         let stamp = unit_stamp(stamp_of(self.scopes, binder.0));
         Ident::new(self.name(name), stamp, IdentFlags::NONE)
+    }
+
+    /// What kind of name a binder is. O(1).
+    pub(crate) fn kind(&self, binder: Binder) -> BinderKind {
+        self.scopes.binders.kind[binder.0 as usize]
     }
 
     /// How many type indices there are. O(1).
@@ -241,31 +249,32 @@ impl<'a> Types<'a> {
         Name::new(self.scopes.names.text(name))
     }
 
-    /// The path of a type: an identifier for one of the unit and a predefined one,
-    /// for one of another unit the path it has there or the alias it is spelled
+    /// The path of a type: an identifier for one of the unit, in a module or named
+    /// through an alias too, and a predefined one, for one of another unit the path it has there or the alias it is spelled
     /// through. O(1) once known, before that its components.
     pub(crate) fn path(&mut self, type_index: u32) -> Path {
-        let at = type_index as usize;
-        if let Some(path) = self.paths[at] {
+        if let Some(path) = self.paths[type_index as usize] {
             return path;
         }
+        let at = self.foreign.own.declared(type_index) as usize;
         let path = match (
             super::super::decl::PREDEFINED.get(at),
             self.own.get(at).map_or(NONE, |own| own[0]),
         ) {
             (Some(declared), _) => {
-                let stamp = type_index as i32 + 1;
+                let stamp = at as i32 + 1;
                 Path::pident(Ident::new(declared.name, stamp, IdentFlags::NONE))
             }
             (None, NONE) => {
                 self.components.clear();
                 let (scopes, foreign) = (self.scopes, self.foreign);
-                (self.publisher).components(scopes, foreign, type_index, &mut self.components);
+                let (aliases, names) = (self.aliases, &mut self.components);
+                (self.publisher).components(scopes, foreign, aliases, type_index, names);
                 self.joined()
             }
             (None, binder) => Path::pident(self.ident(Binder(binder))),
         };
-        self.paths[at] = Some(path);
+        self.paths[type_index as usize] = Some(path);
         path
     }
 
@@ -274,7 +283,8 @@ impl<'a> Types<'a> {
     pub(crate) fn value_path(&mut self, row: ForeignValue) -> Path {
         self.components.clear();
         let (scopes, foreign) = (self.scopes, self.foreign);
-        (self.publisher).value_components(scopes, foreign, row, &mut self.components);
+        let (aliases, names) = (self.aliases, &mut self.components);
+        (self.publisher).value_components(scopes, foreign, aliases, row, names);
         self.joined()
     }
 

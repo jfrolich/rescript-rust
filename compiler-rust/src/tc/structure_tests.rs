@@ -1000,22 +1000,14 @@ fn what_is_published() {
             Some(3),
             None,
         ),
-        (
-            "module M = {let x = 1}\nlet y = 1",
-            Some(3),
-            Some(Missing::Module),
-        ),
-        (
-            "module N = Dep\nlet y = N.v",
-            Some(2),
-            Some(Missing::Module),
-        ),
+        ("module M = {let x = 1}\nlet y = 1", Some(3), None),
+        ("module N = Dep\nlet y = N.v", Some(2), None),
         // A hidden module is no item, nor is what is in it.
-        ("%%private(let x = 1)", Some(0), Some(Missing::Module)),
+        ("%%private(let x = 1)", Some(0), Some(Missing::HiddenModule)),
         (
             "let f = () => {module N = Dep\n1}",
             None,
-            Some(Missing::Module),
+            Some(Missing::LocalModule),
         ),
         // The exception of a local module is no item of the unit.
         (

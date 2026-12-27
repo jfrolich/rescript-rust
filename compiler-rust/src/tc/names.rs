@@ -1109,7 +1109,13 @@ impl Scopes {
                 ResolvedKind::Unit(unit) => self.units[unit as usize].name,
             };
             self.paths.push(PathStep { parent: path, name });
-            path = self.paths.len() as u32 - 1;
+            let row = self.paths.len() as u32 - 1;
+            if path == NONE
+                && let ResolvedKind::Binder(binder) = step.item.kind()
+            {
+                self.own_roots.push((row, binder));
+            }
+            path = row;
         }
         path
     }

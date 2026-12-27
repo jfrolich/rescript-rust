@@ -14,9 +14,9 @@ use crate::parse_arena::{
     StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, OpenDescription, OverrideFlag,
-    PexpApply, PexpBraces, PexpFun, RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding,
-    ValueDescription,
+    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, ModuleBinding, OpenDescription,
+    OverrideFlag, PexpApply, PexpBraces, PexpFun, RecFlag, StringLoc, TypeArg, TypeDeclaration,
+    ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -59,8 +59,14 @@ pub(crate) enum Missing {
     LocalException,
     LocalModule,
     Extension,
-    /// A module of the unit, an alias too.
+    /// A module of a unit whose declarations GenType reads.
     Module,
+    /// A module of `%%private(..)`, which no signature has.
+    HiddenModule,
+    /// A value of a module that a later one of its name hides: today's checker puts a
+    /// coercion around such a module (`simplify_signature`,
+    /// compiler/ml/typemod.ml:1263-1282).
+    HiddenMember,
     /// An exception: the item, and what no function here sees, `Rows::unbridged`. That is
     /// a `switch` with a case `exception _` or `exception e`, whose pattern has no mark, so
     /// that it would be a case of the value, and an exception that is built, `Not_found`
@@ -295,6 +301,8 @@ pub(in crate::tc) enum ItemForm<'a> {
     Evaluated(ExprIdx, &'a Attributes),
     Declared(&'a ValueDescription),
     Open(&'a OpenDescription),
+    /// A structure or an alias.
+    Module(&'a ModuleBinding),
     /// The codecs of a type (decision 231): `rows::derived` makes their table.
     Derived(DerivedIdx),
     Nothing,
@@ -313,9 +321,9 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
         Item::Open(open) => return Ok(ItemForm::Open(open)),
+        Item::Module(module) => return Ok(ItemForm::Module(module)),
         Item::Derived(item) => return Ok(ItemForm::Derived(item)),
         Item::Nothing => return Ok(ItemForm::Nothing),
-        Item::Module(_) => Missing::Module,
         Item::Exception(_) => Missing::Exception,
         Item::Declined(_) => Missing::Item,
     })

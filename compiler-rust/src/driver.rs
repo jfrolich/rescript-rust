@@ -659,7 +659,12 @@ where
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {reader:?}");
                 return Accepted { answered: None, typed: None };
             }
-            if let Some(missing) = rows::missing(checked, &checked_unit) {
+            let missing = match written && rows::has_module(&checked.w) {
+                // The modules GenType reads are not looked at yet.
+                true => Some(Missing::Module),
+                false => rows::missing(checked, &checked_unit),
+            };
+            if let Some(missing) = missing {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {missing:?}");
                 #[cfg(test)]
                 checker_probe::set_kept(missing);
