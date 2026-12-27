@@ -1907,6 +1907,7 @@ pub(crate) fn force_component_module_declaration_thunk(
     (id, md)
 }
 
+/// Never true in about 16,000 generated programs and `tests/tests`; OCaml has no counterpart.
 fn access_path_is_direct_opened_component(env: &super::env::Env, access_path: &Path) -> bool {
     // OCaml compiler/core/res_compmisc.ml:56-62 opens implicit modules via
     // compiler/ml/env.ml:1874-1877, which adds opened component bindings
