@@ -212,6 +212,7 @@ impl Walker<'_> {
             self.annot.c.go_to(base);
         }
         let one = variable(&mut self.annot.c.g);
+        // 4860: one type, so that `close_tags` sees the tags of all cases in one row.
         self.unify_arms(open, written(), first, ends, one)?;
         let end = self.w.pats.tags.len() as u32;
         self.close_tags(first as u32..self.w.cases.len() as u32, tags..end)?;
@@ -219,6 +220,8 @@ impl Walker<'_> {
         let forced = self.annot.force();
         self.annotated(forced)?;
         let instance = self.annot.c.copy_in(matched);
+        // 4869: with the matched type itself. A copy with `Taken::Opened` leaves out the
+        // types of its open tags, so a clash with one of those is found only here.
         self.unify_arms(open, written(), first, ends, instance)?;
         self.leave_patterns(rows);
         open.bodies = self.w.values.len() as u32;

@@ -17629,6 +17629,8 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
       `module type P = {module N: {module type R = B.S; module Q: R}}` the `unpack` of `module(P with type N.Q.t = int)` is refused, "This module type is not a signature"; with `module Q: B.S` it is accepted. Today's checker accepts the first and drops the constraint. Both go into the oracle with OCaml's verdict.
     - *The seam* is `Outside` (below), whose methods are handed the checker. A module type that a package names is read WHOLE when the node is made, by an annotation or from another unit: a relation looks no name up. Once a module type.
       This holds for both sides of a pair: the kernel makes no package node itself, it copies them.
+      *Its cost, measured* (`benches/tc_units.rs`, the checks alone, b6872516af against 8f19dfe851, median of 3): units 4,860 to 4,897 instructions a line (+0.75%), calls +0.4 to +1.0%, matches +0.9 to +1.0%, one match of 200 constructors +1.5%, of 200 pairs within the noise. An
+      ordinary build does not run it.
     - *How the kernel reaches `included`* (it replaces the handle of 8.6's decision 129): what a relation asks of the declarations is an ARGUMENT, `out: &mut dyn Outside`: the questions about packages, and R6c's `compare` and `fresh_abstract` (10.29, 363).
       One implementer holds the scopes, declarations, annotations, schemes and units, and can be made from `decl.rs` too; the checker is handed to it. `NoOutside`, for tests, panics with the name of the method. `Checker::packages` and `Checker::locals` go.
       The comparison stands where OCaml's does.

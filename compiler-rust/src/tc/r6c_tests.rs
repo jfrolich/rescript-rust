@@ -3403,6 +3403,19 @@ fn functions_under_an_equation_have_ocamls_verdict() {
 /// A literal in the body of a function, and the cases of exceptions beside those with an
 /// equation, which are typed against what is expected of the match itself.
 const BODIES: &[(&str, Option<&str>)] = &[
+    // The body has a copy of the expected result (compiler/ml/typecore.ml:4192).
+    (
+        "let f = (type a, y: a): (eq<a, int> => (a => a)) => (Refl) => (v: int) => v",
+        None,
+    ),
+    (
+        "let f = (type a, y: a): (eq<a, int> => (a => a)) => (Refl) => (v: a) => v",
+        None,
+    ),
+    (
+        "let f = (type a, y: a): (eq<a, int> => (a => a)) => (Refl) => (v: string) => v",
+        Some("1:64"),
+    ),
     (
         "let f = (type a b, w: eq<b, (a, a)>, x: a): (int => b) => switch w { | Refl => _ => (x, x) | _ => _ => stop(1) }",
         Some("1:59"),
@@ -3544,6 +3557,49 @@ const BODIES: &[(&str, Option<&str>)] = &[
         None,
     ),
 ];
+
+/// The patterns of a match are unified twice (compiler/ml/typecore.ml:4860, 4869). The
+/// first makes one row of `#A` and `#B` before it is closed; the second finds the `int`
+/// that the matched type has for `#A`, which its copy for the patterns leaves out.
+const PASSES: &[(&str, Option<&str>)] = &[
+    (
+        "type b<'a> = B('a) | N\nlet f = switch (Refl, N) { | (Refl, B(1)) => 1 | (Refl, B(\"s\")) => 2 | _ => 3 }",
+        Some("2:50"),
+    ),
+    (
+        "type b<'a> = B('a) | N\nlet f = switch (Refl, N) { | (Refl, B(1)) => 1 | (Refl, B(2)) => 2 | _ => 3 }",
+        None,
+    ),
+    (
+        "type b<'a> = B('a) | N\nlet f = (type a, w: g<a>) => switch (w, N) { | (I(_), B(1)) => 1 | (S(_), B(\"s\")) => 2 | _ => 3 }",
+        Some("2:68"),
+    ),
+    (
+        "let f = (type a, w: g<a>, u) => switch (w, u) { | (I(_), #A) => 1 | (S(_), #B) => 2 }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>, u) => { let _ = [u, #C]; switch (w, u) { | (I(_), #A) => 1 | (S(_), #B) => 2 } }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>, u) => switch (w, u) { | (I(_), #A(1)) => 1 | (S(_), #A(\"s\")) => 2 }",
+        Some("1:82"),
+    ),
+    (
+        "let f = (type a, w: g<a>, u) => { let _ = [u, #A(1)]; switch (w, u) { | (I(_), #A(\"s\")) => 1 | _ => 2 } }",
+        Some("1:83"),
+    ),
+    (
+        "let f = (type a, w: g<a>, u) => { let _ = [u, #A(1)]; switch (w, u) { | (I(_), #A(2)) => 1 | _ => 2 } }",
+        None,
+    ),
+];
+
+#[test]
+fn the_patterns_of_a_match_are_unified_twice() {
+    programs_have_ocamls_places("", PASSES);
+}
 
 #[test]
 fn function_bodies_and_exception_cases_have_ocamls_verdict() {
