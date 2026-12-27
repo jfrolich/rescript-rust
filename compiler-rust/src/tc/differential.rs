@@ -195,13 +195,13 @@ pub(crate) const UNIVARS: u16 = 1 << 8;
 /// that has one, sorted by name: `= name := body`.
 pub(crate) const PATTERN: u16 = 1 << 9;
 /// GADT instances (slice R3s; section 8.6, decisions 103 and 110), on
-/// top of [`PATTERN`]. A case gets [`Op::Scope`] before a pattern
-/// unification; [`Op::Copy`] and [`Op::Lower`] run WITH the environment
+/// top of [`PATTERN`]. A case gets more scopes ([`Op::Scope`]) than the
+/// ones every pattern case has; [`Op::Copy`] and [`Op::Lower`] run WITH the environment
 /// of the case on both sides (`instance env`, compiler/ml/ctype.ml:
 /// 846-851; `update_level env`, 633-640), and a pattern unification that
 /// fails drops the whole environment it made (`Checker::leave_case`).
-/// Without the bit no case has a scope, and the old checker, which adds
-/// a member only to a set that exists, judges nothing of the slice.
+/// Without the bit copies and lowerings do not ask which instances are
+/// members.
 pub(crate) const INSTANCES: u16 = 1 << 10;
 
 /// The relations (slice R3i; section 8.12, decision 116). The operations
@@ -1253,7 +1253,42 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
         }
         ops.push(op);
     }
+    if plan.has(PATTERN) {
+        ops = open_instance_scopes(&ops);
+    }
     ops
+}
+
+/// O(length): `ops` as the clauses of a match run them. `type_cases`
+/// raises the level and opens a scope of GADT instances at it before any
+/// pattern (`init_env`, compiler/ml/typecore.ml:4818-4826), and that level
+/// is the one its equations get, so every [`Op::Gadt`] has a scope at its
+/// level: `Env.add_gadt_instances` finds the set of the level with
+/// `List.assoc` and fails without one. OCaml tests the level of an
+/// expansion only while a scope is open (compiler/ml/ctype.ml:1219-1227);
+/// an equation without a scope is a state no program reaches, and the two
+/// sides differ there.
+/// No operand moves: neither of the two operations put in makes one.
+fn open_instance_scopes(ops: &[Op]) -> Vec<Op> {
+    let mut opened = Vec::with_capacity(ops.len() + 4);
+    opened.extend([Op::BeginDef, Op::Scope]);
+    // Bit `d`: a scope was opened at depth `d`; it is in force for the
+    // rest of the case.
+    let (mut depth, mut scoped) = (1u32, 1u32 << 1);
+    for &op in ops {
+        match op {
+            Op::BeginDef => depth += 1,
+            Op::EndDef => depth -= 1,
+            Op::Scope => scoped |= 1 << depth,
+            Op::Gadt(..) if scoped & (1 << depth) == 0 => {
+                opened.push(Op::Scope);
+                scoped |= 1 << depth;
+            }
+            _ => {}
+        }
+        opened.push(op);
+    }
+    opened
 }
 
 /// The old checker's types of a case: the context, the environment the
@@ -1613,7 +1648,7 @@ fn record_failure(outcome: &mut Outcome, index: usize, before: &str, after: (Str
 
 /// O(operations + printed nodes²): the old checker's side of a case.
 pub(crate) fn run_old(program: &Program, plan: impl Into<Plan>, ops: &[Op]) -> Outcome {
-    run_old_until(program, plan.into(), ops, &mut None, &mut |_, _, _, _| false)
+    run_old_until(program, plan.into(), ops, &mut |_, _, _, _| false)
 }
 
 /// What [`run_old_until`] shows a probe before each operation: the old
@@ -1621,50 +1656,8 @@ pub(crate) fn run_old(program: &Program, plan: impl Into<Plan>, ops: &[Op]) -> O
 /// operation's index. A probe that answers `true` ends the run there.
 type OldProbe<'p> = &'p mut dyn FnMut(&Old, &Env, &[TypeExprRef], usize) -> bool;
 
-/// How many of `ops` the old checker is a judge of under [`PATTERN`]
-/// (section 8.6, decision 62): the operations before the first pattern
-/// unification that succeeds and leaves a structure of an operand a link.
-/// In pattern mode OCaml records that the two structures are assumed
-/// equal and links neither (`Pattern -> add_type_equality t1' t2'`,
-/// compiler/ml/ctype.ml:2327-2331); the old checker links them, so its
-/// graph after such an operation is not OCaml's. [`compare`] runs both
-/// sides on this prefix. O(the case × operands).
-pub(crate) fn old_judges(program: &Program, plan: Plan, ops: &[Op]) -> usize {
-    let mut cut = Some(ops.len());
-    run_old_until(program, plan, ops, &mut cut, &mut |_, _, _, _| false);
-    cut.unwrap()
-}
-
-/// O(nodes): the structures `ty` reaches: every node that is not a
-/// variable, a universal variable or a constructor (those OCaml links in
-/// pattern mode as well, ctype.ml:2247, 2250-2253, 2315-2324).
-fn old_structures(
-    ctx: &TypeContext,
-    ty: TypeExprRef,
-    seen: &mut std::collections::HashSet<TypeExprRef>,
-    out: &mut Vec<TypeExprRef>,
-) {
-    let ty = ctx.repr(ty);
-    if !seen.insert(ty) {
-        return;
-    }
-    if !matches!(
-        *ctx.get_desc(ty),
-        TypeDesc::Tvar { .. } | TypeDesc::Tunivar { .. } | TypeDesc::Tconstr { .. }
-    ) {
-        out.push(ty);
-    }
-    let mut children = Vec::new();
-    crate::types::btype::iter_type_expr(ctx, ty, |child| children.push(child));
-    for child in children {
-        old_structures(ctx, child, seen, out);
-    }
-}
-
-/// [`run_old`]; with `cut` set, stops at the first operation the old
-/// checker is not a judge of ([`old_judges`]) and writes its index.
-/// `probe` is asked before each operation ([`OldProbe`]).
-fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usize>, probe: OldProbe<'_>) -> Outcome {
+/// [`run_old`]; `probe` is asked before each operation ([`OldProbe`]).
+fn run_old_until(program: &Program, plan: Plan, ops: &[Op], probe: OldProbe<'_>) -> Outcome {
     let old = old_context(program, plan);
     let (ctx, base) = (&old.ctx, old.base);
     // The environment of the case: a pattern unification that succeeds
@@ -1881,13 +1874,6 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
                 operands.push(ty);
             }
             Op::Gadt(left, right, flags) => {
-                let mut structures = Vec::new();
-                if cut.is_some() {
-                    let mut seen = std::collections::HashSet::new();
-                    for &operand in &operands {
-                        old_structures(ctx, operand, &mut seen, &mut structures);
-                    }
-                }
                 let (result, after) = old_gadt(
                     ctx,
                     env,
@@ -1896,13 +1882,7 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
                     operands[right as usize],
                 );
                 match result {
-                    Ok(()) => {
-                        if structures.iter().any(|&node| ctx.repr(node) != node) {
-                            *cut = Some(index);
-                            return outcome;
-                        }
-                        refined = Some(after);
-                    }
+                    Ok(()) => refined = Some(after),
                     Err(trace) => failure = Some(trace),
                 }
             }
@@ -3339,11 +3319,6 @@ pub(crate) fn compare(
     fault: Fault,
 ) -> Result<Outcome, String> {
     let plan = plan.into();
-    // [`PATTERN`]: only the operations the old checker is a judge of.
-    let ops = match plan.has(PATTERN) {
-        true => &ops[..old_judges(program, plan, ops)],
-        false => ops,
-    };
     let old = run_old(program, plan, ops);
     let new = run_new(program, plan, ops, fault);
     if old == new {
@@ -5657,12 +5632,10 @@ mod tests {
         form.lines().filter(|line| line.starts_with("= ")).collect()
     }
 
-    /// The old checker on a fixed pattern case: the outcome, and that it
-    /// is a judge of every operation ([`old_judges`]).
+    /// The old checker on a fixed pattern case.
     fn old_pattern(ops: &[Op]) -> Outcome {
         let program = compile(PATTERN_PROGRAM.to_string());
         let plan = Plan::new(Tier::Full, PATTERN_PLAN | EXPLAIN);
-        assert_eq!(old_judges(&program, plan, ops), ops.len(), "{ops:?}");
         run_old(&program, plan, ops)
     }
 
@@ -5891,40 +5864,66 @@ mod tests {
         assert!(compatible.form.contains("\n1 = @10\n") && compatible.form.contains("\n4 = @13\n"));
     }
 
-    /// Where the old checker is NOT a judge (observed; decision 62): two
-    /// structures that a pattern unification unifies are one node
-    /// afterwards. OCaml records the pair as assumed equal and links
+    /// Two structures that a pattern unification unifies stay two nodes
+    /// (decision 62): OCaml records the pair as assumed equal and links
     /// neither (`Pattern -> add_type_equality t1' t2'`,
-    /// compiler/ml/ctype.ml:2327-2331): a type that is equal only under
-    /// the equations of one case must not become the other for good. Two
-    /// tuples of two instances are one node; of two closed rows that
-    /// differ in `n0` against `int` the left one prints `int` afterwards.
-    /// [`old_judges`] ends a case before such an operation.
+    /// compiler/ml/ctype.ml:2327-2331), since a type that is equal only
+    /// under the equations of one case must not become the other for good.
+    /// Two tuples of two instances are two nodes, and of two closed rows
+    /// that differ in `n0` against `int` the left one still prints `n0`.
     #[test]
-    fn old_checker_links_the_structures_a_pattern_unification_unifies() {
-        let program = compile(PATTERN_PROGRAM.to_string());
-        let plan = Plan::new(Tier::Full, PATTERN_PLAN);
-        let tuples = [
+    fn old_checker_does_not_link_the_structures_a_pattern_unification_unifies() {
+        let tuples = old_pattern(&[
             Op::BeginDef,
             Op::Instance(0),
             Op::Child(0, 3),
             Op::Instance(0),
             Op::Child(2, 3),
             Op::Gadt(1, 3, 3),
-        ];
-        let linked = run_old(&program, plan, &tuples);
-        assert!(linked.form.contains("\n3 = @4\n"), "{}", linked.form);
-        assert_eq!(old_judges(&program, plan, &tuples), 5);
-        let rows = pattern(4, 0, 1, 3);
-        let linked = run_old(&program, plan, &rows);
+        ]);
+        assert_eq!(tuples.failed, None);
         assert!(
-            linked
-                .form
-                .starts_with("0 = &0[1]fn(&1[1][closed #A(&2[1]int) #B | &3[1]nil], @1,"),
+            tuples.form.contains("\n1 = @4\n") && tuples.form.contains("\n3 = @12\n"),
             "{}",
-            linked.form
+            tuples.form
         );
-        assert_eq!(old_judges(&program, plan, &rows), 4);
+        let rows = old_pattern(&pattern(4, 0, 1, 3));
+        assert_eq!(rows.failed, None);
+        assert!(
+            rows.form.starts_with(
+                "0 = &0[1]fn(&1[1][closed #A(&2[1]n0) #B | &3[1]nil], &4[1][closed #A(&5[1]int) #B | @3],"
+            ),
+            "{}",
+            rows.form
+        );
+        assert_eq!(equations(&rows.form), ["= n0 := &0[G]int"]);
+    }
+
+    /// Why a pattern case opens a scope ([`open_instance_scopes`]): an
+    /// operand `n0` is lowered below the level its equation gets, and the
+    /// equation is asked for a second time with the sides swapped. With
+    /// the scope both sides refuse the expansion of `n0` (`if level < lv
+    /// then raise`, compiler/ml/ctype.ml:1225, as `init_env` always gives
+    /// a scope); without one the old side does not ask, as OCaml would
+    /// not, and accepts.
+    #[test]
+    fn an_equation_without_a_scope_is_no_case() {
+        let program = compile(PATTERN_PROGRAM.to_string());
+        let plan = Plan::new(Tier::Full, PATTERN_PLAN);
+        let ops = [
+            Op::Instance(0),
+            Op::Child(0, 0),
+            Op::Child(0, 3),
+            Op::Lower(1, 0),
+            Op::Gadt(1, 2, 3),
+            Op::Gadt(2, 1, 3),
+        ];
+        let scoped = open_instance_scopes(&ops);
+        let (old, new) = (run_old(&program, plan, &scoped), run_new(&program, plan, &scoped, Fault::None));
+        assert_eq!((old.failed, new.failed), (Some(7), Some(7)));
+        let unscoped: Vec<Op> = scoped.into_iter().filter(|op| !matches!(op, Op::Scope)).collect();
+        let (old, new) = (run_old(&program, plan, &unscoped), run_new(&program, plan, &unscoped, Fault::None));
+        assert_eq!((old.failed, new.failed), (None, Some(6)));
     }
 
     /// The self-test of [`PATTERN`]: the two sides agree today on a
@@ -5979,30 +5978,18 @@ mod tests {
     }
 
     /// The old side of the pattern plan runs today and is not vacuous
-    /// (observed, 1,200 cases: 1136 judged to the end, 64 not; 950
-    /// pattern unifications that succeed and 493 that fail; 130 cases end
-    /// with an equation, 3 with two, 183 with a reified type; the bounds
-    /// are a third of that): cases the old checker judges to the end and cases it
-    /// leaves at a pattern unification that linked two structures
-    /// ([`old_judges`]); among the judged operations, pattern
-    /// unifications that succeed and that fail; cases that end with an
-    /// equation, with two, and with a reified type.
+    /// (observed, 1,200 cases; the bounds are a third): 1,027 pattern unifications succeed
+    /// and 510 fail; 162 cases end with an equation, 18 with two and 196
+    /// with a reified type.
     #[test]
     fn old_side_of_the_pattern_plan_is_not_vacuous() {
         let plan = Plan::new(Tier::Full, PATTERN_PLAN | EXPLAIN);
-        let (mut whole, mut cut, mut ok, mut failed) = (0, 0, 0, 0);
+        let (mut ok, mut failed) = (0, 0);
         let (mut equation, mut two, mut reified) = (0, 0, 0);
         for seed in 1..=12u64 {
             for sequence in 0..100u64 {
                 let (program, ops) = case(plan, seed * 1_000_003 + sequence);
-                let judged = old_judges(&program, plan, &ops);
-                if judged == ops.len() {
-                    whole += 1;
-                } else {
-                    cut += 1;
-                }
-                let ops = &ops[..judged];
-                let outcome = run_old(&program, plan, ops);
+                let outcome = run_old(&program, plan, &ops);
                 for (index, op) in ops.iter().enumerate() {
                     if matches!(op, Op::Gadt(..)) {
                         match outcome.form.contains(&format!("! {index} trace\n")) {
@@ -6017,16 +6004,10 @@ mod tests {
                 reified += usize::from(outcome.form.contains('$'));
             }
         }
-        println!("pattern plan, old side: {whole} {cut} {ok} {failed} {equation} {two} {reified}");
+        println!("pattern plan, old side: {ok} {failed} {equation} {two} {reified}");
         assert!(
-            whole >= 380
-                && cut >= 20
-                && ok >= 300
-                && failed >= 160
-                && equation >= 40
-                && two >= 1
-                && reified >= 60,
-            "{whole} {cut} {ok} {failed} {equation} {two} {reified}"
+            ok >= 340 && failed >= 170 && equation >= 54 && two >= 6 && reified >= 65,
+            "{ok} {failed} {equation} {two} {reified}"
         );
     }
 
@@ -6035,9 +6016,9 @@ mod tests {
     /// expression unification, which the kernel has today) is reported by
     /// the generated cases: by a case in which the old checker adds an
     /// equation, and by one in which a pattern unification the old
-    /// checker accepts fails in expression mode (observed, 300 cases: 228
+    /// checker accepts fails in expression mode (observed, 300 cases: 239
     /// with a pattern unification; reported with an equation on the old
-    /// side 21, with a failure only the wrong side has 58).
+    /// side 28, with a failure only the wrong side has 67).
     #[test]
     fn generated_cases_find_a_pattern_unification_in_expression_mode() {
         let plan = Plan::new(Tier::Full, PATTERN_PLAN);
@@ -6046,14 +6027,13 @@ mod tests {
             for sequence in 0..100u64 {
                 let case_seed = seed * 1_000_003 + sequence;
                 let (program, ops) = case(plan, case_seed);
-                let ops = &ops[..old_judges(&program, plan, &ops)];
                 if !ops.iter().any(|op| matches!(op, Op::Gadt(..))) {
                     continue;
                 }
                 cases += 1;
-                let old = run_old(&program, plan, ops);
-                if compare(case_seed, &program, plan, ops, Fault::ExpressionMode).is_err() {
-                    let new = run_new(&program, plan, ops, Fault::ExpressionMode);
+                let old = run_old(&program, plan, &ops);
+                if compare(case_seed, &program, plan, &ops, Fault::ExpressionMode).is_err() {
+                    let new = run_new(&program, plan, &ops, Fault::ExpressionMode);
                     equation += usize::from(!equations(&old.form).is_empty());
                     refused += usize::from(new.failed.is_some() && old.failed != new.failed);
                 }
@@ -6061,48 +6041,30 @@ mod tests {
         }
         println!("expression mode fault: {cases} {equation} {refused}");
         assert!(
-            cases >= 75 && equation >= 7 && refused >= 19,
+            cases >= 79 && equation >= 9 && refused >= 22,
             "{cases} {equation} {refused}"
         );
     }
 
-    /// AFTER R3s (run against its prototype; CHECKER_REWRITE 8.6,
-    /// decision 110 as corrected in its review): `EXPLAINED_UNTIL_R3S`
-    /// is empty, `EXPLAINED_OLD_DIFFERS` stays as it is, and
-    /// `EXPLAINED_NEW_DIFFERS` is `[4_000_045, 20_000_132]`. On those
-    /// two seeds it is the NEW side that differs from OCaml. After a
-    /// unification that failed, OCaml's `unify` expands the types of
-    /// the trace with tracing off (`raise (Unify (expand_trace !env
-    /// trace))`, compiler/ml/ctype.ml:2728-2733; `expand_trace`,
-    /// 1697-1701), so the expansion of `n1` is in the memo all `n1`
-    /// nodes share (200-202) and a later instance links to the node.
-    /// The old side does the same (`ctype::record_trace_expansions`).
-    /// The new side expands no trace yet: once it traces, its expansion
-    /// is in the node's own memo only and the instance is a new node.
-    /// Owed by the design turn after R3s.
-    ///
     /// The seeds of the explained pattern plan (20 programs of 100 cases)
-    /// that differ. The first five wait for R3s as [`UNTIL_R3S`] does (a
-    /// nullary constructor's memo while instances are traced; in
-    /// 20,000,132 it is the old side that links a copy and the new one
-    /// that makes a node, after a failed case: which memo holds the
-    /// expansion differs the same way). The last one is a difference of
-    /// the old checker from OCaml, on record in CHECKER_REWRITE 8.6
-    /// (decision 78), which the build of R3s leaves listed:
+    /// on which the two sides differ, read against the lines (decision
+    /// 110). On all four it is the NEW side that differs from OCaml.
+    /// After a unification that failed, OCaml's `unify` expands the types
+    /// of the trace with tracing off (`raise (Unify (expand_trace !env
+    /// trace))`, compiler/ml/ctype.ml:2728-2733; `expand_trace`,
+    /// 1697-1701), and the old side does the same
+    /// (`ctype::record_trace_expansions`). The new side expands no trace
+    /// yet; owed by the design turn after R3s. What the expansion leaves:
     ///
-    /// - 8,000,098: a lowering that clashes on its first pass runs again
-    ///   expanding every constructor with arguments in place
-    ///   (`| Tconstr (_, _ :: _, _) when expand -> (try link_type ty
-    ///   (!forward_try_expand_once env ty)`, compiler/ml/ctype.ml:602-604),
-    ///   and in the explaining mode what it wrote stays (decision 14):
-    ///   `po<int>` is its expansion afterwards. The old side leaves
-    ///   `po<int>`.
-    const EXPLAINED_UNTIL_R3S: [u64; 0] = [];
-    const EXPLAINED_OLD_DIFFERS: [u64; 1] = [8_000_098];
-    /// The seeds of the explained pattern plan on which the NEW side
-    /// differs from OCaml and the old checker is right (see above):
-    /// none until R3s is built.
-    const EXPLAINED_NEW_DIFFERS: [u64; 2] = [4_000_045, 20_000_132];
+    /// - 4,000,045, 11,000,054 and 20,000,132: the expansion of `n1` is in
+    ///   the memo all `n1` nodes share (200-202), and an instance made
+    ///   later links to the node; on the new side it is a new node;
+    /// - 16,000,053: `rv`, which the failure left below the level of the
+    ///   expansion it has in the memo, is expanded again, and that lowers
+    ///   the expansion (`update_level env level ty'`, 1188-1190); on the
+    ///   new side it keeps its level
+    ///   (`expanding_a_failed_trace_lowers_a_memorized_expansion`).
+    const EXPLAINED_NEW_DIFFERS: [u64; 4] = [4_000_045, 11_000_054, 16_000_053, 20_000_132];
 
     /// The seeds of the pattern plan on which the new side differs from
     /// OCaml (and from the old checker, which is right here) until slice
@@ -6126,9 +6088,25 @@ mod tests {
     /// build empties this list and changes nothing else of this test.
     const UNTIL_R3S: [u64; 0] = [];
 
+    /// The cause of seed 16,000,053 of [`EXPLAINED_NEW_DIFFERS`]: up to the
+    /// failed pattern unification of `rv` with an object below it the two
+    /// sides differ, and they agree once `rv`, a type of the trace, is
+    /// expanded, as OCaml's `expand_trace` does.
+    #[test]
+    fn expanding_a_failed_trace_lowers_a_memorized_expansion() {
+        let plan = Plan::new(Tier::Full, PATTERN_PLAN | EXPLAIN);
+        let seed = 16_000_053;
+        let (program, mut ops) = case(plan, seed);
+        let failed = ops.iter().position(|op| matches!(op, Op::Gadt(..))).unwrap();
+        assert!(matches!(ops[failed], Op::Gadt(0, 2, 1)), "{ops:?}");
+        ops.truncate(failed + 1);
+        assert!(compare(seed, &program, plan, &ops, Fault::None).is_err());
+        ops.push(Op::Expand(0));
+        compare(seed, &program, plan, &ops, Fault::None).unwrap_or_else(|e| panic!("{e}"));
+    }
+
     /// The acceptance test of pattern mode on generated cases (section
-    /// 8.9): 10,000 cases of the pattern plan, each run on the
-    /// operations the old checker is a judge of ([`old_judges`]), agree,
+    /// 8.9): 10,000 cases of the pattern plan agree,
     /// in the success mode and, 2,000 of them, in the explaining mode;
     /// and the fixed cases of the observation tests above agree
     /// (equations and their direction, the arguments of one path by the
@@ -6194,13 +6172,10 @@ mod tests {
         assert!(coverage.failures * 10 > coverage.cases, "{coverage:?}");
         let (explained, differing) =
             run_plan(Plan::new(Tier::Full, PATTERN_PLAN | EXPLAIN), 1, 20, 100);
-        let mut known =
-            [&EXPLAINED_UNTIL_R3S[..], &EXPLAINED_OLD_DIFFERS[..], &EXPLAINED_NEW_DIFFERS[..]].concat();
-        known.sort_unstable();
         let seeds: Vec<u64> = differing.iter().map(|(seed, _)| *seed).collect();
-        let unknown = differing.iter().find(|(seed, _)| !known.contains(seed));
-        assert!(seeds == known, "{seeds:?}\n{}", unknown.map_or("", |(_, report)| report.as_str()));
-        assert_eq!(explained.cases + known.len(), 2_000);
+        let unknown = differing.iter().find(|(seed, _)| !EXPLAINED_NEW_DIFFERS.contains(seed));
+        assert!(seeds == EXPLAINED_NEW_DIFFERS, "{seeds:?}\n{}", unknown.map_or("", |(_, report)| report.as_str()));
+        assert_eq!(explained.cases + seeds.len(), 2_000);
     }
 
     /// 10,000 cases of everything on programs with polymorphic fields,
@@ -6318,9 +6293,6 @@ mod tests {
                     ("UNIVARS_OLD_FREE_UNIVAR_DIFFERS", &UNIVARS_OLD_FREE_UNIVAR_DIFFERS, SeedClass::FreeUnivar),
                 ],
             };
-            // `compare` runs both sides on these operations: no relation
-            // plan has the bit of pattern unification, the only one under
-            // which it cuts them (`old_judges`).
             let plan = Plan::new(Tier::Full, with);
             let mut refused = Vec::new();
             for &(list, seeds, class) in lists {
@@ -6661,7 +6633,13 @@ mod tests {
     /// 100 cases) on which the two sides differ, with the side that
     /// differs from OCaml for each class, read against the lines:
     ///
-    /// - 8,000,098: `EXPLAINED_OLD_DIFFERS` (decision 78);
+    /// - 8,000,063: the OLD side differs (decision 78). A lowering that
+    ///   clashes on its first pass runs again expanding every constructor
+    ///   with arguments in place (`| Tconstr (_, _ :: _, _) when expand ->
+    ///   (try link_type ty (!forward_try_expand_once env ty)`,
+    ///   compiler/ml/ctype.ml:602-604), and in the explaining mode what it
+    ///   wrote stays (decision 14): `po<int>` is its expansion afterwards.
+    ///   The old side leaves `po<int>`;
     /// - 17,000,064 and 20,000,132: the NEW side differs. After a
     ///   unification that failed, OCaml's `unify` expands the types of
     ///   the trace with tracing off (compiler/ml/ctype.ml:2728-2733,
@@ -6670,7 +6648,7 @@ mod tests {
     ///   as on the old side (`ctype::record_trace_expansions`,
     ///   types/ctype.rs). The new side expands no trace yet; owed by
     ///   the design turn after R3s.
-    const EXPLAINED_INSTANCES_DIFFER: [u64; 3] = [8_000_098, 17_000_064, 20_000_132];
+    const EXPLAINED_INSTANCES_DIFFER: [u64; 3] = [8_000_063, 17_000_064, 20_000_132];
 
     /// The acceptance test of R3s on generated cases (section 8.11;
     /// decisions 103 and 110): the fixed cases of
@@ -7246,7 +7224,7 @@ mod tests {
             if !matches!(op, Op::Subtype(..) | Op::Enlarge(..)) {
                 continue;
             }
-            run_old_until(program, plan, ops, &mut None, &mut |old, env, operands, at| {
+            run_old_until(program, plan, ops, &mut |old, env, operands, at| {
                 if at != index {
                     return false;
                 }

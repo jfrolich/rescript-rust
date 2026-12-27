@@ -18394,7 +18394,7 @@ let f = switch x {
         let result = |body: &str| {
             typecheck_result(&format!(
                 "type rec eq<_, _> = Refl: eq<'a, 'a>\ntype rec g<_> = I(int): g<int> | S(string): g<string>\n\
-                 type pair<'x> = {{p: 'x, q: 'x}}\ntype n = A | B(int)\ntype big = | ...n | C\nlet f = {body}\n"
+                 type pair<'x> = {{p: 'x, q: 'x}}\ntype n = A | B(int)\ntype big = | ...n | C\nmodule type T = {{type t}}\nlet f = {body}\n"
             ))
         };
         for body in accepted {
@@ -18415,6 +18415,9 @@ let f = switch x {
                 "(type a b, p: eq<b => int, a => int>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
                 "(type a b, p: eq<int => a, int => b>, q: g<a>) => switch (q, p) { | (I(_), Refl) => 1 | _ => 2 }",
                 "(type a b, p: option<eq<b => int, a => int>>) => switch p { | Some(Refl) => 1 | None => 2 }",
+                "(type a b, p: eq<{\"v\": b}, {\"v\": a}>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
+                "(type a b, p: eq<[#A(b)], [#A(a)]>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
+                "(type a b, p: eq<module(T with type t = b), module(T with type t = a)>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
             ],
             &[
                 "(type a b, p: eq<(b, int), (a, int)>, q: g<a>, x: b): string => switch (p, q) { | (Refl, I(_)) => x | _ => \"\" }",
@@ -18456,6 +18459,27 @@ let f = switch x {
                 "(type a, x: a) => switch x { | ...n => 1 | _ => 2 }",
             ],
         );
+    }
+
+    /// `x` ties `a` to a level outside the match and `e2` ties it to `int`, so in one
+    /// match the third `Refl` expands `a` below the level of its equation: ambiguous
+    /// (compiler/ml/ctype.ml:587, 1225; the text is that of the `super_errors` fixture
+    /// `gadt_instance_ambiguous_type_from_outside`). Nested matches are accepted, as by OCaml.
+    #[test]
+    fn an_equation_above_the_level_of_its_type_is_ambiguous() {
+        let result = |body: &str| {
+            typecheck_result(&format!(
+                "type rec eq<_, _> = Refl: eq<'a, 'a>\nexternal mk: (eq<'x, 'y>, 'x, 'y) => unit = \"mk\"\n\
+                 let f = (type a, e0, e1: eq<a, int>, e2, x, va: a, vs: int) => {{\n\
+                 mk(e0, x, va)\nmk(e2, x, vs)\n{body}\n}}\n"
+            ))
+        };
+        let error = result("switch (e0, e1, e2) { | (Refl, Refl, Refl) => 1 }").unwrap_err();
+        assert!(
+            matches!(error, TypeModError::CoreError(TypeCoreError::PatternTypeClash { .. })),
+            "{error:?}"
+        );
+        result("switch e0 { | Refl => switch e1 { | Refl => switch e2 { | Refl => 1 } } }").unwrap();
     }
 
     /// Any default is enough, however short: typing its match makes the next
