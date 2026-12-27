@@ -3559,8 +3559,8 @@ const BODIES: &[(&str, Option<&str>)] = &[
 ];
 
 /// The patterns of a match are unified twice (compiler/ml/typecore.ml:4860, 4869). The
-/// first makes one row of `#A` and `#B` before it is closed; the second finds the `int`
-/// that the matched type has for `#A`, which its copy for the patterns leaves out.
+/// first makes one row of `B(#A)` and `B(#B)` before it is closed; the second finds the
+/// `int` of a tag that may be absent, which the copy for the patterns leaves out.
 const PASSES: &[(&str, Option<&str>)] = &[
     (
         "type b<'a> = B('a) | N\nlet f = switch (Refl, N) { | (Refl, B(1)) => 1 | (Refl, B(\"s\")) => 2 | _ => 3 }",
@@ -3593,6 +3593,34 @@ const PASSES: &[(&str, Option<&str>)] = &[
     (
         "let f = (type a, w: g<a>, u) => { let _ = [u, #A(1)]; switch (w, u) { | (I(_), #A(2)) => 1 | _ => 2 } }",
         None,
+    ),
+    (
+        "type b<'a> = B('a) | N\nlet f = switch (Refl, N) { | (Refl, B(#A)) => 1 | (Refl, B(#B)) => 2 | (Refl, N) => 3 }",
+        None,
+    ),
+    (
+        "type b<'a> = B('a) | N\nlet f = switch (Refl, N) { | (Refl, B(#A(1))) => 1 | (Refl, B(#B)) => 2 | (Refl, N) => 3 }",
+        None,
+    ),
+    (
+        "type b<'a> = B('a) | N\nlet f = (type a, w: g<a>) => switch (w, N) { | (I(_), B(#A)) => 1 | (S(_), B(#B)) => 2 | (_, N) => 3 }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>, u: [< #A(int) | #B]) => switch (w, u) { | (I(_), #A(\"s\")) => 1 | _ => 2 }",
+        Some("1:69"),
+    ),
+    (
+        "let f = (type a, w: g<a>, u: [< #A(int) | #B]) => switch (w, u) { | (I(_), #A(1)) => 1 | _ => 2 }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>, u: [< #A(int) | #B]) => switch (w, u) { | (I(_), #A(x)) => cat(x, \"\") | _ => 2 }",
+        Some("1:90"),
+    ),
+    (
+        "let f = (u: [< #A(int) | #B]) => switch (Refl, u) { | (Refl, #A(\"s\")) => 1 | _ => 2 }",
+        Some("1:55"),
     ),
 ];
 
