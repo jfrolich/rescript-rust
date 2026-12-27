@@ -291,8 +291,9 @@ fn generated_forms_that_meet_compile_as_todays() {
     }
     println!("{ended:?}");
     none_differs(&wrong);
-    // 2 of 10,000 when this was written: more is another cause.
-    assert!(ended.sharing <= 3, "{ended:?}");
+    // None of 13,000 when this was written, and 2 of 10,000 of the programs that the
+    // generator wrote before it had literals: more is another cause.
+    assert!(ended.sharing <= 1, "{ended:?}");
     // The parser takes every program.
     assert_eq!(ended.unasked, 0, "{ended:?}");
     assert!(taken.len() >= 2_900, "{ended:?}");

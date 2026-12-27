@@ -30706,9 +30706,10 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   Three in four of the functions were chosen for this difference, so this is no measure of how often
   it happens; the units had no interfaces, and there were nine kinds of edits.
 
-  Two of 10,000 generated programs differed so. `generated_forms_that_meet_compile_as_todays`
+  Two of 10,000 generated programs differed so, and none of 13,000 since the generator writes
+  literals too. `generated_forms_that_meet_compile_as_todays`
   compares exactly first, then without the sharing of closed nodes: functions, tuples and
-  constructors with nothing else below them. It prints and counts those, at most 3 of 3,000. Every
+  constructors with nothing else below them. It prints and counts those, at most 1 of 3,000. Every
   other test, and `RESCRIPT_CHECKER=both`, is exact. Held by `equal_names_are_shared_otherwise`.
 
 - **Z-2, to be repaired.** The new checker also shares where OCaml and today's checker do not, without an
