@@ -1296,6 +1296,58 @@ fn a_value_of_an_inline_record_is_published() {
     );
 }
 
+/// An object in a record that is spread with an argument is the object written out. OCaml
+/// crashes or refuses at its first use (CHECKER_DEPARTURES, W-1).
+#[test]
+fn an_object_of_a_spread_with_an_argument_is_used() {
+    answers(
+        &ModuleRegistry::new(),
+        &[
+            (
+                "type r<'a> = {o: {\"m\": 'a}}\ntype t = {...r<int>}\nlet f = (v: t) => (v.o[\"m\"]: int)\nlet v: t = {o: {\"m\": 1}}",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {o: {\"m\": 'a}}\ntype t<'b> = {...r<'b>, k: int}\nlet f = (v: t<int>) => (v.o[\"m\"]: int)",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {o: {\"m\": int}, p: 'a}\ntype t = {...r<int>}\nlet f = (v: t) => (v.o[\"m\"]: int)",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {o: {\"m\": {\"n\": array<'a>}, @set \"s\": 'a}}\ntype t = {...r<int>}\nlet f = (v: t) => { v.o[\"s\"] = 1\nv.o[\"m\"][\"n\"] }",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {o: {\"m\": 'a}}\ntype t = A({...r<int>})\nlet f = v => switch v { | A({o}) => (o[\"m\"]: int) }",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {o: {\"m\": 'a}}\ntype t = {...r<int>}\ntype u = t = {o: {\"m\": int}}\nlet f = (v: t): r<int> => {o: v.o}",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {o: {\"m\": 'a}}\ntype t = {...r<int>}\nlet f = (v: t) => (v.o[\"m\"]: string)",
+                Refuses,
+            ),
+        ],
+    );
+    let registry = registry_of("type r<'a> = {o: {\"m\": 'a}}\ntype t = {...r<int>}");
+    answers(
+        &registry,
+        &[
+            ("let f = (v: Dep.t) => (v.o[\"m\"]: int)", Accepts),
+            (
+                "type t = Dep.t = {o: {\"m\": int}}\nlet f = (v: t) => (v.o[\"m\"]: int)",
+                Accepts,
+            ),
+            ("type t = Dep.t = {...Dep.r<int>}", Accepts),
+            ("type t = Dep.t = {o: {\"m\": string}}", Refuses),
+        ],
+    );
+}
+
 /// A record whose parameter gets no argument, since the abbreviation that is spread has
 /// others, leaves a variable in the exception (compiler/ml/typedecl.ml:1909-1911).
 #[test]

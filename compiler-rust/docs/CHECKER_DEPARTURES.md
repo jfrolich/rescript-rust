@@ -30592,7 +30592,7 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
 
 ## W — an object in a record that is spread with an argument
 
-- **W-1, the new checker accepts, kept.** A record with a parameter is spread with a type
+- **W-1, both checkers accept, kept.** A record with a parameter is spread with a type
   put in for it, and one of its fields is an object:
 
   ```rescript
@@ -30605,10 +30605,12 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
 
   OCaml refuses `v` and `f`, `{"m": int}` against itself, and stops with an assertion at
   `g` (compiler/ml/typecore.ml:2559). Its substitution takes the empty binder off the
-  type of the object's field (compiler/ml/record_type_spread.ml:43), which every other
+  type of the object's field (compiler/ml/record_type_spread.ml:37), which every other
   object has. Written out, `type b = {o: {"m": int}}`, it accepts all three.
 
-  Today's checker takes the binder off too, accepts `v` and `f`, and panics at `g`
-  (`types/typecore.rs`, `object_field_use_type`): **open there**. The new checker keeps the
-  binder, so a spread type is the type written out. It accepts more and refuses nothing
-  that OCaml accepts.
+  OCaml also refuses the spread type against itself written out, in an interface, in a
+  module type or as `type u = b = {o: {"m": int}}`.
+
+  Both of ours keep the binder, so a spread type is the type written out, and `g` is an
+  `int`. Keeping it refuses nothing that OCaml accepts; W-2 and W-4 are other faults of the
+  same substitution, and there it does.

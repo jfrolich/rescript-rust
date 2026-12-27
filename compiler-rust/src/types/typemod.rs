@@ -1976,7 +1976,26 @@ fn expand_record_spread_label(
                 typ,
                 rest,
             } => {
-                let new_typ = substitute_type_params(ctx, *typ, params, args, cache);
+                // Every object field has a binder, mostly an empty one, which whoever
+                // reads the field relies on. OCaml takes the empty one off here
+                // (record_type_spread.ml:37) and crashes on a use of the field
+                // (compiler/ml/typecore.ml:2559).
+                let field = ctx.repr(*typ);
+                let empty_binder = match &*ctx.get_desc(field) {
+                    crate::types::TypeDesc::Tpoly { body, vars } if vars.is_empty() => Some(*body),
+                    _ => None,
+                };
+                let new_typ = match empty_binder {
+                    Some(body) => {
+                        let new_body = substitute_type_params(ctx, body, params, args, cache);
+                        if new_body == body {
+                            *typ
+                        } else {
+                            with_original_level(ctx, field, ctx.new_poly(new_body, Vec::new()))
+                        }
+                    }
+                    None => substitute_type_params(ctx, *typ, params, args, cache),
+                };
                 let new_rest = substitute_type_params(ctx, *rest, params, args, cache);
                 if new_typ == *typ && new_rest == *rest {
                     ty
