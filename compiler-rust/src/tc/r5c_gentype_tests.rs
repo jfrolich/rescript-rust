@@ -280,7 +280,7 @@ fn generated_forms_that_meet_compile_as_todays() {
     }
     println!("{} of 3000 by the new road, {refused} refused", taken.len());
     none_differs(&wrong);
-    assert!(taken.len() >= 1_500, "{}", taken.len());
+    assert!(taken.len() >= 2_600, "{}", taken.len());
     for form in [
         "@genType let",
         "\nopen Same\n",
