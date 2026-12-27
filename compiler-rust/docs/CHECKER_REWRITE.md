@@ -12159,7 +12159,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `PolyType` | `'a. 'a => 'a` (until R5a-2) | R5a-2 |
 | `PackageType` | `module(S)` in an annotation | R6d |
 | `ExtensionType` | `%ext` in an annotation | R6e |
-| `AbstractModule` | a path of a type through a module of a named module type, or a functor's parameter | R6d |
+| `AbstractModule` | a path of any item, an `open` or an alias through a module of a named module type, or a functor's parameter | R6d |
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
@@ -16868,6 +16868,9 @@ offer_unit_to_checker
     bridge has no way to decline: what it cannot turn into a tree is asked before
     `publish`. Those are, until their steps: a unit with any warning (step C), and
     one whose output needs every type (below).
+    A type the tree cannot name is asked as well (`Publisher::names_all`, `Missing::Unnamed`): one that another
+    unit declares in a module type. The walk declines a path to it (`Scopes::lookup_path`), so no unit is kept for
+    that reason; it is there so that a path the walk lets through costs a second check and is no crash.
 
     *Any warning* is what `Checked::report` (118) says, asked before `publish`: a unit with a
     warning in it takes the old road, and so does one for which it is `Err` (41, 4 for a type

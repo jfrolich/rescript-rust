@@ -953,6 +953,47 @@ impl Publisher {
         path
     }
 
+    /// Whether [`Publisher::components`] is the path of every type entered: false when one
+    /// is declared in a module type. 1 step a type, and 1 a module around it.
+    pub(super) fn names_all(&mut self, scopes: &Scopes, foreign: &ForeignTypes) -> bool {
+        foreign.rows.iter().all(|row| {
+            #[cfg(test)]
+            super::steps::tick();
+            // The module its path starts with, or the type itself.
+            let start = (row.instance != NONE).then(|| {
+                let modules = &foreign.instances.modules;
+                let module = foreign.instances.instances[row.instance as usize].module;
+                let mut name = modules[module as usize];
+                while name.parent != NONE {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    name = modules[name.parent as usize];
+                }
+                name
+            });
+            let unit = start.map_or(row.unit, |name| name.unit);
+            // An alias of this unit, which has a path.
+            if unit == NONE {
+                return true;
+            }
+            let places = self.places(unit, &scopes.units[unit as usize]);
+            let mut signature = match start {
+                Some(name) => places.modules[name.item as usize].signature,
+                None => places.types[row.declaration as usize],
+            };
+            // Signature 0 is the unit's own.
+            while signature != 0 {
+                #[cfg(test)]
+                super::steps::tick();
+                match places.owners.get(signature as usize) {
+                    None | Some(&NONE) => return false,
+                    Some(&module) => signature = places.modules[module as usize].signature,
+                }
+            }
+            true
+        })
+    }
+
     /// The names in the path [`Publisher::foreign_path`] writes, the last one
     /// first and the unit at the end. Not through a module of this unit: `rows::missing`
     /// has no tree for a unit with one. One binary search of the
