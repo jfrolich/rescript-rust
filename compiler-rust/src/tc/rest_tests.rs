@@ -5,7 +5,6 @@ use super::decl_oracle::{Library, Rng};
 use super::member_tests::{Answer, Both, every_warning, join, linear, parse, walk_warnings};
 use super::steps;
 use super::walk_oracle::WAYS;
-use super::{Declined, Stop};
 
 const TYPES: &str = "type t = {b: int, c: int}
 type n = {c: int}
@@ -258,8 +257,7 @@ type u<'a, 'b> = {a: option<'a>, c: 'b}";
     }
 }
 
-/// Warning 112 at the whole rest, with the fields in the order of the rest, after which
-/// the unit declines (decision 345); none of 9.
+/// Warning 112 at the whole rest, with the fields in the order of the rest; none of 9.
 #[test]
 fn warnings_are_ocamls() {
     let mut side = Library::new(&[]).worker();
@@ -277,9 +275,7 @@ fn warnings_are_ocamls() {
         let (arena, structure) = parse(&text).expect("a program");
         let worker = &mut side.worker;
         let result = worker.walk(&every_warning(&arena, &structure), &mut side.units);
-        let declines = Err(Stop::Declined(Declined::RestOverlap));
-        let ends = if names.is_empty() { Ok(()) } else { declines };
-        assert_eq!(result, ends, "{text}");
+        assert_eq!(result, Ok(()), "{text}");
         assert_eq!(
             walk_warnings(&arena, &worker.scopes.warnings),
             expected,
@@ -582,7 +578,7 @@ fn agree(
 ) {
     let count: u64 = std::env::var("TC_COUNT").map_or(count, |count| count.parse().unwrap());
     let from: u64 = std::env::var("TC_FROM").map_or(0, |seed| seed.parse().unwrap());
-    let (mut accepted, mut declined, mut differ) = (0, 0, 0);
+    let (mut accepted, mut differ) = (0, 0);
     let mut refused = std::collections::BTreeMap::new();
     for seed in from..from + count {
         let (texts, (today, other)) = of(seed);
@@ -592,11 +588,6 @@ fn agree(
             }
             let answer = place_of(&today, "a unit");
             std::fs::write(format!("{directory}/{name}{seed:05}.txt"), answer).unwrap();
-        }
-        // Warning 112 (decision 345).
-        if matches!(&other, Some(Answer::Declined(reason)) if reason == "RestOverlap") {
-            declined += 1;
-            continue;
         }
         if let Some(new) = other {
             differ += 1;
@@ -610,11 +601,8 @@ fn agree(
             other => panic!("seed {seed}: {other:?}\n{}", texts.join("\n")),
         }
     }
-    println!(
-        "{name}: {accepted} of {count} accepted, {declined} declined, {differ} differ, refused {refused:?}"
-    );
+    println!("{name}: {accepted} of {count} accepted, {differ} differ, refused {refused:?}");
     assert_eq!(differ, 0);
-    assert!(declined * 10 < count, "{declined}");
     assert!(
         accepted * 5 > count && accepted * 10 < count * 9,
         "{accepted}"
