@@ -8,10 +8,11 @@ use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, NOT_LOCAL,
 use super::decl_oracle::{
     Library, NewSide, parsed, todays_answer_opened, unit_of, without_positions,
 };
+use super::foreign::ForeignType;
 use super::graph::{ARROW, CONSTR, NONE, Ty, VAR};
 use super::publication::publish_unit;
 use super::scope::Binder;
-use super::unit::{self, Item, Opens, Unit};
+use super::unit::{self, Item, Opens, Unit, Worker};
 use super::walk_oracle::{self, Around, values_of};
 use super::{Stop, member_oracle, steps};
 use crate::cmi::persistent_env::{ModuleRegistry, PersistentEnv};
@@ -61,6 +62,44 @@ fn held<T>(
     let result = result.map(|()| read(side, &unit));
     side.worker.reset();
     result
+}
+
+/// A type of another unit has a path when modules alone are around its declaration; one of
+/// a module type has none.
+#[test]
+fn a_type_declared_in_a_module_type_has_no_path() {
+    let library = Library::new(&[(
+        "Dep",
+        "module type S = {type t = A\nmodule I: {type t = B}}\nmodule M = {module N = {type t = C}}\nmodule K = M.N",
+    )]);
+    let mut side = library.worker();
+    for text in ["let a = Dep.M.N.C", "let a = Dep.K.C"] {
+        let done = walked(&mut side, &[], text, |side| {
+            let Worker {
+                publisher,
+                scopes,
+                st,
+                ..
+            } = &mut side.worker;
+            assert!(publisher.names_all(scopes, &st.foreign), "{text}");
+            let row = *st.foreign.rows.last().expect("a type of Dep");
+            let segment = scopes.units[row.unit as usize].segment.clone();
+            let named = (0..segment.type_declarations.len() as u32).map(|declaration| {
+                *st.foreign.rows.last_mut().expect("the same") = ForeignType {
+                    declaration,
+                    instance: NONE,
+                    ..row
+                };
+                publisher.names_all(scopes, &st.foreign)
+            });
+            let named: Vec<bool> = named.collect();
+            *st.foreign.rows.last_mut().expect("the same") = row;
+            named
+        });
+        let named = done.expect(text);
+        let count = |answer| named.iter().filter(|&&named| named == answer).count();
+        assert_eq!([count(true), count(false)], [1, 2], "{text}");
+    }
 }
 
 /// The exported values of the unit held, in order: binder and type.

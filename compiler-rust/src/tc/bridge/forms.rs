@@ -71,6 +71,9 @@ pub(crate) enum Missing {
     Exception,
     /// The walk declined the item.
     Item,
+    /// A type of another unit that is declared in a module type there, so that no path
+    /// from the unit names it. The checker declines these (`Declined::AbstractModule`).
+    Unnamed,
 }
 
 /// An expression the tree has a node for.
