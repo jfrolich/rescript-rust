@@ -8,8 +8,8 @@
 // seed, and the calls they get are compared with the results.
 //
 // Not here yet: a build with `RESCRIPT_BACKEND=check`, as in
-// `inlined_shared_arms`. The new lowering prints two cases of one `switch` in
-// `Inlined.res` in another order. Add the step when that is settled.
+// `inlined_shared_arms`. The new lowering prints a case in `Inlined.res`
+// that repeats the default. Add the step when that is repaired.
 
 import * as assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";

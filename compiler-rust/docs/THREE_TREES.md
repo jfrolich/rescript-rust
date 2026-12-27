@@ -9937,7 +9937,48 @@ but for the three cases at the end of 8
     the passes repaired it was 426. No such body is in the runtime, Belt or
     `tests/tests`, and none of their files changes.
 
-23. *A record pattern that names no field.* `{_}` and `{...rest}` match every
+23. *A case that repeats the default (open; only the new lowering).* The second
+    of two copies of a function from another module can get a clause that the
+    default already covers: `case "B": tmp = 0; break;` before
+    `default: tmp = 0;`. OCaml and the lowering in use leave it out. The values
+    are right. It needs `-bs-cross-module-opt`.
+
+    The lowering keeps facts per source node in tables beside the tree, among
+    them the hash by which `group_switch_cases` finds equal cases
+    (`State::switch_facts`, `bir/lower/switch.rs`). Reducing an inlined call
+    frees nodes, and `Bir::allocate_slot` (`bir/edit.rs`) gives their numbers to
+    the next copy. `adopt_source` (`bir/lower/call.rs`) adds rows for new numbers
+    only, so a reused one keeps the hash of the node that had it before. The case
+    and the default then hash differently and are not compared. The opposite, two
+    different cases taken as equal, cannot come from it: `switch_equal` compares
+    the nodes themselves.
+
+    With reuse switched off for a measurement no row was stale, and the 20
+    programs of three generated sets that differed all had OCaml's text.
+
+    Of the four tables by source node, `switch_facts` and `switch_locations` are
+    filled ahead of the lowering and can go stale. `invalid_module_paths` and
+    `tail_functions` are written when a node is lowered, and such a node is not
+    freed later (read, not tested). Two repairs, neither built:
+
+    | | No number twice once the lowering has begun | Clear the rows of a node when it is freed |
+    | --- | --- | --- |
+    | Change | the source stops taking numbers from `free_nodes` | the freed numbers reach the lowering, which resets its rows |
+    | A fifth table | is right without doing anything | is wrong until somebody adds it to the reset |
+    | Memory | some 60 bytes for each freed node until the unit is done (the node, its rows in the tree and in the lowering; read, not measured) | none |
+    | Time | instructions within 1.4% of today's | one step per freed node and table |
+
+    Peak memory, check mode of a debug build, with and without reuse: 127 and
+    144 MB for a unit of 250 functions with inlined copies, 203 and 241 MB for
+    500. At 1,000 and 2,000 functions the two runs contradict each other, as the
+    machine was short of memory; that has to be measured again before the first
+    repair is chosen. Otherwise the first is preferred, because a new table
+    cannot forget it.
+
+    With source maps on, the mappings of such copies differ too. That is another
+    fault: it is there with and without reuse, and its cause is not known.
+
+24. *A record pattern that names no field.* `{_}` and `{...rest}` match every
     value. OCaml keeps a row with one below another pattern out of the matrix of
     the rows that are left (`matcher_record`, `matching.ml:1602-1610`), so its
     case is skipped where an earlier case has read the record. Below, OCaml's
@@ -9955,7 +9996,7 @@ but for the three cases at the end of 8
     The text also differs in programs where OCaml's own answer is right: 67 of
     the 18,000 generated ones.
 
-24. *An optional field written in two ways.* `a: A` and `a: ?Some(A)` match the
+25. *An optional field written in two ways.* `a: A` and `a: ?Some(A)` match the
     same value and are the same pattern once typed. OCaml still compares how they
     were written when it intersects two rows (`record_lubs`, `parmatch.ml:1841`)
     and takes them for disjoint. A field that a pattern leaves out counts as
