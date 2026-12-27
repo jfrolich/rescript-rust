@@ -261,7 +261,7 @@ impl<'a> Walker<'a> {
 
     /// `Record_array`. O(1).
     fn is_array(&self, owner: u32) -> bool {
-        let row = self.decls.row_of(owner);
+        let row = self.decls.row_of(self.declared_type(owner));
         if row.kind != NOT_LOCAL {
             return row.flags & RECORD_ARRAY != 0;
         }
@@ -277,7 +277,8 @@ impl<'a> Walker<'a> {
     fn runtime_name(&mut self, owner: u32, position: u32) -> Name {
         let run = self.members_of(owner);
         if run.row == NONE {
-            return self.decls.runtime_name(run.first + position);
+            let declared = self.known_members(self.declared_type(owner));
+            return self.decls.runtime_name(declared.first + position);
         }
         let row = self.annot.st.foreign.rows[run.row as usize];
         let scopes = &mut *self.annot.scopes;

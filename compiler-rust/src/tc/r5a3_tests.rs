@@ -1380,8 +1380,7 @@ fn a_swallowed_clash_leaves_no_trace() {
     side.c.g.mode = Mode::Explain;
     side.check("type rec id<'a> = array<'a> and inner").unwrap();
     let id = side.decls.group;
-    side.c.types.rows[id as usize + 1].scope = 5;
-    side.c.types.scoped = 1;
+    side.c.types.give_level(id + 1, 5);
     let b = side.c.g.lists.len() as u32;
     side.c.g.lists.push(Ty(NONE));
     let inner = side.c.g.push(Node {

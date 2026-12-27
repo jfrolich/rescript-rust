@@ -176,6 +176,7 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::InvalidStringEscape
         | ErrorKind::TaggedTemplateNonTag => "other",
         ErrorKind::RebindWrongType => "rebind",
+        ErrorKind::UnboundVariableInExtension => "variable",
         ErrorKind::RepeatedExtension => "repeated",
         ErrorKind::NotSubtype => "subtype",
         ErrorKind::NotAVariantType => "no variant",

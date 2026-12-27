@@ -444,9 +444,12 @@ impl<'a> Printer<'a> {
     fn write_name(&self, out: &mut String, type_index: u32) {
         match PREDEFINED.get(type_index as usize) {
             Some(declared) => out.push_str(declared.name),
-            None if foreign_row(self.st, type_index).is_some() => {
+            None if foreign_row(self.st, type_index).is_some()
+                || self.st.foreign.own.row(type_index).is_some() =>
+            {
                 out.push_str(&foreign_path(
                     self.scopes,
+                    self.decls,
                     self.st,
                     self.modules,
                     type_index,
@@ -613,28 +616,45 @@ fn foreign_row(st: &AnnotState, type_index: u32) -> Option<&ForeignType> {
     row.filter(|row| row.type_index == type_index)
 }
 
-/// The path of a type of another unit, as its row spells it. `modules` are the paths
+/// The path of a type of another unit, or of this one under an alias, as its row spells it. `modules` are the paths
 /// of the modules of this unit, by binder; one without is its name.
 pub(super) fn foreign_path(
     scopes: &Scopes,
+    decls: &Decls,
     st: &AnnotState,
     modules: &[(u32, String)],
     type_index: u32,
 ) -> String {
+    let mut out = String::new();
+    if let Some(own) = st.foreign.own.row(type_index) {
+        write_modules(&mut out, scopes, st, modules, own.instance);
+        out.push('.');
+        out.push_str(scopes.names.text(decls.row_of(own.declared).name));
+        return out;
+    }
     let row = foreign_row(st, type_index).expect("a type of another unit");
     let unit = &scopes.units[row.unit as usize];
-    let mut out = String::new();
     if row.instance == NONE {
         out.push_str(scopes.names.text(unit.name));
         write_declared(&mut out, &unit.segment, ExportKind::Type, row.declaration);
         return out;
     }
+    write_modules(&mut out, scopes, st, modules, row.instance);
+    write_item(&mut out, &unit.segment, ExportKind::Type, row.declaration);
+    out
+}
+
+/// The path of the module of `instance`.
+fn write_modules(
+    out: &mut String,
+    scopes: &Scopes,
+    st: &AnnotState,
+    modules: &[(u32, String)],
+    instance: u32,
+) {
     // The modules of the path, innermost first.
     let instances = &st.foreign.instances;
-    let (mut chain, mut at) = (
-        Vec::new(),
-        instances.instances[row.instance as usize].module,
-    );
+    let (mut chain, mut at) = (Vec::new(), instances.instances[instance as usize].module);
     while at != NONE {
         let module = instances.modules[at as usize];
         chain.push(module);
@@ -662,13 +682,11 @@ pub(super) fn foreign_path(
         let unit = &scopes.units[module.unit as usize];
         if module.parent == NONE {
             out.push_str(scopes.names.text(unit.name));
-            write_declared(&mut out, &unit.segment, ExportKind::Module, module.item);
+            write_declared(out, &unit.segment, ExportKind::Module, module.item);
         } else {
-            write_item(&mut out, &unit.segment, ExportKind::Module, module.item);
+            write_item(out, &unit.segment, ExportKind::Module, module.item);
         }
     }
-    write_item(&mut out, &unit.segment, ExportKind::Type, row.declaration);
-    out
 }
 
 /// `.` and the path of an item in its published unit, found through the

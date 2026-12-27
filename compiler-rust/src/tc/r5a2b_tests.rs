@@ -7,7 +7,7 @@ use super::decl_oracle::*;
 use super::expand::{ALIAS, DATATYPE, IMMEDIATE_TYPE, INHERITS, TypeTable};
 use super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::names::{PathErrorKind, RECURSIVE_MODULE};
-use super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes, WarningKind};
+use super::scope::{BinderKind, Key, Namespace, Resolved, Scopes, WarningKind};
 use super::segment::{
     ChildTable, DeclarationKind, ExportItem, ExportKind, IdentRow, ItemStatus, ModuleTypeRow,
     PathRow, Range, RecStatus, SchemeRoot, Segment, SignatureItemRow, SignatureKind, TypeDecl,
@@ -878,42 +878,6 @@ fn what_declines_has_its_name() {
     ));
 }
 
-/// A module of this unit with the type `t`, and an alias of it.
-#[test]
-fn a_type_of_the_unit_through_an_alias_declines() {
-    let mut worker = NewSide::new();
-    let judge = |worker: &mut NewSide, path: &str| {
-        worker.scopes.enter();
-        let scopes = &mut worker.scopes;
-        let int = Key::new(scopes.names.intern("int"), Namespace::Type);
-        let int = scopes.find(int);
-        let ResolvedKind::Binder(int) = int.unwrap().item.kind() else {
-            panic!("a predefined type")
-        };
-        let t = Key::new(scopes.names.intern("t"), Namespace::Type);
-        let own = scopes.binders.push(
-            t,
-            scopes.binders.payload[int.0 as usize],
-            NONE,
-            BinderKind::Type,
-        );
-        let table = scopes.table_from(&[(t, own)]);
-        let m = Key::new(scopes.names.intern("M"), Namespace::Module);
-        let module = scopes.binders.push(m, table.0, NONE, BinderKind::Module);
-        scopes.bind(module);
-        let n = Key::new(scopes.names.intern("N"), Namespace::Module);
-        let alias = Resolved::binder(module).0;
-        let alias = scopes.binders.push(n, alias, NONE, BinderKind::ModuleAlias);
-        scopes.bind(alias);
-        worker.judge(&format!("type a = {path}\n"))
-    };
-    assert!(matches!(judge(&mut worker, "M.t"), Verdict::Accepted(_)));
-    assert_eq!(
-        judge(&mut worker, "N.t"),
-        Verdict::Declined(Declined::AliasedLocalType)
-    );
-}
-
 /// `check_deprecated` at `lid.loc` (compiler/ml/typetexp.ml:98-107): of each
 /// module on the way and of the type, where the type is USED; the types its
 /// manifest names are nobody's use here.
@@ -1687,11 +1651,13 @@ fn a_path_of_n_components_is_linear() {
         let mut annot = worker.parts(&arena).1;
         let mut found = Ok((0, 0));
         let steps = steps::scope(|| found = annot.find_type(&path, 0));
-        let expected = match root {
-            "Top" => Ok((type_.0, 0)),
-            _ => Err(Stop::Declined(Declined::AliasedLocalType)),
-        };
-        assert_eq!(found, expected);
+        let (item, type_index) = found.expect("the type");
+        assert_eq!(item, type_.0);
+        assert_eq!(
+            type_index == 0,
+            root == "Top",
+            "a row of its own by an alias"
+        );
         // Dropping a boxed path recurses.
         std::mem::forget(path);
         steps

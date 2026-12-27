@@ -5,17 +5,20 @@
 //! {module N = {..}}}` nests items in expressions in items. The unit's are the frame
 //! at the bottom. What needs no expression is done in [`Walker::next_item`]'s loop.
 
+use super::super::expand::Scope;
 use super::super::graph::{CONSTR, NONE, Ty, VAR};
 use super::super::include::Tables;
 use super::super::module::{ModuleItem, Structure};
 use super::super::names::{ModuleShape, PathError, PathErrorKind};
 use super::super::report::read_module_deprecation;
-use super::super::scope::{Binder, BinderKind, Key, Namespace, WarningKind};
+use super::super::scope::{Binder, Key, Namespace, WarningKind};
 use super::super::unit::{Built, Group, Item, Items, built_module, scan_group};
 use super::super::{Declined, Stop, foreign};
 use super::expr::UNIT;
 use super::typetexp::AnnotState;
-use super::{ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
+use super::{
+    BoundLens, ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker,
+};
 use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, ModExprIdx};
 use crate::parser::ast::{
     Attributes, ExpressionDesc, ExtensionConstructor, ExtensionConstructorKind, Loc, ModuleBinding,
@@ -32,7 +35,7 @@ enum Waiting {
     Module,
 }
 
-/// A structure whose items are being checked: 28 bytes, a row of
+/// A structure whose items are being checked: 64 bytes, a row of
 /// [`super::WalkState::structures`], the innermost last.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenStructure {
@@ -43,6 +46,11 @@ pub struct OpenStructure {
     pub names: Structure,
     /// The level outside of it.
     floor: u32,
+    /// That of the types it declares, but for a group with a level of its own; the first
+    /// of those made in it. [`Scope::NONE`] for the unit, which nothing is outside of.
+    scope: Scope,
+    /// Its number (`aliased::OwnTypes`).
+    number: u32,
     /// [`NONEXPANSIVE`] while every value and module of it is
     /// (`is_nonexpansive_mod`, compiler/ml/typecore.ml:2132).
     flags: u32,
@@ -50,10 +58,14 @@ pub struct OpenStructure {
     /// The module of a `let module`.
     local: bool,
     /// Outside of it may be variables that no type declared in it can become:
-    /// each gets a scope.
+    /// each has a level from the start.
     scoped: bool,
     /// [`super::WalkState::weak`] outside of it.
     weak: bool,
+    /// It is no part of what the unit publishes: in a `let module`.
+    hidden: bool,
+    /// Where the rows of its items begin.
+    bound: BoundLens,
 }
 
 impl<'a> Walker<'a> {
@@ -90,11 +102,11 @@ impl<'a> Walker<'a> {
         self.item = items.item(self.annot.arena, open.next as usize - 1);
     }
 
-    /// `binder` is a value of the unit, in the order of its exports. O(1).
+    /// `binder` is a value of the innermost structure, in the order of its exports. O(1).
     pub(in crate::tc) fn export(&mut self, binder: Binder) {
         let scopes = &self.annot.scopes;
         let name = Key(scopes.binders.key[binder.0 as usize]).name();
-        self.w.odd_names |= !scopes.names.is_plain(name);
+        self.w.odd_names |= self.in_unit() && !scopes.names.is_plain(name);
         self.w.exports.push(binder);
     }
 
@@ -118,17 +130,26 @@ impl<'a> Walker<'a> {
             self.annot.c.g.begin_def();
         }
         let names = self.annot.scopes.enter_structure();
+        let around = self.w.structures.last().map_or(NONE, |open| open.number);
+        let number = self.annot.st.foreign.own.enter(around);
         self.push_frame(ExprIdx(NONE), FrameKind::Structure, walk);
         self.w.structures.push(OpenStructure {
             node,
             next: 0,
             names,
             floor,
+            scope: match node {
+                NONE => Scope::NONE,
+                _ => self.annot.c.types.add_scope(0),
+            },
+            number,
             flags: NONEXPANSIVE,
             waiting: Waiting::Expression,
             local,
             scoped: local || weak || outer,
             weak,
+            hidden: local || self.w.structures.last().is_some_and(|open| open.hidden),
+            bound: self.w.bound_lens(),
         });
     }
 
@@ -147,11 +168,12 @@ impl<'a> Walker<'a> {
                 let Item::Module(binding) = self.item else {
                     unreachable!("a module was asked for");
                 };
-                self.bind_structure(
+                let binder = self.bind_structure(
                     &binding.pmb_name,
                     binding.pmb_loc.0,
                     &binding.pmb_attributes,
                 )?;
+                self.w.modules.push(binder);
             }
         }
         self.next_item()
@@ -232,6 +254,10 @@ impl<'a> Walker<'a> {
             row.end = row.end.min(end);
         }
         self.w.table = self.annot.scopes.leave_structure(open.names);
+        let own = &mut self.annot.st.foreign.own;
+        own.leave(open.number, self.w.table.0);
+        self.w
+            .end_bound(open.node, open.names.first, open.bound, !open.hidden);
         self.w.structures.pop();
         self.outer_item();
         if self.w.weak {
@@ -248,29 +274,15 @@ impl<'a> Walker<'a> {
     /// (compiler/ml/typemod.ml:1561). For a `let module` it is not called, and the
     /// identifier is made after the module (compiler/ml/typecore.ml:3737), so a path
     /// through it is as late: the same rule. A type declared before the module may fill it
-    /// later, none of the module and none after it. So the types of the module get a
-    /// scope, the variables the level outside, and what follows stays a level up.
+    /// later, none of the module and none after it. So the scopes of the module get a
+    /// level, the variables the one outside, and what follows stays a level up.
     ///
-    /// Cost: 1 step a binder made in the module and a member of it, and
-    /// `ForeignTypes::scope_aliases` and `Checker::lower_variables` of its values. A module in n others that all leave
+    /// Cost: 1 step a scope made in the module and a member of it, and
+    /// `Checker::lower_variables` of its values. A module in n others that all leave
     /// the variable pays it n times, as OCaml does.
     #[cold]
     fn close_weak(&mut self, open: &OpenStructure) {
-        let binders = &self.annot.scopes.binders;
-        let types = &mut self.annot.c.types;
-        for at in open.names.first as usize..binders.len() as usize {
-            #[cfg(test)]
-            super::super::steps::tick();
-            if binders.kind[at] == BinderKind::Type {
-                let row = &mut types.rows[binders.payload[at] as usize];
-                if row.scope == 0 {
-                    row.scope = open.floor + 1;
-                    types.scoped += 1;
-                }
-            }
-        }
-        let foreign = &mut self.annot.st.foreign;
-        foreign.scope_aliases(self.annot.c, open.names.first, open.floor + 1);
+        self.annot.c.types.close_scopes(open.scope, open.floor + 1);
         let leaving = &mut self.w.leaving;
         leaving.values.clear();
         let (tables, values) = (&mut leaving.tables, &mut leaving.values);
@@ -320,7 +332,7 @@ impl<'a> Walker<'a> {
         // The declarations are later than every type of a value so far, so a variable
         // left in one cannot become them (`init_def (Ident.current_time ())`,
         // compiler/ml/typemod.ml:1696; `get_level`, compiler/ml/ctype.ml:562).
-        // Without such a variable nothing could, and they have no scope.
+        // Without such a variable nothing could, and theirs is the structure's.
         if self.w.weak {
             self.annot.c.g.begin_def();
         }
@@ -347,18 +359,33 @@ impl<'a> Walker<'a> {
                 self.reexport(type_index)?;
             }
         }
-        if self.w.weak || open.scoped {
-            let scope = self.annot.c.g.level;
+        let types = &mut self.annot.c.types;
+        let scope = match self.w.weak || open.scoped {
+            true => types.add_scope(self.annot.c.g.level),
+            false => open.scope,
+        };
+        if scope != Scope::NONE {
             // The `t#row` of the group too.
             let rows = self.decls.group_rows..first + self.decls.group_len;
-            self.annot.c.types.scoped += rows.len() as u32;
-            for type_index in rows {
-                self.annot.c.types.rows[type_index as usize].scope = scope;
+            for row in &mut types.rows[rows.start as usize..rows.end as usize] {
+                row.scope = scope;
             }
         }
         for type_index in self.decls.group_rows..first {
             let binder = self.decls.uses.binders[type_index as usize][0];
             self.w.fixed_rows.push(FixedRow { binder, end: NONE });
+            let owner = self.decls.rows[type_index as usize].members;
+            self.annot.st.foreign.own.fixed(type_index, owner);
+        }
+        let own = &mut self.annot.st.foreign.own;
+        own.group(self.decls.group_rows, open.number);
+        if open.node != NONE {
+            for type_index in first..first + self.decls.group_len {
+                let row = self.decls.rows[type_index as usize];
+                let params = row.params as usize..row.params as usize + usize::from(row.arity);
+                let params = &self.decls.params[params];
+                own.body(self.annot.c, type_index, params, row.manifest);
+            }
         }
         self.w.groups.push(Group {
             item,
@@ -408,9 +435,7 @@ impl<'a> Walker<'a> {
         }
         let items = self.unit.inside(self.annot.arena, open.node);
         let binder = self.exception_item(declared, matches!(items, Items::Implementation(_)))?;
-        if self.in_unit() {
-            self.w.extensions.push(binder);
-        }
+        self.w.extensions.push(binder);
         if let ExtensionConstructorKind::Pext_decl(..) = declared.pext_kind {
             let open = self.w.structures.last_mut().expect("an item is checked");
             open.flags = 0;
@@ -427,9 +452,6 @@ impl<'a> Walker<'a> {
             let loc = binding.pmb_name.loc.0;
             return Err(self.refuse(ErrorKind::RepeatedName, loc, key.0));
         }
-        if self.in_unit() {
-            self.w.unpublished = true;
-        }
         match built_module(self.annot.arena, binding.pmb_expr).map_err(Stop::Declined)? {
             Built::Path(lid) => {
                 let (name, loc) = (&binding.pmb_name, binding.pmb_loc.0);
@@ -437,12 +459,13 @@ impl<'a> Walker<'a> {
                 if self.w.weak {
                     self.annot.c.g.begin_def();
                 }
-                let scoped = self.w.structures.last().expect("an item is checked").scoped;
-                let scope = match self.w.weak || scoped {
-                    true => self.annot.c.g.level,
-                    false => 0,
+                let open = self.w.structures.last().expect("an item is checked");
+                let scope = match self.w.weak || open.scoped {
+                    true => self.annot.c.types.add_scope(self.annot.c.g.level),
+                    false => open.scope,
                 };
-                self.bind_alias(name, loc, &binding.pmb_attributes, lid, scope)?;
+                let binder = self.bind_alias(name, loc, &binding.pmb_attributes, lid, scope)?;
+                self.w.modules.push(binder);
             }
             Built::Structure => {
                 let walk = self.w.frames.last().expect("the structure's").walk;
@@ -476,27 +499,33 @@ impl<'a> Walker<'a> {
         name: &StringLoc,
         loc: u32,
         attributes: &Attributes,
-    ) -> Result<(), Stop> {
+    ) -> Result<Binder, Stop> {
         let item = self.module_row(name, loc, attributes);
         let binder = self.annot.scopes.bind_module(item, self.w.table);
-        read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)
+        self.annot.st.foreign.own.name(binder.0);
+        read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
+        Ok(binder)
     }
 
-    /// `module N = M`. `scope` is that of the types spelled through it
-    /// (`ForeignTypes::set_alias`). A type spelled through a module of this unit is not
-    /// published yet.
+    /// `module N = M`, `M` as it is written: an alias on the way is not followed. `scope`
+    /// is that of the types spelled through it (`ForeignTypes::set_alias`).
     fn bind_alias(
         &mut self,
         name: &StringLoc,
         loc: u32,
         attributes: &Attributes,
         lid: &Loc<LidentIdx>,
-        scope: u32,
-    ) -> Result<(), Stop> {
-        self.w.unpublished = true;
+        scope: Scope,
+    ) -> Result<Binder, Stop> {
         let item = self.module_row(name, loc, attributes);
         self.spell_module(lid)?;
-        let AnnotState { path, modules, .. } = &mut *self.annot.st;
+        let AnnotState {
+            path,
+            modules,
+            foreign,
+            ..
+        } = &mut *self.annot.st;
+        modules.clear();
         let units = &mut *self.annot.units;
         let bound = self
             .annot
@@ -504,8 +533,14 @@ impl<'a> Walker<'a> {
             .bind_alias(item, path, lid.loc.0, modules, units);
         match bound {
             Ok(binder) => {
-                self.annot.st.foreign.set_alias(binder.0, scope);
-                read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)
+                let instance = foreign.path_instance(self.annot.scopes, modules, NONE);
+                if instance != NONE {
+                    self.w.alias_names.push((binder.0, instance));
+                }
+                let open = self.w.structures.last().expect("an item is checked");
+                foreign.set_alias(binder.0, scope, open.number);
+                read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
+                Ok(binder)
             }
             Err(error) => Err(self.no_module(error, lid.loc.0)),
         }
@@ -635,8 +670,9 @@ impl<'a> Walker<'a> {
             }
             Built::Path(lid) => {
                 self.annot.scopes.enter();
+                self.w.unpublished = true;
                 self.annot.c.g.begin_def();
-                let scope = self.annot.c.g.level;
+                let scope = self.annot.c.types.add_scope(self.annot.c.g.level);
                 self.bind_alias(&parts.0, NONE, &Attributes::new(), lid, scope)?;
                 Ok(self.let_module_body(NONEXPANSIVE))
             }
@@ -753,7 +789,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<OpenStructure>(), 28);
+        assert_eq!(std::mem::size_of::<OpenStructure>(), 64);
         assert_eq!(std::mem::size_of::<crate::tc::unit::Items<'_>>(), 24);
     }
 }

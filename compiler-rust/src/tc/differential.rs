@@ -51,7 +51,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use super::bridge::from_old::{Input, from_old};
-use super::expand::{ExpandMode, TypeTable};
+use super::expand::{ExpandMode, Scope, TypeTable};
 use super::graph::{ARROW, CONSTR, GENERIC, Mode, NONE, Node, TUPLE, Ty, VAR};
 use super::unify::Checker;
 use super::segment::{PathRow, SchemeRoot, Segment, SignatureKind};
@@ -2396,10 +2396,7 @@ impl New {
             row.flags |= NEWTYPE;
             row.newtype = types.newtypes.len() as u32 - 1;
             if level > 1 {
-                if row.scope == 0 {
-                    types.scoped += 1;
-                }
-                row.scope = level;
+                types.give_level(index as u32, level);
             }
         }
         let pools = &self.segment.signature;
@@ -2470,11 +2467,7 @@ impl New {
             let Some(offset) = LATE.iter().position(|late| *late == self.string(name)) else {
                 continue;
             };
-            let row = &mut self.checker.types.rows[index];
-            if row.scope == 0 {
-                self.checker.types.scoped += 1;
-            }
-            row.scope = 2 + offset as u32;
+            self.checker.types.give_level(index as u32, 2 + offset as u32);
         }
     }
 
@@ -3251,7 +3244,7 @@ pub(crate) fn run_new(program: &Program, plan: impl Into<Plan>, ops: &[Op], faul
     }
     if fault == Fault::NoScopes {
         for row in &mut new.checker.types.rows {
-            row.scope = 0;
+            row.scope = Scope::NONE;
         }
         new.checker.types.scoped = 0;
     }

@@ -66,6 +66,12 @@ pub enum Declined {
     ObjectType,
     PolyVariantType,
     PolyType,
+    /// `module(S)` in a type. (R6d)
+    ///
+    /// Stays until `Checker::lower_scoped_loop` refuses a package whose module type
+    /// is bound above the level (compiler/ml/ctype.ml:609-614; CHECKER_REWRITE.md
+    /// 10.28, decision 299): without that one leaves its scope, and a number can be
+    /// typed as a string.
     PackageType,
     ExtensionType,
     /// A path of a type goes through a module of a named module type or a
@@ -74,10 +80,6 @@ pub enum Declined {
     AbstractModule,
     /// A path of a type applies a functor. (R6d)
     FunctorApplication,
-    /// A type of this unit is named through an alias of a module of this
-    /// unit: its spelling needs the manifest of a declaration that is still a
-    /// graph here. (R6d, which builds the modules of a unit)
-    AliasedLocalType,
     /// `type c<'a> = 'a constraint 'a = [#b]` or `type tag<'a> = [#b]` in a module of
     /// this unit (`foreign::needs_a_name`): outside the module its variant is named
     /// `M.c`, inside it has no name. (R6d)
@@ -139,6 +141,7 @@ mod tests {
     }
 }
 
+mod aliased;
 pub mod graph;
 pub mod level;
 pub mod template;

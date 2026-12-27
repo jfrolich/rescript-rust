@@ -22,7 +22,7 @@ use super::decl_properties::{
 };
 use super::decl_runtime::{Represented, Stated, has_tag_name};
 use super::expand::{
-    self, ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF,
+    self, ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, Scope,
     TypeInfo,
 };
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
@@ -582,7 +582,7 @@ impl Decls {
             };
             c.types.rows.push(TypeInfo {
                 manifest,
-                scope: 0,
+                scope: Scope::NONE,
                 newtype: NONE,
                 arity: declared.variance.len() as u16,
                 flags: LOCAL
@@ -993,7 +993,7 @@ impl Decls {
             }
             annot.c.types.rows.push(TypeInfo {
                 manifest,
-                scope: 0,
+                scope: Scope::NONE,
                 newtype: NONE,
                 arity,
                 flags: LOCAL | if manifest != NONE { expands } else { 0 },
@@ -1067,7 +1067,7 @@ impl Decls {
                 let at = types.rows.len();
                 types.rows.push(TypeInfo {
                     manifest: NONE,
-                    scope: 0,
+                    scope: Scope::NONE,
                     newtype: NONE,
                     arity,
                     flags: LOCAL,
@@ -1962,7 +1962,7 @@ fn first_stated(group: &[TypeDeclaration]) -> Option<u32> {
 /// O(1), no allocation beyond the pool: a generic node of the tuple whose
 /// components are the list slots from `b` to the end of the pool: the root
 /// a manifest's template is captured from.
-fn tuple_from(g: &mut Graph, b: u32) -> Ty {
+pub(super) fn tuple_from(g: &mut Graph, b: u32) -> Ty {
     let arity = g.lists.len() as u32 - b;
     g.push(Node {
         head: TUPLE | arity << 8,

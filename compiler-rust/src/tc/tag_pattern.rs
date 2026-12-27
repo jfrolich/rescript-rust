@@ -1083,6 +1083,8 @@ impl<'a> Walker<'a> {
             false
         });
         self.w.pats.work = work;
+        // The names have no path, and what they are is asked of its modules.
+        self.annot.st.modules.clear();
         names.into_inner().into_iter().any(|name| {
             let name = self
                 .annot
