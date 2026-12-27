@@ -1226,14 +1226,15 @@ impl Decls {
             held |= node.tag() == VAR && param == NONE;
             // The byte of the constructor's first parameter. Every type has
             // its bytes: the predefined ones, those of other units and of
-            // earlier groups from before, those of this group from above. The
+            // earlier groups from before, those of this group from above; only a
+            // locally abstract type, which has no parameter, has none. The
             // `Not_found` of `Env.find_type` (1125), a type whose unit is not
             // there, declines (`Declined::MissingType`).
             let bytes = match node.tag() {
                 CONSTR => c.types.variances[node.a as usize],
                 _ => NONE,
             };
-            debug_assert!(node.tag() != CONSTR || bytes != NONE);
+            debug_assert!(node.tag() != CONSTR || bytes != NONE || node.arity() == 0);
             let extra = match node.head & EXTENDED {
                 0 => None,
                 _ => Some(c.extras.descriptors[node.a as usize]),

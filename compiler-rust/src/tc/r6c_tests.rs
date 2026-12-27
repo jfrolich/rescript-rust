@@ -620,6 +620,27 @@ fn newtypes_have_ocamls_verdict_and_todays_types() {
     as_ocaml_in(&promises, ASYNC_NEWTYPES);
 }
 
+/// A type of a module in the function names it: it has no parameter whose variance is read.
+#[test]
+fn a_type_of_a_local_module_names_a_newtype() {
+    let types = [
+        "type t = a",
+        "type t = array<a>",
+        "type t = T(a)",
+        "type t = {x: a}",
+        "@unboxed type t = T(a)",
+        "type t = a => int",
+        "type t<'b> = ('b, a)",
+        "type t = drop<a>",
+        "type t = [#A(a)]",
+        "exception E(a)",
+    ];
+    let programs = types.map(|item| {
+        format!("type drop<'a> = int\nlet f = (type a, x: a) => {{ module M = {{ {item} }}\n 1 }}")
+    });
+    as_ocaml(&programs.each_ref().map(|program| (program.as_str(), None)));
+}
+
 /// Warning 34 at the function or at the binding; one for a name given twice.
 #[test]
 fn an_unused_newtype_warns() {
