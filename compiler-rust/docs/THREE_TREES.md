@@ -9978,6 +9978,34 @@ but for the three cases at the end of 8
     With source maps on, the mappings of such copies differ too. That is another
     fault: it is there with and without reuse, and its cause is not known.
 
+24. *A record pattern that names no field.* `{_}` and `{...rest}` match every
+    value. OCaml keeps a row with one below another pattern out of the matrix of
+    the rows that are left (`matcher_record`, `matching.ml:1602-1610`), so its
+    case is skipped where an earlier case has read the record. Below, OCaml's
+    program gives 9 for `{b: true, e: {q: B, o: A}, k: A}`; here it is 1, as with
+    `e: _` (`tests/build_tests/match_field_less_record`).
+
+    ```rescript
+    switch x {
+    | {e: {q: A, o: A}, b: true, k: _} => 0
+    | {b: _, e: {_}, k: A} => 1
+    | _ => 9
+    }
+    ```
+
+    The text also differs in programs where OCaml's own answer is right: 67 of
+    the 18,000 generated ones.
+
+25. *An optional field written in two ways.* `a: A` and `a: ?Some(A)` match the
+    same value and are the same pattern once typed. OCaml still compares how they
+    were written when it intersects two rows (`record_lubs`, `parmatch.ml:1841`)
+    and takes them for disjoint. A field that a pattern leaves out counts as
+    written like the first one it names, so `{c: A}` beside `{a: ?Some(B)}` can do
+    it too. A handler that a false guard goes to is then left out, and the
+    compiler stops with `Not_found`. Here the match goes on with the next case
+    (`tests/build_tests/match_optional_field`). The text also differs in
+    programs where OCaml's own answer is right: 4 of the 18,000 generated ones.
+
 #### T6d: statements, functions, JSX and the program
 
 Status: built, and called by `emit/build.rs` (T6f):
