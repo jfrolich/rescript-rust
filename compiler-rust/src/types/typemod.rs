@@ -2939,36 +2939,48 @@ fn parser_variance_requirement(variance: ParserVariance) -> (bool, bool, bool) {
     (co, cn, inj)
 }
 
+/// `Typedecl.check_duplicates` (compiler/ml/typedecl.ml:1441-1477) of a group, whose
+/// spreads are expanded: a constructor a spread gives is met at its own declaration.
 fn check_type_declaration_duplicate_definitions(
     tctx: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
     decls: &[crate::parser::ast::TypeDeclaration],
+    spread_sources: &[Option<SpreadSources>],
 ) {
     let mut labels: HashMap<String, String> = HashMap::default();
     let mut constructors: HashMap<String, String> = HashMap::default();
+    let ctx = tctx.type_ctx;
 
-    for decl in decls {
+    for (decl, sources) in decls.iter().zip(spread_sources) {
         let type_name = arena.get_string(decl.ptype_name.txt).to_string();
         match &decl.ptype_kind {
             crate::parser::ast::TypeKind::Ptype_variant(constructors_in_decl) => {
-                for constructor in constructors_in_decl {
-                    let constructor_name =
-                        duplicate_definition_constructor_name_after_variant_spread(
-                            arena,
-                            constructor,
-                        );
-                    if let Some(previous_type_name) = constructors.get(&constructor_name) {
-                        tctx.report_warning(
-                            constructor.pcd_loc,
-                            Warning::DuplicateDefinitions {
-                                kind: "constructor".to_string(),
-                                name: constructor_name.clone(),
-                                type1: previous_type_name.clone(),
-                                type2: type_name.clone(),
-                            },
-                        );
+                let mut check = |name: String, loc: &mut dyn FnMut() -> LocIdx| {
+                    if let Some(previous_type_name) = constructors.get(&name) {
+                        let warning = Warning::DuplicateDefinitions {
+                            kind: "constructor".to_string(),
+                            type1: previous_type_name.clone(),
+                            type2: type_name.clone(),
+                            name,
+                        };
+                        tctx.report_warning(loc(), warning);
                     } else {
-                        constructors.insert(constructor_name, type_name.clone());
+                        constructors.insert(name, type_name.clone());
+                    }
+                };
+                for (at, constructor) in constructors_in_decl.iter().enumerate() {
+                    let name = duplicate_definition_constructor_name_after_variant_spread(
+                        arena,
+                        constructor,
+                    );
+                    check(name, &mut || constructor.pcd_loc);
+                    let source = sources.as_ref().and_then(|sources| sources[at].as_ref());
+                    for given in source.iter().flat_map(|(given, _)| given) {
+                        check(given.cd_id.name().to_string(), &mut || {
+                            arena.push_typecheck_location(&ctx.resolve_loc(given.cd_loc), &|idx| {
+                                ctx.resolve_cmi_longident_component(idx)
+                            })
+                        });
                     }
                 }
             }
@@ -3448,18 +3460,21 @@ fn unboxed_type_representation(
     }
 }
 
+/// For each constructor of a variant that is a spread the constructors of its source, and
+/// whether the path of that is qualified.
+type SpreadSources = Vec<Option<(Vec<crate::types::ConstructorDeclaration>, bool)>>;
+
 /// OCaml `Variant_type_spread.expand_variant_spreads`
 /// (variant_type_spread.ml:31-117): look up and validate each `...t` spread of
 /// a variant declaration. Returns, per constructor, the spread source's
 /// constructors (and whether the source path is qualified).
-#[allow(clippy::type_complexity)]
 fn resolve_variant_spread_sources(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
     arena: &ParseArena,
     decl: &crate::parser::ast::TypeDeclaration,
     cstrs: &[crate::parser::ast::ConstructorDeclaration],
-) -> TypeModResult<Vec<Option<(Vec<crate::types::ConstructorDeclaration>, bool)>>> {
+) -> TypeModResult<SpreadSources> {
     let mut sources = Vec::new();
     let target_type_attributes =
         parser_attrs_to_decl_attrs(arena, tctx.type_ctx, &decl.ptype_attributes);
@@ -14531,7 +14546,7 @@ fn type_structure_item<'a>(
                         // (constructors, is_pdot) - is_pdot=true means source is from a sub-module,
                         // where OCaml's Subst.type_declaration creates fresh type copies
                         let spread_sources = pre_spread_sources[decl_idx]
-                            .take()
+                            .as_ref()
                             .expect("variant spread sources resolved before the group");
                         // OCaml typedecl.ml:1456 expands (and validates) variant
                         // spreads before transl_declaration checks for duplicate
@@ -15471,7 +15486,7 @@ fn type_structure_item<'a>(
             tctx.type_ctx.usage().set_current_type_slot(None);
             // OCaml Typedecl.check_duplicates runs after translating the
             // declaration group and before final env construction/end_def.
-            check_type_declaration_duplicate_definitions(tctx, arena, decls);
+            check_type_declaration_duplicate_definitions(tctx, arena, decls, &pre_spread_sources);
             // typedecl.ml:1509-1526: every declaration of the group records
             // the group's inline record definitions for printing.
             let inline_types =
@@ -16964,7 +16979,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                     // signatures too, before transl_declaration checks for
                     // duplicate constructors (typedecl.ml:461-467).
                     let spread_sources = pre_spread_sources[decl_idx]
-                        .take()
+                        .as_ref()
                         .expect("variant spread sources resolved before the group");
                     check_duplicate_constructor_declarations(arena, decl.ptype_loc, cstrs)?;
                     check_unboxed_on_constructors(arena, cstrs)?;
@@ -17334,7 +17349,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
     if loop_result.is_ok() {
         // OCaml Typedecl.check_duplicates runs after translating the declaration
         // group and before final env construction/end_def.
-        check_type_declaration_duplicate_definitions(tctx, arena, decls);
+        check_type_declaration_duplicate_definitions(tctx, arena, decls, &pre_spread_sources);
         // typedecl.ml:1509-1526: every declaration of the group records
         // the group's inline record definitions for printing.
         let inline_types = group_inline_record_types(&typed_tree_decl_origins, &typed_tree_decls);

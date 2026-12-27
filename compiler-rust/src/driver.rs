@@ -251,6 +251,21 @@ fn is_unlocated_declaration(arena: &ParseArena, loc: LocIdx) -> bool {
     start.line == 0 && !matches!(arena.get_string(start.file_name), "" | "_none_")
 }
 
+/// Fails when one of `warnings`, of a located compile, is at a declaration of a unit the
+/// build checked without locations and can check again with them. Cost: O(warnings).
+fn require_warning_locations(
+    options: &CompilerOptions,
+    arena: &ParseArena,
+    warnings: &[TypeCoreWarning],
+) -> Result<()> {
+    if options.unlocated_interfaces
+        && warnings.iter().any(|warning| is_unlocated_declaration(arena, warning.loc))
+    {
+        return Err(LocationRetry::Diagnostic.into());
+    }
+    Ok(())
+}
+
 /// Place the warnings of a location-free compile in a located parse of the
 /// same source (`warning_locations` of the syntax that was checked),
 /// replacing each warning's location identity with the matching location
@@ -11304,6 +11319,8 @@ fn compile_until_js(
     if !place_location_free_warnings(arena, warning_locations, &mut located_warnings, &mut tctx.warnings) {
         return Err(LocationRetry::Warning.into());
     }
+    // Another unit's constructor that a variant spread gives, for warning 30.
+    require_warning_locations(options, arena, &tctx.warnings)?;
     let post_type_warning_start = tctx.warnings.len();
     // js_implementation.ml:148-156 prints `-dtyped-sexp` here, before the
     // signature is saved: `register_in_memory_signature` below finalizes the
@@ -11679,11 +11696,7 @@ fn compile_until_js(
         }
     }
     // The declaration of another unit's external, for warning 102.
-    if options.unlocated_interfaces
-        && raw_warnings.iter().any(|warning| is_unlocated_declaration(arena, warning.loc))
-    {
-        return Err(LocationRetry::Diagnostic.into());
-    }
+    require_warning_locations(options, arena, &raw_warnings)?;
     // Warnings of a location-free compile were placed in a located parse.
     let warning_arena = located_warnings.as_ref().unwrap_or(arena);
 
@@ -12308,6 +12321,7 @@ pub fn typecheck_preprocessed_signature_in_process(
     if !place_location_free_warnings(arena, warning_locations, &mut located_warnings, &mut tctx.warnings) {
         return Err(LocationRetry::Warning.into());
     }
+    require_warning_locations(options, arena, &tctx.warnings)?;
     let warnings = format_type_warnings_lazy(
         located_warnings.as_ref().unwrap_or(arena),
         &source,
