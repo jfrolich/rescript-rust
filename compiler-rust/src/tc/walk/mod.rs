@@ -50,7 +50,7 @@ mod expr;
 mod loops;
 mod object;
 mod operators;
-mod raw;
+pub(in crate::tc) mod raw;
 mod record;
 pub mod recursive;
 pub mod rows;
@@ -1164,7 +1164,7 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
             ExpressionDesc::Pexp_letmodule(parts) => {
-                if self.is_raw(&parts.0, parts.1, parts.2) {
+                if raw::raw_code(self.annot.arena, parts).is_some() {
                     return Ok(self.raw(node, marked, walk));
                 }
                 return self.enter_let_module(node, parts, walk);

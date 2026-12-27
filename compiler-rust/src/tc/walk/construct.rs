@@ -129,7 +129,6 @@ impl<'a> Walker<'a> {
         elements: &'a [SpreadElement],
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        self.w.rows.unbridged = true;
         let container = match kind {
             SpreadKind::Spread_array => ARRAY,
             SpreadKind::Spread_list => LIST,

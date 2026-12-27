@@ -10,6 +10,9 @@ mod exceptions;
 mod expressions;
 mod loops;
 mod patterns;
+mod raw;
+mod spreads;
+mod templates;
 mod written;
 
 use self::builder::Builder;
