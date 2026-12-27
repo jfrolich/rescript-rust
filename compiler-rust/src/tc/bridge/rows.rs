@@ -335,12 +335,17 @@ pub(crate) fn tree<T: Tree>(
                     // Decision 169.
                     None => {
                         let ty = held.w.schemes[binders.payload[at] as usize].ty;
+                        let loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
                         let value = match arity {
                             Some(arity) => {
-                                let loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
                                 external(&mut builder.types, unit.arena, tree, ty, arity, loc)
                             }
-                            None => regular(builder.types.convert(ty)),
+                            // An external of a relative path: the lowering of the item
+                            // puts what it makes at it in the source map.
+                            None => ValueDescription {
+                                val_loc: loc,
+                                ..regular(builder.types.convert(ty))
+                            },
                         };
                         SignatureItem::SigValue(builder.types.ident(binder), value)
                     }
