@@ -1028,14 +1028,18 @@ impl Annot<'_> {
     /// type is the `option` in scope, which the program may have declared
     /// itself: `type option<'a> = Mine('a)` makes the field a `Mine`, and
     /// `type option = int` makes `x?: int` an error. No node of the tree is
-    /// made. `loc` is that of `styp` (`typ.ptyp_loc`).
+    /// made. `loc` is that of `styp` (`typ.ptyp_loc`). `{typ with ptyp_desc}` has the
+    /// attributes of `styp` too (656), so their scope is opened twice, and `option` is
+    /// looked up in it.
     ///
-    /// Cost: that of the annotation, the 3 steps of [`Annot::find_type`] and
-    /// one node.
+    /// Cost: that of the annotation, the 3 steps of [`Annot::find_type`],
+    /// [`Annot::open_warnings`] and one node.
     pub fn transl_optional(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
-        let loc = self.arena.get_core_type(root).ptyp_loc.0;
+        let written = self.arena.get_core_type(root);
+        self.open_warnings(&written.ptyp_attributes, Messages::Say)?;
+        let loc = written.ptyp_loc.0;
         let last = Key::new(Name(self.st.option_name), Namespace::Type);
         self.st.modules.clear();
         let found = self.find_in_scope(last, loc)?;
@@ -1050,6 +1054,7 @@ impl Annot<'_> {
         let base = self.st.values.len();
         self.st.values.push(ty);
         let result = self.constructor(type_index, base);
+        self.close_warnings(&written.ptyp_attributes);
         self.st.values.truncate(base);
         self.globalize(true)?;
         if self.may_fix(before) {
