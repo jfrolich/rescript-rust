@@ -731,7 +731,8 @@ impl<'a> Walker<'a> {
                 scopes.binders.kind[binder.0 as usize] == BinderKind::External
                     && self.w.rules.get(scheme as usize) == Some(&rules::MAKE_REF)
             }
-            ResolvedKind::Import(member) => {
+            ResolvedKind::Import(row) => {
+                let member = self.annot.st.foreign.values[row as usize].member;
                 let (unit, value) = scopes.imported_value(member);
                 rules::makes_ref(&scopes.units[unit as usize].segment, value)
             }
