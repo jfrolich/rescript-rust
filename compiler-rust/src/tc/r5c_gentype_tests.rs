@@ -295,8 +295,8 @@ fn generated_forms_that_meet_compile_as_todays() {
         "\"a\": { open",
         "\"a\": { show(0); ",
         // And the reverse.
-        "\n((try ",
-        "\n((switch dict{",
+        "\n({(try ",
+        "\n({(switch dict{",
         "show(0); for ",
         "show(0); while ",
         "show(0); try ",

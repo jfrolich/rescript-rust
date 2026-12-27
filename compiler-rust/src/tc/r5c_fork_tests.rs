@@ -678,7 +678,7 @@ const EQUAL_NAMES: &[&str] = &[
     // What is around the body has the type, not what is in it.
     "let f = (g, p): Op.num => { g()\n(p: Op.In.num) }",
     "let f: int => Op.num = p => { open Op.In\n(p: num) }",
-    "let f: int => Op.num = p => { exception E\n(p: Op.In.num) }",
+    "let f: int => Op.num = p => { exception E\nlet q: Op.In.num = p\nq }",
     "let f: int => Op.num = p => {{(p: Op.In.num)}}",
     // Defaults.
     "let f = (~a: Op.num={(1: Op.In.num)}, ()) => a",
@@ -744,7 +744,7 @@ const NAMED: &[(&str, Road)] = &[
     ("let f = (~a: Op.In.num=({(1: Op.num)})) => a", Road::New),
     ("let f = (p: Op.num): Op.In.num => p", Road::New),
     (
-        "let g = ((x: Op.In.num, y): (Op.num, int)) => x + y",
+        "let g = ((x: Op.In.num, y): (Op.num, int)) => (x, y)",
         Road::New,
     ),
     (
@@ -1410,9 +1410,10 @@ impl Control {
             12 | 13 => format!("{{ show(0); {}; {} }}", self.unit(below), self.int(below)),
             14 | 15 => {
                 let (open, body) = (self.open(), self.under("op", |of| of.int(below)));
-                format!("{{ {open}\n({body}: num) }}")
+                // `((` starts the parameters of a function.
+                format!("{{ {open}\n({{{body}}}: num) }}")
             }
-            16 => format!("({}: Op.num)", self.int(below)),
+            16 => format!("({{{}}}: Op.num)", self.int(below)),
             18 | 19 => {
                 let (value, name) = (self.int(below), self.name());
                 let (given, result) = (

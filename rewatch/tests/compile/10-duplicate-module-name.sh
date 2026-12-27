@@ -199,6 +199,16 @@ file "$pb/lib2/Foo.res" 'let who = "pb"'
 rm "$pb/src/Foo.res"
 refused Foo node_modules/pa/src/Foo.res node_modules/pb/lib2/Foo.res
 
+# The first of them does not have the file: the message names the one that has.
+project one-name-first-without
+printf '{"name":"pc"}\n' > "$pa/package.json"
+printf '{"name":"pc"}\n' > "$pb/package.json"
+package "$root" root '"sources":"src","dependencies":["pa","pb","pz"]'
+package "$root/node_modules/pz" pz '"sources":"src"'
+file "$pb/src/Foo.res" 'let who = "pb"'
+file "$root/node_modules/pz/src/Foo.res" 'let who = "pz"'
+refused Foo node_modules/pb/src/Foo.res node_modules/pz/src/Foo.res
+
 if ! is_windows; then
   project one-folder
   file "$pa/src/Foo.res" 'let who = "pa"'
