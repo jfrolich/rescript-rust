@@ -8,7 +8,7 @@ use super::decl_oracle::{
 };
 use super::derived_road_tests::UNITS;
 use super::derived_tests::{OWNER, tagged_library};
-use super::r5c_fork_tests::{Road, Same, both, none_differs, options};
+use super::r5c_fork_tests::{Control, Road, Same, both, control_library, none_differs, options};
 use super::steps;
 use super::walk_oracle::{self, Around};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
@@ -249,6 +249,61 @@ fn an_annotated_derived_item_compiles_as_todays() {
             }
         }
         none_differs(&wrong);
+    }
+}
+
+/// The forms of control with sequences, opens, written types and annotations among them:
+/// the JavaScript with its map, the generated file, the publication and the reads.
+#[test]
+fn generated_forms_that_meet_compile_as_todays() {
+    let _alone = alone();
+    let mut library = control_library();
+    let op = "@genType type num = int\n\
+              let op = 5\n\
+              let x1 = 7\n\
+              exception F(int)\n\
+              module In = {\n  @genType type num = int\n  let op = 6\n  let x2 = 8\n  exception E(int)\n}";
+    let options = gentyped(&["Pervasives"]);
+    for (name, text) in [("Op", op), ("Same", "include Op")] {
+        library.add(name, text, &options).expect(name);
+    }
+    let (mut taken, mut wrong) = (Vec::new(), Vec::new());
+    let mut refused = 0;
+    for seed in 0..3_000 {
+        let text = Control::program(seed, true);
+        match both(&library.registry, options.clone(), false, &text) {
+            Ok(Same { error: Some(_), .. }) => refused += 1,
+            Ok(same) if same.road == Road::New => taken.push(text),
+            Ok(same) => wrong.push(format!("{text}\n--- old road: {:?}", same.answer)),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    println!("{} of 3000 by the new road, {refused} refused", taken.len());
+    none_differs(&wrong);
+    assert!(taken.len() >= 1_500, "{}", taken.len());
+    for form in [
+        "@genType let",
+        "\nopen Same\n",
+        // What a loop, a `try`, its `finally`, a handler and an entry have as their body.
+        " to 3 { { open",
+        " to 3 { { show(0); ",
+        "(try { open",
+        "(try { show(0); ",
+        "finally { { ",
+        "=> { open",
+        "=> { show(0); ",
+        "\"a\": { open",
+        "\"a\": { show(0); ",
+        // And the reverse.
+        "\n((try ",
+        "\n((switch dict{",
+        "show(0); for ",
+        "show(0); while ",
+        "show(0); try ",
+    ] {
+        let with = taken.iter().filter(|text| text.contains(form)).count();
+        println!("{form:?}: {with}");
+        assert!(with >= 30, "{form:?}: {with}");
     }
 }
 

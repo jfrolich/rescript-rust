@@ -192,6 +192,8 @@ pub(super) fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) ->
         // Without it an import has no path, and the printer leaves it out.
         source_filename: Some("Case.res".into()),
         output_module_format: Some(ModuleFormat::EsModule),
+        // In the JavaScript, so that every comparison is one of the places too.
+        source_map: SourceMapMode::Inline,
         ..Default::default()
     }
 }
@@ -276,6 +278,19 @@ pub(super) fn both(
         answer: last(),
         error: new.err(),
     })
+}
+
+/// The places are part of what [`both`] compares.
+#[test]
+fn the_javascript_has_its_map() {
+    let library = Library::new(&[]);
+    let options = options(CheckerChoice::New, &[], "-a");
+    let [one, other] = ["let f = x => x", "let f =  x => x"].map(|text| {
+        let (outcome, _) = outcome(&library.registry, &options, false, text).expect(text);
+        outcome.javascript
+    });
+    assert!(one.contains("sourceMappingURL=data:"), "{one}");
+    assert_ne!(one, other);
 }
 
 /// All that differ are told at once.
@@ -1127,7 +1142,9 @@ fn an_exception_of_an_interface_compiles_as_todays() {
 
 /// Programs of the forms of control below each other, all well typed: an `int` or a `unit`
 /// at every place.
-struct Control {
+pub(super) struct Control {
+    /// With sequences, opens of `Op`, written types and annotations of GenType among them.
+    meeting: bool,
     rng: decl_oracle::Rng,
     /// The names in scope of type `int`, and how many were made.
     ints: Vec<String>,
@@ -1204,9 +1221,24 @@ impl Control {
     }
 
     fn int(&mut self, depth: u32) -> String {
-        let choice = self.rng.below(if depth == 0 { 3 } else { 12 });
+        let choice = self.rng.below(match (depth, self.meeting) {
+            (0, _) => 3,
+            (_, false) => 12,
+            (_, true) => 18,
+        });
         let below = depth.saturating_sub(1);
         match choice {
+            12 | 13 => format!("{{ show(0); {}; {} }}", self.unit(below), self.int(below)),
+            14 | 15 => {
+                let (open, body) = (self.open(), self.under("op", |of| of.int(below)));
+                format!("{{ {open}\n({body}: num) }}")
+            }
+            16 => format!("({}: Op.num)", self.int(below)),
+            17 => {
+                let (value, name) = (self.int(below), self.name());
+                let body = self.under(&name, |of| of.int(below));
+                format!("{{ let {name}: Op.num = {value}; {body} }}")
+            }
             0 => format!("{}", self.rng.below(9)),
             1 | 2 if !self.ints.is_empty() => self.used(),
             1 | 2 => "1".to_string(),
@@ -1258,10 +1290,24 @@ impl Control {
         }
     }
 
+    /// Every module opened has `num`, `op`, and an exception that hides one of the unit.
+    fn open(&mut self) -> &'static str {
+        self.pick(&["open Op", "open! Op.In", "open Op\nopen In", "open Same"])
+    }
+
     fn unit(&mut self, depth: u32) -> String {
-        let choice = self.rng.below(if depth == 0 { 2 } else { 8 });
+        let choice = self.rng.below(match (depth, self.meeting) {
+            (0, _) => 2,
+            (_, false) => 8,
+            (_, true) => 12,
+        });
         let below = depth.saturating_sub(1);
         match choice {
+            8 | 9 => format!("{{ show(0); {}; {} }}", self.unit(below), self.unit(below)),
+            10 | 11 => {
+                let (open, body) = (self.open(), self.under("op", |of| of.unit(below)));
+                format!("{{ {open}\n{body} }}")
+            }
             0 if self.looping => self.pick(&["break", "continue"]).to_string(),
             0 | 1 => format!("show({})", self.int(below)),
             2 => format!("if {} > 1 {{ {} }}", self.int(below), self.unit(below)),
@@ -1290,8 +1336,9 @@ impl Control {
         }
     }
 
-    fn program(seed: u64) -> String {
+    pub(super) fn program(seed: u64, meeting: bool) -> String {
         let mut of = Control {
+            meeting,
             rng: decl_oracle::Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
             ints: Vec::new(),
             made: 0,
@@ -1301,6 +1348,13 @@ impl Control {
         for at in 0..1 + of.rng.below(3) {
             let depth = 2 + of.rng.below(3) as u32;
             let name = format!("p{at}");
+            if meeting {
+                if of.rng.below(3) == 0 {
+                    out.push_str(&format!("{}\n", of.open()));
+                    of.ints.push("op".to_string());
+                }
+                out.push_str(of.pick(&["", "@genType "]));
+            }
             let body = match of.rng.below(2) {
                 0 => of.under(&name, |of| of.int(depth)),
                 _ => of.under(&name, |of| of.unit(depth)),
@@ -1311,13 +1365,12 @@ impl Control {
     }
 }
 
-/// Every form is met by the new road with every other below it.
-#[test]
-fn generated_forms_of_control_compile_as_todays() {
+/// What the programs of [`Control`] use.
+pub(super) fn control_library() -> Library {
     let runtime = format!(
         "{OPERATORS}\nexternal raise: exn => 'a = \"%raise\"\n@val external show: int => unit = \"show\""
     );
-    let library = Library::new(&[
+    Library::new(&[
         ("Pervasives", &runtime),
         (
             "Far",
@@ -1328,10 +1381,16 @@ fn generated_forms_of_control_compile_as_todays() {
             "Primitive_exceptions",
             "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
         ),
-    ]);
+    ])
+}
+
+/// Every form is met by the new road with every other below it.
+#[test]
+fn generated_forms_of_control_compile_as_todays() {
+    let library = control_library();
     let (mut taken, mut wrong) = (Vec::new(), Vec::new());
     for seed in 0..3_000 {
-        let text = Control::program(seed);
+        let text = Control::program(seed, false);
         let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
         match both(&library.registry, options, false, &text) {
             Ok(Same {
@@ -1647,8 +1706,7 @@ pub(super) fn interfaced_with(
 ) -> (Result<Pair, String>, bool) {
     let options = |checker| CompilerOptions {
         output_module_format: Some(format),
-        // The JavaScript has its map in it, and no location comes from a publication.
-        source_map: SourceMapMode::Inline,
+        // No location comes from a publication.
         keep_locs: false,
         ..base(checker)
     };
