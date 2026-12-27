@@ -16920,9 +16920,10 @@ offer_unit_to_checker
     The compiler does not see a new meaning of a node that has a tree already. Four of those
     are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a `let`
     that has one, a mark of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not,
-    has no tree), and a new field of `PexpFun`. Two the walk tells `rows::missing`
-    (`Rows::unbridged`): a `switch` with a case `exception _` or `exception e`, whose pattern has no
-    mark, and an exception that is built, `Not_found`, a constructor by its syntax.
+    has no tree), and a new field of `PexpFun`. What only the walk knows it tells `rows::missing`
+    (`Rows::unbridged`). An exception is one of those meanings, and has a tree: `Not_found` is a constructor by
+    its syntax, and a case `exception _` has a pattern without a mark, so the builders ask the member and the
+    list of the cases.
     `Primitive_promise.unsafe_async(e)` written by hand is a call as any other and has a tree.
     Whoever teaches the checker a GADT constructor or an inline record asks for it there. A member
     or a declaration with a new representation is not seen either: for that the JavaScript is
@@ -17021,7 +17022,10 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     `open` (`Form::Open`, `ItemForm::Open`): nothing looks a name up in the tree, so an open is there only for the
     item reads and for editor tools. A local one is the body with `Texp_open` in `exp_extra`; its path is in
     `ExprRow::resolved`. That of an item is found by its place in `Scopes::opens`, whose rows are in the order of the
-    walk.
+    walk. `dict{..}` (`Form::Dict`), loops with `break` and `continue` (`Form::Loop`), `try` (`Form::Try`) and
+    exceptions (`Form::LetException`, `ItemForm::Exception`, the constructor and the cases of one). An exception of
+    the unit has the path of its binder, one of another unit that of its declaration. `exception F = E` has types of
+    its own (compiler/ml/typedecl.ml:1704); which `E` it is `Rows::rebinds` says.
 
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
