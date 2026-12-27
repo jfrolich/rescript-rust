@@ -140,8 +140,10 @@ fn have_a_path() {
             let (rows, [first, again]) = asked.expect("checked");
             println!("alias {alias}, {n}, {rows} rows: {first} {again}");
             let depth = DEPTH as u64;
+            // `Places::new`, once a worker and unit: the types, the modules and the alias.
+            let items = n + depth + 1;
             assert!(
-                first <= rows + 4 * depth && again <= rows + 2 * depth,
+                first <= items + rows + 4 * depth && again <= rows + 2 * depth,
                 "{first} {again}"
             );
         }
