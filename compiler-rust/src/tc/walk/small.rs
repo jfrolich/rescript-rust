@@ -150,7 +150,6 @@ impl<'a> Walker<'a> {
         template: &'a PexpTemplate,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        self.w.rows.unbridged = true;
         for segment in &template.source_segments {
             if !has_meaning(self.annot.arena.get_string(segment.txt)) {
                 let kind = ErrorKind::InvalidStringEscape;
@@ -193,7 +192,6 @@ impl<'a> Walker<'a> {
         template: &'a PexpTaggedTemplate,
         walk: Walk,
     ) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Tagged, walk);
         self.annot.c.g.begin_def();
         self.child(template.tag, walk.infer().with(CALLEE))
@@ -239,7 +237,6 @@ impl<'a> Walker<'a> {
 
     /// `Pexp_assert` (3774-3792). One node.
     pub(super) fn enter_assert(&mut self, node: ExprIdx, condition: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Assert, walk);
         let bool = self.nullary(BOOL);
         self.child(condition, walk.expect(bool))

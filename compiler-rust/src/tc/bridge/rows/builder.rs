@@ -42,7 +42,7 @@ pub(super) struct Builder<'b, 'a> {
     regular: Arc<ValueDescription>,
     /// `Rows::calls` by node; of a node typed twice the last row is last.
     calls: Vec<CallRow>,
-    /// `Rows::promises`, in the same order.
+    /// `Rows::promises` by node; of a node typed twice the last row is last.
     pub(super) promise_rows: Vec<PromiseRow>,
     /// Scratch of the two loops, empty between uses.
     pub(super) expr_tasks: Vec<Task>,

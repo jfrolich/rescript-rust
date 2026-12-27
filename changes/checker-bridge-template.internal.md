@@ -1,0 +1,1 @@
+- Rust compiler: the new checker's typed tree has templates and tagged templates, so a unit with one is compiled from it.
