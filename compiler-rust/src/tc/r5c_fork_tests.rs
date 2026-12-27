@@ -296,7 +296,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Async, LiteralSpread, LocalException, Loop};
+    use Missing::{Assert, Async, LiteralSpread, LocalException};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
     use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
@@ -373,7 +373,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("exception F = Not_found", Exception),
         ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
         ("let f = g => try g() catch { | _ => 1 }", Try),
-        ("let f = c => while c() { () }", Loop),
         ("let f = g => { g(); 1 }", Sequence),
         ("let f = x => `a${x}`", Template),
         ("let f = x => [1, ...x]", LiteralSpread),
@@ -793,6 +792,32 @@ const DICTS: &[&str] = &[
 fn a_dict_compiles_as_todays() {
     let library = Library::new(&[("Pervasives", OPERATORS)]);
     compile_as_todays(&library, &[&["Pervasives"]], DICTS);
+}
+
+const LOOPS: &[&str] = &[
+    "let f = (c, g) => while c() { g() }",
+    "let f = (c, g) => while true { if c() { break } else if g() { continue } else { g()->ignore } }",
+    "let f = g => for i in 0 to 3 { g(i) }\nlet h = g => for i in 3 downto 0 { g(i) }",
+    "let f = (g, a, b) => for _ in a(1) downto b(2) { for _ in 0 to 1 { for _ in 1 to 2 { g() } } }",
+    // The variable is taken by a closure, hidden in the body, and used after.
+    "let f = (g, n) => for i in 0 to n { g(() => i) }",
+    "let f = (g, n) => for i in 0 to n { let i = (i, n); for j in 0 to 1 { g((i, j)) } }",
+    "let f = (g, i) => for i in i to i + 1 { g(i) }",
+    "let f = (g, xs: array<int>) => for x of xs { if x > 1 { continue } else { g(x) } }",
+    "let f = (g, xs: iterable<string>) => for _ of xs { for x of xs { if g(x) { break } } }",
+    "let f = (g, xs) => for x of g(xs) { for y of x { while y { break } } }",
+    "let _for = 1\nlet f = g => for _ in 0 to _for { g(_for) }",
+    "let _for_of = [1]\nlet f = g => for _ of _for_of { g(_for_of) }",
+    "let f = (c, g) => c ? @a while c { g(1) } : for i in 0 to 1 { switch i { | 0 => break | _ => g(i) } }",
+];
+
+/// Every loop, with a name and without one, and the jumps, below each other. Those of
+/// `for await` are in an `async` function, which has no form yet.
+#[test]
+fn a_loop_compiles_as_todays() {
+    let runtime = format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\"");
+    let library = Library::new(&[("Pervasives", &runtime)]);
+    compile_as_todays(&library, &[&["Pervasives"]], LOOPS);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for

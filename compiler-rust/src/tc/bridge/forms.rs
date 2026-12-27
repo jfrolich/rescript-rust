@@ -10,11 +10,11 @@ use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
 use crate::parse_arena::{
     CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
-    StrIdx, TypeList, VbList,
+    PatIdx, StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, CoreTypeDesc, DictEntry, ExpressionDesc as Parsed, PexpApply, PexpBraces,
-    PexpFun, RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
+    Attributes, Constant, CoreTypeDesc, DictEntry, DirectionFlag, ExpressionDesc as Parsed,
+    PexpApply, PexpBraces, PexpFun, RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -50,7 +50,6 @@ pub(crate) enum Missing {
     Jsx,
     Template,
     LiteralSpread,
-    Loop,
     Raw,
     Regexp,
     Todo,
@@ -91,6 +90,20 @@ pub(in crate::tc) enum Form<'a> {
     Tuple(ExprList),
     Array(ExprList),
     Dict(&'a [DictEntry]),
+    Loop(Loop),
+}
+
+/// A loop, or a jump in one.
+#[derive(Clone, Copy)]
+pub(in crate::tc) enum Loop {
+    Break,
+    Continue,
+    /// The condition and the body.
+    While(ExprIdx, ExprIdx),
+    /// The index, the bounds and the body.
+    For(PatIdx, [ExprIdx; 2], DirectionFlag, ExprIdx),
+    /// The variable, the collection, the body, and whether it is `for await`.
+    Of(PatIdx, ExprIdx, ExprIdx, bool),
 }
 
 /// Whether each `let` has its type beside the pattern, if any, and none of its own
@@ -149,6 +162,21 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_tuple(parts) => return Ok(Form::Tuple(*parts)),
         Parsed::Pexp_array(parts) => return Ok(Form::Array(*parts)),
         Parsed::Pexp_dict(entries) => return Ok(Form::Dict(entries)),
+        Parsed::Pexp_break => return Ok(Form::Loop(Loop::Break)),
+        Parsed::Pexp_continue => return Ok(Form::Loop(Loop::Continue)),
+        Parsed::Pexp_while(condition, body) => {
+            return Ok(Form::Loop(Loop::While(*condition, *body)));
+        }
+        Parsed::Pexp_for(parts) => {
+            let (index, low, high, direction, body) = **parts;
+            return Ok(Form::Loop(Loop::For(index, [low, high], direction, body)));
+        }
+        Parsed::Pexp_for_of(parts) => {
+            return Ok(Form::Loop(Loop::Of(parts.0, parts.1, parts.2, false)));
+        }
+        Parsed::Pexp_for_await_of(parts) => {
+            return Ok(Form::Loop(Loop::Of(parts.0, parts.1, parts.2, true)));
+        }
         Parsed::Pexp_variant(_) => Missing::PolyVariant,
         Parsed::Pexp_object_get(_)
         | Parsed::Pexp_object_set(_)
@@ -159,12 +187,6 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_template(_) | Parsed::Pexp_tagged_template(_) => Missing::Template,
         Parsed::Pexp_spread(..) => Missing::LiteralSpread,
         Parsed::Pexp_await(_) => Missing::Async,
-        Parsed::Pexp_break
-        | Parsed::Pexp_continue
-        | Parsed::Pexp_while(..)
-        | Parsed::Pexp_for(_)
-        | Parsed::Pexp_for_of(_)
-        | Parsed::Pexp_for_await_of(_) => Missing::Loop,
         Parsed::Pexp_raw(_) => Missing::Raw,
         Parsed::Pexp_regexp(_) => Missing::Regexp,
         Parsed::Pexp_todo(_) => Missing::Todo,
