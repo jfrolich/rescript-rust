@@ -150,6 +150,8 @@ struct Group {
     current: u32,
     /// A body used a name of the group (`rec_needed`).
     needed: bool,
+    /// The uses are followed: a name that is not used would warn.
+    followed: bool,
 }
 
 impl Recursion {
@@ -475,12 +477,14 @@ impl<'a> Walker<'a> {
 
     /// The variables from `mark` on are the names of a recursive group: they are in
     /// scope in the bodies, where a use of one waits ([`Walker::recursive_use`]).
+    /// `followed`: the answer of `Walker::ask_warnings`.
     /// 2 steps a variable.
-    pub(super) fn begin_group(&mut self, mark: u32) {
+    pub(super) fn begin_group(&mut self, mark: u32, followed: bool) {
         let group = self.w.recursion.groups.len() as u32;
         self.w.recursion.groups.push(Group {
             current: NONE,
             needed: false,
+            followed,
         });
         let binders = &mut self.annot.scopes.binders;
         let group_of = &mut self.w.recursion.group_of;
@@ -566,8 +570,9 @@ impl<'a> Walker<'a> {
                 scheme.template = COPIED;
             }
         }
-        // Asked outside of the binding, then in it (5105-5116).
-        if !group.needed && self.annot.scopes.warning_sets.on(39) {
+        // Asked outside of the binding, then in it (5105-5116). Uses that are not
+        // followed (5021) need nothing.
+        if !(group.needed && group.followed) && self.annot.scopes.warning_sets.on(39) {
             let loc = self.annot.arena.get_pat(first.pvb_pat).ppat_loc.0;
             self.annot
                 .open_warnings(&first.pvb_attributes, Messages::Skip)?;

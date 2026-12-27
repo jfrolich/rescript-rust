@@ -45,10 +45,10 @@ impl<'a> Walker<'a> {
     ) -> Result<Flow, Stop> {
         self.push_frame(node, FrameKind::Let, walk);
         let base = self.w.values.len();
-        self.open_bindings(recursive, bindings, Owner::Expression)?;
+        let followed = self.open_bindings(recursive, bindings, Owner::Expression)?;
         if recursive == RecFlag::Recursive {
             self.annot.scopes.enter();
-            self.begin_group(self.w.values[base]);
+            self.begin_group(self.w.values[base], followed);
             self.begin_body(self.w.values[base + 2]);
         }
         let ty = self.open_body(base, 0, &bindings[0])?;
@@ -126,9 +126,9 @@ impl<'a> Walker<'a> {
             true => Owner::Unit(self.w.exports.len() as u32),
             false => Owner::Module,
         };
-        self.open_bindings(recursive, bindings, owner)?;
+        let followed = self.open_bindings(recursive, bindings, owner)?;
         if recursive == RecFlag::Recursive {
-            self.begin_group(self.w.values[base]);
+            self.begin_group(self.w.values[base], followed);
             self.begin_body(self.w.values[base + 2]);
         }
         let ty = self.open_body(base, 0, &bindings[0])?;
@@ -216,6 +216,8 @@ impl<'a> Walker<'a> {
     /// publication; of one of a module the text is, for the uses through the module
     /// (compiler/ml/typemod.ml:1441-1456).
     ///
+    /// The answer is that of [`Walker::ask_warnings`].
+    ///
     /// Cost: 1 step a binding, one comparison an attribute, and
     /// [`Walker::pattern`]; when recursive [`Walker::approximate_bodies`].
     fn open_bindings(
@@ -223,7 +225,7 @@ impl<'a> Walker<'a> {
         recursive: RecFlag,
         bindings: &[ValueBinding],
         owner: Owner,
-    ) -> Result<(), Stop> {
+    ) -> Result<bool, Stop> {
         // 4963.
         self.annot.c.g.begin_def();
         self.begin_patterns();
@@ -296,33 +298,35 @@ impl<'a> Walker<'a> {
         let forced = self.annot.force();
         self.annotated(forced)?;
         if bindings.iter().any(|binding| !binding.pvb_attributes.is_empty()) {
-            self.ask_warnings(recursive, bindings, owner)?;
+            return self.ask_warnings(recursive, bindings, owner);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The scopes that OCaml opens to ask whether a variable that nobody uses would
     /// warn, up to the first binding for which it would, and to arm the variables of
     /// each (5002-5051), here armed with their pattern: what an attribute without a list
-    /// says in them. The cost of the scopes.
+    /// says in them. The answer is whether one would (`warn_about_unused_bindings`).
+    /// The cost of the scopes.
     #[cold]
     fn ask_warnings(
         &mut self,
         recursive: RecFlag,
         bindings: &[ValueBinding],
         owner: Owner,
-    ) -> Result<(), Stop> {
+    ) -> Result<bool, Stop> {
         let unused: &[u8] = match (owner, recursive) {
             (Owner::Expression, RecFlag::Recursive) => &[26, 27, 39],
             (Owner::Expression, RecFlag::Nonrecursive) => &[26, 27],
             (_, RecFlag::Recursive) => &[32, 39],
             (_, RecFlag::Nonrecursive) => &[32],
         };
+        let mut warns = false;
         for binding in bindings {
             self.annot
                 .open_warnings(&binding.pvb_attributes, Messages::Skip)?;
             let sets = &self.annot.scopes.warning_sets;
-            let warns = unused.iter().any(|&number| sets.on(number));
+            warns = unused.iter().any(|&number| sets.on(number));
             self.annot.close_warnings(&binding.pvb_attributes);
             if warns {
                 break;
@@ -333,7 +337,7 @@ impl<'a> Walker<'a> {
                 .open_warnings(&binding.pvb_attributes, Messages::Skip)?;
             self.annot.close_warnings(&binding.pvb_attributes);
         }
-        Ok(())
+        Ok(warns)
     }
 
     /// The body of binding `at` of the bindings whose slots start at `base` is
