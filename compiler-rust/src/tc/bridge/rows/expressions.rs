@@ -140,6 +140,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             }
             Form::Dict(entries) => self.open_dict(entries),
             Form::Loop(form) => self.open_loop(form),
+            Form::LetException(_, below) => self.child(below),
             Form::Try(body, cases, finally) => {
                 self.child(body);
                 self.open_cases(cases);
@@ -223,9 +224,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 ExpressionDesc::Texp_ifthenelse(made[0], made[1], Some(made[2]))
             }
             Form::Match(_, cases) => {
-                let cases = self.cases(cases, &made[1..]);
+                let [values, exceptions] = self.cases(cases, &made[1..]);
                 let partial = partial(row.resolved & PARTIAL != 0);
-                ExpressionDesc::Texp_match(made[0], cases, TCaseList::EMPTY, partial)
+                ExpressionDesc::Texp_match(made[0], values, exceptions, partial)
             }
             Form::Construct(lid, parts) => {
                 let (_, tuple) = self.arguments(node, parsed.expr_list(parts.txt));
@@ -261,10 +262,14 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
             Form::Dict(entries) => self.dict(entries, made),
             Form::Loop(form) => self.a_loop(form, made),
+            Form::LetException(tree, _) => {
+                let declared = self.local_exception(tree, row.resolved);
+                ExpressionDesc::Texp_letexception(declared, made[0])
+            }
             // Whether the handlers are all of them does not matter: what none takes is
             // raised again.
             Form::Try(_, cases, finally) => {
-                let handlers = self.cases(cases, &made[1..]);
+                let [handlers, _] = self.cases(cases, &made[1..]);
                 let finally = finally.map(|_| *made.last().expect("a finally"));
                 ExpressionDesc::Texp_try(made[0], handlers, finally)
             }

@@ -33,6 +33,9 @@ pub(super) struct Builder<'b, 'a> {
     externals: Vec<(Binder, Arc<ValueDescription>)>,
     /// By row of `ForeignTypes::values`: what [`Builder::value`] gave for it.
     imports: Vec<Option<(Path, Arc<ValueDescription>)>>,
+    /// By member, once an exception is asked for: the binder of one of the unit or a
+    /// predefined one, else [`NONE`], and the description once it is made.
+    pub(super) exceptions: Vec<(u32, Option<Arc<ConstructorDescription>>)>,
     /// Of every identifier that is no external: nobody reads more of it.
     regular: Arc<ValueDescription>,
     /// `Rows::calls` by node; of a node typed twice the last row is last.
@@ -76,6 +79,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             env: ctx.store_typed_env(initial),
             initial,
             externals: Vec::new(),
+            exceptions: Vec::new(),
             imports: vec![None; held.values.len()],
             regular: Arc::new(super::regular(ctx.predef_unit())),
             calls,
@@ -96,8 +100,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.types.place_of(self.held.decls, member)
     }
 
-    /// `Descriptions::constructor` of a member.
+    /// `Descriptions::constructor` of a member, or [`Builder::exception`].
     pub(super) fn constructor(&mut self, member: u32) -> Arc<ConstructorDescription> {
+        if self.held.decls.is_extension(member) {
+            return self.exception(member);
+        }
         let (owner, position) = self.owner(member);
         self.constructor_of(owner, position)
     }

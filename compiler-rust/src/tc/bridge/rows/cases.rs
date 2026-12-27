@@ -3,6 +3,7 @@
 
 use super::builder::Builder;
 use crate::parse_arena::CaseList;
+use crate::parser::ast::PatternDesc;
 use crate::types::tast_arena::TCaseList;
 use crate::types::typedtree::{Case, TExprIdx};
 
@@ -15,22 +16,28 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         }
     }
 
-    /// The cases, whose guards and bodies `made` starts with. 1 step a case and
-    /// [`Builder::pattern`].
-    pub(super) fn cases(&mut self, cases: CaseList, made: &[TExprIdx]) -> TCaseList {
+    /// The cases, whose guards and bodies `made` starts with: those of the values and those
+    /// of the exceptions (`split_cases`, compiler/ml/typecore.ml:2870-2876). 1 step a case
+    /// and [`Builder::pattern`].
+    pub(super) fn cases(&mut self, cases: CaseList, made: &[TExprIdx]) -> [TCaseList; 2] {
         let written = self.parsed.case_list(cases);
-        let mut cases = Vec::with_capacity(written.len());
+        let mut values = Vec::with_capacity(written.len());
+        let mut exceptions = Vec::new();
         let mut made = made.iter().copied();
         for case in written {
             #[cfg(test)]
             crate::tc::steps::tick();
-            let root = self.root(case.pc_lhs);
-            cases.push(Case {
+            let (pattern, list) = match self.parsed.get_pat(case.pc_lhs).ppat_desc {
+                PatternDesc::Ppat_exception(below) => (below, &mut exceptions),
+                _ => (case.pc_lhs, &mut values),
+            };
+            let root = self.root(pattern);
+            list.push(Case {
                 c_lhs: self.pattern(root),
                 c_guard: case.pc_guard.map(|_| made.next().expect("a guard")),
                 c_rhs: made.next().expect("a body"),
             });
         }
-        self.typed.push_cases(cases)
+        [values, exceptions].map(|cases| self.typed.push_cases(cases))
     }
 }

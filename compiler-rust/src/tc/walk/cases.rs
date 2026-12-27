@@ -246,7 +246,6 @@ impl<'a> Walker<'a> {
         self.w.values[base + POOLED] = first;
         self.match_patterns(cases, run, matched)?;
         if run == Run::Values {
-            self.w.rows.unbridged = true;
             // The row after the values says where the exceptions start.
             self.w.cases.push(Case {
                 pat: NONE,

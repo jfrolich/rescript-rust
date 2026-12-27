@@ -16,7 +16,7 @@ use super::decl::{
 };
 use super::decl_runtime::Represented;
 use super::expand::MEMO_PRIVATE;
-use super::foreign::{ForeignTypes, ForeignValue};
+use super::foreign::{ForeignException, ForeignTypes, ForeignValue};
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
@@ -65,6 +65,8 @@ struct Places {
     types: Vec<u32>,
     /// By `values` row.
     values: Vec<ValuePlace>,
+    /// By `extensions` row.
+    extensions: Vec<ValuePlace>,
     /// By `modules` row.
     modules: Vec<ModulePlace>,
     /// By signature: the `modules` row of the structure it is, or `NONE` for
@@ -74,7 +76,7 @@ struct Places {
     unit_path: (u32, u32),
 }
 
-/// A value of another unit: 8 bytes.
+/// A value or an exception of another unit: 8 bytes.
 #[derive(Clone, Copy)]
 struct ValuePlace {
     signature: u32,
@@ -106,6 +108,13 @@ impl Places {
                 };
                 pools.values.len()
             ],
+            extensions: vec![
+                ValuePlace {
+                    signature: NONE,
+                    position: NOPOS,
+                };
+                pools.extensions.len()
+            ],
             modules: vec![
                 ModulePlace {
                     signature: NONE,
@@ -136,7 +145,11 @@ impl Places {
                             position += 1;
                         }
                     }
-                    SignatureKind::Extension => position += 1,
+                    SignatureKind::Extension => {
+                        let place = &mut places.extensions[item.declaration as usize];
+                        (place.signature, place.position) = (signature, position);
+                        position += 1;
+                    }
                     SignatureKind::Module => {
                         let place = &mut places.modules[item.declaration as usize];
                         (place.signature, place.position) = (signature, position);
@@ -1026,6 +1039,22 @@ impl Publisher {
             row.instance,
             names,
         );
+    }
+
+    /// The same of an exception, whose name is `name`. O(1), then 1 step a module.
+    pub(super) fn exception_components<'s>(
+        &mut self,
+        scopes: &'s Scopes,
+        foreign: &'s ForeignTypes,
+        row: ForeignException,
+        name: &'s str,
+        names: &mut Vec<Component<'s>>,
+    ) {
+        let slot = &scopes.units[row.unit as usize];
+        let place = self.places(row.unit, slot).extensions[row.extension as usize];
+        names.push((name, place.position));
+        let module = (row.unit, place.signature);
+        self.module_components(scopes, foreign, module, row.instance, names);
     }
 
     /// Those of the module that `signature` of `unit` is the structure of, as `instance`
