@@ -131,8 +131,9 @@ impl Instances {
     }
 
     /// The instance of a module on a path, `outer` that of the module before it:
-    /// `outer` itself ([`NONE`]) while no module on the way was an alias. 1 step
-    /// and one probe from the first alias on, nothing before it.
+    /// `outer` itself ([`NONE`]) while no module on the way was an alias. From the
+    /// first alias on 1 step and one probe, and a second probe the first time a module
+    /// is used; nothing before it.
     pub fn enter(&mut self, outer: u32, step: ModuleStep) -> u32 {
         if outer == NONE && !step.alias {
             return NONE;
@@ -185,6 +186,17 @@ impl Instances {
         prototype.map_or(NONE, |prototype| prototype.signature)
     }
 
+    /// O(1): [`Instances::signature`] when it is a `signatures` row of `unit`, else
+    /// [`NONE`]: that of a module of this unit is a `TableId`.
+    pub fn signature_in(&self, instance: u32, unit: u32) -> u32 {
+        let row = self.instances.get(instance as usize);
+        let prototype = row.and_then(|row| self.prototypes.get(row.prototype as usize));
+        match prototype {
+            Some(prototype) if unit != NONE && prototype.unit == unit => prototype.signature,
+            _ => NONE,
+        }
+    }
+
     /// O(1), one probe: the row [`Instances::set_value`] kept, or [`NONE`].
     pub fn value(&self, instance: u32, value: u32) -> u32 {
         let known = self.found.get(&key(instance, value | VALUE));
@@ -192,6 +204,8 @@ impl Instances {
     }
 
     /// Amortized O(1), one probe: the row of a value of the prototype.
+    /// Of another unit's, that of `ForeignTypes::values`; of this unit's, the scheme of a
+    /// value or the member of an exception. A prototype is of one unit, so no key is both.
     pub fn set_value(&mut self, instance: u32, value: u32, row: u32) {
         let key = key(instance, value | VALUE);
         let before = self.found.insert(key, row);

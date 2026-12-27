@@ -23767,103 +23767,6 @@ fn is_local_module_access_path(path: &Path) -> bool {
     matches!(path_root_module(path).view(), crate::types::path::PathView::Pident(id) if !id.is_persistent())
 }
 
-fn type_contains_unresolved_local_path(
-    ctx: &crate::types::context::TypeContext,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ty: TypeExprRef,
-    visited: &mut TypeExprRefSet,
-) -> bool {
-    use crate::types::type_expr::RowField;
-
-    let repr = ctx.repr(ty);
-    if !visited.insert(repr) {
-        return false;
-    }
-
-    let desc = ctx.borrow_desc(repr);
-    match &*desc {
-        TypeDesc::Tconstr { path, args, .. } => {
-            let has_local_head = matches!(path_root_module(path).view(), crate::types::path::PathView::Pident(id) if !id.is_persistent());
-            // OCaml compiler/ml/env.ml:781-813 reads component descriptors for
-            // type lookup without forcing env.ml:1568's module-declaration
-            // thunk. This unresolved-path probe uses the explicit no-publish
-            // cache mode so it does not make alias children such as
-            // `Functions.Types` earlier than OCaml would.
-            let local_path_is_unresolved =
-                has_local_head && lookup_type_decl_for_path(path, env, pers_env, ctx).is_none();
-            if local_path_is_unresolved {
-                return true;
-            }
-            ctx.type_list(args)
-                .iter()
-                .any(|arg| type_contains_unresolved_local_path(ctx, env, pers_env, arg, visited))
-        }
-        TypeDesc::Tarrow { args, ret } => {
-            ctx.type_args(args).iter().any(|arg| {
-                type_contains_unresolved_local_path(ctx, env, pers_env, arg.typ, visited)
-            }) || type_contains_unresolved_local_path(ctx, env, pers_env, *ret, visited)
-        }
-        TypeDesc::Ttuple(items) => ctx
-            .type_list(items)
-            .iter()
-            .any(|item| type_contains_unresolved_local_path(ctx, env, pers_env, item, visited)),
-        TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => {
-            type_contains_unresolved_local_path(ctx, env, pers_env, *target, visited)
-        }
-        TypeDesc::Tobject { fields } => {
-            type_contains_unresolved_local_path(ctx, env, pers_env, *fields, visited)
-        }
-        TypeDesc::Tfield { typ, rest, .. } => {
-            type_contains_unresolved_local_path(ctx, env, pers_env, *typ, visited)
-                || type_contains_unresolved_local_path(ctx, env, pers_env, *rest, visited)
-        }
-        TypeDesc::Tvariant(row) => {
-            let row = &ctx.row_desc(row);
-            for (_, field) in &row.row_fields {
-                match field {
-                    RowField::Rpresent(Some(ty)) => {
-                        if type_contains_unresolved_local_path(ctx, env, pers_env, *ty, visited) {
-                            return true;
-                        }
-                    }
-                    RowField::Reither { types, .. }
-                        if types.iter().any(|ty| {
-                            type_contains_unresolved_local_path(ctx, env, pers_env, *ty, visited)
-                        }) =>
-                    {
-                        return true;
-                    }
-                    _ => {}
-                }
-            }
-            if type_contains_unresolved_local_path(ctx, env, pers_env, row.row_more, visited) {
-                return true;
-            }
-            if let Some((_, args)) = &row.row_name {
-                return args.iter().any(|arg| {
-                    type_contains_unresolved_local_path(ctx, env, pers_env, *arg, visited)
-                });
-            }
-            false
-        }
-        TypeDesc::Tpoly { body, vars } => {
-            if type_contains_unresolved_local_path(ctx, env, pers_env, *body, visited) {
-                return true;
-            }
-            ctx.type_list(vars)
-                .iter()
-                .any(|var| type_contains_unresolved_local_path(ctx, env, pers_env, var, visited))
-        }
-        TypeDesc::Tpackage { args, .. } => ctx
-            .type_list(args)
-            .iter()
-            .any(|arg| type_contains_unresolved_local_path(ctx, env, pers_env, arg, visited)),
-        TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => false,
-    }
-}
-
-
 struct DisambiguatedConstructor {
     path: Path,
     desc: crate::types::decl::ConstructorDescription,
@@ -26092,31 +25995,27 @@ fn path_cache_key(path: &Path) -> Option<String> {
 
 /// The key of the components of `module_path` as looked up in `env`; `None`
 /// when they are not kept: below a functor application, and for a head that
-/// names no module here. One probe of the environment for a local head.
+/// names no module here. The components of an application are kept with the
+/// functor's (`fcomp_cache`, compiler/ml/env.ml:1744-1756), so its key has the
+/// binding of the functor's head and any argument. Linear in the path, and one
+/// probe of the environment for a local head.
 pub(crate) fn module_components_cache_key(
     module_path: &Path,
     env: &Env,
 ) -> Option<crate::types::context::QualifiedModuleComponentsCacheKey> {
-    if matches!(module_path.view(), PathView::Papply(_, _)) {
-        // OCaml compiler/ml/env.ml:1744-1756 caches
-        // `components_of_functor_appl` per argument path in `fcomp_cache`.
-        // A Papply has no stable flattened head, but the full path is still
-        // the cache identity; the cache belongs to the functor components, so
-        // cloned Rust Env values must not allocate a second application view.
-        return Some(
-            crate::types::context::QualifiedModuleComponentsCacheKey::new(
-                *module_path,
-                None,
-            ),
-        );
-    }
     // Match `Path.flatten` in compiler/ml/path.ml:63-69: dotted paths whose
     // parent is a functor application have no single stable cache head.
-    if module_path.has_apply_prefix() {
+    if !matches!(module_path.view(), PathView::Papply(..)) && module_path.has_apply_prefix() {
         return None;
     }
-    let id = module_path.head();
-    let head = if id.is_persistent() || id.stamp() == 0 {
+    let mut functor = module_path;
+    let id = loop {
+        match functor.view() {
+            PathView::Pident(id) => break id,
+            PathView::Pdot(parent, _, _) | PathView::Papply(parent, _) => functor = parent,
+        }
+    };
+    let head = if id.is_persistent() {
         None
     } else {
         Some(env.module_binding(id)?)
@@ -26951,11 +26850,9 @@ fn build_functor_application_components(
         pers_env,
         ctx,
     );
-    Some(crate::types::env_lazy::QualifiedModuleComponents::new(
-        *module_path,
-        sig,
-        ctx,
-    ))
+    let components =
+        crate::types::env_lazy::QualifiedModuleComponents::new(*module_path, sig, ctx);
+    Some(components.in_environment(env))
 }
 
 /// The world's view of unit `ps`, adopted by this compilation under `key`

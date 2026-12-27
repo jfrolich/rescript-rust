@@ -1055,7 +1055,7 @@ impl<'a> Walker<'a> {
     /// patterns that name a tag `Checker::contains_variant_either`.
     pub fn type_to_take(&mut self, patterns: impl Iterator<Item = PatIdx>, matched: Ty) -> (Ty, Taken) {
         if self.annot.c.extras.variants.is_empty()
-            || !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, |pattern| {
+            || !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, |pattern, _| {
                 matches!(pattern, PatternDesc::Ppat_variant(_) | PatternDesc::Ppat_type(_))
             })
             || !self.annot.c.contains_variant_either(matched)
@@ -1074,7 +1074,7 @@ impl<'a> Walker<'a> {
         let arena = self.annot.arena;
         let names = std::cell::RefCell::new(SmallVec::<[StrIdx; 2]>::new());
         let mut work = std::mem::take(&mut self.w.pats.work);
-        any_pattern(arena, std::iter::once(pattern), &mut work, |pattern| {
+        any_pattern(arena, std::iter::once(pattern), &mut work, |pattern, _| {
             if let PatternDesc::Ppat_construct(lid, _) = pattern
                 && let Longident::Lident(name) = arena.get_longident(lid.txt)
             {
@@ -1083,6 +1083,8 @@ impl<'a> Walker<'a> {
             false
         });
         self.w.pats.work = work;
+        // The names have no path, and what they are is asked of its modules.
+        self.annot.st.modules.clear();
         names.into_inner().into_iter().any(|name| {
             let name = self
                 .annot
@@ -1111,6 +1113,18 @@ impl<'a> Walker<'a> {
     /// has an argument. They are made one after the patterns are typed (4860-4869).
     /// `None`: one each.
     ///
+    /// Also one each when a pattern can name a type: that links the instance to the
+    /// name, and what later cases take from it. In
+    /// `switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }` the `x`
+    /// is an `int`; of the instance that is `couple`'s, `'a'` would make it a `char`.
+    /// A constructor or a field names the type of its path, which can be a second one
+    /// of the same type, and a constant its own.
+    ///
+    /// And when an or-pattern binds a variable, which makes two parts of the instance
+    /// one: with `q: ([> #a(int)], [> #b])` and a case `(x, _) | (_, x)`, a later
+    /// `(_, #a)` would be refused at the `#a`, and not where the cases are unified. A
+    /// type without rows can have two names for a part, which would become one.
+    ///
     /// Else a pattern would see what the cases before it say of its type. With
     /// `type u = A | B`, `type w = A | C` and `t<'a> = [#p('a) | #q('a)]` the cases
     /// `#p(B)` and `#q(A)` on a generic `t<'a>` are refused: nothing says what the
@@ -1120,24 +1134,35 @@ impl<'a> Walker<'a> {
     /// With it, whether OCaml's unification of two of them looks at the environment:
     /// `Walker::match_patterns` does that where it leaves the unification out.
     ///
-    /// `Checker::varies`, and 1 step a pattern when rows are open.
+    /// `Checker::varies`, and 1 step a pattern when the type has no variable.
     pub fn take_once(
         &mut self,
         patterns: impl Iterator<Item = PatIdx>,
         matched: Ty,
         taken: Taken,
     ) -> Option<(Ty, bool)> {
-        let argument = |pattern: &PatternDesc| match pattern {
-            PatternDesc::Ppat_variant(tag) => !tag.1.txt.is_empty(),
-            PatternDesc::Ppat_type(_) => true,
-            _ => false,
-        };
         let (varies, looks) = self.annot.c.varies(matched);
-        let one = match varies {
-            Varies::Nothing => true,
-            Varies::Rows => !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, argument),
-            Varies::Types => false,
+        let differs = |pattern: &PatternDesc, in_or: bool| match pattern {
+            PatternDesc::Ppat_var(_) | PatternDesc::Ppat_alias(..) => in_or,
+            PatternDesc::Ppat_any
+            | PatternDesc::Ppat_tuple(_)
+            | PatternDesc::Ppat_array(_)
+            | PatternDesc::Ppat_or(..) => false,
+            PatternDesc::Ppat_variant(tag) => varies == Varies::Rows && !tag.1.txt.is_empty(),
+            PatternDesc::Ppat_constant(_)
+            | PatternDesc::Ppat_interval(_)
+            | PatternDesc::Ppat_construct(..)
+            | PatternDesc::Ppat_record(_)
+            | PatternDesc::Ppat_dict(_)
+            | PatternDesc::Ppat_constraint(_)
+            | PatternDesc::Ppat_type(_)
+            | PatternDesc::Ppat_variant_spread(_)
+            | PatternDesc::Ppat_unpack(_)
+            | PatternDesc::Ppat_exception(_)
+            | PatternDesc::Ppat_extension(_) => true,
         };
+        let one = varies != Varies::Types
+            && !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, differs);
         one.then(|| (self.take(matched, taken), looks))
     }
 
@@ -1269,26 +1294,34 @@ impl<'a> Walker<'a> {
 }
 
 /// Whether `is` holds of any of `patterns` or of a pattern in one, as
-/// `contains_polymorphic_variant` (2375-2385) asks of a tag. `work` is scratch,
-/// empty before and after. 1 step a pattern up to the first.
+/// `contains_polymorphic_variant` (2375-2385) asks of a tag. It is told whether the
+/// pattern is below an or-pattern. `work` is scratch, empty before and after. 1 step
+/// a pattern up to the first.
 pub(super) fn any_pattern(
     arena: &ParseArena,
     patterns: impl Iterator<Item = PatIdx>,
     work: &mut Vec<u32>,
-    is: impl Fn(&PatternDesc) -> bool,
+    is: impl Fn(&PatternDesc, bool) -> bool,
 ) -> bool {
+    /// Of a row of `work`: below an or-pattern.
+    const IN_OR: u32 = 1 << 31;
     debug_assert!(work.is_empty());
     for root in patterns {
         if is_var(arena, root) {
             continue;
         }
+        debug_assert!(root.0 < IN_OR);
         work.push(root.0);
         while let Some(at) = work.pop() {
             #[cfg(test)]
             super::steps::tick();
-            let mut below = |pats: &[PatIdx]| work.extend(pats.iter().map(|pat| pat.0));
-            let pattern = &arena.get_pat(PatIdx(at)).ppat_desc;
-            if is(pattern) {
+            let pattern = &arena.get_pat(PatIdx(at & !IN_OR)).ppat_desc;
+            let mark = match pattern {
+                PatternDesc::Ppat_or(..) => IN_OR,
+                _ => at & IN_OR,
+            };
+            let mut below = |pats: &[PatIdx]| work.extend(pats.iter().map(|pat| pat.0 | mark));
+            if is(pattern, at & IN_OR != 0) {
                 work.clear();
                 return true;
             }

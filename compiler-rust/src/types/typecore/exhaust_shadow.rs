@@ -710,9 +710,13 @@ impl Host for Shadow<'_, '_> {
             On::Ambiguous => Warning::AmbiguousPattern { vars: Vec::new() },
         })
     }
+    /// The types compared have a path of their own.
+    fn binder_count(&self) -> u32 {
+        0
+    }
     fn warn(&mut self, loc: u32, found: Found) {
         let says = match found {
-            Found::Fragile(owner) => Says::Fragile(self.owners[owner as usize].path.name()),
+            Found::Fragile(owner, _) => Says::Fragile(self.owners[owner as usize].path.name()),
             other => Says::Of(other),
         };
         self.found.push((LocIdx(loc), says));
@@ -795,7 +799,7 @@ fn count(found: &[(LocIdx, Says)]) {
     COUNTS.with_borrow_mut(|counts| {
         for (_, found) in found {
             let name = match found {
-                Says::Fragile(_) | Says::Of(Found::Fragile(_)) => "4",
+                Says::Fragile(_) | Says::Of(Found::Fragile(..)) => "4",
                 Says::Of(Found::Partial(_)) => "8",
                 Says::Of(Found::UnusedMatch(_)) => "11",
                 Says::Of(Found::UnusedPattern(_)) => "12",

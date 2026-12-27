@@ -20,11 +20,9 @@ const EXPANSIVE: u32 = 1 << 31;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Owner {
     Expression,
-    /// An item of the unit, whose variables will stand from here on in
+    /// An item of a structure, whose variables will stand from here on in
     /// `WalkState::exports`.
-    Unit(u32),
-    /// An item of a module.
-    Module,
+    Item(u32),
 }
 
 impl<'a> Walker<'a> {
@@ -121,10 +119,7 @@ impl<'a> Walker<'a> {
         let walk = self.w.frames.last().expect("the structure's").walk;
         self.push_frame(ExprIdx(NONE), FrameKind::Bindings, walk);
         let base = self.w.values.len();
-        let owner = match self.in_unit() {
-            true => Owner::Unit(self.w.exports.len() as u32),
-            false => Owner::Module,
-        };
+        let owner = Owner::Item(self.w.exports.len() as u32);
         self.open_bindings(recursive, bindings, owner)?;
         if recursive == RecFlag::Recursive {
             self.begin_group(self.w.values[base]);
@@ -184,12 +179,10 @@ impl<'a> Walker<'a> {
             }
         }
         self.pop_frame();
-        if self.in_unit() {
-            for at in variables as usize..self.w.variables.len() {
-                self.export(self.w.variables[at]);
-            }
-            self.w.item_ends.push(self.w.exports.len() as u32);
+        for at in variables as usize..self.w.variables.len() {
+            self.export(self.w.variables[at]);
         }
+        self.w.item_ends.push(self.w.exports.len() as u32);
         if recursive {
             self.drop_variables(variables);
             self.check_recursive_patterns(bindings)?;
@@ -211,8 +204,8 @@ impl<'a> Walker<'a> {
     /// The pattern of a recursive binding has a variable for its type, unified with
     /// an approximation of the body (4976-4991).
     ///
-    /// Of an item of the unit the bindings that are `@deprecated` are kept, for its
-    /// publication; of one of a module the text is, for the uses through the module
+    /// Of an item the bindings that are `@deprecated` are kept, for its publication; of
+    /// one of a module the text is too, for the uses through the module
     /// (compiler/ml/typemod.ml:1441-1456).
     ///
     /// Cost: 1 step a binding, one comparison an attribute, and
@@ -269,13 +262,14 @@ impl<'a> Walker<'a> {
             {
                 continue;
             }
-            if let Owner::Unit(exported) = owner {
+            if let Owner::Item(exported) = owner {
                 self.w.deprecated.push(DeprecatedLet {
                     start: exported + first - variables,
                     end: exported + self.w.variables.len() as u32 - variables,
                     binding: at as u32,
                 });
-            } else {
+            }
+            if !self.in_unit() {
                 for variable in &self.w.variables[first as usize..] {
                     let scopes = &mut *self.annot.scopes;
                     read_deprecation(arena, scopes, *variable, &binding.pvb_attributes)?;

@@ -61,7 +61,6 @@ GENERAL = "General"
 REASONS = [
     "Arity",
     "Expression",
-    "RestOverlap",
     "RepeatedField",
     "SharedNode",
     "Jsx",
@@ -89,10 +88,11 @@ REASONS = [
     "ExtensionType",
     "AbstractModule",
     "FunctorApplication",
-    "AliasedLocalType",
+    "NamedVariant",
     "MissingType",
     "ModulePath",
     "ExpansionLimit",
+    "ConstrainedRecursion",
 ]
 
 

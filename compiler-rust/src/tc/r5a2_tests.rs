@@ -19,7 +19,7 @@
 use super::decl_oracle::Published;
 use super::decl::Decls;
 use super::decl_oracle::{Verdict, old_judge};
-use super::expand::{ABBREV, LOCAL, Manifest, PLAIN_PARAMS, TypeInfo, TypeTable};
+use super::expand::{ABBREV, LOCAL, Manifest, PLAIN_PARAMS, Scope, TypeInfo, TypeTable};
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::scope::{BinderKind, Key, Namespace, Scopes};
@@ -332,7 +332,7 @@ fn constr_at(c: &mut Checker, level: u32, type_index: u32, args: &[Ty]) -> Ty {
 /// A row and a binder for `name`; the type index.
 fn declare(w: &mut World, name: &str, arity: u16, reserved: u8) -> u32 {
     let type_index = w.c.types.rows.len() as u32;
-    w.c.types.rows.push(TypeInfo { manifest: NONE, scope: 0, newtype: NONE, arity, flags: LOCAL, reserved });
+    w.c.types.rows.push(TypeInfo { manifest: NONE, scope: Scope::NONE, newtype: NONE, arity, flags: LOCAL, reserved });
     let name = w.scopes.names.intern(name);
     let binder = w.scopes.binders.push(Key::new(name, Namespace::Type), type_index, NONE, BinderKind::Type);
     w.scopes.bind(binder);
