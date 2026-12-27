@@ -15844,6 +15844,10 @@ and those that stay above it. The tree costs each case's own parts once.
   transitive. A case that covers two before it is not asked for its own cover, and the last
   case not at all: of a tag and a `_` that question reads the whole row, so `#a | #b .. | _`
   would cost the square (`a_match_reads_the_row_once`).
+  So wildcards on both sides cost the square for constructors. For polymorphic tags,
+  `(#a, _), (_, #a), ..`, they still cost nearly the cube: `Covers` of a tag and a `_` reads the
+  row for each pair. 643,977 steps at 100 cases and 12,469,176 at 300, 19 times for three times
+  the cases; OCaml grows the same way.
 - *Three products beside it*: a guarded `_` asks every case before it that counts;
   a literal under an untagged payload looks through the constructors of the types around it
   (`Exhaust::shadowing`); and `Grouping::Covered`, the variables of one guarded case, looks

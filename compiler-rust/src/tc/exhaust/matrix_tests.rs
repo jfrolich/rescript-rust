@@ -300,6 +300,97 @@ impl Types for Wide {
     fn close(&mut self, _: Node) {}
 }
 
+/// A closed row: `#0`, `#1(row)`, and the absent `#2` and `#3(row)`.
+struct Tags;
+impl Types for Tags {
+    fn constructors(&self, _: u32) -> u32 {
+        unreachable!("only tags")
+    }
+    fn arity(&self, _: u32, _: u32) -> u32 {
+        unreachable!("only tags")
+    }
+    fn row(&mut self, _: Node, out: &mut Vec<Tag>) -> RowIs {
+        out.extend((0..4).map(|number| Tag {
+            number,
+            constant: number % 2 == 0,
+            unmatched: false,
+            absent: number > 1,
+        }));
+        RowIs {
+            closed: true,
+            fixed: false,
+        }
+    }
+    fn close(&mut self, _: Node) {}
+}
+
+/// A pattern of [`Tags`], or of a pair of them when `pair`. A parent comes before its
+/// parts, as [`Matrix::find_empty`] wants it.
+fn tag_pattern(m: &mut Matrix, r: &mut R, pair: bool, depth: u32) -> u32 {
+    let (kind, place, parts): (_, _, &[bool]) = match r.n(12) {
+        0..=2 => return ANY,
+        3..=4 if depth < 3 => (Kind::Or, 0, &[pair, pair]),
+        _ if pair => (Kind::Tuple, 2, &[false, false]),
+        _ => {
+            let number = r.n(4);
+            let parts: &[bool] = if number % 2 == 1 { &[false] } else { &[] };
+            (Kind::Variant, number, parts)
+        }
+    };
+    let made = node(m, kind, place, NONE, &[]);
+    if kind == Kind::Variant && place > 1 {
+        m.nodes[made as usize].flags = ABSENT;
+    }
+    let parts: Vec<u32> = parts
+        .iter()
+        .map(|&pair| match depth < 4 {
+            true => tag_pattern(m, r, pair, depth + 1),
+            false => ANY,
+        })
+        .collect();
+    m.nodes[made as usize].first = m.lists.len() as u32;
+    m.nodes[made as usize].len = parts.len() as u32;
+    m.lists.extend(parts);
+    made
+}
+
+/// With absent tags the cases a later one is compared with are those OCaml finds, and so
+/// is what is said of it.
+#[test]
+fn absent_tags_leave_the_cases_ocaml_compares() {
+    let mut m = Matrix::default();
+    let mut r = R(88172645463325252);
+    let (mut absent, mut unused, mut dropped) = (0, 0, 0);
+    for round in 0..20_000 {
+        m.clear();
+        let pair = r.n(2) == 0;
+        let count = 2 + r.n(6) as usize;
+        let cases: Vec<u32> = (0..count)
+            .map(|_| tag_pattern(&mut m, &mut r, pair, 0))
+            .collect();
+        let guard: Vec<bool> = (0..count).map(|_| r.n(5) == 0).collect();
+        absent += u32::from(m.nodes.iter().any(|node| node.flags & ABSENT != 0));
+        m.find_empty();
+        m.classify(&cases, |case| !guard[case]);
+        for case in 0..count {
+            let [mut rows, mut each] = [vec![], vec![]];
+            m.minimal_before(&mut Tags, &cases, case, &mut rows);
+            m.minimal_before_each(&mut Tags, &cases, case, &mut each);
+            let [mut said, mut wanted] = [vec![], vec![]];
+            m.unused(&mut Tags, &rows, cases[case], &mut said);
+            m.unused(&mut Tags, &each, cases[case], &mut wanted);
+            assert_eq!(said, wanted, "round {round} case {case}: what is said");
+            assert_eq!(rows, each, "round {round} case {case}: the cases before");
+            unused += u32::from(!said.is_empty());
+            dropped += u32::from(rows.len() < (0..case).filter(|&at| !guard[at]).count());
+        }
+    }
+    assert!(
+        absent > 10_000 && unused > 5_000 && dropped > 5_000,
+        "{absent} {unused} {dropped}"
+    );
+}
+
 /// The steps of both checks of the cases `make` makes; those that `guarded` names
 /// have a guard.
 fn steps_of(
