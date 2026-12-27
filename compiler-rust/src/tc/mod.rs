@@ -16,9 +16,6 @@ pub enum Declined {
     /// An expression that stands alone, a default, an annotation in an expression.
     /// (R5b-1)
     Expression,
-    /// Warning 112, a field both matched with `?` and in the rest of its record:
-    /// OCaml gives it again in a counterexample. (Decision 345, the second commit)
-    RestOverlap,
     /// The value of a polymorphic field that would be typed again too often
     /// (`walk::record::Repeats`).
     RepeatedField,
@@ -66,6 +63,12 @@ pub enum Declined {
     ObjectType,
     PolyVariantType,
     PolyType,
+    /// `module(S)` in a type. (R6d)
+    ///
+    /// Stays until `Checker::lower_scoped_loop` refuses a package whose module type
+    /// is bound above the level (compiler/ml/ctype.ml:609-614; CHECKER_REWRITE.md
+    /// 10.28, decision 299): without that one leaves its scope, and a number can be
+    /// typed as a string.
     PackageType,
     ExtensionType,
     /// A path of a type goes through a module of a named module type or a
@@ -74,10 +77,10 @@ pub enum Declined {
     AbstractModule,
     /// A path of a type applies a functor. (R6d)
     FunctorApplication,
-    /// A type of this unit is named through an alias of a module of this
-    /// unit: its spelling needs the manifest of a declaration that is still a
-    /// graph here. (R6d, which builds the modules of a unit)
-    AliasedLocalType,
+    /// `type c<'a> = 'a constraint 'a = [#b]` or `type tag<'a> = [#b]` in a module of
+    /// this unit (`foreign::needs_a_name`): outside the module its variant is named
+    /// `M.c`, inside it has no name. (R6d)
+    NamedVariant,
     /// The manifest of a type of another unit names a type that is not there.
     MissingType,
     /// A published alias has more components waiting than
@@ -86,6 +89,12 @@ pub enum Declined {
     /// The expansions of a declaration's parameters need more steps or more
     /// parts than the checks of a group take (`decl_checks::LIMIT`, `PARTS`).
     ExpansionLimit,
+    /// A recursive group in which a declaration has a constraint, or that names
+    /// or declares a type whose parameters are no distinct variables: OCaml's
+    /// verdict, or its error, depends on the order in which its checks expand
+    /// the types of the group, which the checks here do not follow. (10.21,
+    /// decision 74)
+    ConstrainedRecursion,
 }
 
 /// Why a function of the new checker did not finish: the unit has a
@@ -135,6 +144,7 @@ mod tests {
     }
 }
 
+mod aliased;
 pub mod graph;
 pub mod level;
 pub mod template;
@@ -173,6 +183,7 @@ pub mod scope;
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
 pub(crate) mod decl_constraints;
+pub(crate) mod decl_cycle;
 pub(crate) mod decl_properties;
 pub(crate) mod decl_regular;
 pub(crate) mod decl_rows;
@@ -207,6 +218,7 @@ pub(crate) mod module;
 pub(crate) mod instance;
 pub mod warnings;
 mod report;
+pub(crate) mod nested_values;
 mod generalize;
 pub mod unit;
 // R6g: derived items (CHECKER_REWRITE.md 10.26). What it leaves is read by the
@@ -244,6 +256,8 @@ mod small_tests;
 mod member_oracle;
 #[cfg(test)]
 mod member_tests;
+#[cfg(test)]
+mod rest_match_tests;
 #[cfg(test)]
 mod rest_tests;
 #[cfg(test)]
@@ -303,3 +317,5 @@ mod include_tests;
 mod r6e_annotation_tests;
 #[cfg(test)]
 mod structure_tests;
+#[cfg(test)]
+mod structure_oracle;

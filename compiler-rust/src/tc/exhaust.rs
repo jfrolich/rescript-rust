@@ -17,7 +17,7 @@ use self::check::Exhaust;
 use self::host::Asked;
 use super::Stop;
 use super::decl::predefined_index;
-use super::graph::{NONE, Ty};
+use super::graph::{GENERIC, NONE, Ty};
 use super::scope::{ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN};
 use super::walk::Walker;
 use std::ops::Range;
@@ -146,9 +146,14 @@ pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
         super::steps::tick();
         if entry & ARMED_MATCH != 0 {
             let row = w.w.delayed[(entry & !ARMED_MATCH) as usize];
+            // OCaml types against an instance made now (4927), of which no node is above
+            // the level, so no type can leave its scope. Here the type is itself, and one
+            // of a `let module` has a scope above the level the unit ends at.
+            let level = std::mem::replace(&mut w.annot.c.g.level, GENERIC / 2);
             // 4926: before the unused cases of the same match.
             w.check_absent(w.w.cases[row.first as usize])?;
             check_unused(w, row.ty, row.first..row.first + row.len)?;
+            w.annot.c.g.level = level;
         } else {
             w.check_ignored(entry & !ARMED_IGNORED);
         }
