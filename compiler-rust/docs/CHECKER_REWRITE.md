@@ -17937,6 +17937,10 @@ are for the contract and for `tests/tests`. If the application's road is what co
 | `n` pairs of data types in `mcomp` | members, a pair once |
 | a unit without a GADT | the same steps as before, and the instruction count of CI within its limit |
 
+*As measured* for 3b (`matches_on_gadts_are_linear`, `moving_costs_the_way`, `ten_thousand_links_of_members_are_linear`), steps an element at 10,000: a case with an equation 148, the same below a case of `n` more 228, a match in each case 361,
+a use under an equation 67, an existential 28 in one pattern and 101 with a case of its own, a variable that meets a member 22, a delayed match 132 in one case and 206 with a case of its own, a link 5. Nested matches: 10,962 steps at 50 and 86,787 at 200,
+within the square. A pair in `mcomp` is compared once, at n log n, as the name of the next type is searched in its unit. While builds do not take matches on GADTs, a unit without one takes the steps it took; when they do, 3b walks its patterns twice more.
+
 **Oracles.** (1) The 186 programs as a table in `r6c_tests.rs`: verdict, kind and place, warnings. (2) A generator: 1 to 4 types with 1 to 5 constructors, results of base types, tuples, functions, rows, abstract types and newtypes; matches nested to depth 3;
 bodies that use refined values through `if`, `switch`, `try`, `let`, fields and calls; one mutation each. Half must be accepted. Verdict, place and text against OCaml, 3,000 a slice. (3) `differential.rs`: instance sets by node against the list they replace,
 kept as a test oracle, on random links, additions, scopes and restores. (4) In check mode the JavaScript of the units freed.

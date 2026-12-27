@@ -3602,6 +3602,158 @@ fn a_spread_of_one_constructor_is_where_it_is_written() {
     }
 }
 
+/// The costs of 10.29 (docs/CHECKER_REWRITE.md) for matches on GADTs: steps at 1,000 and
+/// 10,000 are linear, and at most `per_element` each.
+#[test]
+fn matches_on_gadts_are_linear() {
+    let list = |n: usize, sep: &str, one: &dyn Fn(usize) -> String| {
+        (0..n).map(one).collect::<Vec<_>>().join(sep)
+    };
+    let shapes: &[(&str, &dyn Fn(usize) -> String, u64)] = &[
+        (
+            "cases with an equation each",
+            &|n| {
+                let cases = list(n, " ", &|_| "| I(_) => add(y, 1)".into());
+                format!("let f = (type a, x: g<a>, y: a) => switch x {{ {cases} }}")
+            },
+            400,
+        ),
+        (
+            "cases in a case",
+            &|n| {
+                let cases = list(n, " ", &|_| "| I(_) => add(y, 1)".into());
+                format!(
+                    "let f = (type a b, x: g<a>, z: g<b>, y: a) => switch z {{ | I(_) => switch x {{ {cases} }} {} }}",
+                    list(n, " ", &|_| "| S(_) => 2".into())
+                )
+            },
+            700,
+        ),
+        (
+            "a match in each case",
+            &|n| {
+                let cases = list(n, " ", &|_| {
+                    "| I(_) => switch z { | I(_) => add(y, 1) | S(_) => 2 }".into()
+                });
+                format!("let f = (type a b, x: g<a>, z: g<b>, y: a) => switch x {{ {cases} }}")
+            },
+            1_200,
+        ),
+        (
+            "uses under one equation",
+            &|n| {
+                let uses = list(n, ", ", &|_| "add(y, 1)".into());
+                format!("let f = (type a, x: g<a>, y: a) => switch x {{ | I(_) => ({uses}) }}")
+            },
+            200,
+        ),
+        (
+            "existentials of one pattern",
+            &|n| {
+                let parts = list(n, ", ", &|at| format!("'a{at}"));
+                let names = list(n, ", ", &|at| format!("x{at}"));
+                format!("type rec many = Many({parts}): many\nlet f = (Many({names})) => 1")
+            },
+            400,
+        ),
+        (
+            "an existential in each case",
+            &|n| {
+                let cases = list(n, " ", &|_| "| K(v, h) => h(v)".into());
+                format!("let f = x => switch x {{ {cases} }}")
+            },
+            600,
+        ),
+        (
+            "variables that meet one member",
+            &|n| {
+                let names = list(n, ", ", &|at| format!("z{at}"));
+                format!(
+                    "let f = (type a, x: g<a>, y: a, {names}) => switch x {{ | I(_) => {{ let _ = [y, {names}]; 1 }} | S(_) => 2 }}"
+                )
+            },
+            400,
+        ),
+        (
+            "delayed matches in one case",
+            &|n| {
+                let inner = list(n, ", ", &|_| "switch y { | 1 => 1 | _ => 2 }".into());
+                format!("let f = (type a, x: g<a>, y: int) => switch x {{ | I(_) => ({inner}) }}")
+            },
+            400,
+        ),
+        (
+            "a delayed match in each case",
+            &|n| {
+                let cases = list(n, " ", &|_| {
+                    "| I(_) => switch y { | 1 => 1 | _ => 2 }".into()
+                });
+                format!("let f = (type a, x: g<a>, y: int) => switch x {{ {cases} }}")
+            },
+            800,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (shape, make, per_element) in shapes {
+        let (small, large) = (match_steps(&make(1_000)), match_steps(&make(10_000)));
+        println!("{shape}: {small} steps at 1,000, {large} at 10,000");
+        if small < 1_000 || large > 11 * small || large > per_element * 10_000 {
+            wrong.push(format!("{shape}: {small} {large}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Steps of an accepted unit that starts with [`MATCHED`].
+fn match_steps(text: &str) -> u64 {
+    let text = format!("{MATCHED}{text}\n");
+    let check = move || {
+        let mut side = NewSide::new();
+        side.worker.w.stated_matches = true;
+        steps::scope(|| side.check_only(&text))
+    };
+    let thread = std::thread::Builder::new().stack_size(1 << 30);
+    thread.spawn(check).unwrap().join().unwrap()
+}
+
+/// `n` matches in one another read the names of the innermost body `n` times, as OCaml
+/// does, and a type that is a member of `n` sets is merged in `n` steps: n*n, not more.
+#[test]
+fn nested_matches_on_gadts_are_quadratic() {
+    let count = |n: usize| {
+        let (open, close) = ("switch x { | I(_) => ".repeat(n), " }".repeat(n));
+        match_steps(&format!(
+            "let f = (type a, x: g<a>, y: a) => {open}add(y, 1){close}"
+        ))
+    };
+    let (small, large) = (count(50), count(200));
+    println!("{small} steps at 50, {large} at 200");
+    assert!(small >= 50 && large <= 17 * small, "{small} {large}");
+}
+
+/// What it costs a unit without a GADT that matches on them are taken: its patterns are
+/// searched for a name that states a result. At most 4 steps a pattern, and linear.
+#[test]
+fn asking_for_gadts_costs_a_walk_over_the_patterns() {
+    // 14 patterns that are no variable or are below another.
+    let matches = "x => switch x { | A(y) => y | B => 1 | C(_) => 2 }, \
+                   (x, y) => switch (x, y) { | (A(1), #P) => 1 | (_, #Q(z)) => z | _ => 2 },";
+    let more = |n: usize| {
+        let matches = matches.repeat(n);
+        let text = format!("type t<'a> = A('a) | B | C(string)\nlet f = ({matches})");
+        let count = |stated: bool| {
+            let mut side = NewSide::new();
+            side.worker.w.stated_matches = stated;
+            steps::scope(|| side.check_only(&text))
+        };
+        count(true) - count(false)
+    };
+    let (small, large) = (more(100), more(1_000));
+    println!("{small} steps more at 100, {large} at 1,000");
+    assert!(small > 0 && large <= 11 * small, "{small} {large}");
+    assert!(large <= 4 * 14 * 1_000, "{large}");
+}
+
 /// OCaml's verdict on these hangs on a memo (K-4 of docs/CHECKER_DEPARTURES.md): it
 /// refuses each but the second, which is the first with an expansion in the last body.
 #[test]

@@ -334,6 +334,31 @@ mod tests {
         assert_eq!(names, ["$'a", "$'a1", "$0", "$'a"]);
     }
 
+    /// `n` pairs of types whose members are two uses of the next pair: a pair is compared
+    /// once, or it would be 2^n. n log n: the name of the next is searched in its unit
+    /// (`Segment::lookup_in`).
+    #[test]
+    fn a_pair_of_types_is_compared_once() {
+        let count = |n: usize| {
+            let next = |at: usize| format!("t{at} = {{a: t{0}, b: t{0}}}", (at + 1) % n);
+            let types = (0..n).map(next).collect::<Vec<_>>().join(" and ");
+            let text = format!("type rec {types}");
+            let library = Library::new(&[("A", &text), ("B", &text)]);
+            let mut side = library.worker();
+            asked(
+                &mut side,
+                "type a = A.t0\ntype b = B.t0",
+                |c, outside, ends| {
+                    let [left, right] = ends.map(|at| own_type(&mut c.g, at, &[]));
+                    steps::scope(|| c.mcomp(outside, left, right).unwrap())
+                },
+            )
+        };
+        let (small, large) = (count(100), count(1_000));
+        println!("{small} {large}");
+        assert!(small >= 100 && large <= 12 * small, "{small} {large}");
+    }
+
     #[test]
     fn comparing_ten_thousand_members_is_linear() {
         let count = |n: usize| {

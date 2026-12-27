@@ -11467,6 +11467,34 @@ fn instance_scope_at_walks_ten_thousand_scopes() {
     assert!(small >= 1_000, "vacuous: {small}");
 }
 
+/// Links between members of one set: `n` variables linked to one member, and a member
+/// that is linked `n` times, each link a merge of two lists (`Graph::members_linked`).
+#[test]
+fn ten_thousand_links_of_members_are_linear() {
+    let run = |n: u32, chain: bool| -> u64 {
+        let mut c = checker(Mode::Success);
+        c.g.level = CASE;
+        c.enter_instance_scope(CASE);
+        let vars: Vec<Ty> = (0..=n).map(|_| var_at(&mut c, CASE)).collect();
+        c.add_instances(CASE, &vars);
+        let count = steps::scope(|| {
+            for at in 1..=n as usize {
+                let to = if chain { vars[at - 1] } else { vars[0] };
+                c.unify(&mut NoOutside, vars[at], to).unwrap();
+            }
+        });
+        assert_eq!(c.g.repr(vars[0]), c.g.repr(vars[n as usize]));
+        let ty = c.g.repr(vars[0]);
+        assert_eq!(c.instance_level(ty), CASE);
+        count
+    };
+    for chain in [false, true] {
+        let (small, large) = (run(1_000, chain), run(10_000, chain));
+        println!("chain {chain}: {small} {large}");
+        assert!(small >= 1_000 && large <= 11 * small, "{small} {large}");
+    }
+}
+
 /// Reaches the additions of `copy_in`: the copy, under a local
 /// constraint, of a generic tuple of n members of a set, each copy
 /// added to the set of its source (`Some lv -> Env.add_gadt_instances
