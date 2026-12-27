@@ -1515,6 +1515,10 @@ pub struct TypeCheckContext<'a> {
     pub(crate) deprecated_function_call: bool,
     /// Mirrors OCaml's Clflags.transparent_modules from `-no-alias-deps`.
     pub transparent_modules: bool,
+    /// What each `-open` of the unit resolved to, in order: a name may come
+    /// from an earlier open. Set with the initial environment, read by
+    /// [`super::unit_reads`].
+    pub command_line_opens: Vec<Path>,
     /// Whether the module being typed is in the body of an applicative
     /// functor, which may make no types of its own: `funct_body` of
     /// `type_module` (typemod.ml:1256).
@@ -1682,6 +1686,7 @@ impl<'a> TypeCheckContext<'a> {
             experimental_let_unwrap: false,
             deprecated_function_call: false,
             transparent_modules: false,
+            command_line_opens: Vec::new(),
             in_applicative_functor_body: false,
         }
     }
@@ -23759,103 +23764,6 @@ fn is_local_module_access_path(path: &Path) -> bool {
     matches!(path_root_module(path).view(), crate::types::path::PathView::Pident(id) if !id.is_persistent())
 }
 
-fn type_contains_unresolved_local_path(
-    ctx: &crate::types::context::TypeContext,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ty: TypeExprRef,
-    visited: &mut TypeExprRefSet,
-) -> bool {
-    use crate::types::type_expr::RowField;
-
-    let repr = ctx.repr(ty);
-    if !visited.insert(repr) {
-        return false;
-    }
-
-    let desc = ctx.borrow_desc(repr);
-    match &*desc {
-        TypeDesc::Tconstr { path, args, .. } => {
-            let has_local_head = matches!(path_root_module(path).view(), crate::types::path::PathView::Pident(id) if !id.is_persistent());
-            // OCaml compiler/ml/env.ml:781-813 reads component descriptors for
-            // type lookup without forcing env.ml:1568's module-declaration
-            // thunk. This unresolved-path probe uses the explicit no-publish
-            // cache mode so it does not make alias children such as
-            // `Functions.Types` earlier than OCaml would.
-            let local_path_is_unresolved =
-                has_local_head && lookup_type_decl_for_path(path, env, pers_env, ctx).is_none();
-            if local_path_is_unresolved {
-                return true;
-            }
-            ctx.type_list(args)
-                .iter()
-                .any(|arg| type_contains_unresolved_local_path(ctx, env, pers_env, arg, visited))
-        }
-        TypeDesc::Tarrow { args, ret } => {
-            ctx.type_args(args).iter().any(|arg| {
-                type_contains_unresolved_local_path(ctx, env, pers_env, arg.typ, visited)
-            }) || type_contains_unresolved_local_path(ctx, env, pers_env, *ret, visited)
-        }
-        TypeDesc::Ttuple(items) => ctx
-            .type_list(items)
-            .iter()
-            .any(|item| type_contains_unresolved_local_path(ctx, env, pers_env, item, visited)),
-        TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => {
-            type_contains_unresolved_local_path(ctx, env, pers_env, *target, visited)
-        }
-        TypeDesc::Tobject { fields } => {
-            type_contains_unresolved_local_path(ctx, env, pers_env, *fields, visited)
-        }
-        TypeDesc::Tfield { typ, rest, .. } => {
-            type_contains_unresolved_local_path(ctx, env, pers_env, *typ, visited)
-                || type_contains_unresolved_local_path(ctx, env, pers_env, *rest, visited)
-        }
-        TypeDesc::Tvariant(row) => {
-            let row = &ctx.row_desc(row);
-            for (_, field) in &row.row_fields {
-                match field {
-                    RowField::Rpresent(Some(ty)) => {
-                        if type_contains_unresolved_local_path(ctx, env, pers_env, *ty, visited) {
-                            return true;
-                        }
-                    }
-                    RowField::Reither { types, .. }
-                        if types.iter().any(|ty| {
-                            type_contains_unresolved_local_path(ctx, env, pers_env, *ty, visited)
-                        }) =>
-                    {
-                        return true;
-                    }
-                    _ => {}
-                }
-            }
-            if type_contains_unresolved_local_path(ctx, env, pers_env, row.row_more, visited) {
-                return true;
-            }
-            if let Some((_, args)) = &row.row_name {
-                return args.iter().any(|arg| {
-                    type_contains_unresolved_local_path(ctx, env, pers_env, *arg, visited)
-                });
-            }
-            false
-        }
-        TypeDesc::Tpoly { body, vars } => {
-            if type_contains_unresolved_local_path(ctx, env, pers_env, *body, visited) {
-                return true;
-            }
-            ctx.type_list(vars)
-                .iter()
-                .any(|var| type_contains_unresolved_local_path(ctx, env, pers_env, var, visited))
-        }
-        TypeDesc::Tpackage { args, .. } => ctx
-            .type_list(args)
-            .iter()
-            .any(|arg| type_contains_unresolved_local_path(ctx, env, pers_env, arg, visited)),
-        TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => false,
-    }
-}
-
-
 struct DisambiguatedConstructor {
     path: Path,
     desc: crate::types::decl::ConstructorDescription,
@@ -26939,11 +26847,9 @@ fn build_functor_application_components(
         pers_env,
         ctx,
     );
-    Some(crate::types::env_lazy::QualifiedModuleComponents::new(
-        *module_path,
-        sig,
-        ctx,
-    ))
+    let components =
+        crate::types::env_lazy::QualifiedModuleComponents::new(*module_path, sig, ctx);
+    Some(components.in_environment(env))
 }
 
 /// The world's view of unit `ps`, adopted by this compilation under `key`

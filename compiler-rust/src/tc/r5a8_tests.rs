@@ -355,6 +355,11 @@ const USES_IN_CONSTRAINTS: &[(&str, Answer)] = &[
         "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>\ntype u<'q> = {a: t<array<'q>, 'q>}",
         Accepts,
     ),
+    // The argument is `array<int>`, as `t<'x, int>` is, but not the use.
+    (
+        "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>\ntype u = t<array<int>, string>",
+        Refuses,
+    ),
     (
         "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, 'b>\ntype u<'q> = {a: t<array<'q>, 'q>}",
         Accepts,
@@ -665,11 +670,11 @@ fn generated_constraints_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 1980,
+            accepted: 1983,
             refused: 2986,
             refused_later: 0,
             shared: 0,
-            spelled: 6,
+            spelled: 3,
             // A parameter that holds itself, with new arguments each time:
             // parts without end (10.21, decision 74). OCaml and today's checker
             // refuse all of them.
@@ -778,7 +783,7 @@ fn constraints_are_linear() {
         true,
         // 5 of them the end of the unit: the type and its use marked, the type asked,
         // and it and the label for a name in JavaScript.
-        131 + 5,
+        134 + 5,
     );
     linear(
         "n later declarations",
@@ -793,10 +798,11 @@ fn constraints_are_linear() {
             )
         },
         true,
-        // 4 of them the end of the unit, 1 the item.
-        76 + 5,
+        // One asks `Decls::leads_back`, 4 are the end of the unit and 1 the item.
+        78 + 5,
     );
-    // The walk for the error of a refused group.
+    // The two walks for the error of a refused group: for a cycle, then for a
+    // use with other parameters.
     linear(
         "an irregular chain of n",
         |n| {
@@ -807,7 +813,7 @@ fn constraints_are_linear() {
             format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
         },
         false,
-        109,
+        160,
     );
     linear(
         "an irregular group whose expansions double",
@@ -819,7 +825,7 @@ fn constraints_are_linear() {
             format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
         },
         false,
-        154,
+        230,
     );
     const E: &str = "type e<'a> = 'b constraint 'a = array<'b>";
     linear(
@@ -830,7 +836,7 @@ fn constraints_are_linear() {
         },
         true,
         // 1 of them the end of the unit.
-        152 + 1,
+        156 + 1,
     );
     linear(
         "expansions nested n deep",
@@ -839,7 +845,7 @@ fn constraints_are_linear() {
             format!("{E}\ntype r = {{f: ({nested} as 'x, int as 'x)}}")
         },
         true,
-        76,
+        78,
     );
     linear(
         "expansions nested n deep, in a group",
@@ -848,7 +854,7 @@ fn constraints_are_linear() {
             format!("{E}\ntype rec r = {{f: ({nested} as 'x, s as 'x)}} and s = int")
         },
         true,
-        158,
+        166,
     );
     linear(
         "n abbreviations each using the next",
@@ -861,7 +867,7 @@ fn constraints_are_linear() {
         },
         true,
         // 5 of them the end of the unit, as for a group.
-        205 + 5,
+        215 + 5,
     );
     const S: &str = "s<'q> = int constraint 'q = array<'r>";
     linear(
@@ -908,6 +914,41 @@ fn constraints_are_linear() {
         },
         true,
         59,
+    );
+}
+
+/// A variable of the body that a use in a parameter binds: the types of the
+/// body are compared with each type of the parameters that has such a use.
+/// One type in the body: linear in the uses, as OCaml. A type for each use:
+/// the product, as OCaml, whose `check` compares each (typedecl.ml:1217-1221).
+#[test]
+fn variables_bound_in_parameters_are_compared_with_the_body_alone() {
+    let steps = |n: usize, fields: usize| {
+        let field = (0..fields)
+            .map(|at| format!("m{at}: 'x{at}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let uses = (0..n)
+            .map(|at| format!("s<'x{at}>"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            "type rec t<'p> = {{{field}}} constraint 'p = ({uses}) and s<'q> = int constraint 'q = int"
+        );
+        let mut side = NewSide::new();
+        let count = super::steps::scope(|| _ = side.check(&text).unwrap());
+        println!("{n} uses, {fields} fields: {count}");
+        count
+    };
+    let (small, large) = (steps(1_000, 1), steps(10_000, 1));
+    assert!(
+        large <= 11 * small && small <= 200 * 1_000,
+        "{small} {large}"
+    );
+    let (small, large) = (steps(100, 100), steps(300, 300));
+    assert!(
+        large <= 10 * small && small <= 100 * 100 * 100,
+        "{small} {large}"
     );
 }
 
@@ -1140,18 +1181,58 @@ fn irregular_groups_have_ocamls_errors() {
     answers(IRREGULAR);
 }
 
-/// OCaml accepts the first text of each pair and refuses the second, the same
-/// use one declaration later. The new checker refuses both
-/// (docs/CHECKER_DEPARTURES.md, "Accepted here").
+/// A use of a type whose constraint names the type, in its group and one
+/// declaration later, with OCaml's answers. With the body `int` both sides are
+/// `int` in the group, whatever the arguments, unless the use in the constraint
+/// has a clash itself: the last, where `t<string, _>` asks `string` to be
+/// `int`. Later the annotation unifies the arguments.
 #[test]
-fn a_use_ocaml_refuses_one_declaration_later() {
-    for (group, use_) in [
-        ("type rec t0<'a, 'b> = int constraint 'a = t0<'b, 'x>", "{x: t0<int, string>}"),
-        ("type rec t0<'a, 'b> = int constraint 'a = t0<'b, 'x>", "t0<int, string>"),
+fn uses_of_a_type_that_names_itself_have_ocamls_answers() {
+    for (body, own, used, group, later) in [
+        ("int", "t<'b, 'x>", "int, string", true, false),
+        (
+            "array<'b>",
+            "t<'b, 'x>",
+            "array<string>, string",
+            false,
+            false,
+        ),
+        ("array<'b>", "t<'b, 'x>", "array<int>, string", false, false),
+        (
+            "array<'b>",
+            "t<'x, int>",
+            "array<array<int>>, array<int>",
+            false,
+            false,
+        ),
+        (
+            "int",
+            "t<string, array<'x>>",
+            "int, array<int>",
+            false,
+            false,
+        ),
+        ("int", "t<option<'x>, option<'x>>", "int, int", false, false),
+        ("int", "t<'x, 'x>", "int, string", true, true),
+        // The use in the constraint expands to a variable.
+        ("'b", "t<option<'b>, 'x>", "int, int", false, false),
+        ("'b", "t<string, 'x>", "int, int", false, false),
+        ("'b", "t<string, 'x>", "string, string", true, true),
+        ("'b", "t<array<'x>, 'x>", "array<int>, int", false, false),
+        ("'b", "t<'x, 'y>", "int, string", false, false),
+        ("'b", "t<'x, 'y>", "int, int", true, true),
     ] {
-        for text in [format!("{group} and r = {use_}"), format!("{group}\ntype r = {use_}")] {
-            let answer = NewSide::new().judge(&text);
-            assert!(matches!(answer, Verdict::Rejected), "{text}: {answer:?}");
+        for (between, accepted) in [(" and r = ", group), ("\ntype r = ", later)] {
+            for used in [format!("t<{used}>"), format!("{{x: t<{used}>}}")] {
+                let text =
+                    format!("type rec t<'a, 'b> = {body} constraint 'a = {own}{between}{used}");
+                let answer = NewSide::new().judge(&text);
+                assert_eq!(
+                    matches!(answer, Verdict::Accepted(_)),
+                    accepted,
+                    "{text}: {answer:?}"
+                );
+            }
         }
     }
 }
@@ -1173,14 +1254,6 @@ fn finite_expansions_ocaml_calls_a_cycle() {
         ("type rec t<'a> = f<(int, option<int>), t<'a>>", "t<int>", "int"),
         // "Constraints are not satisfied in this type."
         ("type rec t<'a> = m<un<int, 'a>, u<'a>> and u<'a> = int", "t<int>", "int"),
-        // "Type t<(t<'a, int> as 'a), string> should be an instance of
-        // t<t<'b, int>, 'c>": the argument is `array<int>`, which is what
-        // `t<'b, int>` is.
-        (
-            "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>",
-            "t<array<int>, string>",
-            "array<string>",
-        ),
     ] {
         for (same, accepted) in [(same, true), ("string", false)] {
             let text = format!("{BEFORE}{group}\ntype shown = ({use_} as 'x, {same} as 'x)");
@@ -1254,4 +1327,433 @@ fn settled_arguments_of_one_type() {
         let answer = NewSide::new().judge(text);
         assert_eq!(matches!(answer, Verdict::Accepted(_)), accepted, "{text}: {answer:?}");
     }
+}
+
+/// Types whose constraints name each other: each can be read once another says
+/// where it has a variable, which its other parameter does. OCaml's answers.
+#[test]
+fn constraints_that_name_each_other_in_a_ring() {
+    let pair = "constraint 'p = ('x, 'x)";
+    let array = "constraint 'p = array<'x>";
+    let two = format!(
+        "type rec t0<'p, 'q> = 'x {pair} constraint 'q = t1<'x, int>\nand t1<'p, 'q> = 'p {array} constraint 'q = t0<int, 'x>"
+    );
+    let bodies = format!(
+        "type rec t0<'p, 'q> = 'x {pair} constraint 'q = t1<(int, int), 'z>\nand t1<'p, 'q> = 'x {pair} constraint 'q = t0<(string, string), 'z>"
+    );
+    for (text, accepted) in [
+        (two.clone(), true),
+        (
+            format!(
+                "type rec t0<'p, 'q> = 'x {array} constraint 'q = t1<'x, 'x>\nand t1<'p, 'q> = 'p {array} constraint 'q = t0<'x, 'x>"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "type rec t0<'p, 'q> = 'x {pair} constraint 'q = t1<'x, int>\nand t1<'p, 'q> = 'p {array} constraint 'q = t2<'x, int>\nand t2<'p, 'q> = 'x {pair} constraint 'q = t0<int, 'x>"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "type rec t0<'p, 'q> = 'x {pair} constraint 'q = t1<'x, int>\nand t1<'p, 'q> = 'x {pair} constraint 'q = t2<'x, int>\nand t2<'p, 'q> = 'x {pair} constraint 'q = t0<'x, int>"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "type rec t0<'p, 'q> = 'x {pair} constraint 'q = t1<('x, 'x), int>\nand t1<'p, 'q> = 'x {pair} constraint 'q = t0<int, 'x>"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "type rec t0<'q, 'p> = 'x {pair} constraint 'q = t1<int, 'x>\nand t1<'q, 'p> = 'p {array} constraint 'q = t0<'x, int>"
+            ),
+            true,
+        ),
+        // Nothing says where either has its variable.
+        (
+            "type rec t0<'q> = 'x constraint 'q = t1<'x>\nand t1<'p> = 'y constraint 'p = t0<'y>"
+                .to_string(),
+            false,
+        ),
+        (
+            format!("{bodies}\ntype u = (t0<(bool, bool), int> as 'k, int as 'k)"),
+            false,
+        ),
+        (
+            format!("{two}\ntype u = {{z: t0<(int, int), array<int>>}}"),
+            false,
+        ),
+    ] {
+        let answer = NewSide::new().judge(&text);
+        assert_eq!(
+            matches!(answer, Verdict::Accepted(_)),
+            accepted,
+            "{text}: {answer:?}"
+        );
+    }
+}
+
+/// n types whose constraint uses the next, the last a type without one, in
+/// both orders: linear, on the native stack of a test thread.
+#[test]
+fn a_chain_of_constraints_is_linear() {
+    let each = |at: usize, n: usize| match at + 1 == n {
+        true => format!("t{at}<'p, 'q> = 'x constraint 'p = ('x, 'x)"),
+        false => format!(
+            "t{at}<'p, 'q> = 'x constraint 'p = ('x, 'x) constraint 'q = t{}<'x, int>",
+            at + 1
+        ),
+    };
+    for backwards in [false, true] {
+        let make = |n: usize| {
+            let mut types: Vec<_> = (0..n).map(|at| each(at, n)).collect();
+            if backwards {
+                types.reverse();
+            }
+            format!("type rec {}", types.join("\nand "))
+        };
+        linear(
+            &format!("a chain of constraints, backwards {backwards}"),
+            make,
+            true,
+            700,
+        );
+    }
+}
+
+/// A ring of n such types ends, without native recursion. The walk of each
+/// type (`Decls::holds_itself`) expands all of them, one inside the other: n n
+/// steps where the uses clash, n n n where they fit, as OCaml, which takes 2 s
+/// for 100 types of the second shape and 15 s for 200. It accepts the first
+/// with 5 types, takes 4 s with 10 and does not end in a minute with 14.
+#[test]
+fn a_ring_of_constraints_ends() {
+    // The last two numbers are the steps per n n and per n n n.
+    for (shape, largest, square, cube) in [
+        (
+            "'p, 'q> = 'x constraint 'p = ('x, 'x) constraint 'q = @<'x, int>",
+            1_000,
+            200,
+            0,
+        ),
+        ("'q> = int constraint 'q = @<int>", 100, 700, 5),
+        (
+            "'q> = 'x constraint 'q = ('x, @<(int, int)>)",
+            100,
+            1_000,
+            10,
+        ),
+        ("'q> = int constraint 'q = array<@<'x>>", 1_000, 220, 0),
+    ] {
+        for n in [5, 10, 100, 1_000].into_iter().filter(|&n| n <= largest) {
+            let ring = (0..n)
+                .map(|at| {
+                    format!(
+                        "t{at}<{}",
+                        shape.replace('@', &format!("t{}", (at + 1) % n))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\nand ");
+            let text = format!("type rec {ring}");
+            let mut side = NewSide::new();
+            let steps = super::steps::scope(|| _ = side.check(&text).unwrap());
+            println!("ring of {n}, {shape}: {steps}");
+            assert!(
+                steps < (square * n * n + cube * n * n * n) as u64,
+                "{n}, {shape}: {steps}"
+            );
+        }
+    }
+}
+
+/// `(option<s<'y>>, int)` holds a use that binds `'y`, below a type met after
+/// it: `Decls::binding_seeds` finds that in its second round. OCaml accepts.
+#[test]
+fn a_binding_use_below_a_type_that_was_met_before() {
+    let text = "type rec s<'q> = string constraint 'q = int\nand t<'p> = (option<string>, 'y) constraint 'p = ((option<s<'y>> as 'k), ('k, int))";
+    let answer = NewSide::new().judge(text);
+    assert!(matches!(answer, Verdict::Accepted(_)), "{answer:?}");
+}
+
+/// The use of `t` in its own constraint is no instance of `t`: to expand it
+/// binds `'f` to an `array`, whose element the second part of the body is.
+/// OCaml's answers (2:12-33, "should be an instance of").
+#[test]
+fn a_use_that_is_no_instance_ties_the_body_to_its_arguments() {
+    let judge = |own: &str, used: &str| {
+        let group = format!(
+            "type rec t<'a, 'e> = ('e, 'g) constraint 'a = option<t<'c, {own}>> constraint 'e = array<'g>"
+        );
+        let answer = NewSide::new().judge(&format!(
+            "{group}\ntype v = t<option<{used}>, array<string>>"
+        ));
+        matches!(answer, Verdict::Accepted(_))
+    };
+    assert!(judge("'f", "(array<string>, string)"));
+    assert!(judge(
+        "'f",
+        "t<option<(array<string>, string)>, array<string>>"
+    ));
+    // The last two are uses of `t`, but not the one they stand in.
+    for used in [
+        "(array<string>, bool)",
+        "(string, bool)",
+        "(array<int>, int)",
+        "t<option<(array<int>, int)>, array<int>>",
+    ] {
+        assert!(!judge("'f", used), "{used}");
+    }
+    for used in ["(array<string>, string)", "(int, string)"] {
+        assert!(!judge("int", used), "{used}");
+    }
+    // A type before it, whose rows (`Projected`) have linked `'e` when `'b` is
+    // still a variable: the array it becomes has the `'g` of the body.
+    for (used, accepted) in [
+        ("(array<string>, string)", true),
+        ("(array<string>, bool)", false),
+    ] {
+        let text = format!(
+            "type rec t<'a, 'b> = int constraint 'a = (t<'x, 'b>, u<'b>) and u<'e> = ('e, 'g) constraint 'e = array<'g>\ntype v = t<(int, {used}), array<string>>"
+        );
+        let answer = NewSide::new().judge(&text);
+        assert_eq!(
+            matches!(answer, Verdict::Accepted(_)),
+            accepted,
+            "{text}: {answer:?}"
+        );
+    }
+}
+
+/// Groups whose constraints lead to each other: an expansion in the question
+/// which variable can be deduced binds a type into itself
+/// (`Decls::class_of`). OCaml refuses all, some as a cycle, some with "a type
+/// variable cannot be deduced".
+#[test]
+fn constraints_that_lead_to_each_other_end() {
+    for group in [
+        "type rec t<'a, 'b> = array<int> constraint 'a = u<'b, ('b, 'x)> and u<'a, 'b> = ('b, 'x) constraint 'a = t<'x, (int, 'x)>",
+        "type rec t<'a, 'b> = array<'b> constraint 'a = option<u<array<'x>, u<int, 'x>>> and u<'a, 'b> = ('b, 'x) constraint 'a = t<'x, t<int, 'b>>",
+        "type rec t<'a, 'b> = ('b, 'x) constraint 'a = u<int, u<'x, 'x>> and u<'a, 'b> = int constraint 'a = t<'b, option<'b>>",
+        "type rec t<'a, 'b> = ('b, 'x) constraint 'a = option<u<'x, t<'b, 'b>>> and u<'a, 'b> = array<'b> constraint 'b = array<'x>",
+        "type rec t<'a, 'b> = int constraint 'a = u<t<'b, 'x>, t<int, string>> and u<'a, 'b> = t<'a, 'b> constraint 'a = t<'x, t<'b, 'x>>",
+        "type rec t<'a, 'b> = ('b, 'x) constraint 'a = u<option<'x>, 'b> and u<'a, 'b> = 'b constraint 'a = t<array<'b>, 'b>",
+    ] {
+        assert_eq!(NewSide::new().judge(group), Verdict::Rejected, "{group}");
+    }
+}
+
+/// A type whose constraint leads back to it: valid ones and a use of them, then
+/// types that hold themselves once expanded (`Decls::holds_itself`), with
+/// OCaml's answers. A variable that the constraint of another type leaves in a
+/// use is unbound; one that its own leaves is none.
+#[test]
+fn constraints_that_lead_back_have_ocamls_answers() {
+    const RING: &str =
+        "type rec t<'a> = int constraint 'a = s<'x> and s<'a> = int constraint 'a = t<'x>";
+    for (group, later, accepted) in [
+        (
+            "type rec t<'a, 'b> = array<int> constraint 'a = u<t<'b, 'x>, int> and u<'a, 'b> = int constraint 'a = array<'x> and r = t<int, array<int>>",
+            "",
+            true,
+        ),
+        (
+            "type rec u<'a, 'b> = array<'b> constraint 'a = w<u<'b, string>, string> and w<'a, 'b> = 'b constraint 'a = array<'x>",
+            "",
+            true,
+        ),
+        (
+            "type rec u<'a, 'b> = array<'b> constraint 'a = w<u<'b, string>> and w<'a> = string constraint 'a = array<'x>",
+            "",
+            true,
+        ),
+        (
+            "type rec u<'a, 'b> = array<'b> constraint 'a = w<u<'b, 'b>> and w<'a> = string constraint 'a = array<'x>",
+            "",
+            false,
+        ),
+        (
+            "type rec t<'a, 'b> = int constraint 'a = u<t<'b, 'x>, t<int, string>> and u<'a, 'b> = t<'a, 'b> constraint 'a = t<'x, t<'b, 'x>>",
+            "",
+            false,
+        ),
+        (
+            "type rec t<'a> = int constraint 'a = u<u<string>> and u<'a> = array<int> constraint 'a = array<'x>",
+            "",
+            true,
+        ),
+        (
+            "type rec t<'a> = int constraint 'a = u<u<string>> and u<'a> = array<int> constraint 'a = array<'x>",
+            "type r = t<u<array<string>>>",
+            false,
+        ),
+        (
+            "type rec t<'a> = int constraint 'a = (t<'x>, s<'y>) and s<'a> = int constraint 'a = int",
+            "type u = t<(int, int)>",
+            false,
+        ),
+        (
+            "type rec t<'a, 'b> = int constraint 'a = (t<'x, 'b>, 'b)",
+            "type u = t<(int, string), string>",
+            true,
+        ),
+        (
+            "type rec t<'a, 'b> = int constraint 'a = (t<'x, 'b>, 'z)",
+            "type u = t<(int, string), string>",
+            false,
+        ),
+        (RING, "", true),
+        (RING, "type u = t<int>", false),
+        (RING, "type u = t<string>", false),
+        (
+            "type rec t<'a> = int constraint 'a = s<t<'x>> and s<'a> = int constraint 'a = t<'x>",
+            "type u = t<int>",
+            true,
+        ),
+        (
+            "type rec t<'a, 'b> = int constraint 'a = t<'x, 'x>",
+            "",
+            true,
+        ),
+        (
+            "type rec t<'a, 'b> = 'b constraint 'a = t<'x, 'x>",
+            "",
+            false,
+        ),
+        (
+            "type rec t<'a, 'b> = array<int> constraint 'a = t<'b, option<'b>>",
+            "",
+            false,
+        ),
+        (
+            "type rec t<'a, 'b> = 'b constraint 'a = u<'b, t<'x, 'x>> and u<'a, 'b> = 'b constraint 'b = array<'x>",
+            "",
+            false,
+        ),
+        (
+            "type rec t<'a, 'b> = array<int> constraint 'a = option<u<string, t<'b, 'b>>> and u<'a, 'b> = ('b, 'x) constraint 'b = array<'x>",
+            "",
+            false,
+        ),
+        (
+            "type rec u<'a, 'b> = 'b constraint 'a = w<u<'x, 'x>, 'b> and w<'a, 'b> = array<int> constraint 'b = array<'x>",
+            "",
+            false,
+        ),
+        // Below an object or a variant of the manifest.
+        (
+            "type rec t<'a> = d<{\"x\": array<int>}> constraint 'a = array<t<'b>> and d<'a> = int",
+            "",
+            true,
+        ),
+        (
+            "type rec t<'a> = d<{\"x\": u<'a>}> constraint 'a = array<t<'b>> and d<'a> = int and u<'a> = array<u<'a>>",
+            "",
+            false,
+        ),
+        (
+            "type rec t<'a> = d<[#A(u<'a>) | #B]> constraint 'a = array<t<'b>> and d<'a> = int and u<'a> = option<u<'a>>",
+            "",
+            false,
+        ),
+    ] {
+        let text = format!("{group}\n{later}");
+        let answer = NewSide::new().judge(&text);
+        assert!(
+            !matches!(answer, Verdict::Declined(_)),
+            "{text}: {answer:?}"
+        );
+        assert_eq!(
+            matches!(answer, Verdict::Accepted(_)),
+            accepted,
+            "{text}: {answer:?}"
+        );
+    }
+}
+
+/// The head of `fst<u>` is that of `snd<u>`, so `u` is expanded twice, the
+/// second time for another part: no cycle, since the first part was found in
+/// between (`Repeats::answered`). OCaml accepts each.
+#[test]
+fn a_type_expanded_again_for_another_part_is_no_cycle() {
+    const PARTS: &str =
+        "type fst<'p> = 'a constraint 'p = ('a, 'b)\ntype snd<'p> = 'b constraint 'p = ('a, 'b)\n";
+    for group in [
+        "type rec u = (snd<u>, int) and t = fst<u>",
+        "type rec u = (snd<u>, int) and t<'q> = option<'q> constraint 'q = fst<u>",
+        "type rec t<'q> = option<'q> constraint 'q = fst<u> and u = (snd<u>, int)",
+        "type rec u = {a: int, b: fst<v>} and v = (snd<v>, array<u>)",
+        "type rec v<'a> = (snd<v<'a>>, 'a) and t<'q> = 'q constraint 'q = fst<v<int>>",
+    ] {
+        let answer = NewSide::new().judge(&format!("{PARTS}{group}"));
+        assert!(
+            matches!(answer, Verdict::Accepted(_)),
+            "{group}: {answer:?}"
+        );
+    }
+}
+
+/// Sound groups that OCaml refuses; CHECKER_DEPARTURES has each in its table.
+#[test]
+fn sound_groups_that_ocaml_refuses() {
+    for text in [
+        "type i<'a> = 'a\ntype rec t0<'p> = 'x constraint 'p = i<'x>\nand t1<'p> = i<'x> constraint 'p = t0<'x>",
+        "type rec t0<'p> = t2<int>\nand t2<'p> = int constraint 'p = t0<bool>",
+        "type rec s<'q> = string constraint 'q = int\nand t<'p> = ('y, string) constraint 'p = (int, s<'y>)",
+    ] {
+        let answer = NewSide::new().judge(text);
+        assert!(matches!(answer, Verdict::Accepted(_)), "{text}: {answer:?}");
+    }
+}
+
+/// A recursive group in which a constraint is written is declined, wherever
+/// the declaration with it stands, inside a module too, and whatever is wrong
+/// with it; and one that names or declares a type whose parameters are no
+/// distinct variables. Any other group is decided.
+#[test]
+fn a_constraint_in_a_recursive_group_is_declined() {
+    use super::Declined::ConstrainedRecursion;
+    let mut side = NewSide::as_built();
+    for text in [
+        "type rec t<'a> = int constraint 'a = int",
+        "type rec t<'a> = array<'b> constraint 'a = array<'b> and u = t<array<int>>",
+        "type rec u = t<array<int>> and t<'a> = array<'b> constraint 'a = array<'b>",
+        "module M = {type rec u = t<int> and t<'a> = {x: 'a} constraint 'a = int}",
+        "type rec t<'a> = 'a constraint 'a = option<t<'x>>",
+        "type rec t<'a> = int constraint 'a = int constraint 'a = string",
+        // OCaml does not end on it.
+        "type rec t<'b, 'c> = int constraint 'b = t<'q, array<'c>> and v<'v> = 'v constraint 'v = ('x, t<'x, 's>)",
+        // "The type abbreviation t is cyclic", and here the parameters differ.
+        "type u<'a, 'b> = int constraint 'a = array<'b>\ntype rec t<'x, 'y, 'z> = ('x, array<t<u<'y, array<'x>>, 'x, 'z>>)",
+        "type u<'a> = int constraint 'a = array<'b>\ntype rec t = {x: u<array<int>>}",
+        "type t<'a> = array<'b> constraint 'a = array<'b>\ntype rec u = {next: u, x: t<array<int>>}",
+        // Refused by the translation already.
+        "type u<'a> = int constraint 'a = array<'b>\ntype rec t = A(u<int>)",
+        // Tied by an alias. OCaml refuses the first two.
+        "type un<'a, 'b> = ('a as 'b)\ntype rec t = un<int, t>",
+        "type g<'a> = int\ntype m<'a, 'b> = g<('a as 'b)>\ntype rec t<'a> = (m<int, int> as 'a)",
+        "type rec t<'a> = (int as 'a)",
+    ] {
+        assert_eq!(
+            side.judge(text),
+            Verdict::Declined(ConstrainedRecursion),
+            "{text}"
+        );
+    }
+    for text in [
+        "type t<'a> = int constraint 'a = int",
+        "module M = {type t<'a> = {x: 'a} constraint 'a = int}",
+        // The arguments of `w` are nothing the constraint of `u` can refuse.
+        "type u<'a, 'b> = int constraint 'a = array<'b>\ntype w<'a> = u<array<'a>, 'a>\ntype rec t = {x: w<t>}",
+        "type u<'a> = int constraint 'a = int\ntype t = u<int>\ntype rec v = {x: t}",
+    ] {
+        side.check_only(text);
+        side.reset();
+    }
+    let text = "type t<'a> = int constraint 'a = int constraint 'a = string";
+    assert_eq!(side.judge(text), Verdict::Rejected);
 }
