@@ -163,8 +163,8 @@ impl Tree for TypedSignature {
 /// of it is made, since [`tree`] cannot decline (decision 162). Every item, every node
 /// the walk left, every pattern and every descriptor of its types is put to [`forms`], whose
 /// answers [`tree`] is built from. 1 step each, one load of the syntax for an expression,
-/// and `Checked::report`.
-pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing> {
+/// `Publisher::names_all` and `Checked::report`.
+pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Missing> {
     #[cfg(test)]
     let tick = crate::tc::steps::tick;
     #[cfg(not(test))]
@@ -214,6 +214,10 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
     // What the syntax and the patterns do not tell: see `Missing::Exception`.
     if rows.unbridged {
         return Some(Missing::Exception);
+    }
+    let worker = checked.worker();
+    if !(worker.publisher).names_all(&worker.scopes, &worker.st.foreign) {
+        return Some(Missing::Unnamed);
     }
     match checked.report(unit) {
         Ok(warnings) if warnings.is_empty() => None,

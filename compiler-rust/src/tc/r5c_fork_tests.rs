@@ -13,6 +13,7 @@ use super::decl_oracle::{
 use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
+use super::{Declined, Stop};
 use crate::cmi::persistent_env::{
     CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
 };
@@ -289,6 +290,70 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
         }
     }
     none_differs(&wrong);
+}
+
+/// The modules in `W: S`, whose type is a named module type, and paths to them.
+fn behind_a_module_type() -> Library {
+    Library::new(&[
+        (
+            "Low",
+            "module M = {\ntype t = A | B(int)\ntype r = {x: int}\nexception Bad(t)\nlet v = A\nlet one = 1\nmodule N = {type u = Up(int)}\n}",
+        ),
+        (
+            "Mid",
+            "module type S = {module I = Low.M\nmodule J: {type t = C}}\nmodule W: S = {module I = Low.M\nmodule J = {type t = C}}\nmodule K = W.I\nmodule L = {module K = W.J}",
+        ),
+    ])
+}
+
+/// Every module of type `S` has the items `S` declares, so what is read through one is not
+/// named by the item found: it is `Mid.W.I.t` and no `Mid.I.t`. The unit goes by the old
+/// road, also when it opens the module or gives it a name, whatever kind of item it reads.
+#[test]
+fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
+    let library = behind_a_module_type();
+    let mut wrong = Vec::new();
+    for text in [
+        "let a = Mid.W.I.A",
+        "let a = Mid.W.J.C",
+        "let a = Mid.W.I.N.Up(1)",
+        "let a = {Mid.W.I.x: 1}",
+        "let f = (r: Low.M.r) => r.Mid.W.I.x",
+        "let f = x => switch x { | Mid.W.I.A => 1 | Mid.W.I.B(n) => n }",
+        "let f = x => switch x { | {Mid.W.I.x: n} => n }",
+        "let a = Mid.W.I.Bad(Low.M.A)",
+        "let a = Mid.W.I.v",
+        "let a = (x: Mid.W.I.t) => x",
+        "open Mid.W.I\nlet a = A",
+        "open Mid.W.I.N\nlet a = Up(1)",
+        "open Mid\nlet a = W.J.C",
+        "let f = () => {open Mid.W.J\nC}",
+        "module X = Mid.W.I\nlet a = X.A",
+        "module X = Mid.W.I.N\nlet a = X.Up(1)",
+        "let f = () => {module X = Mid.W.I\nX.one}",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        let same = both(&library.registry, options, false, text);
+        match same.map(|same| (same.road == Road::Old, same.answer, same.error)) {
+            Ok((true, Some(Ok(Err(Stop::Declined(Declined::AbstractModule)))), None)) => {}
+            Ok((old, answer, error)) => {
+                wrong.push(format!("{text}\n--- old road {old}, {answer:?}, {error:?}"));
+            }
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// An alias of such a module has a path of its own.
+#[test]
+fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
+    let texts = [
+        "let a = Mid.K.A",
+        "let a = (Mid.L.K.C, Mid.K.N.Up(1), {Mid.K.x: 1}, Mid.K.v)",
+        "let f = x => switch x { | Mid.K.A => 1 | Mid.K.B(n) => n }",
+    ];
+    compile_as_todays(&behind_a_module_type(), &[&[]], &texts);
 }
 
 /// What the typed tree has no form for yet, in an expression, a pattern, a declaration, or
