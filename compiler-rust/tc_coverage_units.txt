@@ -179,7 +179,7 @@ tests/tests Compiled tests/tests/src/EmptyRecord.res
 tests/tests Checked tests/tests/src/EnvUnifiedOps.res
 tests/tests Compiled tests/tests/src/Equality_over_optimization.res
 tests/tests Checked tests/tests/src/ExternalArity.res
-tests/tests AliasedLocalType tests/tests/src/ExternalScopeShadow.res
+tests/tests Checked tests/tests/src/ExternalScopeShadow.res
 tests/tests Checked tests/tests/src/ExternalShadow.res
 tests/tests Checked tests/tests/src/FFI.res
 tests/tests ModuleType tests/tests/src/Import.res
@@ -218,7 +218,7 @@ tests/tests Include tests/tests/src/acyc/a4_a5.res
 tests/tests Module tests/tests/src/acyc/x.res
 tests/tests Checked tests/tests/src/adt_optimize_test.res
 tests/tests Module tests/tests/src/advanced_types_test.res
-tests/tests AliasedLocalType tests/tests/src/alias_chain_constructor_direct.res
+tests/tests Checked tests/tests/src/alias_chain_constructor_direct.res
 tests/tests Module tests/tests/src/alias_chain_constructor_functor.res
 tests/tests InlineRecord tests/tests/src/alias_chain_constructor_local.res
 tests/tests ExtensibleType tests/tests/src/alias_chain_constructor_unit.res
@@ -417,7 +417,7 @@ tests/tests Checked tests/tests/src/ffi_arity_test.res
 tests/tests Checked tests/tests/src/ffi_array_test.res
 tests/tests Checked tests/tests/src/ffi_js_test.res
 tests/tests Checked tests/tests/src/ffi_splice_test.res
-tests/tests AliasedLocalType tests/tests/src/ffi_test.res
+tests/tests Checked tests/tests/src/ffi_test.res
 tests/tests Checked tests/tests/src/fib.res
 tests/tests Checked tests/tests/src/field_alias_scope_test.res
 tests/tests Checked tests/tests/src/field_alias_scope_types.res
@@ -859,7 +859,7 @@ tests/tests Checked tests/tests/src/polyvar_external_arg_test.res
 tests/tests Include tests/tests/src/polyvar_test.res
 tests/tests Checked tests/tests/src/ppx_apply_test.res
 tests/tests Checked tests/tests/src/pq_test.res
-tests/tests AliasedLocalType tests/tests/src/pr6726.res
+tests/tests Checked tests/tests/src/pr6726.res
 tests/tests Checked tests/tests/src/prepend_data_ffi.res
 tests/tests Checked tests/tests/src/print_alpha_test.res
 tests/tests Compiled tests/tests/src/privateRecordMutation.res

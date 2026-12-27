@@ -17,7 +17,8 @@ impl<'a> Walker<'a> {
     /// `transl_exception` (compiler/ml/typedecl.ml:1898-1918) without the binding:
     /// the member row of the exception. The type variables named before are
     /// forgotten (1899), and the ones its arguments name must be known, so `'a` and
-    /// `_` are errors there. An inline record declines (R6e), and a stated result (R6c).
+    /// `_` are errors there; a row or an object that is open has one without a name
+    /// (1909). An inline record declines (R6e), and a stated result (R6c).
     ///
     /// The scope of its attributes is around all of it (1797).
     ///
@@ -67,6 +68,10 @@ impl<'a> Walker<'a> {
                 self.annot.c.g.end_def();
                 for &ty in &self.decls.types[types..] {
                     self.annot.c.generalize(ty);
+                }
+                if !self.decls.no_variable(self.annot.c, types)? {
+                    let kind = ErrorKind::UnboundVariableInExtension;
+                    return Err(self.refuse(kind, declared.pext_loc.0, NONE));
                 }
                 (types as u32, arguments.len())
             }

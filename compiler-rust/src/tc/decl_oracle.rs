@@ -2365,7 +2365,16 @@ pub(crate) fn unit_of<'a>(arena: &'a ParseArena, structure: &'a [StructureItem])
 }
 
 impl NewSide {
+    /// One that also decides the recursive groups with a constraint, which a
+    /// build declines ([`super::Declined::ConstrainedRecursion`]).
     pub fn new() -> NewSide {
+        let mut side = NewSide::as_built();
+        side.worker.decls.decides_constrained_recursion = true;
+        side
+    }
+
+    /// One that answers what a build is answered.
+    pub fn as_built() -> NewSide {
         NewSide {
             worker: Worker::new(),
             units: Published::default(),
@@ -2682,8 +2691,10 @@ impl NewSide {
 
     /// The path of a type of another unit, as its row spells it.
     pub fn foreign_path(&self, type_index: u32) -> String {
-        let Worker { scopes, st, .. } = &self.worker;
-        nested_values::foreign_path(scopes, st, &[], type_index)
+        let Worker {
+            scopes, decls, st, ..
+        } = &self.worker;
+        nested_values::foreign_path(scopes, decls, st, &[], type_index)
     }
 
     /// The types of a declaration as text, nodes and variables numbered in

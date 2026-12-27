@@ -2451,7 +2451,7 @@ impl Checker {
             }
             current = next;
         };
-        if row.name == NONE || self.types.info(row.name).scope <= level {
+        if row.name == NONE || self.types.level_of(self.types.info(row.name)) <= level {
             return node;
         }
         self.unname_row(ty, row)
@@ -4712,17 +4712,15 @@ impl Checker {
         let newtype = self.types.newtypes.len() as u32;
         let newtype_level = self.newtype_level;
         self.types.newtypes.push(Newtype { level: newtype_level, expansion_level: newtype_level });
+        let scope = self.types.add_scope(newtype_level);
         self.types.rows.push(TypeInfo {
             manifest: NONE,
-            scope: newtype_level,
+            scope,
             newtype,
             arity: 0,
             flags: NEWTYPE,
             reserved: 0,
         });
-        if newtype_level != 0 {
-            self.types.scoped += 1;
-        }
         // `Env.add_local_type` (compiler/ml/ctype.ml:1823). (R3s)
         self.gadt |= super::unify::GADT_LOCAL;
         let b = self.g.lists.len() as u32;
@@ -5054,7 +5052,8 @@ impl Checker {
             let newtype = self.types.newtypes[row.newtype as usize];
             (newtype.level, newtype.expansion_level)
         } else {
-            (row.scope, row.scope)
+            let level = self.types.level_of(row);
+            (level, level)
         }
     }
 
@@ -6607,6 +6606,7 @@ mod tests {
         if let Some(scope) = scope {
             let row = c.extras.variants.len() - 1;
             c.extras.variants[row].name = 0;
+            let scope = c.types.add_scope(scope);
             c.types.rows.push(TypeInfo { manifest: NONE, scope, newtype: NONE, arity: 0, flags: 0, reserved: 0 });
         }
         let mut first = last;

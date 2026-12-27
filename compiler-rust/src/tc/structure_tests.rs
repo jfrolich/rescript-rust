@@ -440,6 +440,14 @@ fn exceptions_and_loops_around_structures() {
                 true,
             ),
             ("module M = {exception E = Nope}", false),
+            // A variable without a name.
+            ("module M = {exception E([> #a])}", false),
+            ("let f = () => {exception E([> #a])\n1}", false),
+            ("type t = [#a]\nexception E([> t])", false),
+            (
+                "exception E([#a], {\"a\": int}, int => int)\nexception F = E",
+                true,
+            ),
             // A loop goes on in a module in it, and ends at a function.
             (
                 "let f = () => while true {module M = {let x = {break}}\n()}",
@@ -651,6 +659,101 @@ fn a_variable_left_weak_is_not_filled_by_a_later_type() {
     );
 }
 
+/// The same path before and after what changes its meaning: a new module of the name,
+/// an open that has one, a scope that is left. A later use has its own answer.
+#[test]
+fn a_path_that_means_something_else_later() {
+    judged(
+        &[
+            (
+                "module M = {let x = 1}\nmodule P = {let a: int = M.x\nmodule M = {let x = \"\"}\nlet b: string = M.x}\nlet c: int = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule P = {let a: int = M.x\nmodule M = {let x = \"\"}\nlet b: int = M.x}",
+                false,
+            ),
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet a: int = M.x\nopen O\nlet b: string = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet a: int = M.x\nopen O\nlet b: int = M.x",
+                false,
+            ),
+            // The open is left again.
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet a: int = M.x\nlet b: string = {open O\nM.x}\nlet c: int = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet b: string = {open O\nM.x}\nlet c: string = M.x",
+                false,
+            ),
+            (
+                "module M = {let x = 1}\nlet a: int = M.x\nlet b: string = {module M = {let x = \"\"}\nM.x}\nlet c: int = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nlet a: int = M.x\nlet b: int = {module M = {let x = \"\"}\nM.x}",
+                false,
+            ),
+            // A unit, then a module of its name.
+            (
+                "let a: int = Dep.v\nmodule Dep = {let v = \"\"}\nlet b: string = Dep.v",
+                true,
+            ),
+            (
+                "let a: int = Dep.v\nmodule Dep = {let v = \"\"}\nlet b: int = Dep.v",
+                false,
+            ),
+            (
+                "module N = Dep.Sub\nlet a: string = N.u\nmodule P = {module N = Dep.Sub.Deep\nlet b = N.d}",
+                true,
+            ),
+            (
+                "module N = Dep.Sub\nlet a: string = N.u\nmodule P = {module N = Dep.Sub.Deep\nlet b = N.u}",
+                false,
+            ),
+            // Types, constructors and labels go through the same modules.
+            (
+                "let a = Dep.A\nmodule Dep = {type t = A(int)}\nlet b = Dep.A(1)",
+                true,
+            ),
+            (
+                "let a = Dep.A\nmodule Dep = {type t = A(int)}\nlet b = Dep.A",
+                false,
+            ),
+            (
+                "type a = Dep.t\nmodule Dep = {type t = int}\nlet b: Dep.t = 1",
+                true,
+            ),
+            (
+                "let a = {Dep.x: 1, y: \"\"}\nmodule Dep = {type r = {x: string}}\nlet b = {Dep.x: \"\"}",
+                true,
+            ),
+            (
+                "let a = {Dep.x: 1, y: \"\"}\nmodule Dep = {type r = {x: string}}\nlet b = {Dep.x: 1}",
+                false,
+            ),
+            // Two paths that end alike.
+            (
+                "module P = {module M = {let x = 1}}\nmodule Q = {module M = {let x = \"\"}}\nlet a: int = P.M.x\nlet b: string = Q.M.x\nlet c: int = P.M.x",
+                true,
+            ),
+            (
+                "module P = {module M = {let x = 1}}\nmodule Q = {module M = {let x = \"\"}}\nlet a: int = P.M.x\nlet b: int = Q.M.x",
+                false,
+            ),
+            (
+                "module M = {let x = 1\nmodule M = {let x = \"\"}}\nlet a: int = M.x\nlet b: string = M.M.x\nlet c: int = M.x",
+                true,
+            ),
+        ],
+        "",
+    );
+}
+
 /// The warnings of modules and opens: place, text and order.
 #[test]
 fn the_warnings_of_modules_and_opens() {
@@ -699,6 +802,14 @@ fn the_warnings_of_modules_and_opens() {
         "let a = {module M = {type t = P | Q\nlet v = x => switch x {| Q => 1 | _ => 2}}\n1}",
         "let a = {module M = {type t = P | Q(int)\nlet v = x => switch x {| (P, Q(_)) => 1 | (_, _) => 2}}\n1}",
         "let a = {module M = {module N = {type t = P | Q}\nlet v = x => switch x {| N.Q => 1 | N.P => 2 | _ => 3}}\n1}",
+        // Each use of a path counts and is reported at its own place, also when the
+        // path was used before: a deprecated module twice, each open used, and the
+        // module that an open hides.
+        "let a = Dep.Old.o\nlet b = Dep.Old.o",
+        "module O = {module M = {let x = 1}}\nlet a = {open O\nM.x}\nlet b = {open O\nM.x}",
+        "module O = {module M = {let x = 1}}\nlet a = {open O\nM.x}\nlet b = {open O\n1}",
+        "module M = {let x = 1}\nmodule O = {module M = {let x = 2}}\nlet a = M.x\nopen O\nlet b = M.x\nlet c = M.x",
+        "let f = () => {module M = {let x = 1}\nM.x}\nlet g = () => {module M = {let x = 1}\n1}",
     ] {
         let old = todays_reports(&library, &[], text);
         let new = new_reports(&mut side, &[], text);
@@ -878,19 +989,21 @@ fn the_row_of_a_fixed_type_in_modules() {
 fn what_is_published() {
     // Nothing with a module or an `open` has a typed tree, whatever is published.
     for (text, published) in [
-        ("open Dep\ntype a = int\nlet b = v\ntype c = int", true),
-        ("type a = int\nlet b = {open Dep\nv}\ntype c = int", true),
-        ("module M = {let x = 1}\nlet y = 1", false),
-        ("%%private(let x = 1)", false),
-        ("let f = () => {module N = Dep\n1}", false),
+        ("open Dep\ntype a = int\nlet b = v\ntype c = int", Some(3)),
+        ("type a = int\nlet b = {open Dep\nv}\ntype c = int", Some(3)),
+        ("module M = {let x = 1}\nlet y = 1", Some(3)),
+        ("module N = Dep\nlet y = N.v", Some(2)),
+        // A hidden module is no item, nor is what is in it.
+        ("%%private(let x = 1)", Some(0)),
+        ("let f = () => {module N = Dep\n1}", None),
         // The exception of a local module is no item of the unit.
         (
             "type a = int\nlet f = () => {module M = {exception E}\nM.E}\nexception E(int)",
-            true,
+            Some(3),
         ),
         (
             "type a = int\nlet f = () => {module M = {type t = A\nlet x = 1}\nM.x}\ntype b = string",
-            true,
+            Some(3),
         ),
     ] {
         let library = Library::new(&[("Dep", DEP)]);
@@ -904,12 +1017,7 @@ fn what_is_published() {
             let items = &segment.signature.ordered_items;
             items.len()
         });
-        let expected = if published {
-            Ok(3)
-        } else {
-            Err(Declined::Module)
-        };
-        assert_eq!(segment, expected, "{text}");
+        assert_eq!(segment, published.ok_or(Declined::Module), "{text}");
     }
 }
 
@@ -923,7 +1031,13 @@ type Shape = (&'static str, u64, fn(usize) -> String);
 /// At 1,000 and 10,000: the steps are linear and the stack is not used.
 #[test]
 fn structures_cost_what_they_have() {
-    let shapes: [Shape; 8] = [
+    let shapes: [Shape; 9] = [
+        ("uses of one path", 19, |n| {
+            format!(
+                "module M = {{module N = {{module O = {{let x = 1}}}}}}\nlet y = [{}]",
+                "M.N.O.x, ".repeat(n)
+            )
+        }),
         ("modules one after another", 60, |n| {
             (0..n)
                 .map(|i| format!("module M{i} = {{let x = 1}}\n"))
@@ -1227,7 +1341,7 @@ fn an_inferred_row_takes_the_name_of_a_variant() {
 }
 
 /// n modules that each have an alias, a type through it and a weak variable: each looks at
-/// its own types when it ends. Wrong body: `scope_aliases` over every type of other units.
+/// its own types when it ends. Wrong body: `close_scopes` from the first scope of the unit.
 #[test]
 fn the_types_through_aliases_are_looked_at_once() {
     let library = Library::new(&[("Dep", "type t = A | B\nlet x = A")]);
@@ -1346,14 +1460,6 @@ fn an_open_hides_no_later_name_of_a_path() {
         "{module K = M2.M3\nK.x}",
     ] {
         let text = format!("{outside}{inside}let v = {{open M0\n{used}}}");
-        // A value through an alias of a module of the unit, as below.
-        if used.contains("module K") {
-            assert_eq!(
-                new(&mut side, &text),
-                Err(Stop::Declined(Declined::AliasedLocalType))
-            );
-            continue;
-        }
         let shadowed = |reports: Vec<String>| {
             let mut reports = reports.into_iter();
             reports.any(|report| report.contains("this open statement shadows the module"))
@@ -1368,12 +1474,10 @@ fn an_open_hides_no_later_name_of_a_path() {
 
 const ALIASED: &str = "module M2 = {type t = A | B(int)\ntype r = {a: int, b?: int, c: int}\ntype o = {d?: int}\ntype p<'a> = P('a)\nexception E(int)\nexception F\nlet v = A\ntype u = t}\nmodule M3 = M2\nmodule M4 = M3\n";
 
-/// A type of the unit reached through an alias of its module is named by the alias in
-/// OCaml (each of these run with it), and by the module here: it declines, whatever the
-/// way. To be answered once a type of the unit has a row under an `Instance` (R6d step 1,
-/// part 2).
+/// A type of the unit reached through an alias of its module is named by the alias, as in
+/// OCaml (each of these run with it).
 #[test]
-fn a_type_of_the_unit_through_an_alias_declines() {
+fn a_type_of_the_unit_through_an_alias_has_its_name() {
     let library = Library::new(&[]);
     let mut side = library.worker();
     for program in [
@@ -1416,11 +1520,16 @@ fn a_type_of_the_unit_through_an_alias_declines() {
     ] {
         let text = format!("{ALIASED}{program}");
         assert!(today(&library, &text), "{program}");
-        let answer = new(&mut side, &text);
+        // What declines for a reason of its own.
         let reason = match program {
             _ if program.contains("include") => Declined::Include,
-            _ => Declined::AliasedLocalType,
+            _ => {
+                let found = difference(&library, &mut side, &text, &mut LetThrough::default());
+                assert_eq!(found, None, "{program}");
+                continue;
+            }
         };
+        let answer = new(&mut side, &text);
         assert_eq!(answer, Err(Stop::Declined(reason)), "{program}");
     }
     // The module itself, and what names no type but `exn`.
@@ -1438,6 +1547,439 @@ fn a_type_of_the_unit_through_an_alias_declines() {
             None
         );
     }
+}
+
+/// The path of a type below an alias starts with the alias from the first component on that
+/// its module declares itself; any other stays (OCaml's answer to each, by the error of a
+/// value given another type). Wrong bodies: every path; the last component only; the path
+/// of the declaration.
+///
+/// Today's checker renames too much of what a module in the aliased one says: the last
+/// two words of such a program are its name and OCaml's.
+#[test]
+fn a_path_below_an_alias_starts_where_its_module_does() {
+    let library = Library::new(&[("Dep", "type t = D\nlet d = D")]);
+    let mut side = library.worker();
+    let nested = "module M = {type o = O\nmodule I = {type t = T(o)\nlet v = (T(O), O)}\nmodule J = {let v = I.T(O)}\nmodule K = I\nlet w = K.v}\n";
+    let phantom = "module T = {type t = X}\nmodule M = {type outer = O\nmodule K = T\nmodule I = {type base = A | B\ntype s<'ty> constraint 'ty = base\ntype o<'ty> constraint 'ty = outer}\ntype d<'ty> constraint 'ty = I.base\ntype i<'ty> constraint 'ty = K.t\ntype j<'ty> constraint 'ty = T.t}\nmodule N = M\n";
+    for (before, value, names, todays) in [
+        (
+            "module M = {type t = A\nlet v = A}\nmodule N = M\nmodule O = N\n",
+            "O.v",
+            &["O.t"][..],
+            None,
+        ),
+        (
+            "module M = {type t = A\ntype pair = (t, t)\nlet v: pair = (A, A)}\nmodule N = M\n",
+            "{let (a, _) = N.v\n[a, N.A]}",
+            &["N.t"],
+            None,
+        ),
+        (nested, "{module N = M\n()}", &[], None),
+        (
+            "NESTmodule N = M\n",
+            "N.I.v",
+            &["N.I.t", "M.o"],
+            Some(("N.o", "M.o")),
+        ),
+        ("NESTmodule N = M.I\n", "N.v", &["N.t", "M.o"], None),
+        (
+            "NESTmodule N = M\n",
+            "N.J.v",
+            &["M.I.t"],
+            Some(("N.I.t", "M.I.t")),
+        ),
+        ("NESTmodule N = M.J\n", "N.v", &["M.I.t"], None),
+        ("NESTmodule N = M\n", "N.w", &["N.K.t"], None),
+        (
+            "NESTmodule W = {module N = M}\nmodule Z = W\n",
+            "Z.N.K.v",
+            &["Z.N.K.t", "M.o"],
+            Some(("Z.N.o", "M.o")),
+        ),
+        (
+            "module M = {module B = Dep\nlet v = B.d}\nmodule N = M\n",
+            "N.v",
+            &["N.B.t"],
+            None,
+        ),
+        (
+            "module M = {let v = Dep.d}\nmodule N = M\n",
+            "N.v",
+            &["Dep.t"],
+            None,
+        ),
+        (
+            "module I = {type t = T}\nmodule K = I\nmodule M = {let v = K.T}\nmodule N = M\n",
+            "N.v",
+            &["K.t"],
+            None,
+        ),
+        (
+            "module M = {type t<'a> = L('a)\nlet mk = x => L(x)}\nmodule N = M\n",
+            "N.mk",
+            &["N.t"],
+            None,
+        ),
+        (
+            "module M = {type h = [#b | #c]\nlet v: h = #b}\nmodule N = M\n",
+            "N.v",
+            &["N.h"],
+            None,
+        ),
+        (
+            "module M = {type o = O\ntype t = {a: o, b?: o}}\nmodule N = M\n",
+            "x => (x.N.a, x.b)",
+            &["N.t", "N.o"],
+            None,
+        ),
+        (
+            "PHANmodule P = N\n",
+            "(x: (N.I.s<'a>, N.I.o<'b>, N.d<'c>, N.i<'e>, N.j<'f>)) => x",
+            &["N.I.base", "M.outer", "N.K.t", "T.t"],
+            Some(("N.outer", "M.outer")),
+        ),
+    ] {
+        let before = before.replace("NEST", nested).replace("PHAN", phantom);
+        let text = format!("{before}let f = {value}");
+        assert!(today(&library, &text), "{text}");
+        let found = difference(&library, &mut side, &text, &mut LetThrough::default());
+        match (todays, &found) {
+            (Some((name, ocamls)), Some(found)) => {
+                let (old, new) = found.split_once("\n  new   ").expect("both");
+                let (_, old) = old.split_once("\n  today ").expect("both");
+                assert_eq!(old.replace(name, ocamls), new, "{text}");
+            }
+            _ => assert_eq!((todays, &found), (None, &None), "{text}"),
+        }
+        let new = format!("{:?}", new_values(&mut side, &text, Ways::default()));
+        for name in names {
+            assert!(new.contains(name), "{text}\n  not {name}: {new}");
+        }
+    }
+}
+
+/// What a type was declared as is asked of the declaration, also below an alias: its
+/// representation, the names of its members, what is said of their uses, and what a
+/// constructor states. OCaml accepts all but the last four.
+#[test]
+fn a_type_below_an_alias_is_as_it_was_declared() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let module = "module M = {type t = A | B | C(int)
+type r = {a: int, @as(\"B\") b: string, mutable c?: int}
+@unboxed type u = S(string) | I(int)
+@tag(\"kind\") type k = K({\"x\": int}) | @as(\"l\") L
+type p = private {x: int}
+type rec g<_> = Int(int): g<int> | Str(string): g<string>
+@deprecated(\"use E\") exception D(t)
+exception E(t)
+type old = | @deprecated(\"no\") O | P
+type w = | V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8 | V9(t)
+type q = {q1: int, q2: int, q3: int, q4: int, q5: int, q6: int, q7: int, q8: int, q9: t}
+@deprecated(\"gone\") type z = Z}
+module N = M
+";
+    for program in [
+        "let f = x => switch x {| N.A => 1 | N.B => 2 | N.C(n) => n}",
+        "let f = x => switch x {| N.A => 1 | M.B => 2}",
+        "let f = x => switch x {| M.A => 1 | N.A => 2 | N.B | M.C(_) => 3}",
+        "let f = x => switch x {| N.S(s) => s | N.I(_) => \"\"}",
+        "let f = x => switch x {| N.K(o) => o[\"x\"] | N.L => 0}",
+        "let f = (x: N.r) => {let {a, b} = x\n(a, b, x.c)}",
+        "let f = (x: N.r) => {...x, a: 2}",
+        "let f = (x: N.r) => x.c = Some(1)",
+        "let f = ({N.a: a}) => a",
+        "let f = {N.a: 1, b: \"\"}",
+        "let f = (x: N.p) => x.x",
+        "let f = x => switch x {| N.V1 => 1 | N.V9(N.A) => 2 | _ => 3}",
+        "let f = N.V9(A)",
+        "let f = x => {...x, N.q9: A}",
+        "let f = {N.q9: B, q1: 1, q2: 2, q3: 3, q4: 4, q5: 5, q6: 6, q7: 7, q8: 8}",
+        "let f = x => switch x {| N.Int(n) => n}",
+        "let f = N.Str(\"\")",
+        "let f = N.D(A)",
+        "let f = x => switch x {| N.D(y) | N.E(y) => y | _ => N.B}",
+        "let f = x => switch x {| M.E(A) => 1 | N.E(A) => 2 | _ => 3}",
+        "let f = N.O",
+        "let f = (x: N.z) => x",
+        "let f = N.Z",
+        "type a = N.t = A | B | C(int)\nlet f = (x: a): M.t => x\nlet g = (A: a)",
+        "type a = N.r = {a: int, @as(\"B\") b: string, mutable c?: int}\nlet f = (x: a) => x.a",
+        "type rec a<'x> = N.g<'x> = Int(int): a<int> | Str(string): a<string>",
+        "exception F = N.E\nlet f = F(N.A)",
+        "module P = {type a = N.t = A | B | C(int)}\nmodule Q = P\nlet f = [Q.A, N.B, M.C(1)]",
+        "let f = (x: N.t) => (x :> M.t)",
+        "let f = (x: N.p) => {...x, x: 1}",
+        "let f = {N.x: 1}",
+        "let f = {N.a: 1}",
+        "type a = N.t = A | B",
+    ] {
+        let text = format!("{module}{program}");
+        let old = today(&library, &text);
+        match new(&mut side, &text) {
+            Ok(()) => {
+                assert!(old, "{program}");
+                let found = difference(&library, &mut side, &text, &mut LetThrough::default());
+                assert_eq!(found, None, "{program}");
+            }
+            Err(Stop::Error) => assert!(!old, "{program}"),
+            Err(Stop::General) => panic!("{program}"),
+            Err(Stop::Declined(reason)) => {
+                let expected = match program {
+                    _ if program.contains("N.Int(n)") => Declined::GadtMatch,
+                    _ if program.contains(":>") => Declined::Coercion,
+                    _ => panic!("{reason:?}: {program}"),
+                };
+                assert_eq!(reason, expected, "{program}");
+            }
+        }
+    }
+}
+
+/// A type of the unit named by an alias leaves the scope of the alias, or meets a
+/// variable from before it, by the name of its own module. Each run with OCaml.
+#[test]
+fn a_type_of_the_unit_leaves_its_alias_by_the_name_of_its_module() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    for (program, name, alias) in [
+        (
+            "module A = {type t = X\ntype p = (t, t)}\nmodule M = {module N = A\nlet r = ref(N)\nlet x: N.p = (N.X, N.X)}\nlet () = M.r.contents = S(M.x)\nlet a = M.r",
+            "(A.t)",
+            "N.t",
+        ),
+        (
+            "module A = {type t = X}\nlet a = ref(N)\nmodule N = A\nlet () = a.contents = S(N.X)",
+            "(A.t)",
+            "(N.t)",
+        ),
+        (
+            "let a = ref(N)\nmodule A = {type t<'a> = int}\nmodule N = A\nlet x: N.t<opt<int>> = 1\nlet () = a.contents = S(x)",
+            "(int)",
+            "",
+        ),
+        (
+            "module A = {type t = X}\nlet f = () => {module L = {module N = A\nlet x = N.X}\nL.x}",
+            "(A.t)",
+            "N.t",
+        ),
+        (
+            "module A = {type t = X\nlet v = X}\nlet a = ref(N)\nmodule N = A\nlet () = a.contents = S(N.v)",
+            "(A.t)",
+            "(N.t)",
+        ),
+        (
+            "module O = {type t = A\ntype p = (t, t)}\nlet f = () => {module L = O\n(x: L.t, y: L.p) => (x, y)}",
+            "(O.t)",
+            "L.t",
+        ),
+    ] {
+        let text = format!("{CELL}{program}");
+        assert!(today(&library, &text), "{program}");
+        let found = difference(&library, &mut side, &text, &mut LetThrough::default());
+        assert_eq!(found, None, "{program}");
+        let new = format!("{:?}", new_values(&mut side, &text, Ways::default()));
+        assert!(new.contains(name), "{program}\n  not {name}: {new}");
+        assert!(alias.is_empty() || !new.contains(alias), "{program}: {new}");
+    }
+    let later =
+        "let r = ref(N)\nmodule A = {type t = X}\nmodule N = A\nlet () = r.contents = S(N.X)";
+    let text = format!("{CELL}{later}");
+    assert!(!today(&library, &text));
+    assert_eq!(new(&mut side, &text), Err(Stop::Error));
+}
+
+/// A name without a path is not read from the module of the path before it, also when
+/// a `let` first asks whether its pattern states a type (`Walker::names_stated`). The
+/// first four have a type outside of modules that an alias would have to copy.
+#[test]
+fn a_bare_name_is_not_read_from_the_alias_before_it() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let module = "module M = {type t = K(int)\nlet v = K(1)}\nmodule N = M\n";
+    for program in [
+        "type z = N.t = K(int)\nlet f = z => {let x = N.v\nlet K(y) = z\n(x, y)}",
+        "type z = M.t = K(int)\nlet f = z => {let x = (N.v: N.t)\nlet K(y) = z\n(x, y, z)}",
+        "type z<'a> = Z(int) constraint 'a = int\nlet f = z => {let x = N.v\nlet Z(y) = z\n(x, y)}",
+        "type z<'a> = Z('a, int) constraint 'a = N.t\nlet f = z => {let x = N.v\nlet Z(w, y) = z\n(x, y, w)}",
+        "type z = Z(int)\nlet f = z => {let x = N.v\nlet Z(y) = z\n(x, y, z)}",
+        "open M\nlet f = () => {let x = N.v\nlet K(y) = v\n(x, y)}",
+    ] {
+        let text = format!("{module}{program}");
+        assert!(today(&library, &text), "{program}");
+        let found = difference(&library, &mut side, &text, &mut LetThrough::default());
+        assert_eq!(found, None, "{program}");
+    }
+}
+
+/// Each program below `module N = M`: accepted or refused as by OCaml, which each was
+/// run with, and otherwise as by today's checker.
+fn below_an_alias(module: &str, programs: &[&str]) {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for program in programs {
+        let text = format!("{module}{program}");
+        let old = today(&library, &text);
+        let new = new(&mut side, &text);
+        match (old, &new) {
+            (true, Ok(())) => {
+                let through = &mut LetThrough::default();
+                wrong.extend(difference(&library, &mut side, &text, through));
+            }
+            (false, Err(Stop::Error)) => {}
+            _ => wrong.push(format!("{program}\n  today {old}, new {new:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// The spelling through an alias is an abbreviation of the type, whatever that is: a
+/// coercion compares their arguments by variance. Four are refused.
+#[test]
+fn a_coercion_goes_through_the_alias_of_a_module() {
+    let module = "module M = {type p<+'a> = P('a)\ntype n<-'a> = C('a => int)\ntype q<+'a>\ntype pi = private int\ntype r = private {x: int}\ntype i = I\nexternal pa: unit => p<[#a]> = \"pa\"\nexternal nab: unit => n<[#a | #b]> = \"nab\"\nexternal qa: unit => q<[#a]> = \"qa\"\nexternal piv: unit => pi = \"piv\"\nexternal o: unit => p<{\"a\": int, \"b\": int}> = \"o\"}\nmodule N = M\nmodule K = N\n";
+    below_an_alias(
+        module,
+        &[
+            "let v = (M.pa() :> N.p<[#a | #b]>)",
+            "let v = (N.pa() :> M.p<[#a | #b]>)",
+            "let v = (N.pa() :> K.p<[#a | #b]>)",
+            "let v = (N.pa() :> N.p<[#a | #b]>)",
+            "let v = (M.nab() :> N.n<[#a]>)",
+            "let v = (M.qa() :> N.q<[#a | #b]>)",
+            "let v = (N.qa() :> M.q<[#a | #b]>)",
+            "let v = (M.piv() :> N.pi)",
+            "let v = (N.piv() :> int)",
+            "let v = (N.piv() :> M.pi)",
+            "let v = (M.o() :> N.p<{\"a\": int}>)",
+            "let v = ((f: M.p<[#a]> => int) => f :> (N.p<[#a]> => int) => int)",
+            "let v = (N.P(1) :> M.p<int>)",
+            "let v = (M.P(1) :> N.p<int>)",
+            "let v = x => (x :> N.p<int>)",
+            "let v = (M.I :> N.i)",
+            "let v = (N.I :> M.i)",
+            "let v = (x: M.p<[#a]>) => (x :> N.p<[#a | #b]>)",
+            "let v = (x: array<M.pi>) => (x :> array<N.pi>)",
+            "let v = (x: N.p<[#a | #b]>) => (x :> M.p<[#a]>)",
+            "let v = (x: int) => (x :> N.pi)",
+            "let v = (x: M.n<[#a]>) => (x :> N.n<[#a | #b]>)",
+            "let v = (x: (M.p<[#a]> => int) => int) => (x :> (N.p<[#a | #b]> => int) => int)",
+        ],
+    );
+}
+
+/// Named and open variants, abbreviations, constrained parameters and private rows. Four
+/// are refused.
+#[test]
+fn what_a_type_below_an_alias_stands_for() {
+    let module = "module M = {type h = [#b | #c]\ntype ab = int\ntype pair<'a> = ('a, int)\ntype c<'a> = 'b constraint 'a = array<'b>\ntype d<'a> = D('a) constraint 'a = array<'b>\ntype t = private [> #a | #b]\ntype o = private {.. \"x\": int}\nlet open_h = (x: [> h]) => x\nlet some_h = (x: [< h]) => x\nlet n: ab = 1\nlet p: pair<ab> = (1, 1)\nexternal t: unit => t = \"t\"\nexternal o: unit => o = \"o\"\nlet end_ = (x: t) => switch x {| #a => #a | y => y}}\nmodule N = M\n";
+    below_an_alias(
+        module,
+        &[
+            "let v = N.open_h",
+            "let v = N.some_h",
+            "module P = {module K = M\nlet v: K.ab = 1\nlet w: K.pair<K.ab> = (1, 1)}\nmodule Q = P\nlet v = Q.v\nlet w = Q.w",
+            "let v = N.n",
+            "let v = N.p",
+            "let v = (x: N.c<array<int>>): int => x",
+            "let v = (x: N.c<array<string>>): M.c<array<string>> => x",
+            "let v = (x: N.d<array<int>>) => switch x {| N.D(y) => y}",
+            "let v = N.D([1])",
+            "let v = (x: N.t): M.t => x",
+            "let v = (x: M.o): N.o => x",
+            "let v = (x: N.t) => switch x {| #a => #a | y => y}",
+            "let v = (x: N.o) => x[\"x\"]",
+            "let v = N.t()",
+            "let v = (N.t() :> [> #a | #b])",
+            "let v = (N.o() :> {..\"x\": int})",
+            "let v = N.end_",
+            "let v = (x: N.t) => (x :> [> #a | #b])",
+            "let v = [N.t(), M.t()]",
+            "let v = [N.o(), M.o()]",
+            "module K = N\nlet v = [K.t(), M.t()]",
+            "let v: N.t = #a",
+            "let v = (x: N.c<array<int>>): string => x",
+            "let v = N.D(1)",
+            "let v = (x: N.d<int>) => x",
+            "let v = (x: N.t): N.h => x",
+        ],
+    );
+}
+
+/// A value whose type ends in the row of a private type.
+#[test]
+fn a_value_below_an_alias_that_ends_in_a_private_row() {
+    let module = "module P = {module M = {type t = private [> #a | #b]\nexternal t: t = \"%t\"\ntype o = private {.. \"x\": int}\nexternal o: o = \"%o\"}\nlet w = (M.t :> [> #a | #b])\nlet z = (M.o :> {.. \"x\": int})}\nmodule Q = P\n";
+    below_an_alias(
+        module,
+        &[
+            "let v = Q.w\nlet y = Q.z",
+            "let l = [Q.w, (Q.M.t :> [> #a | #b])]",
+            "let l = (x: Q.M.t) => [Q.w, x]",
+        ],
+    );
+}
+
+/// An abbreviation below an alias in a module that has an alias itself.
+#[test]
+fn an_abbreviation_below_an_alias_of_an_alias() {
+    let module = "module M = {type o = O\ntype k = array<o>\nexternal v: unit => k = \"v\"\nmodule I = {type k = array<o>}}\nmodule N = M\n";
+    below_an_alias(
+        module,
+        &[
+            "module Q = {type t = {x: N.k, y: N.I.k}\nlet f = r => (r.x, r.y)}\nmodule R = Q\nlet f = (r: R.t) => (r.x, r.y)\nlet g = R.f",
+            "module Q = {module N2 = N\ntype t = N2.k\nexternal w: unit => N2.k = \"w\"}\nmodule R = Q\nlet v = R.w()\nlet f = (x: R.t) => x",
+        ],
+    );
+}
+
+/// An external below an alias has the rule of its primitive (`Walker::scheme_through`):
+/// what a `%raise` gives stays general, what another external gives does not.
+#[test]
+fn an_external_below_an_alias_has_its_rule() {
+    let module = "type cell<'a> = {mutable contents: 'a}\nmodule M = {type t = A\nexternal r: t => cell<'a> = \"%raise\"\nexternal c: (t => cell<'a>) => t => cell<'a> = \"%component_identity\"\nexternal ig: (t => 'a) => unit = \"%ignore\"\nexternal o: t => cell<'a> = \"other\"}\nmodule N = M\n";
+    below_an_alias(
+        module,
+        &[
+            "let v = N.r(N.A)\nlet a: cell<int> = v\nlet b: cell<string> = v",
+            "let v = N.o(N.A)\nlet a: cell<int> = v\nlet b: cell<string> = v",
+            "let g = (x: N.t): cell<'a> => N.r(x)\nlet v = N.c(g)\nlet a: cell<int> = v(N.A)\nlet b: cell<string> = v(N.A)",
+            "let g = (x: N.t) => 1\nN.ig(g)",
+        ],
+    );
+}
+
+/// What a match below an alias says of values that are one at run time.
+#[test]
+fn a_match_below_an_alias_knows_the_values_at_run_time() {
+    let module = "module M = {@unboxed type b = | @as(true) T | Bool(bool)\n@unboxed type s = | @as(\"a\") Aa | Str(string)}\nmodule N = M\n";
+    below_an_alias(
+        module,
+        &[
+            "let f = x => switch x {| N.T => 1 | N.Bool(true) => 2 | N.Bool(false) => 3}",
+            "let f = x => switch x {| N.Str(\"a\") => 1 | N.Aa => 2 | _ => 3}",
+            "let f = x => switch x {| N.Str(\"a\") => 1 | N.Str(_) => 2}",
+            "let f = x => switch x {| N.Bool(true) => 1 | N.Bool(false) => 2}",
+        ],
+    );
+}
+
+/// A use through an alias is one of the type and the member that are declared.
+#[test]
+fn a_use_through_an_alias_is_one_of_the_declaration() {
+    let before = "external \\\"==\": ('a, 'a) => bool = \"%equal\"\nexternal throw: exn => 'a = \"%raise\"\n";
+    below_an_alias(
+        before,
+        &[
+            "let f = () => {module M = {type t = A | B}\nmodule N = M\nN.A == N.A}",
+            "let f = () => {module M = {type t = A | B\ntype u = U}\nmodule N = M\nlet g = (x: N.t) => x\nlet _ = g(B)\n1}",
+            "let f = () => {module M = {type t = A | B}\nmodule N = M\nlet g = x => switch x {| N.A => 1 | N.B => 2}\ng(M.A)}",
+            "let f = () => {module M = {type r = {a: int, b: int}}\nmodule N = M\nlet r = {N.a: 1, b: 2}\nr.a}",
+            "let f = () => {module M = {exception E(int)\nexception G}\nmodule N = M\nthrow(N.E(1))}",
+        ],
+    );
 }
 
 /// Warning 4 names the type with the modules the match does not stand in (each run with
@@ -1646,7 +2188,7 @@ fn what_leaves_a_scope_through_an_alias_is_not_accepted() {
         "module M = {module A = {type t = X\ntype p = (t, t)}\nmodule N = A\nlet r = ref(N)\nlet x: N.p = (N.X, N.X)}\nlet () = M.r.contents = S(M.x)",
     ] {
         let text = format!("{CELL}{program}");
-        assert!(new(&mut side, &text).is_err(), "{program}");
+        assert_eq!(new(&mut side, &text), Err(Stop::Error), "{program}");
         assert!(!today(&library, &text), "{program}");
     }
 }

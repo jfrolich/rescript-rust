@@ -1,0 +1,10 @@
+{
+  "name": "inlined_arm_values",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  },
+  "compiler-flags": ["-bs-cross-module-opt"]
+}
