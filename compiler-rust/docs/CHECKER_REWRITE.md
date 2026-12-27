@@ -15947,6 +15947,8 @@ The bytes of a type of thousands of constructors of which few are used are measu
      (parmatch.ml:1960), which can make a case impossible, and says warning 112 again, at the name. Until then the
      binder is kept and nothing else is asked, and a unit with a warning 112 declines (`RestOverlap`).
      `T` will be the type itself; OCaml looks its name up again.
+     *With GADTs* (10.29): a rest takes every value, so a match is answered as OCaml answers it without the rest. 3,678
+     generated programs agree; OCaml with the rest differs from that in 264 (K-3).
 346. **GADT rows.** A GADT constructor in a pattern declines, so no rest is typed under an equation yet. Nothing here is
      special to them. HANDED TO R6c: `record_rest_gadt_test.res` (accepted) and
      `super_errors/record_rest_gadt_escape.res` (refused) must give OCaml's answer once the constructor is taken. Without 342
@@ -17584,7 +17586,7 @@ and a cheap `instance_level`.
     *As built*: `Choice::arm` is `Checker::case_mark`, or none before the arm of the attempt.
 368. **Exhaustiveness** needs no new matrix. `exhaust_gadt` proposes, `possible` disposes, and the limit of 1,000 calls stays, with OCaml's way of counting them: past it a branch finds nothing. The counterexample is found again by name with a separator, as built: the two warnings in
     which OCaml confuses `C2` with `C28` are K-2 of CHECKER_DEPARTURES.md. `(However, ..)`, warnings 11, 12 and 56 come as built.
-    Cost: one attempt a proposed value and one a case. An attempt that splits `_` over `c` constructors makes up to `c` instances, so `n` cases with a `_` cost n*c, as in OCaml. Measured before anything is done about it.
+    Cost: one attempt a proposed value and one a case. An attempt that splits `_` over `c` constructors makes up to `c` instances, so `n` cases with a `_` cost n*c, as in OCaml. Measured, a check of the unit: pairs `(C, _)` over 100 constructors 6.8 million instructions, over 300 36 million; one case a constructor 2.7 and 8.1 million.
     *As built*: the arm of an attempt begins at its first constructor that states a result, so a match without one pays a test a choice. OCaml checks a copy of the type matched (4908-4913), of the level of the match; here the type itself is checked when it has no variable, and an attempt that comes to such a constructor under a type of an outer level begins again with a copy (`Walker::possible`).
     Inside an or-pattern such a constructor drops the part, so the or-pattern is split (1553). The two checks of a match on a GADT stand between the unification of the bodies and the end of its level (`Walker::check_stated_cases`).
 369. **The delayed checks** go to the arm around their match with `go_to`. They run in the order of the source, inner before outer, so all of them together walk the tree once: O(arms), not O(depth) a match.

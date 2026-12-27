@@ -239,9 +239,23 @@ impl<'a> Walker<'a> {
     ) -> Result<Option<u32>, Stop> {
         let warnings = self.annot.scopes.warnings.len();
         let (found, again) = self.attempt(pat, *expected, level, explode, mode)?;
-        if !again {
-            return Ok(found);
+        if again {
+            return self.attempt_with_a_copy(pat, expected, level, explode, mode, warnings);
         }
+        Ok(found)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attempt_with_a_copy(
+        &mut self,
+        pat: u32,
+        expected: &mut Ty,
+        level: u32,
+        explode: u32,
+        mode: PossibleMode,
+        warnings: usize,
+    ) -> Result<Option<u32>, Stop> {
         self.annot.scopes.warnings.truncate(warnings);
         *expected = copied_type(self.annot.c, *expected);
         let (found, _) = self.attempt(pat, *expected, level, explode, mode)?;
@@ -249,6 +263,7 @@ impl<'a> Walker<'a> {
     }
 
     /// One attempt of [`Walker::possible`], and whether it has to be made again.
+    #[inline]
     fn attempt(
         &mut self,
         pat: u32,
@@ -727,6 +742,7 @@ impl<'a> Walker<'a> {
     /// A constructor that states its result (1561-1599), in the arm of the attempt, which
     /// begins with the first one. OCaml gives every match that is checked the scope of one
     /// (`init_env`, 4817-4825); a match on a GADT has it already. (R6c)
+    #[inline(never)]
     fn stated_again(&mut self, member: u32, ty: Ty, level: u32) -> Result<(), Clash> {
         let c = &mut *self.annot.c;
         if !c.in_arm() {

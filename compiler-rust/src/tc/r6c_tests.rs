@@ -2154,7 +2154,38 @@ const WITNESSED: &str = "type rec t2<_, _> = AA: t2<int, int> | AB: t2<int, stri
     type rec part<_> = PI(int): part<int> | PA('a): part<'a>\n\
     type plain<'a> = L | M('a) | N('a, int)\n\
     type rcd<'a> = {u: 'a, v: int}\n\
+    type held<'a> = {p: g<'a>, q: option<'a>, n: int}\n\
+    type sqi = {q: option<int>, n: int}\n\
+    type sn = {n: int}\n\
     ";
+
+/// Records with a rest and OCaml's warnings of the same match without it: a rest takes
+/// every value. With it OCaml types the rest again in a counterexample and takes a clash
+/// for "cannot occur" (K-3 of CHECKER_DEPARTURES.md): it says nothing of the first,
+/// and that the second case of the second is unreachable.
+const RESTS: &[(&str, &str)] = &[
+    (
+        "let f = (type a, x: held<a>) => switch x { | {p: I(_), ...sqi as z} => 0 }",
+        "8:33:| {p: S(_), ...z}",
+    ),
+    (
+        "let f = (type a, x: held<a>) => switch x { | {p: I(_), ...sqi as z} => 0 | _ => 1 }",
+        "",
+    ),
+    (
+        "let f = (type a, x: held<a>) => switch x { | {p: I(_), ...sqi as z} => 0 | {p: S(_), _} => 1 }",
+        "",
+    ),
+];
+
+#[test]
+fn a_rest_beside_a_gadt_takes_every_value() {
+    let mut side = NewSide::new();
+    for &(program, ocaml) in RESTS {
+        let here = match_warnings(&mut side, &format!("{MATCHED}{WITNESSED}{program}\n"));
+        assert_eq!(here, ocaml, "{program}");
+    }
+}
 
 /// Matches whose missing and unused cases depend on what the constructors state, and
 /// OCaml's warnings 8, 11, 12 and 56: number, column and the case that is missing.
