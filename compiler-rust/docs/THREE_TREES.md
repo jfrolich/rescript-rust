@@ -9937,6 +9937,21 @@ but for the three cases at the end of 8
     the passes repaired it was 426. No such body is in the runtime, Belt or
     `tests/tests`, and none of their files changes.
 
+23. *A record pattern that names no field.* `{_}` and `{...rest}` match every
+    value. OCaml keeps a row with one below another pattern out of the matrix of
+    the rows that are left (`matcher_record`, `matching.ml:1602-1610`), so its
+    case is skipped where an earlier case has read the record. Below, OCaml's
+    program gives 9 for `{b: true, e: {q: B, o: A}, k: A}`; here it is 1, as with
+    `e: _` (`tests/build_tests/match_field_less_record`).
+
+    ```rescript
+    switch x {
+    | {e: {q: A, o: A}, b: true, k: _} => 0
+    | {b: _, e: {_}, k: A} => 1
+    | _ => 9
+    }
+    ```
+
 #### T6d: statements, functions, JSX and the program
 
 Status: built, and called by `emit/build.rs` (T6f):

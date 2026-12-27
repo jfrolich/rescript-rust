@@ -2069,6 +2069,11 @@ where
                     p,
                     prepend_row(fields.iter().map(|(_, _, f, _)| pa.pat(*f)), rem),
                 )),
+                // One that names no field, as in `matcher_record`.
+                PatternDesc::Tpat_record(fields2, _, _) if fields2.is_empty() => Ok((
+                    p,
+                    prepend_row(fields.iter().map(|(_, _, f, _)| pa.pat(*f)), rem),
+                )),
                 _ => Err(MatchError::NoMatch),
             },
         ),
@@ -6289,7 +6294,10 @@ fn matcher_record<'p>(
         PatternDesc::Tpat_or(_, _, _) => Err(MatchError::OrPat),
         PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => line(&[]),
         PatternDesc::Tpat_record(fields, _, _) => match (all_labels.first(), fields.first()) {
-            (None, None) => Ok(rem.to_vec()),
+            // `{_}` and `{...rest}` name no field and match every value, as `_`
+            // does. OCaml drops the row here (matcher_record, matching.ml:1602),
+            // and with it a case that matches (THREE_TREES 11.4).
+            (_, None) => line(&[]),
             (Some(lbl), Some((_, lbl2, _, _))) if same_label_count(pa.ctx, lbl, lbl2) => {
                 line(fields)
             }
