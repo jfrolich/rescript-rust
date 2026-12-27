@@ -530,15 +530,7 @@ fn todays_answer(library: &Library, opens: &[String], text: &str) -> Result<Vec<
 /// Those of today's.
 fn agreed(place: Place, types: &str, matches: &str) -> Result<Vec<String>, ()> {
     let both = |library: Library, opens: &[String], text: &str| {
-        let mut today = todays_answer(&library, opens, text);
-        if place == Place::Hidden {
-            // `report` does not write the module of a type in warning 4 yet: `M.v`.
-            for line in today.iter_mut().flatten() {
-                if line.starts_with("4 ") {
-                    *line = line.replace("to type M.", "to type ");
-                }
-            }
-        }
+        let today = todays_answer(&library, opens, text);
         let mut side = library.worker();
         let new = new_answer(&mut side, opens, text);
         match (&today, &new) {
