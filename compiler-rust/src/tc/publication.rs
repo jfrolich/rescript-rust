@@ -70,6 +70,9 @@ struct Places {
     /// By signature: the `modules` row of the structure it is, or `NONE` for
     /// the unit's own and for a module type's.
     owners: Vec<u32>,
+    /// By signature: whether a path from the unit leads to it, once
+    /// [`Places::has_path`] was asked. A module type has none.
+    paths: Vec<Option<bool>>,
     /// The path row of the unit, live for `ModulePlace::generation`'s reason.
     unit_path: (u32, u32),
 }
@@ -116,6 +119,7 @@ impl Places {
                 pools.modules.len()
             ],
             owners: vec![NONE; pools.signatures.len()],
+            paths: vec![None; pools.signatures.len()],
             unit_path: (0, NONE),
         };
         for (signature, items) in pools.signatures.iter().enumerate() {
@@ -155,6 +159,43 @@ impl Places {
             }
         }
         places
+    }
+
+    /// The structure `signature` stands in, [`NONE`] for the unit's own and for a module
+    /// type's. O(1).
+    fn around(&self, signature: u32) -> u32 {
+        match self.owners[signature as usize] {
+            NONE => NONE,
+            module => self.modules[module as usize].signature,
+        }
+    }
+
+    /// Whether modules alone are around what `signature` lists; [`NONE`] is no signature.
+    /// O(1), and once a worker 2 steps for each signature on the way.
+    fn has_path(&mut self, signature: u32) -> bool {
+        let mut at = signature;
+        let answer = loop {
+            match at {
+                NONE => break false,
+                // The unit's own.
+                0 => break true,
+                _ => {}
+            }
+            if let Some(known) = self.paths[at as usize] {
+                break known;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            at = self.around(at);
+        };
+        let mut from = signature;
+        while from != at {
+            #[cfg(test)]
+            super::steps::tick();
+            self.paths[from as usize] = Some(answer);
+            from = self.around(from);
+        }
+        answer
     }
 }
 
@@ -984,45 +1025,35 @@ impl Publisher {
         path
     }
 
-    /// Whether [`Publisher::components`] is the path of every type entered: false when one
-    /// is declared in a module type. 1 step a type, and 1 a module around it.
+    /// Whether [`Publisher::components`] is the path of every type entered: false when a
+    /// type, or the alias it is spelled through, is declared in a module type. 1 step a
+    /// type and a module of [`Instances::modules`], and [`Places::has_path`].
+    ///
+    /// [`Instances::modules`]: super::instance::Instances::modules
     pub(super) fn names_all(&mut self, scopes: &Scopes, foreign: &ForeignTypes) -> bool {
-        foreign.rows.iter().all(|row| {
+        // The type itself, and the first module of each spelling; what comes after that is
+        // found in it. An alias of this unit has a path.
+        let types = foreign.rows.iter().filter(|row| {
             #[cfg(test)]
             super::steps::tick();
-            // The module its path starts with, or the type itself.
-            let start = (row.instance != NONE).then(|| {
-                let modules = &foreign.instances.modules;
-                let module = foreign.instances.instances[row.instance as usize].module;
-                let mut name = modules[module as usize];
-                while name.parent != NONE {
-                    #[cfg(test)]
-                    super::steps::tick();
-                    name = modules[name.parent as usize];
-                }
-                name
-            });
-            let unit = start.map_or(row.unit, |name| name.unit);
-            // An alias of this unit, which has a path.
-            if unit == NONE {
-                return true;
-            }
+            row.instance == NONE
+        });
+        let mut named = types.map(|row| (row.unit, row.declaration, false));
+        let aliases = foreign.instances.modules.iter().filter(|name| {
+            #[cfg(test)]
+            super::steps::tick();
+            name.parent == NONE && name.unit != NONE
+        });
+        let mut aliases = aliases.map(|name| (name.unit, name.item, true));
+        let mut has_path = |(unit, item, is_module): (u32, u32, bool)| {
             let places = self.places(unit, &scopes.units[unit as usize]);
-            let mut signature = match start {
-                Some(name) => places.modules[name.item as usize].signature,
-                None => places.types[row.declaration as usize],
+            let signature = match is_module {
+                true => places.modules[item as usize].signature,
+                false => places.types[item as usize],
             };
-            // Signature 0 is the unit's own.
-            while signature != 0 {
-                #[cfg(test)]
-                super::steps::tick();
-                match places.owners.get(signature as usize) {
-                    None | Some(&NONE) => return false,
-                    Some(&module) => signature = places.modules[module as usize].signature,
-                }
-            }
-            true
-        })
+            places.has_path(signature)
+        };
+        named.all(&mut has_path) && aliases.all(&mut has_path)
     }
 
     /// The names in the path [`Publisher::foreign_path`] writes, the last one
