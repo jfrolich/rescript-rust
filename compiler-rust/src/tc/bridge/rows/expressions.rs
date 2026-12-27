@@ -18,7 +18,7 @@ use crate::types::path::Path;
 use crate::types::tast_arena::{TCaseList, TExprList};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::{
-    convert_arg_label_for_ctx, make_none_constructor, make_some_constructor,
+    convert_arg_label_for_ctx, make_none_constructor, make_some_constructor, source_loc,
 };
 use crate::types::typedtree::{
     ApplyArg, Case, EnvRef, ExpExtra, Expression, ExpressionDesc, FunctionParam, Partial, Pattern,
@@ -369,8 +369,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             let field = &fields[place];
             let optional = self.held.decls.members[member as usize].flags & MEMBER_OPTIONAL != 0;
             let value = if optional && !field.opt {
-                // `process_optional_label` (2609-2623).
-                let loc = self.parsed.get_expanded_expr(field.expr).pexp_loc;
+                // `process_optional_label` (2609-2623), before the value is typed.
+                let written = self.parsed.get_expanded_expr(field.expr);
+                let loc = source_loc(self.parsed, written);
                 self.some(value, loc)
             } else {
                 value

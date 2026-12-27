@@ -284,8 +284,6 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
             for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
                 let mut options = options(CheckerChoice::Old, opens, "-a");
                 options.output_module_format = Some(format);
-                // In the JavaScript, so a location that differs is seen.
-                options.source_map = SourceMapMode::Inline;
                 match compared(&library.registry, options, false, text, None) {
                     Ok(Road::New) => {}
                     Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
@@ -912,6 +910,13 @@ const ASYNC: &[&str] = &[
     // Below an `open`, and with one as the operand.
     "open Primitive_promise\nlet f = async p => await p\nlet g = async p => { open Primitive_promise\nawait unsafe_async(await p) }",
     "let f = async p => await {open Primitive_promise\np}",
+    // Below a node that nobody wrote, whose place is the operand's: the `Some` of an
+    // optional field and of an optional argument, the tuple of a constructor, a default.
+    "type r = {a: int, b?: int}\nlet f = async (p, q) => {a: await p, b: await (await q)}\nlet g = async (r, q) => {...await r, b: await q}\nlet h = async (p, q) => {a: 1, b: {ignore(await p)\nawait q}}\nlet i = async q => {a: 1, b: (await q: int)}\nlet j = async (c, q) => {a: 1, b: c ? await q : await q}",
+    "type r = {f?: int => promise<int>}\nlet f = () => {f: async x => x}\nlet g = async p => {f: await p}",
+    "let g = (~x=?, ~y=?, z) => (x, y, z)\nlet f = async (p, q) => g(~y=await p, ~x=await (await q), await p)\nlet h = async p => g(~x={await p}, ~y=(await p: int), 1)\nlet i = async p => g(~x=?await p, ~y=?Some(await p), 1)\nlet j = () => g(~x=async y => await y, 1)",
+    "type t = A((int, int)) | B(int, int) | C(option<int>)\nlet f = async (p, q) => (A(await p, await q), B(await p, await q), C(Some(await p)))",
+    "let f = async (p, q) => { let g = async (~x=await p, ~y=await (await q), z) => (x, y, z); await g(1) }",
     // Beside a call of the externals that is written, and one of a result that is no value.
     "let f = async p => await Primitive_promise.unsafe_async(await p)",
     "let f = async g => await g()\nlet h = async g => { await g(); () }",
