@@ -192,8 +192,6 @@ pub(super) fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) ->
         // Without it an import has no path, and the printer leaves it out.
         source_filename: Some("Case.res".into()),
         output_module_format: Some(ModuleFormat::EsModule),
-        // In the JavaScript, so that every comparison is one of the places too.
-        source_map: SourceMapMode::Inline,
         ..Default::default()
     }
 }
@@ -241,12 +239,15 @@ fn compared(
 /// The parameters of a type in an interface are links on today's road, which its
 /// fingerprint counts as nodes; the new road publishes none (decision 163). The
 /// fingerprint of such a unit is compared with the links followed.
+///
+/// The JavaScript has its source map in it: a place that differs is a difference.
 pub(super) fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
     text: &str,
 ) -> Result<Same, String> {
+    options.source_map = SourceMapMode::Inline;
     options.checker = CheckerChoice::Old;
     let mut old = outcome(registry, &options, interface, text);
     let _ = (compiled(), last());
@@ -278,19 +279,6 @@ pub(super) fn both(
         answer: last(),
         error: new.err(),
     })
-}
-
-/// The places are part of what [`both`] compares.
-#[test]
-fn the_javascript_has_its_map() {
-    let library = Library::new(&[]);
-    let options = options(CheckerChoice::New, &[], "-a");
-    let [one, other] = ["let f = x => x", "let f =  x => x"].map(|text| {
-        let (outcome, _) = outcome(&library.registry, &options, false, text).expect(text);
-        outcome.javascript
-    });
-    assert!(one.contains("sourceMappingURL=data:"), "{one}");
-    assert_ne!(one, other);
 }
 
 /// All that differ are told at once.
@@ -631,6 +619,10 @@ const EXPRESSIONS: &[&str] = &[
     "@module(\"m\") external f: (~a: int=?, int) => string = \"f\"\n@send external g: (string, int) => int = \"g\"\n@new external n: int => string = \"N\"\n@get external p: string => int = \"p\"\n@set external q: (string, int) => unit = \"q\"\nlet x = f(1)\nlet y = f(~a=2, 3)\nlet z = g(x, p(n(1)))\nlet r = () => q(x, z)\nlet s = (o, t) => f(~a=?o, t)",
     "@variadic @module(\"m\") @scope(\"s\") external j: array<string> => string = \"j\"\nlet x = j([\"a\", \"b\"])\nlet f = y => j(y)\n@val external j: int => int = \"k\"\nlet z = j(1)\n@return(nullable) @val external n: int => option<int> = \"n\"\nlet o = n(1)",
     "@module(\"./m\") external f: int => int = \"f\"\nlet x = f(1)\nlet g = f\nlet h = y => f(y)\n@module(\"./m\") external f: (string, ~a: int=?) => string = \"f\"\nlet z = f(\"a\", ~a=1)\n@module(\"./m\") external v: int = \"v\"\nlet w = v",
+    // Externals that are not published: each use is at its external in the source map.
+    "@module(\"./m\") external f: int = \"default\"\nlet g = [f, f]\nlet f = 3",
+    "@module(\"./m\") external f: int => int = \"f\"\nlet x = f(1)\n@module(\"./n\") external f: int => int = \"f\"\nlet y = () => f(1)\nlet f = 3",
+    "type t = {a: int}\n@module(\"./m\") external mk: (~a: int=?, int) => t = \"mk\"\nlet x = mk(~a=1, 2).a\nlet y = mk(2)\nlet z = mk\nlet mk = 1",
     "let f = 1\n@module(\"./m\") external f: unit => int = \"f\"\n@module(\"./n\") external default: Low.t => int = \"default\"\nlet x = f()\n@module(\"n\") external f: unit => int = \"f\"\nlet y = f()\n@module(\"./m\") @new external c: int => string = \"C\"\nlet d = c(1)",
     "@inline let a = 1\n@inline let b = \"b\"\nlet c = (a, b, true)",
     "@inline let f = x => x\nlet g = @inline (x => x)\nlet h = {@inline x => x}",
@@ -661,6 +653,158 @@ fn an_expression_compiles_as_todays() {
         let javascript = unit.expect("compiles").0.javascript;
         assert!(javascript.contains(import), "{javascript}");
     }
+}
+
+/// The body of a case has the type of the whole, whichever of two equal names its own type
+/// has (compiler/ml/typecore.ml:4169).
+const EQUAL_NAMES: &[&str] = &[
+    "let f = c => switch c { | 1 => 1 | 2 => (2: Op.num) | _ => (3: Op.In.num) }",
+    "let f = (c, p: Op.num) => switch c { | 1 => p | 2 => (p: Op.In.num) | _ => 3 }",
+    "let f = (g, p: Op.num) => try p catch { | _ if g() => (1: Op.In.num) | _ => 2 }",
+    "let f = (g, p: Op.num) => switch g() { | exception _ => (1: Op.In.num) | 1 => p | n => n }",
+    "let f = (c, p: Op.num) => [switch c { | 1 => p | _ => { let x: Op.In.num = 1; x } }, 2]",
+];
+
+/// Units with types to name: `num` in two modules, and an abbreviation without its argument.
+fn named_units() -> Library {
+    Library::new(&[
+        (
+            "Op",
+            "type num = int\ntype drop<'a> = string\nmodule In = {type num = int}",
+        ),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ])
+}
+
+#[test]
+fn the_body_of_a_case_has_the_type_of_the_whole() {
+    compile_as_todays(&named_units(), &[&[]], EQUAL_NAMES);
+}
+
+/// `Op.num` and `Op.In.num`, each written once, in every place a type is written in.
+const WRITTEN: &[(&str, Road)] = &[
+    // Two for one expression, whose node has one type in the end.
+    ("let f = g => g(({(0: Op.In.num)}: Op.num))", Road::New),
+    (
+        "let f = (g, p) => g(({(p: Op.In.num)}: Op.num), 1)",
+        Road::New,
+    ),
+    ("let x = ({(0: Op.num)}: Op.In.num)", Road::New),
+    (
+        "let f = () => { let _ = ({({(0: Op.In.num)}: Op.num)}: int); 1 }",
+        Road::New,
+    ),
+    ("let x: Op.num = ({(1: Op.In.num)}: int)", Road::New),
+    (
+        "let f = () => { open Op.In\n({ open Op\n(1: num) }: num) }",
+        Road::New,
+    ),
+    (
+        "let f = (c, p: Op.num) => switch c { | 1 => p | 2 => ({(p: Op.In.num)}: int) | _ => 3 }",
+        Road::New,
+    ),
+    // Parameters, results, defaults and patterns.
+    ("let f = (): Op.num => {(1: Op.In.num)}", Road::New),
+    ("let f = (~a: Op.In.num=({(1: Op.num)})) => a", Road::New),
+    ("let f = (p: Op.num): Op.In.num => p", Road::New),
+    (
+        "let g = ((x: Op.In.num, y): (Op.num, int)) => x + y",
+        Road::New,
+    ),
+    (
+        "let f = (c: Op.num) => switch c { | (1: Op.In.num) => 2 | _ => 3 }",
+        Road::New,
+    ),
+    (
+        "let f = ((Some(_: Op.In.num) | None): option<Op.num>) => 1",
+        Road::New,
+    ),
+    ("let x: Op.num = { let (y: Op.In.num) = 1\ny }", Road::New),
+    (
+        "let f: 'a. ('a, Op.num) => Op.In.num = (_, n) => n",
+        Road::New,
+    ),
+    // An argument that the abbreviation leaves out, alone and below another type.
+    (
+        "let f = (x: Op.drop<Op.In.num>, y: Op.num) => (x, y)",
+        Road::New,
+    ),
+    (
+        "let f = g => g(({(\"a\": Op.drop<(Op.num, array<Op.In.num>)>)}: string))",
+        Road::New,
+    ),
+    // Declarations and externals.
+    (
+        "type t = {a: Op.num, b: Op.drop<Op.In.num>}\nlet f = x => x.a",
+        Road::New,
+    ),
+    (
+        "type t<'a> = A(Op.num) | B('a) constraint 'a = Op.In.num\nlet x = 1",
+        Road::New,
+    ),
+    (
+        "external f: Op.num => Op.In.num = \"f\"\nlet g = f",
+        Road::New,
+    ),
+    (
+        "@val external f: Op.drop<Op.num> => array<Op.In.num> = \"f\"\nlet x = 1",
+        Road::New,
+    ),
+    ("exception E(Op.num, Op.In.num)", Road::New),
+    (
+        "let f = () => { exception E(Op.num, Op.In.num)\n1 }",
+        Road::New,
+    ),
+    // These have no tree yet: today's road reads them.
+    ("let f = (x: Op.num) => (x :> Op.In.num)", Road::Old),
+    ("let f = x => (x: Op.num :> Op.In.num)", Road::Old),
+    (
+        "let f = () => { module M = {type t = (Op.num, Op.In.num)}\n1 }",
+        Road::Old,
+    ),
+    (
+        "let f = (type a, x: a, y: Op.num): Op.In.num => y",
+        Road::Old,
+    ),
+    (
+        "module type S = {type t}\nlet f = (x: module(S with type t = Op.In.num), y: Op.num) => (x, y)",
+        Road::Old,
+    ),
+];
+
+/// A build compiles a unit again when a type it names is another one, so the unit reads each
+/// type that is written, also one that no node of the tree has in the end.
+#[test]
+fn every_type_that_is_written_is_read() {
+    let library = named_units();
+    let mut wrong = Vec::new();
+    for &(text, road) in WRITTEN {
+        let mut options = options(CheckerChoice::Old, &[], "-a");
+        match both(&library.registry, options.clone(), false, text) {
+            Ok(same) if same.road == road && same.error.is_none() => {}
+            Ok(same) => wrong.push(format!("{text}\n--- {:?} {:?}", same.road, same.error)),
+            Err(difference) => wrong.push(difference),
+        }
+        // Of today's road too, so that the two do not leave out the same.
+        for checker in [CheckerChoice::Old, CheckerChoice::New] {
+            options.checker = checker;
+            let Ok((unit, _)) = outcome(&library.registry, &options, false, text) else {
+                continue;
+            };
+            for name in [
+                "segs: [\"num\"], kind: Type",
+                "segs: [\"In\", \"num\"], kind: Type",
+            ] {
+                if !unit.reads.iter().any(|read| read.contains(name)) {
+                    wrong.push(format!("{text}\n--- {name} is not read"));
+                }
+            }
+        }
+    }
+    none_differs(&wrong);
 }
 
 /// Only the `None` made for an argument that is left out is compared without its type: one
@@ -1782,7 +1926,8 @@ pub(super) fn interfaced_with(
 ) -> (Result<Pair, String>, bool) {
     let options = |checker| CompilerOptions {
         output_module_format: Some(format),
-        // No location comes from a publication.
+        // The JavaScript has its map in it, and no location comes from a publication.
+        source_map: SourceMapMode::Inline,
         keep_locs: false,
         ..base(checker)
     };

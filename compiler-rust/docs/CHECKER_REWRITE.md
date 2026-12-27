@@ -17003,6 +17003,10 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     the types that the types of the rows reach. The bridge makes it from the unit's
     graph, 1 step a node with a mark by node. Not from all of `ForeignTypes`: that also has
     what manifests name, and a build would rebuild more units than today's.
+    The types of the nodes are not all that is read. A type that is written is read where its name is resolved
+    (`Annot::use_type`, which notes it in `ForeignTypes::named`), whatever becomes of it: a node has one type, and in
+    `({(0: M.t)}: u)` it is `u`. Without this read a build after a change of `M.t` accepted what a clean one refuses.
+    Values, constructors, labels and opens have their resolution in the rows, and so in the tree.
 
 **From rows to the tree** (`bridge/rows.rs`).
 

@@ -11509,6 +11509,7 @@ fn compile_until_js(
             &tctx.typed,
             &typed_structure,
             &tctx.command_line_opens,
+            &tctx.named_types,
         )
     } else {
         Vec::new()
@@ -12436,6 +12437,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             &tctx.typed,
             &typed_signature,
             &tctx.command_line_opens,
+            &tctx.named_types,
         )
     } else {
         Vec::new()

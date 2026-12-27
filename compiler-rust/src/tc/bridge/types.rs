@@ -273,6 +273,18 @@ impl<'a> Types<'a> {
         path
     }
 
+    /// The path of each type of another unit the source names, in the order written.
+    /// 1 step a name and [`Types::path`].
+    pub(crate) fn named(&mut self) -> Vec<Path> {
+        let foreign = self.foreign;
+        let paths = foreign.named.iter().map(|&type_index| {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            self.path(type_index)
+        });
+        paths.collect()
+    }
+
     /// The path a value of another unit is found by, as `path` for a type: through the
     /// alias it is spelled with. Its components.
     pub(crate) fn value_path(&mut self, row: ForeignValue) -> Path {
