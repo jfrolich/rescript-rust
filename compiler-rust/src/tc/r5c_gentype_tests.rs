@@ -12,7 +12,7 @@ use super::r5c_fork_tests::{
     Control, Ended, Road, both, both_or_refused, control_library, none_differs, options,
 };
 use super::steps;
-use super::walk_oracle::{self, Around};
+use super::walk_oracle::{self, Around, Item};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::driver::checker_probe::compiled;
@@ -287,7 +287,9 @@ fn generated_forms_that_meet_compile_as_todays() {
     }
     println!("{ended:?}");
     none_differs(&wrong);
-    assert!(taken.len() >= 2_600, "{}", taken.len());
+    // The parser takes every program.
+    assert_eq!(ended.unasked, 0, "{ended:?}");
+    assert!(taken.len() >= 2_900, "{ended:?}");
     for form in [
         "@genType let",
         "\nopen Same\n",
@@ -504,23 +506,40 @@ fn generated_annotated_values_compile_as_todays() {
     let mut wrong = Vec::new();
     for around in [Around::Nothing, Around::Library, Around::Opened] {
         let opens = around.opens();
-        let opens: Vec<&str> = opens.iter().map(String::as_str).collect();
-        let options = gentyped(&opens);
-        let mut ended = Ended::default();
+        let names: Vec<&str> = opens.iter().map(String::as_str).collect();
+        let options = gentyped(&names);
+        // The units as they are made, and what is accepted of those that are refused.
+        let (mut whole, mut parts, mut empty) = (Ended::default(), Ended::default(), 0);
         for seed in 0..2_000 {
-            let text = walk_oracle::source(&walk_oracle::generate(seed, around));
-            let text = with_annotations(&mut Rng(seed), &text);
-            match both_or_refused(&library.registry, options.clone(), false, &text) {
-                Ok(same) => ended.count(&same),
-                Err(difference) => wrong.push(difference),
+            let items = walk_oracle::generate(seed, around);
+            let mut end = |items: &[Item], ended: &mut Ended| {
+                let text = with_annotations(&mut Rng(seed), &walk_oracle::source(items));
+                match both_or_refused(&library.registry, options.clone(), false, &text) {
+                    Ok(same) => {
+                        ended.count(&same);
+                        same.error.is_some()
+                    }
+                    Err(difference) => {
+                        wrong.push(difference);
+                        false
+                    }
+                }
+            };
+            if end(&items, &mut whole) {
+                let items = walk_oracle::accepted(&library.registry, &opens, &items);
+                if walk_oracle::has_a_value(&items) {
+                    end(&items, &mut parts);
+                } else {
+                    empty += 1;
+                }
             }
         }
-        println!("{around:?}: {ended:?}");
-        counts.push((around, ended.new));
+        println!("{around:?}: {whole:?}, of the refused {parts:?}, {empty} without a value");
+        counts.push((around, whole.new + parts.new));
     }
     none_differs(&wrong);
     for (around, taken) in counts {
-        assert!(taken >= 100, "{around:?}: {taken}");
+        assert!(taken >= 1_500, "{around:?}: {taken}");
     }
 }
 

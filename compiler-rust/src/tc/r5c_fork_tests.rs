@@ -1465,7 +1465,7 @@ impl Control {
         });
         let below = depth.saturating_sub(1);
         match choice {
-            12 | 13 => format!("{{ show(0); {}; {} }}", self.unit(below), self.int(below)),
+            12 | 13 => format!("{{ show(0); {}; {} }}", self.step(below), self.int(below)),
             14 | 15 => {
                 let (open, body) = (self.open(), self.under("op", |of| of.int(below)));
                 // `((` starts the parameters of a function.
@@ -1550,6 +1550,16 @@ impl Control {
         self.pick(&["open Op", "open! Op.In", "open Op\nopen In", "open Same"])
     }
 
+    /// A [`Control::unit`] with another expression after it. The parser refuses `break;`
+    /// and `continue;` in a block that is itself an expression, so they have braces.
+    fn step(&mut self, depth: u32) -> String {
+        let unit = self.unit(depth);
+        match unit.as_str() {
+            "break" | "continue" => format!("{{ {unit} }}"),
+            _ => unit,
+        }
+    }
+
     fn unit(&mut self, depth: u32) -> String {
         let choice = self.rng.below(match (depth, self.meeting) {
             (0, _) => 2,
@@ -1558,7 +1568,7 @@ impl Control {
         });
         let below = depth.saturating_sub(1);
         match choice {
-            8 | 9 => format!("{{ show(0); {}; {} }}", self.unit(below), self.unit(below)),
+            8 | 9 => format!("{{ show(0); {}; {} }}", self.step(below), self.unit(below)),
             10 | 11 => {
                 let (open, body) = (self.open(), self.under("op", |of| of.unit(below)));
                 format!("{{ {open}\n{body} }}")
