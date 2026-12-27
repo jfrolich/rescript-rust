@@ -1,5 +1,5 @@
 //! What a unit publishes without the sharing of its closed nodes, for the tests of the
-//! fork (CHECKER_DEPARTURES.md, Y-1). A node is closed here when it is a function, a
+//! fork (CHECKER_DEPARTURES.md, Z-1). A node is closed here when it is a function, a
 //! tuple or a constructor and every node below it is one: no variable of any kind, no
 //! object, no polymorphic variant, no quantifier, no package and no cycle. Whether two
 //! places have one closed node or two equal ones changes no type.

@@ -30673,9 +30673,9 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   arguments because it follows names only; `not_json` (`tc/derived.rs`) sees that such a type is
   not the JSON type. Held by `a_name_of_an_applied_type_keeps_the_plan_and_no_place`.
 
-## Y — which equal names are one node
+## Z — which equal names are one node
 
-- **Y-1, kept.** What a unit publishes says for each type whether two places have one node or two
+- **Z-1, kept.** What a unit publishes says for each type whether two places have one node or two
   equal ones. For names without arguments that is an accident of the order of work: an instance
   does not copy such a name when the expansion memo has a node of it, but links to that node
   (compiler/ml/ctype.ml:779). With
@@ -30711,7 +30711,7 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   constructors with nothing else below them. It prints and counts those, at most 3 of 3,000. Every
   other test, and `RESCRIPT_CHECKER=both`, is exact. Held by `equal_names_are_shared_otherwise`.
 
-- **Y-2, open.** The new checker also shares where OCaml and today's checker do not, without an
+- **Z-2, to be repaired.** The new checker also shares where OCaml and today's checker do not, without an
   operator:
 
   ```rescript
@@ -30726,5 +30726,9 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   }
   ```
 
-  The parameter and the result are one node in the new checker and two in the others. The cause is
-  not traced. The count of the generated test cannot tell it from Y-1.
+  The parameter and the result are one node in the new checker and two in the others. Cause known:
+  `type_statement` expands the head of each statement (compiler/ml/typecore.ml:4784), which goes
+  through `check_abbrev_env` (compiler/ml/ctype.ml:1163) also for a `unit`, and so forgets the
+  expansions of the function around the first call. `Walker::leave_statement` returns before that
+  for a type that is `unit`. The repair follows. Until then the count of the generated test cannot
+  tell this from Z-1.

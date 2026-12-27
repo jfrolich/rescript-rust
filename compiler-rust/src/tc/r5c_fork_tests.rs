@@ -284,9 +284,9 @@ pub(super) fn both_or_refused(
 }
 
 /// [`both_or_refused`], and when the two differ, once more without the sharing of closed
-/// nodes in what is published (CHECKER_DEPARTURES.md, Y-1). The caller counts those, as
+/// nodes in what is published (CHECKER_DEPARTURES.md, Z-1). The caller counts those, as
 /// this does not say why two nodes are one: the operand of an operator and a step of
-/// today's checker are known, and so is a cause that is not understood yet (Y-2).
+/// today's checker are known, and so is a statement of type `unit`, which is to be repaired (Z-2).
 pub(super) fn both_but_for_sharing(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
@@ -376,7 +376,7 @@ impl Ended {
 
 /// The two smallest programs whose roads share other nodes, and which. OCaml's `.cmi`,
 /// read node by node, has two nodes in both: the new checker departs in the first and
-/// today's in the second (CHECKER_DEPARTURES.md, Y-1).
+/// today's in the second (CHECKER_DEPARTURES.md, Z-1).
 #[test]
 fn equal_names_are_shared_otherwise() {
     let mut library = named_units();
