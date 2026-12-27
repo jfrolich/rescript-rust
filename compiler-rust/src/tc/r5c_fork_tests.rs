@@ -13,6 +13,7 @@ use super::decl_oracle::{
 use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
+use super::{Declined, Stop};
 use crate::cmi::persistent_env::{
     CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
 };
@@ -39,12 +40,12 @@ use std::sync::Arc;
 
 /// What a build reads of a compiled unit.
 #[derive(Debug, PartialEq)]
-struct Outcome {
+pub(super) struct Outcome {
     /// `exact_signature` of what the unit publishes.
-    signature: String,
-    fingerprint: u64,
-    javascript: String,
-    warnings: String,
+    pub signature: String,
+    pub fingerprint: u64,
+    pub javascript: String,
+    pub warnings: String,
     /// The units loaded of which no item is read: a build records those as read whole, and
     /// asks of the others only the items (`written_interface`, rewatch/src/build/incremental.rs).
     /// A road may load a unit the other does not when both read an item of it.
@@ -117,7 +118,7 @@ fn followed_fingerprint(mut published: PortableSignature, fingerprint: u64) -> O
 
 /// Compile a unit on one road; the error is the text a user sees. And
 /// [`followed_fingerprint`] of what it publishes.
-fn outcome(
+pub(super) fn outcome(
     registry: &ModuleRegistry,
     options: &CompilerOptions,
     interface: bool,
@@ -167,7 +168,7 @@ fn outcome(
     Ok((outcome, followed))
 }
 
-fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
+pub(super) fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
     CompilerOptions {
         checker,
         nopervasives: true,
@@ -185,20 +186,20 @@ fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOp
 
 /// The road a unit offered to the new checker took. `Unlinked`: the new one, and its
 /// fingerprint is that of today's publication without the links.
-#[derive(Clone, Copy, PartialEq)]
-enum Road {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Road {
     Old,
     New,
     Unlinked,
 }
 
 /// What a unit has on both roads.
-struct Same {
-    road: Road,
+pub(super) struct Same {
+    pub road: Road,
     /// What the new checker answered.
-    answer: Option<Answer>,
+    pub answer: Option<Answer>,
     /// The text of its error, `None` when it compiled.
-    error: Option<String>,
+    pub error: Option<String>,
 }
 
 /// The road of a unit that has one outcome on both and is meant to compile, or to end with
@@ -226,7 +227,7 @@ fn compared(
 /// The parameters of a type in an interface are links on today's road, which its
 /// fingerprint counts as nodes; the new road publishes none (decision 163). The
 /// fingerprint of such a unit is compared with the links followed.
-fn both(
+pub(super) fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
@@ -289,6 +290,77 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
         }
     }
     none_differs(&wrong);
+}
+
+/// The modules in `W: S`, whose type is a named module type, and paths to them.
+fn behind_a_module_type() -> Library {
+    Library::new(&[
+        (
+            "Low",
+            "module M = {\ntype t = A | B(int)\ntype r = {x: int}\nexception Bad(t)\nlet v = A\nlet one = 1\nmodule N = {type u = Up(int)}\n}",
+        ),
+        (
+            "Mid",
+            "module type S = {module I = Low.M\nmodule J: {type t = C}}\nmodule W: S = {module I = Low.M\nmodule J = {type t = C}}\nmodule K = W.I\nmodule L = {module K = W.J}",
+        ),
+    ])
+}
+
+/// Every module of type `S` has the items `S` declares, so what is read through one is not
+/// named by the item found: it is `Mid.W.I.t` and no `Mid.I.t`. The unit goes by the old
+/// road, also when it opens the module or gives it a name, whatever kind of item it reads.
+#[test]
+fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
+    let library = behind_a_module_type();
+    let mut wrong = Vec::new();
+    for text in [
+        "let a = Mid.W.I.A",
+        "let a = Mid.W.J.C",
+        "let a = Mid.W.I.N.Up(1)",
+        "let a = {Mid.W.I.x: 1}",
+        "let f = (r: Low.M.r) => r.Mid.W.I.x",
+        "let f = x => switch x { | Mid.W.I.A => 1 | Mid.W.I.B(n) => n }",
+        "let f = x => switch x { | {Mid.W.I.x: n} => n }",
+        "let a = Mid.W.I.Bad(Low.M.A)",
+        "let a = Mid.W.I.v",
+        "let a = (x: Mid.W.I.t) => x",
+        "open Mid.W.I\nlet a = A",
+        "open Mid.W.I.N\nlet a = Up(1)",
+        "open Mid\nlet a = W.J.C",
+        "let f = () => {open Mid.W.J\nC}",
+        "module X = Mid.W.I\nlet a = X.A",
+        "module X = Mid.W.I.N\nlet a = X.Up(1)",
+        "let f = () => {module X = Mid.W.I\nX.one}",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        let same = both(&library.registry, options, false, text);
+        match same.map(|same| (same.road == Road::Old, same.answer, same.error)) {
+            Ok((true, Some(Ok(Err(Stop::Declined(Declined::AbstractModule)))), None)) => {}
+            Ok((old, answer, error)) => {
+                wrong.push(format!("{text}\n--- old road {old}, {answer:?}, {error:?}"));
+            }
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// An alias of such a module has a path of its own.
+#[test]
+fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
+    let texts = [
+        "let a = Mid.K.A",
+        "let a = (Mid.K.N.Up(1), {Mid.K.x: 1}, Mid.K.v)",
+        "let f = x => switch x { | Mid.K.A => 1 | Mid.K.B(n) => n }",
+    ];
+    let library = behind_a_module_type();
+    compile_as_todays(&library, &[&[]], &texts);
+    // `J` is declared in `S` itself, and what an alias spells is entered as declared too.
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let _ = kept();
+    let road = compared(&library.registry, options, false, "let a = Mid.L.K.C", None);
+    assert!(matches!(road, Ok(Road::Old)));
+    assert_eq!(kept(), Some(Missing::Unnamed));
 }
 
 /// What the typed tree has no form for yet, in an expression, a pattern, a declaration, or
@@ -1369,7 +1441,7 @@ fn a_variable_an_expansion_drops_is_published_generic() {
 
 /// What a build reads of an implementation and its interface.
 #[derive(Debug, PartialEq)]
-struct Pair {
+pub(super) struct Pair {
     interface: Outcome,
     javascript: String,
     warnings: String,
@@ -1388,15 +1460,32 @@ fn interfaced(
     roads: [CheckerChoice; 2],
     format: ModuleFormat,
     warnings: &str,
+    texts: [&str; 3],
+) -> (Result<Pair, String>, bool) {
+    let library = Library::new(&[("Far", "type f = F(int)\nlet far = F(1)")]);
+    interfaced_with(
+        library,
+        |checker| options(checker, &[], warnings),
+        roads,
+        format,
+        texts,
+    )
+}
+
+/// [`interfaced`] beside the units of `library`, with the options `base` gives a checker.
+pub(super) fn interfaced_with(
+    mut library: Library,
+    base: impl Fn(CheckerChoice) -> CompilerOptions,
+    roads: [CheckerChoice; 2],
+    format: ModuleFormat,
     [interface, implementation, reader]: [&str; 3],
 ) -> (Result<Pair, String>, bool) {
-    let mut library = Library::new(&[("Far", "type f = F(int)\nlet far = F(1)")]);
     let options = |checker| CompilerOptions {
         output_module_format: Some(format),
         // The JavaScript has its map in it, and no location comes from a publication.
         source_map: SourceMapMode::Inline,
         keep_locs: false,
-        ..options(checker, &[], warnings)
+        ..base(checker)
     };
     let on = options(roads[0]);
     let registry = &library.registry;
@@ -1771,8 +1860,17 @@ fn declarations(
     opens: &[&str],
     text: &str,
 ) -> String {
+    declarations_with(registry, options(road, opens, "-a"), text)
+}
+
+/// [`declarations`] of a unit compiled with `options`.
+pub(super) fn declarations_with(
+    registry: &ModuleRegistry,
+    options: CompilerOptions,
+    text: &str,
+) -> String {
     use crate::gentype::main::type_declarations_of_module;
-    compile_for_gentype(registry, GENTYPED, road, opens, text);
+    compile_for_gentype(registry, GENTYPED, options, text);
     let kept = type_declarations_of_module(GENTYPED);
     assert_eq!(kept.len(), 1, "{text}");
     format!("{:#?}", kept[0].1.decode())
@@ -1786,15 +1884,13 @@ const GENTYPED: &str = "GentypeOfTheFork";
 fn compile_for_gentype(
     registry: &ModuleRegistry,
     unit: &str,
-    road: CheckerChoice,
-    opens: &[&str],
+    mut options: CompilerOptions,
     text: &str,
 ) {
     // A directory that is not there: nothing is written.
     let root = std::env::temp_dir().join("gentype-of-the-fork");
     let file = root.join(format!("src/{unit}.res"));
     let file = file.to_str().expect("a name");
-    let mut options = options(road, opens, "-a");
     let root = root.to_str().expect("a name").to_string();
     let flags = [
         "-bs-project-root".to_string(),
@@ -1919,13 +2015,8 @@ fn written_types_are_linear() {
         [format!("type t = ({wide})"), format!("type t = {deep}")].map(|text| {
             steps::scope(|| {
                 let _ = compiled();
-                compile_for_gentype(
-                    &library.registry,
-                    "GentypeSteps",
-                    CheckerChoice::New,
-                    &[],
-                    &text,
-                );
+                let options = options(CheckerChoice::New, &[], "-a");
+                compile_for_gentype(&library.registry, "GentypeSteps", options, &text);
                 assert!(compiled());
             })
         })

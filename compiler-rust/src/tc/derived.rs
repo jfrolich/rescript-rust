@@ -35,11 +35,9 @@ pub struct ObligationRow {
     /// Of a value as `ExprRow::resolved` of an identifier, the member of a label or a
     /// constructor, the type index of a type; [`NONE`] for the others.
     pub resolved: u32,
-    /// The instance of a value's type; the record of a label; the result of a
-    /// constructor.
+    /// The instance of a value's type; the result of a constructor.
     pub ty: Ty,
-    /// In [`DerivedRows::types`]: the type of a label, the first argument of a
-    /// constructor.
+    /// In [`DerivedRows::types`]: the first argument of a constructor.
     pub types: u32,
 }
 
@@ -613,12 +611,10 @@ impl<'a> Walker<'a> {
         let (own, result) = self.plain_label(member);
         self.same(whole, result)?;
         self.same(own, argument)?;
-        let types = self.w.derived.types.len() as u32;
-        self.w.derived.types.push(own);
+        // The record of a plan has no parameters: its declaration says the rest.
         Ok(ObligationRow {
             resolved: member,
-            ty: result,
-            types,
+            ..NO_ROW
         })
     }
 

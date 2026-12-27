@@ -277,10 +277,45 @@ impl DerivedTable {
         }
     }
 
+    /// Record the primitive a value obligation resolved to. Cost: O(1).
+    #[inline]
+    pub(crate) fn set_primitive(&mut self, idx: ObligationIdx, primitive: Arc<ValueDescription>) {
+        self.primitives[idx.index()] = Some(primitive);
+    }
+
+    /// Keep the description of a label. Cost: amortized O(1).
+    #[inline]
+    pub(crate) fn push_label(&mut self, label: Arc<LabelDescription>) -> Resolved {
+        self.labels.push(label);
+        Resolved::Label(self.labels.len() as u32 - 1)
+    }
+
+    /// Keep the description of a constructor and the instances of its types.
+    /// Cost: amortized O(its arguments).
+    #[inline]
+    pub(crate) fn push_constructor(
+        &mut self,
+        constructor: Arc<ConstructorDescription>,
+        args: &[TypeExprRef],
+        res: TypeExprRef,
+    ) -> Resolved {
+        let first = self.constructor_args.len() as u32;
+        self.constructor_args.extend_from_slice(args);
+        self.constructors.push(constructor);
+        Resolved::Constructor { desc: self.constructors.len() as u32 - 1, args: first, res }
+    }
+
+    /// Keep a constant. Cost: amortized O(1).
+    #[inline]
+    pub(crate) fn push_constant(&mut self, constant: crate::types::typedtree::Constant) -> Resolved {
+        self.constants.push(constant);
+        Resolved::Literal(self.constants.len() as u32 - 1)
+    }
+
     /// Record the slots of a discharged item: its bindings, and their
     /// obligations, which are consecutive. Cost: O(1).
     #[inline]
-    fn set_item(&mut self, idx: DerivedIdx, bindings: Span, obligations: Span) {
+    pub(crate) fn set_item(&mut self, idx: DerivedIdx, bindings: Span, obligations: Span) {
         self.items[idx.index()] = Slots {
             bindings,
             obligations,
@@ -732,7 +767,7 @@ fn discharge_binding(
                 }
                 let (expected, _) = instantiate(ctx, arena, &tctx.typed.derived, nodes, vars);
                 if primitive {
-                    tctx.typed.derived.primitives[obligation.index()] = Some(desc.clone());
+                    tctx.typed.derived.set_primitive(obligation, desc.clone());
                 }
                 // typecore.ml `type_expect` of an identifier: the instance
                 // against the expected type, in this order.
@@ -856,9 +891,7 @@ fn discharge_binding(
                     .map_err(|_| Fallback)?;
                 crate::types::ctype::unify(ctx, &mut tctx.unify_state, ty_arg, arg)
                     .map_err(|_| Fallback)?;
-                let table = &mut tctx.typed.derived;
-                table.labels.push(Arc::new(label));
-                Resolved::Label(table.labels.len() as u32 - 1)
+                tctx.typed.derived.push_label(Arc::new(label))
             }
             Obligation::Constructor {
                 name,
@@ -1038,9 +1071,7 @@ fn discharge_binding(
                 steps.unification();
                 crate::types::ctype::unify(ctx, &mut tctx.unify_state, ty, expected)
                     .map_err(|_| Fallback)?;
-                let table = &mut tctx.typed.derived;
-                table.constants.push(constant);
-                Resolved::Literal(table.constants.len() as u32 - 1)
+                tctx.typed.derived.push_constant(constant)
             }
             Obligation::Type {
                 name,
