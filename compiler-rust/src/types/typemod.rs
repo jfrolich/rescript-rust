@@ -12691,8 +12691,11 @@ fn transl_signature_items<'a>(
                 TSigDesc::Tsig_type(*rec_flag, typed_decls)
             }
             PSigDesc::Psig_typext(ext) => {
+                // typedecl.ml:1895.
                 let (typed_item, _item_sig, new_env) =
-                    transl_type_extension(tctx, &sig_env, arena, loc, ext, false)?;
+                    with_warning_scope(tctx, arena, &ext.ptyext_attributes, true, |tctx| {
+                        transl_type_extension(tctx, &sig_env, arena, loc, ext, false)
+                    })?;
                 sig_env = new_env;
                 match typed_item.str_desc {
                     StructureItemDesc::Tstr_typext(typed_ext) => TSigDesc::Tsig_typext(typed_ext),
@@ -13663,201 +13666,229 @@ fn transl_type_extension<'a>(
         let name_str = arena.get_string(ec.pext_name.txt).to_string();
         let id = ctx.create_ident(&name_str);
 
-        let (ext_kind, ext_args, cstr_args, cstr_inlined, ext_ret_ty) = match &ec.pext_kind {
-            crate::parser::ast::ExtensionConstructorKind::Pext_decl(args, ret) => {
-                let mut arg_ty_refs = Vec::new();
-                let (typed_args, ext_args, cstr_args, cstr_inlined) = match args {
-                    crate::parser::ast::ConstructorArguments::Pcstr_tuple(types) => {
-                        let mut typed = Vec::new();
-                        for ty in types {
-                            let (typed_ct, ty_ref) = transl_decl_arg_type(
-                                tctx,
-                                env,
-                                arena.get_core_type(*ty),
-                                ret.is_none(),
-                            )?;
-                            arg_ty_refs.push(ty_ref);
-                            typed.push(typed_ct);
-                        }
-                        (
-                            crate::types::typedtree::ConstructorArgument::Cstr_tuple(tctx.typed.push_core_types(typed)),
-                            crate::types::ConstructorArguments::CstrTuple(arg_ty_refs.clone()),
-                            arg_ty_refs.clone(),
-                            None,
-                        )
-                    }
-                    crate::parser::ast::ConstructorArguments::Pcstr_record(labels) => {
-                        check_duplicate_label_declarations(arena, labels, None)?;
-                        let mut typed_labels = Vec::new();
-                        let mut decl_labels = Vec::new();
-                        for label in labels {
-                            check_extra_as_attribute(arena, label)?;
-                            let label_name = arena.get_string(label.pld_name.txt).to_string();
-                            let (typed_ct, ty_ref) =
-                                transl_label_type(tctx, env, arena, label, ret.is_none())?;
-                            let (poly_typed_ct, poly_ty_ref) =
-                                force_poly_typed_core_type(&mut tctx.typed, ctx, typed_ct, ty_ref);
-                            let internal_ty_ref = match &*ctx.get_desc(poly_ty_ref) {
-                                crate::types::type_expr::TypeDesc::Tpoly { body, vars }
-                                    if vars.is_empty() =>
-                                {
-                                    *body
+        // typedecl.ml:1797-1799.
+        let (ext_kind, ext_args, cstr_args, cstr_inlined, ext_ret_ty) = with_warning_scope(
+            tctx,
+            arena,
+            &ec.pext_attributes,
+            true,
+            |tctx| -> TypeModResult<_> {
+                Ok(match &ec.pext_kind {
+                    crate::parser::ast::ExtensionConstructorKind::Pext_decl(args, ret) => {
+                        let mut arg_ty_refs = Vec::new();
+                        let (typed_args, ext_args, cstr_args, cstr_inlined) = match args {
+                            crate::parser::ast::ConstructorArguments::Pcstr_tuple(types) => {
+                                let mut typed = Vec::new();
+                                for ty in types {
+                                    let (typed_ct, ty_ref) = transl_decl_arg_type(
+                                        tctx,
+                                        env,
+                                        arena.get_core_type(*ty),
+                                        ret.is_none(),
+                                    )?;
+                                    arg_ty_refs.push(ty_ref);
+                                    typed.push(typed_ct);
                                 }
-                                _ => poly_ty_ref,
-                            };
-                            let label_id = ctx.create_ast_ident(arena, label.pld_name.txt);
-                            typed_labels.push(crate::types::typedtree::LabelDeclaration {
-                                ld_id: label_id,
-                                ld_name: crate::parse_arena::Located {
-                                    txt: label_name.clone(),
-                                    loc: label.pld_name.loc,
-                                },
-                                ld_runtime_name:
-                                    crate::types::record_runtime::parsetree_runtime_name(
-                                        label, arena,
+                                (
+                                    crate::types::typedtree::ConstructorArgument::Cstr_tuple(
+                                        tctx.typed.push_core_types(typed),
                                     ),
-                                ld_mutable: label.pld_mutable,
-                                ld_optional: label.pld_optional,
-                                ld_type: tctx.typed.push_core_type(poly_typed_ct),
-                                ld_loc: label.pld_loc,
-                                ld_attributes: label.pld_attributes.clone(),
-                            });
-                            decl_labels.push(crate::types::LabelDeclaration {
-                                ld_id: label_id,
-                                ld_runtime_name:
-                                    crate::types::record_runtime::parsetree_runtime_name(
-                                        label, arena,
+                                    crate::types::ConstructorArguments::CstrTuple(
+                                        arg_ty_refs.clone(),
                                     ),
-                                ld_mutable: match label.pld_mutable {
-                                    crate::parser::ast::MutableFlag::Immutable => {
-                                        crate::types::MutableFlag::Immutable
-                                    }
-                                    crate::parser::ast::MutableFlag::Mutable => {
-                                        crate::types::MutableFlag::Mutable
-                                    }
-                                },
-                                ld_optional: label.pld_optional,
-                                ld_type: internal_ty_ref,
-                                ld_loc: tctx.intern_ast_loc(arena, label.pld_loc),
-                                ld_attributes: vec![],
-                            });
-                        }
-                        let inline_path = Path::pident(id);
-                        let inline_ty = ctx.new_generic_constr(inline_path, vec![]);
-                        let inline_decl = crate::types::TypeDeclaration {
-                            type_params: vec![],
-                            type_arity: 0,
-                            type_kind: crate::types::TypeKind::TypeRecord(
-                                crate::types::decl::SharedVec::from(decl_labels.clone()),
-                                crate::types::RecordRepresentation::RecordExtension,
-                            ),
-                            type_private: crate::types::PrivateFlag::Public,
-                            type_manifest: None,
-                            type_variance: vec![],
-                            type_newtype_level: None,
-                            type_loc: crate::types::DeclLoc::none(),
-                            type_attributes: vec![],
-                            type_immediate: false,
-                            type_representation: crate::types::TypeRepresentation::Boxed,
-                            type_shape: crate::types::ValueShape::Unstated,
-                            type_inlined_types: vec![],
-                            type_path: None,
+                                    arg_ty_refs.clone(),
+                                    None,
+                                )
+                            }
+                            crate::parser::ast::ConstructorArguments::Pcstr_record(labels) => {
+                                check_duplicate_label_declarations(arena, labels, None)?;
+                                let mut typed_labels = Vec::new();
+                                let mut decl_labels = Vec::new();
+                                for label in labels {
+                                    check_extra_as_attribute(arena, label)?;
+                                    let label_name =
+                                        arena.get_string(label.pld_name.txt).to_string();
+                                    let (typed_ct, ty_ref) =
+                                        transl_label_type(tctx, env, arena, label, ret.is_none())?;
+                                    let (poly_typed_ct, poly_ty_ref) = force_poly_typed_core_type(
+                                        &mut tctx.typed,
+                                        ctx,
+                                        typed_ct,
+                                        ty_ref,
+                                    );
+                                    let internal_ty_ref = match &*ctx.get_desc(poly_ty_ref) {
+                                        crate::types::type_expr::TypeDesc::Tpoly { body, vars }
+                                            if vars.is_empty() =>
+                                        {
+                                            *body
+                                        }
+                                        _ => poly_ty_ref,
+                                    };
+                                    let label_id = ctx.create_ast_ident(arena, label.pld_name.txt);
+                                    typed_labels.push(crate::types::typedtree::LabelDeclaration {
+                                        ld_id: label_id,
+                                        ld_name: crate::parse_arena::Located {
+                                            txt: label_name.clone(),
+                                            loc: label.pld_name.loc,
+                                        },
+                                        ld_runtime_name:
+                                            crate::types::record_runtime::parsetree_runtime_name(
+                                                label, arena,
+                                            ),
+                                        ld_mutable: label.pld_mutable,
+                                        ld_optional: label.pld_optional,
+                                        ld_type: tctx.typed.push_core_type(poly_typed_ct),
+                                        ld_loc: label.pld_loc,
+                                        ld_attributes: label.pld_attributes.clone(),
+                                    });
+                                    decl_labels.push(crate::types::LabelDeclaration {
+                                        ld_id: label_id,
+                                        ld_runtime_name:
+                                            crate::types::record_runtime::parsetree_runtime_name(
+                                                label, arena,
+                                            ),
+                                        ld_mutable: match label.pld_mutable {
+                                            crate::parser::ast::MutableFlag::Immutable => {
+                                                crate::types::MutableFlag::Immutable
+                                            }
+                                            crate::parser::ast::MutableFlag::Mutable => {
+                                                crate::types::MutableFlag::Mutable
+                                            }
+                                        },
+                                        ld_optional: label.pld_optional,
+                                        ld_type: internal_ty_ref,
+                                        ld_loc: tctx.intern_ast_loc(arena, label.pld_loc),
+                                        ld_attributes: vec![],
+                                    });
+                                }
+                                let inline_path = Path::pident(id);
+                                let inline_ty = ctx.new_generic_constr(inline_path, vec![]);
+                                let inline_decl = crate::types::TypeDeclaration {
+                                    type_params: vec![],
+                                    type_arity: 0,
+                                    type_kind: crate::types::TypeKind::TypeRecord(
+                                        crate::types::decl::SharedVec::from(decl_labels.clone()),
+                                        crate::types::RecordRepresentation::RecordExtension,
+                                    ),
+                                    type_private: crate::types::PrivateFlag::Public,
+                                    type_manifest: None,
+                                    type_variance: vec![],
+                                    type_newtype_level: None,
+                                    type_loc: crate::types::DeclLoc::none(),
+                                    type_attributes: vec![],
+                                    type_immediate: false,
+                                    type_representation: crate::types::TypeRepresentation::Boxed,
+                                    type_shape: crate::types::ValueShape::Unstated,
+                                    type_inlined_types: vec![],
+                                    type_path: None,
+                                };
+                                (
+                                    crate::types::typedtree::ConstructorArgument::Cstr_record(
+                                        typed_labels,
+                                    ),
+                                    crate::types::ConstructorArguments::CstrRecord(decl_labels),
+                                    vec![inline_ty],
+                                    Some(Box::new(inline_decl)),
+                                )
+                            }
+                        };
+                        let (typed_ret, ext_ret_ty) = match ret {
+                            Some(ct) => {
+                                let ret_type = arena.get_core_type(*ct);
+                                let (typed_ct, ty_ref) = transl_type(tctx, env, ret_type)?;
+                                let ret_repr = ctx.repr(ty_ref);
+                                let ret_matches_extension = matches!(
+                                    &*ctx.get_desc(ret_repr),
+                                    crate::types::type_expr::TypeDesc::Tconstr { path: ret_path, .. }
+                                        if ret_path.same(&path)
+                                );
+                                if !ret_matches_extension {
+                                    return Err(TypeModError::ConstraintFailed {
+                                        loc: ret_type.ptyp_loc,
+                                        actual: ty_ref,
+                                        expected: ctx
+                                            .new_constr(path, typed_param_type_refs.clone()),
+                                    });
+                                }
+                                (Some(typed_ct), Some(ty_ref))
+                            }
+                            None => (None, None),
                         };
                         (
-                            crate::types::typedtree::ConstructorArgument::Cstr_record(typed_labels),
-                            crate::types::ConstructorArguments::CstrRecord(decl_labels),
-                            vec![inline_ty],
-                            Some(Box::new(inline_decl)),
+                            crate::types::typedtree::ExtensionConstructorKind::Text_decl(
+                                typed_args,
+                                typed_ret.map(|ct| tctx.typed.push_core_type(ct)),
+                            ),
+                            ext_args,
+                            cstr_args,
+                            cstr_inlined,
+                            ext_ret_ty,
                         )
                     }
-                };
-                let (typed_ret, ext_ret_ty) = match ret {
-                    Some(ct) => {
-                        let ret_type = arena.get_core_type(*ct);
-                        let (typed_ct, ty_ref) = transl_type(tctx, env, ret_type)?;
-                        let ret_repr = ctx.repr(ty_ref);
-                        let ret_matches_extension = matches!(
-                            &*ctx.get_desc(ret_repr),
-                            crate::types::type_expr::TypeDesc::Tconstr { path: ret_path, .. }
-                                if ret_path.same(&path)
-                        );
-                        if !ret_matches_extension {
-                            return Err(TypeModError::ConstraintFailed {
-                                loc: ret_type.ptyp_loc,
-                                actual: ty_ref,
-                                expected: ctx.new_constr(path, typed_param_type_refs.clone()),
+                    crate::parser::ast::ExtensionConstructorKind::Pext_rebind(lid) => {
+                        let (rebind_path, rebind_desc) =
+                            lookup_rebind_constructor(tctx, env, lid, ext_private)?;
+                        let (inst_args, cstr_res) =
+                            crate::types::instance_constructor(ctx, &rebind_desc);
+                        let (res, ret_type) = if rebind_desc.cstr_generalized {
+                            let type_params = target_type_decl
+                                .as_ref()
+                                .map(|decl| {
+                                    crate::types::ctype::instance_list(ctx, &decl.type_params)
+                                })
+                                .unwrap_or_default();
+                            let res = ctx.new_constr(path, type_params.clone());
+                            let ret_type = Some(ctx.new_constr(path, type_params));
+                            (res, ret_type)
+                        } else {
+                            (ext_res_ty, None)
+                        };
+                        let unified = tctx.unify_state.in_env(env, |state| {
+                            crate::types::ctype::unify(ctx, state, cstr_res, res)
+                        });
+                        if let Err(err) = unified {
+                            return Err(TypeModError::RebindWrongType {
+                                loc: lid.loc,
+                                lid: tctx.resolve_lid(lid.txt).clone(),
+                                trace: match err {
+                                    crate::types::ctype::TypeError::Unify(trace)
+                                        if !trace.is_empty() =>
+                                    {
+                                        trace
+                                    }
+                                    _ => vec![(cstr_res, res)],
+                                },
+                                env: tctx.type_ctx.store_typed_env(env),
                             });
                         }
-                        (Some(typed_ct), Some(ty_ref))
+                        if matches!(rebind_desc.cstr_private, crate::types::PrivateFlag::Private)
+                            && matches!(ext_private, crate::types::PrivateFlag::Public)
+                        {
+                            return Err(TypeModError::RebindPrivate {
+                                loc: lid.loc,
+                                lid: tctx.resolve_lid(lid.txt).clone(),
+                            });
+                        }
+                        let ext_args =
+                            rebind_constructor_arguments(tctx, env, &rebind_desc, &inst_args);
+                        // `Datarepr.extension_descr` -> `constructor_args`
+                        // (compiler/ml/datarepr.ml:64-92).
+                        let (cstr_args, cstr_inlined) =
+                            rebound_constructor_args(ctx, &Path::pident(id), &ext_args);
+                        (
+                            crate::types::typedtree::ExtensionConstructorKind::Text_rebind(
+                                rebind_path,
+                                *lid,
+                            ),
+                            ext_args,
+                            cstr_args.unwrap_or(inst_args),
+                            cstr_inlined.or_else(|| rebind_desc.cstr_inlined.clone()),
+                            ret_type,
+                        )
                     }
-                    None => (None, None),
-                };
-                (
-                    crate::types::typedtree::ExtensionConstructorKind::Text_decl(
-                        typed_args, typed_ret.map(|ct| tctx.typed.push_core_type(ct)),
-                    ),
-                    ext_args,
-                    cstr_args,
-                    cstr_inlined,
-                    ext_ret_ty,
-                )
-            }
-            crate::parser::ast::ExtensionConstructorKind::Pext_rebind(lid) => {
-                let (rebind_path, rebind_desc) =
-                    lookup_rebind_constructor(tctx, env, lid, ext_private)?;
-                let (inst_args, cstr_res) = crate::types::instance_constructor(ctx, &rebind_desc);
-                let (res, ret_type) = if rebind_desc.cstr_generalized {
-                    let type_params = target_type_decl
-                        .as_ref()
-                        .map(|decl| crate::types::ctype::instance_list(ctx, &decl.type_params))
-                        .unwrap_or_default();
-                    let res = ctx.new_constr(path, type_params.clone());
-                    let ret_type = Some(ctx.new_constr(path, type_params));
-                    (res, ret_type)
-                } else {
-                    (ext_res_ty, None)
-                };
-                let unified = tctx.unify_state.in_env(env, |state| {
-                    crate::types::ctype::unify(ctx, state, cstr_res, res)
-                });
-                if let Err(err) = unified {
-                    return Err(TypeModError::RebindWrongType {
-                        loc: lid.loc,
-                        lid: tctx.resolve_lid(lid.txt).clone(),
-                        trace: match err {
-                            crate::types::ctype::TypeError::Unify(trace) if !trace.is_empty() => {
-                                trace
-                            }
-                            _ => vec![(cstr_res, res)],
-                        },
-                        env: tctx.type_ctx.store_typed_env(env),
-                    });
-                }
-                if matches!(rebind_desc.cstr_private, crate::types::PrivateFlag::Private)
-                    && matches!(ext_private, crate::types::PrivateFlag::Public)
-                {
-                    return Err(TypeModError::RebindPrivate {
-                        loc: lid.loc,
-                        lid: tctx.resolve_lid(lid.txt).clone(),
-                    });
-                }
-                let ext_args = rebind_constructor_arguments(tctx, env, &rebind_desc, &inst_args);
-                // `Datarepr.extension_descr` -> `constructor_args`
-                // (compiler/ml/datarepr.ml:64-92).
-                let (cstr_args, cstr_inlined) =
-                    rebound_constructor_args(ctx, &Path::pident(id), &ext_args);
-                (
-                    crate::types::typedtree::ExtensionConstructorKind::Text_rebind(
-                        rebind_path,
-                        *lid,
-                    ),
-                    ext_args,
-                    cstr_args.unwrap_or(inst_args),
-                    cstr_inlined.or_else(|| rebind_desc.cstr_inlined.clone()),
-                    ret_type,
-                )
-            }
-        };
+                })
+            },
+        )?;
 
         crate::types::btype::iter_type_expr_cstr_args(&ext_args, |ty| {
             ext_types_to_generalize.push(ty);
@@ -15893,7 +15924,10 @@ fn type_structure_item<'a>(
         }
 
         ParsedStructureItemDesc::Pstr_typext(ext) => {
-            transl_type_extension(tctx, env, arena, loc, ext, true)
+            // typedecl.ml:1895.
+            with_warning_scope(tctx, arena, &ext.ptyext_attributes, true, |tctx| {
+                transl_type_extension(tctx, env, arena, loc, ext, true)
+            })
         }
 
         ParsedStructureItemDesc::Pstr_exception(ext_constr) => {
