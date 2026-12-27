@@ -1,0 +1,2 @@
+- Build system: build a package that is installed under an npm alias (`"pc-old": "npm:pc@1"`). The build stopped with a panic, or, beside the package itself, gave its modules to that one. The JavaScript imports it by the installed name.
+- Build system: a folder that is installed under two names, by a link, is one package. As two, both wrote its build record: after an edit the JavaScript of the package could be missing, and that of a deleted file could stay.

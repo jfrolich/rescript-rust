@@ -2285,7 +2285,7 @@ fn build_package_compiler_options(
         no_builtin_ppx: parsed_flags.no_builtin_ppx,
         nopervasives: parsed_flags.nopervasives,
         no_version_header: parsed_flags.no_version_header,
-        package_name: Some(package.config.name.clone()),
+        package_name: Some(package.import_name.clone()),
         package_root: Some(package.path.clone()),
         make_runtime: parsed_flags.make_runtime,
         gentype_config,
@@ -4920,6 +4920,7 @@ mod tests {
         Package {
             prebuilt: false,
             check_only: false,
+            import_name: name.to_string(),
             name: name.to_string(),
             config: config::tests::create_config(config::tests::CreateConfigArgs {
                 name: name.to_string(),

@@ -1,0 +1,1 @@
+- Rust compiler: the new checker's typed tree has sequences (`e; e`), so a unit with one is compiled from it.

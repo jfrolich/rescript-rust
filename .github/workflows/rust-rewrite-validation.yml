@@ -629,6 +629,30 @@ jobs:
           node tests/build_tests/dynamic_import_effects/input.js
           RESCRIPT_JS_PRINTER=oxc node tests/build_tests/dynamic_import_effects/input.js
 
+  # The integration suite of the build system: whole projects built, edited,
+  # watched, cleaned and formatted through the executable.
+  integration-suite:
+    name: Build system integration suite
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-node
+      - uses: actions/download-artifact@v8
+        with:
+          name: rescript
+
+      - name: Run the integration suite
+        run: |
+          tar -xmf rescript.tar
+          rm rescript.tar
+          rescript=rewatch/target/release/rescript
+          "$rescript" build packages/@rescript/runtime > /dev/null
+          # The path stays relative: the suite looks for processes of the
+          # absolute path that an earlier run left behind.
+          ./rewatch/tests/suite.sh "$rescript"
+
   # A dependency served from the prebuilt snapshot must give the JavaScript,
   # diagnostics and stored records that compiling it from source gives.
   snapshot-equivalence:

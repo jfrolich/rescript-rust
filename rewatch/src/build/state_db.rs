@@ -919,6 +919,7 @@ mod tests {
         Package {
             prebuilt: false,
             check_only: false,
+            import_name: "pkg".to_string(),
             name: "pkg".to_string(),
             config: config::tests::create_config(config::tests::CreateConfigArgs {
                 name: "pkg".to_string(),

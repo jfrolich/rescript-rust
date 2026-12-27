@@ -2,6 +2,7 @@
 //! 10.22, decisions 110 to 122): the verdict and the warnings of today's checker.
 //! Each verdict of the tables was OCaml's too.
 
+use super::bridge::forms::Missing;
 use super::bridge::rows::missing;
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
 use super::report_tests::{
@@ -987,23 +988,45 @@ fn the_row_of_a_fixed_type_in_modules() {
 
 #[test]
 fn what_is_published() {
-    // Nothing with a module or an `open` has a typed tree, whatever is published.
-    for (text, published) in [
-        ("open Dep\ntype a = int\nlet b = v\ntype c = int", Some(3)),
-        ("type a = int\nlet b = {open Dep\nv}\ntype c = int", Some(3)),
-        ("module M = {let x = 1}\nlet y = 1", Some(3)),
-        ("module N = Dep\nlet y = N.v", Some(2)),
+    // What is published, and the form without a typed tree: an `open` has one, a module not.
+    for (text, published, form) in [
+        (
+            "open Dep\ntype a = int\nlet b = v\ntype c = int",
+            Some(3),
+            None,
+        ),
+        (
+            "type a = int\nlet b = {open Dep\nv}\ntype c = int",
+            Some(3),
+            None,
+        ),
+        (
+            "module M = {let x = 1}\nlet y = 1",
+            Some(3),
+            Some(Missing::Module),
+        ),
+        (
+            "module N = Dep\nlet y = N.v",
+            Some(2),
+            Some(Missing::Module),
+        ),
         // A hidden module is no item, nor is what is in it.
-        ("%%private(let x = 1)", Some(0)),
-        ("let f = () => {module N = Dep\n1}", None),
+        ("%%private(let x = 1)", Some(0), Some(Missing::Module)),
+        (
+            "let f = () => {module N = Dep\n1}",
+            None,
+            Some(Missing::Module),
+        ),
         // The exception of a local module is no item of the unit.
         (
             "type a = int\nlet f = () => {module M = {exception E}\nM.E}\nexception E(int)",
             Some(3),
+            Some(Missing::Exception),
         ),
         (
             "type a = int\nlet f = () => {module M = {type t = A\nlet x = 1}\nM.x}\ntype b = string",
             Some(3),
+            Some(Missing::LocalModule),
         ),
     ] {
         let library = Library::new(&[("Dep", DEP)]);
@@ -1012,7 +1035,7 @@ fn what_is_published() {
         let unit = unit_of(&arena, &structure);
         let NewSide { worker, units, .. } = &mut side;
         let mut checked = worker.check_unit(&unit, units).expect(text);
-        assert!(missing(&mut checked, &unit).is_some(), "{text}");
+        assert_eq!(missing(&mut checked, &unit), form, "{text}");
         let segment = checked.publish(&unit, None).map(|segment| {
             let items = &segment.signature.ordered_items;
             items.len()
