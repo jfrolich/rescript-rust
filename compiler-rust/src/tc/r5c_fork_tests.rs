@@ -1505,8 +1505,10 @@ impl Control {
                 self.int(below)
             ),
             21 => format!("len(`${{{{ let s = str({}); s }}}}`)", self.int(below)),
+            // No backslash: in the default of a parameter the parser refuses a template with
+            // one, as OCaml's does.
             22 => format!(
-                "count`a${{{}}}\\u${{{}}}`",
+                "count`a${{{}}}b${{{}}}`",
                 self.int(below),
                 self.int(below)
             ),
