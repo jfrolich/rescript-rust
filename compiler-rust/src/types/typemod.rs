@@ -845,7 +845,7 @@ where
 
 /// The entry half of `Builtin_attributes.warning_scope`, for loops whose body
 /// cannot be a closure; pair with `exit_warning_scope`.
-fn enter_warning_scope(
+pub(crate) fn enter_warning_scope(
     tctx: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
     attrs: &Attributes,
@@ -864,7 +864,7 @@ fn enter_warning_scope(
     Ok(Some(previous_config))
 }
 
-fn exit_warning_scope(tctx: &mut TypeCheckContext<'_>, previous: Option<WarningConfig>) {
+pub(crate) fn exit_warning_scope(tctx: &mut TypeCheckContext<'_>, previous: Option<WarningConfig>) {
     if let Some(previous_config) = previous {
         tctx.drain_open_slot_uses();
         tctx.warning_config = previous_config;

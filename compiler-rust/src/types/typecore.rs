@@ -1141,6 +1141,9 @@ pub struct PatternState {
     counter_example: bool,
     /// The alternatives the split or-patterns of a counter-example take.
     or_splits: OrSplits,
+    /// The warnings outside of the pattern, or of the side of an or-pattern, once one
+    /// of its patterns has attributes ([`type_pattern_inner`]).
+    outer_warnings: Option<WarningConfig>,
 }
 
 /// The alternative each split or-pattern of a counter-example takes, in the
@@ -1239,6 +1242,7 @@ impl PatternState {
             globalize_forces: Vec::new(),
             counter_example: false,
             or_splits: OrSplits::default(),
+            outer_warnings: None,
         }
     }
 
@@ -4817,7 +4821,30 @@ fn type_pattern_with_existentials_at_level(
             );
         }
     }
+    crate::types::typemod::exit_warning_scope(tctx, state.outer_warnings.take());
     tctx.newtype_level = old_newtype_level;
+    result
+}
+
+/// One side of an or-pattern, typed `Inside_or` (typecore.ml:1817, 1825): the warning
+/// attributes in it end with it. O(1) and [`type_pattern_inner`].
+fn type_or_side(
+    tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
+    side: &ParsedPattern,
+    expected_ty: TypeExprRef,
+    options: PatternOptions,
+    state: &mut PatternState,
+    explode: i32,
+) -> TypeCoreResult<Pattern> {
+    let options = PatternOptions {
+        mode: PatternMode::InsideOr,
+        ..options
+    };
+    let outer = state.outer_warnings.take();
+    let result = type_pattern_inner(tctx, env, side, expected_ty, options, state, explode);
+    crate::types::typemod::exit_warning_scope(tctx, state.outer_warnings.take());
+    state.outer_warnings = outer;
     result
 }
 
@@ -4831,6 +4858,17 @@ fn type_pattern_inner(
     state: &mut PatternState,
     explode: i32,
 ) -> TypeCoreResult<Pattern> {
+    // `type_pat` (typecore.ml:1349-1353) types what follows a pattern in its
+    // continuation, so within the scope of its warning attributes: they hold for the
+    // patterns after it too, up to the end of the whole pattern or of the side of an
+    // or-pattern (1817, 1825, 1914).
+    if !pat.ppat_attributes.is_empty() {
+        let (arena, attributes) = (tctx.arena, &pat.ppat_attributes);
+        let before = crate::types::typemod::enter_warning_scope(tctx, arena, attributes)?;
+        if state.outer_warnings.is_none() {
+            state.outer_warnings = before;
+        }
+    }
     let mode = options.mode;
     use crate::parser::ast::PatternDesc as PD;
     let pat_env_ref = tctx.type_ctx.store_typed_env(env);
@@ -5060,18 +5098,7 @@ fn type_pattern_inner(
 
                 // Type check first branch
                 let p1 = tctx.arena.get_pat(*p1_idx);
-                let typed_p1 = match type_pattern_inner(
-                    tctx,
-                    env,
-                    p1,
-                    expected_ty,
-                    PatternOptions {
-                        mode: PatternMode::InsideOr,
-                        ..options
-                    },
-                    state,
-                    explode,
-                ) {
+                let typed_p1 = match type_or_side(tctx, env, p1, expected_ty, options, state, explode) {
                     Ok(pat) => Some(pat),
                     Err(err) if is_need_backtrack(&err) => None,
                     Err(err) => return Err(err),
@@ -5090,18 +5117,7 @@ fn type_pattern_inner(
 
                 // Type check second branch
                 let p2 = tctx.arena.get_pat(*p2_idx);
-                let typed_p2 = match type_pattern_inner(
-                    tctx,
-                    env,
-                    p2,
-                    expected_ty,
-                    PatternOptions {
-                        mode: PatternMode::InsideOr,
-                        ..options
-                    },
-                    state,
-                    explode,
-                ) {
+                let typed_p2 = match type_or_side(tctx, env, p2, expected_ty, options, state, explode) {
                     Ok(pat) => Some(pat),
                     Err(err) if is_need_backtrack(&err) => None,
                     Err(err) => return Err(err),
@@ -13644,7 +13660,12 @@ fn type_function_nary(
         // the pattern's warning scope, before `type_params` unifies, forces
         // or generalizes the pattern (typecore.ml:1960-1975, 4050-4063):
         // `ext_env` already binds them.
-        let registered: TypeCoreResult<()> = if state.pattern_variables.is_empty() {
+        // The scope is entered for a pattern without variables too: a payload that is
+        // no list of warnings is reported again.
+        let attributes = &parsed_pattern.ppat_attributes;
+        let registered: TypeCoreResult<()> = if state.pattern_variables.is_empty()
+            && attributes.is_empty()
+        {
             Ok(())
         } else {
             let mut next_env = body_env.clone();
