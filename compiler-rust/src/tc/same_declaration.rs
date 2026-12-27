@@ -996,7 +996,7 @@ impl Declarations {
     /// such pair. The parameters stand in `left` and `right`, and stay there when the
     /// answer is `None`.
     ///
-    /// Cost: three expansions, two calls of `Checker::equal`, 1 step a tag or field and
+    /// Cost: three expansions, a call of `Checker::equal`, 1 step a tag or field and
     /// their sort.
     fn private_row(
         &mut self,
@@ -1031,17 +1031,13 @@ impl Declarations {
         if variants != [true; 2] && objects != [true; 2] {
             return None;
         }
-        self.left.push(have);
-        self.right.push(more);
-        let same = reversed || self.equal(tables);
-        self.left.pop();
-        self.right.pop();
-        Some(
-            same && match variants[0] {
-                true => self.private_variant(tables, nodes),
-                false => self.private_object(tables, nodes),
-            },
-        )
+        // OCaml asks first whether `have` is what the row ends in (92, 131). It is: that is
+        // the `t` whose own manifest `have` is, or it itself. The parameters are compared
+        // with the tags and the fields.
+        Some(match variants[0] {
+            true => self.private_variant(tables, nodes),
+            false => self.private_object(tables, nodes),
+        })
     }
 
     /// The tags of two variants of [`Declarations::private_row`] (94-129).
