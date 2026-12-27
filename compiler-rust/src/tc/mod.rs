@@ -317,6 +317,8 @@ mod include_tests;
 #[cfg(test)]
 mod r6e_annotation_tests;
 #[cfg(test)]
+mod attribute_places_tests;
+#[cfg(test)]
 mod attribute_tests;
 #[cfg(test)]
 mod structure_tests;

@@ -4,8 +4,8 @@
 use super::decl_oracle::{NewSide, Published, parsed, parsed_for_a_build, unit_of};
 use super::graph::NONE;
 use super::report_tests::{place, reports_of};
-use super::steps;
 use super::unit::{Unit, Worker};
+use super::{Stop, steps};
 use crate::diagnostics::WarningConfig;
 
 /// What every program starts with: five lines, the last with two operators of the
@@ -240,6 +240,28 @@ const PROGRAMS: &[Program] = &[
     ("let a = @warning(\"-3+\") dep", &[("", "47@6:9-16 3@6:25-27")]),
 ];
 
+/// The rows of a unit: the number, `!` for an error, and the place.
+pub(super) fn rows_of(side: &mut NewSide, unit: &Unit<'_>) -> Result<String, Stop> {
+    let NewSide { worker, units, .. } = side;
+    let checked = worker.check_unit(unit, units)?;
+    let scopes = &checked.scopes;
+    let row = |row: &super::scope::Warning| {
+        let number = scopes.warning_number(row.kind, row.a, row.b);
+        let error = if row.error { "!" } else { "" };
+        let place = match row.loc {
+            NONE => "-".to_string(),
+            loc => place(unit.arena, loc),
+        };
+        format!("{number}{error}@{place}")
+    };
+    Ok(scopes
+        .warnings
+        .iter()
+        .map(row)
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
 #[test]
 fn a_scope_holds_where_ocaml_has_it() {
     // What `-w +a-102` leaves: 5, 101 and 109 are errors.
@@ -260,23 +282,7 @@ fn a_scope_holds_where_ocaml_has_it() {
                 warnings: &warnings,
                 ..unit_of(&arena, &structure)
             };
-            let NewSide { worker, units, .. } = &mut side;
-            let found = match worker.check_unit(&unit, units) {
-                Ok(checked) => {
-                    let scopes = &checked.scopes;
-                    let row = |row: &super::scope::Warning| {
-                        let number = scopes.warning_number(row.kind, row.a, row.b);
-                        let error = if row.error { "!" } else { "" };
-                        let place = match row.loc {
-                            NONE => "-".to_string(),
-                            loc => place(&arena, loc),
-                        };
-                        format!("{number}{error}@{place}")
-                    };
-                    scopes.warnings.iter().map(row).collect::<Vec<_>>().join(" ")
-                }
-                Err(stop) => format!("{stop:?}"),
-            };
+            let found = rows_of(&mut side, &unit).unwrap_or_else(|stop| format!("{stop:?}"));
             count += 1;
             if found != expected {
                 wrong.push(format!("{text}\n  OCaml {expected}\n  new   {found}"));
