@@ -557,6 +557,16 @@ impl Scopes {
                     }
                     at =
                         self.path_root(unit, path, module_type, &mut pending, &mut depth, source)?;
+                    // An alias in a named module type that starts at a unit leads out of it, to
+                    // one module for all of that type. The path of a module type does not.
+                    let is_type = |waiting: &Pending| waiting.unit & PENDING_MODULE_TYPE != 0;
+                    if settled
+                        && place.is_none()
+                        && matches!(at, At::Resolved(_))
+                        && !pending[..depth].iter().any(is_type)
+                    {
+                        (settled, through) = (false, false);
+                    }
                     continue;
                 }
             };

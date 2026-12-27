@@ -1710,6 +1710,158 @@ fn types_inside_of_modules_of_one_module_type_are_not_one() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What a module type declares has one row for each module of it, also when an alias of
+/// another unit leads there: no such type is taken for another. An alias in the module type
+/// that starts at a unit leads to one module, whose types are known. With what OCaml says
+/// of each user, below `Mid` and `Low`.
+#[test]
+fn an_alias_of_another_unit_keeps_modules_of_one_module_type_apart() {
+    let low = "module type T = {type t = C}\nmodule M = {type t = C\nmodule N = {type t = C}}";
+    let mut wrong = Vec::new();
+    for (mid, user, accepted) in [
+        (
+            // aliases
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule Kj = W.J\nmodule Kv = V.J",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            false,
+        ),
+        (
+            // one alias
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule Kj = W.J\nmodule Kv = V.J",
+            "let a = [Mid.Kj.C, Mid.Kj.C]",
+            true,
+        ),
+        (
+            // alias and path
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule Kj = W.J\nmodule Kv = V.J",
+            "let a = [Mid.Kj.C, Mid.V.J.C]",
+            false,
+        ),
+        (
+            // same by path
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule Kj = W.J\nmodule Kv = V.J",
+            "let a = [Mid.Kj.C, Mid.W.J.C]",
+            true,
+        ),
+        (
+            // two deep
+            "module type S = {module I: {module J: {type t = C}}}\nmodule W: S = {module I = {module J = {type t = C}}}\nmodule V: S = {module I = {module J = {type t = C}}}\nmodule Kj = W.I.J\nmodule Kv = V.I.J",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            false,
+        ),
+        (
+            // two aliases deep
+            "module type S = {module I: {module J: {type t = C}}}\nmodule W: S = {module I = {module J = {type t = C}}}\nmodule V: S = {module I = {module J = {type t = C}}}\nmodule A = W.I\nmodule B = V.I\nmodule Kj = A.J\nmodule Kv = B.J",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            false,
+        ),
+        (
+            // open
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule Kj = W.J\nmodule Kv = V.J",
+            "let a = {open Mid.Kj\nC}\nlet b = {open Mid.Kv\n[a, C]}",
+            true,
+        ),
+        (
+            // open same
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule Kj = W.J\nmodule Kv = V.J",
+            "let a = {open Mid.Kj\nC}\nlet b = {open Mid.Kj\n[a, C]}",
+            true,
+        ),
+        (
+            // open in Mid
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule Kj = {open W\nmodule K = J}\nmodule Kv = {open V\nmodule K = J}",
+            "let a = [Mid.Kj.K.C, Mid.Kv.K.C]",
+            false,
+        ),
+        (
+            // include
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule A = {include W}\nmodule B = {include V}\nmodule Kj = A.J\nmodule Kv = B.J",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            false,
+        ),
+        (
+            // include same
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule A = {include W}\nmodule B = {include W}\nmodule Kj = A.J\nmodule Kv = B.J",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            true,
+        ),
+        (
+            // functor
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule F = (X: {}): S => {module J = {type t = C}}\nmodule A = F({})\nmodule B = F({})\nmodule Kj = A.J\nmodule Kv = B.J",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            false,
+        ),
+        (
+            // functor same
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule F = (X: {}): S => {module J = {type t = C}}\nmodule A = F({})\nmodule Kj = A.J\nmodule Kv = A.J",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            true,
+        ),
+        (
+            // leads out
+            "module type S = {module I = Low.M}\nmodule W: S = {module I = Low.M}\nmodule V: S = {module I = Low.M}\nmodule Kj = W.I\nmodule Kv = V.I",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            true,
+        ),
+        (
+            // sibling
+            "module type S = {module J: {type t = C}\nmodule I = J}\nmodule W: S = {module J = {type t = C}\nmodule I = J}\nmodule V: S = {module J = {type t = C}\nmodule I = J}\nmodule Kj = W.I\nmodule Kv = V.I",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            false,
+        ),
+        (
+            // leads out deeper
+            "module type S = {module I = Low.M}\nmodule W: S = {module I = Low.M}\nmodule V: S = {module I = Low.M}\nmodule Kj = W.I.N\nmodule Kv = V.I.N",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            true,
+        ),
+        (
+            // type of a unit
+            "module type S = {module I: Low.T}\nmodule W: S = {module I = {type t = C}}\nmodule V: S = {module I = {type t = C}}\nmodule Kj = W.I\nmodule Kv = V.I",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            false,
+        ),
+        (
+            // type through an alias
+            "module Q = Low\nmodule type S = {module I: Q.T}\nmodule W: S = {module I = {type t = C}}\nmodule V: S = {module I = {type t = C}}\nmodule Kj = W.I\nmodule Kv = V.I",
+            "let a = [Mid.Kj.C, Mid.Kv.C]",
+            false,
+        ),
+        (
+            // one file
+            "let x = 1",
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule Kj = W.J\nmodule Kv = V.J\nlet a = [Kj.C, Kv.C]",
+            false,
+        ),
+        (
+            // one file same
+            "let x = 1",
+            "module type S = {module J: {type t = C}}\nmodule W: S = {module J = {type t = C}}\nmodule V: S = {module J = {type t = C}}\nmodule Kj = W.J\nmodule Kv = V.J\nlet a = [Kj.C, W.J.C]",
+            true,
+        ),
+    ] {
+        let library = Library::new(&[("Low", low), ("Mid", mid)]);
+        let _ = last();
+        let registry = &library.registry;
+        let (file, name) = ("User.res", "User");
+        let compiled = compile_source_in_process(user, file, name, &both(), registry, false, None);
+        let answer = last();
+        let known = mid.contains("module I = Low.M");
+        let as_expected = match &answer {
+            Some(Ok(Ok(()))) => known,
+            Some(Ok(Err(Stop::Declined(_)))) => !known,
+            _ => false,
+        };
+        if compiled.is_ok() != accepted || !as_expected {
+            wrong.push(format!(
+                "{mid}\n / {user}\n  {accepted} {} {answer:?}",
+                compiled.is_ok()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Two modules of one named module type are two modules. What is inside of them has one row
 /// for both, so an alias of that declines.
 #[test]
