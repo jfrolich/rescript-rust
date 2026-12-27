@@ -120,28 +120,43 @@ pub(super) fn todays_reports_of(
     text: &str,
     has_interface: bool,
 ) -> Vec<String> {
+    let reports = todays_answer(library, options, text, has_interface);
+    let reports = reports.unwrap_or_else(|error| panic!("{text}: {error}"));
+    reports.into_iter().map(|(_, report)| report).collect()
+}
+
+/// The number and the text of each warning, or the error. `has_interface`: `library` has
+/// that of the unit.
+pub(super) fn todays_answer(
+    library: &Library,
+    options: &CompilerOptions,
+    text: &str,
+    has_interface: bool,
+) -> Result<Vec<(String, String)>, String> {
     let registry = &library.registry;
     let (file, name) = ("Case.res", "Case");
     let compiled =
         compile_source_in_process(text, file, name, options, registry, has_interface, None)
-            .unwrap_or_else(|error| panic!("{text}: {error}"));
+            .map_err(|error| error.to_string())?;
     let mut plain = String::new();
     let mut parts = compiled.warnings.split('\u{1b}');
     plain.push_str(parts.next().unwrap());
     for part in parts {
         plain.push_str(part.split_once('m').unwrap().1);
     }
-    plain
+    let reports = plain
         .split("Warning number")
         .skip(1)
         .map(|report| {
-            let (_, report) = report.split_once("Case.res").unwrap();
+            let (number, report) = report.split_once("Case.res").unwrap();
             let (place, message) = report.split_once('\n').unwrap();
             let place = place.trim_start_matches(':');
             let message = message.lines().filter(|line| !line.contains(['│', '┆']));
-            format!("{place} {}", said(message))
+            let number = number.split_whitespace().next().unwrap();
+            (number.to_string(), format!("{place} {}", said(message)))
         })
-        .collect()
+        .collect();
+    Ok(reports)
 }
 
 pub(super) const OLD: &str = "\

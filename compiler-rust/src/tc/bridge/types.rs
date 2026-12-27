@@ -4,11 +4,12 @@
 //! into the context the rest of the compile runs in.
 
 use super::super::decl::Decls;
-use super::super::foreign::ForeignTypes;
+use super::super::expand::TypeTable;
+use super::super::foreign::{ForeignTypes, ForeignValue};
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::super::include::Includes;
 use super::super::name_table;
-use super::super::publication::{FIRST_STAMP, Publisher, stamp_of};
+use super::super::publication::{Component, FIRST_STAMP, Publisher, stamp_of};
 use super::super::rows::Extras;
 use super::super::scope::{Binder, Key, Scopes};
 use super::super::segment::EXTENDED;
@@ -45,7 +46,7 @@ pub(crate) struct Types<'a> {
     /// By type index: the path, once a type named it.
     paths: Vec<Option<Path>>,
     /// Scratch of a path: its components, the last one first.
-    components: Vec<&'a str>,
+    components: Vec<Component<'a>>,
     /// Scratch of a node: its children, its parameters.
     children: Vec<TypeExprRef>,
     args: Vec<TypeArg>,
@@ -58,8 +59,11 @@ pub(crate) struct Held<'a> {
     pub(crate) decls: &'a Decls,
     pub(crate) w: &'a WalkState,
     pub(crate) includes: &'a Includes,
+    pub(crate) types: &'a TypeTable,
     /// By `CoreTypeIdx`.
     pub(crate) annotations: &'a [CoreTypeRow],
+    /// `ForeignTypes::values`.
+    pub(crate) values: &'a [ForeignValue],
 }
 
 /// O(1): the first stamp no binder of the unit held has.
@@ -93,7 +97,9 @@ impl<'a> Types<'a> {
             decls,
             w,
             includes,
+            types: &c.types,
             annotations: &st.rows,
+            values: &st.foreign.values,
         };
         let types = Types {
             ctx,
@@ -258,16 +264,30 @@ impl<'a> Types<'a> {
                 self.components.clear();
                 let (scopes, foreign) = (self.scopes, self.foreign);
                 (self.publisher).components(scopes, foreign, type_index, &mut self.components);
-                let unit = self.components.pop().expect("the unit");
-                let mut path = Path::pident(Ident::create_persistent(unit));
-                while let Some(name) = self.components.pop() {
-                    path = Path::pdot(path, name);
-                }
-                path
+                self.joined()
             }
             (None, binder) => Path::pident(self.ident(Binder(binder))),
         };
         self.paths[at] = Some(path);
+        path
+    }
+
+    /// The path a value of another unit is found by, as `path` for a type: through the
+    /// alias it is spelled with. Its components.
+    pub(crate) fn value_path(&mut self, row: ForeignValue) -> Path {
+        self.components.clear();
+        let (scopes, foreign) = (self.scopes, self.foreign);
+        (self.publisher).value_components(scopes, foreign, row, &mut self.components);
+        self.joined()
+    }
+
+    /// The path of `components`, which it empties.
+    fn joined(&mut self) -> Path {
+        let (unit, _) = self.components.pop().expect("the unit");
+        let mut path = Path::pident(Ident::create_persistent(unit));
+        while let Some((name, position)) = self.components.pop() {
+            path = Path::pdot_pos(path, name, position);
+        }
         path
     }
 }

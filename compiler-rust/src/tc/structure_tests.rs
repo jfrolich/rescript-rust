@@ -2,6 +2,7 @@
 //! 10.22, decisions 110 to 122): the verdict and the warnings of today's checker.
 //! Each verdict of the tables was OCaml's too.
 
+use super::bridge::forms::Missing;
 use super::bridge::rows::missing;
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
 use super::report_tests::{
@@ -659,6 +660,101 @@ fn a_variable_left_weak_is_not_filled_by_a_later_type() {
     );
 }
 
+/// The same path before and after what changes its meaning: a new module of the name,
+/// an open that has one, a scope that is left. A later use has its own answer.
+#[test]
+fn a_path_that_means_something_else_later() {
+    judged(
+        &[
+            (
+                "module M = {let x = 1}\nmodule P = {let a: int = M.x\nmodule M = {let x = \"\"}\nlet b: string = M.x}\nlet c: int = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule P = {let a: int = M.x\nmodule M = {let x = \"\"}\nlet b: int = M.x}",
+                false,
+            ),
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet a: int = M.x\nopen O\nlet b: string = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet a: int = M.x\nopen O\nlet b: int = M.x",
+                false,
+            ),
+            // The open is left again.
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet a: int = M.x\nlet b: string = {open O\nM.x}\nlet c: int = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule O = {module M = {let x = \"\"}}\nlet b: string = {open O\nM.x}\nlet c: string = M.x",
+                false,
+            ),
+            (
+                "module M = {let x = 1}\nlet a: int = M.x\nlet b: string = {module M = {let x = \"\"}\nM.x}\nlet c: int = M.x",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nlet a: int = M.x\nlet b: int = {module M = {let x = \"\"}\nM.x}",
+                false,
+            ),
+            // A unit, then a module of its name.
+            (
+                "let a: int = Dep.v\nmodule Dep = {let v = \"\"}\nlet b: string = Dep.v",
+                true,
+            ),
+            (
+                "let a: int = Dep.v\nmodule Dep = {let v = \"\"}\nlet b: int = Dep.v",
+                false,
+            ),
+            (
+                "module N = Dep.Sub\nlet a: string = N.u\nmodule P = {module N = Dep.Sub.Deep\nlet b = N.d}",
+                true,
+            ),
+            (
+                "module N = Dep.Sub\nlet a: string = N.u\nmodule P = {module N = Dep.Sub.Deep\nlet b = N.u}",
+                false,
+            ),
+            // Types, constructors and labels go through the same modules.
+            (
+                "let a = Dep.A\nmodule Dep = {type t = A(int)}\nlet b = Dep.A(1)",
+                true,
+            ),
+            (
+                "let a = Dep.A\nmodule Dep = {type t = A(int)}\nlet b = Dep.A",
+                false,
+            ),
+            (
+                "type a = Dep.t\nmodule Dep = {type t = int}\nlet b: Dep.t = 1",
+                true,
+            ),
+            (
+                "let a = {Dep.x: 1, y: \"\"}\nmodule Dep = {type r = {x: string}}\nlet b = {Dep.x: \"\"}",
+                true,
+            ),
+            (
+                "let a = {Dep.x: 1, y: \"\"}\nmodule Dep = {type r = {x: string}}\nlet b = {Dep.x: 1}",
+                false,
+            ),
+            // Two paths that end alike.
+            (
+                "module P = {module M = {let x = 1}}\nmodule Q = {module M = {let x = \"\"}}\nlet a: int = P.M.x\nlet b: string = Q.M.x\nlet c: int = P.M.x",
+                true,
+            ),
+            (
+                "module P = {module M = {let x = 1}}\nmodule Q = {module M = {let x = \"\"}}\nlet a: int = P.M.x\nlet b: int = Q.M.x",
+                false,
+            ),
+            (
+                "module M = {let x = 1\nmodule M = {let x = \"\"}}\nlet a: int = M.x\nlet b: string = M.M.x\nlet c: int = M.x",
+                true,
+            ),
+        ],
+        "",
+    );
+}
+
 /// The warnings of modules and opens: place, text and order.
 #[test]
 fn the_warnings_of_modules_and_opens() {
@@ -707,6 +803,14 @@ fn the_warnings_of_modules_and_opens() {
         "let a = {module M = {type t = P | Q\nlet v = x => switch x {| Q => 1 | _ => 2}}\n1}",
         "let a = {module M = {type t = P | Q(int)\nlet v = x => switch x {| (P, Q(_)) => 1 | (_, _) => 2}}\n1}",
         "let a = {module M = {module N = {type t = P | Q}\nlet v = x => switch x {| N.Q => 1 | N.P => 2 | _ => 3}}\n1}",
+        // Each use of a path counts and is reported at its own place, also when the
+        // path was used before: a deprecated module twice, each open used, and the
+        // module that an open hides.
+        "let a = Dep.Old.o\nlet b = Dep.Old.o",
+        "module O = {module M = {let x = 1}}\nlet a = {open O\nM.x}\nlet b = {open O\nM.x}",
+        "module O = {module M = {let x = 1}}\nlet a = {open O\nM.x}\nlet b = {open O\n1}",
+        "module M = {let x = 1}\nmodule O = {module M = {let x = 2}}\nlet a = M.x\nopen O\nlet b = M.x\nlet c = M.x",
+        "let f = () => {module M = {let x = 1}\nM.x}\nlet g = () => {module M = {let x = 1}\n1}",
     ] {
         let old = todays_reports(&library, &[], text);
         let new = new_reports(&mut side, &[], text);
@@ -884,23 +988,45 @@ fn the_row_of_a_fixed_type_in_modules() {
 
 #[test]
 fn what_is_published() {
-    // Nothing with a module or an `open` has a typed tree, whatever is published.
-    for (text, published) in [
-        ("open Dep\ntype a = int\nlet b = v\ntype c = int", Some(3)),
-        ("type a = int\nlet b = {open Dep\nv}\ntype c = int", Some(3)),
-        ("module M = {let x = 1}\nlet y = 1", Some(3)),
-        ("module N = Dep\nlet y = N.v", Some(2)),
+    // What is published, and the form without a typed tree: an `open` has one, a module not.
+    for (text, published, form) in [
+        (
+            "open Dep\ntype a = int\nlet b = v\ntype c = int",
+            Some(3),
+            None,
+        ),
+        (
+            "type a = int\nlet b = {open Dep\nv}\ntype c = int",
+            Some(3),
+            None,
+        ),
+        (
+            "module M = {let x = 1}\nlet y = 1",
+            Some(3),
+            Some(Missing::Module),
+        ),
+        (
+            "module N = Dep\nlet y = N.v",
+            Some(2),
+            Some(Missing::Module),
+        ),
         // A hidden module is no item, nor is what is in it.
-        ("%%private(let x = 1)", Some(0)),
-        ("let f = () => {module N = Dep\n1}", None),
+        ("%%private(let x = 1)", Some(0), Some(Missing::Module)),
+        (
+            "let f = () => {module N = Dep\n1}",
+            None,
+            Some(Missing::Module),
+        ),
         // The exception of a local module is no item of the unit.
         (
             "type a = int\nlet f = () => {module M = {exception E}\nM.E}\nexception E(int)",
             Some(3),
+            Some(Missing::Exception),
         ),
         (
             "type a = int\nlet f = () => {module M = {type t = A\nlet x = 1}\nM.x}\ntype b = string",
             Some(3),
+            Some(Missing::LocalModule),
         ),
     ] {
         let library = Library::new(&[("Dep", DEP)]);
@@ -909,7 +1035,7 @@ fn what_is_published() {
         let unit = unit_of(&arena, &structure);
         let NewSide { worker, units, .. } = &mut side;
         let mut checked = worker.check_unit(&unit, units).expect(text);
-        assert!(missing(&checked, &unit).is_some(), "{text}");
+        assert_eq!(missing(&mut checked, &unit), form, "{text}");
         let segment = checked.publish(&unit, None).map(|segment| {
             let items = &segment.signature.ordered_items;
             items.len()
@@ -928,7 +1054,13 @@ type Shape = (&'static str, u64, fn(usize) -> String);
 /// At 1,000 and 10,000: the steps are linear and the stack is not used.
 #[test]
 fn structures_cost_what_they_have() {
-    let shapes: [Shape; 8] = [
+    let shapes: [Shape; 9] = [
+        ("uses of one path", 19, |n| {
+            format!(
+                "module M = {{module N = {{module O = {{let x = 1}}}}}}\nlet y = [{}]",
+                "M.N.O.x, ".repeat(n)
+            )
+        }),
         ("modules one after another", 60, |n| {
             (0..n)
                 .map(|i| format!("module M{i} = {{let x = 1}}\n"))

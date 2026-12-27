@@ -3,6 +3,7 @@
 //! parse tree, facts from the worker, declarations from the publication.
 
 mod builder;
+mod derived;
 mod expressions;
 mod patterns;
 mod written;
@@ -18,6 +19,8 @@ use super::forms::{self, ItemForm, Missing, asked};
 use super::members::external;
 use super::to_old::own_signature;
 use super::types::Types;
+use crate::binary_ast::derive::plan::DerivedIdx;
+use crate::ident::Ident;
 use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION_BASE};
 use crate::parser::ast::{self, RecFlag};
 use crate::types::Variance;
@@ -28,12 +31,12 @@ use crate::types::decl::{
     ValueKind,
 };
 use crate::types::env::Env;
-use crate::types::path::Path;
+use crate::types::path::{NOPOS, Path};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
-    EnvRef, ModuleCoercion, PrimitiveCoercion, Structure, StructureItem, StructureItemDesc,
-    TCoreTypeIdx, TExprIdx, TVbList, TypedArena, TypedConstructorArguments,
+    EnvRef, ModuleCoercion, OpenDeclaration, PrimitiveCoercion, Structure, StructureItem,
+    StructureItemDesc, TCoreTypeIdx, TExprIdx, TVbList, TypedArena, TypedConstructorArguments,
     TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc, TypedLabelDeclaration,
     TypedSignature, TypedSignatureItem, TypedSignatureItemDesc, TypedTypeDeclaration,
     TypedTypeKind, TypedValueDescription,
@@ -65,7 +68,9 @@ enum ItemDesc {
     /// after it and to other units (decision 182).
     Included(TypedValueDescription, ValueDescription, SignatureItem),
     Let(RecFlag, TVbList),
+    Derived(DerivedIdx),
     Evaluated(TExprIdx, ast::Attributes),
+    Open(OpenDeclaration),
     Attribute(ast::Attribute),
 }
 
@@ -102,9 +107,11 @@ impl Tree for (Structure, Env) {
                     ItemDesc::Let(recursive, bindings) => {
                         StructureItemDesc::Tstr_value(recursive, bindings)
                     }
+                    ItemDesc::Derived(idx) => StructureItemDesc::Tstr_derived(idx),
                     ItemDesc::Evaluated(expression, attributes) => {
                         StructureItemDesc::Tstr_eval(expression, attributes)
                     }
+                    ItemDesc::Open(open) => StructureItemDesc::Tstr_open(open),
                     ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
                 },
                 str_loc: item.loc,
@@ -138,10 +145,14 @@ impl Tree for TypedSignature {
                     ItemDesc::Value(value) => {
                         TypedSignatureItemDesc::Tsig_value(arena.push_value_description(value))
                     }
+                    ItemDesc::Open(open) => TypedSignatureItemDesc::Tsig_open(open),
                     ItemDesc::Attribute(attribute) => {
                         TypedSignatureItemDesc::Tsig_attribute(attribute)
                     }
-                    ItemDesc::Let(..) | ItemDesc::Evaluated(..) | ItemDesc::Included(..) => {
+                    ItemDesc::Let(..)
+                    | ItemDesc::Derived(_)
+                    | ItemDesc::Evaluated(..)
+                    | ItemDesc::Included(..) => {
                         unreachable!("an interface has no expression and no `include`")
                     }
                 },
@@ -159,8 +170,8 @@ impl Tree for TypedSignature {
 /// of it is made, since [`tree`] cannot decline (decision 162). Every item, every node
 /// the walk left, every pattern and every descriptor of its types is put to [`forms`], whose
 /// answers [`tree`] is built from. 1 step each, one load of the syntax for an expression,
-/// and `Checked::report`.
-pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing> {
+/// `Publisher::names_all` and `Checked::report`.
+pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Missing> {
     #[cfg(test)]
     let tick = crate::tc::steps::tick;
     #[cfg(not(test))]
@@ -211,6 +222,10 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
     if rows.unbridged {
         return Some(Missing::Exception);
     }
+    let worker = checked.worker();
+    if !(worker.publisher).names_all(&worker.scopes, &worker.st.foreign) {
+        return Some(Missing::Unnamed);
+    }
     match checked.report(unit) {
         Ok(warnings) if warnings.is_empty() => None,
         _ => Some(Missing::Warning),
@@ -218,11 +233,14 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
 }
 
 /// The tree of the unit held, for which [`missing`] said `None`, and what makes its
-/// interface of it when it has one ([`coercion`]). `segment` is its publication. `env` is the environment the unit starts with. `check` is a context whose
+/// interface of it when it has one ([`coercion`]). `segment` is its publication. `env` is
+/// the environment of the predefined types: nothing is looked up by name, so nothing is
+/// opened (decision 179). `check` is a context whose
 /// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
 /// as well (decision 165).
 ///
-/// `written`: GenType reads how the declarations are written ([`Builder::written_types`]).
+/// `written`: GenType reads how the declarations and the externals are written
+/// ([`Builder::written_type`]).
 ///
 /// Cost: `own_signature`; 1 step an item, a declaration, a member and a type of one, and a
 /// value; [`Builder::expression`] of each body; a unit read is one lookup.
@@ -236,6 +254,7 @@ pub(crate) fn tree<T: Tree>(
 ) -> (T, Option<ModuleCoercion>) {
     let ctx = check.type_ctx;
     load_units(&checked.scopes, check);
+    check.command_line_opens = command_line_opens(&checked.scopes, unit);
     let published = own_signature(segment, ctx);
     for item in &published {
         if let SignatureItem::SigType(ident, declared, _) = item {
@@ -247,9 +266,10 @@ pub(crate) fn tree<T: Tree>(
     let mut items = Vec::with_capacity(unit.items.len());
     let split = Types::split(checked.worker(), ctx);
     let held = split.1;
-    let (typed, loaded) = (&mut check.typed, &mut check.persistent_env);
-    let mut builder = Builder::new(split, ctx, typed, unit.arena, &env, loaded);
+    let mut builder = Builder::new(split, ctx, &mut check.typed, unit.arena, &env);
     let (mut ends, mut arities) = (held.w.item_ends.iter(), held.w.arities.iter());
+    // In the order of the walk, those of expressions too.
+    let mut opens = held.scopes.opens.iter();
     // The values of the items before, in `WalkState::exports`.
     let mut bound = 0;
     // The externals, by binder, with their place in `signature` and in the source.
@@ -342,7 +362,10 @@ pub(crate) fn tree<T: Tree>(
                 let typed = TypedValueDescription {
                     val_id: external.as_ref().map_or(*ident, |external| external.0),
                     val_name: text(unit.arena, tree.pval_name),
-                    val_desc: core_type(builder.typed, value.val_type),
+                    val_desc: match written {
+                        true => builder.written_type(tree.pval_type),
+                        false => core_type(builder.typed, value.val_type),
+                    },
                     val_prim: tree.pval_prim.clone(),
                     val_kind: external
                         .as_ref()
@@ -360,8 +383,21 @@ pub(crate) fn tree<T: Tree>(
                 signature.push(item);
                 desc
             }
+            ItemForm::Open(open) => {
+                let row = opens.find(|row| {
+                    #[cfg(test)]
+                    crate::tc::steps::tick();
+                    row.loc == open.popen_loc.0
+                });
+                ItemDesc::Open(OpenDeclaration {
+                    open_path: open_path(held.scopes, row.expect("the walk opened it").path),
+                    open_txt: open.popen_lid,
+                    open_override: open.popen_override,
+                    open_attributes: open.popen_attributes.clone(),
+                })
+            }
             ItemForm::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
-            ItemForm::Values(recursive, bindings) => {
+            item @ (ItemForm::Values(..) | ItemForm::Derived(_)) => {
                 let end = *ends.next().expect("a row an item") as usize;
                 for &binder in &held.w.exports[bound..end] {
                     signature.push(match exported(held.scopes, binder) {
@@ -375,7 +411,16 @@ pub(crate) fn tree<T: Tree>(
                     });
                 }
                 bound = end;
-                ItemDesc::Let(recursive, builder.items(bindings))
+                match item {
+                    ItemForm::Values(recursive, bindings) => {
+                        ItemDesc::Let(recursive, builder.items(bindings))
+                    }
+                    ItemForm::Derived(idx) => {
+                        builder.derived(idx);
+                        ItemDesc::Derived(idx)
+                    }
+                    _ => unreachable!("the arm's pattern"),
+                }
             }
             ItemForm::Evaluated(expression, attributes) => {
                 ItemDesc::Evaluated(builder.expression(expression), attributes.clone())
@@ -475,6 +520,45 @@ fn load_units(scopes: &Scopes, check: &mut TypeCheckContext<'_>) {
     }
 }
 
+/// What each `-open` of the unit resolved to, in order, for the item reads
+/// (`TypeCheckContext::command_line_opens`): the path as the checker spells it, through the
+/// open it was found by. The opens a unit starts with are its first and have no location;
+/// `Pervasives` and `Stdlib` come before those, and today's road does not name them either.
+/// 1 step an open and [`open_path`].
+fn command_line_opens(scopes: &Scopes, unit: &Unit<'_>) -> Vec<Path> {
+    let named = (unit.opens.modules.iter())
+        .filter(|&module| module != unit.name)
+        .count();
+    let initial = (scopes.opens.iter())
+        .take_while(|open| open.loc == NONE)
+        .count();
+    let opened = scopes.opens[initial - named..initial].iter().map(|open| {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        open_path(scopes, open.path)
+    });
+    opened.collect()
+}
+
+/// The path of an open of another unit's module, row `at` of `Scopes::paths`: as the
+/// checker resolved it, through the open it was found by. 1 step a component.
+fn open_path(scopes: &Scopes, mut at: u32) -> Path {
+    let mut names = Vec::new();
+    while at != NONE {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        let step = scopes.paths[at as usize];
+        names.push(scopes.names.text(step.name));
+        at = step.parent;
+    }
+    let root = names.pop().expect("an open has a path");
+    let mut path = Path::pident(Ident::create_persistent(root));
+    while let Some(name) = names.pop() {
+        path = Path::pdot_pos(path, name, NOPOS);
+    }
+    path
+}
+
 fn item_loc(items: Items<'_>, at: usize) -> LocIdx {
     match items {
         Items::Implementation(items) => items[at].pstr_loc,
@@ -503,12 +587,11 @@ fn text(arena: &ParseArena, name: ast::StringLoc) -> Located<String> {
     }
 }
 
-/// A value of an interface that a later one of its name hides.
+/// A value of which nobody reads more than its type.
 fn regular(ty: TypeExprRef) -> ValueDescription {
     ValueDescription {
         val_type: ty,
         val_kind: crate::types::decl::ValueKind::ValReg,
-        // Nobody reads the three of a hidden value.
         val_loc: crate::types::DeclLoc::none(),
         val_attributes: Default::default(),
         val_path: None,

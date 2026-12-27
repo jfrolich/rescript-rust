@@ -16,9 +16,6 @@ pub enum Declined {
     /// An expression that stands alone, a default, an annotation in an expression.
     /// (R5b-1)
     Expression,
-    /// Warning 112, a field both matched with `?` and in the rest of its record:
-    /// OCaml gives it again in a counterexample. (Decision 345, the second commit)
-    RestOverlap,
     /// The value of a polymorphic field that would be typed again too often
     /// (`walk::record::Repeats`).
     RepeatedField,
@@ -92,6 +89,12 @@ pub enum Declined {
     /// The expansions of a declaration's parameters need more steps or more
     /// parts than the checks of a group take (`decl_checks::LIMIT`, `PARTS`).
     ExpansionLimit,
+    /// A recursive group in which a declaration has a constraint, or that names
+    /// or declares a type whose parameters are no distinct variables: OCaml's
+    /// verdict, or its error, depends on the order in which its checks expand
+    /// the types of the group, which the checks here do not follow. (10.21,
+    /// decision 74)
+    ConstrainedRecursion,
 }
 
 /// Why a function of the new checker did not finish: the unit has a
@@ -180,6 +183,7 @@ pub mod scope;
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
 pub(crate) mod decl_constraints;
+pub(crate) mod decl_cycle;
 pub(crate) mod decl_properties;
 pub(crate) mod decl_regular;
 pub(crate) mod decl_runtime;
@@ -231,7 +235,9 @@ pub(crate) mod scope_trace;
 pub(crate) mod scope_oracle;
 
 #[cfg(test)]
-mod derived_tests;
+mod derived_road_tests;
+#[cfg(test)]
+pub(crate) mod derived_tests;
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
@@ -252,6 +258,8 @@ mod member_oracle;
 #[cfg(test)]
 mod member_tests;
 #[cfg(test)]
+mod rest_match_tests;
+#[cfg(test)]
 mod rest_tests;
 #[cfg(test)]
 mod driver_tests;
@@ -260,6 +268,8 @@ mod driver_tests;
 mod r5c_tests;
 #[cfg(test)]
 mod r5c_fork_tests;
+#[cfg(test)]
+mod r5c_gentype_tests;
 #[cfg(test)]
 mod partial_tests;
 #[cfg(test)]

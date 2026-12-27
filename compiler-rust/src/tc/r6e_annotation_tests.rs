@@ -3,7 +3,7 @@
 
 use super::decl::Decls;
 use super::decl_oracle::{NewSide, Rng, parsed, unit_of};
-use super::{Stop, steps};
+use super::{Declined, Stop, steps};
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::driver::checker_probe::last;
 use crate::driver::{CheckerChoice, CompilerOptions, compile_source_in_process};
@@ -213,6 +213,8 @@ fn asked(registry: &ModuleRegistry, text: &str) -> (bool, Result<(), String>) {
         (Some(Ok(Ok(()))), Ok(())) => (true, Ok(())),
         (Some(Ok(Err(Stop::Error))), Err(error)) => (true, Err(error)),
         (None, Err(error)) => (false, Err(error)),
+        // Today's checker decides; what the new one says is asked beside this.
+        (Some(Ok(Err(Stop::Declined(Declined::ConstrainedRecursion)))), today) => (true, today),
         (new, old) => panic!("{text}\nnew: {new:?}\ntoday: {old:?}"),
     }
 }

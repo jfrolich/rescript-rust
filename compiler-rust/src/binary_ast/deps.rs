@@ -28,13 +28,23 @@ use crate::parser::longident::Longident;
 pub type Dependencies = BTreeSet<String>;
 
 /// Extract module dependencies from a structure (implementation).
+///
+/// The modules the file opens by its own `@@config({flags: ["-open", ...]})`
+/// count as well, as the paths written there: `Ast_extract` adds
+/// `Clflags.open_modules`, which by then holds the file's own flags
+/// (compiler/depends/ast_extract.ml:43-47).
+///
+/// Cost: O(nodes) of the tree; the attribute is looked for only among the
+/// leading attributes, stopping at the first other item.
 pub fn extract_structure_deps<'a>(
     arena: &'a ParseArena,
     structure: &'a [StructureItem],
 ) -> Dependencies {
     let mut collector = DependencyCollector::new(arena);
     collector.add_structure(structure);
-    collector.finish()
+    let mut deps = collector.finish();
+    deps.extend(crate::driver::extract_file_config_from_structure(structure, arena).open_modules);
+    deps
 }
 
 /// The `[%error]` extension OCaml `Depend` raises on while extracting the
@@ -59,13 +69,18 @@ pub fn signature_error_extension<'a>(
 }
 
 /// Extract module dependencies from a signature (interface).
+/// Its own `-open` flags count as in [`extract_structure_deps`].
+///
+/// Cost: that of [`extract_structure_deps`].
 pub fn extract_signature_deps<'a>(
     arena: &'a ParseArena,
     signature: &'a [SignatureItem],
 ) -> Dependencies {
     let mut collector = DependencyCollector::new(arena);
     collector.add_signature(signature);
-    collector.finish()
+    let mut deps = collector.finish();
+    deps.extend(crate::driver::extract_file_config_from_signature(signature, arena).open_modules);
+    deps
 }
 
 /// The modules in a module: a run of `DependencyCollector::members`. Empty too
@@ -1284,6 +1299,37 @@ mod tests {
             pstr_desc: StructureItemDesc::Pstr_eval(Box::new((expr_idx, Attributes::new()))),
             pstr_loc: LocIdx::none(),
         }
+    }
+
+    /// A file's own `-open` is the only trace of the module it opens, so it
+    /// must order the two; the flags after another item are not read.
+    #[test]
+    fn own_open_flags_are_dependencies() {
+        let deps = |source: &str, interface: bool| {
+            let mut parser = crate::parser::Parser::new("User.res", source);
+            let deps = if interface {
+                let signature = crate::parser::module::parse_signature(&mut parser);
+                extract_signature_deps(parser.arena(), &signature)
+            } else {
+                let structure = crate::parser::module::parse_structure(&mut parser);
+                extract_structure_deps(parser.arena(), &structure)
+            };
+            deps.into_iter().collect::<Vec<_>>()
+        };
+        let flags = r#"@@config({flags: ["-w", "-8", "-open", "Low", "-open", "Up.M"]})"#;
+        assert_eq!(
+            deps(&format!("{flags}\nlet x = one"), false),
+            ["Low", "Up.M"]
+        );
+        assert_eq!(deps(&format!("{flags}\nlet x: t"), true), ["Low", "Up.M"]);
+        assert_eq!(
+            deps(
+                &format!("@@warning(\"-8\")\n{flags}\nlet x = Low.one"),
+                false
+            ),
+            ["Low", "Up.M"]
+        );
+        assert!(deps(&format!("let y = 1\n{flags}"), false).is_empty());
     }
 
     #[test]

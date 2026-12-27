@@ -1082,7 +1082,7 @@ impl Worker {
         names.extend(path.split('.').map(|name| self.scopes.names.intern(name)));
         let found = self
             .scopes
-            .type_path(Namespace::Module, names, modules, source)
+            .lookup_path(Namespace::Module, names, modules, source)
             .map_err(stop_of)?;
         self.open(found, source)
     }

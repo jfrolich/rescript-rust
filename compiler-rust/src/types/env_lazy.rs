@@ -337,8 +337,20 @@ pub(crate) fn label_descrs(
     ctx: &super::context::TypeContext,
     adjust: impl FnOnce(&mut [LabelDescription]),
 ) -> Vec<LabelDescription> {
+    label_family(res_ty, decl, private, ctx, adjust).map_or_else(Vec::new, |labels| labels.to_vec())
+}
+
+/// [`label_descrs`] returning the stored array itself, `None` for a type that is no
+/// record. One description a label.
+pub(crate) fn label_family(
+    res_ty: super::type_expr::TypeExprRef,
+    decl: &TypeDeclaration,
+    private: super::asttypes::PrivateFlag,
+    ctx: &super::context::TypeContext,
+    adjust: impl FnOnce(&mut [LabelDescription]),
+) -> Option<Arc<Vec<LabelDescription>>> {
     let super::decl::TypeKind::TypeRecord(labels, repr) = &decl.type_kind else {
-        return Vec::new();
+        return None;
     };
     let mut descs: Vec<LabelDescription> = labels
         .iter()
@@ -358,12 +370,12 @@ pub(crate) fn label_descrs(
         })
         .collect();
     adjust(&mut descs);
-    ctx.alloc_label_array(|lbl_all| {
+    Some(ctx.alloc_label_family(|lbl_all| {
         for desc in &mut descs {
             desc.lbl_all = lbl_all;
         }
         descs
-    })
+    }))
 }
 
 /// [`label_descrs`] returning only the handle of the tied array.
@@ -373,12 +385,9 @@ pub(crate) fn label_descrs_array(
     ctx: &super::context::TypeContext,
     adjust: impl FnOnce(&mut [LabelDescription]),
 ) -> super::decl::LabelArrayRef {
-    let mut handle = super::decl::LabelArrayRef::NONE;
-    let descs = label_descrs(res_ty, decl, decl.type_private, ctx, adjust);
-    if let Some(first) = descs.first() {
-        handle = first.lbl_all;
-    }
-    handle
+    label_family(res_ty, decl, decl.type_private, ctx, adjust)
+        .and_then(|labels| labels.first().map(|first| first.lbl_all))
+        .unwrap_or(super::decl::LabelArrayRef::NONE)
 }
 
 #[cfg(test)]
@@ -947,20 +956,38 @@ fn scan_child_component_from_signature(
                 let child_access_path =
                     ctx.dotted_from_ident(access_path.clone(), *id, runtime_pos as i32);
                 let strengthen_source = source_prefix.filter(|source| !source.same(access_path));
-                let stored = {
-                    let working_env = cursor.working_env_mut();
+                let env_decl =
+                    strengthened_child_env_decl(md, *id, strengthen_source, runtime_pos, ctx);
+                // The items of `signature` name outer ones by path.
+                let parent_context = Some(enclosing.clone());
+                let working_env = cursor.working_env_mut();
+                let stored = if access_path.has_persistent_head() {
                     working_env.add_module_with_component_context(
                         *id,
-                        strengthened_child_env_decl(md, *id, strengthen_source, runtime_pos, ctx),
+                        env_decl,
                         md.clone(),
                         child_access_path,
-                        // The items of `signature` name outer ones by path.
-                        Some(enclosing.clone()),
+                        parent_context,
                     );
-                    working_env
-                        .local_module_components_shared(&Path::pident(*id))
-                        .map(|stored| (runtime_pos, stored))
-                };
+                    working_env.local_module_components_shared(&Path::pident(*id))
+                } else {
+                    // Two tables a child, as in `build_local_module_components`:
+                    // what the parent gives out is at the access path
+                    // (env.ml:1573-1578), what the items after it name is at
+                    // the child's own identifier (env.ml:1579). A path of a
+                    // unit is bound everywhere and serves for both; one that
+                    // starts at a module of this compilation (`O.N.H`) is not
+                    // bound in the environment of `O`'s own items.
+                    let stored = Rc::new(StoredModuleComponents::new_with_parent_context(
+                        working_env.clone(),
+                        child_access_path,
+                        md.clone(),
+                        parent_context,
+                    ));
+                    working_env.add_module(*id, env_decl);
+                    Some(stored)
+                }
+                .map(|stored| (runtime_pos, stored));
                 if let (Some(source), Some((_, stored))) = (source_prefix, &stored) {
                     let _ = stored.source_prefix.set(ctx.dotted_from_ident(
                         source.clone(),
@@ -1005,6 +1032,20 @@ fn scan_child_component_from_signature(
 }
 
 impl QualifiedModuleComponents {
+    /// These components, just built, with the environment `components_of_module`
+    /// is given (compiler/ml/env.ml:1637): a child module's declaration names
+    /// what is bound around the module, too. Cost: one clone of `env`, two
+    /// words and a reference count.
+    pub(crate) fn in_environment(self, env: &super::env::Env) -> Self {
+        match &mut *self.tables.child_component_scan.borrow_mut() {
+            ChildComponentScanState::Pending(cursor) if cursor.next_index == 0 => {
+                cursor.working_env = Some(env.clone());
+            }
+            _ => unreachable!("a child was asked for before"),
+        }
+        self
+    }
+
     pub(crate) fn new(
         access_path: Path,
         signature: Signature,
@@ -1907,6 +1948,7 @@ pub(crate) fn force_component_module_declaration_thunk(
     (id, md)
 }
 
+/// Never true in about 16,000 generated programs and `tests/tests`; OCaml has no counterpart.
 fn access_path_is_direct_opened_component(env: &super::env::Env, access_path: &Path) -> bool {
     // OCaml compiler/core/res_compmisc.ml:56-62 opens implicit modules via
     // compiler/ml/env.ml:1874-1877, which adds opened component bindings
@@ -2232,9 +2274,19 @@ fn build_local_module_components(
             ctx,
         );
     }
-    if raw_sig.len() != qualified_sig.len() {
-        return None;
-    }
+    // The signature an alias is scraped to is strengthened, in both tables below
+    // (compiler/ml/env.ml:1440-1446, 1640).
+    let raw_sig = if matches!(md.md_type, ModuleType::MtyAlias(..))
+        && (0..raw_sig.len()).any(|at| super::decl::strengthening_drops(&raw_sig, at))
+    {
+        (0..raw_sig.len())
+            .filter(|&at| !super::decl::strengthening_drops(&raw_sig, at))
+            .map(|at| raw_sig[at].clone())
+            .collect()
+    } else {
+        raw_sig
+    };
+    debug_assert_eq!(raw_sig.len(), qualified_sig.len());
     let shared_source_prefix = source_prefix.map(|source| Arc::new(*source));
     if let Some(source) = shared_source_prefix.as_ref()
         && !source.same(access_path)
@@ -2548,29 +2600,24 @@ impl StoredModuleComponents {
     }
 
     /// The declared module type, scraped as `components_of_module_maker`
-    /// (compiler/ml/env.ml:1640) does before it asks for a functor: `S0: T0`
+    /// (compiler/ml/env.ml:1641) does before it asks for a functor: `S0: T0`
     /// is a functor when `T0` is the name of a functor type. It is read in the
     /// environment that holds the items before this module, so the modules
-    /// around it are still to be named in what comes back, unless the path was
-    /// placed first; the flag says which.
+    /// around it are still to be named in what comes back.
     ///
-    /// Cost: that of [`placed_in_loaded_unit`], and one lookup per name or
-    /// alias followed.
+    /// Cost: one lookup per name or alias followed.
     fn scrape_declared_path(
         &self,
         pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
         ctx: &super::context::TypeContext,
-    ) -> Option<(ModuleType, bool)> {
-        let path = self.module_decl.md_type.ident_or_alias_path()?;
-        let placed = placed_in_loaded_unit(self, path);
-        let path = placed.unwrap_or(*path);
-        let declared = match &self.module_decl.md_type {
-            ModuleType::MtyAlias(presence, _) => ModuleType::MtyAlias(*presence, Arc::new(path)),
-            _ => ModuleType::MtyIdent(path),
-        };
-        let scraped =
-            super::typemod::scrape_alias_module_type(&declared, &self.seed_env, pers_env, ctx)?;
-        Some((scraped, placed.is_some()))
+    ) -> Option<ModuleType> {
+        self.module_decl.md_type.ident_or_alias_path()?;
+        super::typemod::scrape_alias_module_type(
+            &self.module_decl.md_type,
+            &self.seed_env,
+            pers_env,
+            ctx,
+        )
     }
 
     pub(crate) fn instantiate_functor_result_for_application(
@@ -2592,15 +2639,14 @@ impl StoredModuleComponents {
             return Some(cached);
         }
         let scraped;
-        let (functor, around) = match &self.module_decl.md_type {
-            written @ ModuleType::MtyFunctor { .. } => (written, self.parent_context.as_ref()),
+        let functor = match &self.module_decl.md_type {
+            written @ ModuleType::MtyFunctor { .. } => written,
             _ => {
-                let placed;
-                (scraped, placed) = self.scrape_declared_path(pers_env, ctx)?;
-                let around = self.parent_context.as_ref().filter(|_| !placed);
-                (&scraped, around)
+                scraped = self.scrape_declared_path(pers_env, ctx)?;
+                &scraped
             }
         };
+        let around = self.parent_context.as_ref();
         let ModuleType::MtyFunctor { param, result, .. } = functor else {
             return None;
         };

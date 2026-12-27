@@ -16,7 +16,7 @@ use super::decl::{
 };
 use super::decl_runtime::Represented;
 use super::expand::MEMO_PRIVATE;
-use super::foreign::ForeignTypes;
+use super::foreign::{ForeignTypes, ForeignValue};
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
@@ -58,24 +58,40 @@ pub(super) fn stamp_of(scopes: &Scopes, binder: u32) -> i32 {
 pub(crate) const NO_DIGEST: [u8; 32] = *b"tc: no digest before slice R5c\0\0";
 
 /// Where the items of another unit are declared: what turns a row of its
-/// segment back into a path. Made once a worker and unit, when a published
-/// type first names a type of it: 1 step an item of the unit's signatures.
+/// segment back into a path. Made once a worker and unit, when a published type
+/// or the typed tree first names something of it: 1 step an item of the unit's signatures.
 struct Places {
     /// By `type_declarations` row: the signature that lists it, or `NONE`.
     types: Vec<u32>,
+    /// By `values` row.
+    values: Vec<ValuePlace>,
     /// By `modules` row.
     modules: Vec<ModulePlace>,
     /// By signature: the `modules` row of the structure it is, or `NONE` for
     /// the unit's own and for a module type's.
     owners: Vec<u32>,
+    /// By signature: whether a path from the unit leads to it, once
+    /// [`Places::has_path`] was asked. A module type has none.
+    paths: Vec<Option<bool>>,
     /// The path row of the unit, live for `ModulePlace::generation`'s reason.
     unit_path: (u32, u32),
 }
 
-/// A module of another unit: 12 bytes.
+/// A value of another unit: 8 bytes.
+#[derive(Clone, Copy)]
+struct ValuePlace {
+    signature: u32,
+    /// Its place among the items of the signature that exist at run time (`Pdot`'s), or
+    /// [`NOPOS`] for an external.
+    position: i32,
+}
+
+/// A module of another unit: 16 bytes.
 #[derive(Clone, Copy)]
 struct ModulePlace {
     signature: u32,
+    /// As `ValuePlace::position`.
+    position: i32,
     /// Its path row in the publication `generation`.
     path: u32,
     generation: u32,
@@ -86,27 +102,49 @@ impl Places {
         let pools = &segment.signature;
         let mut places = Places {
             types: vec![NONE; segment.type_declarations.len()],
+            values: vec![
+                ValuePlace {
+                    signature: NONE,
+                    position: NOPOS,
+                };
+                pools.values.len()
+            ],
             modules: vec![
                 ModulePlace {
                     signature: NONE,
+                    position: NOPOS,
                     path: NONE,
                     generation: 0,
                 };
                 pools.modules.len()
             ],
             owners: vec![NONE; pools.signatures.len()],
+            paths: vec![None; pools.signatures.len()],
             unit_path: (0, NONE),
         };
         for (signature, items) in pools.signatures.iter().enumerate() {
             let signature = signature as u32;
             let items = items.start as usize..(items.start + items.len) as usize;
+            // Of the next item that exists at run time (compiler/ml/env.ml:1335-1395).
+            let mut position = 0;
             for item in &pools.ordered_items[items] {
                 #[cfg(test)]
                 super::steps::tick();
                 match item.kind {
                     SignatureKind::Type => places.types[item.declaration as usize] = signature,
+                    SignatureKind::Value => {
+                        let place = &mut places.values[item.declaration as usize];
+                        place.signature = signature;
+                        if pools.values[item.declaration as usize].primitive == NONE {
+                            place.position = position;
+                            position += 1;
+                        }
+                    }
+                    SignatureKind::Extension => position += 1,
                     SignatureKind::Module => {
-                        places.modules[item.declaration as usize].signature = signature;
+                        let place = &mut places.modules[item.declaration as usize];
+                        (place.signature, place.position) = (signature, position);
+                        position += 1;
                         let module_type = pools.modules[item.declaration as usize].module_type;
                         if module_type != NONE
                             && let ModuleTypeRow::Signature(own) =
@@ -118,14 +156,48 @@ impl Places {
                     SignatureKind::ModuleType => {
                         places.modules[item.declaration as usize].signature = signature;
                     }
-                    SignatureKind::Value
-                    | SignatureKind::Extension
-                    | SignatureKind::Class
-                    | SignatureKind::ClassType => {}
+                    SignatureKind::Class | SignatureKind::ClassType => {}
                 }
             }
         }
         places
+    }
+
+    /// The structure `signature` stands in, [`NONE`] for the unit's own and for a module
+    /// type's. O(1).
+    fn around(&self, signature: u32) -> u32 {
+        match self.owners[signature as usize] {
+            NONE => NONE,
+            module => self.modules[module as usize].signature,
+        }
+    }
+
+    /// Whether modules alone are around what `signature` lists; [`NONE`] is no signature.
+    /// O(1), and once a worker 2 steps for each signature on the way.
+    fn has_path(&mut self, signature: u32) -> bool {
+        let mut at = signature;
+        let answer = loop {
+            match at {
+                NONE => break false,
+                // The unit's own.
+                0 => break true,
+                _ => {}
+            }
+            if let Some(known) = self.paths[at as usize] {
+                break known;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            at = self.around(at);
+        };
+        let mut from = signature;
+        while from != at {
+            #[cfg(test)]
+            super::steps::tick();
+            self.paths[from as usize] = Some(answer);
+            from = self.around(from);
+        }
+        answer
     }
 }
 
@@ -216,6 +288,9 @@ pub struct Publisher {
     tag_types: Vec<Ty>,
     /// One a publication: which rows of `places` are of this one.
     generation: u32,
+    /// A type of the publication has a variable that is not generic: see
+    /// [`Publisher::make_generic`].
+    weak: bool,
 }
 
 impl Publisher {
@@ -224,6 +299,7 @@ impl Publisher {
     fn start(&mut self, nodes: usize, types: usize, modules: usize) {
         self.queue.clear();
         self.here.clear();
+        self.weak = false;
         for (table, len) in [
             (&mut self.paths, types),
             (&mut self.idents, types),
@@ -510,6 +586,7 @@ impl Publisher {
             let mut node = worker.c.g.nodes[source.0 as usize];
             match node.tag() {
                 VAR => {
+                    self.weak |= node.level != GENERIC;
                     node.a = out.name(worker.scopes, node.a);
                     node.b = 0;
                 }
@@ -579,6 +656,23 @@ impl Publisher {
                 tag => unreachable!("a representative node of tag {tag}"),
             }
             out.graph.nodes[self.forward[source.0 as usize].0 as usize] = node;
+        }
+    }
+
+    /// A unit is accepted with a variable that is not generic where an expansion drops
+    /// it (`closed_schema`, compiler/ml/ctype.ml:4281-4314), and saved it is generic, as
+    /// every node is (`newpersty`, compiler/ml/subst.ml:116-119). A reader takes a
+    /// variable from a template, and a template stops at a node that is not generic, so
+    /// the nodes above it have to be generic too. Nothing for a unit without such a
+    /// variable; else 1 step a node, and `publish` captures what two items share in each.
+    fn make_generic(&self, out: &mut Graph) {
+        if !self.weak {
+            return;
+        }
+        for node in &mut out.nodes {
+            #[cfg(test)]
+            super::steps::tick();
+            node.level = GENERIC;
         }
     }
 
@@ -965,6 +1059,38 @@ impl Publisher {
         path
     }
 
+    /// Whether [`Publisher::components`] is the path of every type entered: false when a
+    /// type, or the alias it is spelled through, is declared in a module type. 1 step a
+    /// type and a module of [`Instances::modules`], [`Places::has_path`], and
+    /// `Places::new` once a worker and unit.
+    ///
+    /// [`Instances::modules`]: super::instance::Instances::modules
+    pub(super) fn names_all(&mut self, scopes: &Scopes, foreign: &ForeignTypes) -> bool {
+        // The type itself, and the first module of each spelling; what comes after that is
+        // found in it. An alias of this unit has a path.
+        let types = foreign.rows.iter().filter(|row| {
+            #[cfg(test)]
+            super::steps::tick();
+            row.instance == NONE
+        });
+        let mut named = types.map(|row| (row.unit, row.declaration, false));
+        let aliases = foreign.instances.modules.iter().filter(|name| {
+            #[cfg(test)]
+            super::steps::tick();
+            name.parent == NONE && name.unit != NONE
+        });
+        let mut aliases = aliases.map(|name| (name.unit, name.item, true));
+        let mut has_path = |(unit, item, is_module): (u32, u32, bool)| {
+            let places = self.places(unit, &scopes.units[unit as usize]);
+            let signature = match is_module {
+                true => places.modules[item as usize].signature,
+                false => places.types[item as usize],
+            };
+            places.has_path(signature)
+        };
+        named.all(&mut has_path) && aliases.all(&mut has_path)
+    }
+
     /// The names in the path [`Publisher::foreign_path`] writes, the last one
     /// first and the unit at the end. Not through a module of this unit: `rows::missing`
     /// has no tree for a unit with one. One binary search of the
@@ -974,31 +1100,68 @@ impl Publisher {
         scopes: &'s Scopes,
         foreign: &'s ForeignTypes,
         type_index: u32,
-        names: &mut Vec<&'s str>,
+        names: &mut Vec<Component<'s>>,
     ) {
         let rows = &foreign.rows;
         let row = rows[rows.partition_point(|row| row.type_index < type_index)];
         debug_assert_eq!(row.type_index, type_index);
+        let slot = &scopes.units[row.unit as usize];
+        let declaration = &slot.segment.type_declarations[row.declaration as usize];
+        names.push((declared_name(&slot.segment, declaration.path), NOPOS));
+        let signature = self.places(row.unit, slot).types[row.declaration as usize];
+        self.module_components(scopes, foreign, (row.unit, signature), row.instance, names);
+    }
+
+    /// The same of the path that `row` of `ForeignTypes::values` is found by, with the
+    /// place of each component in its module. O(1), then 1 step a module.
+    pub(super) fn value_components<'s>(
+        &mut self,
+        scopes: &'s Scopes,
+        foreign: &'s ForeignTypes,
+        row: ForeignValue,
+        names: &mut Vec<Component<'s>>,
+    ) {
+        let (unit, value) = scopes.imported_value(row.member);
+        let slot = &scopes.units[unit as usize];
+        let (segment, item) = scopes.item(row.member);
+        let place = self.places(unit, slot).values[value as usize];
+        names.push((segment.text(item.name), place.position));
+        self.module_components(
+            scopes,
+            foreign,
+            (unit, place.signature),
+            row.instance,
+            names,
+        );
+    }
+
+    /// Those of the module that `signature` of `unit` is the structure of, as `instance`
+    /// has it. A module found behind an alias has no known place: its path is another's
+    /// once the alias is followed. The alias itself has its own. 1 step a module.
+    fn module_components<'s>(
+        &mut self,
+        scopes: &'s Scopes,
+        foreign: &'s ForeignTypes,
+        (unit, signature): (u32, u32),
+        instance: u32,
+        names: &mut Vec<Component<'s>>,
+    ) {
         let module_name = |unit: u32, module: u32| {
             let segment = &*scopes.units[unit as usize].segment;
             declared_name(segment, segment.signature.modules[module as usize].path)
         };
-        let slot = &scopes.units[row.unit as usize];
-        let declaration = &slot.segment.type_declarations[row.declaration as usize];
-        names.push(declared_name(&slot.segment, declaration.path));
-        let (unit, mut module) = if row.instance == NONE {
-            let places = self.places(row.unit, slot);
-            let signature = places.types[row.declaration as usize];
-            (row.unit, places.owners[signature as usize])
+        let (unit, mut module) = if instance == NONE {
+            let places = self.places(unit, &scopes.units[unit as usize]);
+            (unit, places.owners[signature as usize])
         } else {
             let instances = &foreign.instances;
-            let module = instances.instances[row.instance as usize].module;
+            let module = instances.instances[instance as usize].module;
             let mut name = instances.modules[module as usize];
             while name.parent != NONE {
                 #[cfg(test)]
                 super::steps::tick();
                 assert!(name.unit != NONE, "an alias declared in this unit");
-                names.push(module_name(name.unit, name.item));
+                names.push((module_name(name.unit, name.item), NOPOS));
                 name = instances.modules[name.parent as usize];
             }
             assert!(name.unit != NONE, "an alias declared in this unit");
@@ -1009,12 +1172,17 @@ impl Publisher {
         while module != NONE {
             #[cfg(test)]
             super::steps::tick();
-            names.push(module_name(unit, module));
-            module = places.owners[places.modules[module as usize].signature as usize];
+            let place = places.modules[module as usize];
+            names.push((module_name(unit, module), place.position));
+            module = places.owners[place.signature as usize];
         }
-        names.push(scopes.names.text(slot.name));
+        names.push((scopes.names.text(slot.name), NOPOS));
     }
 }
+
+/// A component of a path and its place in its module (`Pdot`'s), [`NOPOS`] when it has
+/// none or it is not known.
+pub(super) type Component<'s> = (&'s str, i32);
 
 /// The last component of a declaration's own path. O(1).
 fn declared_name(segment: &Segment, path: u32) -> &str {
@@ -1244,6 +1412,7 @@ pub(super) fn publish_unit(
             write_signature(publisher, &mut source, &mut out, w, unit, at);
         }
     }
+    publisher.make_generic(&mut out.graph);
     out.w.finish(out.graph, row, NO_DIGEST)
 }
 
@@ -1906,6 +2075,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<ModulePlace>(), 12);
+        assert_eq!(std::mem::size_of::<ModulePlace>(), 16);
+        assert_eq!(std::mem::size_of::<ValuePlace>(), 8);
     }
 }

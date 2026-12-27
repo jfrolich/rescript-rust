@@ -1520,10 +1520,10 @@ fn a_built_segment_is_a_compiled_one() {
 /// checks of the next recursive group walk what it added
 /// (`Decls::check_recursion`), which expands nothing.
 ///
-/// PINS A QUADRATIC, in the expansion: each of n different abbreviations walks
-/// the memo list of those above it, twice (`Checker::inherit`,
-/// `Checker::inherited_expansion`; CHECKER_REWRITE 8.6), as OCaml's `find_repr`
-/// and `find_expans` do (compiler/ml/ctype.ml:720, btype.ml:612).
+/// To expand it is linear too: each of n different abbreviations would walk the
+/// memo list of those above it, twice, as OCaml's `find_repr` and `find_expans`
+/// do (compiler/ml/ctype.ml:720, btype.ml:612), but a type without an entry
+/// there is not looked for (`Chains::has`).
 #[test]
 fn a_chain_that_passes_an_argument() {
     let libraries = [1_000, 10_000].map(|n| (n, argument_chain(n)));
@@ -1540,12 +1540,11 @@ fn a_chain_that_passes_an_argument() {
             let next = "type rec b<'a> = array<c<'a>> and c<'a> = array<'a>\n";
             steps(n, &format!("{}{next}", named(n)))
         });
-        let expanded = steps(
-            1_000,
-            &format!("type a = ({module}.c999<string> as 'x, int as 'x)\n"),
-        );
-        println!("a chain of 1,000 to {module} expanded: {expanded}");
-        assert!((1_000_000..1_100_000).contains(&expanded), "{expanded}");
+        assert_linear(&format!("a chain to {module} expanded"), 60, |n| {
+            let last = n - 1;
+            let text = format!("type a = ({module}.c{last}<string> as 'x, int as 'x)\n");
+            steps(n, &text)
+        });
     }
 }
 

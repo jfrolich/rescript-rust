@@ -3880,9 +3880,17 @@ impl TypeContext {
         &self,
         build: impl FnOnce(super::decl::LabelArrayRef) -> Vec<super::decl::LabelDescription>,
     ) -> Vec<super::decl::LabelDescription> {
+        self.alloc_label_family(build).to_vec()
+    }
+
+    /// [`Self::alloc_label_array`], returning the stored array itself: no copy.
+    pub(crate) fn alloc_label_family(
+        &self,
+        build: impl FnOnce(super::decl::LabelArrayRef) -> Vec<super::decl::LabelDescription>,
+    ) -> Arc<Vec<super::decl::LabelDescription>> {
         let lbl_all = self.next_label_family();
-        let labels = build(lbl_all);
-        let pushed = self.push_label_family(Arc::new(labels.clone()));
+        let labels = Arc::new(build(lbl_all));
+        let pushed = self.push_label_family(labels.clone());
         debug_assert_eq!(pushed, lbl_all);
         labels
     }
@@ -6017,6 +6025,21 @@ impl TypeContext {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// OCaml raises at the first package type in error and meets no second; a
+    /// check it runs under `try .. with _` leaves none (ctype.ml:3900, 3934).
+    #[test]
+    fn the_first_error_of_a_package_type_is_kept() {
+        use super::super::typemod::PackageTypeError;
+        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+        let unbound = PackageTypeError::Unbound(super::super::predef::path_int());
+        ctx.catching_package_type_errors(|| ctx.raise_package_type_error(unbound));
+        assert_eq!(ctx.package_type_error(), None);
+        ctx.raise_package_type_error(PackageTypeError::NotASignature);
+        ctx.raise_package_type_error(unbound);
+        ctx.catching_package_type_errors(|| ctx.raise_package_type_error(unbound));
+        assert_eq!(ctx.package_type_error(), Some(PackageTypeError::NotASignature));
+    }
 
     #[test]
     fn check_mode_snapshot_cost_at_ten_thousand_unifications() {

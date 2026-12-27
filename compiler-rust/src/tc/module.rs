@@ -112,7 +112,7 @@ impl Scopes {
     /// (`Typetexp.lookup_module`). `modules` is left with all of them, in
     /// order. On `Err` those before the failing one are used, as OCaml reports
     /// a deprecated one before the error; `modules` has only these. `Err` too for a module
-    /// inside of one of a named module type ([`Scopes::type_path`]), which the caller
+    /// inside of one of a named module type ([`Scopes::lookup_path`]), which the caller
     /// declines.
     pub fn use_module(
         &mut self,
@@ -121,7 +121,7 @@ impl Scopes {
         modules: &mut Vec<Found>,
         source: &mut dyn UnitSource,
     ) -> Result<Found, PathError> {
-        let found = self.type_path(Namespace::Module, path, modules, source);
+        let found = self.lookup_path(Namespace::Module, path, modules, source);
         if let Ok(found) = found {
             modules.push(found);
         }

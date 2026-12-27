@@ -77,6 +77,8 @@ pub struct Node {
     /// Of an or-pattern: whether its sides are compatible, once they are
     /// compared ([`Matrix::compare_sides`]).
     pub place: u32,
+    /// Of a constructor the declaration. Of a record a member of its type, or [`NONE`]
+    /// at no field until another record of a column says it ([`Matrix::column`]).
     pub owner: u32,
     /// The first of its parts in [`Matrix::lists`].
     pub first: u32,
@@ -263,6 +265,8 @@ struct Classes {
     of: Vec<u32>,
     /// The patterns others are compared with, in their order.
     counting: Vec<u32>,
+    /// By pattern: another that counts covers it (`Matrix::minimal_before`).
+    covered: Vec<bool>,
 }
 
 /// What [`Matrix::compare_sides`] visits: a side, or an or-pattern (its row of
@@ -871,7 +875,9 @@ impl Matrix {
         let mut head = q;
         let mut coherent = true;
         let mut wild = NONE;
+        let mut member = NONE;
         if self.nodes[q as usize].kind == Kind::Record {
+            member = self.nodes[q as usize].owner;
             self.name_labels(q);
         }
         debug_assert!(self.parts.is_empty());
@@ -899,6 +905,11 @@ impl Matrix {
                     }
                     coherent &= self.coherent(first, node);
                     if part.kind == Kind::Record {
+                        // An answer is like the last record, which may have no field.
+                        match part.owner {
+                            NONE => self.nodes[node as usize].owner = member,
+                            known => member = known,
+                        }
                         head = node;
                         self.name_labels(node);
                     }
@@ -2673,6 +2684,8 @@ impl Matrix {
         self.classes.order.clear();
         self.classes.of.clear();
         self.classes.of.resize(cases.len(), NONE);
+        self.classes.covered.clear();
+        self.classes.covered.resize(cases.len(), false);
         self.classes.counting.clear();
         self.classes
             .counting
@@ -3027,11 +3040,24 @@ impl Matrix {
     }
 
     /// The same of the cases before `case` that are compatible with it, the
-    /// last first (`check_unused`, 2425).
+    /// last first (`check_unused`, 2425). Asked of every case in order.
+    ///
+    /// OCaml looks among those for the ones that cover each other, for every case
+    /// again. Here a case that another before it, or a later one before `case`,
+    /// covers is marked once, in `Classes::covered`: what covers it matches all it
+    /// does, so it is compatible with `case` whenever that one is, and would go each
+    /// time. Of equal cases the first stays. The last case is not marked: none asks.
+    ///
+    /// With a tag that is absent this does not hold (`#a` covers `_`, which covers the
+    /// absent `#b`, which `#a` does not), so such a match goes OCaml's way.
+    /// That keeps the cases compared those of OCaml. No difference in what is said of a
+    /// case is known: without it 1,005 cases of 20,000 generated matches were compared
+    /// with others, and all were answered the same. Its price is OCaml's: the pairs
+    /// of the cases before, for every case again.
     ///
     /// A step for each case before it that counts or for each candidate,
-    /// whichever are fewer, and those of [`Matrix::relate`] and
-    /// [`Matrix::minimize`].
+    /// whichever are fewer, and those of [`Matrix::relate`]: one question a case not
+    /// covered, and at most two more for a compatible one.
     pub fn minimal_before(
         &mut self,
         types: &mut impl Types,
@@ -3039,6 +3065,79 @@ impl Matrix {
         case: usize,
         out: &mut Vec<u32>,
     ) {
+        if self.any_empty {
+            self.minimal_before_each(types, cases, case, out);
+            return;
+        }
+        self.gather_before(case);
+        let mut set = std::mem::take(&mut self.set);
+        set.retain(|&other| {
+            #[cfg(test)]
+            steps::tick();
+            !self.classes.covered[other as usize]
+                && self.relate(
+                    types,
+                    Relation::Compatible,
+                    cases[case],
+                    cases[other as usize],
+                )
+        });
+        set.sort_unstable_by_key(|&other| std::cmp::Reverse(other));
+        out.extend(set.iter().map(|&other| cases[other as usize]));
+        // One with a guard counts for none, but asks about those before it.
+        if case + 1 < cases.len()
+            && self
+                .classes
+                .counting
+                .binary_search(&(case as u32))
+                .is_ok()
+        {
+            self.mark_covered(types, cases, case, &set);
+        }
+        self.set = set;
+    }
+
+    /// `case` counts for those after it: mark it when one of `before`, those
+    /// before it that are compatible with it, covers it, else those of them it covers.
+    ///
+    /// No case of `before` covers another one of them. So when `case` covers two, none
+    /// covers `case`: it would cover both. That is not asked then: of a tag and a `_` the
+    /// question reads the row of the type.
+    ///
+    /// A step for each, and those of [`Matrix::relate`], at most twice.
+    fn mark_covered(
+        &mut self,
+        types: &mut impl Types,
+        cases: &[u32],
+        case: usize,
+        before: &[u32],
+    ) {
+        let mut covered = 0;
+        for &other in before {
+            #[cfg(test)]
+            steps::tick();
+            if self.relate(types, Relation::Covers, cases[case], cases[other as usize]) {
+                self.classes.covered[other as usize] = true;
+                covered += 1;
+            }
+        }
+        if covered > 1 {
+            return;
+        }
+        for &other in before {
+            #[cfg(test)]
+            steps::tick();
+            if self.relate(types, Relation::Covers, cases[other as usize], cases[case]) {
+                // Of equal ones the first stays.
+                self.classes.covered[other as usize] = false;
+                self.classes.covered[case] = true;
+                return;
+            }
+        }
+    }
+
+    /// The cases before `case` that count and can be compatible with it, into `set`.
+    fn gather_before(&mut self, case: usize) {
         self.set.clear();
         let counting = &self.classes.counting;
         let before = counting.partition_point(|&other| (other as usize) < case);
@@ -3058,6 +3157,18 @@ impl Matrix {
                 self.set.push(other);
             }
         }
+    }
+
+    /// What [`Matrix::minimal_before`] answers, as OCaml finds it: the covered ones are
+    /// looked for among the compatible ones of each case, by [`Matrix::minimize`].
+    pub fn minimal_before_each(
+        &mut self,
+        types: &mut impl Types,
+        cases: &[u32],
+        case: usize,
+        out: &mut Vec<u32>,
+    ) {
+        self.gather_before(case);
         let mut set = std::mem::take(&mut self.set);
         set.retain(|&other| {
             #[cfg(test)]

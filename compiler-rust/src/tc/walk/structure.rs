@@ -715,11 +715,15 @@ impl<'a> Walker<'a> {
         Ok(self.child(parts.2, walk))
     }
 
-    /// The body of a local `open` is typed.
+    /// The body of a local `open` is typed. Its row has the path of the open
+    /// (`Open::path`), which is the last of the scope left here.
     pub(super) fn resume_open(&mut self, child: Typed) -> Flow {
+        let scopes = &self.annot.scopes;
+        let open = scopes.scopes[scopes.current as usize].opens;
+        let path = scopes.opens[open as usize].path;
         self.leave_scope();
         let node = self.pop_frame().node;
-        self.done(node, child, NONE)
+        self.done(node, child, path)
     }
 
     /// `Pexp_letmodule` (compiler/ml/typecore.ml:3729): the module with no type

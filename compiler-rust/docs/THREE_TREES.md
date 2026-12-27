@@ -9820,7 +9820,11 @@ but for the three cases at the end of 8
     none; here a handler does not see its own chain. The text then differs in
     code that never runs, as in the generated program K10363:
     `a$1 = q._0; exit$1 = 2` in OCaml, `a = q._0; exit = 1` here.
-    The number of exits stays one per label for all copies. So the text may differ
+    The number of exits stays one per label for all copies. The value of `exit`
+    for a catch is counted as in OCaml, from the labels around it, so two copies
+    of one label count once (`lam_compile_context.ml:89-98`). The handlers of one
+    chain are numbered on and each chain has its own `exit` variable, so no two
+    handlers share a value. So the text may differ
     from OCaml's only in a unit with two copies of one label, or with an exit in
     a handler whose label also stands in the handler's own chain.
 
@@ -9828,9 +9832,9 @@ but for the three cases at the end of 8
     handler it takes gives the same value. The scope of a handler cannot tell
     these apart, and nothing imitates them. Of 434 generated modules whose text
     was OCaml's before this rule and is not now, OCaml's program returned a wrong
-    value or threw in 367 and was right in 67; here all 434 are right. The 67 by
-    cause: 45 mixed copies, 12 mixed copies and a handler that sees its own
-    chain, 1 only the latter, 9 two copies of one label in one chain. In the
+    value or threw in 381 and was right in 53; here all 434 are right. The 53 by
+    cause: 39 mixed copies, 8 mixed copies and a handler that sees its own
+    chain, 1 only the latter, 5 two copies of one label in one chain. In the
     generated program K10915 OCaml prints a conditional in place where the text
     here is `exit = 1` and the same conditional as the handler below.
 
@@ -9904,8 +9908,103 @@ but for the three cases at the end of 8
     ```
 
     Of 600 generated pairs of modules with such functions OCaml's program is
-    right in 432, wrong in 93, and OCaml stops on 75; here all 600 are right.
+    right in 404, wrong in 121, and OCaml stops on 75; here all 600 are right.
     No file of the runtime, Belt or `tests/tests` changes.
+
+21. *The start of an inlined `for`.* OCaml gives the start expression of a loop
+    in an inlined function its new names twice (`Lambda.for_ ident (aux l1) ..`,
+    `lam_bounded_vars.ml:108`). The second time it finds the arguments, and one
+    of them can have the number of a variable of the function, which comes from
+    another module. `B.f(q, p)` for `(n, k) => {k(n); for i in n to n + 1 {k(i)}}`
+    then starts at `p`. Here it is done once, in both backends.
+
+22. *A body that assigns is called.* With `-bs-cross-module-opt` OCaml inlines a
+    function of another module also when its body assigns a variable. Its passes
+    before SROA and its lowering were written for one module, where a `ref` is
+    still a block at that moment. They replace a name for the variable by the
+    variable, take its first value for all its values, and read it after a call
+    that assigns it (`lam_compile.ml:480-487`). Here a body with an assignment,
+    also in a nested function or a functor, is not inlined: the call stays a
+    call, in both backends (`CmjExportLambdas::to_inline`). `collect_info` and
+    `simplify_lets` assert in debug builds that no assignment reaches them. So
+    entry 20 is about a copy that nothing asks for now.
+
+    With `f` of entry 20, `let n = p => B.f(p, 1)` is `B.f(p, 1)` here and the
+    loop itself in OCaml.
+
+    Of 1,350 generated pairs of modules all are right here, and OCaml's program is
+    right in 658. Of those 658, 416 have OCaml's text; with the bodies inlined and
+    the passes repaired it was 426. No such body is in the runtime, Belt or
+    `tests/tests`, and none of their files changes.
+
+23. *A case that repeats the default (open; only the new lowering).* The second
+    of two copies of a function from another module can get a clause that the
+    default already covers: `case "B": tmp = 0; break;` before
+    `default: tmp = 0;`. OCaml and the lowering in use leave it out. The values
+    are right. It needs `-bs-cross-module-opt`.
+
+    The lowering keeps facts per source node in tables beside the tree, among
+    them the hash by which `group_switch_cases` finds equal cases
+    (`State::switch_facts`, `bir/lower/switch.rs`). Reducing an inlined call
+    frees nodes, and `Bir::allocate_slot` (`bir/edit.rs`) gives their numbers to
+    the next copy. `adopt_source` (`bir/lower/call.rs`) adds rows for new numbers
+    only, so a reused one keeps the hash of the node that had it before. The case
+    and the default then hash differently and are not compared. The opposite, two
+    different cases taken as equal, cannot come from it: `switch_equal` compares
+    the nodes themselves.
+
+    With reuse switched off for a measurement no row was stale, and the 20
+    programs of three generated sets that differed all had OCaml's text.
+
+    Of the four tables by source node, `switch_facts` and `switch_locations` are
+    filled ahead of the lowering and can go stale. `invalid_module_paths` and
+    `tail_functions` are written when a node is lowered, and such a node is not
+    freed later (read, not tested). Two repairs, neither built:
+
+    | | No number twice once the lowering has begun | Clear the rows of a node when it is freed |
+    | --- | --- | --- |
+    | Change | the source stops taking numbers from `free_nodes` | the freed numbers reach the lowering, which resets its rows |
+    | A fifth table | is right without doing anything | is wrong until somebody adds it to the reset |
+    | Memory | some 60 bytes for each freed node until the unit is done (the node, its rows in the tree and in the lowering; read, not measured) | none |
+    | Time | instructions within 1.4% of today's | one step per freed node and table |
+
+    Peak memory, check mode of a debug build, with and without reuse: 127 and
+    144 MB for a unit of 250 functions with inlined copies, 203 and 241 MB for
+    500. At 1,000 and 2,000 functions the two runs contradict each other, as the
+    machine was short of memory; that has to be measured again before the first
+    repair is chosen. Otherwise the first is preferred, because a new table
+    cannot forget it.
+
+    With source maps on, the mappings of such copies differ too. That is another
+    fault: it is there with and without reuse, and its cause is not known.
+
+24. *A record pattern that names no field.* `{_}` and `{...rest}` match every
+    value. OCaml keeps a row with one below another pattern out of the matrix of
+    the rows that are left (`matcher_record`, `matching.ml:1602-1610`), so its
+    case is skipped where an earlier case has read the record. Below, OCaml's
+    program gives 9 for `{b: true, e: {q: B, o: A}, k: A}`; here it is 1, as with
+    `e: _` (`tests/build_tests/match_field_less_record`).
+
+    ```rescript
+    switch x {
+    | {e: {q: A, o: A}, b: true, k: _} => 0
+    | {b: _, e: {_}, k: A} => 1
+    | _ => 9
+    }
+    ```
+
+    The text also differs in programs where OCaml's own answer is right: 67 of
+    the 18,000 generated ones.
+
+25. *An optional field written in two ways.* `a: A` and `a: ?Some(A)` match the
+    same value and are the same pattern once typed. OCaml still compares how they
+    were written when it intersects two rows (`record_lubs`, `parmatch.ml:1841`)
+    and takes them for disjoint. A field that a pattern leaves out counts as
+    written like the first one it names, so `{c: A}` beside `{a: ?Some(B)}` can do
+    it too. A handler that a false guard goes to is then left out, and the
+    compiler stops with `Not_found`. Here the match goes on with the next case
+    (`tests/build_tests/match_optional_field`). The text also differs in
+    programs where OCaml's own answer is right: 4 of the 18,000 generated ones.
 
 #### T6d: statements, functions, JSX and the program
 

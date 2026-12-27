@@ -34,7 +34,7 @@ impl<'a> Walker<'a> {
     ///
     /// Cost: 3 steps (`Scopes::find`, `use_found`, `mark`) for a name of the
     /// unit; for a path `Annot::find_path`; for a value of another unit
-    /// [`Walker::foreign_scheme`]; and [`Walker::use_scheme`].
+    /// [`Walker::foreign_value`]; and [`Walker::use_scheme`].
     pub(super) fn enter_ident(
         &mut self,
         node: ExprIdx,
@@ -50,8 +50,8 @@ impl<'a> Walker<'a> {
         self.result(node, walk, typed, item.0)
     }
 
-    /// The value a name or a path stands for, its uses at `loc`, and its row of
-    /// [`super::WalkState::schemes`]; the errors and the declines of
+    /// The value a name or a path stands for, as `ExprRow::resolved` has it, its uses at
+    /// `loc`, and its row of [`super::WalkState::schemes`]; the errors and the declines of
     /// [`Walker::enter_ident`], with its cost but the instance. `flags` are
     /// `Walk::flags`.
     pub fn used_value(
@@ -98,7 +98,11 @@ impl<'a> Walker<'a> {
                     false => scheme,
                 }
             }
-            ResolvedKind::Import(member) => self.foreign_scheme(member, key.name(), found.layer)?,
+            ResolvedKind::Import(member) => {
+                let row = self.foreign_value(member, key.name(), found.layer)?;
+                let scheme = self.annot.st.foreign.values[row as usize].scheme;
+                return Ok((Resolved::import(row), scheme));
+            }
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
         };
         Ok((found.item, scheme))
@@ -144,7 +148,7 @@ impl<'a> Walker<'a> {
         let AnnotState {
             foreign, declared, ..
         } = &mut *self.annot.st;
-        let known = foreign.instances.scheme(instance, binder);
+        let known = foreign.instances.value(instance, binder);
         if known != NONE {
             return Ok(known);
         }
@@ -171,16 +175,16 @@ impl<'a> Walker<'a> {
                 own
             }
         };
-        foreign.instances.set_scheme(instance, binder, scheme);
+        foreign.instances.set_value(instance, binder, scheme);
         Ok(scheme)
     }
 
-    /// The row of [`super::WalkState::schemes`] of a value of another unit, found
+    /// The row of `ForeignTypes::values` of a value of another unit, found
     /// as `name`, made at its first use in this unit, with its rule
     /// ([`rules::rule_of`]). A value whose type has a part that is not
     /// built declines. Cost: `ForeignTypes::module_instance` and one load, and
     /// the first time `ForeignTypes::value`.
-    fn foreign_scheme(&mut self, member: u32, name: Name, layer: u32) -> Result<u32, Stop> {
+    fn foreign_value(&mut self, member: u32, name: Name, layer: u32) -> Result<u32, Stop> {
         let instance = self.instance(layer);
         let known = self.annot.st.foreign.known_value(member, instance);
         if known != NONE {
@@ -206,10 +210,10 @@ impl<'a> Walker<'a> {
             ty,
             template: UNUSED,
         });
-        foreign.set_value(member, instance, scheme);
+        let row = foreign.set_value(member, instance, scheme);
         let rule = rules::rule_of(self.annot.scopes, unit, value, name, instance == NONE);
         self.w.set_rule(scheme, rule);
-        Ok(scheme)
+        Ok(row)
     }
 
     /// `Pexp_constant` (compiler/ml/typecore.ml:2684-2695), with the errors of

@@ -863,7 +863,7 @@ impl<'a> Walker<'a> {
         path.reverse();
         let shape = annot
             .scopes
-            .type_path(Namespace::Module, path, modules, annot.units)
+            .lookup_path(Namespace::Module, path, modules, annot.units)
             .and_then(|found| {
                 modules.push(found);
                 annot.scopes.module_shape(found.item, annot.units)
@@ -1027,7 +1027,7 @@ impl<'a> Walker<'a> {
         if instance == NONE {
             return Ok(row);
         }
-        let known = foreign.instances.scheme(instance, binder);
+        let known = foreign.instances.value(instance, binder);
         if known != NONE {
             return Ok(known);
         }
@@ -1051,7 +1051,7 @@ impl<'a> Walker<'a> {
             ..member
         });
         self.decls.same_exception(row, new);
-        foreign.instances.set_scheme(instance, binder, new);
+        foreign.instances.set_value(instance, binder, new);
         Ok(new)
     }
 

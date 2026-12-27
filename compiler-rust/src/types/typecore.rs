@@ -1515,6 +1515,10 @@ pub struct TypeCheckContext<'a> {
     pub(crate) deprecated_function_call: bool,
     /// Mirrors OCaml's Clflags.transparent_modules from `-no-alias-deps`.
     pub transparent_modules: bool,
+    /// What each `-open` of the unit resolved to, in order: a name may come
+    /// from an earlier open. Set with the initial environment, read by
+    /// [`super::unit_reads`].
+    pub command_line_opens: Vec<Path>,
     /// Whether the module being typed is in the body of an applicative
     /// functor, which may make no types of its own: `funct_body` of
     /// `type_module` (typemod.ml:1256).
@@ -1682,6 +1686,7 @@ impl<'a> TypeCheckContext<'a> {
             experimental_let_unwrap: false,
             deprecated_function_call: false,
             transparent_modules: false,
+            command_line_opens: Vec::new(),
             in_applicative_functor_body: false,
         }
     }
@@ -3346,7 +3351,7 @@ fn transl_type_aux(
                     .iter()
                     .position(|&param| ctx.repr(param) == manifest)
             {
-                crate::types::ctype::name_constrained_variant(ctx, &path, params[at], &params);
+                crate::types::ctype::name_component_variant(ctx, &path, params[at], &params);
             }
             for ((param_ty, arg_ty), arg) in
                 params.iter().zip(arg_refs.iter()).zip(parsed_args.iter())
@@ -12419,15 +12424,17 @@ fn pattern_contains_generalized_constructor(
             // `Env.lookup_all_constructors` on a qualified name marks its head
             // through `lookup_module_descr` (env.ml:1076-1089).
             // typecore.ml:2172: `Env.lookup_all_constructors lid.txt env`,
-            // without `?loc`.
-            mark_open_lid_use(
-                tctx.type_ctx,
-                env,
-                tctx.arena,
-                &lid_txt,
-                crate::types::env::OpenLookupKind::Component,
-                None,
-            );
+            // without `?loc`. A name alone names no module.
+            if is_qualified {
+                mark_open_lid_use(
+                    tctx.type_ctx,
+                    env,
+                    tctx.arena,
+                    &lid_txt,
+                    crate::types::env::OpenLookupKind::Component,
+                    None,
+                );
+            }
             let is_generalized = if is_qualified {
                 lookup_predef_option_constructor(&lid_txt, tctx.arena, env, tctx.type_ctx)
                     .map(|(_, desc)| desc.cstr_generalized)
@@ -23425,15 +23432,16 @@ fn extract_variant_type_path_from_expected_with_persistent_env(
     }
 }
 
-/// Paths visited by a type-path expansion, compared by `Path.name` (the
-/// expansions stop at a name they have seen). Short, so a list.
+/// Paths visited by a type-path expansion, compared as `Path.same` does: inside
+/// `module M = M` the type `M.t` of the new module stands for the `M.t` of the
+/// outer one. Short, so a list.
 #[derive(Default)]
-struct PathNameSet(smallvec::SmallVec<[Path; 4]>);
+struct VisitedPaths(smallvec::SmallVec<[Path; 4]>);
 
-impl PathNameSet {
-    /// Adds `path`; `false` when a path with the same name is already in.
+impl VisitedPaths {
+    /// Adds `path`; `false` when it is in already.
     fn insert(&mut self, path: Path) -> bool {
-        if self.0.iter().any(|seen| seen.name_equals(&path)) {
+        if self.0.iter().any(|seen| seen.same(&path)) {
             return false;
         }
         self.0.push(path);
@@ -23441,7 +23449,7 @@ impl PathNameSet {
     }
 
     fn remove(&mut self, path: &Path) {
-        self.0.retain(|seen| !seen.name_equals(path));
+        self.0.retain(|seen| !seen.same(path));
     }
 }
 
@@ -23453,7 +23461,7 @@ fn expand_type_path_for_compare(
     env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-    visiting: &mut PathNameSet,
+    visiting: &mut VisitedPaths,
     force_env_normalize: bool,
 ) -> Path {
     if !visiting.insert(*path) {
@@ -23634,8 +23642,8 @@ fn compare_type_paths_for_disambiguation_impl(
     {
         return cached;
     }
-    let mut left_visiting = PathNameSet::default();
-    let mut right_visiting = PathNameSet::default();
+    let mut left_visiting = VisitedPaths::default();
+    let mut right_visiting = VisitedPaths::default();
     let left_expanded = expand_type_path_for_compare(
         left,
         env,
@@ -23761,103 +23769,6 @@ fn path_non_apply_root_is_persistent_or_global(path: &Path) -> bool {
 fn is_local_module_access_path(path: &Path) -> bool {
     matches!(path_root_module(path).view(), crate::types::path::PathView::Pident(id) if !id.is_persistent())
 }
-
-fn type_contains_unresolved_local_path(
-    ctx: &crate::types::context::TypeContext,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ty: TypeExprRef,
-    visited: &mut TypeExprRefSet,
-) -> bool {
-    use crate::types::type_expr::RowField;
-
-    let repr = ctx.repr(ty);
-    if !visited.insert(repr) {
-        return false;
-    }
-
-    let desc = ctx.borrow_desc(repr);
-    match &*desc {
-        TypeDesc::Tconstr { path, args, .. } => {
-            let has_local_head = matches!(path_root_module(path).view(), crate::types::path::PathView::Pident(id) if !id.is_persistent());
-            // OCaml compiler/ml/env.ml:781-813 reads component descriptors for
-            // type lookup without forcing env.ml:1568's module-declaration
-            // thunk. This unresolved-path probe uses the explicit no-publish
-            // cache mode so it does not make alias children such as
-            // `Functions.Types` earlier than OCaml would.
-            let local_path_is_unresolved =
-                has_local_head && lookup_type_decl_for_path(path, env, pers_env, ctx).is_none();
-            if local_path_is_unresolved {
-                return true;
-            }
-            ctx.type_list(args)
-                .iter()
-                .any(|arg| type_contains_unresolved_local_path(ctx, env, pers_env, arg, visited))
-        }
-        TypeDesc::Tarrow { args, ret } => {
-            ctx.type_args(args).iter().any(|arg| {
-                type_contains_unresolved_local_path(ctx, env, pers_env, arg.typ, visited)
-            }) || type_contains_unresolved_local_path(ctx, env, pers_env, *ret, visited)
-        }
-        TypeDesc::Ttuple(items) => ctx
-            .type_list(items)
-            .iter()
-            .any(|item| type_contains_unresolved_local_path(ctx, env, pers_env, item, visited)),
-        TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => {
-            type_contains_unresolved_local_path(ctx, env, pers_env, *target, visited)
-        }
-        TypeDesc::Tobject { fields } => {
-            type_contains_unresolved_local_path(ctx, env, pers_env, *fields, visited)
-        }
-        TypeDesc::Tfield { typ, rest, .. } => {
-            type_contains_unresolved_local_path(ctx, env, pers_env, *typ, visited)
-                || type_contains_unresolved_local_path(ctx, env, pers_env, *rest, visited)
-        }
-        TypeDesc::Tvariant(row) => {
-            let row = &ctx.row_desc(row);
-            for (_, field) in &row.row_fields {
-                match field {
-                    RowField::Rpresent(Some(ty)) => {
-                        if type_contains_unresolved_local_path(ctx, env, pers_env, *ty, visited) {
-                            return true;
-                        }
-                    }
-                    RowField::Reither { types, .. }
-                        if types.iter().any(|ty| {
-                            type_contains_unresolved_local_path(ctx, env, pers_env, *ty, visited)
-                        }) =>
-                    {
-                        return true;
-                    }
-                    _ => {}
-                }
-            }
-            if type_contains_unresolved_local_path(ctx, env, pers_env, row.row_more, visited) {
-                return true;
-            }
-            if let Some((_, args)) = &row.row_name {
-                return args.iter().any(|arg| {
-                    type_contains_unresolved_local_path(ctx, env, pers_env, *arg, visited)
-                });
-            }
-            false
-        }
-        TypeDesc::Tpoly { body, vars } => {
-            if type_contains_unresolved_local_path(ctx, env, pers_env, *body, visited) {
-                return true;
-            }
-            ctx.type_list(vars)
-                .iter()
-                .any(|var| type_contains_unresolved_local_path(ctx, env, pers_env, var, visited))
-        }
-        TypeDesc::Tpackage { args, .. } => ctx
-            .type_list(args)
-            .iter()
-            .any(|arg| type_contains_unresolved_local_path(ctx, env, pers_env, arg, visited)),
-        TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => false,
-    }
-}
-
 
 struct DisambiguatedConstructor {
     path: Path,
@@ -24311,7 +24222,7 @@ fn qualified_constructor_type_mismatch(
         return None;
     }
     let mut expand = |path: &Path| {
-        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut VisitedPaths::default(), true)
     };
     let tpath0 = match &*ctx.get_desc(ctx.repr(expected_ty)) {
         TypeDesc::Tconstr { path, .. } => *path,
@@ -24580,7 +24491,7 @@ fn qualified_label_name_type_mismatch(
     // `NameChoice.disambiguate` (typecore.ml:1040-1057) expands each path for
     // the report only.
     let mut expand = |path: &Path| {
-        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut VisitedPaths::default(), true)
     };
     let written = match &*ctx.get_desc(ctx.repr(expected_record_ty)) {
         TypeDesc::Tconstr { path, .. } => *path,
@@ -25832,13 +25743,7 @@ fn strengthen_sig_for_module_access_path(
     let mut index = 0usize;
     while index < sig_items.len() {
         let item = &sig_items[index];
-        if let crate::types::decl::SignatureItem::SigType(id, decl, _) = item
-            && matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract)
-            && let Some(crate::types::decl::SignatureItem::SigType(next_id, next_decl, _)) =
-                sig_items.get(index + 1)
-            && next_decl.type_private == crate::types::PrivateFlag::Private
-            && id.name().strip_suffix("#row") == Some(next_id.name())
-        {
+        if crate::types::decl::strengthening_drops(sig_items, index) {
             index += 1;
             continue;
         }
@@ -26087,31 +25992,27 @@ fn path_cache_key(path: &Path) -> Option<String> {
 
 /// The key of the components of `module_path` as looked up in `env`; `None`
 /// when they are not kept: below a functor application, and for a head that
-/// names no module here. One probe of the environment for a local head.
+/// names no module here. The components of an application are kept with the
+/// functor's (`fcomp_cache`, compiler/ml/env.ml:1744-1756), so its key has the
+/// binding of the functor's head and any argument. Linear in the path, and one
+/// probe of the environment for a local head.
 pub(crate) fn module_components_cache_key(
     module_path: &Path,
     env: &Env,
 ) -> Option<crate::types::context::QualifiedModuleComponentsCacheKey> {
-    if matches!(module_path.view(), PathView::Papply(_, _)) {
-        // OCaml compiler/ml/env.ml:1744-1756 caches
-        // `components_of_functor_appl` per argument path in `fcomp_cache`.
-        // A Papply has no stable flattened head, but the full path is still
-        // the cache identity; the cache belongs to the functor components, so
-        // cloned Rust Env values must not allocate a second application view.
-        return Some(
-            crate::types::context::QualifiedModuleComponentsCacheKey::new(
-                *module_path,
-                None,
-            ),
-        );
-    }
     // Match `Path.flatten` in compiler/ml/path.ml:63-69: dotted paths whose
     // parent is a functor application have no single stable cache head.
-    if module_path.has_apply_prefix() {
+    if !matches!(module_path.view(), PathView::Papply(..)) && module_path.has_apply_prefix() {
         return None;
     }
-    let id = module_path.head();
-    let head = if id.is_persistent() || id.stamp() == 0 {
+    let mut functor = module_path;
+    let id = loop {
+        match functor.view() {
+            PathView::Pident(id) => break id,
+            PathView::Pdot(parent, _, _) | PathView::Papply(parent, _) => functor = parent,
+        }
+    };
+    let head = if id.is_persistent() {
         None
     } else {
         Some(env.module_binding(id)?)
@@ -26946,11 +26847,9 @@ fn build_functor_application_components(
         pers_env,
         ctx,
     );
-    Some(crate::types::env_lazy::QualifiedModuleComponents::new(
-        *module_path,
-        sig,
-        ctx,
-    ))
+    let components =
+        crate::types::env_lazy::QualifiedModuleComponents::new(*module_path, sig, ctx);
+    Some(components.in_environment(env))
 }
 
 /// The world's view of unit `ps`, adopted by this compilation under `key`

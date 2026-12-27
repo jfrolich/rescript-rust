@@ -39,7 +39,6 @@ use crate::parse_arena::ParseArena;
 use crate::parser::ast::PrimitiveRepr;
 use crate::types::decl::{PrimKind, PrimitiveDescription};
 use crate::types::external_ffi_types::inclusion_compatible;
-use std::cell::OnceCell;
 use std::sync::Arc;
 
 /// What an inclusion reads and writes: the kernel asks for one too, between two
@@ -192,35 +191,32 @@ struct Given {
 
 /// A wanted item and the one that gives it.
 #[derive(Clone, Copy)]
-struct Pair<'a, 's> {
+struct Pair<'s> {
     segment: &'s Segment,
-    /// The externals of the segment, made for the first pair of two.
-    published: &'a OnceCell<Externals<'s>>,
     unit: u32,
     /// A row of `ordered_items`.
     item: u32,
-    have: Side<'a, 's>,
+    have: Side<'s>,
 }
 
 /// What gives a wanted item.
 #[derive(Clone, Copy)]
-enum Side<'a, 's> {
+enum Side<'s> {
     Own(Binder),
     /// An item of another unit.
-    Import(Import<'a, 's>),
+    Import(Import<'s>),
 }
 
 #[derive(Clone, Copy)]
-struct Import<'a, 's> {
+struct Import<'s> {
     item: Resolved,
     unit: u32,
     segment: &'s Segment,
-    externals: &'a OnceCell<Externals<'s>>,
     /// The declaration, in the pool of its kind.
     row: u32,
 }
 
-impl Side<'_, '_> {
+impl Side<'_> {
     fn item(self) -> Resolved {
         match self {
             Side::Own(binder) => Resolved::binder(binder),
@@ -229,7 +225,7 @@ impl Side<'_, '_> {
     }
 }
 
-impl Import<'_, '_> {
+impl Import<'_> {
     /// Its types are those of its unit, however the module is reached.
     fn origin(&self) -> Origin {
         Origin {
@@ -627,9 +623,7 @@ impl Includes {
         self.positions
             .resize((tables.scopes.binders.len() - have.first) as usize, NONE);
         let segment = tables.scopes.units[want.unit as usize].segment.clone();
-        let published = OnceCell::new();
         let units = std::mem::take(&mut self.units);
-        let externals: Vec<_> = units.iter().map(|_| OnceCell::new()).collect();
         self.enter(tables, have, &units, 0, false, Pass::Module)?;
         while let Some(open) = self.open.last_mut() {
             let level = self.levels[open.level as usize];
@@ -651,7 +645,6 @@ impl Includes {
                         item: resolved,
                         unit,
                         segment: &units[level.unit as usize].segment,
-                        externals: &externals[level.unit as usize],
                         row,
                     })
                 }
@@ -659,7 +652,6 @@ impl Includes {
             };
             let pair = Pair {
                 segment: &segment,
-                published: &published,
                 unit: want.unit,
                 item,
                 have: side,
@@ -713,7 +705,7 @@ impl Includes {
     fn same_module(
         &mut self,
         tables: &mut Tables<'_>,
-        pair: Pair<'_, '_>,
+        pair: Pair<'_>,
         wanted: u32,
     ) -> Result<(), Stop> {
         let item = pair.item;
@@ -749,7 +741,7 @@ impl Includes {
 
     /// Warning 3 of the module or module type `pair`, whose wanted one is `modules` row
     /// `wanted`, and its use. O(attributes).
-    fn told(&mut self, tables: &mut Tables<'_>, pair: Pair<'_, '_>, wanted: u32, reverse: bool) {
+    fn told(&mut self, tables: &mut Tables<'_>, pair: Pair<'_>, wanted: u32, reverse: bool) {
         let wanted = pair.segment.signature.modules[wanted as usize].attributes;
         match pair.have {
             Side::Own(binder) => {
@@ -770,7 +762,7 @@ impl Includes {
     fn named_type(
         &mut self,
         tables: &mut Tables<'_>,
-        pair: Pair<'_, '_>,
+        pair: Pair<'_>,
         declaration: u32,
         reverse: bool,
     ) -> Result<(), Stop> {
@@ -872,6 +864,9 @@ impl Includes {
         for &(_, declaration, end) in &rows {
             foreign.stand_in(self.unit, declaration, end);
         }
+        if !rows.is_empty() {
+            foreign.forget_paths();
+        }
         for (own, declaration) in types {
             self.turned.push((own, tables.c.types.rows[own as usize]));
             foreign
@@ -889,6 +884,9 @@ impl Includes {
         // unit's, also when this module type is compared again.
         for &(own, declaration, _) in &rows {
             foreign.stand_in(self.unit, declaration, own);
+        }
+        if !rows.is_empty() {
+            foreign.forget_paths();
         }
         let c = &mut *tables.c;
         for &(own, _) in &self.turned[start..] {
@@ -1453,7 +1451,7 @@ impl Includes {
     fn compare(
         &mut self,
         tables: &mut Tables<'_>,
-        pair: Pair<'_, '_>,
+        pair: Pair<'_>,
         reverse: bool,
     ) -> Result<(), Stop> {
         #[cfg(test)]
@@ -1582,7 +1580,7 @@ impl Includes {
     fn exception(
         &mut self,
         tables: &mut Tables<'_>,
-        pair: Pair<'_, '_>,
+        pair: Pair<'_>,
         origin: Origin,
         wanted: u32,
     ) -> Result<(), Stop> {
@@ -1623,22 +1621,18 @@ impl Includes {
     fn same_external(
         &mut self,
         tables: &mut Tables<'_>,
-        pair: Pair<'_, '_>,
+        pair: Pair<'_>,
         primitive: u32,
         own: Ty,
         wanted: Ty,
     ) -> Result<bool, Stop> {
-        let published = pair.published.get_or_init(|| Externals::new(pair.segment));
-        let want = published.get(primitive);
+        let want = Externals::new(pair.segment).primitive(primitive);
         let want_arity = arity_of(tables, wanted, &want)?;
         let binder = match pair.have {
             Side::Own(binder) => binder,
             Side::Import(import) => {
-                let externals = import
-                    .externals
-                    .get_or_init(|| Externals::new(import.segment));
                 let row = import.segment.signature.values[import.row as usize];
-                let have = externals.get(row.primitive);
+                let have = Externals::new(import.segment).primitive(row.primitive);
                 let same_arity = arity_of(tables, own, &have)? == want_arity;
                 return Ok(match (&have.prim_kind, &want.prim_kind) {
                     (PrimKind::KindExternal(have), PrimKind::KindExternal(want)) => {
