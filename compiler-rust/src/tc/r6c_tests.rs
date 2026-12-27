@@ -2114,6 +2114,147 @@ const SPREADS: &[(&str, Option<&str>)] = &[
     ),
 ];
 
+/// Before [`EXPECTED`].
+const STOP: &str = "external stop: int => 'x = \"%raise\"\nexternal same: ('x, 'x) => bool = \"%equal\"\ntype rec pr<_> = Pr(eq<'a, 'a>, eq<'b, 'b>): pr<('a, 'b)>\n";
+
+/// The expected type is one that an equation opens, of an outer level or annotated.
+const EXPECTED: &[(&str, Option<&str>)] = &[
+    (
+        "let f = (type a, Refl: eq<a, (int, int)>, x: a) => (true ? x : (stop(1), stop(2)), 1)",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int>>, x: a) => (true ? x : [], 1)",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int>>, x: a) => (true ? x : [stop(1)], 1)",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, dict<int>>, x: a) => (true ? x : dict{\"a\": stop(1)}, 1)",
+        Some("1:63"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, [#A]>, x: a) => (true ? x : #A, 1)",
+        Some("1:58"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, [#A(int)]>, x: a) => (true ? x : #A(stop(1)), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, [#A(int, int)]>, x: a) => (true ? x : #A(stop(1), stop(2)), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? x : _ => stop(1), 1)",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int=?) => int>, x: a) => (true ? x : (~l=?) => stop(1), 1)",
+        Some("1:72"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int>, x: a) => (true ? x : 1, 1)",
+        Some("1:57"),
+    ),
+    (
+        "let f = (type a, Pr(_, _): pr<a>, x: a) => true ? x : (stop(1), stop(2))",
+        Some("1:55"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int>>, x: a) => (true ? x : { let _ = add(1, 2); [] }, 1)",
+        Some("1:85"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int)>, x: a) => try x catch { | _ => (stop(1), stop(2)) }",
+        Some("1:73"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int>>, x: a) => [x, []]",
+        Some("1:56"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int)>, x: a, u) => { let _ = same(u, x); switch u { | (_, _) => 1 } }",
+        Some("1:90"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int>>, x: a, u) => { let _ = same(u, x); switch u { | [_] => 1 | _ => 2 } }",
+        Some("1:90"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int)>, x: a, u) => { let _ = same(u, x); let (p, _) = u; p }",
+        Some("1:90"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int)>, x: a, u) => { let _ = same(u, x); ((p, _)) => same(p, u) }",
+        None,
+    ),
+    (
+        "let f = (type a, w: eq<a, array<int>>, x: a) => switch w { | Refl => true ? x : [] }",
+        Some("1:81"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int)>, x: a): a => true ? x : (stop(1), stop(2))",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int>>, x: a): (a, int) => (true ? x : [], 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): a => n => add(n, 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): array<a> => [n => add(n, 1), n => n]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): a => true ? x : n => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): a => (n, ~l=?) => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): a => (n, ~l=3) => add(n, l)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): a => (n, m) => n",
+        Some("1:49"),
+    ),
+    ("let f = (type a, Refl: eq<a, [#A]>): a => #A", None),
+    ("let f = (type a, Refl: eq<a, [#A]>): a => #B", Some("1:43")),
+    (
+        "let f = (type a, Refl: eq<a, (int, int)>, x: a) => { let (p, q) = (x: a); add(p, q) }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<(int, int)>>, x: a) => switch x { | [(p, q)] => add(p, q) | _ => 1 }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int>>, x: a) => { let r: a = [1]; same(r, [2]) }",
+        None,
+    ),
+    (
+        "let f = (type a, w: eq<a, int => int>) => { let r: a = switch w { | Refl => n => n }; r }",
+        None,
+    ),
+    (
+        "let f = (type a, w: eq<a, int => int>, u) => switch w { | Refl => { let r: a = n => n; same(r, u) } }",
+        None,
+    ),
+    (
+        "let f = (type a b, Refl: eq<a, b => int>, Refl: eq<b, (int, int)>): a => ((n, m)) => add(n, m)",
+        None,
+    ),
+];
+
 /// Each program after [`MATCHED`] has OCaml's verdict, the place of its error and, when it
 /// is accepted, today's types ([`match_says`]).
 fn programs_have_ocamls_places(types: &str, programs: &[(&str, Option<&str>)]) -> NewSide {
@@ -2142,6 +2283,999 @@ fn programs_have_ocamls_places(types: &str, programs: &[(&str, Option<&str>)]) -
 #[test]
 fn rows_and_objects_have_ocamls_verdict() {
     programs_have_ocamls_places("", ROWS);
+}
+
+/// A function whose expected type is an arrow through an equation, or in one of its parts.
+const FUNCTIONS: &[(&str, Option<&str>)] = &[
+    (
+        "let f = (type a, Refl: eq<a, int => int>): a => n => add(n, 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): a => n => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): a => _ => 1",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): a => (n: int) => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): a => (n): int => n",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => int>): a => switch q { | Refl => n => add(n, 1) }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => int>): a => switch q { | Refl => n => n }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => int>): a => switch q { | Refl => _ => 1 }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => int>): a => switch q { | Refl => (n: int) => n }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => int>): a => switch q { | Refl => (n): int => n }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => { let r: a = n => add(n, 1); r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => { let r: a = n => n; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => { let r: a = _ => 1; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => { let r: a = (n: int) => n; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => { let r: a = (n): int => n; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => ((n => add(n, 1): a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => ((n => n: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => ((_ => 1: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => (((n: int) => n: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>) => (((n): int => n: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? (n => add(n, 1): int => int) : (x: int => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? (n => n: int => int) : (x: int => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? (_ => 1: int => int) : (x: int => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? ((n: int) => n: int => int) : (x: int => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? ((n): int => n: int => int) : (x: int => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): a => true ? x : n => add(n, 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): a => true ? x : n => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): a => true ? x : _ => 1",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): a => true ? x : (n: int) => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): a => true ? x : (n): int => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): array<a> => [x, n => add(n, 1)]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): array<a> => [x, n => n]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): array<a> => [x, _ => 1]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): array<a> => [x, (n: int) => n]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a): array<a> => [x, (n): int => n]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): held<a> => {it: n => add(n, 1)}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): held<a> => {it: n => n}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): held<a> => {it: _ => 1}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): held<a> => {it: (n: int) => n}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>): held<a> => {it: (n): int => n}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, k: a => int) => k(n => add(n, 1))",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, k: a => int) => k(n => n)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, k: a => int) => k(_ => 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, k: a => int) => k((n: int) => n)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, k: a => int) => k((n): int => n)",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => int = n => add(n, 1); (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => int = n => n; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => int = _ => 1; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => int = (n: int) => n; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => int = (n): int => n; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? x : n => add(n, 1), 1)",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? x : n => n, 1)",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? x : _ => 1, 1)",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? x : (n: int) => n, 1)",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int>, x: a) => (true ? x : (n): int => n, 1)",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int>, x: a): (int => a) => n => true ? n : x",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int>, x: a): (a => int => a) => n => m => add(n, m)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>): a => (n, m) => add(n, m)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>): a => (_, m) => m",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, (int, int) => int>): a => switch q { | Refl => (n, m) => add(n, m) }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, (int, int) => int>): a => switch q { | Refl => (_, m) => m }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>) => { let r: a = (n, m) => add(n, m); r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>) => { let r: a = (_, m) => m; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>) => (((n, m) => add(n, m): a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>) => (((_, m) => m: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, x: a) => (true ? ((n, m) => add(n, m): (int, int) => int) : (x: (int, int) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, x: a) => (true ? ((_, m) => m: (int, int) => int) : (x: (int, int) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, x: a): a => true ? x : (n, m) => add(n, m)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, x: a): a => true ? x : (_, m) => m",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, x: a): array<a> => [x, (n, m) => add(n, m)]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, x: a): array<a> => [x, (_, m) => m]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>): held<a> => {it: (n, m) => add(n, m)}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>): held<a> => {it: (_, m) => m}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, k: a => int) => k((n, m) => add(n, m))",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, k: a => int) => k((_, m) => m)",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: (int, int) => int = (n, m) => add(n, m); (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: (int, int) => int = (_, m) => m; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, x: a) => (true ? x : (n, m) => add(n, m), 1)",
+        Some("1:71"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, int) => int>, x: a) => (true ? x : (_, m) => m, 1)",
+        Some("1:71"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>): a => (~l) => l",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>): a => (~l as k) => k",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>): a => (~l: int) => l",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, (~l: int) => int>): a => switch q { | Refl => (~l) => l }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, (~l: int) => int>): a => switch q { | Refl => (~l as k) => k }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, (~l: int) => int>): a => switch q { | Refl => (~l: int) => l }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>) => { let r: a = (~l) => l; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>) => { let r: a = (~l as k) => k; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>) => { let r: a = (~l: int) => l; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>) => (((~l) => l: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>) => (((~l as k) => k: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>) => (((~l: int) => l: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a) => (true ? ((~l) => l: (~l: int) => int) : (x: (~l: int) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a) => (true ? ((~l as k) => k: (~l: int) => int) : (x: (~l: int) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a) => (true ? ((~l: int) => l: (~l: int) => int) : (x: (~l: int) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a): a => true ? x : (~l) => l",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a): a => true ? x : (~l as k) => k",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a): a => true ? x : (~l: int) => l",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a): array<a> => [x, (~l) => l]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a): array<a> => [x, (~l as k) => k]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a): array<a> => [x, (~l: int) => l]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>): held<a> => {it: (~l) => l}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>): held<a> => {it: (~l as k) => k}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>): held<a> => {it: (~l: int) => l}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, k: a => int) => k((~l) => l)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, k: a => int) => k((~l as k) => k)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, k: a => int) => k((~l: int) => l)",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: (~l: int) => int = (~l) => l; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: (~l: int) => int = (~l as k) => k; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: (~l: int) => int = (~l: int) => l; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a) => (true ? x : (~l) => l, 1)",
+        Some("1:70"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a) => (true ? x : (~l as k) => k, 1)",
+        Some("1:70"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (~l: int) => int>, x: a) => (true ? x : (~l: int) => l, 1)",
+        Some("1:70"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): a => (n, ~l=?) => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): a => (n, ~l=1) => add(n, l)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): a => (n, ~l as k=?) => switch k { | Some(v) => v | None => n }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): a => (n, ~l: option<int>=?) => n",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, (int, ~l: int=?) => int>): a => switch q { | Refl => (n, ~l=?) => n }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, (int, ~l: int=?) => int>): a => switch q { | Refl => (n, ~l=1) => add(n, l) }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, (int, ~l: int=?) => int>): a => switch q { | Refl => (n, ~l as k=?) => switch k { | Some(v) => v | None => n } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, (int, ~l: int=?) => int>): a => switch q { | Refl => (n, ~l: option<int>=?) => n }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>) => { let r: a = (n, ~l=?) => n; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>) => { let r: a = (n, ~l=1) => add(n, l); r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>) => { let r: a = (n, ~l as k=?) => switch k { | Some(v) => v | None => n }; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>) => { let r: a = (n, ~l: option<int>=?) => n; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>) => (((n, ~l=?) => n: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>) => (((n, ~l=1) => add(n, l): a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>) => (((n, ~l as k=?) => switch k { | Some(v) => v | None => n }: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>) => (((n, ~l: option<int>=?) => n: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a) => (true ? ((n, ~l=?) => n: (int, ~l: int=?) => int) : (x: (int, ~l: int=?) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a) => (true ? ((n, ~l=1) => add(n, l): (int, ~l: int=?) => int) : (x: (int, ~l: int=?) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a) => (true ? ((n, ~l as k=?) => switch k { | Some(v) => v | None => n }: (int, ~l: int=?) => int) : (x: (int, ~l: int=?) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a) => (true ? ((n, ~l: option<int>=?) => n: (int, ~l: int=?) => int) : (x: (int, ~l: int=?) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a): a => true ? x : (n, ~l=?) => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a): a => true ? x : (n, ~l=1) => add(n, l)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a): a => true ? x : (n, ~l as k=?) => switch k { | Some(v) => v | None => n }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a): a => true ? x : (n, ~l: option<int>=?) => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a): array<a> => [x, (n, ~l=?) => n]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a): array<a> => [x, (n, ~l=1) => add(n, l)]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a): array<a> => [x, (n, ~l as k=?) => switch k { | Some(v) => v | None => n }]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a): array<a> => [x, (n, ~l: option<int>=?) => n]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): held<a> => {it: (n, ~l=?) => n}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): held<a> => {it: (n, ~l=1) => add(n, l)}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): held<a> => {it: (n, ~l as k=?) => switch k { | Some(v) => v | None => n }}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>): held<a> => {it: (n, ~l: option<int>=?) => n}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, k: a => int) => k((n, ~l=?) => n)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, k: a => int) => k((n, ~l=1) => add(n, l))",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, k: a => int) => k((n, ~l as k=?) => switch k { | Some(v) => v | None => n })",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, k: a => int) => k((n, ~l: option<int>=?) => n)",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: (int, ~l: int=?) => int = (n, ~l=?) => n; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: (int, ~l: int=?) => int = (n, ~l=1) => add(n, l); (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: (int, ~l: int=?) => int = (n, ~l as k=?) => switch k { | Some(v) => v | None => n }; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: (int, ~l: int=?) => int = (n, ~l: option<int>=?) => n; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a) => (true ? x : (n, ~l=?) => n, 1)",
+        Some("1:77"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a) => (true ? x : (n, ~l=1) => add(n, l), 1)",
+        Some("1:77"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a) => (true ? x : (n, ~l as k=?) => switch k { | Some(v) => v | None => n }, 1)",
+        Some("1:77"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, (int, ~l: int=?) => int>, x: a) => (true ? x : (n, ~l: option<int>=?) => n, 1)",
+        Some("1:77"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>): a => n => m => add(n, m)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>): a => _ => n => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>): a => n => { let k = add(n, 1); m => add(m, k) }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => int => int>): a => switch q { | Refl => n => m => add(n, m) }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => int => int>): a => switch q { | Refl => _ => n => n }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => int => int>): a => switch q { | Refl => n => { let k = add(n, 1); m => add(m, k) } }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>) => { let r: a = n => m => add(n, m); r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>) => { let r: a = _ => n => n; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>) => { let r: a = n => { let k = add(n, 1); m => add(m, k) }; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>) => ((n => m => add(n, m): a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>) => ((_ => n => n: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>) => ((n => { let k = add(n, 1); m => add(m, k) }: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a) => (true ? (n => m => add(n, m): int => int => int) : (x: int => int => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a) => (true ? (_ => n => n: int => int => int) : (x: int => int => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a) => (true ? (n => { let k = add(n, 1); m => add(m, k) }: int => int => int) : (x: int => int => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a): a => true ? x : n => m => add(n, m)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a): a => true ? x : _ => n => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a): a => true ? x : n => { let k = add(n, 1); m => add(m, k) }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a): array<a> => [x, n => m => add(n, m)]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a): array<a> => [x, _ => n => n]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a): array<a> => [x, n => { let k = add(n, 1); m => add(m, k) }]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>): held<a> => {it: n => m => add(n, m)}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>): held<a> => {it: _ => n => n}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>): held<a> => {it: n => { let k = add(n, 1); m => add(m, k) }}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, k: a => int) => k(n => m => add(n, m))",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, k: a => int) => k(_ => n => n)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, k: a => int) => k(n => { let k = add(n, 1); m => add(m, k) })",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => int => int = n => m => add(n, m); (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => int => int = _ => n => n; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => int => int = n => { let k = add(n, 1); m => add(m, k) }; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a) => (true ? x : n => m => add(n, m), 1)",
+        Some("1:71"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a) => (true ? x : _ => n => n, 1)",
+        Some("1:71"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => int => int>, x: a) => (true ? x : n => { let k = add(n, 1); m => add(m, k) }, 1)",
+        Some("1:71"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>): a => n => (~l=?) => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>): a => n => (~l=2) => add(n, l)",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => (~l: int=?) => int>): a => switch q { | Refl => n => (~l=?) => n }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int => (~l: int=?) => int>): a => switch q { | Refl => n => (~l=2) => add(n, l) }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>) => { let r: a = n => (~l=?) => n; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>) => { let r: a = n => (~l=2) => add(n, l); r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>) => ((n => (~l=?) => n: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>) => ((n => (~l=2) => add(n, l): a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, x: a) => (true ? (n => (~l=?) => n: int => (~l: int=?) => int) : (x: int => (~l: int=?) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, x: a) => (true ? (n => (~l=2) => add(n, l): int => (~l: int=?) => int) : (x: int => (~l: int=?) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, x: a): a => true ? x : n => (~l=?) => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, x: a): a => true ? x : n => (~l=2) => add(n, l)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, x: a): array<a> => [x, n => (~l=?) => n]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, x: a): array<a> => [x, n => (~l=2) => add(n, l)]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>): held<a> => {it: n => (~l=?) => n}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>): held<a> => {it: n => (~l=2) => add(n, l)}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, k: a => int) => k(n => (~l=?) => n)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, k: a => int) => k(n => (~l=2) => add(n, l))",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => (~l: int=?) => int = n => (~l=?) => n; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: int => (~l: int=?) => int = n => (~l=2) => add(n, l); (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, x: a) => (true ? x : n => (~l=?) => n, 1)",
+        Some("1:79"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int => (~l: int=?) => int>, x: a) => (true ? x : n => (~l=2) => add(n, l), 1)",
+        Some("1:79"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, ((int, int)) => int>): a => ((n, m)) => add(n, m)",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, ((int, int)) => int>): a => switch q { | Refl => ((n, m)) => add(n, m) }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, ((int, int)) => int>) => { let r: a = ((n, m)) => add(n, m); r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, ((int, int)) => int>) => ((((n, m)) => add(n, m): a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, ((int, int)) => int>, x: a) => (true ? (((n, m)) => add(n, m): ((int, int)) => int) : (x: ((int, int)) => int), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, ((int, int)) => int>, x: a): a => true ? x : ((n, m)) => add(n, m)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, ((int, int)) => int>, x: a): array<a> => [x, ((n, m)) => add(n, m)]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, ((int, int)) => int>): held<a> => {it: ((n, m)) => add(n, m)}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, ((int, int)) => int>, k: a => int) => k(((n, m)) => add(n, m))",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: ((int, int)) => int = ((n, m)) => add(n, m); (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, ((int, int)) => int>, x: a) => (true ? x : ((n, m)) => add(n, m), 1)",
+        Some("1:73"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>): a => n => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>): a => _ => []",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, array<int> => array<int>>): a => switch q { | Refl => n => n }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, array<int> => array<int>>): a => switch q { | Refl => _ => [] }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>) => { let r: a = n => n; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>) => { let r: a = _ => []; r }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>) => ((n => n: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>) => ((_ => []: a), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, x: a) => (true ? (n => n: array<int> => array<int>) : (x: array<int> => array<int>), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, x: a) => (true ? (_ => []: array<int> => array<int>) : (x: array<int> => array<int>), 1)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, x: a): a => true ? x : n => n",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, x: a): a => true ? x : _ => []",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, x: a): array<a> => [x, n => n]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, x: a): array<a> => [x, _ => []]",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>): held<a> => {it: n => n}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>): held<a> => {it: _ => []}",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, k: a => int) => k(n => n)",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, k: a => int) => k(_ => [])",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: array<int> => array<int> = n => n; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, q: eq<a, int>, x: a) => switch q { | Refl => { let r: array<int> => array<int> = _ => []; (r, add(x, 1)) } }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, x: a) => (true ? x : n => n, 1)",
+        Some("1:78"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, array<int> => array<int>>, x: a) => (true ? x : _ => [], 1)",
+        Some("1:78"),
+    ),
+];
+
+/// A literal does not take its parts from an expected type that is only one through an
+/// equation: that is a unification, which refuses a type of an outer level.
+#[test]
+fn an_expected_type_opened_by_an_equation_has_ocamls_verdict() {
+    programs_have_ocamls_places(STOP, EXPECTED);
+}
+
+#[test]
+fn functions_under_an_equation_have_ocamls_verdict() {
+    let types = format!("{STOP}type held<'x> = {{it: 'x}}\n");
+    programs_have_ocamls_places(&types, FUNCTIONS);
 }
 
 #[test]

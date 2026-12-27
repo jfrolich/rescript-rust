@@ -13,7 +13,7 @@ use super::rest::Matched;
 use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, WarningKind};
 use super::segment::EXTENDED;
 use super::tag_pattern::{RowIndexes, TagPattern, Tagged};
-use super::unify::Clash;
+use super::unify::{Clash, GADT_LOCAL};
 use super::walk::rows::PatRow;
 use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
 use super::{Declined, Stop};
@@ -942,6 +942,16 @@ impl<'a> Walker<'a> {
         node.tag() == CONSTR && node.a == type_index && node.level <= level
     }
 
+    /// Whether `expected` has to meet a new type in a unification, as in OCaml, before its
+    /// parts are taken: under an equation, when it is an abbreviation or an abstract type.
+    /// Only a unification refuses an expansion that would leave the scope of the equation,
+    /// and remembers one that may not (compiler/ml/ctype.ml:1212-1222). A constructor that
+    /// is its own head is unified too, which changes nothing. O(1). (R6c)
+    #[inline]
+    pub fn is_traced(&mut self, expected: Ty) -> bool {
+        self.annot.c.gadt & GADT_LOCAL != 0 && self.node_of(expected).tag() == CONSTR
+    }
+
     /// `Ppat_tuple` (1514-1518): the types of the parts pushed on
     /// `WalkState::values`. OCaml unifies a tuple of new variables with
     /// `expected`; when that is a tuple of the arity this only lowers its parts,
@@ -950,12 +960,13 @@ impl<'a> Walker<'a> {
     /// one unification. `level` is that of the new variables: [`GENERIC`] in an
     /// expression (`newgenvar`, 2943), which lowers nothing.
     pub fn tuple_types(&mut self, arity: usize, expected: Ty, level: u32) -> Result<(), Clash> {
+        let traced = self.is_traced(expected);
         let c = &mut *self.annot.c;
         let head = c.expand_head(expected, ExpandMode::Safe)?;
         let node = c.g.nodes[head.0 as usize];
         // A polymorphic type is a node of the same tag, and no tuple.
         let plain = node.tag() == TUPLE && node.head & EXTENDED == 0;
-        if plain && node.arity() as usize == arity {
+        if plain && !traced && node.arity() as usize == arity {
             if level != GENERIC {
                 c.lower(expected, level)?;
                 c.lower(head, level)?;
@@ -989,10 +1000,11 @@ impl<'a> Walker<'a> {
     /// the type of the elements of a `container` (`array`, `list` or `dict`), taken
     /// from `expected` when that is one, as in [`Walker::tuple_types`].
     pub fn element_type(&mut self, container: u32, expected: Ty, level: u32) -> Result<Ty, Clash> {
+        let traced = self.is_traced(expected);
         let c = &mut *self.annot.c;
         let head = c.expand_head(expected, ExpandMode::Safe)?;
         let node = c.g.nodes[head.0 as usize];
-        if node.tag() == CONSTR && node.a == container {
+        if !traced && node.tag() == CONSTR && node.a == container {
             if level != GENERIC {
                 c.lower(expected, level)?;
                 c.lower(head, level)?;

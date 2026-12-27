@@ -539,6 +539,7 @@ impl<'a> Walker<'a> {
             .map_err(|_clash| self.clash(owner))?;
         let node = self.annot.c.g.nodes[head.0 as usize];
         let shape = ARROW | (params.len() as u32) << 8;
+        let traced = self.is_traced(expected);
         if node.head == shape {
             let first = node.b as usize;
             for (at, param) in params.iter().enumerate() {
@@ -548,6 +549,9 @@ impl<'a> Walker<'a> {
                     return Err(self.refuse(ErrorKind::AbstractWrongLabel, loc, at as u32));
                 }
             }
+        }
+        if node.head == shape && !traced {
+            let first = node.b as usize;
             self.lower(owner, expected)?;
             self.lower(owner, head)?;
             self.w.values.extend_from_slice(&[head.0, node.a]);
@@ -579,7 +583,10 @@ impl<'a> Walker<'a> {
         let arrow = Ty(self.w.values[slot]);
         let c = &mut *self.annot.c;
         c.g.begin_def();
-        let arrow = c.copy_in(arrow);
+        let copied = c.copy_in(arrow);
+        // An abbreviation when the expected type is one (3992).
+        let arrow = c.expand_head(copied, ExpandMode::Safe).map_err(|_clash| self.clash(owner))?;
+        let c = &mut *self.annot.c;
         let node = c.g.nodes[arrow.0 as usize];
         debug_assert_eq!(node.tag(), ARROW);
         self.w.values[slot] = arrow.0;

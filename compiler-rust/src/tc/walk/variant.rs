@@ -47,8 +47,10 @@ impl<'a> Walker<'a> {
         let (mut whole, mut payload) = (NONE, Ty(NONE));
         if walk.expected.0 != NONE {
             let expected = self.instance_of(walk.expected);
+            // Without an argument OCaml unifies (2991-3015).
+            let traced = self.is_traced(expected);
             match self.known_tag(expected, name) {
-                Known::Constant if count == 0 => {
+                Known::Constant if count == 0 && !traced => {
                     let typed = Typed { ty: expected, flags: NONEXPANSIVE };
                     return Ok(self.done(node, typed, NONE));
                 }
