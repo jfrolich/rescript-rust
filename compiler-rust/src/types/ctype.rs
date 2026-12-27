@@ -11630,12 +11630,9 @@ fn generalize_expansive_rec(
 
     match action {
         Action::Constr { path, args } => {
-            let mut variances = lookup_type_decl_for_path(ctx, env, &path)
+            let variances = lookup_type_decl_for_path(ctx, env, &path)
                 .map(|decl| decl.type_variance.clone())
                 .unwrap_or_else(|| vec![Variance::MAY_INV; args.len()]);
-            if !args.is_empty() && variances.iter().all(|v| *v == Variance::NULL) {
-                variances = vec![Variance::MAY_INV; args.len()];
-            }
             for (index, arg) in args.iter().enumerate() {
                 let variance = variances.get(index).copied().unwrap_or(Variance::MAY_INV);
                 if variance.mem(VarianceFlag::MayWeak) {
