@@ -5,15 +5,15 @@ runtime Newtype 4
 runtime RecordSpread 3
 runtime WarningAttribute 1
 tests/tests AbstractModule 5
-tests/tests AliasedLocalType 4
 tests/tests Coercion 4
 tests/tests ExtensibleType 11
 tests/tests FunctorApplication 1
 tests/tests GadtMatch 1
 tests/tests Include 41
 tests/tests InlineRecord 37
-tests/tests Module 100
+tests/tests Module 99
 tests/tests ModuleType 97
+tests/tests NamedVariant 1
 tests/tests Newtype 14
 tests/tests ObjectType 1
 tests/tests PackageType 1

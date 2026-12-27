@@ -88,18 +88,15 @@ impl<'a> Walker<'a> {
                 } else {
                     self.annot.scopes.mark_used(binder);
                 }
-                if found.layer != NONE || !self.annot.st.modules.is_empty() {
-                    let instance = self.instance(found.layer);
-                    if instance != NONE {
-                        return Err(Stop::Declined(Declined::AliasedLocalType));
-                    }
-                }
                 let scheme = self.annot.scopes.binders.payload[binder.0 as usize];
                 if self.w.speculations.len() > 1 {
                     let ty = self.w.schemes[scheme as usize].ty;
                     self.used_in_first_attempt(binder, ty);
                 }
-                scheme
+                match found.layer != NONE || !self.annot.st.modules.is_empty() {
+                    true => self.scheme_through(binder.0, scheme, found.layer)?,
+                    false => scheme,
+                }
             }
             ResolvedKind::Import(member) => self.foreign_scheme(member, key.name(), found.layer)?,
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
@@ -132,6 +129,50 @@ impl<'a> Walker<'a> {
             foreign, modules, ..
         } = &mut *self.annot.st;
         foreign.module_instance(self.annot.scopes, self.annot.units, modules, layer)
+    }
+
+    /// The row of [`super::WalkState::schemes`] of the value `binder` of this unit as the
+    /// path just found names it: `scheme`, or below an alias one of its own when the alias
+    /// renames a type in it, made at its first use. Its rule is that of the value. Cost:
+    /// `ForeignTypes::module_instance` and a probe, and the first time
+    /// `ForeignTypes::own_value`.
+    fn scheme_through(&mut self, binder: u32, scheme: u32, layer: u32) -> Result<u32, Stop> {
+        let instance = self.instance(layer);
+        if instance == NONE {
+            return Ok(scheme);
+        }
+        let AnnotState {
+            foreign, declared, ..
+        } = &mut *self.annot.st;
+        let known = foreign.instances.scheme(instance, binder);
+        if known != NONE {
+            return Ok(known);
+        }
+        let renamed = foreign
+            .own_value(
+                self.annot.c,
+                declared,
+                self.annot.scopes,
+                self.annot.units,
+                instance,
+                self.w.schemes[scheme as usize].ty,
+            )
+            .map_err(Stop::Declined)?;
+        let scheme = match renamed {
+            None => scheme,
+            Some(ty) => {
+                let rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
+                let own = self.w.schemes.len() as u32;
+                self.w.schemes.push(Scheme {
+                    ty,
+                    template: UNUSED,
+                });
+                self.w.set_rule(own, rule);
+                own
+            }
+        };
+        foreign.instances.set_scheme(instance, binder, scheme);
+        Ok(scheme)
     }
 
     /// The row of [`super::WalkState::schemes`] of a value of another unit, found

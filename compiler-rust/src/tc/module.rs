@@ -107,9 +107,7 @@ impl Scopes {
     ) -> Result<Found, PathError> {
         let found = self.lookup_path(Namespace::Module, path, modules, source);
         if let Ok(found) = found {
-            // The open the path starts in is used with its first module.
-            let layer = if path.len() == 1 { found.layer } else { NONE };
-            modules.push(Found { layer, ..found });
+            modules.push(found);
         }
         self.use_modules(modules, &path[..modules.len()], loc);
         found
