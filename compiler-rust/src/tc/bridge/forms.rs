@@ -62,6 +62,9 @@ pub(crate) enum Missing {
     HiddenMember,
     /// What no function here sees, `Rows::unbridged`.
     Unbridged,
+    /// An exception whose declaration the bridge does not find. No program is known to have
+    /// one; it is a reason, and no panic, because a program that has one is right.
+    UnknownException,
     /// The walk declined the item.
     Item,
     /// A type of another unit that is declared in a module type there, so that no path

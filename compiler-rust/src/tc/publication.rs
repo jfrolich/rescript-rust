@@ -1140,12 +1140,12 @@ impl Publisher {
         );
     }
 
-    /// The same of an exception, whose name is `name`. O(1), then 1 step a module.
+    /// The same of an exception, whose name is `name`, that is not found through an alias of
+    /// this unit (`Builder::exception_path`). O(1), then 1 step a module.
     pub(super) fn exception_components<'s>(
         &mut self,
         scopes: &'s Scopes,
         foreign: &'s ForeignTypes,
-        aliases: &[(u32, u32)],
         row: ForeignException,
         name: &'s str,
         names: &mut Vec<Component<'s>>,
@@ -1154,7 +1154,13 @@ impl Publisher {
         let place = self.places(row.unit, slot).extensions[row.extension as usize];
         names.push((name, place.position));
         let module = (row.unit, place.signature);
-        self.module_components(scopes, foreign, aliases, module, row.instance, names);
+        self.module_components(scopes, foreign, &[], module, row.instance, names);
+    }
+
+    /// The place an exception of another unit has in its module. O(1).
+    pub(super) fn exception_position(&mut self, scopes: &Scopes, row: ForeignException) -> i32 {
+        let slot = &scopes.units[row.unit as usize];
+        self.places(row.unit, slot).extensions[row.extension as usize].position
     }
 
     /// Those of the module that `signature` of `unit` is the structure of, as `instance`
@@ -1223,7 +1229,7 @@ impl Publisher {
 pub(super) type Component<'s> = (&'s str, i32);
 
 /// The last component of a declaration's own path. O(1).
-fn declared_name(segment: &Segment, path: u32) -> &str {
+pub(super) fn declared_name(segment: &Segment, path: u32) -> &str {
     let pools = &segment.signature;
     segment.text(match pools.paths[path as usize] {
         PathRow::Ident(ident) => pools.identifiers[ident as usize].name,

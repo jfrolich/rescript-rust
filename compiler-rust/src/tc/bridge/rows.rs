@@ -6,7 +6,7 @@ mod builder;
 mod cases;
 mod derived;
 mod dict;
-mod exceptions;
+pub(in crate::tc) mod exceptions;
 mod expressions;
 mod loops;
 mod modules;
@@ -231,6 +231,10 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
         }
     }
     if let Some(missing) = modules::missing(&checked.scopes, &checked.w) {
+        return Some(missing);
+    }
+    if let Some(missing) = exceptions::missing(&checked.scopes, &checked.decls, &checked.st.foreign)
+    {
         return Some(missing);
     }
     let rows = &checked.w.rows;

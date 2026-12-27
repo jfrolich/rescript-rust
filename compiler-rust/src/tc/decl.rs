@@ -439,9 +439,10 @@ pub struct Decls {
     /// What `@deprecated` says of an exception of the unit, by member row,
     /// ascending. (R5b-6)
     pub deprecated_exceptions: Vec<DeprecatedException>,
-    /// `[row, declared]`: the row an exception of the unit has under an alias, and that of
-    /// its declaration. The first ascend.
-    pub aliased_exceptions: Vec<[u32; 2]>,
+    /// `[row, declared, instance]`: the row an exception of the unit has under an alias, that
+    /// of its declaration, and the module it is found in (`Instances::instances`). The first
+    /// ascend.
+    pub aliased_exceptions: Vec<[u32; 3]>,
     /// By [`Name`]: the row of the declaration of the group that first
     /// had a constructor of that name, or `NONE`; a name beyond the end
     /// has none. Empty of entries but inside [`Decls::duplicates`].

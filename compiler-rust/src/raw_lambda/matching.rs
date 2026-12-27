@@ -33,7 +33,10 @@ use crate::raw_lambda::{RawLambda, RawLambdaSwitch};
 use crate::types::asttypes::MutableFlag;
 use crate::types::btype;
 use crate::types::context::TypeContext;
-use crate::types::decl::{ConstructorDescription, ConstructorKind, LabelDescription, RecordRepresentation};
+use crate::types::decl::{
+    ConstructorDescription, ConstructorKind, LabelDescription, RecordRepresentation, SignatureItem,
+};
+use crate::types::env::Env;
 use crate::types::parmatch::{const_compare, int_range, make_int_range};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::type_expr::{RowDesc, RowField};
@@ -7672,7 +7675,54 @@ fn transl_extension_path<B: RawLambdaBuilder>(
         ),
         _ => normalized,
     };
-    transl_normal_path(b, &normalized)
+    transl_normal_path(b, &placed(&env, &normalized))
+}
+
+/// `path` with the place of each module of the unit it goes through and of what it ends at:
+/// the target of an alias can come without them (`tc::publication`), and a read of a local
+/// module goes by the place. O(1) for a path that has them or starts at a unit, else one
+/// lookup and one scan of a signature for each that is missing.
+fn placed(env: &Env, path: &crate::types::path::Path) -> crate::types::path::Path {
+    use crate::types::decl::ModuleType;
+    use crate::types::path::Path;
+
+    let (mut missing, mut at) = (false, path);
+    while let PathView::Pdot(prefix, _, pos) = at.view() {
+        missing |= *pos < 0;
+        at = prefix;
+    }
+    if !missing || !matches!(at.view(), PathView::Pident(id) if !id.is_global()) {
+        return *path;
+    }
+    let mut names = Vec::new();
+    let mut root = path;
+    while let PathView::Pdot(prefix, name, pos) = root.view() {
+        names.push((*name, *pos));
+        root = prefix;
+    }
+    names.into_iter().rev().fold(*root, |module, (name, pos)| {
+        let found = || match &env.lookup_module(&module).ok()?.md_type {
+            ModuleType::MtySignature(items) => runtime_field_position(items, name.as_str()),
+            _ => None,
+        };
+        let pos = if pos < 0 { found().unwrap_or(pos) } else { pos };
+        Path::pdot_pos(module, name, pos)
+    })
+}
+
+/// The place at run time of `name` in a module. One scan of its items.
+pub(super) fn runtime_field_position(items: &[SignatureItem], name: &str) -> Option<i32> {
+    use crate::types::decl::ValueKind;
+
+    let runtime = items.iter().filter_map(|item| match item {
+        SignatureItem::SigValue(id, value) => {
+            (!matches!(value.val_kind, ValueKind::ValPrim(_))).then_some(id)
+        }
+        SignatureItem::SigModule(id, _, _) | SignatureItem::SigTypext(id, _, _) => Some(id),
+        _ => None,
+    });
+    let mut runtime = runtime.zip(0..);
+    runtime.find_map(|(id, place)| (id.name() == name).then_some(place))
 }
 
 /// Combine constructor matching results.

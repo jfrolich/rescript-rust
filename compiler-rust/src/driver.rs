@@ -11508,7 +11508,7 @@ fn compile_until_js(
     #[cfg(test)]
     checker_probe::set_types(|| crate::types::node_types::of_structure(
         type_ctx,
-        &tctx.typed,
+        (&tctx.typed, arena),
         &typed_structure,
         options.gentype_config.is_some(),
     ));
@@ -12436,7 +12436,7 @@ pub fn typecheck_preprocessed_signature_in_process(
     #[cfg(test)]
     checker_probe::set_types(|| crate::types::node_types::of_signature(
         type_ctx,
-        &tctx.typed,
+        (&tctx.typed, arena),
         &typed_signature,
         options.gentype_config.is_some(),
     ));

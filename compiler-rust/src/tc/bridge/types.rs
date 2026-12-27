@@ -5,7 +5,7 @@
 
 use super::super::decl::Decls;
 use super::super::expand::TypeTable;
-use super::super::foreign::{ForeignTypes, ForeignValue};
+use super::super::foreign::{ForeignException, ForeignTypes, ForeignValue};
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::super::include::Includes;
 use super::super::name_table;
@@ -67,6 +67,7 @@ pub(crate) struct Held<'a> {
     pub(crate) annotations: &'a [CoreTypeRow],
     /// `ForeignTypes::values`.
     pub(crate) values: &'a [ForeignValue],
+    pub(crate) foreign: &'a ForeignTypes,
 }
 
 /// O(1): the first stamp no binder of the unit held has.
@@ -103,6 +104,7 @@ impl<'a> Types<'a> {
             types: &c.types,
             annotations: &st.rows,
             values: &st.foreign.values,
+            foreign: &st.foreign,
         };
         let types = Types {
             ctx,
@@ -319,11 +321,16 @@ impl<'a> Types<'a> {
                 let (scopes, foreign) = (self.scopes, self.foreign);
                 let row = foreign.exception_of(member).expect("of another unit");
                 let name = scopes.names.text(name);
-                let (aliases, names) = (self.aliases, &mut self.components);
-                (self.publisher).exception_components(scopes, foreign, aliases, row, name, names);
+                let names = &mut self.components;
+                (self.publisher).exception_components(scopes, foreign, row, name, names);
                 self.joined()
             }
         }
+    }
+
+    /// `Publisher::exception_position`.
+    pub(crate) fn exception_position(&mut self, row: ForeignException) -> i32 {
+        (self.publisher).exception_position(self.scopes, row)
     }
 
     /// The path of `components`, which it empties.

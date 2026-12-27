@@ -3218,32 +3218,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         module_path: &crate::types::Path,
         field_name: &str,
     ) -> Option<i32> {
-        use crate::types::decl::{ModuleType, SignatureItem, ValueKind};
-
-        fn runtime_field_position(sig: &[SignatureItem], field_name: &str) -> Option<i32> {
-            let mut runtime_pos = 0i32;
-            for item in sig {
-                match item {
-                    SignatureItem::SigValue(id, desc)
-                        if !matches!(desc.val_kind, ValueKind::ValPrim(_)) =>
-                    {
-                        if id.name() == field_name {
-                            return Some(runtime_pos);
-                        }
-                        runtime_pos += 1;
-                    }
-                    SignatureItem::SigModule(id, _, _) | SignatureItem::SigTypext(id, _, _) => {
-                        if id.name() == field_name {
-                            return Some(runtime_pos);
-                        }
-                        runtime_pos += 1;
-                    }
-                    SignatureItem::SigValue(_, _) => {}
-                    _ => {}
-                }
-            }
-            None
-        }
+        use super::matching::runtime_field_position;
+        use crate::types::decl::{ModuleType, SignatureItem};
 
         if let Some(pos) = crate::types::typecore::with_resolved_module_components_for_path(
             module_path,

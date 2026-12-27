@@ -1230,9 +1230,192 @@ const MODULES: &[&str] = &[
     "module M = {module N = {exception E\nexception D(string)}\nlet x = N.E\nexception E = N.E\nmodule O = {exception E\nlet y = E}}\nlet z = [M.x, M.E, M.N.E, M.O.E, M.O.y, M.N.D(\"\")]\nopen M.N\nlet w = (E, D(\"a\"))",
     // One that is named before the module around its own has ended, and after.
     "module M = {module N = {exception E(int)\nexception D}\nmodule A = N\nlet x = (N.E(1), A.E(2), A.D)\nlet f = e => switch e { | A.E(n) => n | N.D => 1 | _ => 0 }}\nlet y = (M.N.E(3), M.A.E(4), M.A.D, M.N.D)\nexception F = M.A.E\nmodule B = M.A\nlet g = e => switch e { | B.E(n) => n | M.N.E(n) => n + 1 | F(n) => n | _ => 0 }",
-    "module M = {type t = A(int)\nmodule N = {exception E(t)\nlet x = E(A(1))}\nmodule K = N\nlet x = try {throw(K.E(A(2)))} catch { | N.E(A(n)) => n | _ => 0 }}\nlet y = try {throw(M.K.E(M.A(3)))} catch { | M.N.E(M.A(n)) => n | _ => 0 }",
+    "module M = {type t = A(int)\nmodule N = {exception E(t)\nlet x = E(A(1))}\nmodule K = N\nlet x = switch K.E(A(2)) { | N.E(A(n)) => n | _ => 0 }}\nlet y = switch M.K.E(M.A(3)) { | M.N.E(M.A(n)) => n | _ => 0 }",
+    // One exception by two paths is two cases of a match, with an argument and without.
+    "module M = {exception E(int)\nexception D}\nmodule A = M\nmodule B = A\nlet f = e => switch e { | M.E(n) => n | A.E(n) => n + 1 | B.E(n) => n + 2 | M.D => 3 | A.D => 4 | B.D => 5 | A.D => 6 | _ => 0 }\nopen B\nlet g = e => switch e { | E(n) => n | B.E(n) => n + 1 | M.E(n) => n + 2 | D => 3 | A.D => 4 | _ => 0 }",
+    "module M = {module N = {exception E(int)\nexception D}\nmodule K = N\nlet f = e => switch e { | N.E(n) => n | K.E(n) => n + 1 | N.D => 2 | K.D => 3 | _ => 0 }}\nmodule A = M\nmodule C = A.K\nlet g = e => switch e { | M.N.E(n) => n | M.K.E(n) => n + 1 | A.N.E(n) => n + 2 | A.K.E(n) => n + 3 | C.E(n) => n + 4 | _ => 0 }",
     "exception E\nmodule M = {let a = E\nexception E(int)\nlet b = E(1)\nlet f = () => {exception E(string)\nE(\"\")}}\nlet c = (E, M.E(1))",
 ];
+
+/// What a module can hold, and an expression that reads it, where `%` is the path to the
+/// module with a dot, or nothing; whether the new road has a form for it.
+const HELD: &[(&str, &str, bool)] = &[
+    ("exception D", "%D", true),
+    (
+        "exception E(int)",
+        "switch %E(1) { | %E(n) => n | _ => 0 }",
+        true,
+    ),
+    (
+        "type q = Q(int)\nexception G(q)",
+        "switch %G(%Q(1)) { | %G(%Q(n)) => n | _ => 0 }",
+        true,
+    ),
+    ("exception E(int)\nexception F = E", "(%F(1), %E(2))", true),
+    (
+        "type t = A | B(int)",
+        "switch %B(1) { | %B(n) => n | %A => 0 }",
+        true,
+    ),
+    (
+        "type r = {mutable f: int, g?: string}",
+        "({%f: 1}: %r).%f",
+        true,
+    ),
+    (
+        "type p<'a> = {a: 'a}\nlet v = {a: 1}",
+        "{...%v, %a: \"\"}",
+        true,
+    ),
+    ("@val external x: int => int = \"x\"", "(%x(1), %x)", true),
+    (
+        "@module(\"./m\") external y: int => int = \"y\"",
+        "(%y(1), %y)",
+        true,
+    ),
+    (
+        "module In = {type u = U\nlet v = U\nexception I(u)}",
+        "(%In.v, (%In.U: %In.u), %In.I(%In.U))",
+        true,
+    ),
+    (
+        "module In = {let v = 1}\nmodule K = In",
+        "(%K.v, %In.v)",
+        true,
+    ),
+    ("type t = A\nlet v = A\nlet f = (x: t) => x", "%f(%v)", true),
+    (
+        "@inline let c = 7\n@inline let d = x => (x, x)",
+        "(%c, %d(1))",
+        true,
+    ),
+    // Types with two names, of a base type, of a closed one and of one with parameters.
+    (
+        "type n = int\ntype m = n\nlet v: m = 1",
+        "((%v: %n), (1: %m))",
+        true,
+    ),
+    (
+        "type c = array<int>\nlet v: c = [1]\nexternal w: c => c = \"%identity\"",
+        "(%w(%v): %c)",
+        true,
+    ),
+    (
+        "type t = A(int)\ntype s = t = A(int)\nlet v: s = A(1)",
+        "switch %v { | %A(n) => (n, (%v: %t)) }",
+        true,
+    ),
+    (
+        "type p<'a> = {a: 'a}\ntype s = p<int>\nlet v: s = {a: 1}",
+        "((%v: %p<int>).%a, (%v: %s))",
+        true,
+    ),
+    // Without a form.
+    ("type x = ..\ntype x += X(int)", "%X(1)", false),
+    (
+        "type i = I({g: int})",
+        "switch %I({g: 1}) { | %I({g}) => g }",
+        false,
+    ),
+];
+
+/// Everything a module can hold, read through every kind of path and from every place: in
+/// the module itself, after it but in the module around it, and after that one. What is made
+/// of an item must not outlive the path it has in one of these.
+#[test]
+fn whatever_a_module_holds_is_read_through_every_path() {
+    let library = opened_units();
+    let mut wrong = Vec::new();
+    let mut read = 0;
+    for &(held, read_as, form) in HELD {
+        let read_by = |path: &str| read_as.replace('%', path);
+        let opened = |path: &str| format!("{{open {path}\n{}}}", read_as.replace('%', ""));
+        // What stands beside the module, what is read there and what is read after the
+        // module around it.
+        let ways = [
+            (
+                "",
+                read_by("M."),
+                format!(
+                    "module T = O.M\nlet a = {}\nlet b = {}",
+                    read_by("O.M."),
+                    read_by("T.")
+                ),
+            ),
+            (
+                "module A = M",
+                read_by("A."),
+                format!(
+                    "module T = O.A\nlet a = {}\nlet b = {}",
+                    read_by("O.A."),
+                    read_by("T.")
+                ),
+            ),
+            (
+                "module A = M\nmodule B = A",
+                read_by("B."),
+                format!(
+                    "module T = O.B\nmodule U = T\nlet a = {}\nlet b = {}",
+                    read_by("O.B."),
+                    read_by("U.")
+                ),
+            ),
+            (
+                "",
+                opened("M"),
+                format!(
+                    "let a = {}\nopen O.M\nlet b = {}",
+                    opened("O.M"),
+                    read_by("")
+                ),
+            ),
+            (
+                "module A = M",
+                opened("A"),
+                format!(
+                    "let a = {}\nopen O.A\nlet b = {}",
+                    opened("O.A"),
+                    read_by("")
+                ),
+            ),
+            (
+                "module I = {include M}",
+                read_by("I."),
+                format!("let a = {}", read_by("O.I.")),
+            ),
+        ];
+        for (at, (beside, inner, after)) in ways.iter().enumerate() {
+            for places in 1..8 {
+                let of = |place: u32, text: String| {
+                    if places & place != 0 {
+                        text
+                    } else {
+                        String::new()
+                    }
+                };
+                let text = format!(
+                    "module O = {{module M = {{{held}\n{}}}\n{beside}\n{}}}\n{}",
+                    of(1, format!("let i = {}", read_by(""))),
+                    of(2, format!("let j = {inner}")),
+                    of(4, after.clone()),
+                );
+                let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+                let road = match form && at < 5 {
+                    true => Road::New,
+                    false => Road::Old,
+                };
+                read += 1;
+                match compared(&library.registry, options, false, &text, None) {
+                    Ok(taken) if taken == road => {}
+                    Ok(_) => wrong.push(format!("{text}\n--- by the other road, {:?}", kept())),
+                    Err(difference) => wrong.push(difference),
+                }
+            }
+        }
+    }
+    println!("{read} programs");
+    none_differs(&wrong);
+}
 
 /// Structures and aliases, in both kinds of module and below an open of the command line.
 #[test]
@@ -2415,7 +2598,7 @@ fn linear() {
     (library.add("Primitive_exceptions", exceptions, &plain)).expect("a library");
     let registry = library.registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 21] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 22] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -2459,6 +2642,11 @@ fn linear() {
         }),
         ("exceptions of modules", &|at| {
             format!("module M{at} = {{exception E\nlet a = E}}\nlet x{at} = (M{at}.E, M{at}.a)\n")
+        }),
+        ("exceptions under an alias", &|at| {
+            format!(
+                "module M{at} = {{exception E(int)}}\nmodule A{at} = M{at}\nlet x{at} = (A{at}.E(1), M{at}.E(2))\n"
+            )
         }),
         ("values of a module", &|at| match at {
             0 => "module M = {\nlet v0 = 1\n".to_string(),

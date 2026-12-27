@@ -3,6 +3,7 @@
 
 use super::super::super::foreign::ForeignValue;
 use super::super::super::graph::NONE;
+use super::super::super::publication::declared_name;
 use super::super::super::scope::{Binder, BinderKind, Resolved, ResolvedKind};
 use super::super::super::walk::rows::CallRow;
 use super::super::members::Descriptions;
@@ -132,6 +133,45 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         names.fold(root, |path, (name, position)| {
             Path::pdot_pos(path, name.name(), position)
         })
+    }
+
+    /// The place `binder` has in its module, which has ended. O(1).
+    pub(super) fn position(&self, binder: Binder) -> i32 {
+        self.members[binder.0 as usize].1
+    }
+
+    /// The path of the module `instance` as it is written, when that starts at an alias of
+    /// the unit. [`Builder::own_path`] of the alias and 1 step a module behind it, of which
+    /// one of another unit has no known place (`Publisher::module_components`).
+    pub(super) fn through_alias(&self, instance: u32) -> Option<Path> {
+        if instance == NONE {
+            return None;
+        }
+        let instances = &self.held.foreign.instances;
+        let mut names = Vec::new();
+        let mut row = instances.modules[instances.instances[instance as usize].module as usize];
+        while row.parent != NONE {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            names.push(row);
+            row = instances.modules[row.parent as usize];
+        }
+        if row.unit != NONE {
+            return None;
+        }
+        let root = self.own_path(Binder(row.item));
+        let names = names.into_iter().rev();
+        Some(names.fold(root, |path, row| match row.unit {
+            NONE => {
+                let binder = Binder(row.item);
+                Path::pdot_pos(path, self.types.ident(binder).name(), self.position(binder))
+            }
+            unit => {
+                let segment = &*self.held.scopes.units[unit as usize].segment;
+                let own = segment.signature.modules[row.item as usize].path;
+                Path::pdot_pos(path, declared_name(segment, own), NOPOS)
+            }
+        }))
     }
 
     /// The path of an `open`, row `at` of `Scopes::paths`: as the checker resolved it,

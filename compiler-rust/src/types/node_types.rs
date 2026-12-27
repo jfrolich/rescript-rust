@@ -2,15 +2,16 @@
 //! the new checker with today's (`tc::r5c_fork_tests`).
 
 use super::context::TypeContext;
-use super::ctype::expand_head;
+use super::ctype::{expand_head, lookup_type_decl_for_path};
 use super::decl::{ConstructorArguments, LabelDeclaration, TypeKind};
+use super::env::Env;
 use super::tast_iterator::{self as ti, TastIterator};
 use super::type_expr::{TypeDesc, TypeExprRef};
 use super::typedtree::{
-    Expression, ExpressionDesc, Pattern, Structure, StructureItemDesc, TypedArena, TypedCoreType,
-    TypedSignature, TypedTypeDeclaration,
+    EnvRef, Expression, ExpressionDesc, Pattern, Structure, StructureItem, StructureItemDesc,
+    TypedArena, TypedCoreType, TypedSignature, TypedTypeDeclaration,
 };
-use crate::parse_arena::LocIdx;
+use crate::parse_arena::{LocIdx, ParseArena};
 use std::fmt::Write;
 
 /// A line a node, in the order of the tree.
@@ -28,10 +29,30 @@ pub(crate) struct NodeTypes {
 struct Reader<'a> {
     ctx: &'a TypeContext,
     ta: &'a TypedArena,
+    /// Has the file names of the unit's own places.
+    arena: &'a ParseArena,
     /// Whether the types that are written are those of the source: they are placeholders
     /// in a unit without a reader of them (CHECKER_REWRITE.md 10.24, decision 177).
     written: bool,
+    /// See [`of_structure`].
+    declared: bool,
     out: NodeTypes,
+}
+
+impl Reader<'_> {
+    /// [`line`] of a node in `env`.
+    fn node(&self, desc: &impl std::fmt::Debug, ty: TypeExprRef, env: EnvRef) -> String {
+        let env = match self.declared {
+            true => self.ctx.get_typed_env(env),
+            false => None,
+        };
+        line(
+            self.ctx,
+            desc,
+            ty,
+            env.as_deref().map(|env| (env, self.arena)),
+        )
+    }
 }
 
 impl<'a> TastIterator<'a> for Reader<'a> {
@@ -47,7 +68,8 @@ impl<'a> TastIterator<'a> for Reader<'a> {
             let env = self.ctx.get_typed_env(e.exp_env).expect("its environment");
             ty = expand_head(self.ctx, &env, ty);
         }
-        self.out.other.push(line(self.ctx, &e.exp_desc, ty));
+        let said = self.node(&e.exp_desc, ty, e.exp_env);
+        self.out.other.push(said);
         let ExpressionDesc::Texp_apply { funct, args, .. } = &e.exp_desc else {
             return ti::walk_expr(self, e);
         };
@@ -65,7 +87,8 @@ impl<'a> TastIterator<'a> for Reader<'a> {
     }
 
     fn pat(&mut self, p: &Pattern) {
-        self.out.other.push(line(self.ctx, &p.pat_desc, p.pat_type));
+        let said = self.node(&p.pat_desc, p.pat_type, p.pat_env);
+        self.out.other.push(said);
         ti::walk_pat(self, p);
     }
 
@@ -82,7 +105,7 @@ impl<'a> TastIterator<'a> for Written<'_, 'a> {
     }
 
     fn typ(&mut self, t: &TypedCoreType) {
-        let said = line(self.0.ctx, &t.ctyp_desc, t.ctyp_type);
+        let said = line(self.0.ctx, &t.ctyp_desc, t.ctyp_type, None);
         self.0.out.read.push(said);
         ti::walk_typ(self, t);
     }
@@ -112,22 +135,28 @@ impl<'a> TastIterator<'a> for Written<'_, 'a> {
             }
         }
         let ctx = self.0.ctx;
-        (self.0.out.read).extend(types.into_iter().map(|ty| line(ctx, &"part", ty)));
+        (self.0.out.read).extend(types.into_iter().map(|ty| line(ctx, &"part", ty, None)));
     }
 }
 
-/// The types of an implementation.
+/// The types of an implementation. In a unit with a module and without a reader of what is
+/// written a type is named by its declaration: today's tree has the path from where the node
+/// is (`M.t`), the new one the identifier or, for an alias, what it stands for.
 pub(crate) fn of_structure(
     ctx: &TypeContext,
-    ta: &TypedArena,
+    (ta, arena): (&TypedArena, &ParseArena),
     structure: &Structure,
     written: bool,
 ) -> NodeTypes {
     let out = NodeTypes::default();
+    let modules = |item: &StructureItem| matches!(item.str_desc, StructureItemDesc::Tstr_module(_));
+    let declared = !written && ta.structure_items(structure.str_items).iter().any(modules);
     let mut reader = Reader {
         ctx,
         ta,
+        arena,
         written,
+        declared,
         out,
     };
     for item in ta.structure_items(structure.str_items) {
@@ -135,7 +164,7 @@ pub(crate) fn of_structure(
             StructureItemDesc::Tstr_value(_, bindings) => {
                 for binding in ta.value_bindings(*bindings) {
                     let pattern = ta.pattern(binding.vb_pat);
-                    let said = line(ctx, &pattern.pat_desc, pattern.pat_type);
+                    let said = reader.node(&pattern.pat_desc, pattern.pat_type, pattern.pat_env);
                     reader.out.read.push(said);
                 }
             }
@@ -154,7 +183,7 @@ pub(crate) fn of_structure(
 /// The types of an interface: all are written.
 pub(crate) fn of_signature(
     ctx: &TypeContext,
-    ta: &TypedArena,
+    (ta, arena): (&TypedArena, &ParseArena),
     signature: &TypedSignature,
     written: bool,
 ) -> NodeTypes {
@@ -162,7 +191,9 @@ pub(crate) fn of_signature(
     let mut reader = Reader {
         ctx,
         ta,
+        arena,
         written,
+        declared: false,
         out,
     };
     if written {
@@ -184,13 +215,20 @@ fn is_made_none(e: &Expression) -> bool {
 }
 
 /// The kind of a node, without what is in it, and its type.
-fn line(ctx: &TypeContext, desc: &impl std::fmt::Debug, ty: TypeExprRef) -> String {
+/// With `env` a type is named by its declaration there.
+fn line(
+    ctx: &TypeContext,
+    desc: &impl std::fmt::Debug,
+    ty: TypeExprRef,
+    env: Option<(&Env, &ParseArena)>,
+) -> String {
     let desc = format!("{desc:?}");
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let kind = desc.split(|c| !word(c)).find(|kind| !kind.is_empty());
     let out = format!("{}: ", kind.expect("a kind"));
     let mut text = Text {
         ctx,
+        env,
         variables: Vec::new(),
         above: Vec::new(),
         out,
@@ -203,6 +241,7 @@ fn line(ctx: &TypeContext, desc: &impl std::fmt::Debug, ty: TypeExprRef) -> Stri
 /// first place in it, and a type in itself is named by its depth.
 struct Text<'a> {
     ctx: &'a TypeContext,
+    env: Option<(&'a Env, &'a ParseArena)>,
     variables: Vec<TypeExprRef>,
     above: Vec<TypeExprRef>,
     out: String,
@@ -256,7 +295,22 @@ impl Text<'_> {
             }
             TypeDesc::Ttuple(types) => self.list(ctx.type_list(types).iter().collect()),
             TypeDesc::Tconstr { path, args, .. } => {
-                self.out.push_str(&path.name());
+                let declared = self.env.and_then(|(env, arena)| {
+                    let found = lookup_type_decl_for_path(ctx, env, path)?;
+                    Some((ctx.resolve_loc(found.type_loc).loc_start, arena))
+                });
+                match declared {
+                    Some((at, arena)) => {
+                        // Each road interns the name of the file in a table of its own.
+                        let own = arena.own_file_name(at.file_name).map(str::to_string);
+                        let file = own
+                            .or_else(|| ctx.resolve_cmi_longident_component(at.file_name))
+                            .unwrap_or_else(|| at.file_name.raw().to_string());
+                        let (line, cnum) = (at.line, at.cnum);
+                        write!(self.out, "{}@{file}:{line}:{cnum}", path.last()).expect("a string");
+                    }
+                    None => self.out.push_str(&path.name()),
+                }
                 self.list(ctx.type_list(args).iter().collect());
             }
             TypeDesc::Tpoly { body, vars } => {
