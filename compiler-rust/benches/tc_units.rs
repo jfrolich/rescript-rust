@@ -282,6 +282,7 @@ fn new(
         items: Items::Implementation(structure),
         has_interface: false,
         keep_locations: true,
+        transparent_modules: false,
         warnings: &UNSET,
         opens: Opens {
             nopervasives: true,
