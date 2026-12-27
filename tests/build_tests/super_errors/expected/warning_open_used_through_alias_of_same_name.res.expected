@@ -1,0 +1,12 @@
+
+  [1;33mWarning number 33[0m
+  [36m/.../fixtures/warning_open_used_through_alias_of_same_name.res[0m:[2m29:5-30:5[0m
+
+  27 [2m│[0m   }
+  28 [2m│[0m   let unused = {
+  [1;33m29[0m [2m│[0m     [1;33mopen Dep.M1[0m
+  [1;33m30[0m [2m│[0m [1;33m    1[0m
+  31 [2m│[0m   }
+  32 [2m│[0m }
+
+  unused open Dep.M1.

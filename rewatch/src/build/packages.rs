@@ -68,7 +68,12 @@ pub struct Package {
     /// Verified against the executable snapshot for this build only.
     pub prebuilt: bool,
     pub check_only: bool,
+    /// The key of the package in the map of packages: the name it is installed
+    /// under. A folder installed under several is one package, with one of them.
     pub name: String,
+    /// The name the JavaScript imports the package by: that of its
+    /// configuration, or the installed name of an npm alias.
+    pub import_name: String,
     pub config: config::Config,
     pub source_folders: AHashSet<config::PackageSource>,
     // these are the relative file paths (relative to the package root)
@@ -614,12 +619,17 @@ fn issues_url_from_repository(repo: &str) -> String {
     format!("{cleaned}/issues")
 }
 
+/// The package in `package_path`. `installed_name` is the name its dependents have
+/// it under, `None` for the root. For an npm alias (`"pc-old": "npm:pc@1"`)
+/// that is not the name in its package.json; it is the one an import finds
+/// the package by. The namespace stays that of its own name.
 fn make_package(
     config: config::Config,
     package_path: &Path,
-    is_root: bool,
+    installed_name: Option<&str>,
     is_local_dep: bool,
 ) -> Result<Package> {
+    let is_root = installed_name.is_none();
     let source_folders = match config.sources.to_owned() {
         Some(config::OneOrMore::Single(source)) => get_source_dirs(source, None),
         Some(config::OneOrMore::Multiple(sources)) => {
@@ -656,15 +666,20 @@ This inconsistency will cause issues with package resolution.\n",
             config.name,
         );
     }
+    let (name, import_name) = match installed_name {
+        Some(installed) if installed != package_name => (installed.to_owned(), installed.to_owned()),
+        _ => (package_name, config.name.clone()),
+    };
 
     Ok(Package {
         prebuilt: false,
         check_only: false,
-        name: package_name,
-        config: config.to_owned(),
+        name,
+        import_name,
         source_folders,
         source_files: None,
         namespace: config.get_namespace(),
+        config,
         modules: None,
         // we canonicalize the path name so it's always the same
         path: package_path
@@ -693,7 +708,7 @@ fn read_packages(
             .path
             .parent()
             .ok_or_else(|| anyhow!("Could not the read parent folder or a rescript.json file"))?;
-        make_package(config.to_owned(), folder, true, true)?
+        make_package(config.to_owned(), folder, None, true)?
     };
 
     map.insert(current_package.name.to_string(), current_package);
@@ -710,12 +725,48 @@ fn read_packages(
 
     for d in dependencies.iter() {
         if !map.contains_key(&d.name) {
-            let package = make_package(d.config.to_owned(), &d.path, false, d.is_local_dep)?;
+            let package = make_package(d.config.to_owned(), &d.path, Some(&d.name), d.is_local_dep)?;
             map.insert(d.name.to_string(), package);
         }
     }
+    name_shared_folders(&mut map);
 
     Ok(map)
+}
+
+/// Leaves one package of a folder that is installed under several names: its
+/// modules are of one package, and one worker writes its build record. It
+/// is the root, or the first by name that is not an alias, or the first.
+/// Dependencies on the other names become dependencies on it. O(packages),
+/// a sort of them, and their dependencies when a folder has several names.
+fn name_shared_folders(packages: &mut AHashMap<String, Package>) {
+    let mut chosen: AHashMap<&Path, (bool, bool, &String)> = AHashMap::new();
+    for (name, package) in by_name(packages) {
+        let candidate = (!package.is_root, *name != package.config.name, name);
+        let first = chosen.entry(&package.path).or_insert(candidate);
+        *first = candidate.min(*first);
+    }
+    if chosen.len() == packages.len() {
+        return;
+    }
+    let renamed: AHashMap<String, String> = packages
+        .iter()
+        .map(|(name, package)| (name, chosen[package.path.as_path()].2))
+        .filter(|(name, chosen)| name != chosen)
+        .map(|(name, chosen)| (name.clone(), chosen.clone()))
+        .collect();
+    packages.retain(|name, _| !renamed.contains_key(name));
+    for package in packages.values_mut() {
+        let config = &mut package.config;
+        for dependency in (config.dependencies.iter_mut())
+            .chain(config.dev_dependencies.iter_mut())
+            .flatten()
+        {
+            if let Some(name) = renamed.get(dependency.name()) {
+                dependency.set_name(name);
+            }
+        }
+    }
 }
 
 /// `get_source_files` is essentially a wrapper around `read_structure`, which read a
@@ -1180,16 +1231,19 @@ struct DuplicateModules(Vec<(String, PathBuf)>);
 
 impl DuplicateModules {
     /// `existing` has the name `module_name` that `file` has too: a duplicate,
-    /// unless it is that file, which two names or two links of one folder
-    /// lead to. O(packages), only for a name that is taken.
+    /// unless it is that file, as two entries of `sources` can lead to. O(1).
     fn add(
         &mut self,
-        packages: &[(&String, &Package)],
+        packages: &AHashMap<String, Package>,
         module_name: &str,
         existing: &Module,
         file: PathBuf,
     ) {
-        let existing = defining_file(packages, module_name, existing);
+        let package = &packages[&existing.package_name];
+        let existing = match &existing.source_type {
+            SourceType::SourceFile(source_file) => package.path.join(&source_file.implementation.path),
+            SourceType::MlMap(_) => namespace_file(package),
+        };
         if existing != file {
             self.0.push((module_name.to_string(), existing));
             self.0.push((module_name.to_string(), file));
@@ -1228,39 +1282,6 @@ impl DuplicateModules {
     }
 }
 
-/// The file `module`, which is named `module_name`, was made of. A module has the
-/// name of its package only, which is that of package.json: two folders can
-/// have one, as an npm alias of another version does. The module is of the
-/// first of them, in the order of `packages`, that has such a file.
-/// O(packages).
-fn defining_file(packages: &[(&String, &Package)], module_name: &str, module: &Module) -> PathBuf {
-    let mut named = packages
-        .iter()
-        .map(|&(_, package)| package)
-        .filter(|package| package.name == module.package_name);
-    let file = match &module.source_type {
-        SourceType::SourceFile(source_file) => {
-            let path = &source_file.implementation.path;
-            named
-                .find(|package| {
-                    let files = package.source_files.as_ref();
-                    files.is_some_and(|files| files.contains_key(path))
-                        && helpers::file_path_to_module_name(path, &package.namespace) == module_name
-                })
-                .map(|package| package.path.join(path))
-        }
-        SourceType::MlMap(_) => named
-            .find(|package| {
-                package.namespace.to_suffix().is_some_and(|namespace| {
-                    let mlmap = namespaces::mlmap_path(package, &namespace);
-                    helpers::file_path_to_module_name(&mlmap, &Namespace::NoNamespace) == module_name
-                })
-            })
-            .map(namespace_file),
-    };
-    file.expect("a module is of one of the packages")
-}
-
 /// The configuration that gives a package its namespace.
 fn namespace_file(package: &Package) -> PathBuf {
     match package.config.path.file_name() {
@@ -1275,8 +1296,7 @@ fn namespace_file(package: &Package) -> PathBuf {
 fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String, Package>) -> Result<()> {
     let package_specs = build_state.get_root_config().get_package_specs();
     let mut duplicates = DuplicateModules::default();
-    let packages = by_name(packages);
-    for &(package_name, package) in &packages {
+    for (package_name, package) in by_name(packages) {
         debug!("Parsing package: {package_name}");
         if let Some(package_modules) = &package.modules {
             build_state.module_names.extend(package_modules.iter().cloned())
@@ -1370,7 +1390,7 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
 
             let module_name = helpers::file_path_to_module_name(&mlmap, &packages::Namespace::NoNamespace);
             if let Some(existing) = build_state.modules.get(&module_name) {
-                duplicates.add(&packages, &module_name, existing, namespace_file(package));
+                duplicates.add(packages, &module_name, existing, namespace_file(package));
             } else {
                 build_state.insert_module(
                     &module_name,
@@ -1403,7 +1423,7 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
                     match build_state.modules.entry(module_name) {
                         Entry::Occupied(entry) => {
                             let file = package.path.join(file);
-                            duplicates.add(&packages, entry.key(), entry.get(), file);
+                            duplicates.add(packages, entry.key(), entry.get(), file);
                         }
                         Entry::Vacant(entry) => {
                             entry.insert(Module {
@@ -1492,16 +1512,20 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
         .map_or(Ok(()), Err)
 }
 
+/// The first of `dependencies` that does not allow `package`. A list of
+/// allowed dependents names a package by its own name or by the one it is
+/// installed under, which an npm alias makes another.
 fn get_unallowed_dependents(
     packages: &AHashMap<String, Package>,
-    package_name: &String,
+    package: &Package,
     dependencies: &Vec<String>,
 ) -> Option<String> {
     for deps_package_name in dependencies {
         if let Some(deps_package) = packages.get(deps_package_name) {
             let deps_allowed_dependents = deps_package.config.allowed_dependents.to_owned();
             if let Some(allowed_dependents) = deps_allowed_dependents
-                && !allowed_dependents.contains(package_name)
+                && !allowed_dependents.contains(&package.name)
+                && !allowed_dependents.contains(&package.config.name)
             {
                 return Some(deps_package_name.to_string());
             }
@@ -1529,7 +1553,7 @@ pub fn validate_packages_dependencies(packages: &AHashMap<String, Package>) -> b
         .iter()
         .for_each(|(dependency_type, dependencies)| {
             if let Some(unallowed_dependency_name) =
-                get_unallowed_dependents(packages, package_name, dependencies)
+                get_unallowed_dependents(packages, package, dependencies)
             {
                 let empty_unallowed_deps = UnallowedDependency {
                     deps: vec![],
@@ -1664,6 +1688,7 @@ mod test {
         Package {
             prebuilt: false,
             check_only: false,
+            import_name: args.name.clone(),
             name: args.name.clone(),
             config: config::tests::create_config(config::tests::CreateConfigArgs {
                 name: args.name,
@@ -1983,6 +2008,7 @@ mod test {
         super::Package {
             prebuilt: false,
             check_only: false,
+            import_name: "root".to_string(),
             name: "root".to_string(),
             config,
             source_folders: AHashSet::new(),
@@ -2069,6 +2095,7 @@ mod test {
             super::Package {
                 prebuilt: false,
                 check_only: false,
+                import_name: "root".to_string(),
                 name: "root".to_string(),
                 config: root_config,
                 source_folders: AHashSet::new(),
@@ -2124,6 +2151,7 @@ mod test {
             super::Package {
                 prebuilt: false,
                 check_only: false,
+                import_name: "root".to_string(),
                 name: "root".to_string(),
                 config: root_config,
                 source_folders: AHashSet::new(),
@@ -2197,6 +2225,7 @@ mod test {
             super::Package {
                 prebuilt: false,
                 check_only: false,
+                import_name: "root".to_string(),
                 name: "root".to_string(),
                 config: root_config,
                 source_folders: AHashSet::new(),

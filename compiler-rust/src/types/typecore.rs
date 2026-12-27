@@ -12460,15 +12460,17 @@ fn pattern_contains_generalized_constructor(
             // `Env.lookup_all_constructors` on a qualified name marks its head
             // through `lookup_module_descr` (env.ml:1076-1089).
             // typecore.ml:2172: `Env.lookup_all_constructors lid.txt env`,
-            // without `?loc`.
-            mark_open_lid_use(
-                tctx.type_ctx,
-                env,
-                tctx.arena,
-                &lid_txt,
-                crate::types::env::OpenLookupKind::Component,
-                None,
-            );
+            // without `?loc`. A name alone names no module.
+            if is_qualified {
+                mark_open_lid_use(
+                    tctx.type_ctx,
+                    env,
+                    tctx.arena,
+                    &lid_txt,
+                    crate::types::env::OpenLookupKind::Component,
+                    None,
+                );
+            }
             let is_generalized = if is_qualified {
                 lookup_predef_option_constructor(&lid_txt, tctx.arena, env, tctx.type_ctx)
                     .map(|(_, desc)| desc.cstr_generalized)
@@ -23465,15 +23467,16 @@ fn extract_variant_type_path_from_expected_with_persistent_env(
     }
 }
 
-/// Paths visited by a type-path expansion, compared by `Path.name` (the
-/// expansions stop at a name they have seen). Short, so a list.
+/// Paths visited by a type-path expansion, compared as `Path.same` does: inside
+/// `module M = M` the type `M.t` of the new module stands for the `M.t` of the
+/// outer one. Short, so a list.
 #[derive(Default)]
-struct PathNameSet(smallvec::SmallVec<[Path; 4]>);
+struct VisitedPaths(smallvec::SmallVec<[Path; 4]>);
 
-impl PathNameSet {
-    /// Adds `path`; `false` when a path with the same name is already in.
+impl VisitedPaths {
+    /// Adds `path`; `false` when it is in already.
     fn insert(&mut self, path: Path) -> bool {
-        if self.0.iter().any(|seen| seen.name_equals(&path)) {
+        if self.0.iter().any(|seen| seen.same(&path)) {
             return false;
         }
         self.0.push(path);
@@ -23481,7 +23484,7 @@ impl PathNameSet {
     }
 
     fn remove(&mut self, path: &Path) {
-        self.0.retain(|seen| !seen.name_equals(path));
+        self.0.retain(|seen| !seen.same(path));
     }
 }
 
@@ -23493,7 +23496,7 @@ fn expand_type_path_for_compare(
     env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-    visiting: &mut PathNameSet,
+    visiting: &mut VisitedPaths,
     force_env_normalize: bool,
 ) -> Path {
     if !visiting.insert(*path) {
@@ -23674,8 +23677,8 @@ fn compare_type_paths_for_disambiguation_impl(
     {
         return cached;
     }
-    let mut left_visiting = PathNameSet::default();
-    let mut right_visiting = PathNameSet::default();
+    let mut left_visiting = VisitedPaths::default();
+    let mut right_visiting = VisitedPaths::default();
     let left_expanded = expand_type_path_for_compare(
         left,
         env,
@@ -24254,7 +24257,7 @@ fn qualified_constructor_type_mismatch(
         return None;
     }
     let mut expand = |path: &Path| {
-        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut VisitedPaths::default(), true)
     };
     let tpath0 = match &*ctx.get_desc(ctx.repr(expected_ty)) {
         TypeDesc::Tconstr { path, .. } => *path,
@@ -24523,7 +24526,7 @@ fn qualified_label_name_type_mismatch(
     // `NameChoice.disambiguate` (typecore.ml:1040-1057) expands each path for
     // the report only.
     let mut expand = |path: &Path| {
-        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut VisitedPaths::default(), true)
     };
     let written = match &*ctx.get_desc(ctx.repr(expected_record_ty)) {
         TypeDesc::Tconstr { path, .. } => *path,
