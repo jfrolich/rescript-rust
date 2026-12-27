@@ -981,6 +981,14 @@ const MODULES: &[&str] = &[
     "module M = {module L = Low\nmodule I = L.In\nlet x = I.deep}\nlet y = (M.L.a, M.I.deep, M.x)\nmodule N = M.L\nlet z = N.make().p",
     "module M = {type t = A\nlet x = A\nmodule K = {let k = 1}}\nmodule N = M\nlet y: N.t = N.x\nmodule O = N.K\nlet z = (O.k, N.K.k)",
     "module L = Low\nopen L\nlet x = a\nlet f = () => {open L.In\ndeep}",
+    // Written paths, for what the unit reads: in a declaration, an external, around an
+    // expression and a pattern, at a parameter and a result, through each kind of alias.
+    "module L = Low\ntype a = L.r\ntype b = {c: L.t, d: L.In.u}\nexternal g: L.In.u => L.t = \"g\"\nlet f = (x: L.t): L.In.u => switch x { | A => D(1) | B(_) => E }",
+    "module H = High\ntype a = H.Same.t\nlet x: H.Inner.u = E\nlet f = x => switch x { | (y: H.Same.r) => y.p }",
+    "module M = {module I = High.Inner\ntype t = I.u\nmodule N = {type v = array<I.u>\nlet x: v = []}}\ntype w = M.I.u\nlet y: M.N.v = [M.I.E]\nlet z = (M.I.D(1): M.t)",
+    "module M = {module S = High.Same}\nmodule N = M.S\nlet x: N.t = N.A\nlet f = (r: N.r) => r.p\nlet g = () => {let y: M.S.t = A\ny}",
+    "module M = {type t = Low.t\ntype r = High.Same.r}\nlet x: M.t = Low.A\nlet f = (r: M.r) => {...r, p: 1}",
+    "module M = {open Low\ntype v = In.u\nlet x: t = A}\nlet y: M.v = Low.In.E",
     // No value is read through it: whether the unit is imported.
     "module L = Low\ntype t = L.t",
 ];
