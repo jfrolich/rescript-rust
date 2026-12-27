@@ -1,0 +1,9 @@
+{
+  "name": "match_field_less_record",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  }
+}

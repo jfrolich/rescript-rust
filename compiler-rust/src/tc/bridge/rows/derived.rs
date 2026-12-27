@@ -52,8 +52,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         let row = self.held.w.derived.obligations[idx.index()];
         let resolved = match obligation {
             Obligation::Equal { .. } | Obligation::NotJsonIdentity { .. } => Resolved::Equation,
-            Obligation::Value { name, .. } => {
-                let (path, description) = self.value(scope::Resolved(row.resolved), name);
+            Obligation::Value { .. } => {
+                let (path, description) = self.value(scope::Resolved(row.resolved));
                 let instance = self.types.convert(row.ty);
                 if let ValueKind::ValPrim(_) = description.val_kind {
                     self.typed.derived.set_primitive(idx, description);

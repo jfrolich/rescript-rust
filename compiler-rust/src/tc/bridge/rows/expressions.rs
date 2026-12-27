@@ -169,7 +169,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 return made[0];
             }
             Form::Ident(lid) => {
-                let (path, value) = self.value(Resolved(row.resolved), lid.txt);
+                let (path, value) = self.value(Resolved(row.resolved));
                 ExpressionDesc::Texp_ident(path, lid, value)
             }
             Form::Constant(constant) => {
