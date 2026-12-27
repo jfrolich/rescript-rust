@@ -88,8 +88,7 @@ use crate::types::type_expr::{
     RowFieldRef, TypeArg, TypeArgLabel, TypeArgList, TypeDesc, TypeExprRef, TypeRefList,
 };
 use crate::types::variant_runtime::{
-    Block, Configuration, ConstructorCase, ConstructorReference, Layout, LayoutRef, LiteralTag, Tag,
-    TaggedBlock,
+    Block, Configuration, ConstructorCase, ConstructorReference, Layout, LayoutRef, Tag, TaggedBlock,
 };
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
@@ -390,6 +389,21 @@ struct Rebuild<'s> {
     visits: u64,
 }
 
+/// The externals of a segment as today's descriptions, for the comparison of two
+/// externals (`Primitive.coercible`). O(the strings of the segment) to make.
+pub(crate) struct Externals<'s>(Rebuild<'s>);
+
+impl<'s> Externals<'s> {
+    pub(crate) fn new(segment: &'s Segment) -> Self {
+        Externals(Rebuild::new(segment, false))
+    }
+
+    /// Row `row` of `SignaturePools::primitives`. O(its description).
+    pub(crate) fn get(&self, row: u32) -> PrimitiveDescription {
+        self.0.primitive(row)
+    }
+}
+
 impl<'s> Rebuild<'s> {
     /// O(strings + bytes + unresolved components log unresolved components):
     /// validate strings once and reserve missing-name diagnostic indices.
@@ -660,20 +674,7 @@ impl<'s> Rebuild<'s> {
     fn tag(&mut self, name: u32, literal: u32) -> Tag {
         Tag {
             name: self.name(name),
-            literal: self.literal(literal),
-        }
-    }
-
-    /// O(1) plus a string copy.
-    fn literal(&self, row: u32) -> LiteralTag {
-        match self.pools.literals[row as usize] {
-            LiteralRow::String(text) => LiteralTag::String(self.text(text).to_owned()),
-            LiteralRow::Int(value) => LiteralTag::Int(value),
-            LiteralRow::Float(text) => LiteralTag::Float(self.text(text).to_owned()),
-            LiteralRow::BigInt(text) => LiteralTag::BigInt(self.text(text).to_owned()),
-            LiteralRow::Bool(value) => LiteralTag::Bool(value),
-            LiteralRow::Null => LiteralTag::Null,
-            LiteralRow::Undefined => LiteralTag::Undefined,
+            literal: self.seg.literal(literal),
         }
     }
 
@@ -1476,7 +1477,7 @@ impl<'s> Rebuild<'s> {
         ConstructorDeclaration {
             cd_id: self.ident(constructor.ident),
             cd_runtime_tag: (constructor.runtime_tag != NONE)
-                .then(|| self.literal(constructor.runtime_tag)),
+                .then(|| self.seg.literal(constructor.runtime_tag)),
             cd_args: self.constructor_arguments(constructor.arguments),
             cd_res: self.opt_root(constructor.result),
             cd_loc: self.loc(constructor.loc),
@@ -1834,7 +1835,7 @@ mod tests {
     use crate::tc::steps;
     use crate::types::shared_store::SharedTypePool;
     use crate::types::variant_runtime::{
-        BlockType, ClassBlocks, ClassName, Instance, ShapeAllocation, ValueShape,
+        BlockType, ClassBlocks, ClassName, Instance, LiteralTag, ShapeAllocation, ValueShape,
     };
 
     const N: u32 = 10_000;
@@ -3332,7 +3333,7 @@ mod tests {
             LiteralTag::Undefined,
         ];
         for (row, expected) in literals.iter().zip(expected_literals) {
-            assert_eq!(rebuild.literal(*row), expected);
+            assert_eq!(rebuild.seg.literal(*row), expected);
         }
         let class = BlockType::Instance(Instance::Class {
             name: ClassName::global("text"),

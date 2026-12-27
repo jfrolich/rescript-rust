@@ -176,7 +176,9 @@ impl Scopes {
     /// O(1): `Warnings.number` (compiler/ext/warnings.ml:66-132) of a row.
     pub fn warning_number(&self, kind: WarningKind, a: u32, b: u32) -> u8 {
         match kind {
-            WarningKind::Deprecated | WarningKind::DeprecatedMember => 3,
+            WarningKind::Deprecated
+            | WarningKind::DeprecatedMember
+            | WarningKind::DeprecatedInclusion => 3,
             WarningKind::PartialApplication => 5,
             WarningKind::MissingFields => 9,
             WarningKind::UnusedArgument => 20,

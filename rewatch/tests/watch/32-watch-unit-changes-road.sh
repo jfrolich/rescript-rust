@@ -99,6 +99,20 @@ edit src/Base.resi "$interface
 state Base.resi tc-compiled '1 module'
 success "An interface that changes checker gives the output of a clean build"
 
+# Only the implementation changes: its interface stays, so no reader is compiled. A value
+# the interface hides is a warning, which the old checker reports; shown, it is an export.
+edit src/Base.res "type t<'a> = {x: 'a}
+let v = {x: 2}"
+state Base.res tc-compiled '1 module'
+edit src/Base.res "$implementation
+let w = 2"
+state Base.res tc-checked '1 module'
+# Only the interface changes, and the implementation is compiled again for its exports.
+edit src/Base.resi "$interface
+let w: int"
+state Base.res tc-compiled ''
+success "One of an implementation and its interface changes, and the output is a clean build's"
+
 # The implementation gets a warning, which the old checker reports, and loses it again.
 edit src/Plain.res 'let f = x => {
   let unused = 1
