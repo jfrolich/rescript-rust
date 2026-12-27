@@ -46,6 +46,8 @@ pub mod external_ffi_types;
 pub mod includecore;
 pub mod includemod;
 pub(crate) mod module_view;
+#[cfg(test)]
+pub(crate) mod node_types;
 pub(crate) mod parmatch;
 pub mod path;
 pub mod predef;

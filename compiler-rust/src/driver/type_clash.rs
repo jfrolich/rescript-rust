@@ -395,7 +395,7 @@ fn extract_concrete_typedecl(
             TypeDesc::Tconstr { path, .. } => *path,
             _ => return None,
         };
-        let decl = crate::types::typemod::find_type_decl_for_path(env, ctx, &path)?;
+        let decl = crate::types::ctype::lookup_type_decl_for_path_pub(ctx, env, &path)?;
         if !matches!(decl.type_kind, crate::types::decl::TypeKind::TypeAbstract) {
             return Some(decl);
         }
