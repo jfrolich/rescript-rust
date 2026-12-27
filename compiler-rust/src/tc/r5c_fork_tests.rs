@@ -795,6 +795,7 @@ const TEMPLATES: &[&str] = &[
     "let f = (tag: taggedTemplate<'a, 'b>, x) => (tag`${x}`, tag``)\nlet g = (p, x) => { let t: taggedTemplate<string, int> = p(x); t`${x}${`in ${x}`}` }",
     "let c = `\u{c3}\u{a9}\\n\\u{1F600} \\\\ \"q\" 'r' \\` \\${`\nlet f = x => `\n  \u{c3}\u{a9}${x}\n\t`",
     "@module(\"m\") external tag: taggedTemplate<int, string> = \"tag\"\nlet f = x => tag`\\u${x}\\x`",
+    "@module(\"m\") external tag: taggedTemplate<int, string> = \"tag\"\nlet f = x => tag`a\\n${x}\\t\\u{41}\\`\\${`",
     "let f = (g, x) => (@a `a${x}`, @b g`${@c x}`)",
 ];
 
