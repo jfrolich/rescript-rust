@@ -3351,7 +3351,7 @@ fn transl_type_aux(
                     .iter()
                     .position(|&param| ctx.repr(param) == manifest)
             {
-                crate::types::ctype::name_constrained_variant(ctx, &path, params[at], &params);
+                crate::types::ctype::name_component_variant(ctx, &path, params[at], &params);
             }
             for ((param_ty, arg_ty), arg) in
                 params.iter().zip(arg_refs.iter()).zip(parsed_args.iter())
@@ -25740,13 +25740,7 @@ fn strengthen_sig_for_module_access_path(
     let mut index = 0usize;
     while index < sig_items.len() {
         let item = &sig_items[index];
-        if let crate::types::decl::SignatureItem::SigType(id, decl, _) = item
-            && matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract)
-            && let Some(crate::types::decl::SignatureItem::SigType(next_id, next_decl, _)) =
-                sig_items.get(index + 1)
-            && next_decl.type_private == crate::types::PrivateFlag::Private
-            && id.name().strip_suffix("#row") == Some(next_id.name())
-        {
+        if crate::types::decl::strengthening_drops(sig_items, index) {
             index += 1;
             continue;
         }

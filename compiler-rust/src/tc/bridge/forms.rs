@@ -8,6 +8,7 @@
 use super::super::pattern::{IMPLICIT_OPTION, Pat, PatKind, REST};
 use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
+use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::parse_arena::{
     CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
     StrIdx, TypeList, VbList,
@@ -23,8 +24,6 @@ use crate::parser::ast::{
 pub(crate) enum Missing {
     /// A warning, or a report that is refused.
     Warning,
-    /// A derived item (decision 231).
-    Derived,
     /// `#a`, as an expression, a pattern or a part of a type.
     PolyVariant,
     /// An object, its members, or its type.
@@ -72,6 +71,11 @@ pub(crate) enum Missing {
     Exception,
     /// The walk declined the item.
     Item,
+    /// A type of another unit that is declared in a module type there, so that no path
+    /// from the unit names it. The checker declines a path to one
+    /// (`Declined::AbstractModule`), but not through an alias of the module around it,
+    /// whose declaration is entered beside the type the alias spells.
+    Unnamed,
 }
 
 /// An expression the tree has a node for.
@@ -286,6 +290,8 @@ pub(in crate::tc) enum ItemForm<'a> {
     Values(RecFlag, &'a [ValueBinding]),
     Evaluated(ExprIdx, &'a Attributes),
     Declared(&'a ValueDescription),
+    /// The codecs of a type (decision 231): `rows::derived` makes their table.
+    Derived(DerivedIdx),
     Nothing,
 }
 
@@ -301,8 +307,8 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
             return Ok(ItemForm::Evaluated(expression, attributes));
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
+        Item::Derived(item) => return Ok(ItemForm::Derived(item)),
         Item::Nothing => return Ok(ItemForm::Nothing),
-        Item::Derived(_) => Missing::Derived,
         Item::Module(_) => Missing::Module,
         Item::Open(_) => Missing::Open,
         Item::Exception(_) => Missing::Exception,

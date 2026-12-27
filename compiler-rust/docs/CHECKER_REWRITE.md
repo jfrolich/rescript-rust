@@ -1397,6 +1397,7 @@ therefore visible in a profile whenever something still needs them.
 the rest of each `let` (`type_expect_with_recarg`, 21 MB of a worker's 256 for 10,000 in a release
 build; a debug build stops between 6,000 and 8,000); a scope of n `let`s and an array pattern of n
 names are quadratic, 11.5 G instructions at 10,000 and 7.5 G at 2,000. OCaml takes 1.1 and 0.4.
+The new checker must be linear in the `let`s, of the unit and of one function: `the_walk_is_linear`.
 
 **The order is forced** except for two freedoms: R6a to R6g can be built in
 parallel by different workers once R5c has landed, and R9a to R9c can
@@ -12165,7 +12166,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `PolyType` | `'a. 'a => 'a` (until R5a-2) | R5a-2 |
 | `PackageType` | `module(S)` in an annotation | R6d |
 | `ExtensionType` | `%ext` in an annotation | R6e |
-| `AbstractModule` | a path of a type through a module of a named module type, or a functor's parameter | R6d |
+| `AbstractModule` | a path of any item, an `open` or an alias through a module of a named module type, or a functor's parameter | R6d |
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
@@ -15698,8 +15699,7 @@ name in a new way, tries them again.
 | `if` without lowering the type of the first branch | decision 79, 3292-3331 | the function literal expected to have it lowers it (`Walker::commit_function`), and a `let` its own patterns |
 | `Checker::lower_args` at the callee | 2827-2829 | the same |
 | the callee not lowered after the arguments | 2842 | the same, and `lower_args` of the call around it |
-| `try` without lowering the type of its body (`Walker::resume_try`, R5b-6) | 2909-2940 | not known; ten programs written for it do not show it |
-| `finally` of a `try` in a `let rec` typed as the value of the whole (`Context::SAME` for `GUARD`, walk/recursive.rs, R5b-6) | 2174-2247 | not known; probably that a `try` is dynamic itself |
+| `try` without lowering the type of its body (`Walker::resume_try`, R5b-6) | 2909-2940 | not seen by the 6 programs of `a_handler_does_not_generalize_the_type_of_the_body`, not even with the lowering of `Walker::commit_function` left out too. By reading: a handler names a part of that type only as the parameter of a function literal, whose own level is as high, and the construct around the `try` lowers or generalizes from its own |
 
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in
@@ -15839,10 +15839,20 @@ and those that stay above it. The tree costs each case's own parts once.
   shared heads before it, and a last `_`. *Still quadratic*: cases that stay at a
   split, `(_, 1), (A, 2), (_, 3)`, or-patterns of the first head,
   `A | B`, `C | D`, and ranges. One case with a head among the wildcards is
-  enough: the cases that stay are not split at a later part. *Cubic*: wildcards on both sides,
-  `(A, _)`, `(_, B)`, `(C, _)`: each case is compatible with half of those before it, and
-  `minimal_before` asks those for the ones that cover each other, again for every case
-  (`get_mins` in `check_unused`, 2425). OCaml grows the same way in all of them.
+  enough: the cases that stay are not split at a later part. So are wildcards on both sides,
+  `(A, _)`, `(_, B)`, `(C, _)`: each case is compatible with half of those before it.
+  OCaml grows the same way in all of them, and with the cube in the last: `check_unused`
+  (2425) looks for the ones that cover each other among those, for every case again.
+  `minimal_before` marks a covered case once. What covers it matches all it does, so it is
+  compatible with a later case whenever the covered one is. `minimal_before_each` is
+  OCaml's way, for the tests and for a match with an absent tag, where covering is not
+  transitive. A case that covers two before it is not asked for its own cover, and the last
+  case not at all: of a tag and a `_` that question reads the whole row, so `#a | #b .. | _`
+  would cost the square (`a_match_reads_the_row_once`).
+  So wildcards on both sides cost the square for constructors. For polymorphic tags,
+  `(#a, _), (_, #a), ..`, they still cost nearly the cube: `Covers` of a tag and a `_` reads the
+  row for each pair. 643,977 steps at 100 cases and 12,469,176 at 300, 19 times for three times
+  the cases; OCaml grows the same way.
 - *Three products beside it*: a guarded `_` asks every case before it that counts;
   a literal under an untagged payload looks through the constructors of the types around it
   (`Exhaust::shadowing`); and `Grouping::Covered`, the variables of one guarded case, looks
@@ -16853,8 +16863,7 @@ offer_unit_to_checker
 
     *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
     construct the new checker covers, and an interface. `rows::missing` leaves a unit
-    with a derived item (231), and one with a module, an alias or an `open`, to the old
-    road. An external of a relative path is an `include`
+    with a module, an alias or an `open` to the old road. An external of a relative path is an `include`
     (182), which both roads make by `typemod::include_external_as_value`. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
     today's road. A reader on the new road gets the segment itself, with the digest a converted one
@@ -16874,6 +16883,12 @@ offer_unit_to_checker
     bridge has no way to decline: what it cannot turn into a tree is asked before
     `publish`. Those are, until their steps: a unit with any warning (step C), and
     one whose output needs every type (below).
+    A type the tree cannot name is asked as well (`Publisher::names_all`, `Missing::Unnamed`): one that another
+    unit declares in a module type. The walk declines a path to it (`Scopes::lookup_path`). What is left is a type spelled
+    through an alias of its module, `module K = W.J` with `W: S` and `J` declared in `S`: the row of the
+    declaration is entered with it, and has no path (R6d). It is also what keeps a path the walk lets through from
+    being a crash. It is 1 step
+    a type, and the modules around the types are walked once a worker.
 
     *Any warning* is what `Checked::report` (118) says, asked before `publish`: a unit with a
     warning in it takes the old road, and so does one for which it is `Err` (41, 4 for a type
@@ -16912,7 +16927,7 @@ offer_unit_to_checker
     compared with the OCaml compiler's (`scripts/tc_coverage.py`).
 
     Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
-    (R6b), and derived items (231). `t#row` needs a path through the unit, as in the publication.
+    (R6b). `t#row` needs a path through the unit, as in the publication.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
     is given, through today's constructor of `PortablePersStruct`; so the
     fingerprint, the hashes by item and `published_digest` are the same functions over
@@ -16969,7 +16984,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 (expansion, layouts, `value_shape`) and where a module path leads.
 
 164. **One environment for all nodes of a unit.** Scopes are over: a path holds an identifier
-    or a unit, never a name to look up. So it is the initial environment, plus the types of
+    or a unit, never a name to look up. So it is the initial environment without the opens (179), plus the types of
     the unit, each under its identifier. `exp_env` is the same `EnvRef` everywhere.
     From R5b-5 on the modules of the unit go in too.
 165. **The units asked.** `loaded_units` decides what an incremental build
@@ -16996,8 +17011,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     Built: `bridge/rows/expressions.rs` and `patterns.rs`, over the tables of `builder.rs`.
     Every node gets its type, since the item reads are made of all of them (165). Patterns come
     from the walk's pool, which has the splits and the implicit `Some`, by the root of each
-    parse node. A value of another unit has the path and the description that the lookup of its
-    written name finds in the environment of 164. The variable `<l>Opt` of a parameter with a
+    parse node. A value of another unit has the path the checker resolved (179). The variable `<l>Opt` of a parameter with a
     default gets its number after every binder of the unit, where today's gets it between them.
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
@@ -17018,7 +17032,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     Descriptions, built: `bridge/members.rs`. `Descriptions::label` and `::constructor` take the
     type index, its path and the position, and call the builders of today's environment on the
     declaration found in the environment of 164: 1 step a member the first time a type is asked
-    for, then O(1). Their types are those of the declaration; a reader that needs the instance
+    for, then O(1) (labels: 178). Their types are those of the declaration; a reader that needs the instance
     puts it in a copy. `external` makes the `ValueDescription` of an external from the parse
     tree, its declared type and its arity, since one that a later value hides is not published.
 169. **A value that is not published**, because a later one has its name, is still an item of
@@ -17064,6 +17078,24 @@ source map. The output is today's.
     `Annot::find_type` left the type index (`CoreTypeRow::type_index`): no second lookup, so a name that an
     open or a later declaration has too is the one it was there. 1 step a node, only when GenType asks; the
     lowering keeps a placeholder. A form without a tree (`forms::written`) has kept the unit on the old road before.
+
+178. **A label is copied when it is asked for.** The array of a record's descriptions is made once and shared
+    with the context's table (`TypeContext::alloc_label_family`). `Descriptions::label` copies the one label a node
+    names, not every label of its record: 1 step a label for the array, 1 for each label asked for
+    (`descriptions_are_linear`).
+
+179. **The tree's environment has no opens.** `Pervasives`, `Stdlib` and the opens of the command line were
+    opened for each unit, only to look the values of other units up by name once more. The walk has resolved
+    them: an identifier's row names its row of `ForeignTypes::values`, and `Publisher::value_components` makes the
+    path from that. A value found through an alias keeps the path as spelled, `Mid.K.one` and not `Low.one`,
+    since the item reads record what is spelled. The positions are those of env.ml:1335-1395: an alias has a
+    place of its own, and a module found behind one has none (`NOPOS`). 1 step a component, once a row of
+    values; no row grew. A form that needs a lookup by name has no tree until it has a path, so its unit
+    takes the old road; no open stays for a rare case.
+    The item reads need what each `-open` resolved to, as it can be found through the one before it. Today's
+    road keeps the paths while it opens; here they are those the checker made for its warnings
+    (`Open::path`), the first opens of the unit after `Pervasives` and `Stdlib`.
+    Tests: `a_value_of_another_unit_has_the_path_it_is_found_by`, `an_external_of_another_unit_compiles_as_todays`.
 
 **Order of building.** A: the fork, units with types and externals and interfaces
 first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
@@ -17210,8 +17242,8 @@ inline record of a type with constraints on its parameters.
 
 ### 10.26 R6g as designed: derived items
 
-Replaces 6.10 where they differ. Decisions are numbered from 220. The checker's part is
-built (`tc/derived.rs`); the driver's, the unit reads and the bridge (221, 231) wait for R5c. No cost is measured. The reference is `types/derived.rs`; what a plan is stands in DERIVED_CODECS.md. OCaml has no such
+Replaces 6.10 where they differ. Decisions are numbered from 220. All
+of it is built (`tc/derived.rs`, `tc/bridge/rows/derived.rs`, `take_new_road` in `driver.rs`). The costs below are measured for the check only. The reference is `types/derived.rs`; what a plan is stands in DERIVED_CODECS.md. OCaml has no such
 item: its oracle is the general form, which is ordinary syntax.
 
 **The fallback.**
@@ -17236,7 +17268,8 @@ item: its oracle is the general form, which is ordinary syntax.
      finished with that arena and tree, which its rows are indexed by. When the
      second answer sends the unit down the old road, that road gets the general form already made and starts with
      plans off, as today's loop goes on after `AttemptRetry::DerivedFallback`.
-     Under `both` today's checker decides for itself, and that one falls back and the other does not is a difference.
+     Under `both` today's checker decides for itself, and whether each falls back is not compared: what a unit is
+     refused for, prints and publishes is. An error of the front end on the general form is left to the old road.
 222. **An error inside a discharge is `General`, a decline stays a decline** with its own reason: an
      obligation runs the functions of the walk, and they say what they do not know. `DerivedItem` is never such a
      reason. The first of the two in the order of the obligations wins. `WalkState::error`, which those functions
@@ -17307,7 +17340,7 @@ need no node are taken out of `enter_ident`; the others exist.
      pub struct DerivedRows {
          pub bindings: Vec<Binder>,             // 4
          pub obligations: Vec<ObligationRow>,   // 12
-         pub types: Vec<Ty>,                    // the argument of a label, those of a constructor
+         pub types: Vec<Ty>,                    // the arguments of a constructor
          vars: Vec<Ty>, stack: Vec<Ty>,         // scratch
      }
      #[repr(C)] pub struct ObligationRow { pub resolved: u32, pub ty: Ty, pub types: u32 }
@@ -17316,26 +17349,29 @@ need no node are taken out of `enter_ident`; the others exist.
      `resolved` is what an `ExprRow` has: the `Resolved` of a value, a member; for a type its index. 6.10 gives an
      obligation 4 bytes. That is not enough: `raw_lambda/convert/derived.rs` reads the instance of a value (its
      arity, an optional parameter, the choice of a primitive) and the types of the arguments and the result of a constructor
-     (whether a payload can be `undefined`, the type a match is made at), and of a label its record (`ty`) and its
-     argument (in `types`), for the pattern of an inline record. A later use of the scheme cannot give those back.
+     (whether a payload can be `undefined`, the type a match is made at). A later use of the scheme cannot give
+     those back. A label has only its member: the record of a plan has no parameters, so its declaration says the rest.
      The declared type of an external, which the lowering reads beside the instance, comes with its description, from
      `resolved`.
 231. **The bridge** (R5c, 10.24) fills today's `DerivedTable` from them in `bridge/rows/derived.rs`, 1 step a row,
      and the item is `Tstr_derived`. The lowering and gentype, which read that, stay as they are. The types named
      here are converted by the queue of decision 168; a constant is made again from the parse tree.
-     *Unit reads* are not taken from the typed tree on the new road (165), so `derived.rs` adds an item's to the same
-     set. They are those of today's `Collector::derived`: the paths of the `Value` and `Type` obligations, and the
-     types of the value instances and of the bindings. A read that is missing is a unit that is not built again.
-     A test compares the set with today's, a codec and a type of another unit being named by the item only.
+     *Unit reads*: the tree is today's, so `Collector::derived` reads them from the same table. The tests of the
+     road compare the set with today's.
 232. **An item is an `Item` of a structure**, so inside a module it comes with the frames of R5b-5 (110) and needs
      nothing of its own.
 
 **Order of building.** The two tables and the interpreter; `Value`, `Equal`, `Literal`; `Type`; bindings; labels and
 constructors; `NotJsonIdentity`; `General` in the driver; the bridge; `DerivedItem` leaves `Declined`.
 
-**Expected**, estimated: a value obligation 700 instructions (a lookup 120, an instance of 8 nodes 280, a skeleton
-of 4 nodes 100, a unification 200); a constructor 600; a binding 300 beside its obligations. To be contradicted by
-the meter.
+**Cost.** Measured on 345 application units with 468 plans and 1,242 fields, instructions; the estimate of the design
+in brackets. A further use of a value costs about 3,500 (700): its lookup 950 (120), the instance 370 (280), the
+skeleton 360 (100), the unification 1,700 (200), the rest 170. The first use in a unit costs 4,200 to 5,200 more, which
+translates its type. A constructor `Ok`, `Error`, `Some` or `Object` costs 3,220 (600). A field has 13.2 obligations of a
+value, 5.3 of such a constructor, 6.0 of a label and 1.9 of a type, and costs 81,000 to 91,000: 62% to 70% of the check
+of these units. Of 17,141 obligations of a value 5,368 are distinct pairs of a value and a skeleton in their unit. The
+repeats are at most 25% of these checks, by arithmetic. A repeat cannot skip its unification: in none of them have
+both the value and the skeleton no variable (10.22, "Repeated obligations"). What is left to save is the lookup.
 
 **Tests.** Those of 6.10, with these changes: at most 3 steps an obligation beside the walk's own lookups, and 2 a
 skeleton node, at 1,000 and 10,000, also for one skeleton 10,000 deep; a failing last obligation costs one reset and
@@ -17359,8 +17395,9 @@ obligation.
   off. The new checker reads such a match since R6e step 4, but the generated units still use a tagged JSON type instead.
   R6g: the 20,000 again, with new seeds and the library as it is.
 - *`@warning("-32")` on the bindings of the general form.* The new checker declines a `let` with one as
-  `WarningAttribute`, so a unit with one item without a plan declines whole: `@spice type t<'a> = {v: 'a}`. The generated
-  units have it taken off. R6g, after R5b-5 part 2.
+  `WarningAttribute`, so a unit with one item without a plan declines whole: `@spice type t<'a> = {v: 'a}`. So does
+  every general form the driver offers after `Stop::General`: such a unit still takes the old road. The generated
+  units and the test of the second offer have it taken off. R6g, after R5b-5 part 2.
 - *Text and place of the error of a refused unit.* The generated units compare the verdict only: `type plain = {p: int}`,
   then `@spice type t = array<plain>`. R6g, under `RESCRIPT_CHECKER=both`, once the driver takes units with derived items.
 - *A record with a spread*, `@spice type t = {...r, x: int}`: declines as `RecordSpread` in the scan of declarations. R6e

@@ -1026,7 +1026,7 @@ impl<'a> Walker<'a> {
         if instance == NONE {
             return Ok(row);
         }
-        let known = foreign.instances.scheme(instance, binder);
+        let known = foreign.instances.value(instance, binder);
         if known != NONE {
             return Ok(known);
         }
@@ -1050,7 +1050,7 @@ impl<'a> Walker<'a> {
             ..member
         });
         self.decls.same_exception(row, new);
-        foreign.instances.set_scheme(instance, binder, new);
+        foreign.instances.set_value(instance, binder, new);
         Ok(new)
     }
 
