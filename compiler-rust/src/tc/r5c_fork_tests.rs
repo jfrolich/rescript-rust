@@ -805,7 +805,13 @@ const SEQUENCES: &[&str] = &[
 fn a_sequence_compiles_as_todays() {
     let library = Library::new(&[(
         "Pervasives",
-        &format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\""),
+        &format!(
+            "{OPERATORS}\n\
+             external ignore: 'a => unit = \"%ignore\"\n\
+             external \\\"-\": ('a, 'a) => 'a = \"%sub\"\n\
+             external ref: 'a => ref<'a> = \"%makeref\"\n\
+             external \\\":=\": (ref<'a>, 'a) => unit = \"%refset\""
+        ),
     )]);
     compile_as_todays(&library, &[&["Pervasives"]], SEQUENCES);
 }
