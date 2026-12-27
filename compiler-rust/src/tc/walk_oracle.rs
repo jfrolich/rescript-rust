@@ -1252,7 +1252,8 @@ pub(crate) fn accepted(registry: &ModuleRegistry, opens: &[String], items: &[Ite
     };
     let takes = |items: &[Item]| {
         let text = source(items);
-        compile_source_in_process(&text, "Case.res", "Case", &options, registry, false, None).is_ok()
+        compile_source_in_process(&text, "Case.res", "Case", &options, registry, false, None)
+            .is_ok()
     };
     if takes(items) {
         return items.to_vec();
