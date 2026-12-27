@@ -73,3 +73,9 @@ type pair<'first, 'second> = {first: 'first, second: 'second}
 type swapped<'p, 'q> = pair<'q, 'p>
 type swappedSpread = {...swapped<int, string>}
 let swappedSpread: swappedSpread = {first: 1, second: "b"}
+
+// The binder of a polymorphic field has its own variable, also with the name of a parameter.
+type own<'z> = {value: 'z, identity: 'z. 'z => 'z}
+type ownSpread = {...own<int>}
+let ownSpread: ownSpread = {value: 1, identity: x => x}
+let ownIdentity = ownSpread.identity("")

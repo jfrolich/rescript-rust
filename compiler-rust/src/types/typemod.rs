@@ -1836,10 +1836,7 @@ fn expand_record_spread_label(
             for (idx, param) in params.iter().enumerate() {
                 let param_desc = ctx.get_desc(*param);
                 match &*param_desc {
-                    crate::types::TypeDesc::Tvar(Some(param_name))
-                    | crate::types::TypeDesc::Tunivar(Some(param_name))
-                        if param_name == name =>
-                    {
+                    crate::types::TypeDesc::Tvar(Some(param_name)) if param_name == name => {
                         return Some(args[idx]);
                     }
                     _ => {}
@@ -1850,12 +1847,10 @@ fn expand_record_spread_label(
 
         let desc = ctx.get_desc(ty);
         let substituted = match &*desc {
-            crate::types::TypeDesc::Tvar(Some(name))
-            | crate::types::TypeDesc::Tunivar(Some(name)) => {
-                find_substitution(name).unwrap_or(ty)
-            }
+            crate::types::TypeDesc::Tvar(Some(name)) => find_substitution(name).unwrap_or(ty),
+            // `'z. 'z => 'z` binds its own `'z`, whatever the record's parameter is called.
             crate::types::TypeDesc::Tvar(None)
-            | crate::types::TypeDesc::Tunivar(None)
+            | crate::types::TypeDesc::Tunivar(_)
             | crate::types::TypeDesc::Tnil => ty,
             crate::types::TypeDesc::Tlink(target) => {
                 let new_target = substitute_type_params(ctx, *target, params, args, cache);

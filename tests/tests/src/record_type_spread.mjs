@@ -22,6 +22,17 @@ let DeepSub = {
   }
 };
 
+function ownSpread_identity(x) {
+  return x;
+}
+
+let ownSpread = {
+  value: 1,
+  identity: ownSpread_identity
+};
+
+let ownIdentity = ownSpread_identity("");
+
 let v = {
   y: 3,
   x: 3
@@ -81,5 +92,7 @@ export {
   v2,
   v3,
   swappedSpread,
+  ownSpread,
+  ownIdentity,
 }
-/* No side effect */
+/* ownIdentity Not a pure module */
