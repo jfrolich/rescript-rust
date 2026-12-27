@@ -1012,7 +1012,7 @@ fn what_is_published() {
         let unit = unit_of(&arena, &structure);
         let NewSide { worker, units, .. } = &mut side;
         let mut checked = worker.check_unit(&unit, units).expect(text);
-        assert!(missing(&checked, &unit).is_some(), "{text}");
+        assert!(missing(&mut checked, &unit).is_some(), "{text}");
         let segment = checked.publish(&unit, None).map(|segment| {
             let items = &segment.signature.ordered_items;
             items.len()
