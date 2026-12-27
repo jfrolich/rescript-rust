@@ -563,6 +563,36 @@ const COERCIONS: &[(&str, Ocaml)] = &[
         "let h = (x: [< #A | #B], y: [#A]) => {let _ = [x, y]; x}\nlet g = (y, z) => (h(y, z) :> string)",
         Refuses(None),
     ),
+    // A private target refuses a source of any shape.
+    (
+        "type b = private | A | B\nlet f = (v: [#A | #B]) => (v :> b)",
+        Refuses(Some(IntoPrivate)),
+    ),
+    (
+        "type b = private {x: int}\nlet f = (v: {\"x\": int}) => (v :> b)",
+        Refuses(Some(IntoPrivate)),
+    ),
+    // Arguments that differ refuse the variants around them, and a field asked both ways.
+    (
+        "type a = A(int)\ntype b = A(string)\ntype c = C(a)\ntype d = C(b)\nlet f = (x: c) => (x :> d)",
+        Refuses(None),
+    ),
+    (
+        "type a = A(int)\ntype b = A(int)\ntype c = C(a)\ntype d = C(b)\nlet f = (x: c) => (x :> d)",
+        Coerces,
+    ),
+    (
+        "type r<'a> = {mutable v: 'a}\ntype a = A(int)\ntype b = A(string)\nlet f = (x: r<a>) => (x :> r<b>)",
+        Refuses(None),
+    ),
+    (
+        "type r<'a> = {mutable v: 'a}\ntype a = A([#X])\ntype b = A([#X | #Y])\nlet f = (x: r<a>) => (x :> r<b>)",
+        Refuses(None),
+    ),
+    (
+        "type r<'a> = {mutable v: 'a}\ntype a = A(int)\ntype b = A(int)\nlet f = (x: r<a>) => (x :> r<b>)",
+        Coerces,
+    ),
 ];
 
 fn answers(registry: &ModuleRegistry, programs: &[(&str, Ocaml)]) {

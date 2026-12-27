@@ -696,7 +696,8 @@ impl Declarations {
             self.differences.push(Difference::Constraint);
             return Ok(false);
         }
-        let have = node.a;
+        // What an alias of a module of the unit names is equal to what is declared there.
+        let have = tables.st.foreign.own.declared(node.a);
         let loc = tables.decls.rows[own as usize].loc;
         let [binder, _] = tables.decls.uses.binders[own as usize];
         let foreign = &tables.st.foreign.rows;

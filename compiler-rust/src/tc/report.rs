@@ -27,12 +27,21 @@ pub struct Reported {
     /// A `locations` handle of the unit, or `NONE`: OCaml prints only the file, as for
     /// a deprecated constructor of a case that a match misses.
     pub loc: u32,
-    /// The handle of the unit and its row of `locations`, when the place is there: that
-    /// of a constructor a spread gives. (R6e)
-    pub elsewhere: Option<[u32; 2]>,
+    /// When the place is in another unit: that of a constructor a spread gives. (R6e)
+    pub elsewhere: Option<Elsewhere>,
     /// It is configured as an error.
     pub error: bool,
     pub warning: Warning,
+}
+
+/// A place in another unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Elsewhere {
+    /// The handle of the unit, and its row of `locations`.
+    pub unit: u32,
+    pub row: u32,
+    /// Where it starts and ends there; `None` when the unit does not say it.
+    pub offsets: Option<[i32; 2]>,
 }
 
 /// The text of a `@deprecated`, and whether it has a template to migrate with.
@@ -45,7 +54,8 @@ impl Checked<'_> {
     /// which only a PPX writes.
     ///
     /// Cost: O(the text), and for a warning on a member one binary search of the
-    /// unit's types. Nothing without a warning.
+    /// unit's types; for the first warning 4 [`Scopes::module_around`]. Nothing without
+    /// a warning.
     pub fn report(&self, unit: &Unit<'_>) -> Result<Vec<Reported>, Declined> {
         report(self, unit)
     }
@@ -56,6 +66,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
     let scopes = &worker.scopes;
     let name = |name: Name| scopes.names.text(name).to_string();
     let mut out = Vec::with_capacity(scopes.warnings.len());
+    let modules = std::cell::OnceCell::new();
     for row in &scopes.warnings {
         let (mut loc, mut elsewhere) = (row.loc, None);
         let warning = match row.kind {
@@ -118,7 +129,14 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
                     }
                     LabelOrigin::Published(at, constructor) => {
                         let pools = &scopes.units[at as usize].segment.signature;
-                        elsewhere = Some([at, pools.constructors[constructor as usize].loc]);
+                        let row = pools.constructors[constructor as usize].loc;
+                        let place = pools.locations[row as usize];
+                        elsewhere = Some(Elsewhere {
+                            unit: at,
+                            row,
+                            offsets: (place.start.filename != NONE)
+                                .then_some([place.start.offset, place.end.offset]),
+                        });
                     }
                     LabelOrigin::Written(_) | LabelOrigin::Kept(_) | LabelOrigin::Inline(..) => {}
                 }
@@ -130,7 +148,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
                 }
             }
             WarningKind::ConstraintOnGadt => Warning::ConstraintOnGadt,
-            WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize])?,
+            WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize], &modules)?,
             WarningKind::External => worker.w.external[row.a as usize].warning.clone(),
             // The text of an inclusion has two places and comes with the tree of a unit
             // with an interface.
@@ -241,6 +259,48 @@ impl Scopes {
             let row = self.paths[at as usize];
             names.push(self.names.text(row.name));
             at = row.parent;
+        }
+        names.reverse();
+        names.join(".")
+    }
+
+    /// By binder: the module that has it as a type or a module, else [`NONE`]. 1 step a
+    /// binder and a member of a module.
+    #[cold]
+    fn module_around(&self) -> Vec<u32> {
+        let mut around = vec![NONE; self.binders.len() as usize];
+        for at in 0..around.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let table = self.binders.payload[at];
+            if self.binders.kind[at] != BinderKind::Module || table == NONE {
+                continue;
+            }
+            let row = self.tables[table as usize];
+            for member in &self.members[row.first as usize..(row.first + row.len) as usize] {
+                #[cfg(test)]
+                super::steps::tick();
+                let target = member.target as usize;
+                if let BinderKind::Type | BinderKind::Module = self.binders.kind[target] {
+                    around[target] = at as u32;
+                }
+            }
+        }
+        around
+    }
+
+    /// The path of the type `binder` where the unit had `count` binders: with the modules
+    /// that had ended (`Path.name`; inside `M` its type is `t`, after it `M.t`). `around`
+    /// is [`Scopes::module_around`]. 1 step a module.
+    fn type_path_at(&self, binder: u32, count: u32, around: &[u32]) -> String {
+        let name = |at: u32| self.names.text(Key(self.binders.key[at as usize]).name());
+        let mut names = vec![name(binder)];
+        let mut module = around[binder as usize];
+        while module < count {
+            #[cfg(test)]
+            super::steps::tick();
+            names.push(name(module));
+            module = around[module as usize];
         }
         names.reverse();
         names.join(".")
@@ -385,6 +445,7 @@ impl Worker {
                 published_reason(segment, attributes)?,
             ));
         }
+        let owner = self.st.foreign.own.declared(owner);
         let declaration = declaration_of(&self.w.groups, unit, owner);
         let place = (owner, position as u32);
         let groups = &self.w.groups;
@@ -412,15 +473,22 @@ impl Worker {
 
     /// Warnings 4, 8, 11, 12, 56 and 57. Warning 4 of a type of another unit
     /// needs its path, which is not built; it is off unless it is asked for.
-    fn of_match(&self, found: &Found) -> Result<Warning, Declined> {
+    /// `modules` is [`Scopes::module_around`] once it was asked for.
+    fn of_match(
+        &self,
+        found: &Found,
+        modules: &std::cell::OnceCell<Vec<u32>>,
+    ) -> Result<Warning, Declined> {
         Ok(match found {
-            Found::Fragile(owner) => {
+            Found::Fragile(owner, count) => {
                 let row = self.decls.row_of(*owner);
                 if row.kind == NOT_LOCAL {
                     return Err(Declined::WarningAttribute);
                 }
+                let around = modules.get_or_init(|| self.scopes.module_around());
+                let binder = self.decls.uses.binders[*owner as usize][0];
                 Warning::FragileMatch {
-                    typ: self.scopes.names.text(row.name).to_string(),
+                    typ: self.scopes.type_path_at(binder, *count, around),
                 }
             }
             Found::Partial(example) => Warning::PartialMatch {
@@ -459,7 +527,7 @@ impl Worker {
             .map(|word| self.decls.place_of(&self.c.g, word & !FIELD_OPTIONAL).1)
             .peekable();
         let len = match foreign {
-            None => self.decls.row_of(owner).member_len,
+            None => self.decls.known_members(owner).len,
             Some(row) => {
                 let segment = &*self.scopes.units[row.unit as usize].segment;
                 segment.type_declarations[row.declaration as usize].member_len
@@ -494,7 +562,8 @@ impl Worker {
             return (row.members, None);
         }
         let run = self.decls.uses.runs[owner as usize];
-        (run.first, Some(self.st.foreign.rows[run.row as usize]))
+        let row = (run.row != NONE).then(|| self.st.foreign.rows[run.row as usize]);
+        (run.first, row)
     }
 }
 

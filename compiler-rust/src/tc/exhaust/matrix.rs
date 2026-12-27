@@ -77,6 +77,8 @@ pub struct Node {
     /// Of an or-pattern: whether its sides are compatible, once they are
     /// compared ([`Matrix::compare_sides`]).
     pub place: u32,
+    /// Of a constructor the declaration. Of a record a member of its type, or [`NONE`]
+    /// at no field until another record of a column says it ([`Matrix::column`]).
     pub owner: u32,
     /// The first of its parts in [`Matrix::lists`].
     pub first: u32,
@@ -871,7 +873,9 @@ impl Matrix {
         let mut head = q;
         let mut coherent = true;
         let mut wild = NONE;
+        let mut member = NONE;
         if self.nodes[q as usize].kind == Kind::Record {
+            member = self.nodes[q as usize].owner;
             self.name_labels(q);
         }
         debug_assert!(self.parts.is_empty());
@@ -899,6 +903,11 @@ impl Matrix {
                     }
                     coherent &= self.coherent(first, node);
                     if part.kind == Kind::Record {
+                        // An answer is like the last record, which may have no field.
+                        match part.owner {
+                            NONE => self.nodes[node as usize].owner = member,
+                            known => member = known,
+                        }
                         head = node;
                         self.name_labels(node);
                     }

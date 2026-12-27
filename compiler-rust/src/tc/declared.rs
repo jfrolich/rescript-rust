@@ -298,7 +298,7 @@ impl Known<'_> {
                     .then(|| segment.text(layout.tag_name).to_owned()),
             };
         }
-        match self.decls.representation(owner) {
+        match self.decls.representation(self.st.foreign.own.declared(owner)) {
             Some(row) => {
                 let layout = row.layout.as_ref();
                 Configuration {
@@ -397,6 +397,7 @@ impl Known<'_> {
             | RuntimeConstructorRow::Untagged { literal, .. }) = *case;
             return (!same_declaration::is_plain(segment, case)).then(|| segment.literal(literal));
         }
+        let owner = self.st.foreign.own.declared(owner);
         let case = &self.decls.layout(owner)?.constructors[position as usize];
         Some(match case {
             ConstructorCase::Constant(tag) => tag.literal.clone(),
@@ -503,6 +504,7 @@ impl Known<'_> {
             pools.record_representations[details.representation as usize]
                 == RecordRepresentationRow::Array
         } else {
+            let owner = self.st.foreign.own.declared(owner);
             self.decls.rows[owner as usize].flags & RECORD_ARRAY != 0
         };
         match array {
@@ -574,7 +576,14 @@ impl Known<'_> {
                 .map(|[unit, first]| (unit, first + position))
         };
         let Some((unit, label)) = published else {
-            return decls.runtime_name(member);
+            // The copy an alias has of a label of the unit does not say it.
+            return match annot.st.foreign.own.row(owner) {
+                Some(own) => {
+                    let first = decls.rows[own.declared as usize].members;
+                    decls.runtime_name(first + position)
+                }
+                None => decls.runtime_name(member),
+            };
         };
         let Scopes { names, units, .. } = &mut *annot.scopes;
         let segment = &*units[unit as usize].segment;

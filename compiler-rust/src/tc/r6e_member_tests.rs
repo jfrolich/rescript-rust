@@ -6,7 +6,7 @@ use super::decl::PRIVATE;
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::r6e_tests::{Says, compiled};
 use super::report_tests::new_reports;
-use super::steps;
+use super::{Declined, Stop, steps};
 use crate::cmi::persistent_env::ModuleRegistry;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 
@@ -545,6 +545,27 @@ const INLINE_RECORDS: &[(&str, Ocaml)] = &[
         "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => { let s = r\ns.a } | B => 0 }",
         Refuses,
     ),
+    // An annotation below an alias or in one side of an or-pattern counts too.
+    (
+        "type t = A({x: int})\nlet f = v => switch v {| A(({x: _}: _) as r) => r.x}",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int})\nlet f = v => switch v {| A(({x}: _)) => x}",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int})\nlet f = v => switch v {| A((_: _) as r) => r.x}",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int}) | B\nlet f = v => switch v {| A((({x: 1}: _) | {x: _}) as r) => r.x | B => 0}",
+        Refuses,
+    ),
+    (
+        "type t = A({x: int})\nlet f = v => switch v {| A({x: _} as r) => r.x}",
+        Accepts,
+    ),
     (
         "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A((r: _)) => 1 | B => 0 }",
         Refuses,
@@ -765,6 +786,8 @@ const INLINE_RECORDS: &[(&str, Ocaml)] = &[
     ),
     ("type t<+'a> = A({mutable x: 'a}) | B", Refuses),
     ("type t<+'a> = A({x: 'a}) | B", Accepts),
+    ("type rec t<+'a> = A({mutable x: 'a}): t<'a>", Refuses),
+    ("type rec t<+'a> = A({x: 'a}): t<'a>", Accepts),
     (
         "type u<'a> constraint 'a = int\ntype t = A({x: u<string>})",
         Refuses,
@@ -836,7 +859,23 @@ const INLINE_RECORDS: &[(&str, Ocaml)] = &[
 
 fn answers(registry: &ModuleRegistry, programs: &[(&str, Ocaml)]) {
     for (text, ocaml) in programs {
-        let says = compiled(registry, &format!("{text}\n"));
+        let text = &format!("{text}\n");
+        let says = match compiled(registry, text) {
+            // A build leaves these to today's checker: the new one is asked alone.
+            Says::Declined(Declined::ConstrainedRecursion) => {
+                let mut side = NewSide::new();
+                let (arena, structure) = parsed(text);
+                let unit = unit_of(&arena, &structure);
+                let walked = side.worker.walk(&unit, &mut side.units);
+                let expected = match ocaml {
+                    Accepts => Ok(()),
+                    Refuses => Err(Stop::Error),
+                };
+                assert_eq!(walked, expected, "{text}");
+                continue;
+            }
+            says => says,
+        };
         let same = match ocaml {
             Accepts => matches!(says, Says::Accepted(_)),
             Refuses => matches!(says, Says::Refused(_)),
@@ -968,9 +1007,10 @@ fn a_constructor_of_a_spread_of_another_unit_is_met_twice() {
         message.contains("constructor P is defined in both types b and c"),
         "{message}"
     );
-    let [unit, row] = report.elsewhere.expect("a place in another unit");
-    let pools = &checked.scopes.units[unit as usize].segment.signature;
-    let start = pools.locations[row as usize].start;
+    let place = report.elsewhere.expect("a place in another unit");
+    let pools = &checked.scopes.units[place.unit as usize].segment.signature;
+    let start = pools.locations[place.row as usize].start;
+    assert_eq!(place.offsets.map(|[start, _]| start), Some(start.offset));
     let column = start.offset - start.beginning_of_line + 1;
     // The text of the unit starts with an empty line.
     assert_eq!((start.line, column), (4, 12));
@@ -1218,7 +1258,7 @@ fn a_constructor_spreads_a_record_of_another_unit() {
 }
 
 /// A `let` of a constructor binds a value whose type is an inline record, which the unit
-/// publishes as `t.A`. No pattern of an exception does: it can fail.
+/// publishes as `t.A`. One of an exception is refused later, when it is lowered.
 #[test]
 fn a_value_of_an_inline_record_is_published() {
     answers(
@@ -1262,13 +1302,36 @@ fn a_value_of_an_inline_record_is_published() {
                 Accepts,
             ),
             ("type t<'a> = A({x: 'a})\nlet A(r) = A({x: None})", Accepts),
+            // An exception at the top, or one constructor of two, can fail to match. OCaml
+            // refuses such a pattern when it lowers it (compiler/ml/translmod.ml:534) and
+            // accepts it here.
             (
                 "exception E({c: int})\nlet f = v => switch v { | E(r) => r.c | _ => 0 }\nlet E(r) = E({c: 1})\nexception F = E\nlet F(s) = F({c: 2})",
-                Refuses,
+                Accepts,
+            ),
+            (
+                "module M = {exception E({c: int})\nlet E(r) = E({c: 1})}\nlet M.E(s) = M.E({c: 2})",
+                Accepts,
+            ),
+            (
+                "module M = {exception E({c: int})}\nmodule N = M\nlet N.E(s) = N.E({c: 2})",
+                Accepts,
+            ),
+            (
+                "module M = {exception E({c: int})}\nmodule N = M\nlet f = e => switch e { | N.E({c}) => c | _ => 0 }",
+                Accepts,
+            ),
+            (
+                "module M = {exception E({c: int})}\nmodule N = M\nlet f = e => switch e { | N.E({c}) => c }",
+                Accepts,
+            ),
+            (
+                "module M = {exception E({c: int})}\nmodule N = M\nlet f = e => switch e { | N.E(r) => r.c | M.E(_) => 1 | _ => 0 }",
+                Accepts,
             ),
             (
                 "type t = A({x: int}) | B({x: int})\nlet A(r) = A({x: 1})\nlet B(s) = B({x: 1})",
-                Refuses,
+                Accepts,
             ),
         ],
     );
@@ -1285,9 +1348,9 @@ fn a_value_of_an_inline_record_is_published() {
             ),
             (
                 "let Dep.E(d) = Dep.E({c: 3})\nlet Dep.M.G(e) = Dep.M.G({g: \"\"})\nlet Dep.N.G(h) = Dep.N.G({g: \"\"})",
-                Refuses,
+                Accepts,
             ),
-            ("exception F = Dep.E\nlet F(d) = F({c: 3})", Refuses),
+            ("exception F = Dep.E\nlet F(d) = F({c: 3})", Accepts),
             (
                 "type u = Dep.M.t = A({m: int})\nlet A(m) = A({m: 1})",
                 Accepts,
@@ -1297,7 +1360,7 @@ fn a_value_of_an_inline_record_is_published() {
 }
 
 /// An object in a record that is spread with an argument is the object written out. OCaml
-/// crashes or refuses at its first use (CHECKER_DEPARTURES, W-1).
+/// crashes or refuses at its first use (CHECKER_DEPARTURES, X-1).
 #[test]
 fn an_object_of_a_spread_with_an_argument_is_used() {
     answers(
@@ -1350,7 +1413,7 @@ fn an_object_of_a_spread_with_an_argument_is_used() {
 
 /// A parameter below the binder of a polymorphic field keeps its variance in a spread.
 /// OCaml accepts every one of these programs, and those refused here are unsound there
-/// (CHECKER_DEPARTURES, W-2).
+/// (CHECKER_DEPARTURES, X-2).
 #[test]
 fn a_spread_keeps_the_variance_below_a_binder() {
     answers(
@@ -1453,6 +1516,40 @@ fn a_spread_leaves_no_variable_in_an_exception() {
             ),
         ],
     );
+}
+
+/// Inline records read through an alias of a module of the unit: each has a record of its
+/// own there, over the types the alias names. OCaml was asked for each.
+#[test]
+fn inline_records_are_read_through_an_alias_of_a_module() {
+    let module = "module M = {type u = U\ntype t = A({x: u}) | B\nexception E({x: u})\ntype r = {@as(\"k\") x: u}\n@tag(\"kind\") type g = | @as(\"a\") G({x: int}) | H\n@unboxed type o = O({x: int})}\nmodule N = M\n";
+    let programs = [
+        ("let a: M.t = N.A({x: N.U})", Accepts),
+        ("let f = (v: N.t) => switch v { | A({x: U}) => 1 | B => 2 }", Accepts),
+        ("let f = v => switch v { | N.E({x: M.U}) => 1 | _ => 2 }", Accepts),
+        ("let e: exn = N.E({x: N.U})", Accepts),
+        ("type s = | ...N.t | C\nlet v: s = A({x: M.U})\nlet f = (v: s) => switch v { | A({x}) => x | B | C => N.U }", Accepts),
+        ("type q = {...N.r, y: int}\nlet v: q = {x: N.U, y: 1}", Accepts),
+        ("type w = {@as(\"k\") x: M.u}\nlet f = (v: N.r) => (v :> w)", Accepts),
+        ("type w = {x: M.u}\nlet f = (v: N.r) => (v :> w)", Refuses),
+        ("@tag(\"kind\") type w = | @as(\"a\") G({x: int}) | H\nlet f = (v: N.g) => (v :> w)", Accepts),
+        ("@tag(\"kind\") type w = | G({x: int}) | H\nlet f = (v: N.g) => (v :> w)", Refuses),
+        ("type w = | @as(\"a\") G({x: int}) | H\nlet f = (v: N.g) => (v :> w)", Refuses),
+        ("@tag(\"kind\") type w = | ...N.g | I\nlet v: w = G({x: 1})", Accepts),
+        ("type w = | ...N.g | I", Refuses),
+        ("exception F = N.E\nlet e = F({x: M.U})\nlet f = v => switch v { | F(r) => r.x | _ => M.U }", Accepts),
+        ("let f = (v: N.t) => switch v { | A(r) => r.x | B => N.U }", Accepts),
+        ("let f = (v: N.t) => switch v { | A(r) => M.A(r) | B => N.B }", Accepts),
+        ("let v = N.A({x: 1})", Refuses),
+        ("let v = N.A({x: N.U, y: 1})", Refuses),
+        ("let f = (v: N.t) => switch v { | A(r) => r | B => assert(false) }", Refuses),
+        ("let f = (v: N.o) => switch v { | O({x}) => x }\nlet v = N.O({x: 1})", Accepts),
+        ("module K = {module N2 = N}\nlet v: M.t = K.N2.A({x: K.N2.U})\nlet w = {...v, y: 1}", Refuses),
+        ("module K = {module N2 = N}\nlet v: M.t = K.N2.A({x: K.N2.U})\nlet e = K.N2.E({x: N.U})", Accepts),
+    ];
+    let programs = programs.map(|(text, says)| (format!("{module}{text}"), says));
+    let programs: Vec<_> = programs.iter().map(|(text, says)| (&text[..], *says)).collect();
+    answers(&ModuleRegistry::new(), &programs);
 }
 
 #[test]

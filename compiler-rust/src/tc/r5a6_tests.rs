@@ -452,6 +452,18 @@ fn checks_of_a_group_are_linear() {
         true,
         150,
     );
+    linear(
+        "a private type that leads back through n others",
+        |n| {
+            group(n + 1, |at| match at {
+                0 => "t0<'a> = private g<t1<'a, int>>".to_string(),
+                _ if at == n => format!("t{at}<'a, 'b> = g<t0<'a>>"),
+                _ => format!("t{at}<'a, 'b> = g<t{}<'a, 'b>>", at + 1),
+            })
+        },
+        true,
+        160,
+    );
     for (shape, dropped) in [("each used twice", false), ("each dropped twice", true)] {
         linear(
             shape,

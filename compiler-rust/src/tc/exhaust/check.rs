@@ -43,8 +43,9 @@ impl On {
 /// A warning, with the texts it is printed with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// 4: the declaration of the type.
-    Fragile(u32),
+    /// 4: the declaration of the type, and [`Host::binder_count`]: a module bound
+    /// later is one the match stands in.
+    Fragile(u32, u32),
     /// 8: a value no case matches, and what is said of it.
     Partial(String),
     /// 11, 12: why, or nothing.
@@ -117,6 +118,8 @@ pub trait Host: Types {
     /// `extendable_path` (2165).
     fn is_extendable(&self, owner: u32) -> bool;
     fn is_on(&self, warning: On) -> bool;
+    /// How many binders the unit has so far. O(1).
+    fn binder_count(&self) -> u32;
     fn warn(&mut self, loc: u32, found: Found);
     /// `partial_pred` (compiler/ml/typecore.ml:1925).
     fn possible(&mut self, pat: u32, explode: u32, mode: PossibleMode)
@@ -490,9 +493,8 @@ impl Exhaust {
             PatKind::Record => {
                 (node.kind, node.len, words) = (Kind::Record, count, 2);
                 if count > 0 {
-                    node.place = host
-                        .label(host.pats().lists[row.first as usize] & !FIELD_OPTIONAL)
-                        .1;
+                    node.owner = host.pats().lists[row.first as usize] & !FIELD_OPTIONAL;
+                    node.place = host.label(node.owner).1;
                 }
             }
             PatKind::Dict => {
@@ -844,10 +846,11 @@ impl Exhaust {
                 }
                 Kind::Record if node.flags & DICT != 0 => pat.kind = PatKind::Dict,
                 Kind::Record => {
-                    (pat.kind, pat.flags) = (
-                        PatKind::Record,
-                        source.expect("a record of the match").flags & REST,
-                    )
+                    let source = source.expect("a record of the match");
+                    pat.kind = PatKind::Record;
+                    if source.flags & REST != 0 && self.keeps_rest(host, node, source) {
+                        pat.flags = REST;
+                    }
                 }
             }
             if node.len > 0 {
@@ -871,9 +874,7 @@ impl Exhaust {
                             let key = self.key_texts[position as usize];
                             host.pats_mut().lists.extend([key, u32::from(optional)]);
                         } else {
-                            let source = source.expect("a record of the match");
-                            let like = host.pats().lists[source.first as usize] & !FIELD_OPTIONAL;
-                            let member = host.label_like(like, position);
+                            let member = host.label_like(node.owner, position);
                             host.pats_mut()
                                 .lists
                                 .push(member | if optional { FIELD_OPTIONAL } else { 0 });
@@ -898,6 +899,40 @@ impl Exhaust {
             self.made.push(row);
         }
         self.made.pop().expect("the counterexample")
+    }
+
+    /// Whether the record `node` of a counterexample has the `...rest` of `source`, the
+    /// pattern it comes from. It has the fields of every case, so it can name one of the
+    /// rest: without `?` it would be no pattern, and the rest is left out; with `?` it is
+    /// one, which gives warning 112. The rule of today's `conv_counter_example`
+    /// (types/typecore.rs, `Tpat_record`). Both are in the order of the positions: 1 step a
+    /// field of the two.
+    fn keeps_rest(&self, host: &impl Host, node: Node, source: Pat) -> bool {
+        let labels = if node.flags & MADE != 0 {
+            &self.m.made
+        } else {
+            &self.m.lists
+        };
+        let pats = host.pats();
+        let (mut at, end) = (source.first, source.first + 2 * pats.count(source));
+        (0..node.len).all(|part| {
+            let label = labels[(node.first + 2 * part) as usize];
+            if label & OPTIONAL != 0 {
+                return true;
+            }
+            loop {
+                #[cfg(test)]
+                steps::tick();
+                if at == end {
+                    return false;
+                }
+                let position = host.label(pats.lists[at as usize] & !FIELD_OPTIONAL).0;
+                if position >= label {
+                    return position == label;
+                }
+                at += 2;
+            }
+        })
     }
 
     // ----- Partial -----
@@ -1060,7 +1095,7 @@ impl Exhaust {
         for at in 0..self.owners.len() {
             let owner = self.owners[at];
             if self.m.exhaust(host, &self.rows, owner).is_none() {
-                host.warn(loc, Found::Fragile(owner));
+                host.warn(loc, Found::Fragile(owner, host.binder_count()));
             }
         }
     }

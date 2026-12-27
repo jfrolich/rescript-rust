@@ -297,6 +297,16 @@ impl Checker {
     /// and the ARGUMENTS THEMSELVES (`tl` is not substituted), else `None`.
     /// One step a field of an object, a node of a chain of variants.
     pub(super) fn fixed_row_name(&mut self, source: Ty) -> Option<Node> {
+        let last = self.constructor_of_row(source)?;
+        match self.types.row_owner(last.a) {
+            NONE => None,
+            owner => Some(self.owner_of_row(last, owner)),
+        }
+    }
+
+    /// The constructor the row of `source`, a variant or an object, ends in. One step a
+    /// field of an object, a node of a chain of variants.
+    pub(super) fn constructor_of_row(&mut self, source: Ty) -> Option<Node> {
         let node = self.g.nodes[source.0 as usize];
         let mut end = match self.extras.descriptors[node.a as usize] {
             ExtraDescriptor::Object => self.g.repr(self.g.lists[node.b as usize]),
@@ -312,20 +322,23 @@ impl Checker {
             end = self.g.repr(self.g.lists[last.b as usize + 1]);
             last = self.g.nodes[end.0 as usize];
         }
-        if last.tag() != CONSTR {
-            return None;
-        }
-        let owner = self.types.row_owner(last.a);
-        if owner == NONE {
-            return None;
-        }
+        (last.tag() == CONSTR).then_some(last)
+    }
+
+    /// `owner` with the arguments of `last`, its `t#row`. O(arguments).
+    pub(super) fn owner_of_row(&mut self, last: Node, owner: u32) -> Node {
         let b = self.g.lists.len() as u32;
         self.g.lists.push(Ty(NONE));
         for index in 0..last.arity() {
             let argument = self.g.lists[(last.b + 1 + index) as usize];
             self.g.lists.push(argument);
         }
-        Some(Node { head: CONSTR | last.arity() << 8, level: GENERIC, a: owner, b })
+        Node {
+            head: CONSTR | last.arity() << 8,
+            level: GENERIC,
+            a: owner,
+            b,
+        }
     }
 
     /// The outer `moregen` (compiler/ml/ctype.ml:3087-3090: `Must empty
@@ -806,7 +819,7 @@ impl Checker {
     /// representative of its `more`, which is NOT pushed. Rows are not
     /// opened. O(fields + chain), one step a field, no allocation.
     /// (R3i; the loop is `Checker::reify_row`'s)
-    fn row_children(&mut self, ty: Ty, node: Node) -> (bool, Ty, VariantRow, Ty) {
+    pub(super) fn row_children(&mut self, ty: Ty, node: Node) -> (bool, Ty, VariantRow, Ty) {
         let start = self.g.work.len();
         let mut work = std::mem::take(&mut self.g.work);
         let (mut home, mut current, mut static_fields) = (ty, node, true);
@@ -2353,23 +2366,19 @@ impl Checker {
     /// `generic_abbrev env p` with `flag` [`super::expand::ABBREV`]
     /// (compiler/ml/ctype.ml:1353-1357) and `generic_private_abbrev env
     /// p` with [`super::expand::PRIVATE`] (1359-1369) for type index
-    /// `type_index`: whether the row has the flag, or is another
-    /// spelling ([`super::expand::ALIAS`]) of a type that has it
-    /// (`Env.find_type_expansion` and `Env.find_type` find the
-    /// declaration through a module alias); the chain of spellings is
-    /// followed. The test `(repr body).level = generic_level` holds for
+    /// `type_index`. Another spelling ([`super::expand::ALIAS`]) is a
+    /// public abbreviation of the type it stands for, also when that is
+    /// a record, a variant, abstract or private (`strengthen_sig`,
+    /// compiler/ml/mtype.ml:54-71), so its arguments are compared by
+    /// their variance once it is expanded. The test
+    /// `(repr body).level = generic_level` holds for
     /// every manifest the table has: a manifest is a template, and the
-    /// destination of an equation is a generic copy (8.13). O(spellings
-    /// on the way), one row load each. (R3j)
+    /// destination of an equation is a generic copy (8.13). O(1). (R3j, R6d)
     #[inline]
     fn expands(&self, type_index: u32, flag: u8) -> bool {
-        let mut info = self.types.info(type_index);
-        while info.flags & super::expand::ALIAS != 0 {
-            #[cfg(test)]
-            super::steps::tick();
-            info = self.types.info(info.manifest);
-        }
-        info.flags & flag != 0
+        use super::expand::{ABBREV, ALIAS};
+        let flags = self.types.info(type_index).flags;
+        flags & flag != 0 || flag == ABBREV && flags & ALIAS != 0
     }
 
     /// `object_row ty` (compiler/ml/ctype.ml:346-351): the

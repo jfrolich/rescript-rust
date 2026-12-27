@@ -1,0 +1,1 @@
+- A `for` loop in a function marked `@inline` starts at the right value when the function is called from another module compiled with `-bs-cross-module-opt`. Before, it could start at another argument of the call. The OCaml compiler has the same fault.

@@ -76,7 +76,7 @@ impl<'w, 'a> Asked<'w, 'a> {
             return CaseOf::Foreign(segment, segment.cases(declaration)[position as usize]);
         }
         let decls = &self.walker.decls;
-        if let Some(layout) = decls.layout(owner) {
+        if let Some(layout) = decls.layout(self.walker.declared_type(owner)) {
             return CaseOf::Own(&layout.constructors[position as usize]);
         }
         let member = self.run(owner).first + position;
@@ -274,9 +274,12 @@ impl Host for Asked<'_, '_> {
     fn is_on(&self, warning: On) -> bool {
         self.walker.annot.scopes.warning_sets.on(warning.number())
     }
+    fn binder_count(&self) -> u32 {
+        self.walker.annot.scopes.binders.len()
+    }
     fn warn(&mut self, loc: u32, found: Found) {
         let number = match found {
-            Found::Fragile(_) => 4,
+            Found::Fragile(..) => 4,
             Found::Partial(_) | Found::AllGuarded => 8,
             Found::UnusedMatch(_) => 11,
             Found::UnusedPattern(_) => 12,

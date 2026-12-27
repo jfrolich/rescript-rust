@@ -11,8 +11,8 @@ use super::decl_oracle::*;
 use super::graph::NONE;
 use super::name_table::Name;
 use super::names::ModuleShape;
-use super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind};
-use super::unit::scan_group;
+use super::scope::{Binder, BinderKind, Key, Namespace, Resolved, ResolvedKind};
+use super::unit::{Worker, scan_group};
 use super::walk::typetexp::arrow_params;
 use super::{Declined, Stop};
 use crate::binary_ast::ppx;
@@ -254,6 +254,8 @@ struct Walk<'a> {
     /// Something brought names nobody knows.
     unknown: bool,
     prefix: String,
+    /// The number of the module the walk is in, among those of the file (`OwnTypes`).
+    module: u32,
     judged: Vec<(Vec<(String, String)>, bool)>,
 }
 
@@ -310,17 +312,20 @@ impl Walk<'_> {
         Some((path.join("."), found.ok()?.item))
     }
 
-    fn bind(&mut self, name: &str, kind: BinderKind, payload: u32) {
+    fn bind(&mut self, name: &str, kind: BinderKind, payload: u32) -> Binder {
         let key = Key::new(self.name(name), Namespace::Module);
         let scopes = &mut self.side.scopes;
         let binder = scopes.binders.push(key, payload, NONE, kind);
         scopes.bind(binder);
         self.unbuilt.remove(&(true, name.to_string()));
+        binder
     }
 
     fn alias(&mut self, name: &str, lid: crate::parse_arena::LidentIdx) {
         match self.module(lid) {
-            Some((_, module)) => self.bind(name, BinderKind::ModuleAlias, module.0),
+            Some((_, module)) => {
+                self.bind(name, BinderKind::ModuleAlias, module.0);
+            }
             None => self.mark(true, name),
         }
     }
@@ -455,13 +460,18 @@ impl Walk<'_> {
         self.prefix.push('.');
         self.side.scopes.enter();
         let mark = self.side.scopes.log_mark();
+        let module = self.side.st.foreign.own.enter(self.module);
+        let around = std::mem::replace(&mut self.module, module);
         items(self)?;
+        self.module = around;
         let table = self.side.scopes.seal(mark);
         self.side.scopes.leave();
+        self.side.st.foreign.own.leave(module, table.0);
         self.prefix.truncate(length);
         self.unbuilt = unbuilt;
         self.unknown = unknown;
-        self.bind(name, BinderKind::Module, table.0);
+        let binder = self.bind(name, BinderKind::Module, table.0);
+        self.side.st.foreign.own.name(binder.0);
         Ok(())
     }
 
@@ -600,6 +610,24 @@ impl Walk<'_> {
         out
     }
 
+    /// What the walk of a unit keeps of the group at `first`, for the aliases of its module.
+    fn own_group(&mut self, first: u32) {
+        let Worker { c, decls, st, .. } = &mut self.side.worker;
+        let own = &mut st.foreign.own;
+        for type_index in decls.group_rows..first {
+            own.fixed(type_index, decls.rows[type_index as usize].members);
+        }
+        own.group(decls.group_rows, self.module);
+        if self.prefix.is_empty() {
+            return;
+        }
+        for type_index in first..first + decls.group_len {
+            let row = decls.rows[type_index as usize];
+            let params = row.params as usize..row.params as usize + usize::from(row.arity);
+            own.body(c, type_index, &decls.params[params], row.manifest);
+        }
+    }
+
     fn type_group(&mut self, recursive: bool, group: &[TypeDeclaration]) -> Result<(), Ended> {
         let number = self.group;
         self.group += 1;
@@ -657,6 +685,7 @@ impl Walk<'_> {
             }
         }
         let first = self.side.decls.group;
+        self.own_group(first);
         let mut texts = Vec::new();
         for (at, name) in own.iter().enumerate() {
             let index = first + at as u32;
@@ -820,6 +849,7 @@ impl Corpus {
                 self.side.open(module);
             }
             self.side.scopes.enter();
+            let module = self.side.st.foreign.own.enter(NONE);
             let mut walk = Walk {
                 side: &mut self.side,
                 arena: &arena,
@@ -830,6 +860,7 @@ impl Corpus {
                 ever: BTreeSet::from(["props".to_string()]),
                 unknown: false,
                 prefix: String::new(),
+                module,
                 judged: Vec::new(),
             };
             let ended = walk

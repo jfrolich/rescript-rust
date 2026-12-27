@@ -9,7 +9,7 @@
 //! decision 5) take an interned `Name`; subtract the empty loop.
 //! `checker_instance1..7` are `instance1..7` through `Checker::instance`
 //! with an empty nullary memo (R3b).
-use rescript_compiler::tc::expand::{ABBREV, DATATYPE, Manifest, TypeInfo, TypeTable};
+use rescript_compiler::tc::expand::{ABBREV, DATATYPE, Manifest, Scope, TypeInfo, TypeTable};
 use rescript_compiler::tc::graph::{
     ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR,
 };
@@ -375,16 +375,14 @@ fn constructor_application(op: &str, n: u64) {
     let mut g = Graph::default();
     let datatype = TypeInfo {
         manifest: NONE,
-        scope: 0,
+        scope: Scope::NONE,
         newtype: NONE,
         arity: 0,
         flags: DATATYPE,
         reserved: 0,
     };
-    let mut types = TypeTable {
-        rows: vec![datatype; 4],
-        ..TypeTable::default()
-    };
+    let mut types = TypeTable::default();
+    types.rows.extend([datatype; 4]);
     types.rows[3].arity = 2;
     if expands {
         let x = var(&mut g);

@@ -63,6 +63,11 @@ pub(super) fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
     (!parser.has_errors()).then(|| (parser.into_arena(), structure))
 }
 
+/// Whether the text parses.
+pub(super) fn is_program(text: &str) -> bool {
+    parse(text).is_some()
+}
+
 /// A location as a report writes it.
 pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
@@ -114,7 +119,6 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::ConstructorArityMismatch => "arity",
         ErrorKind::InlinedRecordEscape => "escape",
         ErrorKind::InlinedRecordExpected => "expected",
-        ErrorKind::UnboundInException => "unbound in exception",
         ErrorKind::InvalidInterval => "interval",
         ErrorKind::OrPatternVariables => "or-pattern",
         ErrorKind::OrPatternTypeClash => "or-clash",
@@ -174,6 +178,7 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::InvalidStringEscape
         | ErrorKind::TaggedTemplateNonTag => "other",
         ErrorKind::RebindWrongType => "rebind",
+        ErrorKind::UnboundVariableInExtension => "variable",
         ErrorKind::RepeatedExtension => "repeated",
         ErrorKind::NotSubtype => "subtype",
         ErrorKind::NotAVariantType => "no variant",
@@ -274,7 +279,7 @@ impl Both {
                     Found::Partial(_) | Found::AllGuarded => 8,
                     Found::UnusedMatch(_) => 11,
                     Found::UnusedPattern(_) => 12,
-                    Found::Fragile(_) | Found::Unreachable | Found::Ambiguous(_) => return None,
+                    Found::Fragile(..) | Found::Unreachable | Found::Ambiguous(_) => return None,
                 },
                 WarningKind::UselessSpread => 23,
                 WarningKind::WildcardOfConstant => 28,
@@ -452,6 +457,85 @@ fn exceptions_of_another_unit() {
             declined,
             "{text}"
         );
+    }
+}
+
+/// Each case of a match has an instance of its own of what is matched
+/// (compiler/ml/typecore.ml:4850), so an annotation, a constructor or a field in
+/// one names nothing in the types of another. The answers are OCaml's. Wrong bodies:
+/// `Walker::take_once` that does not ask for annotations, for constructors, or for
+/// variables below an or-pattern.
+#[test]
+fn a_case_names_nothing_in_the_others() {
+    let mut both = Both::new();
+    let types = "type couple = (int, string)\ntype num = int\ntype text = string\n\
+                 type other = string\ntype row = {n: int, s: string}\ntype il = list<int>";
+    for (text, answer) in [
+        (r#"switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }"#, "int"),
+        (r#"switch (1, "b") { | (_: couple) => 7 | (x, _) => x | ('a', _) => 1 }"#, "int"),
+        (r#"switch (1, "b") { | (x, _) => x | (_: couple) => 7 | ('a', _) => 1 }"#, "char"),
+        (r#"switch (1, "b") { | (x, _) => x | ('a', _) => 1 | (_: couple) => 7 }"#, "char"),
+        (r#"switch (1, "b") { | ('a', _) => 1 | (_: couple) => 7 | (x, _) => x }"#, "int"),
+        (r#"switch (1, "b") { | ('a', _) => 1 | (x, _) => x | (_: couple) => 7 }"#, "char"),
+        (r#"switch list{"b"} { | (_: list<other>) => "" | list{x, ...list{(_: text)}} => x | _ => "" }"#, "text"),
+        (r#"switch list{"b"} { | list{x, ...list{(_: text)}} => x | (_: list<other>) => "" | _ => "" }"#, "text"),
+        (r#"switch ["b"] { | (_: array<other>) => "" | [x, (_: text)] => x | _ => "" }"#, "text"),
+        (r#"switch ("b", 1) { | ((_: other), _) => "" | ((_: text), 1) => "" | (x, _) => x }"#, "other"),
+        (r#"switch ("b", 1) { | ((_: other), _) => "" | (x, _) if true => x | ((y: text), _) => y }"#, "other"),
+        (r#"switch ((1, ""), 1) { | ((_: couple), _) => 1 | (('a', _), _) => 1 | ((x, _), _) => x }"#, "int"),
+        (r#"switch Some((1, "")) { | (_: option<couple>) => 1 | Some('a', _) => 1 | Some(x, _) => x | None => 2 }"#, "int"),
+        (r#"() => switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }"#, "(&1(unit)) => &2(int)"),
+        (r#"switch {n: 1, s: ""} { | {n: 'a'} => 1 | {n: x} => x }"#, "int"),
+        (r#"switch {n: 1, s: ""} { | (_: row) => 1 | {n: 'a'} => 1 | {n: x} => x }"#, "int"),
+        (r#"switch (list{1}, list{1}) { | (_: (il, il)) => list{} | (list{_, ...(l: list<num>)}, x) => x | (_, y) => y }"#, "il"),
+        (r#"switch 1 { | (_: num) => 1 | 'a' => 1 | x => x }"#, "num"),
+        (r#"switch 1 { | 'a' => 1 | (_: num) => 1 | x => x }"#, "char"),
+        (r#"(c: couple) => switch c { | ('a', _) => 1 | (x, _) => x }"#, "(&1(couple)) => &2(char)"),
+        (r#"switch ((1, "b"), 1) { | (((_: couple) as z), 1) | (z, 2) => {let (a, _) = z; a} | (('a', _), _) => 1 | ((x, _), _) => x }"#, "int"),
+        (r#"switch [Some((1, "b"))] { | [Some((_: couple) | (_, "q"))] => 7 | [Some(('a', _))] => 1 | [Some((x, _))] => x | _ => 2 }"#, "int"),
+        (r#"switch [Shapes.P((1, "b"))] { | [Within.P(_)] => Shapes.P((1, "b")) | [x, Over.P(_)] => x | _ => Shapes.P((1, "b")) }"#, "Over.pairs"),
+        (r#"switch [{Shapes.x: 1, y: ""}] { | [{Within.x: 1}] => {Shapes.x: 1, y: ""} | [x, {Over.x: 1}] => x | _ => {Shapes.x: 1, y: ""} }"#, "Over.r4"),
+        // An or-pattern that binds a variable makes two parts one.
+        (r#"{let q: ((int, text), (int, other)) = ((1, ""), (1, "")); switch q { | (x, _) | (_, x) if false => "" | ((_, y), _) => y | _ => "" }}"#, "text"),
+        // A guard and a body come after the types of all cases are one.
+        (r#"switch (1, "b") { | c if {let _: couple = c; false} => {let (a, _): (num, text) = c; let _ = a; 7} | (2, _) => 1 | (x, _) => x }"#, "int"),
+    ] {
+        let text = format!("{types}\nlet v = {text}");
+        let expected = Answer::Values(format!("value v: &0({answer})"));
+        assert_eq!(both.today(&text, &[]), expected, "{text}");
+        assert_eq!(both.new_answer(&text, &[], Ways::default()), expected, "{text}");
+    }
+}
+
+/// The same of open rows: a tag is refused where the cases are unified, not at the tag.
+/// The places are OCaml's. Wrong body: `Walker::take_once` that does not ask for
+/// variables below an or-pattern.
+#[test]
+fn an_or_pattern_joins_nothing_in_the_other_cases() {
+    let mut both = Both::new();
+    for (text, place) in [
+        ("switch q { | (x, _) | (_, x) if false => 1 | (_, #a) => 2 | _ => 3 }", "2:54-60"),
+        ("switch q { | (_ as x, _) | (_, _ as x) if false => 1 | (_, #a) => 2 | _ => 3 }", "2:64-70"),
+        ("switch q { | ((x, _) | (_, x)) as z if false => 1 | (_, #a) => 2 | _ => 3 }", "2:61-67"),
+        (
+            "switch (q, q) { | ((x, _) | (_, x), (y, _) | (_, y)) if false => 1 | ((_, #a), _) => 2 | _ => 3 }",
+            "2:78-89",
+        ),
+        (
+            "switch (q, q) { | ((x, _), _) | (_, (_, x)) if false => 1 | (_, (_, #a)) => 2 | _ => 3 }",
+            "2:69-80",
+        ),
+        ("switch q { | ((_, _) | (_, _)) as z if false => 1 | (_, #a) => 2 | _ => 3 }", ""),
+        ("switch q { | ((#a(_) | #c) as x, _) if false => 1 | (_, #a) => 2 | _ => 3 }", ""),
+    ] {
+        let text = format!("let q: ([> #a(int)], [> #b]) = (#a(1), #b)\nlet v = {text}");
+        let today = both.today(&text, &[]);
+        let refused = match &today {
+            Answer::Refused(report) => report.place.as_str(),
+            _ => "",
+        };
+        assert_eq!(refused, place, "{text}: {today:?}");
+        assert_eq!(both.new_answer(&text, &[], Ways::default()), today, "{text}");
     }
 }
 
@@ -2272,6 +2356,18 @@ fn what_is_written_is_linear() {
         },
         // 1 of them its name, the first time a worker asks it.
         99 + 1,
+    );
+    linear(
+        "n uses of one path in a type of another unit",
+        |n| {
+            format!(
+                "module M = {{module N = {{type t = int}}}}\nlet v: ({}) = ({})",
+                "M.N.t, ".repeat(n),
+                "1, ".repeat(n)
+            )
+        },
+        |_| "let a = Big.v".to_string(),
+        5,
     );
     linear(
         "n constructors built of another unit's type",
