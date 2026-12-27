@@ -5472,9 +5472,45 @@ fn variant_constructor_matches_polyvariant_label(
     constructor.cd_id.name() == label
 }
 
+/// Whether a value of the tag is one of the variant's cases at run time, given that OCaml
+/// finds its text there. A name that is a number is that number, no string, but OCaml
+/// compares texts only (variant_coercion.ml:248-268): it takes `#1` for `@as("1")` and for a
+/// `string` payload, and a match on the coerced value then finds no case.
+///
+/// The cases are those the switch of an untagged variant is made from (`MatchingFacts`),
+/// which tests numbers and literals apart from strings: beside `Text(string)`, `Num(int)`
+/// and `@as(1) One` take `#1`.
+///
+/// Cost: O(name) for a name that is no number, otherwise O(cases of the variant).
+fn number_tag_has_a_case(
+    ctx: &TypeContext,
+    decl: &crate::types::TypeDeclaration,
+    label: &str,
+) -> bool {
+    use crate::types::variant_runtime::{BlockType, same_literal_value};
+    let Some(number) = crate::types::typecore::hash_number_as_i32(label) else {
+        return true;
+    };
+    let Some(layout) = decl.variant_layout_ref() else {
+        return false;
+    };
+    let layout = ctx.variant_layout(layout);
+    let facts = &layout.matching_facts;
+    let number = crate::types::VariantLiteralTag::Int(number.into());
+    facts
+        .block_types
+        .iter()
+        .any(|kind| matches!(kind, BlockType::Number | BlockType::Unknown))
+        || facts
+            .literal_tags
+            .iter()
+            .any(|literal| same_literal_value(literal, &number))
+}
+
 fn can_coerce_polyvariant_to_variant(
     ctx: &TypeContext,
     row: &RowDesc,
+    decl: &crate::types::TypeDeclaration,
     constructors: &[crate::types::decl::ConstructorDeclaration],
     unboxed: bool,
 ) -> bool {
@@ -5494,6 +5530,7 @@ fn can_coerce_polyvariant_to_variant(
                     unboxed,
                 )
             })
+            && number_tag_has_a_case(ctx, decl, label)
     })
 }
 
@@ -6624,6 +6661,7 @@ fn subtype_rec(
                 && can_coerce_polyvariant_to_variant(
                     ctx,
                     &row,
+                    &decl,
                     constructors,
                     variant_runtime_configuration(ctx, &decl).unboxed,
                 )

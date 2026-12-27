@@ -1,0 +1,1 @@
+- Rust compiler: refuse to coerce a numeric polymorphic variant tag such as `#1` to a constructor with a string for its `@as`, or to an unboxed variant that has a `string` payload and no case for the number. The value is a number at run time, so no case of the variant matched it.
