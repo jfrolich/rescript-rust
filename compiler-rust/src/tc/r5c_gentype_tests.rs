@@ -29,7 +29,7 @@ fn alone() -> MutexGuard<'static, ()> {
 
 /// The options of the fork's tests, with GenType on. Nothing is written: a test does not
 /// apply what GenType answers.
-fn gentyped(opens: &[&str]) -> CompilerOptions {
+pub(super) fn gentyped(opens: &[&str]) -> CompilerOptions {
     let root = std::env::temp_dir().join("annotated-units-of-the-fork");
     let flags = [
         "-bs-project-root".to_string(),

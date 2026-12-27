@@ -69,6 +69,21 @@ pub const DEFAULTED: u32 = NONE - 1;
 /// First word of an entry: the partial application leaves the parameter.
 pub const OMITTED: u32 = NONE;
 
+/// A call that OCaml's front end writes for an `await` or around the body of an `async`
+/// function (compiler/ml/ast_await.ml:5, ast_async.ml:8): 12 bytes. The function has one
+/// when it was typed against a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct PromiseRow {
+    /// The `await`, or the function.
+    pub node: ExprIdx,
+    /// What the external is used at: `part => promise<part>`, or the other way round.
+    pub part: Ty,
+    /// The type of the call. An `await` that is a body has another one in its own row
+    /// (`Walker::give_type`).
+    pub call: Ty,
+}
+
 /// The rows of a unit. Read by nobody when the unit is refused or declined.
 #[derive(Default)]
 pub struct Rows {
@@ -84,6 +99,8 @@ pub struct Rows {
     /// The entries of [`Rows::calls`]: an argument, [`DEFAULTED`] or [`OMITTED`],
     /// then the label of the parameter as `graph::Param` has it.
     pub call_args: Vec<u32>,
+    /// In the order they are typed; of a node typed twice the last holds.
+    pub promises: Vec<PromiseRow>,
     /// The exceptions that are another one (`exception F = E`): the member row of
     /// `F`, that of `E` and where `E` is written (`Text_rebind`). (R5b-6)
     pub rebinds: Vec<[u32; 3]>,
@@ -176,6 +193,7 @@ impl Rows {
             pats,
             calls,
             call_args,
+            promises,
             rebinds,
             unbridged,
             fields,
@@ -187,6 +205,7 @@ impl Rows {
         pats.clear();
         calls.clear();
         call_args.clear();
+        promises.clear();
         rebinds.clear();
         *unbridged = false;
         fields.clear();

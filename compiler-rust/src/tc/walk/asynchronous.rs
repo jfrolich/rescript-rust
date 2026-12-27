@@ -7,6 +7,7 @@ use super::super::names::{PathError, PathErrorKind};
 use super::super::pattern::constructor;
 use super::super::scope::{Namespace, ResolvedKind};
 use super::super::{Declined, Stop};
+use super::rows::PromiseRow;
 use super::{ErrorKind, Flow, FrameKind, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast::ExpressionDesc;
@@ -51,8 +52,15 @@ impl<'a> Walker<'a> {
     /// ([`NONE`] when that is not known). The function that OCaml puts around the
     /// body stands at the first parameter's pattern `first` and is typed before the
     /// body (compiler/ml/typecore.ml:2816-2826), so a result that is no promise is an
-    /// error there. [`Walker::promise_unit`]; two nodes and one unification.
-    pub(super) fn async_body(&mut self, first: PatIdx, result: Ty) -> Result<Ty, Stop> {
+    /// error there. The call has the expected type itself (4906), which can be another name
+    /// of the promise. [`Walker::promise_unit`]; two nodes, one unification and
+    /// [`Walker::instance_of`].
+    pub(super) fn async_body(
+        &mut self,
+        node: ExprIdx,
+        first: PatIdx,
+        result: Ty,
+    ) -> Result<Ty, Stop> {
         let loc = self.annot.arena.get_pat(first).ppat_loc.0;
         self.promise_unit(loc)?;
         if result.0 == NONE {
@@ -61,7 +69,11 @@ impl<'a> Walker<'a> {
         let body = variable(&mut self.annot.c.g);
         let promise = self.promise(body);
         match self.annot.c.unify(promise, result) {
-            Ok(()) => Ok(body),
+            Ok(()) => {
+                let (part, call) = (body, self.instance_of(result));
+                self.w.rows.promises.push(PromiseRow { node, part, call });
+                Ok(body)
+            }
             Err(_clash) => Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE)),
         }
     }
@@ -98,6 +110,12 @@ impl<'a> Walker<'a> {
             self.unify_exp(*operand, ty, expected)?;
         }
         self.pop_frame();
+        let row = PromiseRow {
+            node: frame.node,
+            part: ty,
+            call: ty,
+        };
+        self.w.rows.promises.push(row);
         Ok(self.done(frame.node, Typed { ty, flags: 0 }, NONE))
     }
 }

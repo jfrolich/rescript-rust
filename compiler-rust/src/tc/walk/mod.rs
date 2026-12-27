@@ -1462,5 +1462,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<ExprRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::PatRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::CallRow>(), 12);
+        assert_eq!(std::mem::size_of::<rows::PromiseRow>(), 12);
     }
 }

@@ -1155,6 +1155,78 @@ fn a_promise_compiles_as_todays() {
     compile_as_todays(&library, &[&["Pervasives"]], ASYNC);
 }
 
+/// The call around the body of an `async` function has the type expected of it
+/// (compiler/ml/typecore.ml:4906) and the body its own; an `await` is a promise of what its
+/// operand is one of. `Op.num` and `Op.In.num` are two names of one type.
+const NAMED_PROMISES: &[&str] = &[
+    "let f = async (x): Op.num => (x: Op.In.num)",
+    "let f: int => promise<Op.num> = async x => (x: Op.In.num)",
+    "let f: int => Op.p = async x => (x: Op.In.num)",
+    "let f: Op.afn = async x => (x: Op.In.num)",
+    "let f: Op.afn = async x => x",
+    "let f = (g: Op.afn => int) => g(async x => (x: Op.In.num))",
+    "let f = (c, g: Op.afn) => c ? g : async x => (x: Op.In.num)",
+    "let f: 'a. ('a, int) => promise<('a, Op.num)> = async (a, x) => (a, (x: Op.In.num))",
+    // Nothing is expected of it.
+    "let f = async x => (x: Op.In.num)",
+    "let f = async x => switch x { | 1 => (x: Op.num) | _ => (x: Op.In.num) }",
+    // An `await` as the body, and as the operand of one.
+    "let f: Op.p => Op.p = async p => await (p: Op.In.p)",
+    "let f = async (p: Op.In.p): Op.num => await p",
+    "let f = async (p: Op.p) => await p",
+    "let f = async (p: promise<Op.p>): Op.num => await (await p)",
+    "let f = async (p: Op.p) => ({await p}: Op.In.num)",
+    "let f = async (p: Op.p) => { let x: Op.In.num = await p\nx }",
+    "let f: Op.p => Op.p = async p => {{await p}}",
+    // One in another.
+    "let f: int => promise<Op.afn> = async _ => async x => (x: Op.In.num)",
+    "let f: Op.afn = async x => { let g: Op.afn = async y => (y: Op.In.num)\nawait g(x) }",
+    "let f: Op.afn => Op.afn = g => async x => await g((x: Op.In.num))",
+    // Defaults, which stand around the call.
+    "let f = async (~a: Op.num=(1: Op.In.num), ()): Op.num => (a: Op.In.num)",
+    "let f: (~a: Op.num=?, int) => Op.p = async (~a=(1: Op.In.num), x) => (a + x: Op.In.num)",
+    "let f = async (p: Op.p, ~a: Op.num=await p, ()): Op.In.num => a",
+    // What is around the body has the type, not what is in it.
+    "let f: Op.afn = async x => { ignore(x)\n(x: Op.In.num) }",
+    "let f: Op.afn = async x => switch x { | 1 => (2: Op.In.num) | _ => x }",
+    "let rec f: Op.afn = async n => n > 0 ? await g(n + -1) : (0: Op.In.num)\nand g: Op.afn = async n => await f(n)",
+];
+
+/// Every program compiles, by the new road, and has the types of today's nodes; with an
+/// annotation also what GenType writes.
+#[test]
+fn a_promise_has_the_type_expected_of_it() {
+    let units = runtime();
+    let names = "type num = int\ntype p = promise<num>\ntype afn = int => promise<num>\n\
+                 module In = {type num = int\ntype p = promise<num>}";
+    let mut library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
+    let mut wrong = Vec::new();
+    for gentype in [false, true] {
+        let options = match gentype {
+            false => options(CheckerChoice::Old, &["Pervasives"], "-a"),
+            true => super::r5c_gentype_tests::gentyped(&["Pervasives"]),
+        };
+        library.add("Op", names, &options).expect("a library");
+        for text in NAMED_PROMISES {
+            let text = match gentype {
+                false => text.to_string(),
+                true => format!("@genType {text}"),
+            };
+            match both(&library.registry, options.clone(), false, &text) {
+                Ok(Same {
+                    error: Some(error), ..
+                }) => wrong.push(format!("{text}\n--- refused\n{error}")),
+                Ok(same) if same.road != Road::New => {
+                    wrong.push(format!("{text}\n--- by the old road"));
+                }
+                Ok(_) => {}
+                Err(difference) => wrong.push(difference),
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
 /// A unit of the name of the runtime's whose values are no externals: the tree has only
 /// calls of externals.
 #[test]

@@ -190,7 +190,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 *self.typed.expr_mut(made[0]) = body;
                 return made[0];
             }
-            Form::Await(operand) => return self.awaited(operand, made[0], ty),
+            Form::Await(operand) => return self.awaited(node, operand, made[0], ty),
             Form::Ident(lid) => {
                 let (path, value) = self.value(Resolved(row.resolved));
                 ExpressionDesc::Texp_ident(path, lid, value)
@@ -220,7 +220,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     ExpressionDesc::Texp_let(recursive, bindings, made[written.len()])
                 }
             }
-            Form::Function(fun) => self.function(expression.pexp_loc, fun, row.resolved, made),
+            Form::Function(fun) => self.function(node, fun, row.resolved, made),
             Form::Apply(apply) => ExpressionDesc::Texp_apply {
                 funct: made[0],
                 args: match self.call(node) {
@@ -473,16 +473,17 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         }
     }
 
-    /// `Pexp_fun` (compiler/ml/typecore.ml:3888-4250) at `loc`. `partial` is its first
+    /// `Pexp_fun` (compiler/ml/typecore.ml:3888-4250) at `node`. `partial` is its first
     /// entry in `Rows::partial`; `made` the defaults in their order, then the body. 1 step
     /// a parameter and [`Builder::pattern`].
     fn function(
         &mut self,
-        loc: LocIdx,
+        node: ExprIdx,
         fun: &'b PexpFun,
         mut partial_at: u32,
         made: &[TExprIdx],
     ) -> ExpressionDesc {
+        let loc = self.parsed.get_expanded_expr(node).pexp_loc;
         let written = self.parsed.nary_fun_params(fun);
         let prepared = self.parsed.nary_fun_default_bindings(fun);
         let (&body, defaults) = made.split_last().expect("a body");
@@ -525,7 +526,12 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             });
         }
         let mut body = match fun.is_async {
-            true => self.async_body(&written[0], prepared.map(|prepared| &prepared[0]), body),
+            true => self.async_body(
+                node,
+                &written[0],
+                prepared.map(|prepared| &prepared[0]),
+                body,
+            ),
             false => body,
         };
         // 4178-4190: the first default is the outermost.

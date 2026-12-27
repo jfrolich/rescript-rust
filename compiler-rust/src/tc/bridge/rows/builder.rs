@@ -4,7 +4,7 @@
 use super::super::super::foreign::ForeignValue;
 use super::super::super::graph::NONE;
 use super::super::super::scope::{Binder, BinderKind, Resolved, ResolvedKind};
-use super::super::super::walk::rows::CallRow;
+use super::super::super::walk::rows::{CallRow, PromiseRow};
 use super::super::members::Descriptions;
 use super::super::to_old::Externals;
 use super::super::types::{Held, Types};
@@ -42,6 +42,8 @@ pub(super) struct Builder<'b, 'a> {
     regular: Arc<ValueDescription>,
     /// `Rows::calls` by node; of a node typed twice the last row is last.
     calls: Vec<CallRow>,
+    /// `Rows::promises`, in the same order.
+    pub(super) promise_rows: Vec<PromiseRow>,
     /// Scratch of the two loops, empty between uses.
     pub(super) expr_tasks: Vec<Task>,
     pub(super) exprs: Vec<TExprIdx>,
@@ -58,8 +60,8 @@ pub(super) fn noloc<T>(txt: T) -> Located<T> {
 }
 
 impl<'b, 'a: 'b> Builder<'b, 'a> {
-    /// `initial` has every type of the unit. A sort of the calls with a row, 1 step each,
-    /// and one fill of a table by type.
+    /// `initial` has every type of the unit. A sort of the calls with a row and one of the
+    /// promises, 1 step each, and one fill of a table by type.
     pub(super) fn new(
         (types, held): (Types<'a>, Held<'a>),
         ctx: &'a TypeContext,
@@ -71,6 +73,10 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         #[cfg(test)]
         calls.iter().for_each(|_| crate::tc::steps::tick());
         calls.sort_by_key(|call| call.node.0);
+        let mut promise_rows = held.w.rows.promises.clone();
+        #[cfg(test)]
+        promise_rows.iter().for_each(|_| crate::tc::steps::tick());
+        promise_rows.sort_by_key(|row| row.node.0);
         Builder {
             ctx,
             descriptions: Descriptions::new(ctx, initial, types.type_count()),
@@ -86,6 +92,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             promises: [None, None],
             regular: Arc::new(super::regular(ctx.predef_unit())),
             calls,
+            promise_rows,
             expr_tasks: Vec::new(),
             exprs: Vec::new(),
             pat_tasks: Vec::new(),

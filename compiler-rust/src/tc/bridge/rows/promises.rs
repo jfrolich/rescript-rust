@@ -6,6 +6,7 @@
 use super::super::super::graph::NONE;
 use super::super::super::scope::Scopes;
 use super::super::super::segment::{ExportKind, Segment};
+use super::super::super::walk::rows::PromiseRow;
 use super::super::to_old::Externals;
 use super::builder::Builder;
 use crate::ident::Ident;
@@ -69,9 +70,11 @@ pub(super) fn known(scopes: &Scopes) -> bool {
 
 impl<'b, 'a: 'b> Builder<'b, 'a> {
     /// `await operand`, whose type is `ty`. The call stands where `operand` does, and an
-    /// attribute of the `await` is nobody's (compiler/ml/ast_await.ml:1-7). O(1).
+    /// attribute of the `await` is nobody's (compiler/ml/ast_await.ml:1-7).
+    /// [`Builder::promise_row`].
     pub(super) fn awaited(
         &mut self,
+        node: ExprIdx,
         source: ExprIdx,
         operand: TExprIdx,
         ty: TypeExprRef,
@@ -86,14 +89,17 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             txt: self.parsed.promise_await_lident(),
             loc: self.parsed.ghost_location(loc),
         };
-        self.promise_call(Primitive::Await, lid, operand, ty)
+        let row = self.promise_row(node).expect("the walk typed the `await`");
+        let part = self.types.convert(row.part);
+        self.promise_call(Primitive::Await, lid, operand, part, ty)
     }
 
     /// The body of an `async` function, at the pattern of its first parameter
     /// (compiler/ml/ast_async.ml:17-31), which with a default is the variable made for it.
-    /// O(1).
+    /// [`Builder::promise_row`].
     pub(super) fn async_body(
         &mut self,
+        function: ExprIdx,
         first: &FunParam,
         prepared: Option<&(FunParam, Option<ValueBinding>)>,
         body: TExprIdx,
@@ -111,26 +117,51 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             txt: self.parsed.promise_async_lident(),
             loc,
         };
-        let ty = self.typed.expr(body).exp_type;
-        let promise = self.ctx.new_predef_constr(path_promise(), vec![ty]);
-        self.promise_call(Primitive::Async, lid, body, promise)
+        let (part, ty) = match self.promise_row(function) {
+            Some(row) => (self.types.convert(row.part), self.types.convert(row.call)),
+            // Nothing was expected of it.
+            None => {
+                let part = self.typed.expr(body).exp_type;
+                (part, self.promise(part))
+            }
+        };
+        self.promise_call(Primitive::Async, lid, body, part, ty)
     }
 
-    /// The call `lid(operand)` of type `ty`. O(1), and once a unit [`find`] of each.
+    fn promise(&self, part: TypeExprRef) -> TypeExprRef {
+        self.ctx.new_predef_constr(path_promise(), vec![part])
+    }
+
+    /// The last row of `node` in `Rows::promises`. One binary search.
+    fn promise_row(&self, node: ExprIdx) -> Option<PromiseRow> {
+        let end = self
+            .promise_rows
+            .partition_point(|row| row.node.0 <= node.0);
+        let last = self.promise_rows[..end].last()?;
+        (last.node == node).then_some(*last)
+    }
+
+    /// The call `lid(operand)` of type `ty`, of the external at `part`. O(1), and once a
+    /// unit [`find`] of each.
     fn promise_call(
         &mut self,
         primitive: Primitive,
         lid: Located<crate::parse_arena::LidentIdx>,
         operand: TExprIdx,
+        part: TypeExprRef,
         ty: TypeExprRef,
     ) -> TExprIdx {
         let loc: LocIdx = lid.loc;
-        let argument = self.typed.expr(operand).exp_type;
+        let promise = self.promise(part);
+        let (argument, result) = match primitive {
+            Primitive::Async => (part, promise),
+            Primitive::Await => (promise, part),
+        };
         let arrow = self.ctx.new_type(TypeDesc::Tarrow {
             args: self
                 .ctx
                 .new_type_args_from([TypeArg::new(ArgLabel::Nolabel, argument)]),
-            ret: ty,
+            ret: result,
         });
         let known = self.promises[primitive as usize].clone();
         let value = known.unwrap_or_else(|| {

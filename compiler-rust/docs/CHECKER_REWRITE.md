@@ -17009,7 +17009,8 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     Values, constructors, labels and opens have their resolution in the rows, and so in the tree.
     The body of a function or a case gets an instance of the type expected of it, as OCaml's does
     (compiler/ml/typecore.ml:4169, 4906; `Walker::give_type`): of two equal names the reads and the tools have to see
-    the same.
+    the same. That of an `async` function is the call around it, which has no row: its type, and what it is a promise
+    of, are in `Rows::promises`, as is the latter for an `await`.
 
 **From rows to the tree** (`bridge/rows.rs`).
 

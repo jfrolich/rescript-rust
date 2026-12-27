@@ -469,7 +469,7 @@ impl<'a> Walker<'a> {
         let mut result = Ty(self.w.values[base + 1]);
         if fun.is_async {
             let first = params.first().expect("a function has a parameter");
-            result = self.async_body(first.p_pat, result)?;
+            result = self.async_body(open.node, first.p_pat, result)?;
         }
         Ok(self.child(
             self.annot.arena.nary_fun_body(fun),
@@ -672,7 +672,7 @@ impl<'a> Walker<'a> {
         }
         self.leave_scope();
         let partial = self.check_parameters(frame.node, &params, types)?;
-        // That of an `async` one stands in a call (`Walker::async_body`), which has it.
+        // That of an `async` one stands in a call, whose type it is (`Rows::promises`).
         if self.w.values[base] != NONE && !fun.is_async {
             let result = Ty(self.w.values[base + 1]);
             self.give_type(arena.nary_fun_body(fun), result);
