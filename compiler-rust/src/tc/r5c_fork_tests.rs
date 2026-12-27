@@ -12,6 +12,7 @@ use super::decl_oracle::{
 };
 use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
+use super::shared_nodes::{merged_fingerprint, without_closed_nodes};
 use super::steps;
 use super::{Declined, Stop};
 use crate::cmi::persistent_env::{
@@ -123,14 +124,20 @@ fn followed_fingerprint(mut published: PortableSignature, fingerprint: u64) -> O
     ))
 }
 
-/// Compile a unit on one road; the error is the text a user sees. And
-/// [`followed_fingerprint`] of what it publishes.
+/// What a unit publishes, for a comparison that is not exact.
+pub(super) struct Published {
+    /// [`followed_fingerprint`].
+    followed: Option<u64>,
+    signature: PortableSignature,
+}
+
+/// Compile a unit on one road; the error is the text a user sees. And what it publishes.
 pub(super) fn outcome(
     registry: &ModuleRegistry,
     options: &CompilerOptions,
     interface: bool,
     text: &str,
-) -> Result<(Outcome, Option<u64>), String> {
+) -> Result<(Outcome, Published), String> {
     ask_node_types();
     let (unit, javascript, warnings, loaded, reads, gentype) = if interface {
         let done =
@@ -163,7 +170,7 @@ pub(super) fn outcome(
     let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
     let segment = published_segment(&unit, &ctx)?;
     let published = unit.with_published_graph(&ctx, |published| published.portable())?;
-    let followed = followed_fingerprint(published, unit.fingerprint);
+    let followed = followed_fingerprint(published.clone(), unit.fingerprint);
     let read = registry.resolve_signature_reads(reads.clone());
     let outcome = Outcome {
         signature: exact_signature(&segment),
@@ -177,7 +184,11 @@ pub(super) fn outcome(
         gentype,
         types: node_types().expect("the types of an accepted unit"),
     };
-    Ok((outcome, followed))
+    let published = Published {
+        followed,
+        signature: published,
+    };
+    Ok((outcome, published))
 }
 
 pub(super) fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
@@ -212,6 +223,9 @@ pub(super) struct Same {
     pub answer: Option<Answer>,
     /// The text of its error, `None` when it compiled.
     pub error: Option<String>,
+    /// Whether the roads differ in which closed nodes are one node. Only
+    /// [`both_but_for_sharing`] lets that through.
+    pub sharing: bool,
 }
 
 /// The road of a unit that has one outcome on both and is meant to compile, or to end with
@@ -258,6 +272,23 @@ pub(super) fn both(
 /// The JavaScript has its source map in it: a place that differs is a difference.
 pub(super) fn both_or_refused(
     registry: &ModuleRegistry,
+    options: CompilerOptions,
+    interface: bool,
+    text: &str,
+) -> Result<Same, String> {
+    let same = both_but_for_sharing(registry, options, interface, text)?;
+    match same.sharing {
+        false => Ok(same),
+        true => Err(format!("{text}\n--- other closed nodes are shared")),
+    }
+}
+
+/// [`both_or_refused`], and when the two differ, once more without the sharing of closed
+/// nodes in what is published (CHECKER_DEPARTURES.md, Y-1). The caller counts those, as
+/// this does not say why two nodes are one: the operand of an operator and a step of
+/// today's checker are known, and so is a cause that is not understood yet (Y-2).
+pub(super) fn both_but_for_sharing(
+    registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
     text: &str,
@@ -267,15 +298,34 @@ pub(super) fn both_or_refused(
     let mut old = outcome(registry, &options, interface, text);
     let _ = (compiled(), last());
     options.checker = CheckerChoice::New;
-    let new = outcome(registry, &options, interface, text);
+    let mut new = outcome(registry, &options, interface, text);
     let mut road = match compiled() {
         true => Road::New,
         false => Road::Old,
     };
-    if let (Ok((old, Some(followed))), Ok((_, None))) = (&mut old, &new) {
+    if let (Ok((old, was)), Ok((_, now))) = (&mut old, &new)
+        && let (Some(followed), None) = (was.followed, now.followed)
+    {
         assert!(interface && road == Road::New, "{text}");
-        old.fingerprint = *followed;
+        old.fingerprint = followed;
         road = Road::Unlinked;
+    }
+    let mut sharing = false;
+    if let (Ok((old, was)), Ok((new, now))) = (&mut old, &mut new)
+        && old != new
+    {
+        let exact = [&*old, &*new].map(|of| (of.signature.clone(), of.fingerprint));
+        for (of, published) in [(&mut *old, was), (&mut *new, now)] {
+            of.signature = without_closed_nodes(&of.signature);
+            of.fingerprint = merged_fingerprint(published.signature.clone());
+        }
+        sharing = old == new;
+        if !sharing {
+            // What is told is what they are.
+            for (of, (signature, fingerprint)) in [old, new].into_iter().zip(exact) {
+                (of.signature, of.fingerprint) = (signature, fingerprint);
+            }
+        }
     }
     let (mut old, mut new) = (old.map(|old| old.0), new.map(|new| new.0));
     // Whether a message has styles is a setting of the process (`COLOR_SETUP`), which a
@@ -293,6 +343,7 @@ pub(super) fn both_or_refused(
         road,
         answer: last(),
         error: new.err(),
+        sharing,
     })
 }
 
@@ -307,6 +358,8 @@ pub(super) struct Ended {
     pub refused: u32,
     /// Refused before a checker was asked: most often a fault of the generator.
     pub unasked: u32,
+    /// Of those by the new road, the ones that are equal but for the sharing of nodes.
+    pub sharing: u32,
 }
 
 impl Ended {
@@ -317,6 +370,53 @@ impl Ended {
             (Some(_), Some(_)) => &mut self.refused,
             (Some(_), None) => &mut self.unasked,
         } += 1;
+        self.sharing += u32::from(same.sharing);
+    }
+}
+
+/// The two smallest programs whose roads share other nodes, and which. OCaml's `.cmi`,
+/// read node by node, has two nodes in both: the new checker departs in the first and
+/// today's in the second (CHECKER_DEPARTURES.md, Y-1).
+#[test]
+fn equal_names_are_shared_otherwise() {
+    let mut library = named_units();
+    let plain = options(CheckerChoice::Old, &[], "-a");
+    (library.add("Pervasives", OPERATORS, &plain)).expect("a library");
+    let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+    let registry = &library.registry;
+    for (text, apart, shared, departs) in [
+        (
+            "let f = (y: Op.In.num, p) => switch 0 { | 1 => 0 + (try y catch { | Failure(_) => y | _ => p }) | _ => y }",
+            "value f: &0((&1(Op.In.num), &2(Op.In.num)) => &3(Op.In.num))\n",
+            "value f: &0((&1(Op.In.num), &2(Op.In.num)) => @2)\n",
+            CheckerChoice::New,
+        ),
+        (
+            "@val external show: int => unit = \"show\"\nlet f = p => switch [((x): Op.In.num => p)(p), (p: Op.num)] { | [y] => {show(p); y} | _ => 0 }",
+            "value f: &0((&1(Op.In.num)) => &2(Op.In.num))\n",
+            "value f: &0((&1(Op.In.num)) => @1)\n",
+            CheckerChoice::Old,
+        ),
+    ] {
+        for checker in [CheckerChoice::Old, CheckerChoice::New] {
+            let on = CompilerOptions {
+                checker,
+                ..options.clone()
+            };
+            let unit = outcome(registry, &on, false, text).expect(text).0;
+            let expected = if checker == departs { shared } else { apart };
+            assert!(unit.signature.contains(expected), "{}", unit.signature);
+        }
+        let same = both_but_for_sharing(registry, options.clone(), false, text);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!(
+            (same.road, same.sharing, same.error),
+            (Road::New, true, None)
+        );
+        assert!(
+            both(registry, options.clone(), false, text).is_err(),
+            "{text}"
+        );
     }
 }
 
@@ -2104,7 +2204,7 @@ pub(super) fn interfaced_with(
     let registry = &library.registry;
     let (mut first, followed) = outcome(registry, &on, true, interface).expect("an interface");
     // As in `both`.
-    first.fingerprint = followed.unwrap_or(first.fingerprint);
+    first.fingerprint = followed.followed.unwrap_or(first.fingerprint);
     let done = typecheck_interface_source_in_process(interface, "Case.resi", "Case", &on, registry);
     let unit = done.unwrap().pers_struct.expect("published");
     let info = InMemoryModuleInfo::new("Case.res".into(), true, Default::default(), false);

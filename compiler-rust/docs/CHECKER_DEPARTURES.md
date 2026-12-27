@@ -30672,3 +30672,59 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   and fingerprint are equal. Today's `identity_endpoint` (`types/derived.rs`) stops at a type with
   arguments because it follows names only; `not_json` (`tc/derived.rs`) sees that such a type is
   not the JSON type. Held by `a_name_of_an_applied_type_keeps_the_plan_and_no_place`.
+
+## Y — which equal names are one node
+
+- **Y-1, kept.** What a unit publishes says for each type whether two places have one node or two
+  equal ones. For names without arguments that is an accident of the order of work: an instance
+  does not copy such a name when the expansion memo has a node of it, but links to that node
+  (compiler/ml/ctype.ml:779). With
+
+  ```rescript
+  // Op.res
+  type num = int
+  module In = {type num = int}
+  ```
+
+  | Program | OCaml | Today's checker | New checker |
+  |---|---|---|---|
+  | `let f = (y: Op.In.num, p) => switch 0 {\| 1 => 0 + (try y catch {\| Failure(_) => y \| _ => p}) \| _ => y}`, the second parameter and the result | two | two | one |
+  | `let f = p => switch [((x): Op.In.num => p)(p), (p: Op.num)] {\| [y] => {show(p); y} \| _ => 0}`, the parameter and the result | two | one | two |
+
+  *Seen:* OCaml's answers are read from its `.cmi`, node by node. In the first program the operand
+  decides it: of four such bodies three differ from OCaml after `0 +`, and none as the argument of
+  a function or bound by a `let`. OCaml types an operand twice (compiler/ml/typecore.ml:4405-4410)
+  and the new checker once (W-1), because twice costs 2^n.
+  *Inferred, not traced:* that the second typing is the step that changes the memo.
+  *Not known:* which step of today's checker departs in the second program. It has no operator.
+
+  Who can see it: the fingerprint of the unit, and so a build in which the next compile is by the
+  other checker. The printed types, the JavaScript and its map are equal. 200 generated projects of
+  four units were built with one checker, one unit was changed, and the next build was with the
+  other, both ways: 400 edits, 0 that ended otherwise than a clean build, and 914 units checked
+  where builds with one checker check 656. The same projects without such functions: 646 and 646.
+  Three in four of the functions were chosen for this difference, so this is no measure of how often
+  it happens; the units had no interfaces, and there were nine kinds of edits.
+
+  Two of 10,000 generated programs differed so. `generated_forms_that_meet_compile_as_todays`
+  compares exactly first, then without the sharing of closed nodes: functions, tuples and
+  constructors with nothing else below them. It prints and counts those, at most 3 of 3,000. Every
+  other test, and `RESCRIPT_CHECKER=both`, is exact. Held by `equal_names_are_shared_otherwise`.
+
+- **Y-2, open.** The new checker also shares where OCaml and today's checker do not, without an
+  operator:
+
+  ```rescript
+  // Enc.res
+  external string: string => JSON.t = "%identity"
+  external run: (string => unit) => unit = "r"
+  let same = (a: 'a, b: 'a) => ()
+  // Case.res
+  let f = status => {
+    Enc.run(e => Enc.same(status, Enc.string(e)))
+    Enc.string("")
+  }
+  ```
+
+  The parameter and the result are one node in the new checker and two in the others. The cause is
+  not traced. The count of the generated test cannot tell it from Y-1.

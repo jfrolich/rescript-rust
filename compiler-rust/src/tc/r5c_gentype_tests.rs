@@ -9,7 +9,8 @@ use super::decl_oracle::{
 use super::derived_road_tests::UNITS;
 use super::derived_tests::{OWNER, tagged_library};
 use super::r5c_fork_tests::{
-    Control, Ended, Road, both, both_or_refused, control_library, none_differs, options,
+    Control, Ended, Road, both, both_but_for_sharing, both_or_refused, control_library,
+    none_differs, options,
 };
 use super::steps;
 use super::walk_oracle::{self, Around, Item};
@@ -270,7 +271,7 @@ fn generated_forms_that_meet_compile_as_todays() {
     let mut ended = Ended::default();
     for seed in 0..3_000 {
         let text = Control::program(seed, true);
-        let same = match both_or_refused(&library.registry, options.clone(), false, &text) {
+        let same = match both_but_for_sharing(&library.registry, options.clone(), false, &text) {
             Ok(same) => same,
             Err(difference) => {
                 wrong.push(difference);
@@ -278,6 +279,9 @@ fn generated_forms_that_meet_compile_as_todays() {
             }
         };
         ended.count(&same);
+        if same.sharing {
+            println!("{text}\n--- other closed nodes are shared");
+        }
         match same.error {
             None if same.road == Road::New => taken.push(text),
             None => wrong.push(format!("{text}\n--- old road: {:?}", same.answer)),
@@ -287,6 +291,8 @@ fn generated_forms_that_meet_compile_as_todays() {
     }
     println!("{ended:?}");
     none_differs(&wrong);
+    // 2 of 10,000 when this was written: more is another cause.
+    assert!(ended.sharing <= 3, "{ended:?}");
     // The parser takes every program.
     assert_eq!(ended.unasked, 0, "{ended:?}");
     assert!(taken.len() >= 2_900, "{ended:?}");

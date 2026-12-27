@@ -265,6 +265,7 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
             road,
             answer,
             error,
+            ..
         }) => (road, answer, error),
         Err(difference) => panic!("{difference}"),
     };
