@@ -17009,7 +17009,8 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     Values, constructors, labels and opens have their resolution in the rows, and so in the tree.
     The body of a function or a case gets an instance of the type expected of it, as OCaml's does
     (compiler/ml/typecore.ml:4169, 4906; `Walker::give_type`): of two equal names the reads and the tools have to see
-    the same.
+    the same. That of an `async` function is the call around it, which has no row: its type, and what it is a promise
+    of, are in `Rows::promises`, as is the latter for an `await`.
 
 **From rows to the tree** (`bridge/rows.rs`).
 
@@ -17029,7 +17030,11 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     `open` (`Form::Open`, `ItemForm::Open`): nothing looks a name up in the tree, so an open is there only for the
     item reads and for editor tools. A local one is the body with `Texp_open` in `exp_extra`; its path is in
     `ExprRow::resolved`. That of an item is found by its place in `Scopes::opens`, whose rows are in the order of the
-    walk. `dict{..}` (`Form::Dict`), loops with `break` and `continue` (`Form::Loop`), `try` (`Form::Try`) and
+    walk.
+    `async` functions and `await` are calls of `unsafe_async` and `unsafe_await` as OCaml's front end writes them (`rows/promises.rs`):
+    the walk asks only for the unit of the two (134), so their externals are looked up there once a unit, and a unit
+    whose `Primitive_promise` has other values by these names takes the old road (`Missing::Async`).
+    `dict{..}` (`Form::Dict`), loops with `break` and `continue` (`Form::Loop`), `try` (`Form::Try`) and
     exceptions (`Form::LetException`, `ItemForm::Exception`, the constructor and the cases of one). An exception of
     the unit has the path of its binder, one of another unit that of its declaration. `exception F = E` has types of
     its own (compiler/ml/typedecl.ml:1704); which `E` it is `Rows::rebinds` says.

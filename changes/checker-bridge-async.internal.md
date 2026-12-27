@@ -1,0 +1,1 @@
+- Rust compiler: the new checker's typed tree has `async` functions and `await`, so a unit with them is compiled from it. A function that is an argument has the name of the parameter's type (`fn` for `type fn = int => int`) in that tree, as in today's checker's.

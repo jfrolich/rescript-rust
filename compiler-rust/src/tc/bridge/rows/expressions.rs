@@ -18,7 +18,7 @@ use crate::types::path::Path;
 use crate::types::tast_arena::{TCaseList, TExprList};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::{
-    convert_arg_label_for_ctx, make_none_constructor, make_some_constructor,
+    convert_arg_label_for_ctx, make_none_constructor, make_some_constructor, source_loc,
 };
 use crate::types::typedtree::{
     ApplyArg, Case, EnvRef, ExpExtra, Expression, ExpressionDesc, FunctionParam, Partial, Pattern,
@@ -84,7 +84,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         match asked(forms::expression(parsed, &expression.pexp_desc)) {
             Form::Ident(_) | Form::Constant(_) => {}
             Form::Braces(braces) => self.child(braces.expr),
-            Form::Constraint(inner) => self.child(inner),
+            Form::Constraint(inner) | Form::Await(inner) => self.child(inner),
             Form::Open(_, _, body) => self.child(body),
             Form::Let(_, bindings, below) => {
                 let bindings = parsed.vb_list(bindings);
@@ -202,6 +202,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 *self.typed.expr_mut(made[0]) = body;
                 return made[0];
             }
+            Form::Await(operand) => return self.awaited(node, operand, made[0], ty),
             Form::Ident(lid) => {
                 let (path, value) = self.value(Resolved(row.resolved));
                 ExpressionDesc::Texp_ident(path, lid, value)
@@ -231,7 +232,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     ExpressionDesc::Texp_let(recursive, bindings, made[written.len()])
                 }
             }
-            Form::Function(fun) => self.function(expression.pexp_loc, fun, row.resolved, made),
+            Form::Function(fun) => self.function(node, fun, row.resolved, made),
             Form::Apply(apply) => ExpressionDesc::Texp_apply {
                 funct: made[0],
                 args: match self.call(node) {
@@ -401,8 +402,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             let field = &fields[place];
             let optional = self.held.decls.members[member as usize].flags & MEMBER_OPTIONAL != 0;
             let value = if optional && !field.opt {
-                // `process_optional_label` (2609-2623).
-                let loc = self.parsed.get_expanded_expr(field.expr).pexp_loc;
+                // `process_optional_label` (2609-2623), before the value is typed.
+                let written = self.parsed.get_expanded_expr(field.expr);
+                let loc = source_loc(self.parsed, written);
                 self.some(value, loc)
             } else {
                 value
@@ -492,16 +494,17 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         }
     }
 
-    /// `Pexp_fun` (compiler/ml/typecore.ml:3888-4250) at `loc`. `partial` is its first
+    /// `Pexp_fun` (compiler/ml/typecore.ml:3888-4250) at `node`. `partial` is its first
     /// entry in `Rows::partial`; `made` the defaults in their order, then the body. 1 step
     /// a parameter and [`Builder::pattern`].
     fn function(
         &mut self,
-        loc: LocIdx,
+        node: ExprIdx,
         fun: &'b PexpFun,
         mut partial_at: u32,
         made: &[TExprIdx],
     ) -> ExpressionDesc {
+        let loc = self.parsed.get_expanded_expr(node).pexp_loc;
         let written = self.parsed.nary_fun_params(fun);
         let prepared = self.parsed.nary_fun_default_bindings(fun);
         let (&body, defaults) = made.split_last().expect("a body");
@@ -543,8 +546,16 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 fp_has_default: false,
             });
         }
+        let mut body = match fun.is_async {
+            true => self.async_body(
+                node,
+                &written[0],
+                prepared.map(|prepared| &prepared[0]),
+                body,
+            ),
+            false => body,
+        };
         // 4178-4190: the first default is the outermost.
-        let mut body = body;
         for binding in lets.into_iter().rev() {
             let ty = self.typed.expr(body).exp_type;
             let bindings = self.typed.push_value_bindings([binding]);
@@ -554,7 +565,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         ExpressionDesc::Texp_function {
             params: self.typed.push_function_params(params),
             body,
-            async_: false,
+            async_: fun.is_async,
         }
     }
 
