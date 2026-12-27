@@ -9777,6 +9777,20 @@ fn proper_exp_loc(ta: &TypedArena, exp: &Expression) -> LocIdx {
         .unwrap_or(exp.exp_loc)
 }
 
+/// The second half of OCaml's `type_argument` (typecore.ml:4361-4364): the type
+/// an argument got against the type it is given to. A clash is reported at
+/// the argument, not at what it is an argument of.
+/// Cost: a unification, and a look at the argument's constraints.
+fn unify_argument(
+    tctx: &mut TypeCheckContext<'_>,
+    argument: &Expression,
+    expected_ty: TypeExprRef,
+    context: Option<ClashSite>,
+) -> TypeCoreResult<()> {
+    let loc = proper_exp_loc(&tctx.typed, argument);
+    unify_expression_types(tctx, loc, argument.exp_type, expected_ty, context)
+}
+
 /// OCaml `rue` (typecore.ml:2606-2608): `unify_exp` of the expression's
 /// type with `instance env ty_expected`, whose copy adds to an instance set
 /// under local constraints.
@@ -14618,7 +14632,7 @@ fn type_construct(
     {
         let arg_expr = tctx.arena.get_expanded_expr(*arg_idx);
         let typed_arg = type_expect_with_recarg(tctx, env, arg_expr, *arg_ty, None, recarg)?;
-        unify_expression_types(tctx, loc, typed_arg.exp_type, *arg_ty0, None)?;
+        unify_argument(tctx, &typed_arg, *arg_ty0, None)?;
         typed_args.push(typed_arg);
     }
 
@@ -14695,7 +14709,7 @@ fn type_variant(
 
         if let Some((arg_ty, arg_ty0)) = expected_payload {
             let typed_arg = type_expect(tctx, env, arg_expr, arg_ty, None)?;
-            unify_expression_types(tctx, loc, typed_arg.exp_type, arg_ty0, None)?;
+            unify_argument(tctx, &typed_arg, arg_ty0, None)?;
             return Ok({
                 let typed_node = Expression::new(
                     ExpressionDesc::Texp_variant(
@@ -15945,13 +15959,7 @@ fn type_record(
             // OCaml `type_argument`: after typing against `ty_expected'`, unify with
             // a fresh `instance` of that type to preserve sharing behavior.
             let field_input_ty_inst = crate::types::ctype::instance_in(ctx, env, field_input_ty);
-            unify_expression_types(
-                tctx,
-                loc,
-                typed_expr.exp_type,
-                field_input_ty_inst,
-                field_context,
-            )?;
+            unify_argument(tctx, &typed_expr, field_input_ty_inst, field_context)?;
             Ok((label_desc, field_input_ty, less_general_expected_ty, poly_field, typed_expr))
         })();
         ctx.end_def();
@@ -17044,7 +17052,7 @@ fn type_constraint(
     // Non-rue handlers (tuple, array, construct) use instance_if_generic
     // to avoid corrupting the generic type.
     let typed_inner = type_expect(tctx, env, inner_expr, ctype_ty, None)?;
-    unify_expression_types(tctx, loc, typed_inner.exp_type, arg_unify_ty, None)?;
+    unify_argument(tctx, &typed_inner, arg_unify_ty, None)?;
 
     rue_unify(tctx, env, loc, result_ty, expected_ty, context)?;
 
