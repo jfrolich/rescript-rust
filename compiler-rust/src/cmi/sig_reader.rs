@@ -749,8 +749,19 @@ impl<'a> SigReadContext<'a> {
 
     /// Read a type_desc.
     ///
-    /// Tags:
-    /// Read a type_desc.
+    /// The cells that OCaml changes while it types, and what a file holds of them. The
+    /// signature is copied before it is written (`Subst.for_saving`, compiler/ml/subst.ml).
+    ///
+    /// | Cell | In a file | Read |
+    /// |---|---|---|
+    /// | `type_expr.desc`, `Tlink` | in the copy of a variant met twice (subst.ml:189) | kept, `repr` follows it |
+    /// | `type_expr.desc`, `Tsubst` | no, only during a copy | as a link |
+    /// | `Reither`'s `row_field option ref` | set for a tag without a type that a constraint required or left out (`copy_row`, btype.ml:378) | followed, no link is kept |
+    /// | `Tfield`'s `field_mutability ref` | a cell of its own (`dup_mutability`) | links followed, cells shared as in the file |
+    /// | `Tconstr`'s `abbrev_memo ref` | always `Mnil` | dropped, it is a memo |
+    /// | `Type_variant`'s `layout_ref` | always `Complete` | shared as in the file, `Pending` panics |
+    ///
+    /// The name of a row is no cell, and an arrow has none.
     ///
     /// Constants and non-constants numbered separately:
     /// Constant:      Tnil = Int(0)
@@ -1011,31 +1022,40 @@ impl<'a> SigReadContext<'a> {
     ///
     /// Rabsent is the only constant (Int(0)).
     /// Non-constants: Rpresent = Block(0), Reither = Block(1).
+    ///
+    /// The field read is what its links lead to (`Btype.row_field_repr`, compiler/ml/btype.ml),
+    /// see [`Self::read_type_desc`] for the other cells. The types of a tag that turns out
+    /// without one are not read: the file holds them as the typing left them, not as a copy.
     fn read_row_field(&mut self, value: &OcamlValue) -> RowField {
-        match value {
-            OcamlValue::Int(0) => RowField::Rabsent,
-            OcamlValue::Block(0, fields) => {
-                let ty = fields[0].as_option().map(|te| self.read_type_expr(te));
-                RowField::Rpresent(ty)
-            }
-            OcamlValue::Block(1, fields) => {
-                let constant = fields[0].as_bool();
-                let types: Vec<TypeExprRef> = fields[1]
-                    .as_list()
-                    .iter()
-                    .map(|te| self.read_type_expr(te))
-                    .collect();
-                let matched = fields[2].as_bool();
-                // Skip the row_field option ref (fields[3])
-                let link = crate::types::type_expr::RowFieldRef::null();
-                RowField::Reither {
-                    constant,
-                    types,
-                    matched,
-                    link,
+        // The types along the links, the outermost first.
+        let mut types: Vec<&OcamlValue> = Vec::new();
+        let mut field = value;
+        loop {
+            match field {
+                OcamlValue::Block(0, fields) => {
+                    let ty = fields[0].as_option();
+                    let ty = ty.map(|ty| types.first().copied().unwrap_or(ty));
+                    return RowField::Rpresent(ty.map(|ty| self.read_type_expr(ty)));
                 }
+                OcamlValue::Block(1, fields) => {
+                    types.extend(fields[1].as_list());
+                    if let Some(linked) = fields[3].as_block().1[0].as_option() {
+                        field = linked;
+                        continue;
+                    }
+                    return RowField::Reither {
+                        constant: fields[0].as_bool(),
+                        types: types
+                            .into_iter()
+                            .map(|ty| self.read_type_expr(ty))
+                            .collect(),
+                        matched: fields[2].as_bool(),
+                        link: crate::types::type_expr::RowFieldRef::null(),
+                    };
+                }
+                // Int(0), or a tag of no known constructor.
+                _ => return RowField::Rabsent,
             }
-            _ => RowField::Rabsent, // fallback
         }
     }
 }
@@ -1761,6 +1781,64 @@ mod tests {
             member = ctx.repr(body);
         }
         assert_eq!(member, object);
+    }
+
+    /// `tests/fixtures/ClosedTags.cmi` is the file `bsc -w -a ClosedTags.res` of the OCaml
+    /// compiler writes for
+    ///
+    /// ```rescript
+    /// type s<'x> constraint 'x = [< #A(int) | #B]
+    /// type left_out<'b> = s<[< #A(int) | #Z] as 'b>
+    /// type r<'x> constraint 'x = [> #P | #T(int)]
+    /// type required<'b> = r<[< #P | #Q | #T(int)] as 'b>
+    /// ```
+    ///
+    /// `#Z` and `#P` are possible in the row, and what the constraint made of them is
+    /// behind their link. `#T` is written as required: only a tag without a type keeps it.
+    #[test]
+    fn a_tag_of_an_ocaml_file_is_what_its_link_leads_to() {
+        use crate::types::decl::SignatureItem;
+        let bytes = include_bytes!("../../tests/fixtures/ClosedTags.cmi");
+        let cmi = crate::cmi::cmi_format::read_cmi_from_bytes(bytes, "ClosedTags.cmi").unwrap();
+        let ctx = TypeContext::new(Arc::new(crate::context::IdGenerator::new()));
+        let signature = SigReadContext::new(&ctx).read_signature(&cmi.cmi_sign);
+        let field = |name: &str, tag: &str| {
+            let parameter = signature
+                .iter()
+                .find_map(|item| match item {
+                    SignatureItem::SigType(id, decl, _) if id.name() == name => {
+                        Some(ctx.repr(decl.type_params[0]))
+                    }
+                    _ => None,
+                })
+                .expect("the type");
+            let desc = ctx.get_desc(parameter);
+            let TypeDesc::Tvariant(row) = &*desc else {
+                panic!("a variant");
+            };
+            let fields = ctx.row_desc(row).row_fields.clone();
+            let (_, field) = fields
+                .iter()
+                .find(|(label, _)| label == tag)
+                .expect("the tag");
+            field.clone()
+        };
+        assert!(matches!(field("left_out", "Z"), RowField::Rabsent));
+        assert!(
+            matches!(field("left_out", "A"), RowField::Reither { types, .. } if !types.is_empty())
+        );
+        assert!(matches!(field("required", "P"), RowField::Rpresent(None)));
+        let RowField::Rpresent(Some(payload)) = field("required", "T") else {
+            panic!("a required tag with a type");
+        };
+        let payload = ctx.get_desc(ctx.repr(payload));
+        assert!(
+            matches!(&*payload, TypeDesc::Tconstr { path, .. } if path.same(&crate::types::predef::path_int()))
+        );
+        assert!(matches!(
+            field("required", "Q"),
+            RowField::Reither { constant: true, .. }
+        ));
     }
 
     /// `Ast_payload.semantic_string_of_payload` reads braces and backquoted

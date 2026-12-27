@@ -52,7 +52,8 @@ pub fn is_tconstr(ctx: &TypeContext, t: TypeExprRef) -> bool {
 /// chain are those of the tag. Whatever renames, copies, publishes or collects from the
 /// types of a row reads each field through this or [`row_field_repr_ref`]: a type behind
 /// a link that a walk misses is seen by the next reader. The field as the row holds it is
-/// read only where OCaml does:
+/// read only where OCaml does (a compiled file of OCaml has links too, which its reader
+/// follows: `read_row_field`, `cmi/sig_reader.rs`):
 /// - a copy keeps a field resolved to `Rpresent None` or `Rabsent` (`Btype.copy_row`,
 ///   compiler/ml/btype.ml:378), for the readers below;
 /// - a coercion to a variant, `string` or `int` (compiler/ml/variant_coercion.ml:239,
