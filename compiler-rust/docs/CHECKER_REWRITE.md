@@ -17007,6 +17007,9 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     (`Annot::use_type`, which notes it in `ForeignTypes::named`), whatever becomes of it: a node has one type, and in
     `({(0: M.t)}: u)` it is `u`. Without this read a build after a change of `M.t` accepted what a clean one refuses.
     Values, constructors, labels and opens have their resolution in the rows, and so in the tree.
+    The body of a function or a case gets an instance of the type expected of it, as OCaml's does
+    (compiler/ml/typecore.ml:4169, 4906; `Walker::give_type`): of two equal names the reads and the tools have to see
+    the same.
 
 **From rows to the tree** (`bridge/rows.rs`).
 

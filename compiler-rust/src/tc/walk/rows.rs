@@ -146,6 +146,16 @@ impl Rows {
         }
     }
 
+    /// The type of a node that was left is `ty`, not its own: another name of an equal
+    /// type (`Walker::give_type`). O(1).
+    pub fn set_type(&mut self, node: ExprIdx, ty: Ty) {
+        let row = match node.0.checked_sub(SHARED_EXPRESSION_BASE) {
+            Some(slot) => &mut self.shared[slot as usize],
+            None => &mut self.exprs[node.0 as usize],
+        };
+        row.ty = ty;
+    }
+
     /// Whether `node` had a row before; its type can still be missing then
     /// (`Walker::settle_pattern`), its place in the pool not. Amortized O(1), no step.
     #[inline]
