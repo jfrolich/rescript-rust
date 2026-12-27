@@ -1467,7 +1467,7 @@ pub(crate) fn rewrite_type_paths_in_place(
             }
             rewrite_type_paths_in_place(ctx, row.row_more, visited, rewrite);
             for (_, field) in &row.row_fields {
-                match field {
+                match &*crate::types::btype::row_field_repr_ref(ctx, field) {
                     RowField::Rpresent(Some(ty)) => {
                         rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
                     }

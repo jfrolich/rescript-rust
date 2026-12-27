@@ -48,7 +48,19 @@ pub fn is_tconstr(ctx: &TypeContext, t: TypeExprRef) -> bool {
 
 /// Get the representative of a row field.
 ///
-/// This follows the `link` chain in `Reither` fields.
+/// This follows the `link` chain in `Reither` fields, and the types of every field of the
+/// chain are those of the tag. Whatever renames, copies, publishes or collects from the
+/// types of a row reads each field through this or [`row_field_repr_ref`]: a type behind
+/// a link that a walk misses is seen by the next reader. The field as the row holds it is
+/// read only where OCaml does:
+/// - a copy keeps a field resolved to `Rpresent None` or `Rabsent` (`Btype.copy_row`,
+///   compiler/ml/btype.ml:378), for the readers below;
+/// - a coercion to a variant, `string` or `int` (compiler/ml/variant_coercion.ml:239,
+///   compiler/core/matching_polyfill.ml:29-49);
+/// - a record spread, whose copy keeps the link (compiler/ml/record_type_spread.ml:56);
+/// - GenType (compiler/gentype/TranslateTypeExprFromTypes.ml:445-466).
+///
+/// The rows of a frozen graph have no links.
 pub fn row_field_repr(ctx: &TypeContext, field: &RowField) -> RowField {
     // OCaml btype.ml `row_field_repr_aux`: accumulate the `Reither` types
     // along the link chain, outermost first.

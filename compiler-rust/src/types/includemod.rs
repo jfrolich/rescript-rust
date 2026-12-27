@@ -3252,7 +3252,7 @@ fn rewrite_substituted_type_paths(
             }
             let row = crate::types::btype::row_repr(type_ctx, &row0);
             for (_, field) in &row.row_fields {
-                match field {
+                match &*crate::types::btype::row_field_repr_ref(type_ctx, field) {
                     RowField::Rpresent(Some(arg)) => {
                         rewrite_substituted_type_paths(type_ctx, *arg, subst, seen)
                     }
