@@ -627,7 +627,7 @@ impl ForeignTypes {
     }
 
     /// The spelling of the last of `modules`, the modules of a path in order
-    /// (`Scopes::type_path`), or `NONE` when none is an alias: what a type
+    /// (`Scopes::lookup_path`), or `NONE` when none is an alias: what a type
     /// read from it is spelled with, and `scope::Open::root` of an open of
     /// it. The path starts with the spelling of the open its first module was
     /// found through. `open` is that of the last component when `modules` is

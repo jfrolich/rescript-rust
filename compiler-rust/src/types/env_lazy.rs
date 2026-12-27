@@ -2256,9 +2256,19 @@ fn build_local_module_components(
             ctx,
         );
     }
-    if raw_sig.len() != qualified_sig.len() {
-        return None;
-    }
+    // The signature an alias is scraped to is strengthened, in both tables below
+    // (compiler/ml/env.ml:1440-1446, 1640).
+    let raw_sig = if matches!(md.md_type, ModuleType::MtyAlias(..))
+        && (0..raw_sig.len()).any(|at| super::decl::strengthening_drops(&raw_sig, at))
+    {
+        (0..raw_sig.len())
+            .filter(|&at| !super::decl::strengthening_drops(&raw_sig, at))
+            .map(|at| raw_sig[at].clone())
+            .collect()
+    } else {
+        raw_sig
+    };
+    debug_assert_eq!(raw_sig.len(), qualified_sig.len());
     let shared_source_prefix = source_prefix.map(|source| Arc::new(*source));
     if let Some(source) = shared_source_prefix.as_ref()
         && !source.same(access_path)

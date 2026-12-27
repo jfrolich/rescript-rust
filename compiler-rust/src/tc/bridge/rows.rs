@@ -3,6 +3,7 @@
 //! parse tree, facts from the worker, declarations from the publication.
 
 mod builder;
+mod derived;
 mod expressions;
 mod patterns;
 mod raw;
@@ -21,6 +22,7 @@ use super::forms::{self, ItemForm, Missing, asked};
 use super::members::external;
 use super::to_old::own_signature;
 use super::types::Types;
+use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::ident::Ident;
 use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION_BASE};
 use crate::parser::ast::{self, RecFlag};
@@ -69,6 +71,7 @@ enum ItemDesc {
     /// after it and to other units (decision 182).
     Included(TypedValueDescription, ValueDescription, SignatureItem),
     Let(RecFlag, TVbList),
+    Derived(DerivedIdx),
     Evaluated(TExprIdx, ast::Attributes),
     Attribute(ast::Attribute),
 }
@@ -106,6 +109,7 @@ impl Tree for (Structure, Env) {
                     ItemDesc::Let(recursive, bindings) => {
                         StructureItemDesc::Tstr_value(recursive, bindings)
                     }
+                    ItemDesc::Derived(idx) => StructureItemDesc::Tstr_derived(idx),
                     ItemDesc::Evaluated(expression, attributes) => {
                         StructureItemDesc::Tstr_eval(expression, attributes)
                     }
@@ -145,7 +149,10 @@ impl Tree for TypedSignature {
                     ItemDesc::Attribute(attribute) => {
                         TypedSignatureItemDesc::Tsig_attribute(attribute)
                     }
-                    ItemDesc::Let(..) | ItemDesc::Evaluated(..) | ItemDesc::Included(..) => {
+                    ItemDesc::Let(..)
+                    | ItemDesc::Derived(_)
+                    | ItemDesc::Evaluated(..)
+                    | ItemDesc::Included(..) => {
                         unreachable!("an interface has no expression and no `include`")
                     }
                 },
@@ -163,8 +170,8 @@ impl Tree for TypedSignature {
 /// of it is made, since [`tree`] cannot decline (decision 162). Every item, every node
 /// the walk left, every pattern and every descriptor of its types is put to [`forms`], whose
 /// answers [`tree`] is built from. 1 step each, one load of the syntax for an expression,
-/// and `Checked::report`.
-pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing> {
+/// `Publisher::names_all` and `Checked::report`.
+pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Missing> {
     #[cfg(test)]
     let tick = crate::tc::steps::tick;
     #[cfg(not(test))]
@@ -214,6 +221,10 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
     // What the syntax and the patterns do not tell: see `Missing::Exception`.
     if rows.unbridged {
         return Some(Missing::Exception);
+    }
+    let worker = checked.worker();
+    if !(worker.publisher).names_all(&worker.scopes, &worker.st.foreign) {
+        return Some(Missing::Unnamed);
     }
     match checked.report(unit) {
         Ok(warnings) if warnings.is_empty() => None,
@@ -367,7 +378,7 @@ pub(crate) fn tree<T: Tree>(
                 desc
             }
             ItemForm::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
-            ItemForm::Values(recursive, bindings) => {
+            item @ (ItemForm::Values(..) | ItemForm::Derived(_)) => {
                 let end = *ends.next().expect("a row an item") as usize;
                 for &binder in &held.w.exports[bound..end] {
                     signature.push(match exported(held.scopes, binder) {
@@ -381,7 +392,16 @@ pub(crate) fn tree<T: Tree>(
                     });
                 }
                 bound = end;
-                ItemDesc::Let(recursive, builder.items(bindings))
+                match item {
+                    ItemForm::Values(recursive, bindings) => {
+                        ItemDesc::Let(recursive, builder.items(bindings))
+                    }
+                    ItemForm::Derived(idx) => {
+                        builder.derived(idx);
+                        ItemDesc::Derived(idx)
+                    }
+                    _ => unreachable!("the arm's pattern"),
+                }
             }
             ItemForm::Evaluated(expression, attributes) => {
                 ItemDesc::Evaluated(builder.expression(expression), attributes.clone())

@@ -8,10 +8,11 @@ use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, NOT_LOCAL,
 use super::decl_oracle::{
     Library, NewSide, parsed, todays_answer_opened, unit_of, without_positions,
 };
+use super::foreign::ForeignType;
 use super::graph::{ARROW, CONSTR, NONE, Ty, VAR};
 use super::publication::publish_unit;
 use super::scope::Binder;
-use super::unit::{self, Item, Opens, Unit};
+use super::unit::{self, Item, Opens, Unit, Worker};
 use super::walk_oracle::{self, Around, values_of};
 use super::{Stop, member_oracle, steps};
 use crate::cmi::persistent_env::{ModuleRegistry, PersistentEnv};
@@ -61,6 +62,93 @@ fn held<T>(
     let result = result.map(|()| read(side, &unit));
     side.worker.reset();
     result
+}
+
+/// A type of another unit has a path when modules alone are around its declaration; one of
+/// a module type has none.
+#[test]
+fn a_type_declared_in_a_module_type_has_no_path() {
+    let library = Library::new(&[(
+        "Dep",
+        "module type S = {type t = A\nmodule I: {type t = B}}\nmodule M = {module N = {type t = C}}\nmodule K = M.N",
+    )]);
+    let mut side = library.worker();
+    for text in ["let a = Dep.M.N.C", "let a = Dep.K.C"] {
+        let done = walked(&mut side, &[], text, |side| {
+            let Worker {
+                publisher,
+                scopes,
+                st,
+                ..
+            } = &mut side.worker;
+            assert!(publisher.names_all(scopes, &st.foreign), "{text}");
+            let row = *st.foreign.rows.last().expect("a type of Dep");
+            let segment = scopes.units[row.unit as usize].segment.clone();
+            let named = (0..segment.type_declarations.len() as u32).map(|declaration| {
+                *st.foreign.rows.last_mut().expect("the same") = ForeignType {
+                    declaration,
+                    instance: NONE,
+                    ..row
+                };
+                publisher.names_all(scopes, &st.foreign)
+            });
+            let named: Vec<bool> = named.collect();
+            *st.foreign.rows.last_mut().expect("the same") = row;
+            named
+        });
+        let named = done.expect(text);
+        let count = |answer| named.iter().filter(|&&named| named == answer).count();
+        assert_eq!([count(true), count(false)], [1, 2], "{text}");
+    }
+}
+
+/// The modules around the types are walked once, not once a type, through an alias too.
+#[test]
+fn whether_types_have_a_path_is_linear() {
+    let thread = std::thread::Builder::new().stack_size(1 << 30);
+    thread.spawn(have_a_path).unwrap().join().unwrap();
+}
+
+fn have_a_path() {
+    const DEPTH: usize = 50;
+    for alias in [false, true] {
+        for n in [1_000u64, 10_000] {
+            let mut dep: String = (0..DEPTH)
+                .map(|at| format!("module M{at} = {{\n"))
+                .collect();
+            dep.extend((0..n).map(|at| format!("type t{at}\n")));
+            dep.push_str(&"}\n".repeat(DEPTH));
+            dep.push_str("module K = M0\n");
+            let library = Library::new(&[("Dep", &dep)]);
+            let mut side = library.worker();
+            let first = if alias { "K" } else { "M0" };
+            let inner: String = (1..DEPTH).map(|at| format!(".M{at}")).collect();
+            let mut text = format!("open Dep.{first}{inner}\n");
+            text.extend((0..n).map(|at| format!("type u{at} = t{at}\n")));
+            let asked = walked(&mut side, &[], &text, |side| {
+                let worker = &mut side.worker;
+                // One through an alias has a row for its declaration as well.
+                let rows = worker.st.foreign.rows.len() as u64;
+                assert!((n..=2 * n).contains(&rows), "{rows}");
+                let steps = [(); 2].map(|()| {
+                    steps::scope(|| {
+                        let publisher = &mut worker.publisher;
+                        assert!(publisher.names_all(&worker.scopes, &worker.st.foreign));
+                    })
+                });
+                (rows, steps)
+            });
+            let (rows, [first, again]) = asked.expect("checked");
+            println!("alias {alias}, {n}, {rows} rows: {first} {again}");
+            let depth = DEPTH as u64;
+            // `Places::new`, once a worker and unit: the types, the modules and the alias.
+            let items = n + depth + 1;
+            assert!(
+                first <= items + rows + 4 * depth && again <= rows + 2 * depth,
+                "{first} {again}"
+            );
+        }
+    }
 }
 
 /// The exported values of the unit held, in order: binder and type.
