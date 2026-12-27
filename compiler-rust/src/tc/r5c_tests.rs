@@ -316,7 +316,7 @@ fn converted_types_print_as_todays() {
         });
         let agreed = agreed(&library, &opens, texts);
         println!("{around:?}: {agreed} of 3000 compared");
-        assert!(agreed >= 300, "{around:?}: {agreed}");
+        assert_eq!(agreed, 3_000, "{around:?}");
     }
 }
 
@@ -466,7 +466,8 @@ fn a_conversion_keeps_the_nodes() {
         }
     }
     println!("{units} units, {twins} with two nodes of one type");
-    assert!(units >= 1_000 && twins >= 100, "{units} {twins}");
+    // Every unit is accepted, as its items are; 1,820 of them had two such nodes.
+    assert!(units == 9_000 && twins >= 1_500, "{units} {twins}");
 
     let cyclic = "type p<'a> = int\nlet f = (x: (p<('b, 'c)> as 'b), y: 'c) => (x, y)";
     let met = walked(&mut side, &[], cyclic, compared_nodes).expect("accepted");
