@@ -25725,122 +25725,7 @@ pub(crate) fn strengthen_type_decl_with_shared_prefix(
     strengthened
 }
 
-fn strengthen_sig_for_module_access_path(
-    ctx: &crate::types::context::TypeContext,
-    module_access_path: &Path,
-    sig_items: &[crate::types::decl::SignatureItem],
-) -> crate::types::decl::Signature {
-    let module_access_path = &Arc::new(*module_access_path);
-    let mut strengthened = Vec::with_capacity(sig_items.len());
-    let mut runtime_pos = 0i32;
-
-    let mut index = 0usize;
-    while index < sig_items.len() {
-        let item = &sig_items[index];
-        if let crate::types::decl::SignatureItem::SigType(id, decl, _) = item
-            && matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract)
-            && let Some(crate::types::decl::SignatureItem::SigType(next_id, next_decl, _)) =
-                sig_items.get(index + 1)
-            && next_decl.type_private == crate::types::PrivateFlag::Private
-            && id.name().strip_suffix("#row") == Some(next_id.name())
-        {
-            index += 1;
-            continue;
-        }
-        match item {
-            crate::types::decl::SignatureItem::SigValue(id, desc) => {
-                strengthened.push(crate::types::decl::SignatureItem::SigValue(
-                    *id,
-                    desc.clone(),
-                ));
-                if !matches!(desc.val_kind, crate::types::decl::ValueKind::ValPrim(_)) {
-                    runtime_pos += 1;
-                }
-            }
-            crate::types::decl::SignatureItem::SigType(id, decl, rec_status) => {
-                // OCaml compiler/ml/mtype.ml:56-71 strengthens type
-                // declarations by adding a self manifest at `Pdot(p, id)`.
-                strengthened.push(crate::types::decl::SignatureItem::SigType(
-                    *id,
-                    std::sync::Arc::new(strengthen_type_decl_with_shared_prefix(
-                        ctx,
-                        module_access_path,
-                        id,
-                        decl,
-                    )),
-                    *rec_status,
-                ));
-            }
-            crate::types::decl::SignatureItem::SigTypext(id, ext, ext_status) => {
-                strengthened.push(crate::types::decl::SignatureItem::SigTypext(
-                    *id,
-                    ext.clone(),
-                    *ext_status,
-                ));
-                runtime_pos += 1;
-            }
-            crate::types::decl::SignatureItem::SigModule(id, md, rec_status) => {
-                // OCaml compiler/ml/mtype.ml:76-80 calls
-                // `strengthen_decl ~aliasable` while walking the signature, and
-                // compiler/ml/mtype.ml:98-102 replaces non-alias child modules
-                // with `Mty_alias(Mta_present, Pdot(p, id, pos))` immediately.
-                // Do this before any component substitution so parent-level
-                // rewrites cannot descend into nested signatures that OCaml has
-                // already hidden behind the child alias thunk.
-                let mut strengthened_md = md.clone();
-                if !matches!(
-                    strengthened_md.md_type,
-                    crate::types::decl::ModuleType::MtyAlias(..)
-                ) {
-                    strengthened_md.md_type = crate::types::decl::ModuleType::MtyAlias(
-                        crate::types::decl::AliasPresence::MtaPresent,
-                        std::sync::Arc::new(ctx.dotted_from_ident(
-                            module_access_path.clone(),
-                            *id,
-                            runtime_pos,
-                        )),
-                    );
-                }
-                strengthened.push(crate::types::decl::SignatureItem::SigModule(
-                    *id,
-                    strengthened_md,
-                    *rec_status,
-                ));
-                runtime_pos += 1;
-            }
-            crate::types::decl::SignatureItem::SigModtype(id, decl) => {
-                // OCaml compiler/ml/mtype.ml:83-91 gives abstract module
-                // types a manifest `Mty_ident(Pdot(p, id, nopos))`.
-                let mut strengthened_decl = decl.clone();
-                if strengthened_decl.mtd_type.is_none() {
-                    strengthened_decl.mtd_type = Some(crate::types::decl::ModuleType::MtyIdent(
-                        ctx.dotted_from_ident(
-                            module_access_path.clone(),
-                            *id,
-                            crate::types::path::NOPOS,
-                        ),
-                    ));
-                }
-                strengthened.push(crate::types::decl::SignatureItem::SigModtype(
-                    *id,
-                    strengthened_decl,
-                ));
-            }
-            crate::types::decl::SignatureItem::SigClass => {
-                strengthened.push(crate::types::decl::SignatureItem::SigClass);
-                runtime_pos += 1;
-            }
-            crate::types::decl::SignatureItem::SigClassType => {
-                strengthened.push(crate::types::decl::SignatureItem::SigClassType);
-            }
-        }
-        index += 1;
-    }
-
-    strengthened
-}
-
-fn strengthen_sig_module_decls_for_module_access_path(
+pub(super) fn strengthen_sig_module_decls_for_module_access_path(
     sig_items: &mut [crate::types::decl::SignatureItem],
     module_access_path: &Path,
     ctx: &TypeContext,
@@ -26839,9 +26724,11 @@ fn build_functor_application_components(
         crate::types::decl::ModuleType::MtySignature(sig) => ((**sig).clone(), None),
         _ => env.resolve_module_type(&applied_mty, pers_env, ctx, cache_mode)?,
     };
+    let last_alias = end_of_alias_type(&applied_mty, env, pers_env, ctx);
     let sig = qualify_resolved_signature_for_local_components(
         module_path,
         &applied_mty,
+        last_alias.as_ref(),
         &raw_sig,
         resolved_name.as_deref(),
         pers_env,
@@ -27491,6 +27378,7 @@ fn rewrite_alias_pdot_target(
 fn qualify_resolved_signature_for_access_path_inner(
     access_path: &Path,
     mty: &crate::types::decl::ModuleType,
+    last_alias: Option<&Path>,
     resolved_sig: &crate::types::decl::Signature,
     resolved_name: Option<&str>,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
@@ -27541,25 +27429,6 @@ fn qualify_resolved_signature_for_access_path_inner(
             PathView::Pident(id),
         ) if id.is_persistent() && !target.same(access_path)
     );
-    let mut alias_module_strengthen_path = None;
-    if matches!(mty, crate::types::decl::ModuleType::MtyAlias(..)) {
-        let strengthen_path = match mty {
-            crate::types::decl::ModuleType::MtyAlias(_, target)
-                if !alias_requires_exact_persistent_prefix =>
-            {
-                // OCaml compiler/ml/env.ml:1435-1444 scrapes an alias by
-                // strengthening the resolved module type at the alias target
-                // path, and compiler/ml/mtype.ml:32-49 leaves value
-                // descriptions unchanged. The later env.ml:1529-1538
-                // `prefix_idents` pass only substitutes bound identifiers for
-                // the selected component path.
-                target
-            }
-            _ => access_path,
-        };
-        alias_module_strengthen_path = Some(*strengthen_path);
-        sig = strengthen_sig_for_module_access_path(ctx, strengthen_path, &sig);
-    }
     // OCaml compiler/ml/subst.ml:69-84 and subst.ml:87-100 rewrite module
     // and type paths structurally; applicative family paths remain under
     // `Pdot(Papply(...), type_name)`. Do not rebind those paths to the selected
@@ -27695,11 +27564,11 @@ fn qualify_resolved_signature_for_access_path_inner(
             PathView::Papply(_, _) => {}
         }
     }
-    if let Some(strengthen_path) = alias_module_strengthen_path.as_ref() {
-        strengthen_sig_module_decls_for_module_access_path(&mut sig, strengthen_path, ctx);
-    }
     crate::cmi::persistent_env::substitute_type_paths_in_sig(&sig, access_path, ctx);
     crate::cmi::persistent_env::substitute_sig_decl_paths_in_place(&mut sig, access_path, ctx);
+    if let Some(last_alias) = last_alias {
+        super::env_lazy::strengthen_scraped_signature(&mut sig, access_path, last_alias, ctx);
+    }
     if force_generalize_values {
         crate::types::ctype::force_generalize_signature_values(ctx, &sig);
     }
@@ -27709,6 +27578,7 @@ fn qualify_resolved_signature_for_access_path_inner(
 pub(crate) fn qualify_resolved_signature_for_access_path(
     access_path: &Path,
     mty: &crate::types::decl::ModuleType,
+    last_alias: Option<&Path>,
     resolved_sig: &crate::types::decl::Signature,
     resolved_name: Option<&str>,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
@@ -27717,6 +27587,7 @@ pub(crate) fn qualify_resolved_signature_for_access_path(
     qualify_resolved_signature_for_access_path_inner(
         access_path,
         mty,
+        last_alias,
         resolved_sig,
         resolved_name,
         pers_env,
@@ -27728,6 +27599,7 @@ pub(crate) fn qualify_resolved_signature_for_access_path(
 pub(crate) fn qualify_resolved_signature_for_local_components(
     access_path: &Path,
     mty: &crate::types::decl::ModuleType,
+    last_alias: Option<&Path>,
     resolved_sig: &crate::types::decl::Signature,
     resolved_name: Option<&str>,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
@@ -27736,12 +27608,27 @@ pub(crate) fn qualify_resolved_signature_for_local_components(
     qualify_resolved_signature_for_access_path_inner(
         access_path,
         mty,
+        last_alias,
         resolved_sig,
         resolved_name,
         pers_env,
         ctx,
         false,
     )
+}
+
+/// Where the alias `mty` ends ([`super::env_lazy::end_of_aliases`], with its
+/// cost); `None` for a module type that is no alias.
+pub(super) fn end_of_alias_type(
+    mty: &crate::types::decl::ModuleType,
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    ctx: &crate::types::context::TypeContext,
+) -> Option<Path> {
+    let crate::types::decl::ModuleType::MtyAlias(_, target) = mty else {
+        return None;
+    };
+    Some(super::env_lazy::end_of_aliases(target, env, pers_env, ctx))
 }
 
 pub(crate) fn build_qualified_signature_for_access_path(
@@ -27753,9 +27640,11 @@ pub(crate) fn build_qualified_signature_for_access_path(
     cache_mode: ComponentLookupApi,
 ) -> Option<crate::types::decl::Signature> {
     let (sig, resolved_name) = env.resolve_module_type(mty, pers_env, ctx, cache_mode)?;
+    let last_alias = end_of_alias_type(mty, env, pers_env, ctx);
     Some(qualify_resolved_signature_for_access_path(
         access_path,
         mty,
+        last_alias.as_ref(),
         &sig,
         resolved_name.as_deref(),
         pers_env,
@@ -28017,9 +27906,6 @@ fn build_module_signature_for_path(
             let (sig, resolved_name) =
                 env.resolve_module_type(&md.md_type, pers_env, ctx, cache_mode)?;
             let mut sig = copy_lookup_signature_for_subst(&sig, ctx);
-            if matches!(&md.md_type, crate::types::decl::ModuleType::MtyAlias(..)) {
-                sig = strengthen_sig_for_module_access_path(ctx, &access_path, &sig);
-            }
             let mut should_rebind_direct_type_family =
                 should_rebind_direct_sig_type_family(&md.md_type, &access_path);
             if module_type_has_hidden_unpack_ident(&md.md_type) {
@@ -28131,6 +28017,14 @@ fn build_module_signature_for_path(
                         }
                     },
                 )?;
+            }
+            if let Some(last_alias) = end_of_alias_type(&md.md_type, env, pers_env, ctx) {
+                super::env_lazy::strengthen_scraped_signature(
+                    &mut sig,
+                    &access_path,
+                    &last_alias,
+                    ctx,
+                );
             }
             Some((access_path, sig))
         }

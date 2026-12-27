@@ -609,6 +609,7 @@ fn describe_view(world: &World, scratch: &ViewScratch, key: &ViewKey<'_>) -> Opt
             let mut signature = super::typecore::qualify_resolved_signature_for_local_components(
                 &access_path,
                 &md.md_type,
+                None,
                 raw,
                 None,
                 &mut None,

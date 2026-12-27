@@ -4033,12 +4033,14 @@ fn resolve_type_item_through_env_uncached<'a>(
         // `Zoom.t`), while the queried access path remains `ZoomT.t`.
         let alias_target_for_strengthening = if strengthen_alias_types {
             let mut persistent_env = in_process_module_resolution_env(ctx);
-            crate::types::typecore::module_alias_target_for_path(
+            // `None` for a module that is no alias, nor below one.
+            Some(super::env_lazy::end_of_aliases(
                 module_path,
                 env,
                 &mut persistent_env,
                 ctx,
-            )
+            ))
+            .filter(|end| !end.same(module_path))
         } else {
             None
         };

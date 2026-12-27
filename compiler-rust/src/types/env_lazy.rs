@@ -1961,47 +1961,88 @@ fn placed_alias_decl(stored: &StoredModuleComponents) -> Option<ModuleDeclaratio
     })
 }
 
-/// The path in its unit of the module the alias `md` stands for: a loaded
-/// signature names its items from there (`B.H.t`), and not from an alias it is
-/// reached through (`B.X`, `Z`). `None` when `md` is no alias, and for a module
-/// of this compilation, whose items name each other by their identifiers.
+/// The path the module at `path` has in the end, with no alias in it: `Dep.M1`
+/// for `M3` after `module M3 = Dep.M1`. `scrape_alias` strengthens the
+/// signature it ends at with that path and no earlier one
+/// (compiler/ml/env.ml:1487-1499). A module below an alias is an alias itself
+/// (`Mtype.strengthen_decl`, compiler/ml/mtype.ml:96-100): after `module R =
+/// Dep`, `R.M1` ends at `Dep.M1`.
 ///
 /// Where the declaration says the module came from (`md_path`) is no such
 /// path: in `module type of A.H` the items are those of the new module.
 ///
-/// The components of `md` exist already, so its aliases end.
+/// The components of the module exist already, so its aliases end.
 ///
-/// Cost: one lookup an alias of the chain.
-fn aliased_module_path(
-    md: &ModuleDeclaration,
+/// Cost: one lookup a name of each path on the way.
+pub(super) fn end_of_aliases(
+    path: &Path,
     env: &super::env::Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &super::context::TypeContext,
-) -> Option<Path> {
-    let mut declared = std::borrow::Cow::Borrowed(md);
-    let mut at = None;
-    while let ModuleType::MtyAlias(_, target) = &declared.md_type {
-        let target = **target;
-        at = Some(target);
-        declared = match target.view() {
-            PathView::Pident(id) if id.is_persistent() => break,
-            PathView::Pident(_) => {
-                std::borrow::Cow::Owned(env.lookup_module(&target).ok()?.into_owned())
-            }
-            PathView::Pdot(parent, name, _) => {
-                let (_, _, next) = super::typecore::lookup_module_in_resolved_path(
+) -> Path {
+    // The names still to be read below `at`, the first of them last.
+    let mut below = smallvec::SmallVec::<[(crate::name::Name, i32); 4]>::new();
+    let mut next = *path;
+    'aliases: loop {
+        // The path read so far, which no alias is on.
+        let mut at = next;
+        while let PathView::Pdot(parent, name, pos) = at.view() {
+            below.push((*name, *pos));
+            at = *parent;
+        }
+        loop {
+            let declared = match at.view() {
+                PathView::Pident(id) if id.is_persistent() => None,
+                PathView::Pident(_) => env.lookup_module(&at).ok().map(|md| md.md_type.clone()),
+                PathView::Pdot(parent, name, _) => super::typecore::lookup_module_in_resolved_path(
                     parent,
                     name.as_str(),
                     env,
                     pers_env,
                     ctx,
-                )?;
-                std::borrow::Cow::Owned(next)
+                )
+                .map(|(_, _, md)| md.md_type),
+                PathView::Papply(..) => None,
+            };
+            match declared {
+                // The components of an alias of a unit name a child by the path
+                // it is read at.
+                Some(ModuleType::MtyAlias(_, target)) if !target.same(&at) => {
+                    next = *target;
+                    continue 'aliases;
+                }
+                _ => match below.pop() {
+                    Some((name, pos)) => at = Path::pdot_pos(at, name, pos),
+                    None => return at,
+                },
             }
-            PathView::Papply(..) => return None,
-        };
+        }
     }
-    at.filter(Path::has_persistent_head)
+}
+
+/// Strengthen `sig`, the signature an alias ends at, as `scrape_alias` does
+/// (compiler/ml/env.ml:1487-1499, `Mtype.strengthen`, compiler/ml/mtype.ml:
+/// 41-100): what has no public manifest gets the item of the module at `last`
+/// as its manifest, and a child module becomes an alias of that module's.
+///
+/// To be done when the items of `sig` have the names of the access path: a
+/// manifest is no name of the item it belongs to.
+///
+/// Cost: one step an item.
+pub(super) fn strengthen_scraped_signature(
+    sig: &mut [SignatureItem],
+    access_path: &Path,
+    last: &Path,
+    ctx: &super::context::TypeContext,
+) {
+    // The unit `Belt_Id` can be bound as an alias of `Belt.Id`, which is an
+    // alias of the unit.
+    let last = match access_path.view() {
+        PathView::Pident(id) if id.is_persistent() => access_path,
+        _ => last,
+    };
+    strengthen_view_types(sig, &Arc::new(*last), ctx);
+    super::typecore::strengthen_sig_module_decls_for_module_access_path(sig, last, ctx);
 }
 
 fn build_local_module_components(
@@ -2019,12 +2060,16 @@ fn build_local_module_components(
         .as_ref()
         .map(|parent| (parent.path(), parent.signature().as_slice()));
     let source_prefix = stored.source_prefix.get();
-    // The unit or the module of a unit that `scrape_alias` ends at. An alias of
+    let last_alias = super::typecore::end_of_alias_type(&md.md_type, env, pers_env, ctx);
+    // The unit or the module of a unit that `scrape_alias` ends at: a loaded
+    // signature names its items from there (`B.H.t`), and not from an alias it
+    // is reached through (`B.X`, `Z`), where those of a module of this
+    // compilation name each other by their identifiers. An alias of
     // a unit shares the unit's signature however it is written: `Stdlib_List`,
     // `List` (an alias in `Stdlib`), or an alias of either in this unit.
     let aliased = match &md.md_type {
         ModuleType::MtyIdent(path) => Some(*path),
-        _ => aliased_module_path(md, env, pers_env, ctx),
+        _ => last_alias.filter(Path::has_persistent_head),
     };
     if ctx.persistent_env_is_in_process()
         && let Some(PathView::Pident(alias_id)) = aliased.map(Path::view)
@@ -2206,6 +2251,8 @@ fn build_local_module_components(
     let mut qualified_sig = crate::types::typecore::qualify_resolved_signature_for_local_components(
         access_path,
         &md.md_type,
+        // Strengthened below, when every name has its path.
+        None,
         &raw_sig,
         resolved_name.as_deref(),
         pers_env,
@@ -2283,7 +2330,21 @@ fn build_local_module_components(
             &shared_access_path,
             ctx,
         );
-        strengthen_view_types(&mut qualified_sig, source, ctx);
+        if last_alias.is_none() {
+            strengthen_view_types(&mut qualified_sig, source, ctx);
+        }
+    }
+    if let Some(last) = &last_alias {
+        // A sibling is named by its identifier in the declaration.
+        let placed = stored.parent_context.as_ref().and_then(|around| {
+            crate::cmi::enclosing_names::qualify(last, &mut |id| around.place(id))
+        });
+        strengthen_scraped_signature(
+            &mut qualified_sig,
+            access_path,
+            placed.as_ref().unwrap_or(last),
+            ctx,
+        );
     }
 
     let qualified_sig = Arc::new(qualified_sig);
@@ -2301,6 +2362,7 @@ fn build_local_module_components(
     ));
     let mut child_components = HashMap::new();
     let mut runtime_pos = 0usize;
+    let last_alias = last_alias.map(Arc::new);
 
     // Match OCaml `components_of_module_maker`: component tables use the
     // qualified view, but the evolving local env is extended from the raw
@@ -2338,16 +2400,27 @@ fn build_local_module_components(
                     // (env.ml:1579): the items after it name it so, and a
                     // path that starts at a module still being built is not
                     // bound there.
+                    //
+                    // Below an alias of `M` both are the alias `M.I`
+                    // ([`strengthened_child_env_decl`]): the components of
+                    // `I` then name the items around it from `M`, and only
+                    // its own from the access path.
                     let stored = Rc::new(StoredModuleComponents::new_with_parent_context(
                         working_env.clone(),
                         child_access_path,
-                        child_md.clone(),
+                        strengthened_child_env_decl(
+                            child_md,
+                            *id,
+                            last_alias.as_ref(),
+                            runtime_pos,
+                            ctx,
+                        ),
                         Some(enclosing.clone()),
                     ));
                     child_components.insert(id.name().to_string(), (runtime_pos, stored));
-                    let strengthen_source = shared_source_prefix
+                    let strengthen_source = last_alias.as_ref().or(shared_source_prefix
                         .as_ref()
-                        .filter(|source| !source.same(access_path));
+                        .filter(|source| !source.same(access_path)));
                     working_env.add_module(
                         *id,
                         strengthened_child_env_decl(
