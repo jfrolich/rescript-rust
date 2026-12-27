@@ -39,8 +39,10 @@ pub struct StatedMatch {
     pub values: u32,
     /// The type that is expected of the body being typed.
     pub body: Ty,
-    /// Of a function: its frame, and [`Ty`] of its result. Else [`NONE`] both.
+    /// Of a function: its frame. Else [`NONE`].
     pub function: u32,
+    /// Of a function, its result; of a match, what is expected of it, of which its cases
+    /// have a copy.
     pub result: Ty,
 }
 
@@ -153,9 +155,12 @@ impl Walker<'_> {
             opened => opened,
         };
         let c = &mut *self.annot.c;
-        let result = match self.w.values[slots + RESULT] {
-            NONE => variable(&mut c.g),
-            result => c.duplicate_type(Ty(result)),
+        let (around, result) = match self.w.values[slots + RESULT] {
+            NONE => {
+                let result = variable(&mut c.g);
+                (result, result)
+            }
+            around => (Ty(around), c.duplicate_type(Ty(around))),
         };
         self.w.values[slots + RESULT] = result.0;
         let values = self.w.stated_values.len() as u32;
@@ -175,7 +180,7 @@ impl Walker<'_> {
             values,
             body: Ty(NONE),
             function: NONE,
-            result: Ty(NONE),
+            result: around,
         };
 
         let tags = self.w.pats.tags.len() as u32;
@@ -443,7 +448,9 @@ impl Walker<'_> {
 
     /// `type_cases` after the bodies (4900-4936), at the match: every body's type is
     /// unified with one instance of the match's, and then that type is brought to the
-    /// level around the match, which an existential of it is not.
+    /// level around the match, which an existential of it is not. The cases of exceptions
+    /// that follow, and the type of the whole, have the type expected of the match, not
+    /// the copy its cases had (2893-2905).
     pub(super) fn leave_stated(
         &mut self,
         node: ExprIdx,
@@ -465,6 +472,7 @@ impl Walker<'_> {
             let body = Ty(self.w.values[open.bodies as usize + at]);
             self.unify_exp(case.pc_rhs, body, expected)?;
         }
+        self.w.values[slots + RESULT] = open.result.0;
         self.leave_match_scope(node, StatedMatch { result, ..open })
     }
 

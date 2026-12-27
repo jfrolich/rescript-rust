@@ -3400,6 +3400,157 @@ fn functions_under_an_equation_have_ocamls_verdict() {
     programs_have_ocamls_places(&types, FUNCTIONS);
 }
 
+/// A literal in the body of a function, and the cases of exceptions beside those with an
+/// equation, which are typed against what is expected of the match itself.
+const BODIES: &[(&str, Option<&str>)] = &[
+    (
+        "let f = (type a b, w: eq<b, (a, a)>, x: a): (int => b) => switch w { | Refl => _ => (x, x) | _ => _ => stop(1) }",
+        Some("1:59"),
+    ),
+    (
+        "let f = (type a b, w: eq<b, array<a>>, x: a): (int => b) => switch w { | Refl => _ => [x] | _ => _ => stop(1) }",
+        Some("1:61"),
+    ),
+    (
+        "let f = (type a b, w: eq<b, array<a>>, x: a): (int => b) => switch w { | Refl => _ => [] | _ => _ => stop(1) }",
+        Some("1:61"),
+    ),
+    (
+        "let f = (type a b, w: eq<b, (a, a)>, x: (a, a)): (int => b) => switch w { | Refl => _ => x | _ => _ => stop(1) }",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a b, w: rowg<b>, x: a): (int => b) => switch w { | RB => _ => #A | _ => _ => stop(1) }",
+        Some("1:53"),
+    ),
+    (
+        "let f = (type a b, w: rowg<b>, x: a): (int => b) => switch w { | RC => _ => #B(1) | _ => _ => stop(1) }",
+        None,
+    ),
+    (
+        "let f = (type a b, w: rowg<b>, x: [#A]): (int => b) => switch w { | RB => _ => x | _ => _ => stop(1) }",
+        Some("1:56"),
+    ),
+    (
+        "let f = (type a b, w: g<b>, x: a): (int => b) => switch w { | I(_) => _ => 1 | _ => _ => stop(1) }",
+        Some("1:50"),
+    ),
+    (
+        "let f = (type a b, w: eq<b, (a, a)>, x: a): (int => b) => switch w { | Refl => _ => { let _ = add(1, 2); (x, x) } | _ => _ => { let _ = add(1, 2); stop(1) } }",
+        Some("1:59"),
+    ),
+    (
+        "let f = (type a b, w: eq<b, array<a>>, x: a): (int => b) => switch w { | Refl => _ => { let _ = add(1, 2); [x] } | _ => _ => { let _ = add(1, 2); stop(1) } }",
+        Some("1:61"),
+    ),
+    (
+        "let f = (type a b, w: eq<b, array<a>>, x: a): (int => b) => switch w { | Refl => _ => { let _ = add(1, 2); [] } | _ => _ => { let _ = add(1, 2); stop(1) } }",
+        Some("1:61"),
+    ),
+    (
+        "let f = (type a b, w: eq<b, (a, a)>, x: (a, a)): (int => b) => switch w { | Refl => _ => { let _ = add(1, 2); x } | _ => _ => { let _ = add(1, 2); stop(1) } }",
+        Some("1:64"),
+    ),
+    (
+        "let f = (type a b, w: rowg<b>, x: a): (int => b) => switch w { | RB => _ => { let _ = add(1, 2); #A } | _ => _ => { let _ = add(1, 2); stop(1) } }",
+        Some("1:53"),
+    ),
+    (
+        "let f = (type a b, w: rowg<b>, x: a): (int => b) => switch w { | RC => _ => { let _ = add(1, 2); #B(1) } | _ => _ => { let _ = add(1, 2); stop(1) } }",
+        None,
+    ),
+    (
+        "let f = (type a b, w: rowg<b>, x: [#A]): (int => b) => switch w { | RB => _ => { let _ = add(1, 2); x } | _ => _ => { let _ = add(1, 2); stop(1) } }",
+        Some("1:56"),
+    ),
+    (
+        "let f = (type a b, w: g<b>, x: a): (int => b) => switch w { | I(_) => _ => { let _ = add(1, 2); 1 } | _ => _ => { let _ = add(1, 2); stop(1) } }",
+        Some("1:50"),
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | I(_) => stop(1) | exception _ => (v: int) => \"\" } | _ => (v: a) => stop(1) }",
+        Some("1:45"),
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | I(_) => (v: int) => \"\" | exception _ => stop(1) } | _ => (v: a) => stop(1) }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | I(_) => stop(1) | exception _ => _ => \"\" } | _ => (v: a) => stop(1) }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | I(_) => stop(1) | _ => (v: int) => \"\" } | _ => (v: a) => stop(1) }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | exception _ => (v: int) => \"\" | I(_) => stop(1) } | _ => (v: a) => stop(1) }",
+        Some("1:45"),
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | I(_) => stop(1) | exception _ => { let _ = add(1, 2); (v: int) => \"\" } } | _ => { let _ = add(1, 2); (v: a) => stop(1) } }",
+        Some("1:45"),
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | I(_) => { let _ = add(1, 2); (v: int) => \"\" } | exception _ => stop(1) } | _ => { let _ = add(1, 2); (v: a) => stop(1) } }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | I(_) => stop(1) | exception _ => _ => \"\" } | _ => { let _ = add(1, 2); (v: a) => stop(1) } }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | I(_) => stop(1) | _ => { let _ = add(1, 2); (v: int) => \"\" } } | _ => { let _ = add(1, 2); (v: a) => stop(1) } }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => string) => switch w { | I(_) => switch w { | exception _ => { let _ = add(1, 2); (v: int) => \"\" } | I(_) => stop(1) } | _ => { let _ = add(1, 2); (v: a) => stop(1) } }",
+        Some("1:45"),
+    ),
+    (
+        "let f = (type a, w: g<a>, x: a): a => switch w { | I(n) => n | S(s) => s | exception _ => x }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>): a => switch w { | I(n) => n | S(s) => s | exception _ => 1 }",
+        Some("1:85"),
+    ),
+    (
+        "let f = (type a, w: g<a>) => switch w { | I(n) => n | S(_) => 2 | exception _ => 3 }",
+        None,
+    ),
+    (
+        "let f = (type a, w: g<a>) => switch w { | I(n) => n | S(_) => 2 | exception _ => \"\" }",
+        Some("1:82"),
+    ),
+    (
+        "let f = (type a, w: g<a>, x: a) => switch w { | I(_) => [x] | S(_) => [] | exception _ => [x] }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int>, w: g<a>, x: a) => (switch w { | I(_) => x | exception _ => 1 }, 1)",
+        Some("1:95"),
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int>, w: g<a>, x: a): a => switch w { | I(_) => x | exception _ => 1 }",
+        None,
+    ),
+    (
+        "let f = (type a, Refl: eq<a, int>, w: g<a>, x: a) => (switch w { | I(n) => n | exception _ => x }, 1)",
+        Some("1:95"),
+    ),
+    (
+        "let f = (type a, w: g<a>): (a => a) => switch w { | I(_) => n => add(n, 1) | S(_) => s => s | exception _ => s => s }",
+        None,
+    ),
+];
+
+#[test]
+fn function_bodies_and_exception_cases_have_ocamls_verdict() {
+    let types = "type rec rowg<_> = RB: rowg<[#A]> | RC: rowg<[#B(int)]> | RO: rowg<int>";
+    programs_have_ocamls_places(&format!("{STOP}{types}\n"), BODIES);
+}
+
 #[test]
 fn async_functions_have_ocamls_verdict() {
     programs_have_ocamls_places("", ASYNC);
