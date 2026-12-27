@@ -138,6 +138,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             }
             Form::Field(record, _) => self.child(record),
             Form::SetField(record, _, value) => self.children([record, value]),
+            Form::Sequence(first, rest) => self.children([first, rest]),
             Form::Tuple(parts) | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
             }
@@ -264,6 +265,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 let label = self.label(row.resolved);
                 ExpressionDesc::Texp_setfield(made[0], lid, label, made[1])
             }
+            Form::Sequence(..) => ExpressionDesc::Texp_sequence(made[0], made[1]),
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
         };

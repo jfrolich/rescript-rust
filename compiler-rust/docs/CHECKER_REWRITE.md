@@ -16696,6 +16696,10 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     from the walk's pool, which has the splits and the implicit `Some`, by the root of each
     parse node. A value of another unit has the path the checker resolved (179). The variable `<l>Opt` of a parameter with a
     default gets its number after every binder of the unit, where today's gets it between them.
+    A form is added in `forms.rs` first; the builders do not compile until they have it. The walk marks a unit
+    with a construct of R5b-6 (`Rows::unbridged`), and each form takes away its own mark with its tree, so a unit that
+    still has another one takes the old road whole. Added since: sequences (`Form::Sequence`, two children).
+
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
     order of `Binder`, exported or not, and the rows of the publication take them (its

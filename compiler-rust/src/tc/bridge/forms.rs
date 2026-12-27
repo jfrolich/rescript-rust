@@ -46,7 +46,6 @@ pub(crate) enum Missing {
     Substitution,
     Async,
     LocallyAbstractType,
-    Sequence,
     Jsx,
     Template,
     Dict,
@@ -91,6 +90,7 @@ pub(in crate::tc) enum Form<'a> {
     SetField(ExprIdx, Located<LidentIdx>, ExprIdx),
     Tuple(ExprList),
     Array(ExprList),
+    Sequence(ExprIdx, ExprIdx),
 }
 
 /// Whether each `let` has its type beside the pattern, if any, and none of its own
@@ -153,7 +153,7 @@ pub(in crate::tc) fn expression<'a>(
         | Parsed::Pexp_object_set(_)
         | Parsed::Pexp_object_literal(_) => Missing::Object,
         Parsed::Pexp_coerce(_) => Missing::Coercion,
-        Parsed::Pexp_sequence(..) => Missing::Sequence,
+        Parsed::Pexp_sequence(first, rest) => return Ok(Form::Sequence(*first, *rest)),
         Parsed::Pexp_jsx_element(_) => Missing::Jsx,
         Parsed::Pexp_template(_) | Parsed::Pexp_tagged_template(_) => Missing::Template,
         Parsed::Pexp_dict(_) => Missing::Dict,

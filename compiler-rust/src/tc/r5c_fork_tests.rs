@@ -289,7 +289,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
-    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
+    use Missing::{Exception, ExtensionPattern, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
@@ -365,7 +365,9 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
         ("let f = g => try g() catch { | _ => 1 }", Try),
         ("let f = c => while c() { () }", Loop),
-        ("let f = g => { g(); 1 }", Sequence),
+        // In a sequence, before and after one with a tree.
+        ("let f = (g, c) => { g(); while c() { () }; 1 }", Loop),
+        ("let f = (g, x) => { let y = `a${x}`; g(y); y }", Template),
         ("let f = x => `a${x}`", Template),
         ("let x = dict{\"a\": 1}", Dict),
         ("let f = x => [1, ...x]", LiteralSpread),
@@ -767,6 +769,35 @@ fn a_written_promise_compiles_as_todays() {
         "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
     ];
     compile_as_todays(&library, &[&[]], &texts);
+}
+
+/// `e; e`. The first three are of the series of R5b-6.
+const SEQUENCES: &[&str] = &[
+    "let f = g => { g(); g(); 1 }",
+    "let f = g => { let _ = g(1); g(2); let x = g(3); x }",
+    "let f = (g, c) => { if c { g() }; { g(); () }; (g(), 2) }",
+    // In every place an expression has: an argument, a condition, a guard, a body, a field.
+    "let f = (g, h) => h({ g(); 1 }, ~a={ g(); 2 })",
+    "let f = (g, c) => if { g(); c } { g(); 1 } else { g(); 2 }",
+    "let f = (g, x) => switch { g(); x } { | Some(y) if { g(); y > 1 } => { g(); y } | _ => { g(); 0 } }",
+    "type t = {mutable a: int, b: int}\nlet f = (g, r) => { r.a = { g(); 1 }; r.a = r.b; {...r, b: { g(); r.a }} }",
+    "let f = g => [{ g(); 1 }, { g(); 2 }]\nlet h = g => ({ g(); 1 }, Some({ g(); 2 }))",
+    // The variable of a statement, the binder of one, and what is shadowed after it.
+    "let f = x => { let y = x + 1; ignore(y); let x = y; ignore(x); x + y }",
+    "let f = (g, x) => { ignore(x => x); let h = (~a=1, ()) => { g(a); a }; ignore(h()); h(~a=x, ()) }",
+    "let r = ref(0)\nr := 1\nlet f = () => { r := r.contents + 1; r.contents }",
+    "let f = g => { @a g(1); @b { g(2); 3 } }",
+    "{ ignore(1); ignore(2) }",
+    "let rec f = (n, g) => { g(n); if n > 0 { g(n); f(n - 1, g) } }",
+];
+
+#[test]
+fn a_sequence_compiles_as_todays() {
+    let library = Library::new(&[(
+        "Pervasives",
+        &format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\""),
+    )]);
+    compile_as_todays(&library, &[&["Pervasives"]], SEQUENCES);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for
@@ -1346,7 +1377,7 @@ fn the_new_road_is_linear() {
 fn linear() {
     let registry = ModuleRegistry::new();
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 9] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 10] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -1376,6 +1407,10 @@ fn linear() {
             0 => "let a = [0".to_string(),
             _ => format!(", {at}"),
         }),
+        ("statements", &|at| match at {
+            0 => "let f = g => {\n".to_string(),
+            _ => format!("g({at})\n"),
+        }),
     ];
     for (shape, line) in shapes {
         let [small, large] = [1_000, 10_000].map(|n| {
@@ -1386,6 +1421,7 @@ fn linear() {
             match shape {
                 "cases" => text.push_str("| _ => 0\n}\n"),
                 "elements" => text.push(']'),
+                "statements" => text.push_str("}\n"),
                 _ => {}
             }
             println!("{shape} {n}");
