@@ -462,6 +462,7 @@ tests/tests Compiled tests/tests/src/function_directives_no_inline.res
 tests/tests ModuleType tests/tests/src/functor_alias_source.res
 tests/tests Module tests/tests/src/functor_alias_use.res
 tests/tests Module tests/tests/src/functor_app_test.res
+tests/tests ModuleType tests/tests/src/functor_application_kept_test.res
 tests/tests Module tests/tests/src/functor_argument_alias_include.res
 tests/tests Module tests/tests/src/functor_argument_alias_interface.res
 tests/tests Module tests/tests/src/functor_argument_alias_interface.resi
@@ -483,6 +484,8 @@ tests/tests ModuleType tests/tests/src/functor_result_read_twice.res
 tests/tests FunctorApplication tests/tests/src/functor_result_read_twice_test.res
 tests/tests ModuleType tests/tests/src/functor_type_by_name.res
 tests/tests ModuleType tests/tests/src/functor_type_by_name_test.res
+tests/tests ModuleType tests/tests/src/functor_type_named_in_functor.res
+tests/tests Module tests/tests/src/functor_type_named_in_functor_test.res
 tests/tests Module tests/tests/src/functor_unnamed_argument.res
 tests/tests ModuleType tests/tests/src/functors.res
 tests/tests Module tests/tests/src/functors_one_arg_at_a_time.res
