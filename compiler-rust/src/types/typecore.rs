@@ -15326,6 +15326,7 @@ fn type_record(
     // Protect a generic expected type from record typing side effects. This
     // is the copy of OCaml's `instance env ty_expected` (typecore.ml:3044,
     // 3148): the later `instance_in` of the copy, not generic, is the node.
+    let ty_expected = expected_ty;
     let expected_ty = instance_if_generic_in(ctx, env, expected_ty);
 
     // Type check base expression if present.
@@ -15820,7 +15821,11 @@ fn type_record(
                         //   unify env (instance_def ty_res) (instance env ty_expected)
                         //   let ty_arg = instance_def ty_arg
                         let ty_res = crate::types::ctype::instance(ctx, ty_res0);
-                        let expected_record_ty = crate::types::ctype::instance_in(ctx, env, record_ty);
+                        // Each field has an instance of its own of `ty_record`,
+                        // which is `ty_expected` itself (3022, 3111): the
+                        // levels one field lowers are not those of the next.
+                        let ty_record = if record_ty == expected_ty { ty_expected } else { record_ty };
+                        let expected_record_ty = crate::types::ctype::instance_in(ctx, env, ty_record);
                         if let Err(err) = crate::types::unify(
                             ctx,
                             &mut tctx.unify_state,

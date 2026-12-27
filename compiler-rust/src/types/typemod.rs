@@ -18423,6 +18423,24 @@ let f = switch x {
         );
     }
 
+    /// A field's value is typed with its own instance of the record's type: `z`,
+    /// which has no type yet, lowers the level of one `int` and not of the next.
+    #[test]
+    fn a_field_under_an_equation_has_its_own_instance() {
+        under_an_equation(
+            &[
+                "(type a, Refl: eq<int, a>, y: a, z): pair<int> => {p: z, q: y}",
+                "(type a, Refl: eq<int, a>, y: a, z): pair<int> => {p: y, q: z}",
+                "(type a, Refl: eq<a, int>, y: a, z) => ({p: z, q: y}: pair<int>)",
+                "(type a, Refl: eq<int, a>, y: a, z): pair<array<int>> => {p: z, q: [y]}",
+            ],
+            &[
+                "(type a, Refl: eq<int, a>, y: a, z): pair<string> => {p: z, q: y}",
+                "(type a, _: eq<int, a>, y: a, z): pair<int> => {p: z, q: y}",
+            ],
+        );
+    }
+
     /// Any default is enough, however short: typing its match makes the next
     /// identifiers' stamps more than 1000 larger (`set_current_time`), so those of a
     /// later parameter's existentials are past the levels reserved for them.
