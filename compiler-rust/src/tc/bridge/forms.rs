@@ -14,9 +14,9 @@ use crate::parse_arena::{
     StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, ModuleBinding, OpenDescription,
-    OverrideFlag, PexpApply, PexpBraces, PexpFun, RecFlag, StringLoc, TypeArg, TypeDeclaration,
-    ValueBinding, ValueDescription,
+    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, OpenDescription, OverrideFlag,
+    PexpApply, PexpBraces, PexpFun, RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding,
+    ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -302,7 +302,7 @@ pub(in crate::tc) enum ItemForm<'a> {
     Declared(&'a ValueDescription),
     Open(&'a OpenDescription),
     /// A structure or an alias.
-    Module(&'a ModuleBinding),
+    Module,
     /// The codecs of a type (decision 231): `rows::derived` makes their table.
     Derived(DerivedIdx),
     Nothing,
@@ -321,7 +321,7 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
         Item::Open(open) => return Ok(ItemForm::Open(open)),
-        Item::Module(module) => return Ok(ItemForm::Module(module)),
+        Item::Module(_) => return Ok(ItemForm::Module),
         Item::Derived(item) => return Ok(ItemForm::Derived(item)),
         Item::Nothing => return Ok(ItemForm::Nothing),
         Item::Exception(_) => Missing::Exception,

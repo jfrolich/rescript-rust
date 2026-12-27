@@ -329,7 +329,7 @@ pub(crate) fn tree<T: Tree>(
         let (items, is_unit) = (place.items, around.is_empty());
         let loc = item_loc(items, at);
         let desc = match asked(forms::item(unit.arena, items.item(unit.arena, at))) {
-            ItemForm::Module(_) => {
+            ItemForm::Module => {
                 let &binder = place.modules.as_slice().first().expect("a binder a module");
                 let item = place.published.next().expect("a module is published");
                 let SignatureItem::SigModule(_, declared, _) = &item else {
@@ -354,7 +354,7 @@ pub(crate) fn tree<T: Tree>(
                         around.push(std::mem::replace(&mut place, inner));
                     }
                     ModuleType::MtyAlias(_, target) => {
-                        let body = Body::Alias(Path::clone(target));
+                        let body = Body::Alias(**target);
                         place.modules.next();
                         place.signature.push(item);
                         let at = (unit.arena, nested.len());

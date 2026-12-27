@@ -10,7 +10,7 @@ use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Publisher, stamp_of};
 use super::super::rows::Extras;
-use super::super::scope::{Binder, Key, Scopes};
+use super::super::scope::{Binder, BinderKind, Key, Scopes};
 use super::super::segment::EXTENDED;
 use super::super::unit::Worker;
 use super::super::walk::WalkState;
