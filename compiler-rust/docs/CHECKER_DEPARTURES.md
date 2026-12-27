@@ -30672,3 +30672,53 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   and fingerprint are equal. Today's `identity_endpoint` (`types/derived.rs`) stops at a type with
   arguments because it follows names only; `not_json` (`tc/derived.rs`) sees that such a type is
   not the JSON type. Held by `a_name_of_an_applied_type_keeps_the_plan_and_no_place`.
+
+## Y — coercions of a polymorphic variant to a variant, `string` or `int`
+
+- **Y-1, repaired here: OCaml's answer is unsound.** A tag whose name is a number is that
+  number at run time (`Ext_string.is_valid_hash_number`, by which the tag is written too):
+  `#1` and `#"1"` are `1`, `#0` is `0`; `#"01"`, `#"-1"` and `#"1.0"` are strings, and a
+  number outside int32 is refused where it is written. OCaml compares the name with the text
+  of the constructor (compiler/ml/variant_coercion.ml:248-268), so it accepts
+
+  ```rescript
+  type target = | @as("1") One | @as("2") Two
+  let f = (x: [#1 | #2]) => (x :> target)
+  ```
+
+  and `f(#1)` is `1`, which no case of a match on `target` is. The same for the `string`
+  payload of an unboxed variant. Here a tag that is a number, and that OCaml accepts, must
+  also be a case at run time, by the facts the switch is made from: an `int` or `float`
+  payload of an unboxed variant, or `@as` with that number. So `#1` coerces to
+  `Text(string) | Num(int)` as in OCaml, to `Text(string)` alone it does not, and of
+  `[#1 | #2]` to `@as(1) One | Text(string)` the `#2` is refused. Nothing that OCaml refuses
+  is accepted: `#1` to `string`, to `@as(1)` alone and to `Num(int)` alone.
+
+- **Y-2, kept.** A tag that a constraint of another file makes required coerces:
+
+  ```rescript
+  // A.res
+  type s<'x> constraint 'x = [> #A]
+  type c<'b> = {p: option<s<'b>>, q: 'b} constraint 'b = [< #A]
+  type k<'b> = K(option<s<'b>>, 'b) constraint 'b = [< #A]
+  let make = (): c<_> => {p: None, q: #A}
+  // B.res
+  let field = (x: A.c<_>) => (x.q :> string)
+  let constructor = x => switch x { | A.K(_, q) => (q :> string) }
+  let call = () => (A.make().q :> string)
+  let closed = (x: A.c<[#A]>) => (x.q :> string)
+  ```
+
+  OCaml refuses the four, `[#A] is not a subtype of string`. Its coercion reads the tag as the
+  row holds it (compiler/core/matching_polyfill.ml:29-49), its `.cmi` keeps the link by which
+  the constraint made the tag required, and `#A` behind a link does not count. Ours publishes
+  what the link leads to. In one file both refuse, by the same rule. OCaml is not of one mind:
+  the type of `let r = () => ref(make().q)` in `A.res` is a copy without the link, and there
+  `(A.r().contents :> string)` is accepted.
+
+  The coercion is safe: the row says that every tag is there and has no payload, which is what
+  the coercion asks of a row that is written out. A tag that is only possible stays refused.
+
+  No fixture for what is accepted here or refused by Y-1: the harnesses record OCaml's answer.
+  Test: `tests/build_tests/coercion_of_tags`. The refusal in one file is the fixture
+  super_errors `coercion_required_tag_same_file`.
