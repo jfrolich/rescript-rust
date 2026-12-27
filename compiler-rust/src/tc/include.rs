@@ -26,7 +26,9 @@ use super::scope::{
     Binder, BinderKind, HIDDEN, Key, Namespace, POSITIVE, Resolved, ResolvedKind, Scopes, TableId,
     UNIT_MASK, UnitSource, WarningKind,
 };
-use super::segment::{EXTENSION_PAYLOAD, ModuleRow, ModuleTypeRow, Range, Segment, SignatureKind};
+use super::segment::{
+    EXTENSION_PAYLOAD, ModuleRow, ModuleTypeRow, PathRow, Range, Segment, SignatureKind,
+};
 use super::unify::Checker;
 use super::unit::{Item, Items};
 use super::walk::WalkState;
@@ -156,8 +158,9 @@ struct Open {
     /// The wanted side is the one that has the items.
     reverse: bool,
     pass: Pass,
-    /// Where those of the module type begin in [`Includes::turned`].
-    turned: u32,
+    /// Where those of the module type begin in [`Includes::turned`] and
+    /// [`Includes::turned_names`].
+    turned: [u32; 2],
 }
 
 /// Why a [`Level`] is open. A module type is compared both ways, and `warned` is how many
@@ -320,6 +323,89 @@ fn is_type_name(scopes: &Scopes, have: Resolved) -> bool {
     }
 }
 
+/// Module type `have` as it is declared, its name not followed: [`NONE`] and its binder, or
+/// its unit and the row of `SignaturePools::modules`. O(1).
+fn declared_at(scopes: &Scopes, have: Resolved) -> [u32; 2] {
+    match have.kind() {
+        ResolvedKind::Binder(binder) => [NONE, binder.0],
+        ResolvedKind::Import(row) => import_of(scopes, row).into(),
+        ResolvedKind::Unit(_) => unreachable!("an item of a module"),
+    }
+}
+
+/// The module type that the one `at` ([`declared_at`]) is declared as a name of; `None`
+/// when it is none, or a name of a unit's. `Scopes::published_place` of the module on the path.
+fn named_by(tables: &mut Tables<'_>, at: [u32; 2]) -> Result<Option<[u32; 2]>, Stop> {
+    let Tables { scopes, units, .. } = tables;
+    let [unit, row] = at;
+    if unit == NONE {
+        let named = scopes.binders.kind[row as usize] == BinderKind::ModuleTypeName;
+        let target = Resolved(scopes.binders.payload[row as usize]);
+        return Ok(named.then(|| declared_at(scopes, target)));
+    }
+    let pools = &scopes.units[unit as usize].segment.signature;
+    let module_type = pools.modules[row as usize].module_type;
+    let Some(&ModuleTypeRow::Ident(path)) = pools.module_types.get(module_type as usize) else {
+        return Ok(None);
+    };
+    let (parent, name) = match pools.paths[path as usize] {
+        PathRow::Ident(ident) => {
+            let item = pools.identifiers[ident as usize].scope;
+            let item = pools.ordered_items.get(item as usize);
+            return Ok(item.map(|item| [unit, item.declaration]));
+        }
+        PathRow::Dot { parent, name, .. } => (parent, name),
+        PathRow::Apply { .. } => return Err(Stop::Declined(Declined::FunctorApplication)),
+    };
+    let place = scopes.published_place(unit, parent, &mut **units);
+    let place = place.map_err(|error| Stop::Declined(declined(error.kind)))?;
+    let (of, signature) = match place {
+        ModulePlace::Own(_) => unreachable!("a path of another unit"),
+        ModulePlace::Unit(of) => (of, 0),
+        ModulePlace::Declared { unit: of, row } => {
+            let pools = &scopes.units[of as usize].segment.signature;
+            let module_type = pools.modules[row as usize].module_type;
+            match pools.module_types[module_type as usize] {
+                ModuleTypeRow::Signature(signature) => (of, signature),
+                _ => return Err(Stop::Declined(Declined::AbstractModule)),
+            }
+        }
+    };
+    let table = scopes.import_table(of, signature);
+    let key = Key::new(scopes.segment_name(unit, name), Namespace::ModuleType);
+    let found = scopes.search(table, key).expect("its path was followed");
+    let found = scopes.resolved(table, found);
+    Ok(Some(declared_at(scopes, found)))
+}
+
+/// Where the module type `at` ([`declared_at`]) leads to. The cost of
+/// `Scopes::module_type_place`.
+fn place_at(tables: &mut Tables<'_>, at: [u32; 2]) -> Result<ModuleTypePlace, Stop> {
+    let Tables { scopes, units, .. } = tables;
+    let [unit, row] = at;
+    let place = if unit == NONE {
+        scopes.module_type_place(Resolved::binder(Binder(row)), &mut **units)
+    } else {
+        let pools = &scopes.units[unit as usize].segment.signature;
+        let module_type = pools.modules[row as usize].module_type;
+        let items = match pools.module_types.get(module_type as usize) {
+            None => NONE,
+            Some(&ModuleTypeRow::Signature(items)) => items,
+            Some(&ModuleTypeRow::Ident(path)) => {
+                return scopes
+                    .published_type_place(unit, path, &mut **units)
+                    .map_err(|error| Stop::Declined(declined(error.kind)));
+            }
+            Some(_) => return Err(Stop::Declined(Declined::ModuleType)),
+        };
+        Ok(ModuleTypePlace {
+            place: ModulePlace::Declared { unit, row },
+            items,
+        })
+    };
+    place.map_err(|error| Stop::Declined(declined(error.kind)))
+}
+
 /// The type index of type `have`; one of another unit is entered. O(1), or
 /// `ForeignTypes::enter`.
 fn type_of(tables: &mut Tables<'_>, have: Resolved) -> Result<u32, Stop> {
@@ -448,6 +534,9 @@ pub struct Includes {
     unit: u32,
     /// The types whose rows say what the wanted declarations do, and what they said.
     turned: Vec<(u32, TypeInfo)>,
+    /// The module types that are compared the other way, as [`declared_at`] has them, and
+    /// the wanted row of each. Sorted for one module type.
+    turned_names: Vec<([u32; 2], u32)>,
     /// The units of the levels of other units' modules.
     units: Vec<Given>,
     /// Of each level that is such a module, once it was open: its runtime items by kind
@@ -483,6 +572,7 @@ impl Includes {
             paired_modules,
             unit,
             turned,
+            turned_names,
             units,
             given_places,
             first,
@@ -503,6 +593,7 @@ impl Includes {
         paired_modules.clear();
         *unit = 0;
         turned.clear();
+        turned_names.clear();
         units.clear();
         given_places.clear();
         *first = 0;
@@ -692,15 +783,19 @@ impl Includes {
         };
         let have = place(scopes.module_type_place(own, &mut **units))?;
         let refused = Mismatch::ModuleType { have: own, item };
-        if module_type == NONE {
-            // Reversed, an abstract one is wanted to be what the other is.
-            let same = !reverse || have.items == NONE && !is_type_name(scopes, own);
+        if reverse {
+            // Nothing is asked by one that is abstract. One that is written out was found
+            // equal the other way, but to a name that is abstract by the wanted names.
+            let same = match is_type_name(tables.scopes, own) {
+                true => self.leads_back(tables, own, declaration)?,
+                false => have.items == NONE || self.wanted_name(tables, declaration)?.items != NONE,
+            };
             return match same {
                 true => Ok(()),
                 false => Err(self.refuse(refused)),
             };
         }
-        if reverse {
+        if module_type == NONE {
             return Ok(());
         }
         let ModuleTypeRow::Ident(path) = pools.module_types[module_type as usize] else {
@@ -732,11 +827,11 @@ impl Includes {
     /// u = t` when `t` leads to `u` there. A private row ends in a
     /// `t#row` of its own then, also when the unit has a name of another one for it.
     ///
-    /// Cost: 1 step an item, `ForeignTypes::restate` a type.
+    /// Cost: 1 step an item, `ForeignTypes::restate` a type, and a sort.
     fn turn(&mut self, tables: &mut Tables<'_>, root: u32) -> Result<(), Stop> {
         let segment = tables.scopes.units[self.unit as usize].segment.clone();
         let (mut types, mut rows) = (Vec::new(), Vec::new());
-        let start = self.turned.len();
+        let (start, first) = (self.turned.len(), self.turned_names.len());
         let mut levels = vec![root];
         while let Some(at) = levels.pop() {
             let pairs = self.levels[at as usize].pairs;
@@ -764,10 +859,15 @@ impl Includes {
                     }
                     // One that is no alias.
                     SignatureKind::Module if inner < ONE_ALIAS => levels.push(inner),
+                    SignatureKind::ModuleType => {
+                        let name = (declared_at(tables.scopes, have), declaration);
+                        self.turned_names.push(name);
+                    }
                     _ => {}
                 }
             }
         }
+        self.turned_names[first..].sort_unstable();
         let foreign = &mut tables.st.foreign;
         for &(_, declaration, end) in &rows {
             foreign.stand_in(self.unit, declaration, end);
@@ -806,13 +906,69 @@ impl Includes {
 
     /// The rows of [`Includes::turn`] since `from` say again what the unit does. 1 step a
     /// type.
-    fn turn_back(&mut self, c: &mut Checker, from: u32) {
-        for (own, info) in self.turned.drain(from as usize..) {
+    fn turn_back(&mut self, c: &mut Checker, from: [u32; 2]) {
+        for (own, info) in self.turned.drain(from[0] as usize..) {
             #[cfg(test)]
             super::steps::tick();
             c.types.rows[own as usize] = info;
         }
+        self.turned_names.truncate(from[1] as usize);
         c.cleanup_abbrev();
+    }
+
+    /// Reversed, whether the module type `own` of the unit, a name, leads to its wanted one,
+    /// `modules` row `declaration`, by what the wanted names say. Two that are written out
+    /// were found equal the other way. Cost: 1 step a name on the way, each with a binary
+    /// search, and `Scopes::published_type_place`.
+    fn leads_back(
+        &mut self,
+        tables: &mut Tables<'_>,
+        own: Resolved,
+        declaration: u32,
+    ) -> Result<bool, Stop> {
+        let Some(mut at) = named_by(tables, declared_at(tables.scopes, own))? else {
+            return Ok(true);
+        };
+        let have = loop {
+            #[cfg(test)]
+            super::steps::tick();
+            if let Some(row) = self.turned_name(at) {
+                break self.wanted_name(tables, row)?;
+            }
+            match named_by(tables, at)? {
+                Some(next) => at = next,
+                None => break place_at(tables, at)?,
+            }
+        };
+        let want = self.wanted_name(tables, declaration)?;
+        Ok(have.place == want.place || have.items != NONE && want.items != NONE)
+    }
+
+    /// The wanted row of the module type `at` of the one that is compared the other way.
+    /// One binary search.
+    fn turned_name(&self, at: [u32; 2]) -> Option<u32> {
+        let open = self.open.last().expect("it is open");
+        let names = &self.turned_names[open.turned[1] as usize..];
+        let found = names.binary_search_by_key(&at, |name| name.0).ok()?;
+        Some(names[found].1)
+    }
+
+    /// Where the wanted module type `row` leads to by the wanted names: outside of the
+    /// module type that is compared, to what the unit has for it.
+    fn wanted_name(&mut self, tables: &mut Tables<'_>, row: u32) -> Result<ModuleTypePlace, Stop> {
+        let found = place_at(tables, [self.unit, row])?;
+        let ModulePlace::Declared { unit, row } = found.place else {
+            return Ok(found);
+        };
+        if unit != self.unit {
+            return Ok(found);
+        }
+        let own = Resolved(self.paired_modules[row as usize]);
+        let at = declared_at(tables.scopes, own);
+        match self.turned_name(at) {
+            Some(_) => Ok(found),
+            None => place_at(tables, at),
+        }
     }
 
     /// Start to compare level `at`: all its missing items are one error.
@@ -845,10 +1001,10 @@ impl Includes {
             Some(given) => self.place_given(&given.segment, level.given),
         };
         let len = self.given_places.len() as u32 - start;
-        let outer = self.open.last().map_or(0, |open| open.turned);
+        let outer = self.open.last().map_or([0; 2], |open| open.turned);
         let turned = match pass {
             Pass::Module => outer,
-            _ => self.turned.len() as u32,
+            _ => [self.turned.len() as u32, self.turned_names.len() as u32],
         };
         if reverse && !matches!(pass, Pass::Module) {
             self.turn(tables, at)?;

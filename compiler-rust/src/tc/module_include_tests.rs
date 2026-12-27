@@ -1168,6 +1168,841 @@ fn what_is_in_module_types_is_compared_both_ways() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Names of one type or module type that lead to each other the other way round are equal;
+/// reversed, a name says what the interface has for it. In a module of a module type a
+/// private abbreviation is one of itself, and in the module type it is not.
+#[test]
+fn names_in_module_types_are_compared_by_where_they_lead() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "module type S = {type x\ntype t = private x}",
+            "module type S = {type x\n@instanceOf(\"Date\") type t = private x}",
+            Refused,
+        ),
+        (
+            "module type S = {type x\n@instanceOf(\"Date\") type t = private x}",
+            "module type S = {type x\ntype t = private x}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type x\ntype t = private x}}",
+            "module type S = {module I: {type x\n@instanceOf(\"Date\") type t = private x}}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type x\n@instanceOf(\"Date\") type t = private x}}",
+            "module type S = {module I: {type x\ntype t = private x}}",
+            Refused,
+        ),
+        (
+            "module type S = {type x\ntype t = private x}",
+            "module type S = {type x\n@typeOf(\"string\") type t = private x}",
+            Refused,
+        ),
+        (
+            "module type S = {type x\n@typeOf(\"string\") type t = private x}",
+            "module type S = {type x\ntype t = private x}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type x\ntype t = private x}}",
+            "module type S = {module I: {type x\n@typeOf(\"string\") type t = private x}}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type x\n@typeOf(\"string\") type t = private x}}",
+            "module type S = {module I: {type x\ntype t = private x}}",
+            Refused,
+        ),
+        (
+            "module type S = {type x\ntype t = private x}",
+            "module type S = {type x\n@notUndefined type t = private x}",
+            Accepted,
+        ),
+        (
+            "module type S = {type x\n@notUndefined type t = private x}",
+            "module type S = {type x\ntype t = private x}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type x\ntype t = private x}}",
+            "module type S = {module I: {type x\n@notUndefined type t = private x}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type x\n@notUndefined type t = private x}}",
+            "module type S = {module I: {type x\ntype t = private x}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\ntype u\ntype t = u\nlet y: t}}",
+            "module type S = {module type T = {let x: int\ntype t\ntype u = t\nlet y: u}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type T = {let x: int\ntype u\ntype t = u\nlet y: t}}",
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\ntype t\ntype u = t\nlet y: u}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\ntype u<'a>\ntype t<'a> = u<'a>\nlet y: t<int>}}",
+            "module type S = {module type T = {let x: int\ntype t<'a>\ntype u<'a> = t<'a>\nlet y: u<int>}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type T = {let x: int\ntype u<'a>\ntype t<'a> = u<'a>\nlet y: t<int>}}",
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\ntype t<'a>\ntype u<'a> = t<'a>\nlet y: u<int>}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\nmodule I: {type u = private [> #a]\ntype t = u\nlet y: t}}}",
+            "module type S = {module type T = {let x: int\nmodule I: {type t = private [> #a]\ntype u = t\nlet y: u}}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type T = {let x: int\nmodule I: {type u = private [> #a]\ntype t = u\nlet y: t}}}",
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\nmodule I: {type t = private [> #a]\ntype u = t\nlet y: u}}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\ntype t = private [> #a]\nlet y: t}}",
+            "module type S = {module type T = {let x: int\ntype t = private [> #a]\nlet y: t}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type T = {let x: int\ntype t = private [> #a]\nlet y: t}}",
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\ntype t = private [> #a]\nlet y: t}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\ntype u\ntype t = u\nlet y: t}}",
+            "module type S = {module type T = {let x: int\ntype t = int\ntype u = t\nlet y: u}}",
+            Refused,
+        ),
+        (
+            "module type S = {module type T = {let x: int\ntype u\ntype t = u\nlet y: t}}",
+            "module type S = {module type T = {@deprecated(\"d\") let x: int\ntype t = int\ntype u = t\nlet y: u}}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private [> #a]}",
+            "module type S = {type t = [#a]}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private [> #a]}",
+            "module type S = {type t = [#a | #b]}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type t = private [> #a]}}",
+            "module type S = {module I: {type t = [#a]}}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type t = private [> #a]}}",
+            "module type S = {module I: {type t = [#a | #b]}}",
+            Refused,
+        ),
+        (
+            "module O: {type o = private [> #a]}\nmodule type S = {type t = private [> #a]}",
+            "module O = {type o = private [> #a]}\nmodule type S = {type t = O.o}",
+            Refused,
+        ),
+        (
+            "module O: {type o = private [> #a]}\nmodule type S = {type t = O.o}",
+            "module O = {type o = private [> #a]}\nmodule type S = {type t = private [> #a]}",
+            Refused,
+        ),
+        (
+            "module O: {type o = private [> #a]}\nmodule type S = {type t = O.o}",
+            "module O = {type o = private [> #a]}\nmodule type S = {type t = O.o}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t<'a> = private [> #a('a)]\ntype u<'a> = t<'a>}",
+            "module type S = {type u<'a> = private [> #a('a)]\ntype t<'a> = u<'a>}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private {..\"a\": int}\ntype u = private {..\"a\": int}}",
+            "module type S = {type t = private {..\"a\": int}\ntype u = t}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private {..\"a\": int}\ntype u = t}",
+            "module type S = {type u = private {..\"a\": int}\ntype t = u}",
+            Refused,
+        ),
+        (
+            "module O: {type o = private [> #a]}\nmodule type S = {module I: {type t = private [> #a]}}",
+            "module O = {type o = private [> #a]}\nmodule type S = {module I: {type t = O.o}}",
+            Refused,
+        ),
+        (
+            "module O: {type o = private [> #a]}\nmodule type S = {module I: {type t = O.o}}",
+            "module O = {type o = private [> #a]}\nmodule type S = {module I: {type t = private [> #a]}}",
+            Refused,
+        ),
+        (
+            "module O: {type o = private [> #a]}\nmodule type S = {module I: {type t = O.o}}",
+            "module O = {type o = private [> #a]}\nmodule type S = {module I: {type t = O.o}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type t<'a> = private [> #a('a)]\ntype u<'a> = t<'a>}}",
+            "module type S = {module I: {type u<'a> = private [> #a('a)]\ntype t<'a> = u<'a>}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type t = private {..\"a\": int}\ntype u = private {..\"a\": int}}}",
+            "module type S = {module I: {type t = private {..\"a\": int}\ntype u = t}}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type t = private {..\"a\": int}\ntype u = t}}",
+            "module type S = {module I: {type u = private {..\"a\": int}\ntype t = u}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t}",
+            "module type S = {@typeOf(\"string\") type t}",
+            Refused,
+        ),
+        (
+            "module type S = {@typeOf(\"string\") type t}",
+            "module type S = {type t}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type t}}",
+            "module type S = {module I: {@typeOf(\"string\") type t}}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {@typeOf(\"string\") type t}}",
+            "module type S = {module I: {type t}}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = private string}",
+            "module type S = {@typeOf(\"string\") type t = private string}",
+            Accepted,
+        ),
+        (
+            "module type S = {@typeOf(\"string\") type t = private string}",
+            "module type S = {type t = private string}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type t = private string}}",
+            "module type S = {module I: {@typeOf(\"string\") type t = private string}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {@typeOf(\"string\") type t = private string}}",
+            "module type S = {module I: {type t = private string}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t}",
+            "module type S = {@instanceOf(\"Date\") type t}",
+            Refused,
+        ),
+        (
+            "module type S = {@instanceOf(\"Date\") type t}",
+            "module type S = {type t}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type t}}",
+            "module type S = {module I: {@instanceOf(\"Date\") type t}}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {@instanceOf(\"Date\") type t}}",
+            "module type S = {module I: {type t}}",
+            Refused,
+        ),
+        (
+            "module type O\nmodule type S = {module type U = O}",
+            "module type O = {let x: int}\nmodule type S = {module type U = O}",
+            Accepted,
+        ),
+        (
+            "module type O\nmodule type S = {module I: {module type U = O\nmodule type V = U}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U = O\nmodule type V = O}}",
+            Accepted,
+        ),
+        (
+            "module type O\nmodule type S = {module type U}",
+            "module type O = {let x: int}\nmodule type S = {module type U = O}",
+            Refused,
+        ),
+        (
+            "module type S = {type t<'a> = 'a constraint 'a = array<int>\ntype u<'a> = t<'a> constraint 'a = array<int>}",
+            "module type S = {type u<'a> = 'a constraint 'a = array<int>\ntype t<'a> = u<'a> constraint 'a = array<int>}",
+            Accepted,
+        ),
+        (
+            "module type S = {module type U\nmodule type T = U}",
+            "module type S = {module type T = {}\nmodule type U = T}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {module type U\nmodule type T = U}}",
+            "module type S = {module I: {module type T = {}\nmodule type U = T}}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type u = private int\ntype t = u}}",
+            "module type S = {module I: {type t = private int\ntype u = t}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u = private int\ntype t = u}",
+            "module type S = {type t = private int\ntype u = t}",
+            Refused,
+        ),
+        (
+            "module I: {type u = private int\ntype t = u}",
+            "module I = {type t = private int\ntype u = t}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u\ntype t = u}}",
+            "module type S = {module I: {type t\ntype u = t}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u\ntype t = u}",
+            "module type S = {type t\ntype u = t}",
+            Accepted,
+        ),
+        (
+            "module I: {type u\ntype t = u}",
+            "module I = {type t\ntype u = t}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u<'a>\ntype t<'a> = u<'a>}}",
+            "module type S = {module I: {type t<'a>\ntype u<'a> = t<'a>}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u<'a>\ntype t<'a> = u<'a>}",
+            "module type S = {type t<'a>\ntype u<'a> = t<'a>}",
+            Accepted,
+        ),
+        (
+            "module I: {type u<'a>\ntype t<'a> = u<'a>}",
+            "module I = {type t<'a>\ntype u<'a> = t<'a>}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u = private [> #a]\ntype t = u}}",
+            "module type S = {module I: {type t = private [> #a]\ntype u = t}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u = private [> #a]\ntype t = u}",
+            "module type S = {type t = private [> #a]\ntype u = t}",
+            Refused,
+        ),
+        (
+            "module I: {type u = private [> #a]\ntype t = u}",
+            "module I = {type t = private [> #a]\ntype u = t}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u = A | B\ntype t = u}}",
+            "module type S = {module I: {type t = A | B\ntype u = t}}",
+            Refused,
+        ),
+        (
+            "module type S = {type u = A | B\ntype t = u}",
+            "module type S = {type t = A | B\ntype u = t}",
+            Refused,
+        ),
+        (
+            "module I: {type u = A | B\ntype t = u}",
+            "module I = {type t = A | B\ntype u = t}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type u = A | B\ntype t = u = A | B}}",
+            "module type S = {module I: {type t = A | B\ntype u = t = A | B}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u = A | B\ntype t = u = A | B}",
+            "module type S = {type t = A | B\ntype u = t = A | B}",
+            Accepted,
+        ),
+        (
+            "module I: {type u = A | B\ntype t = u = A | B}",
+            "module I = {type t = A | B\ntype u = t = A | B}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u = {a: int}\ntype t = u = {a: int}}}",
+            "module type S = {module I: {type t = {a: int}\ntype u = t = {a: int}}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u = {a: int}\ntype t = u = {a: int}}",
+            "module type S = {type t = {a: int}\ntype u = t = {a: int}}",
+            Accepted,
+        ),
+        (
+            "module I: {type u = {a: int}\ntype t = u = {a: int}}",
+            "module I = {type t = {a: int}\ntype u = t = {a: int}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u\ntype t = u\nlet v: u}}",
+            "module type S = {module I: {type t\ntype u = t\nlet v: t}}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u\ntype t = u\nlet v: u}",
+            "module type S = {type t\ntype u = t\nlet v: t}",
+            Accepted,
+        ),
+        (
+            "module I: {module type S = {module J: {type u\ntype t = u\nlet v: u}}}",
+            "module I = {module type S = {module J: {type t\ntype u = t\nlet v: t}}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u\ntype t = private u}}",
+            "module type S = {module I: {type t\ntype u = private t}}",
+            Refused,
+        ),
+        (
+            "module type S = {type u\ntype t = private u}",
+            "module type S = {type t\ntype u = private t}",
+            Refused,
+        ),
+        (
+            "module I: {type u\ntype t = private u}",
+            "module I = {type t\ntype u = private t}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type u = private int\ntype t = private u}}",
+            "module type S = {module I: {type t = private int\ntype u = private t}}",
+            Refused,
+        ),
+        (
+            "module type S = {type u = private int\ntype t = private u}",
+            "module type S = {type t = private int\ntype u = private t}",
+            Refused,
+        ),
+        (
+            "module I: {type u = private int\ntype t = private u}",
+            "module I = {type t = private int\ntype u = private t}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type u\ntype t}}",
+            "module type S = {module I: {type t\ntype u = t}}",
+            Refused,
+        ),
+        (
+            "module type S = {type u\ntype t}",
+            "module type S = {type t\ntype u = t}",
+            Refused,
+        ),
+        (
+            "module I: {type u\ntype t}",
+            "module I = {type t\ntype u = t}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u\ntype t = u}}",
+            "module type S = {module I: {type t\ntype u}}",
+            Refused,
+        ),
+        (
+            "module type S = {type u\ntype t = u}",
+            "module type S = {type t\ntype u}",
+            Refused,
+        ),
+        (
+            "module I: {type u\ntype t = u}",
+            "module I = {type t\ntype u}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type u = private int\ntype t = u}}",
+            "module type S = {module I: {type t = private int\ntype u = private int}}",
+            Refused,
+        ),
+        (
+            "module type S = {type u = private int\ntype t = u}",
+            "module type S = {type t = private int\ntype u = private int}",
+            Refused,
+        ),
+        (
+            "module I: {type u = private int\ntype t = u}",
+            "module I = {type t = private int\ntype u = private int}",
+            Refused,
+        ),
+        (
+            "module type S = {type u\ntype w = u}",
+            "module type S = {type w = int\ntype u = w}",
+            Refused,
+        ),
+        (
+            "module type S = {type u\ntype t = u\ntype v = t}",
+            "module type S = {type v\ntype t = v\ntype u = v}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u\ntype t = u\nlet x: t}",
+            "module type S = {type t\ntype u = t\nlet x: u}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u<'a>\ntype w<'a> = u<'a>}",
+            "module type S = {type w<'a> = 'a\ntype u<'a> = w<'a>}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type u\ntype w = u}}",
+            "module type S = {module I: {type w = int\ntype u = w}}",
+            Refused,
+        ),
+        (
+            "module type S = {module I: {type u\ntype t = u\ntype v = t}}",
+            "module type S = {module I: {type v\ntype t = v\ntype u = v}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u\ntype t = u\nlet x: t}}",
+            "module type S = {module I: {type t\ntype u = t\nlet x: u}}",
+            Accepted,
+        ),
+        (
+            "module type S = {module I: {type u<'a>\ntype w<'a> = u<'a>}}",
+            "module type S = {module I: {type w<'a> = 'a\ntype u<'a> = w<'a>}}",
+            Refused,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module type U\nmodule type T = U}",
+            "module type O = {let x: int}\nmodule type S = {module type T\nmodule type U = T}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U\nmodule type T = U}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type T\nmodule type U = T}}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module type U\nmodule type T}",
+            "module type O = {let x: int}\nmodule type S = {module type T\nmodule type U = T}",
+            Refused,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U\nmodule type T}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type T\nmodule type U = T}}",
+            Refused,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module type U\nmodule type W = U}",
+            "module type O = {let x: int}\nmodule type S = {module type W = O\nmodule type U = W}",
+            Refused,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U\nmodule type W = U}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type W = O\nmodule type U = W}}",
+            Refused,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module type U\nmodule type T = U\nmodule type V = T}",
+            "module type O = {let x: int}\nmodule type S = {module type V\nmodule type T = V\nmodule type U = V}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U\nmodule type T = U\nmodule type V = T}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type V\nmodule type T = V\nmodule type U = V}}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module type U = {}\nmodule type T = U}",
+            "module type O = {let x: int}\nmodule type S = {module type T = {}\nmodule type U = T}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U = {}\nmodule type T = U}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type T = {}\nmodule type U = T}}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module type U = {}\nmodule type T = {}\nmodule type V = T}",
+            "module type O = {let x: int}\nmodule type S = {module type T = {}\nmodule type U = T\nmodule type V = U}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U = {}\nmodule type T = {}\nmodule type V = T}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type T = {}\nmodule type U = T\nmodule type V = U}}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module type U = O\nmodule type T = U}",
+            "module type O = {let x: int}\nmodule type S = {module type T = O\nmodule type U = T}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U = O\nmodule type T = U}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type T = O\nmodule type U = T}}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module type U\nmodule type T = U\nmodule A: T}",
+            "module type O = {let x: int}\nmodule type S = {module type T\nmodule type U = T\nmodule A: U}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U\nmodule type T = U\nmodule A: T}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type T\nmodule type U = T\nmodule A: U}}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module type U}\nmodule type T = I.U}",
+            "module type O = {let x: int}\nmodule type S = {module type T\nmodule I: {module type U = T}}",
+            Accepted,
+        ),
+        (
+            "module type O = {let x: int}\nmodule type S = {module I: {module I: {module type U}\nmodule type T = I.U}}",
+            "module type O = {let x: int}\nmodule type S = {module I: {module type T\nmodule I: {module type U = T}}}",
+            Accepted,
+        ),
+    ] {
+        let answer = match expected {
+            // A module of a named module type. (2d)
+            _ if interface.contains("module A: T") => Err(Stop::Declined(Declined::ModuleType)),
+            Accepted => Ok(()),
+            Refused | NoInterface => Err(Stop::Error),
+        };
+        let found = verdict(interface, implementation);
+        if found != (expected, Some(Ok(answer))) {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {found:?}, not {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// While two module types are compared the other way, the unit's types say what the
+/// interface declares; after it they say what the unit does.
+#[test]
+fn the_types_of_a_unit_are_as_before_after_an_inclusion() {
+    for (interface, implementation) in [
+        (
+            "module type S = {type t<'a> = 'a constraint 'a = array<int>\ntype u<'a> = t<'a> constraint 'a = array<int>}",
+            "module type S = {type u<'a> = 'a constraint 'a = array<int>\ntype t<'a> = u<'a> constraint 'a = array<int>}",
+        ),
+        (
+            "module type S = {module I: {type u = private [> #a]\ntype t = u}}",
+            "module type S = {module I: {type t = private [> #a]\ntype u = t}}",
+        ),
+        (
+            "module type S = {module type T = {type u\ntype t = u}}",
+            "module type S = {module type T = {type t\ntype u = t}}",
+        ),
+    ] {
+        let mut library = Library::new(&[]);
+        library
+            .add_interface("Case", interface, &old_options())
+            .expect(interface);
+        let (arena, structure) = parsed(implementation);
+        let types = [false, true].map(|has_interface| {
+            let mut side = library.worker();
+            let unit = Unit {
+                has_interface,
+                ..unit_of(&arena, &structure)
+            };
+            side.worker
+                .walk(&unit, &mut side.units)
+                .expect(implementation);
+            let (types, st) = (&side.worker.c.types, &side.worker.st);
+            let rows = (0..types.rows.len()).map(|at| {
+                let bits = types.constrained_bits.get(at).copied().unwrap_or(0);
+                let params = st.declared.of.get(at).copied().unwrap_or(NONE);
+                (types.rows[at], bits, params)
+            });
+            rows.collect::<Vec<_>>()
+        });
+        let [alone, included] = types;
+        assert_eq!(alone, included[..alone.len()], "{implementation}");
+    }
+}
+
+/// The numbers of a generator.
+struct Numbers(u64);
+
+impl Numbers {
+    /// One below `n`.
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005) ^ self.0 >> 29;
+        self.0 = self.0.wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as usize % n
+    }
+}
+
+/// `n` names in some order, each what `first` declares or a name of an earlier one, by
+/// `again`: `?` stands for the name and `@` for the earlier one.
+fn names_of(numbers: &mut Numbers, n: usize, first: &str, again: &[&str]) -> String {
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut done: Vec<usize> = Vec::new();
+    let mut text = String::new();
+    while !left.is_empty() {
+        let name = left.remove(numbers.below(left.len()));
+        // Mostly one is what the others are names of.
+        let line = if done.is_empty() || numbers.below(6) == 0 {
+            first.to_string()
+        } else {
+            let earlier = done[numbers.below(done.len())];
+            again[numbers.below(again.len())].replace('@', &earlier.to_string())
+        };
+        text += &line.replace('?', &name.to_string());
+        text.push('\n');
+        done.push(name);
+    }
+    text
+}
+
+/// Pairs of an interface and an implementation that declare the same names, 2 to 4, in the
+/// same modules and module types, 1 to 3 deep.
+fn renamings(seed: u64, count: usize) -> Vec<[String; 2]> {
+    let kinds: [(&str, &[&str]); 10] = [
+        ("type t?", &["type t? = t@"]),
+        ("type t?<'a>", &["type t?<'a> = t@<'a>"]),
+        (
+            "type t?<'a, 'b>",
+            &[
+                "type t?<'a, 'b> = t@<'a, 'b>",
+                "type t?<'a, 'b> = t@<'b, 'a>",
+            ],
+        ),
+        (
+            "type t? = private int",
+            &["type t? = t@", "type t? = private t@"],
+        ),
+        ("type t?", &["type t? = t@", "type t? = private t@"]),
+        (
+            "type t?<'a>",
+            &["type t?<'a> = t@<'a>", "type t?<'a> = array<t@<'a>>"],
+        ),
+        ("type t? = private [> #a]", &["type t? = t@"]),
+        (
+            "type t? = A | B(int)",
+            &["type t? = t@", "type t? = t@ = A | B(int)"],
+        ),
+        (
+            "type t? = {a: int}",
+            &["type t? = t@", "type t? = t@ = {a: int}"],
+        ),
+        ("module type T?", &["module type T? = T@"]),
+    ];
+    let numbers = &mut Numbers(seed);
+    let mut pairs = Vec::new();
+    for at in 0..count {
+        let (first, again) = kinds[at % kinds.len()];
+        let n = 2 + numbers.below(3);
+        let depth = numbers.below(3);
+        let around: Vec<&str> = (0..depth)
+            .map(|_| ["module I: ", "module type R = "][numbers.below(2)])
+            .collect();
+        let value = numbers.below(2 * n);
+        let mut side = || {
+            let mut text = names_of(numbers, n, first, again);
+            // A value and a type that hold one of them.
+            if value < n && !first.starts_with("module") {
+                let arguments = match first.matches('\'').count() {
+                    0 => "",
+                    1 => "<int>",
+                    _ => "<int, string>",
+                };
+                text += &format!("let v: t{value}{arguments}\ntype h = H(t{value}{arguments})\n");
+            }
+            for around in &around {
+                text = format!("{around}{{{text}}}\n");
+            }
+            format!("module type S = {{{text}}}")
+        };
+        let pair = [side(), side()];
+        pairs.push(pair);
+    }
+    pairs
+}
+
+/// Whether today's checker accepts it, and what the new one says; `None` for an interface
+/// that is refused by itself (it repeats the constructors of a name without any).
+fn both_answers(interface: &str, implementation: &str) -> Option<(bool, Option<Answer>)> {
+    let mut library = Library::new(&[]);
+    library
+        .add_interface("Case", interface, &old_options())
+        .ok()?;
+    let (_, answer) = verdict(interface, implementation);
+    let registry = &library.registry;
+    let options = old_options();
+    let (file, name) = ("Case.res", "Case");
+    let today =
+        compile_source_in_process(implementation, file, name, &options, registry, true, None);
+    Some((today.is_ok(), answer))
+}
+
+/// Each pair of [`renamings`] in both directions, as today's checker, whose answers are
+/// OCaml's.
+#[test]
+fn renamings_are_compared_both_ways() {
+    let (mut wrong, mut accepted, mut refused) = (Vec::new(), 0, 0);
+    for [one, other] in renamings(20, 450) {
+        for (interface, implementation) in [(&one, &other), (&other, &one)] {
+            let Some((today, answer)) = both_answers(interface, implementation) else {
+                continue;
+            };
+            accepted += u32::from(today);
+            refused += u32::from(!today);
+            let expected = match today {
+                true => Ok(()),
+                false => Err(Stop::Error),
+            };
+            if answer != Some(Ok(expected)) {
+                wrong.push(format!(
+                    "{interface} / {implementation}\n {today} {answer:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} {}", wrong.len(), wrong.join("\n"));
+    assert!(accepted > 150 && refused > 150, "{accepted} {refused}");
+}
+
+/// Writes TC_COUNT pairs of [`renamings`] with the seed TC_SEED, or the test's, and both
+/// answers to the file TC_TEXT.
+#[test]
+#[ignore = "for a comparison with OCaml's compiler"]
+fn renamings_to_a_file() {
+    let count = std::env::var("TC_COUNT").expect("a number");
+    let seed = std::env::var("TC_SEED").map_or(20, |seed| seed.parse().expect("a number"));
+    let mut out = String::new();
+    for [one, other] in renamings(seed, count.parse().expect("a number")) {
+        for (interface, implementation) in [(&one, &other), (&other, &one)] {
+            let Some((today, answer)) = both_answers(interface, implementation) else {
+                continue;
+            };
+            out += &format!("{interface}\n~~\n{implementation}\n~~\n{today} {answer:?}\n====\n");
+        }
+    }
+    std::fs::write(std::env::var("TC_TEXT").expect("a file"), out).expect("written");
+}
+
 /// Two modules of one module type share the rows of the module types in it: which of them a
 /// name of another unit means is not known.
 #[test]
