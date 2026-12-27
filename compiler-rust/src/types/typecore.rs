@@ -12117,13 +12117,7 @@ fn type_conditional(
                 type_expect(tctx, env, then_branch, expected_ty, return_context)?;
             let typed_else =
                 type_expect(tctx, env, else_branch, expected_ty, return_context)?;
-            unify_expression_types(
-                tctx,
-                loc,
-                typed_else.exp_type,
-                typed_then.exp_type,
-                return_context,
-            )?;
+            unify_argument(tctx, &typed_else, typed_then.exp_type, return_context)?;
             let then_exp_type = typed_then.exp_type;
 
             Ok({
