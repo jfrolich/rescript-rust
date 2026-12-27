@@ -10797,6 +10797,10 @@ where
 
 /// Who reads every type of a typed tree, or how a type is written. Only today's checker
 /// gives that, but for [`TreeReader::Declarations`]; the name is the reason logged as `tc-kept`.
+///
+/// Before a dump or a tool may read a tree of the new checker, tests have to look at what
+/// only they read: the types of the nodes, and of an `open`, an item or local, its
+/// attributes and whether it is `open!`. No test notices today when those are wrong.
 #[derive(Clone, Copy, Debug)]
 enum TreeReader {
     /// GenType, for a unit with an annotation.
