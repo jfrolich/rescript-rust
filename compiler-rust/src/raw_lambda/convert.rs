@@ -3490,7 +3490,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         // persistent branch forces ps_sig and its Subst.signature freshening
         // (env.ml:865-875, subst.ml:358-364).
         if (id.is_persistent() || id.is_global())
-            && env.find_module(id.name()).is_err()
+            && env.find_module_same(id).is_err()
             && let Some(pers) = self.persistent_env.as_mut()
         {
             let _ = pers.force_lazy_signature_rename(id.name(), self.type_ctx);
