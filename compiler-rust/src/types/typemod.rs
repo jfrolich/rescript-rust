@@ -18388,6 +18388,41 @@ let f = switch x {
             .unwrap();
     }
 
+    /// Checks `accepted` and `refused`, bodies of `let f = ` under an equation,
+    /// against what OCaml answers.
+    fn under_an_equation(accepted: &[&str], refused: &[&str]) {
+        let result = |body: &str| {
+            typecheck_result(&format!(
+                "type rec eq<_, _> = Refl: eq<'a, 'a>\ntype rec g<_> = I(int): g<int> | S(string): g<string>\n\
+                 type pair<'x> = {{p: 'x, q: 'x}}\ntype n = A | B(int)\ntype big = | ...n | C\nlet f = {body}\n"
+            ))
+        };
+        for body in accepted {
+            result(body).unwrap_or_else(|error| panic!("{body}: {error:?}"));
+        }
+        for body in refused {
+            assert!(result(body).is_err(), "{body} is refused");
+        }
+    }
+
+    /// `Refl` makes `b` and `a` equal in its case only: the matched type stays
+    /// as it was written, whatever is around them (`link_before_parts`).
+    #[test]
+    fn an_equation_below_a_type_leaves_the_matched_type() {
+        under_an_equation(
+            &[
+                "(type a b, p: eq<(b, int), (a, int)>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
+                "(type a b, p: eq<b => int, a => int>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
+                "(type a b, p: eq<int => a, int => b>, q: g<a>) => switch (q, p) { | (I(_), Refl) => 1 | _ => 2 }",
+                "(type a b, p: option<eq<b => int, a => int>>) => switch p { | Some(Refl) => 1 | None => 2 }",
+            ],
+            &[
+                "(type a b, p: eq<(b, int), (a, int)>, q: g<a>, x: b): string => switch (p, q) { | (Refl, I(_)) => x | _ => \"\" }",
+                "(type a b, p: eq<(b, int), (a, int)>, x: b): a => switch (p, 1) { | (Refl, 1) => x | _ => x }",
+            ],
+        );
+    }
+
     /// Any default is enough, however short: typing its match makes the next
     /// identifiers' stamps more than 1000 larger (`set_current_time`), so those of a
     /// later parameter's existentials are past the levels reserved for them.
