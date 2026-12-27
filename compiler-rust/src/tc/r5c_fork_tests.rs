@@ -296,7 +296,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
+    use Missing::{Assert, Async, LiteralSpread, LocalException, Loop};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
     use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
@@ -376,7 +376,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let f = c => while c() { () }", Loop),
         ("let f = g => { g(); 1 }", Sequence),
         ("let f = x => `a${x}`", Template),
-        ("let x = dict{\"a\": 1}", Dict),
         ("let f = x => [1, ...x]", LiteralSpread),
         ("let f = x => assert(x)", Assert),
         ("let f = async x => x", Async),
@@ -776,6 +775,24 @@ fn a_written_promise_compiles_as_todays() {
         "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
     ];
     compile_as_todays(&library, &[&[]], &texts);
+}
+
+const DICTS: &[&str] = &[
+    "let x: dict<int> = dict{}\nlet y = dict{\"a\": 1, \"b-c\": 2}\nlet z = (x, y)",
+    // A spread first, last, alone and twice, and a key twice.
+    "let f = (x, y) => dict{\"a\": y, ...x, \"\u{c3}\u{a9}\": y, ...x}",
+    "let f = x => dict{...x}\nlet g = (x, y) => dict{...x, ...y, \"a\": 1, \"a\": 2}",
+    "let f = (g, h, x) => dict{\"a\": g(x), ...h(2), \"b\": g(x + 1)}\nlet k = (h, x) => dict{\"a\": dict{\"c\": x}, ...h(2), \"b\": dict{}}",
+    "let f = x => {\n  let d = @a dict{\"a\": (x, 1), \"b\": (x, 2)}\n  dict{...d, \"__proto__\": (x, 3)}\n}",
+    "let f = d => switch d { | dict{\"a\": x} => dict{\"b\": x, ...d} | d => d }",
+    "type t = {d: dict<string>}\nlet x = {d: dict{\"a\": \"b\"}}\nlet f = c => c ? dict{\"a\": 1} : dict{}",
+];
+
+/// Entries and spreads of a dict, in the order they are evaluated.
+#[test]
+fn a_dict_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], DICTS);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for

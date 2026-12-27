@@ -72,7 +72,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.expr_tasks.push(Task::Enter(node));
     }
 
-    fn children(&mut self, nodes: impl IntoIterator<Item = ExprIdx>) {
+    pub(super) fn children(&mut self, nodes: impl IntoIterator<Item = ExprIdx>) {
         self.expr_tasks.extend(nodes.into_iter().map(Task::Enter));
     }
 
@@ -141,6 +141,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Tuple(parts) | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
             }
+            Form::Dict(entries) => self.open_dict(entries),
         }
     }
 
@@ -266,6 +267,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             }
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
+            Form::Dict(entries) => self.dict(entries, made),
         };
         let typed = Expression::new(desc, expression.pexp_loc, ty, self.env);
         let typed = self.typed.with_exp_attributes(typed, attributes);
