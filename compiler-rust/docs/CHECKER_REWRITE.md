@@ -16980,7 +16980,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. but for GenType, which asks for the annotated units of the build's plan (`plan_gentype`) and those they reach, and has the written types from the new road (177) |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when one of the last two asks. GenType asks for the annotated units of the build's plan (`plan_gentype`) and those they reach, and has the written types from the new road (177) |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.
