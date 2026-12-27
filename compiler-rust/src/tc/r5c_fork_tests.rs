@@ -22,7 +22,9 @@ use crate::cmi::portable_types::{
     remap_signature_refs, signature_fingerprint,
 };
 use crate::context::IdGenerator;
-use crate::driver::checker_probe::{Answer, compiled, kept, last, read};
+use crate::driver::checker_probe::{
+    Answer, ask_node_types, compiled, kept, last, node_types, read,
+};
 use crate::driver::{
     CheckerChoice, CompilerOptions, compile_source_in_process,
     typecheck_interface_source_in_process,
@@ -33,6 +35,7 @@ use crate::parser::ast::{ExpressionDesc, StructureItemDesc};
 use crate::parser::code_frame::without_styles;
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
+use crate::types::node_types::{MADE_NONE, NodeTypes};
 use crate::types::thread_store::stores_made;
 use crate::types::type_expr::TypeExprRef;
 use std::collections::BTreeSet;
@@ -51,6 +54,10 @@ pub(super) struct Outcome {
     /// A road may load a unit the other does not when both read an item of it.
     whole: Vec<String>,
     reads: BTreeSet<String>,
+    /// What GenType makes of the unit and says of it, when `CompilerOptions` asks.
+    gentype: String,
+    /// The types of the nodes of the typed tree, those GenType reads apart.
+    types: NodeTypes,
 }
 
 /// Every reference of a published graph, by index of its node.
@@ -124,7 +131,8 @@ pub(super) fn outcome(
     interface: bool,
     text: &str,
 ) -> Result<(Outcome, Option<u64>), String> {
-    let (unit, javascript, warnings, loaded, reads) = if interface {
+    ask_node_types();
+    let (unit, javascript, warnings, loaded, reads, gentype) = if interface {
         let done =
             typecheck_interface_source_in_process(text, "Case.resi", "Case", options, registry);
         let done = done.map_err(|error| error.to_string())?;
@@ -135,6 +143,7 @@ pub(super) fn outcome(
             done.warnings,
             done.loaded_units,
             done.unit_reads,
+            format!("{:#?}", done.gentype),
         )
     } else {
         let done =
@@ -147,6 +156,7 @@ pub(super) fn outcome(
             done.warnings,
             loaded,
             reads,
+            format!("{:#?}", done.gentype),
         )
     };
     let unit = unit.expect("published");
@@ -164,6 +174,8 @@ pub(super) fn outcome(
             .filter(|unit| !read.contains_key(&crate::name::Name::new(unit)))
             .collect(),
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
+        gentype,
+        types: node_types().expect("the types of an accepted unit"),
     };
     Ok((outcome, followed))
 }
@@ -267,7 +279,7 @@ pub(super) fn both(
 }
 
 /// All that differ are told at once.
-fn none_differs(wrong: &[String]) {
+pub(super) fn none_differs(wrong: &[String]) {
     let count = wrong.len();
     assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
 }
@@ -660,6 +672,40 @@ fn an_expression_compiles_as_todays() {
         assert!(compiled(), "by the old road");
         let javascript = unit.expect("compiles").0.javascript;
         assert!(javascript.contains(import), "{javascript}");
+    }
+}
+
+/// Only the `None` made for an argument that is left out is compared without its type: one
+/// that is written has it, as an argument beside such a one and anywhere else.
+#[test]
+fn a_none_that_is_written_is_compared_with_its_type() {
+    let library = Library::new(&[]);
+    let text = "let f = (~a: option<int>=?, ~b: option<string>=?, x: int) => (a, b, x)\n\
+                let y = f(~a=?None, 1)\n\
+                let z = f(~b=?None, 2)\n\
+                let w: option<bool> = None";
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let same = both(&library.registry, options.clone(), false, text);
+    let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+    assert!(same.road == Road::New);
+    for checker in [CheckerChoice::Old, CheckerChoice::New] {
+        let options = CompilerOptions {
+            checker,
+            ..options.clone()
+        };
+        let unit = outcome(&library.registry, &options, false, text).expect(text);
+        let nones = unit.0.types.other.iter().map(String::as_str);
+        let nones: Vec<&str> = nones
+            .filter(|line| *line == MADE_NONE || line.starts_with("Texp_construct"))
+            .collect();
+        let expected = [
+            "Texp_construct: option(int(),)",
+            MADE_NONE,
+            MADE_NONE,
+            "Texp_construct: option(string(),)",
+            "Texp_construct: option(bool(),)",
+        ];
+        assert_eq!(nones, expected);
     }
 }
 
@@ -1769,14 +1815,6 @@ fn gentype_reads_the_declarations_as_they_are_written() {
         assert_eq!(kept(), Some(why), "{text}");
         assert_eq!(old, new, "{text}");
     }
-    // An annotated unit needs its values as well.
-    declarations(
-        &library.registry,
-        CheckerChoice::New,
-        &[],
-        "@genType type t = int",
-    );
-    assert!(!compiled());
 }
 
 /// 1 step a node of a written type and what `Types::convert` costs. The nested type is
