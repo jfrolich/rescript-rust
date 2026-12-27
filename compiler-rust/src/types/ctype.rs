@@ -12868,7 +12868,7 @@ fn compute_variance_rec(
             let row_fields = row.row_fields.clone();
             let row_more = row.row_more;
             for (_, field) in &row_fields {
-                match field {
+                match &*btype::row_field_repr_ref(ctx, field) {
                     RowField::Rpresent(Some(ty)) => {
                         compute_variance_rec(ctx, env, visited, vari, *ty);
                     }
