@@ -693,11 +693,14 @@ where
 #[cfg(test)]
 pub(crate) mod checker_probe {
     use crate::tc::bridge::forms::Missing;
+    use crate::types::node_types::NodeTypes;
     use std::cell::RefCell;
     pub(crate) type Answer = Result<Result<(), crate::tc::Stop>, String>;
     thread_local! {
         static LAST: RefCell<Option<Answer>> = const { RefCell::new(None) };
         static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
+        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static TYPES: RefCell<Option<NodeTypes>> = const { RefCell::new(None) };
         static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static KEPT: std::cell::Cell<Option<Missing>> = const { std::cell::Cell::new(None) };
@@ -735,6 +738,24 @@ pub(crate) mod checker_probe {
     /// [`Read`] of the last implementation compiled to JavaScript.
     pub(crate) fn read() -> Read {
         READ.take()
+    }
+
+    /// Have the next compile that types a tree keep [`node_types`] of it.
+    pub(crate) fn ask_node_types() {
+        ASKED.set(true);
+        TYPES.set(None);
+    }
+
+    pub(super) fn set_types(types: impl FnOnce() -> NodeTypes) {
+        if ASKED.get() {
+            TYPES.set(Some(types()));
+        }
+    }
+
+    /// The types in the tree of the last unit that was accepted since they were asked for.
+    pub(crate) fn node_types() -> Option<NodeTypes> {
+        ASKED.set(false);
+        TYPES.take()
     }
 
     pub(super) fn set_kept(missing: Missing) {
@@ -11339,6 +11360,13 @@ fn compile_until_js(
         }
     }
 
+    #[cfg(test)]
+    checker_probe::set_types(|| crate::types::node_types::of_structure(
+        type_ctx,
+        &tctx.typed,
+        &typed_structure,
+        options.gentype_config.is_some(),
+    ));
     let unit_reads = if options.collect_unit_reads {
         crate::types::unit_reads::structure_reads(
             type_ctx,
@@ -12259,6 +12287,13 @@ pub fn typecheck_preprocessed_signature_in_process(
             ));
         }
     };
+    #[cfg(test)]
+    checker_probe::set_types(|| crate::types::node_types::of_signature(
+        type_ctx,
+        &tctx.typed,
+        &typed_signature,
+        options.gentype_config.is_some(),
+    ));
     let unit_reads = if options.collect_unit_reads {
         crate::types::unit_reads::signature_reads(
             type_ctx,

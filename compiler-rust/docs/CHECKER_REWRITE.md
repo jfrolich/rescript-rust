@@ -16859,6 +16859,14 @@ offer_unit_to_checker
     compiler's. A unit accepted and not compiled this way is logged as `tc-kept`, with the reason. Not offered are
     the callers that write a typed tree or give it to a tool, and a compile that reads one
     (`driver::tree_reader`).
+
+    *The types of the tree's nodes* are those of today's, for every expression and pattern
+    (`types/node_types.rs`, compared by the tests of the fork), but for two:
+    (1) the `None` made for an optional argument that is left out has the type `option<'a>`,
+    today's that of the parameter. The checker keeps no type of it. A reader of the types of
+    expressions has to be given one before it leaves the old road: the dumps and the tools
+    are such readers, GenType is none. (2) A tuple with an expected type that is an
+    abbreviation keeps the abbreviation, where today's has the tuple.
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
     gets a continuation with the `Checked` and the `Segment`. It ends before
     `finish` starts, so no worker is borrowed while a unit is lowered.
