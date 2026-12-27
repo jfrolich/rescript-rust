@@ -672,6 +672,13 @@ const EQUAL_NAMES: &[&str] = &[
     "let f: Op.fn = x => (x: Op.In.num)",
     "let f = (c, g: Op.fn) => c ? g : x => (x: Op.In.num)",
     "let f = (g: (int => Op.num) => int) => g(x => (x: Op.In.num))",
+    // One that is an argument has the abbreviation (4361): of a call, a constructor, a field.
+    "let f = (g: Op.fn => int) => g(x => (x: Op.In.num))",
+    "let f = (g: (~a: Op.fn=?, Op.fn) => int) => (g(~a=x => x, x => x), g(~a={x => { let y = x\ny }}, { let y = 1\nx => x + y }))",
+    "let f = (c, g: Op.fn => int) => g(c ? x => x : y => y)",
+    "let f = (g: (Op.fn, int => int) => int, h: int => int) => g(h, h)",
+    "type t = A(Op.fn) | B(Op.fn, int => int)\nlet f = () => (A(x => x), B(x => x, x => x))",
+    "type t = {mutable a: Op.fn, b?: Op.fn}\nlet f = r => { r.a = x => x; ({a: x => x, b: x => x}, {...r, a: y => y}) }",
     "let f: int => int => Op.num = x => y => switch x { | 1 => (y: Op.In.num) | _ => x }",
     "let f: 'a. ('a, int) => Op.num = (_, x) => (x: Op.In.num)",
     // What is around the body has the type, not what is in it.
@@ -1201,6 +1208,8 @@ const NAMED_PROMISES: &[&str] = &[
     "let f: int => promise<Op.afn> = async _ => async x => (x: Op.In.num)",
     "let f: Op.afn = async x => { let g: Op.afn = async y => (y: Op.In.num)\nawait g(x) }",
     "let f: Op.afn => Op.afn = g => async x => await g((x: Op.In.num))",
+    "let f = (g: (Op.afn, Op.afn) => int, h: int => promise<int>) => g(async x => await h(x), h)",
+    "let f: int => promise<Op.fn> = async _ => x => (x: Op.In.num)",
     // Defaults, which stand around the call.
     "let f = async (~a: Op.num=(1: Op.In.num), ()): Op.num => (a: Op.In.num)",
     "let f: (~a: Op.num=?, int) => Op.p = async (~a=(1: Op.In.num), x) => (a + x: Op.In.num)",
@@ -1216,7 +1225,7 @@ const NAMED_PROMISES: &[&str] = &[
 #[test]
 fn a_promise_has_the_type_expected_of_it() {
     let units = runtime();
-    let names = "type num = int\ntype p = promise<num>\ntype afn = int => promise<num>\n\
+    let names = "type num = int\ntype fn = int => num\ntype p = promise<num>\ntype afn = int => promise<num>\n\
                  module In = {type num = int\ntype p = promise<num>}";
     let mut library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
     let mut wrong = Vec::new();

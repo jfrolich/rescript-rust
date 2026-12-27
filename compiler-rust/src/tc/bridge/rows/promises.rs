@@ -152,10 +152,10 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         ty: TypeExprRef,
     ) -> TExprIdx {
         let loc: LocIdx = lid.loc;
-        let promise = self.promise(part);
+        // `promise<part>` was unified with the other type, whose name it has since.
         let (argument, result) = match primitive {
-            Primitive::Async => (part, promise),
-            Primitive::Await => (promise, part),
+            Primitive::Async => (part, ty),
+            Primitive::Await => (self.typed.expr(operand).exp_type, part),
         };
         let arrow = self.ctx.new_type(TypeDesc::Tarrow {
             args: self

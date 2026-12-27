@@ -15,7 +15,7 @@ use super::decl::Decls;
 use super::derived::DerivedRows;
 use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
-use super::graph::{GENERIC, NONE, Ty};
+use super::graph::{ARROW, CONSTR, GENERIC, NONE, Ty};
 use super::module::JsNames;
 use super::name_table::Name;
 use super::names::PathErrorKind;
@@ -1271,6 +1271,23 @@ impl<'a> Walker<'a> {
                 Err(self.refuse(ErrorKind::PatternTypeClash, loc, NONE))
             }
         }
+    }
+
+    /// The end of `type_argument` (compiler/ml/typecore.ml:4361) for `node`, typed as `ty`
+    /// against `expected`: the arrow of a function becomes another name of an expected
+    /// abbreviation. Any other type is the expected one already. Two loads, and one
+    /// unification for a function where an abbreviation is expected.
+    #[inline]
+    pub(super) fn leave_argument(
+        &mut self,
+        node: ExprIdx,
+        ty: Ty,
+        expected: Ty,
+    ) -> Result<(), Stop> {
+        if self.node_of(ty).tag() == ARROW && self.node_of(expected).tag() == CONSTR {
+            return self.unify_exp(node, ty, expected);
+        }
+        Ok(())
     }
 
     /// A type of `node` lowered to the current level, which is what unifying it
