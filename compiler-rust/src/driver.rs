@@ -422,6 +422,17 @@ pub struct GeneralSyntax<S> {
     pub warning_locations: Option<WarningLocations>,
 }
 
+impl<S> GeneralSyntax<S> {
+    /// O(1): the syntax as an attempt takes it.
+    fn borrowed(&self) -> UnitSyntax<'_, S> {
+        UnitSyntax {
+            arena: &self.arena,
+            tree: &self.tree,
+            warning_locations: self.warning_locations.as_ref(),
+        }
+    }
+}
+
 /// Borrowed general-syntax provider, called only after a derived plan fails.
 /// O(1) to pass; no ownership or allocation on the successful first attempt.
 pub type DerivedFallback<'a> = &'a dyn Fn() -> Result<GeneralSyntax<Structure>>;
@@ -676,8 +687,7 @@ where
         }
         Ok(Ok(_)) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
         Ok(Err(Stop::Error)) => log::debug!(target: "rescript_checker", "tc-refused {filename}"),
-        // Until the driver offers it again from its general form (10.26, decision
-        // 221) the unit takes the old road; the coverage has no line for it.
+        // It is offered again from its general form, whose answer the coverage counts.
         Ok(Err(Stop::General)) => log::debug!(target: "rescript_checker", "tc-general {filename}"),
         Ok(Err(Stop::Declined(reason))) => {
             log::debug!(target: "rescript_checker", "tc-declined {reason:?} {filename}");
@@ -702,6 +712,7 @@ pub(crate) mod checker_probe {
         static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
         static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         static KEPT: std::cell::Cell<Option<Missing>> = const { std::cell::Cell::new(None) };
     }
 
@@ -753,12 +764,63 @@ pub(crate) mod checker_probe {
         COMPILED.take()
     }
 
+    /// How often today's checker began a unit on this thread since the last call.
+    pub(crate) fn attempts() -> u32 {
+        ATTEMPTS.take()
+    }
+
+    pub(super) fn count_attempt() {
+        ATTEMPTS.set(ATTEMPTS.get() + 1);
+    }
+
     pub(super) fn set_compiled() {
         COMPILED.set(true);
     }
 
     pub(crate) fn answer_next(answer: Answer) {
         NEXT.set(Some(answer));
+    }
+
+    /// The tree of a unit and the arena it is in, as the front end gives them.
+    pub(crate) type Parsed = (crate::parse_arena::ParseArena, super::Structure);
+
+    /// What `read` makes of a checked unit, by the attempts a build makes: of `first`, and
+    /// of `general` when a plan does not hold. `read` gets the syntax that the unit is
+    /// finished with.
+    pub(crate) fn finished<R>(
+        registry: &super::ModuleRegistry,
+        options: &super::CompilerOptions,
+        first: &Parsed,
+        general: &dyn Fn() -> Parsed,
+        read: impl Fn(&super::TypeCheckContext<'_>, &crate::parse_arena::ParseArena) -> R,
+    ) -> R {
+        let unit = super::CheckUnit {
+            filename: "Case.res",
+            options,
+            registry: Some(registry),
+            module_name: Some("Case"),
+            file_config: &Default::default(),
+            frontend_warning_specs: &[],
+            derived_plans: true,
+            mode: crate::types::context::CheckMode::Success,
+            has_interface: Some(false),
+            whole_tree: None,
+        };
+        let general = || {
+            let (arena, tree) = general();
+            Ok(super::GeneralSyntax { arena, tree, warning_locations: None })
+        };
+        let (_, read) = super::type_structure_two_modes(
+            unit,
+            super::UnitSyntax::new(&first.0, &first.1, options),
+            Some(&general),
+            |tctx, env, syntax| super::type_structure(tctx, env, syntax.arena, syntax.tree),
+            |_, tctx, typed, syntax, _| {
+                assert!(typed.is_ok(), "the unit is accepted");
+                Ok(read(&tctx, syntax.arena))
+            },
+        );
+        read.unwrap()
     }
 }
 
@@ -10583,7 +10645,7 @@ fn attempt_type_context(unit: &CheckUnit<'_>, resume: Option<u32>) -> TypeContex
 }
 
 /// What became of a unit offered to the new checker.
-enum NewRoad<R> {
+enum NewRoad<S, R> {
     /// It is compiled from what the new checker made of it; today's checker did not run.
     Compiled(Box<TypeContext>, Result<R>),
     /// Today's checker takes it, with nothing done yet.
@@ -10593,33 +10655,87 @@ enum NewRoad<R> {
         answered: Option<std::sync::Arc<Answered>>,
         /// Where the location scopes of a context made here stopped.
         next_scope: Option<u32>,
+        /// The syntax of the unit without plans, when one of them did not hold.
+        general: Option<Box<GeneralSyntax<S>>>,
+    },
+}
+
+/// [`NewRoad`] before what the attempts borrowed is taken apart.
+enum NewAttempts<R> {
+    Compiled(Result<R>),
+    Old {
+        offered: CheckerAnswer<()>,
+        answered: Option<std::sync::Arc<Answered>>,
+        next_scope: Option<u32>,
     },
 }
 
 /// Offer a unit to the new checker, and finish it when the checker gives its typed tree
 /// (CHECKER_REWRITE.md 10.24, decisions 160 to 162). A unit the continuation refuses
 /// before its output is visible takes the old road whole, which writes the error; that is
-/// logged. Cost: [`offer_unit_to_checker`] and `finish`.
+/// logged. Cost: [`offer_unit_to_checker`] and `finish`; for a unit with a plan that does
+/// not hold the first twice, and `fallback`.
 #[cold]
 #[inline(never)]
 fn take_new_road<S, T: crate::tc::bridge::rows::Tree, R>(
     unit: &CheckUnit<'_>,
     syntax: UnitSyntax<'_, S>,
+    fallback: Option<&dyn Fn() -> Result<GeneralSyntax<S>>>,
     finish: &mut impl for<'a> FnMut(&'a TypeContext, TypeCheckContext<'a>,
         crate::types::typemod::TypeModResult<(T, Env)>, UnitSyntax<'a, S>, &mut AttemptOutput) -> Result<R>,
-) -> NewRoad<R>
+) -> NewRoad<S, R>
 where
     for<'b> crate::tc::unit::Items<'b>: From<&'b S>,
 {
-    let made = std::cell::OnceCell::new();
-    let Made { tctx, typed, env, segment, coercion } = match offer_unit_to_checker(unit, syntax, &made) {
-        Ok(Ok(Accepted { typed: Some(typed), .. })) => typed,
-        Ok(Ok(Accepted { answered, .. })) => {
-            let answered = answered.map(std::sync::Arc::new);
-            return NewRoad::Old { offered: Ok(Ok(())), answered, next_scope: None };
+    let (general, made) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
+    match new_attempts(unit, syntax, fallback, finish, &general, &made) {
+        NewAttempts::Compiled(output) => {
+            NewRoad::Compiled(Box::new(made.into_inner().expect("the context of the tree")), output)
         }
-        Ok(Err(stop)) => return NewRoad::Old { offered: Ok(Err(stop)), answered: None, next_scope: None },
-        Err(error) => return NewRoad::Old { offered: Err(error), answered: None, next_scope: None },
+        NewAttempts::Old { offered, answered, next_scope } => NewRoad::Old {
+            offered,
+            answered,
+            next_scope,
+            general: general.into_inner().map(Box::new),
+        },
+    }
+}
+
+/// The attempts of [`take_new_road`]: the unit as it is, and once more without plans when
+/// the checker asks for that (CHECKER_REWRITE.md 10.26, decision 221). Its general form
+/// is put in `general` and the context of its tree in `made`.
+fn new_attempts<'u, S, T: crate::tc::bridge::rows::Tree, R>(
+    unit: &CheckUnit<'u>,
+    first: UnitSyntax<'u, S>,
+    fallback: Option<&dyn Fn() -> Result<GeneralSyntax<S>>>,
+    finish: &mut impl for<'a> FnMut(&'a TypeContext, TypeCheckContext<'a>,
+        crate::types::typemod::TypeModResult<(T, Env)>, UnitSyntax<'a, S>, &mut AttemptOutput) -> Result<R>,
+    general: &'u std::cell::OnceCell<GeneralSyntax<S>>,
+    made: &'u std::cell::OnceCell<TypeContext>,
+) -> NewAttempts<R>
+where
+    for<'b> crate::tc::unit::Items<'b>: From<&'b S>,
+{
+    let mut syntax = first;
+    let mut answer = offer_unit_to_checker(unit, syntax, made);
+    // An error of the frontend is left to the old road, which meets it again.
+    if matches!(answer, Ok(Err(crate::tc::Stop::General)))
+        && unit.derived_plans
+        && let Some(Ok(without_plans)) = fallback.map(|fallback| fallback())
+    {
+        syntax = general.get_or_init(|| without_plans).borrowed();
+        answer = offer_unit_to_checker(unit, syntax, made);
+    }
+    let old = |offered, answered: Option<_>| NewAttempts::Old {
+        offered,
+        answered: answered.map(std::sync::Arc::new),
+        next_scope: None,
+    };
+    let Made { tctx, typed, env, segment, coercion } = match answer {
+        Ok(Ok(Accepted { typed: Some(typed), .. })) => typed,
+        Ok(Ok(Accepted { answered, .. })) => return old(Ok(Ok(())), answered),
+        Ok(Err(stop)) => return old(Ok(Err(stop)), None),
+        Err(error) => return old(Err(error), None),
     };
     let filename = unit.filename;
     let mut reports = AttemptOutput::new(unit.mode);
@@ -10635,7 +10751,7 @@ where
         } else if pending && (output.is_err() || type_ctx.unexplained_unify_failure()) {
             let error = output.err().map(|error| error.to_string()).unwrap_or_default();
             log::debug!(target: "rescript_checker", "tc-left {filename} {error}");
-            return NewRoad::Old {
+            return NewAttempts::Old {
                 offered: Ok(Ok(())),
                 answered: None,
                 next_scope: Some(type_ctx.next_location_scope()),
@@ -10647,8 +10763,7 @@ where
             reports.publish(type_ctx).and(output)
         }
     };
-    let type_ctx = made.into_inner().expect("the context of the tree");
-    NewRoad::Compiled(Box::new(type_ctx), output)
+    NewAttempts::Compiled(output)
 }
 
 /// Who reads every type of a typed tree, or how a type is written. Only today's checker
@@ -10716,29 +10831,31 @@ where
 {
     use crate::types::context::CheckMode;
     let CheckUnit { filename, options, .. } = unit;
-    let (offered, answered, mut resume_scopes) = match options.checker {
-        CheckerChoice::Old => (None, None, None),
+    let (offered, answered, mut resume_scopes, without_plans) = match options.checker {
+        CheckerChoice::Old => (None, None, None, None),
         CheckerChoice::New | CheckerChoice::Both => {
-            match take_new_road(&unit, first, &mut finish) {
+            match take_new_road(&unit, first, fallback, &mut finish) {
                 NewRoad::Compiled(type_ctx, output) => return (*type_ctx, output),
-                NewRoad::Old { offered, answered, next_scope } => (Some(offered), answered, next_scope),
+                NewRoad::Old { offered, answered, next_scope, general } => {
+                    (Some(offered), answered, next_scope, general.map(|general| *general))
+                }
             }
         }
     };
-    let mut attempt = CheckAttempt { mode: unit.mode, derived_plans: unit.derived_plans };
+    // Under `Both` today's checker finds out by itself whether the plans hold.
     // Owned here once made, so every later attempt borrows it.
-    let mut general: Option<GeneralSyntax<S>> = None;
+    let mut general = without_plans.filter(|_| options.checker != CheckerChoice::Both);
+    let derived_plans = unit.derived_plans && general.is_none();
+    let mut attempt = CheckAttempt { mode: unit.mode, derived_plans };
     // `resume_scopes`: where the attempt before stopped numbering its location scopes.
     loop {
         let syntax = match &general {
-            Some(general) => UnitSyntax {
-                arena: &general.arena,
-                tree: &general.tree,
-                warning_locations: general.warning_locations.as_ref(),
-            },
+            Some(general) => general.borrowed(),
             None => first,
         };
         crate::perf_counters::record_check_attempt();
+        #[cfg(test)]
+        checker_probe::count_attempt();
         let type_ctx = attempt_type_context(&unit, resume_scopes);
         // The environment setup and type checking of this attempt, binding
         // `$tctx` and `$typed`. A macro rather than a closure, so that a build
