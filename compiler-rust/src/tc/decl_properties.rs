@@ -130,6 +130,7 @@ const OF_NODE: u32 = NONE;
 const OF_CONSTRUCTOR: u32 = NONE - 1;
 const OF_TUPLE: u32 = NONE - 2;
 const OF_ARROW: u32 = NONE - 3;
+const OF_ROW: u32 = NONE - 4;
 const LABELLED: u32 = 1 << 30;
 
 /// The marks one walk of [`Decls::class_of`] may give, one a class.
@@ -164,8 +165,10 @@ pub struct Properties {
     deduced: Vec<u8>,
     /// The types of a variant whose parts are being made.
     slots: Vec<(Ty, RowSlot)>,
-    /// [`Decls::class_of`] met an object or a variant, which has a class of its
-    /// own there although another can be equal to it: a refusal is none.
+    /// The names of the row [`Decls::class_of`] is at, each with its kind.
+    names: Vec<[u32; 2]>,
+    /// [`Decls::class_of`] met a package, which has a class of its own there
+    /// although another can be equal to it: a refusal is none.
     unplaced: Option<Declined>,
 }
 
@@ -185,6 +188,7 @@ impl Properties {
             roots,
             deduced,
             slots,
+            names,
             unplaced,
         } = self;
         flows.clear();
@@ -199,6 +203,7 @@ impl Properties {
         roots.clear();
         deduced.clear();
         slots.clear();
+        names.clear();
         *unplaced = None;
     }
 
@@ -583,7 +588,7 @@ impl Decls {
             let deduced = self.held_variables(c);
             c.restore(token);
             c.cleanup_abbrev();
-            // An object or a variant below a parameter (R6b).
+            // A package below a parameter (R6d).
             deduced.map_err(|stop| match self.properties.unplaced {
                 Some(reason) if stop == Stop::Error => Stop::Declined(reason),
                 _ => stop,
@@ -847,8 +852,9 @@ impl Decls {
 
     /// The class of a type: two types have one when they are equal once
     /// expanded (`Ctype.equal`, no renaming), so that a variable has its own.
-    /// So has a polymorphic type, which no constraint has, and an object or a
-    /// variant ([`Properties::unplaced`]); and, unless `binding`, a use that
+    /// So has a polymorphic type, which no constraint has, and a package
+    /// ([`Properties::unplaced`]); an object or a variant has that of its names
+    /// and their types, whatever their order; and, unless `binding`, a use that
     /// [`Decls::binds`], which is not expanded then. `marks` and the class
     /// above it is the mark of a type whose class is known.
     ///
@@ -876,9 +882,36 @@ impl Decls {
                 false => self.expand_unbound(c, ty),
             };
             let node = c.g.nodes[head.0 as usize];
-            let unplaced = c.unplaced(node);
+            let row = c.breaks_cycles(node);
+            let unplaced = if row { None } else { c.unplaced(node) };
             self.properties.unplaced = self.properties.unplaced.or(unplaced);
             let opaque = opaque || unplaced.is_some();
+            if row {
+                let mut types = Vec::new();
+                let object = c.extras.descriptors[node.a as usize] == ExtraDescriptor::Object;
+                let mut class = self.properties.class(OF_ROW, u32::from(object));
+                let mut names = std::mem::take(&mut self.properties.names);
+                self.row_class(c, node, &mut types, |name, kind| names.push([name, kind]));
+                if !left && !types.is_empty() {
+                    self.properties.work.push(Ty(ty.0 | DONE));
+                    self.properties.work.append(&mut types);
+                    names.clear();
+                    self.properties.names = names;
+                    continue;
+                }
+                for [name, kind] in names.drain(..) {
+                    class = self.properties.class(class | LABELLED, name);
+                    class = self.properties.class(class | LABELLED, kind);
+                }
+                self.properties.names = names;
+                for _ in types {
+                    let part = self.properties.done.pop().expect("a class a part");
+                    class = self.properties.class(class, part);
+                }
+                *self.mark(c, ty) = marks + 1 + class;
+                self.properties.done.push(class);
+                continue;
+            }
             let mut parts = 0;
             while !left && !opaque && let Some(part) = c.child(node, parts) {
                 if parts == 0 {

@@ -109,25 +109,114 @@ const PROGRAMS: &[(&str, bool)] = &[
     ("type t = {\"f\": 'a. ([#a] as 'a) => int}", false),
 ];
 
-/// An object or a variant below a parameter: OCaml accepts most of these, and a
-/// use of such a type is not matched with its declaration yet.
-const BELOW_A_PARAMETER: &[&str] = &[
-    // Open object as parameter.
-    "type t<'a> = {..\"x\": int} as 'a",
-    // Open variant as parameter.
-    "type t<'a> = [> #a] as 'a",
-    // Bounded variant as parameter.
-    "type t<'a> = [< #a | #b(int) > #a] as 'a",
-    // Covariant either.
-    "type t<+'a, 'b> = ([< #a('a) | #b > #b] as 'b)",
-    // Inherit open.
-    "type s<'a> = [> #a] as 'a\ntype t<'a> = [s<'a> | #b]",
-    // Constraint object.
-    "type t<'a> = array<'b> constraint 'a = {\"x\": 'b}\ntype u = t<{\"x\": int}>",
-    // Constraint object other order.
-    "type t<'a> = ('b, 'c) constraint 'a = {\"x\": 'b, \"a\": 'c}\ntype u = t<{\"a\": int, \"x\": string}>",
-    // Constraint clash.
-    "type t<'a> = array<'b> constraint 'a = {\"x\": 'b}\ntype u = t<{\"y\": int}>",
+/// An object or a variant below a parameter, with OCaml's answers (decisions
+/// 152 and 272).
+#[rustfmt::skip]
+const BELOW_A_PARAMETER: &[(&str, bool)] = &[
+    ("type t<'a> = [> #a] as 'a", true),
+    ("type t<'a> = 'a constraint 'a = [#b]", true),
+    ("type xx<'a, 'b> = {..\"case\": int => 'a} as 'b", true),
+    ("type u<'a> = D('a) constraint 'a = [> #a]\ntype v = C(u<[#a | #b]>)", true),
+    ("type u<'a> = D('a) constraint 'a = [> #a]\ntype v = C(u<[#b]>)", false),
+    ("type u<'a> = D('a) constraint 'a = [> #a]\ntype v = C(u<int>)", false),
+    ("type u<'a> = D('a) constraint 'a = [< #a | #b]\ntype v = C(u<[#a]>)", true),
+    ("type u<'a> = D('a) constraint 'a = [< #a | #b]\ntype v = C(u<[#a | #c]>)", false),
+    ("type u<'a> = D('a) constraint 'a = {\"x\": int}\ntype v = C(u<{\"x\": int}>)", true),
+    ("type u<'a> = D('a) constraint 'a = {\"x\": int}\ntype v = C(u<{\"x\": string}>)", false),
+    ("type u<'a> = D('a) constraint 'a = {\"x\": int}\ntype v = C(u<{\"x\": int, \"y\": int}>)", false),
+    ("type u<'a> = D('a) constraint 'a = {..\"x\": int}\ntype v = C(u<{\"x\": int, \"y\": int}>)", true),
+    ("type u<'a> = D('a) constraint 'a = {..\"x\": int}\ntype v = C(u<{\"y\": int}>)", false),
+    ("type rec t<'a> = C('a, t<'a>) constraint 'a = {\"x\": int}", true),
+    ("type rec t<'a> = C('a, t<{\"x\": int}>) constraint 'a = {\"x\": int}", true),
+    ("type rec t<'a> = C('a, t<{\"x\": string}>) constraint 'a = {\"x\": int}", false),
+    ("type rec t<'a> = C('a, t<'a>) constraint 'a = [> #a]", true),
+    ("type rec t<'a> = C('a, t<[#a]>) constraint 'a = [> #a]", true),
+    ("type rec t<'a, 'b> = C('a, t<{\"x\": 'b}, 'b>) constraint 'a = {\"x\": 'b}", true),
+    ("type rec t<'a, 'b> = C('a, t<{\"x\": int}, 'b>) constraint 'a = {\"x\": 'b}", false),
+    ("type rec t<'a, 'b> = C('a, t<{\"x\": int}, int>) constraint 'a = {\"x\": 'b}", true),
+    ("type rec t<'a> = {\"x\": t<'a>} constraint 'a = {\"y\": int}", true),
+    ("type rec t<'a> = {\"x\": t<'a>, \"z\": 'a}", true),
+    ("type rec t<'a> = {\"x\": t<array<'a>>}", false),
+    ("type rec t<'a> = [#A(t<'a>) | #B('a)]", true),
+    ("type rec t<'a> = [#A(t<array<'a>>)]", false),
+    ("type rec t<'a> = {\"x\": t<{\"y\": 'b}>} constraint 'a = {\"y\": 'b}", true),
+    ("type rec t<'a> = {\"x\": t<{\"y\": int}>} constraint 'a = {\"y\": 'b}", false),
+    ("type rec t<'a> = [#A(t<[#B('b)]>)] constraint 'a = [#B('b)]", true),
+    ("type rec t<'a> = [#A(t<[#B(int)]>)] constraint 'a = [#B('b)]", false),
+    ("type t<'a> = C('b) constraint 'a = {\"x\": 'b}", true),
+    ("type t<'a> = C('b => int) constraint 'a = {\"x\": 'b}", true),
+    ("type t<+'a> = C('b) constraint 'a = {\"x\": 'b}", true),
+    ("type t<-'a> = C('b => int) constraint 'a = {\"x\": 'b}", true),
+    ("type t<+'a> = C('b => int) constraint 'a = {\"x\": 'b}", false),
+    ("type t<-'a> = C('b) constraint 'a = {\"x\": 'b}", false),
+    ("type t<+'a> = C('b) constraint 'a = {@set \"x\": 'b}", true),
+    ("type t<'a> = C('b) constraint 'a = {@set \"x\": 'b}", true),
+    ("type t<+'a> = C('b) constraint 'a = [#A('b)]", true),
+    ("type t<+'a> = C('b) constraint 'a = [> #A('b)]", true),
+    ("type t<'a> = C('b) constraint 'a = [< #A('b)]", false),
+    ("type t<+'a> = C('b) constraint 'a = [< #A('b)]", false),
+    ("type t<'a> = C('b) constraint 'a = [< #A('b) | #B]", false),
+    ("type t<+'a> = C('b => int) constraint 'a = [#A('b)]", false),
+    ("type t<-'a> = C('b => int) constraint 'a = [< #A('b)]", false),
+    ("type t<'a> = C('a, 'b) constraint 'a = {\"x\": 'b => int}", true),
+    ("type t<'a> = C('b, 'c) constraint 'a = {\"x\": 'b, \"y\": 'c}", true),
+    ("type t<'a> = C('b, 'c) constraint 'a = {\"x\": 'b}", false),
+    ("type t<'a> = C('b, 'c) constraint 'a = [#A('b) | #B('c)]", true),
+    ("type t<'a> = C('b) constraint 'a = {..\"x\": 'b}", true),
+    ("type p<'a> = int\ntype t<'a> = C('b) constraint 'a = p<{\"x\": 'b}>", false),
+    ("type t<'a> = C({\"x\": 'b}) constraint 'a = {\"x\": 'b}", true),
+    ("type t<'a> = C({\"x\": 'b, \"y\": int}) constraint 'a = {\"x\": 'b}", true),
+    ("type t<'a> = C([#A('b)]) constraint 'a = [#A('b)]", true),
+    ("type t<'a> = C([#A('b) | #B]) constraint 'a = [#A('b)]", true),
+    ("type t<'a> = C(array<'b>) constraint 'a = {\"x\": array<'b>}", true),
+    ("type t<'a> = {\"f\": 'a, \"g\": 'b} constraint 'a = (int, 'b)", true),
+    ("type t<'a, 'b> = C('b) constraint 'a = {\"x\": 'b}", true),
+    ("type o<'a> = {\"x\": 'a}\ntype u<'a> = D('a) constraint 'a = o<int>\ntype v = C(u<{\"x\": int}>)", true),
+    ("type o<'a> = {\"x\": 'a}\ntype rec t<'a> = C(t<{\"x\": 'b}>) constraint 'a = o<'b>", true),
+    ("type rec t<'a> = C(t<{\"y\": int, \"x\": 'b}>) constraint 'a = {\"x\": 'b, \"y\": int}", true),
+    ("type rec t<'a> = C(t<[#B | #A('b)]>) constraint 'a = [#A('b) | #B]", true),
+    ("type rec t<'a> = C(t<{\"x\": {\"z\": 'b}}>) constraint 'a = {\"x\": {\"z\": 'b}}", true),
+    ("type rec t<'a> = C(t<{\"x\": {\"z\": int}}>) constraint 'a = {\"x\": {\"z\": 'b}}", true),
+    ("type rec t<'a> = C(s<{\"x\": 'b}>) constraint 'a = {\"x\": 'b} and s<'c> = D(t<{\"x\": 'd}>) constraint 'c = {\"x\": 'd}", true),
+    ("type rec t<'a> = C(s<{\"x\": 'b}>) constraint 'a = {\"x\": 'b} and s<'c> = D(t<{\"x\": int}>) constraint 'c = {\"x\": 'd}", true),
+    ("type rec t<'a> = s<'a> constraint 'a = {\"x\": int} and s<'b> = D('b)", true),
+    ("type rec t<'a> = C(s<'a>) and s<'b> = D('b) constraint 'b = {\"x\": int}", false),
+    ("type rec t<'a> = C(s<'a>) and s<'b> = D('b) constraint 'b = [> #a]", false),
+    ("type rec t<'a> = C(s<'a>) constraint 'a = [> #a | #b] and s<'b> = D('b) constraint 'b = [> #a]", true),
+    ("type rec t<'a> = C(s<'a>) constraint 'a = [> #a] and s<'b> = D('b) constraint 'b = [> #a | #b]", false),
+    ("type t<'a> = {x: 'b} constraint 'a = {\"x\": 'b, \"y\": 'b}", true),
+    ("type rec o<'a> = {\"next\": o<'a>, \"v\": 'b} constraint 'a = [#K('b)]", true),
+    ("type t<'a> = C('b) constraint 'a = [< #A('b, int)]", false),
+    ("type t<'a> = C('b) constraint 'a = [< #A('b)&(int)]", false),
+    ("type t<'a> = C('b) constraint 'a = [< #A('b) > #A]", true),
+    ("type t<'a> = {..\"x\": int} as 'a", true),
+    ("type t<'a> = [< #a | #b(int) > #a] as 'a", true),
+    ("type t<+'a, 'b> = ([< #a('a) | #b > #b] as 'b)", true),
+    ("type s<'a> = [> #a] as 'a\ntype t<'a> = [s<'a> | #b]", false),
+    ("type t<'a> = array<'b> constraint 'a = {\"x\": 'b}\ntype u = t<{\"x\": int}>", true),
+    ("type t<'a> = ('b, 'c) constraint 'a = {\"x\": 'b, \"a\": 'c}\ntype u = t<{\"a\": int, \"x\": string}>", true),
+    ("type t<'a> = array<'b> constraint 'a = {\"x\": 'b}\ntype u = t<{\"y\": int}>", false),
+    ("type t<'a> = array<'b> constraint 'a = {..\"x\": 'b}\ntype u = t<{\"a\": string, \"x\": int, \"z\": int}>\ntype w<'c> = D('c) constraint 'c = u", true),
+    ("type t<'a> = {\"r\": 'a, \"x\": 'b} constraint 'a = {..\"x\": 'b}\ntype rec u = U(t<{\"x\": u, \"y\": u}>)", true),
+    ("type p<'a>\ntype t<'a> = C(p<{\"y\": 'b, \"x\": 'b}>) constraint 'a = p<{\"x\": 'b, \"y\": 'b}>", true),
+    ("type p<'a>\ntype t<'a> = C(p<{\"y\": 'b, \"z\": 'b}>) constraint 'a = p<{\"x\": 'b, \"y\": 'b}>", false),
+    ("type p<'a>\ntype t<'a> = C(p<{@set \"x\": 'b}>) constraint 'a = p<{\"x\": 'b}>", false),
+    ("type p<'a>\ntype t<'a> = C(p<[#B | #A('b)]>) constraint 'a = p<[#A('b) | #B]>", true),
+    ("type p<'a>\ntype t<'a> = C(p<[#A('b)]>) constraint 'a = p<[#A('b) | #B]>", false),
+    ("type rec t<'a> = {\"x\": t<{@set \"y\": int}>} constraint 'a = {\"y\": int}", false),
+    ("type rec t<'a> = {\"x\": t<{\"y\": int, \"z\": int}>} constraint 'a = {..\"y\": int}", false),
+    ("type rec t<'a> = {\"x\": t<'a>} constraint 'a = {..\"y\": int}", true),
+    ("type rec t<'a> = {\"x\": t<'a>} constraint 'a = [> #A]", true),
+    ("type rec t<'a> = {\"x\": t<[#A | #B]>} constraint 'a = [> #A]", false),
+    ("type rec t<'a> = {\"x\": t<[#A]>} constraint 'a = [< #A | #B]", false),
+    ("type rec t<'a> = 'b constraint 'a = {\"x\": 'b} and u = t<{\"x\": u}>", false),
+    ("type rec t<'a> = 'b constraint 'a = {\"x\": 'b} and u = t<{\"x\": array<u>}>", false),
+    ("type rec t<'a> = {\"k\": 'b} constraint 'a = {\"x\": 'b} and u = t<{\"x\": u}>", true),
+    ("type rec t<'a> = 'b constraint 'a = [#A('b)] and u = t<[#A(u)]>", false),
+    ("type rec t<'a> = 'b constraint 'a = [#A('b)] and u = t<[#B(u)]>", false),
+    ("type rec t<'a> = 'b constraint 'a = {..\"x\": 'b} and u = t<{\"x\": int, \"y\": u}>", true),
+    ("type rec t<'a> = 'a constraint 'a = {..\"x\": int} and u = t<{\"x\": int, \"y\": u}>", true),
+    ("type t<'a> = 'b constraint 'a = {\"x\": {..\"z\": 'b}}\ntype u = t<{\"x\": {\"y\": int, \"z\": string}}>\ntype v<'c> = E('c) constraint 'c = array<u>", true),
 ];
 
 /// The item lines of what today's checker says.
@@ -151,12 +240,107 @@ fn declarations_have_ocamls_verdict_and_todays_types() {
 }
 
 #[test]
-fn a_row_below_a_parameter_declines() {
+fn a_row_below_a_parameter_has_ocamls_verdict_and_todays_types() {
     let mut worker = NewSide::new();
-    for text in BELOW_A_PARAMETER {
-        let new = worker.judge(text);
-        assert!(matches!(new, Verdict::Declined(_)), "{text}: {new:?}");
+    let mut wrong = Vec::new();
+    for &(text, accepted) in BELOW_A_PARAMETER {
+        let (new, old) = (worker.judge(text), items_of(old_judge(text)));
+        let verdict = matches!(new, Verdict::Accepted(_)) == accepted && new == old;
+        if !verdict || matches!(new, Verdict::Declined(_)) {
+            wrong.push(format!("{text}\nOCaml accepts: {accepted}\nnew: {new:?}\nold: {old:?}\n"));
+        }
     }
+    assert!(wrong.is_empty(), "{}\n{} wrong", wrong.join("\n"), wrong.len());
+}
+
+/// A group of up to three types whose parameters have rows below them, each
+/// used in the others.
+fn constrained_rows(seed: u64) -> String {
+    struct Source(u64);
+    impl Source {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+        fn row(&mut self, own: &str, depth: u32, open: bool) -> String {
+            let count = 1 + self.below(3);
+            let first = self.below(4);
+            let object = self.below(2) == 0;
+            let parts: Vec<String> = (0..count)
+                .map(|at| {
+                    let name = (first + at * 3) % 4;
+                    let ty = self.ty(own, depth, open);
+                    match object {
+                        true if self.below(6) == 0 => format!("@set \"f{name}\": {ty}"),
+                        true => format!("\"f{name}\": {ty}"),
+                        false if self.below(4) == 0 => format!("#T{name}"),
+                        false => format!("#T{name}({ty})"),
+                    }
+                })
+                .collect();
+            let open = open && self.below(2) == 0;
+            match (object, open) {
+                (true, true) => format!("{{..{}}}", parts.join(", ")),
+                (true, false) => format!("{{{}}}", parts.join(", ")),
+                (false, true) if self.below(2) == 0 => format!("[< {}]", parts.join(" | ")),
+                (false, true) => format!("[> {}]", parts.join(" | ")),
+                (false, false) => format!("[{}]", parts.join(" | ")),
+            }
+        }
+        fn ty(&mut self, own: &str, depth: u32, open: bool) -> String {
+            match self.below(if depth == 0 { 3 } else { 5 }) {
+                0 => "int".into(),
+                1 | 2 => format!("'{}{own}", ["x", "y"][self.below(2) as usize]),
+                3 => format!("array<{}>", self.ty(own, depth - 1, open)),
+                _ => self.row(own, depth - 1, open),
+            }
+        }
+    }
+    let mut source = Source(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let count = 1 + source.below(3);
+    let types: Vec<String> = (0..count)
+        .map(|at| {
+            let own = at.to_string();
+            let shape = source.row(&own, 1, true);
+            let used = source.below(count);
+            let argument = match source.below(3) {
+                0 => format!("'p{own}"),
+                1 => shape.clone(),
+                _ => source.row(&own, 1, false),
+            };
+            let body = match source.below(4) {
+                0 => format!("K{at}(t{used}<{argument}>)"),
+                1 => format!("{{\"n\": t{used}<{argument}>, \"v\": 'x{own}}}"),
+                2 => format!("K{at}('x{own}, 'p{own})"),
+                _ => source.ty(&own, 1, false),
+            };
+            format!("t{at}<'p{own}> = {body} constraint 'p{own} = {shape}")
+        })
+        .collect();
+    format!("type rec {}", types.join(" and "))
+}
+
+/// Today's checker gives each generated group the same types, or refuses it
+/// too.
+#[test]
+fn generated_rows_below_parameters_agree() {
+    let (mut accepted, mut refused, mut declined) = (0, 0, 0);
+    let mut wrong = Vec::new();
+    let mut worker = NewSide::new();
+    let from: u64 = std::env::var("TC_FROM").map_or(0, |seed| seed.parse().unwrap());
+    for seed in from..from + 5000 {
+        let text = constrained_rows(seed);
+        let (new, old) = (worker.judge(&text), items_of(old_judge(&text)));
+        match &new {
+            Verdict::Declined(_) => declined += 1,
+            _ if new != old => wrong.push(format!("{seed}: {text}\nnew: {new:?}\nold: {old:?}\n")),
+            Verdict::Accepted(_) => accepted += 1,
+            _ => refused += 1,
+        }
+    }
+    println!("rows: {accepted} accepted, {refused} refused, {declined} declined, {} wrong", wrong.len());
+    assert!(wrong.is_empty(), "{}\n{} wrong", wrong[..wrong.len().min(12)].join("\n"), wrong.len());
+    assert!(accepted > 500 && refused > 500);
 }
 
 /// Around the sizes at which OCaml's hash table grows. Both sides are printed by

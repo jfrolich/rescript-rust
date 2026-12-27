@@ -47,7 +47,7 @@ pub struct Constraints {
     escaped: bool,
     /// The declarations of the group whose parameters were settled.
     settled: Vec<u32>,
-    /// A parameter or an argument is an object or a variant, which
+    /// A parameter or an argument is a package, which
     /// [`Decls::matches_params`] does not compare: a use that fails there may be
     /// an instance.
     unplaced: Option<Declined>,
@@ -415,6 +415,9 @@ impl Decls {
                 // An abbreviation that is one of its arguments.
                 self.constraints.pairs.push([argument, param]);
                 continue;
+            }
+            if annot.c.breaks_cycles(left) || annot.c.breaks_cycles(right) {
+                return self.matches_rows(annot, ty);
             }
             let unplaced = annot.c.unplaced(right).or(annot.c.unplaced(left));
             if unplaced.is_some() {

@@ -14,11 +14,12 @@ use super::decl::Decls;
 use super::foreign::ForeignTypes;
 use super::expand::{ABBREV, ALIAS, PLAIN_PARAMS, PRIVATE, PROJECTS, Projected};
 use super::graph::{ARROW, CONSTR, NONE, Node, TUPLE, Ty, VAR};
+use super::decl_rows::{Row, RowPart, is_row};
 use super::segment::{EXTENDED, ExtraDescriptor};
 use super::template::RELATIVE;
 use super::unify::{Checker, childless};
 use super::{Declined, Stop};
-use crate::fast_hash::AHashSet;
+use crate::fast_hash::{AHashMap, AHashSet};
 
 /// A type inside a declaration's parameters: the parameter itself, or a type
 /// below one that a constraint gave a structure. What stands for it in a use
@@ -29,7 +30,8 @@ use crate::fast_hash::AHashSet;
 pub struct Part {
     /// The part it is a child of, or `NONE` for a parameter.
     pub parent: u32,
-    /// The position of the parameter, or of the child.
+    /// The position of the parameter, or of the child; of a child of an object
+    /// or a variant, its place in the sorted row (`Checks::row_of`).
     pub at: u32,
     /// The template node of the structure it has; [`VARIABLE`], or [`SAME`]
     /// for a parameter that is a type an earlier parameter has.
@@ -47,6 +49,8 @@ const WRITTEN: u8 = 2;
 const PASSED: u8 = 4;
 /// Of a type's first part: a parameter of the type names the type itself.
 const NAMES_ITSELF: u8 = 8;
+/// An argument can lack it: it is below a tag that can be absent.
+const OPTIONAL: u8 = 16;
 
 /// [`Part::shape`] of a variable.
 const VARIABLE: u32 = NONE;
@@ -217,6 +221,10 @@ pub struct Checks {
     /// [`Decls::place`] and the [`At::node`] of each. Such a pair has no dense
     /// index.
     structures: AHashSet<u64>,
+    /// The rows of the objects and variants asked for a part, by template node,
+    /// which is few of the nodes, and their parts.
+    pub(super) rows: AHashMap<u32, Row>,
+    pub(super) row_parts: Vec<RowPart>,
     found: Vec<u32>,
     /// Arguments an expansion drops, visited after everything that is kept.
     dropped: Vec<At>,
@@ -315,6 +323,8 @@ impl Checks {
             items,
             later,
             structures,
+            rows,
+            row_parts,
             found,
             dropped,
             any_dropped,
@@ -352,6 +362,8 @@ impl Checks {
         items.clear();
         later.clear();
         structures.clear();
+        rows.clear();
+        row_parts.clear();
         found.clear();
         dropped.clear();
         *any_dropped = false;
@@ -391,7 +403,7 @@ const PARAMETER: u32 = QUIET;
 
 /// O(1): a template node; a type that is not the declaration's own (`NONE`)
 /// reads as one without children.
-fn node_of(c: &Checker, node: u32) -> Node {
+pub(super) fn node_of(c: &Checker, node: u32) -> Node {
     match c.g.template_nodes.get(node as usize) {
         Some(&node) => node,
         None => Node {
@@ -404,7 +416,7 @@ fn node_of(c: &Checker, node: u32) -> Node {
 }
 
 /// O(1): the template node a reference inside row `manifest` names.
-fn target(c: &Checker, manifest: u32, reference: Ty) -> u32 {
+pub(super) fn target(c: &Checker, manifest: u32, reference: Ty) -> u32 {
     if reference.0 & RELATIVE == 0 {
         return NONE;
     }
@@ -517,8 +529,13 @@ fn ends(c: &Checker, node: Node) -> bool {
     childless(node) && abbreviation(c, node).is_none()
 }
 
-/// O(1): both are one constructor, or two tuples or arrows of one length.
-fn same_structure(left: Node, right: Node) -> bool {
+/// O(1): both are one constructor, two tuples or arrows of one length, two
+/// objects or two variants. Which names those have, their parts say.
+fn same_structure(c: &Checker, left: Node, right: Node) -> bool {
+    if is_row(c, left) && is_row(c, right) {
+        let object = |node: Node| c.extras.descriptors[node.a as usize] == ExtraDescriptor::Object;
+        return object(left) == object(right);
+    }
     let kind = |node: Node| (node.tag(), node.arity(), node.head & EXTENDED);
     kind(left) == kind(right) && (left.tag() != CONSTR || left.a == right.a)
 }
@@ -642,6 +659,24 @@ impl Decls {
                     return if demanded { Head::Stuck } else { Head::Part(slot) };
                 }
                 at = self.argument(c, self.checks.entered[at.env as usize].site, slot);
+            } else if at.env != NONE
+                && is_row(c, node)
+                && !self.checks.row_of(c, at.manifest, at.node).closed
+            {
+                // An open row is one of a parameter, and the argument can have
+                // more names.
+                let slot = self.checks.slots[at.node as usize];
+                if slot != NONE {
+                    at = self.argument(c, self.checks.entered[at.env as usize].site, slot);
+                } else if let Some(argument) = self.direct_argument(c, at) {
+                    at = argument;
+                    continue;
+                } else {
+                    return match self.unbuilt_site(c, at.env) {
+                        Some(index) => Head::Needs(index),
+                        None => Head::Stuck,
+                    };
+                }
             } else if let Some(index) = abbreviation(c, node) {
                 let info = c.types.info(index);
                 let root = root_of(c, info.manifest);
@@ -674,10 +709,20 @@ impl Decls {
                 closed.answered(self.checks.demands.len());
                 let row = self.checks.parts[wanted as usize];
                 let shape = self.checks.parts[row.parent as usize].shape;
-                if !same_structure(node, node_of(c, shape)) {
+                if !same_structure(c, node, node_of(c, shape)) {
                     return Head::Stuck;
                 }
-                let node = child_of(c, at.manifest, node, row.at);
+                let node = if is_row(c, node) {
+                    // Its row was read when the part was made.
+                    let shape = self.checks.rows[&shape];
+                    let used = self.checks.row_of(c, at.manifest, at.node);
+                    match self.checks.row_part(c, used, shape, row.at) {
+                        None => return Head::Stuck,
+                        part => part,
+                    }
+                } else {
+                    child_of(c, at.manifest, node, row.at)
+                };
                 at.node = node.expect("a structure of the shape has the child");
                 if reach && self.checks.demands.len() == base {
                     return Head::Reached(at);
@@ -988,7 +1033,8 @@ impl Decls {
             };
             progress = true;
             let node = node_of(c, at.node);
-            if let Some(reason) = c.unplaced(node) {
+            let row = is_row(c, node);
+            if !row && let Some(reason) = c.unplaced(node) {
                 stopped = Err(Stop::Declined(reason));
                 break;
             }
@@ -1003,10 +1049,20 @@ impl Decls {
                 break;
             }
             let children = self.checks.items.len();
+            let row = row.then(|| self.checks.row_of(c, at.manifest, at.node));
             let mut index = 0;
-            while let Some(child) = child_of(c, at.manifest, node, index) {
+            while let Some(child) = match row {
+                Some(row) if row.start + index == row.end => None,
+                Some(row) => Some(self.checks.row_parts[(row.start + index) as usize].node),
+                None => child_of(c, at.manifest, node, index),
+            } {
                 #[cfg(test)]
                 super::steps::tick();
+                if row.is_some() && child == NONE {
+                    // A tag without a type.
+                    index += 1;
+                    continue;
+                }
                 let child = At { node: child, ..at };
                 let row = self.checks.parts.len() as u32;
                 self.checks.parts.push(Part {
@@ -1090,6 +1146,20 @@ impl Decls {
                 at += 1;
             }
         }
+        for part in parts.clone() {
+            #[cfg(test)]
+            super::steps::tick();
+            let Part { parent, at, .. } = self.checks.parts[part as usize];
+            if parent == NONE {
+                continue;
+            }
+            let shape = self.checks.parts[parent as usize].shape;
+            let above = self.checks.kept[parent as usize] & OPTIONAL;
+            let own = self.checks.rows.get(&shape).is_some_and(|row| {
+                self.checks.row_parts[(row.start + at) as usize].optional
+            });
+            self.checks.kept[part as usize] |= above | if own { OPTIONAL } else { 0 };
+        }
         for part in parts.clone().rev() {
             #[cfg(test)]
             super::steps::tick();
@@ -1121,6 +1191,16 @@ impl Decls {
         let nodes = c.types.manifests[info.manifest as usize].template.nodes;
         let first = c.types.projected.len();
         let parts = self.parts_of(index);
+        // Below an object or a variant the kernel unifies the arguments with an
+        // instance of the parameters, as OCaml does: it looks for no names.
+        if parts.clone().any(|part| {
+            #[cfg(test)]
+            super::steps::tick();
+            let shape = self.checks.parts[part as usize].shape;
+            self.checks.kept[part as usize] & PASSED != 0 && is_row(c, node_of(c, shape))
+        }) {
+            return;
+        }
         self.checks.found.clear();
         for part in parts.clone() {
             #[cfg(test)]
@@ -1762,6 +1842,9 @@ impl Decls {
             #[cfg(test)]
             super::steps::tick();
             let Part { parent, at, shape, .. } = self.checks.parts[part as usize];
+            if self.checks.kept[part as usize] & OPTIONAL != 0 {
+                continue;
+            }
             let shape = match shape {
                 VARIABLE => continue,
                 SAME if parent != NONE => continue,
@@ -1789,7 +1872,7 @@ impl Decls {
             };
             clash = match found {
                 Head::Stuck => true,
-                Head::Structure(at) => !same_structure(node_of(c, at.node), node_of(c, shape)),
+                Head::Structure(at) => !self.fits(c, at, shape),
                 Head::Endless => return Err(TOO_LONG),
                 _ => false,
             };
@@ -1799,6 +1882,22 @@ impl Decls {
         }
         self.checks.entered.truncate(entered);
         Ok(clash)
+    }
+
+    /// Whether the structure `at` can be an instance of `shape`, whose parts are
+    /// asked for themselves. O(1) but for the first time a row is read.
+    fn fits(&mut self, c: &Checker, at: At, shape: u32) -> bool {
+        let node = node_of(c, at.node);
+        if !same_structure(c, node, node_of(c, shape)) {
+            return false;
+        }
+        match self.checks.rows.get(&shape) {
+            Some(&shape) if shape.closed => {
+                let used = self.checks.row_of(c, at.manifest, at.node);
+                used.end - used.start <= shape.end - shape.start
+            }
+            _ => true,
+        }
     }
 
     /// `part` is kept by the type `walk` is of. O(1).
@@ -2116,7 +2215,13 @@ impl Decls {
                 for part in self.parts_of(self.group + to) {
                     #[cfg(test)]
                     super::steps::tick();
-                    if self.checks.parts[part as usize].shape != VARIABLE {
+                    let shape = self.checks.parts[part as usize].shape;
+                    if shape != VARIABLE {
+                        if let Some(&shape) = self.checks.rows.get(&shape)
+                            && !self.has_names(c, site, part, shape)?
+                        {
+                            return Err(Stop::Error);
+                        }
                         continue;
                     }
                     let Some(own) = self.position(c, site, part)? else {
@@ -2153,6 +2258,25 @@ impl Decls {
             Head::Part(part) => Ok(Some(part)),
             Head::Endless => Err(TOO_LONG),
             _ => Ok(None),
+        }
+    }
+
+    /// Whether what stands for `part` at `site` has the names of `shape` and no
+    /// others: an instance of an open row can have more, and one of a field can
+    /// be settable where that is not. [`Decls::position`], and 1 step a name.
+    fn has_names(&mut self, c: &Checker, site: At, part: u32, shape: Row) -> Result<bool, Stop> {
+        let (base, entered) = (self.checks.demands.len(), self.checks.entered.len());
+        self.checks.fuel = LIMIT;
+        let at = self.argument(c, site, part);
+        let head = self.evaluate(c, at, base, false, false);
+        self.checks.entered.truncate(entered);
+        match head {
+            Head::Structure(at) if is_row(c, node_of(c, at.node)) => {
+                let used = self.checks.row_of(c, at.manifest, at.node);
+                Ok(self.checks.same_names(used, shape))
+            }
+            Head::Endless => Err(TOO_LONG),
+            _ => Ok(false),
         }
     }
 

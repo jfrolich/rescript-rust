@@ -16338,11 +16338,9 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     (`Scheme::template` is `ROWS`), and so for an open row, whose variable keeps its name (ctype.ml:826) in a copy only. Cost, by reading and not measured: a copy takes the
     steps of an instance and 1 more a node, for the pass over cells and references. A value used 1,000 times whose type has 10 nodes: about 10,000 steps more than with a
     template, linear in the uses. The one capture that is thrown away takes 2 steps a node, once. Members are always copied. Decided while coding, in place of a bit and `instance_open`.
-152. **Declarations.** An object or variant below a parameter declines where a check looks into it: the checks of 10.16 name a part
-    by its index, which a tag does not have. Counted: none of the 3,811 files of the application and of the 158 of the runtime declares one, only tests do. Owner: R6f. OCaml accepts all of these, and each declines:
-    `type t<'a> = [> #a] as 'a`; `type u<'a> = D('a) constraint 'a = [> #a]` with `type v = C(u<[#a | #b]>)`; `type rec t<'a> = C('a, t<'a>) constraint 'a = {"x": int}`.
-    The constraint alone is checked: `type t<'a> = C('a, 'a) constraint 'a = [> #a]`, built and matched too. Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
-    lower bits taken off; a settable field invariant (1127-1152). `flows_of` gets the three rules in place of its assertion.
+152. **Declarations.** An object or variant below a parameter declined where a check looks into it: the checks of 10.16 name a part
+    by its index, which a tag does not have. Built by R6f (272). Counted with the checker: it stopped 7 of the application's 3,994 units, all in one library, 2 of `tests/tests` and
+    none of the runtime. An earlier count by text search said none of the application. Of the 7, 1 is then checked to its end and 6 decline for `include`.
 153. **Publication: nothing to build yet.** The only caller of `publish` is `bridge/from_old.rs`, which writes the rows of today's checker; the new checker has no writer,
     of manifests or of values, before 10.23 has one. What that writer owes for rows: `publish` copies the `a` of an extended node as it is, so
     `Extras::descriptors`, `variants`, `row_fields` and names go to the segment beside it; a settled `Reither` reference is written as what it
@@ -17155,8 +17153,10 @@ compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc
     value or type of the unit itself; the INTERFACE's item when exactly one is missing in the unit itself; the file for all others, so for two missing, an exception, and everything in a module.
 271. **What waits for others.** The module rows of a publication are R6d's (302), and an interface with `module M: {..}` (found by a text search in 9 of 45 of the runtime and 10 of 44 of `tests/tests`) waits for them,
     as do `module type`, functors and `include` in an interface (6 of 44). So step 3 is pushed in two parts: interfaces of values, types and exceptions, then the arm for modules.
-272. **Decision 152's three programs** are accepted by OCaml. The checks of 10.16 name a part by its index: a row's tag or an object's field will have its place in the sorted
-    row. Written when the rows are on the branch; if a check needs more, it is said here with its OCaml line before it is built.
+272. **Decision 152's programs.** A part of an object or a variant is named by its place in the row sorted by name (`tc/decl_rows.rs`), so the order written does not matter.
+    An open row inside an expansion stands for the argument, which can have more names. The end of an open row is its last part, and is asked for only by the check that a type
+    reaches itself with its own parameters (typedecl.ml:1006-1078), which also compares names and `@set`; matching a constraint does not compare `@set`. A use whose parameters or arguments
+    have a row is matched as `Ctype.matches` does it (ctype.ml:3163-3175), and the kernel unifies its arguments instead of projecting them. A package below a parameter still declines (R6d).
 
 **Rules, with programs.** The left of `/` is the implementation, the right the interface.
 
