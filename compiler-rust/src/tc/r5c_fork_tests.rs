@@ -39,12 +39,12 @@ use std::sync::Arc;
 
 /// What a build reads of a compiled unit.
 #[derive(Debug, PartialEq)]
-struct Outcome {
+pub(super) struct Outcome {
     /// `exact_signature` of what the unit publishes.
-    signature: String,
-    fingerprint: u64,
-    javascript: String,
-    warnings: String,
+    pub signature: String,
+    pub fingerprint: u64,
+    pub javascript: String,
+    pub warnings: String,
     /// The units loaded of which no item is read: a build records those as read whole, and
     /// asks of the others only the items (`written_interface`, rewatch/src/build/incremental.rs).
     /// A road may load a unit the other does not when both read an item of it.
@@ -117,7 +117,7 @@ fn followed_fingerprint(mut published: PortableSignature, fingerprint: u64) -> O
 
 /// Compile a unit on one road; the error is the text a user sees. And
 /// [`followed_fingerprint`] of what it publishes.
-fn outcome(
+pub(super) fn outcome(
     registry: &ModuleRegistry,
     options: &CompilerOptions,
     interface: bool,
@@ -167,7 +167,7 @@ fn outcome(
     Ok((outcome, followed))
 }
 
-fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
+pub(super) fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
     CompilerOptions {
         checker,
         nopervasives: true,
@@ -185,20 +185,20 @@ fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOp
 
 /// The road a unit offered to the new checker took. `Unlinked`: the new one, and its
 /// fingerprint is that of today's publication without the links.
-#[derive(Clone, Copy, PartialEq)]
-enum Road {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Road {
     Old,
     New,
     Unlinked,
 }
 
 /// What a unit has on both roads.
-struct Same {
-    road: Road,
+pub(super) struct Same {
+    pub road: Road,
     /// What the new checker answered.
-    answer: Option<Answer>,
+    pub answer: Option<Answer>,
     /// The text of its error, `None` when it compiled.
-    error: Option<String>,
+    pub error: Option<String>,
 }
 
 /// The road of a unit that has one outcome on both and is meant to compile, or to end with
@@ -226,7 +226,7 @@ fn compared(
 /// The parameters of a type in an interface are links on today's road, which its
 /// fingerprint counts as nodes; the new road publishes none (decision 163). The
 /// fingerprint of such a unit is compared with the links followed.
-fn both(
+pub(super) fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
@@ -1016,7 +1016,7 @@ fn a_variable_an_expansion_drops_is_published_generic() {
 
 /// What a build reads of an implementation and its interface.
 #[derive(Debug, PartialEq)]
-struct Pair {
+pub(super) struct Pair {
     interface: Outcome,
     javascript: String,
     warnings: String,
@@ -1035,15 +1035,32 @@ fn interfaced(
     roads: [CheckerChoice; 2],
     format: ModuleFormat,
     warnings: &str,
+    texts: [&str; 3],
+) -> (Result<Pair, String>, bool) {
+    let library = Library::new(&[("Far", "type f = F(int)\nlet far = F(1)")]);
+    interfaced_with(
+        library,
+        |checker| options(checker, &[], warnings),
+        roads,
+        format,
+        texts,
+    )
+}
+
+/// [`interfaced`] beside the units of `library`, with the options `base` gives a checker.
+pub(super) fn interfaced_with(
+    mut library: Library,
+    base: impl Fn(CheckerChoice) -> CompilerOptions,
+    roads: [CheckerChoice; 2],
+    format: ModuleFormat,
     [interface, implementation, reader]: [&str; 3],
 ) -> (Result<Pair, String>, bool) {
-    let mut library = Library::new(&[("Far", "type f = F(int)\nlet far = F(1)")]);
     let options = |checker| CompilerOptions {
         output_module_format: Some(format),
         // The JavaScript has its map in it, and no location comes from a publication.
         source_map: SourceMapMode::Inline,
         keep_locs: false,
-        ..options(checker, &[], warnings)
+        ..base(checker)
     };
     let on = options(roads[0]);
     let registry = &library.registry;
@@ -1418,8 +1435,17 @@ fn declarations(
     opens: &[&str],
     text: &str,
 ) -> String {
+    declarations_with(registry, options(road, opens, "-a"), text)
+}
+
+/// [`declarations`] of a unit compiled with `options`.
+pub(super) fn declarations_with(
+    registry: &ModuleRegistry,
+    options: CompilerOptions,
+    text: &str,
+) -> String {
     use crate::gentype::main::type_declarations_of_module;
-    compile_for_gentype(registry, GENTYPED, road, opens, text);
+    compile_for_gentype(registry, GENTYPED, options, text);
     let kept = type_declarations_of_module(GENTYPED);
     assert_eq!(kept.len(), 1, "{text}");
     format!("{:#?}", kept[0].1.decode())
@@ -1433,15 +1459,13 @@ const GENTYPED: &str = "GentypeOfTheFork";
 fn compile_for_gentype(
     registry: &ModuleRegistry,
     unit: &str,
-    road: CheckerChoice,
-    opens: &[&str],
+    mut options: CompilerOptions,
     text: &str,
 ) {
     // A directory that is not there: nothing is written.
     let root = std::env::temp_dir().join("gentype-of-the-fork");
     let file = root.join(format!("src/{unit}.res"));
     let file = file.to_str().expect("a name");
-    let mut options = options(road, opens, "-a");
     let root = root.to_str().expect("a name").to_string();
     let flags = [
         "-bs-project-root".to_string(),
@@ -1566,13 +1590,8 @@ fn written_types_are_linear() {
         [format!("type t = ({wide})"), format!("type t = {deep}")].map(|text| {
             steps::scope(|| {
                 let _ = compiled();
-                compile_for_gentype(
-                    &library.registry,
-                    "GentypeSteps",
-                    CheckerChoice::New,
-                    &[],
-                    &text,
-                );
+                let options = options(CheckerChoice::New, &[], "-a");
+                compile_for_gentype(&library.registry, "GentypeSteps", options, &text);
                 assert!(compiled());
             })
         })

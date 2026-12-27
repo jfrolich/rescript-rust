@@ -33,7 +33,7 @@ fn options(opens: &[String], plans: bool) -> CompilerOptions {
 
 /// Codecs of another unit, after `RECORD_LIBRARY`: of an alias of the JSON type, of an
 /// alias that is none, and deprecated ones.
-const OWNER: &str = "open Lib
+pub(super) const OWNER: &str = "open Lib
 type j = JSON.t
 let j_encodeJson = (v: j): JSON.t => v
 let j_encode = j_encodeJson
@@ -75,7 +75,7 @@ const DICTS: &str = "\
 /// `RECORD_LIBRARY` with tagged variants for the JSON type and `Null.t`. A codec has
 /// the same types and the same body over it, and the new checker does not know a match
 /// on an untagged variant yet, which every body has.
-fn tagged_library() -> String {
+pub(super) fn tagged_library() -> String {
     RECORD_LIBRARY
         .replace("@unboxed", "")
         .replace("@as(null) ", "")
@@ -94,7 +94,7 @@ module Spice = {
 ";
 
 /// `text` after the front end, which accepts it.
-fn front(text: &str, plans: bool) -> (ParseArena, Vec<StructureItem>) {
+pub(super) fn front(text: &str, plans: bool) -> (ParseArena, Vec<StructureItem>) {
     try_front(text, plans).unwrap_or_else(|error| panic!("{error}\n{text}"))
 }
 
@@ -119,7 +119,7 @@ fn try_front(text: &str, plans: bool) -> Result<(ParseArena, Vec<StructureItem>)
 /// The bindings of items without their attributes. The derive puts
 /// `@warning("-32")` on each, for which the new checker declines a unit still; it
 /// changes no type and no verdict.
-fn without_attributes(arena: &ParseArena, structure: &mut [StructureItem]) {
+pub(crate) fn without_attributes(arena: &ParseArena, structure: &mut [StructureItem]) {
     for item in structure {
         if let StructureItemDesc::Pstr_value((_, list)) = &mut item.pstr_desc {
             let mut bindings = arena.vb_list(*list).to_vec();
@@ -805,9 +805,9 @@ struct Coded {
 /// A generated unit. The new checker does not know `@as` yet, which changes no type
 /// of a codec: `plain` is `text` without it, what the new checker is given when it
 /// declines `text`.
-struct Case {
+pub(super) struct Case {
     text: String,
-    plain: String,
+    pub(super) plain: String,
 }
 
 /// The `@as` of the member at a position of its declaration: two of one name are an
@@ -818,7 +818,7 @@ fn renamed(at: u64) -> String {
 
 const SPREAD: &str = "...Owner.r, ";
 
-struct Generator {
+pub(super) struct Generator {
     random: Rng,
     known: Vec<Coded>,
     /// Which codecs the declaration being written derives.
@@ -917,7 +917,7 @@ impl Generator {
 
     /// One to four declarations with codecs, which can name those before them, with
     /// something between them that takes a name a body uses.
-    fn case(seed: u64) -> Case {
+    pub(super) fn case(seed: u64) -> Case {
         let mut this = Generator {
             random: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
             known: Vec::new(),
