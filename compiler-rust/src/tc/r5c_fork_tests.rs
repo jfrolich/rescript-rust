@@ -296,7 +296,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
+    use Missing::{Assert, Async, Dict, LocalException, Loop};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
     use Missing::{Exception, ExtensionPattern, Sequence, Try};
     use Missing::{PatternSpread, PolyVariant};
@@ -379,7 +379,7 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let f = x => `a${(x :> string)}`", Coercion),
         ("let f = x => dict{\"a\": `a${x}`}", Dict),
         ("let x = dict{\"a\": 1}", Dict),
-        ("let f = x => [1, ...x]", LiteralSpread),
+        ("let f = x => [1, ...(x :> array<int>)]", Coercion),
         ("let f = x => assert(x)", Assert),
         ("let f = async x => x", Async),
         ("let f = async p => await p", Async),
@@ -802,6 +802,28 @@ const TEMPLATES: &[&str] = &[
 fn a_template_compiles_as_todays() {
     let library = Library::new(&[("Pervasives", OPERATORS)]);
     compile_as_todays(&library, &[&["Pervasives"]], TEMPLATES);
+}
+
+/// Arrays and lists with spreads.
+const SPREADS: &[&str] = &[
+    "let f = x => [1, ...x]\nlet g = (x, y) => [...x, 1, 2, ...y, ...x, 3]\nlet h = x => [...x]",
+    "let f = (x, y) => [...[...x, 1], ...[y]]\nlet g = (x, y) => [...[], ...x, ...[y]]",
+    "let f = x => list{...x, 1}\nlet g = (x, y) => list{1, ...x, 2, 3, ...y, ...x}",
+    "let f = (x, y) => list{...x, ...y}\nlet g = (x, y) => list{y, ...x, y, 2, y}\nlet h = x => list{1, 2, ...x}",
+    "let f = (g, x) => [g(1), ...x, g(2), ...switch g(3) { | y if y > 1 => [y] | _ => [] }]",
+    "let f = (g, x, y) => (@a [@b g(y), ...@c y], @d list{@e 1, ...@f x, @g 2})",
+    "type t<'a> = {l: list<'a>, a: array<list<int>>}\nlet f = r => {l: list{...r.l, 1, ...r.l}, a: [list{1}, ...r.a, list{...r.l, 2}]}",
+    "let f = x => switch list{...x, 1, ...x} { | list{a, ..._} => a | list{} => 0 }",
+];
+
+#[test]
+fn a_literal_with_spreads_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        ("Primitive_array", "let spread = (a: array<array<'a>>) => a"),
+        ("Primitive_list", "let spread = (a: array<list<'a>>) => a"),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], SPREADS);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for

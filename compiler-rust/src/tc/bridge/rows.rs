@@ -5,6 +5,7 @@
 mod builder;
 mod expressions;
 mod patterns;
+mod spreads;
 mod templates;
 mod written;
 

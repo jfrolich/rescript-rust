@@ -10,12 +10,12 @@ use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
 use crate::parse_arena::{
     CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
-    StrIdx, TypeList, VbList,
+    SpreadElementList, StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
     Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun,
-    PexpTaggedTemplate, PexpTemplate, RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding,
-    ValueDescription,
+    PexpTaggedTemplate, PexpTemplate, RecFlag, SpreadKind, StringLoc, TypeArg, TypeDeclaration,
+    ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -50,7 +50,6 @@ pub(crate) enum Missing {
     Sequence,
     Jsx,
     Dict,
-    LiteralSpread,
     Loop,
     Raw,
     Regexp,
@@ -91,6 +90,7 @@ pub(in crate::tc) enum Form<'a> {
     SetField(ExprIdx, Located<LidentIdx>, ExprIdx),
     Tuple(ExprList),
     Array(ExprList),
+    Spread(SpreadKind, SpreadElementList),
     Template(&'a PexpTemplate),
     Tagged(&'a PexpTaggedTemplate),
 }
@@ -150,6 +150,7 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_setfield(set) => return Ok(Form::SetField(set.0, set.1, set.2)),
         Parsed::Pexp_tuple(parts) => return Ok(Form::Tuple(*parts)),
         Parsed::Pexp_array(parts) => return Ok(Form::Array(*parts)),
+        Parsed::Pexp_spread(kind, elements) => return Ok(Form::Spread(*kind, *elements)),
         Parsed::Pexp_template(template) => return Ok(Form::Template(template)),
         Parsed::Pexp_tagged_template(template) => return Ok(Form::Tagged(template)),
         Parsed::Pexp_variant(_) => Missing::PolyVariant,
@@ -160,7 +161,6 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_sequence(..) => Missing::Sequence,
         Parsed::Pexp_jsx_element(_) => Missing::Jsx,
         Parsed::Pexp_dict(_) => Missing::Dict,
-        Parsed::Pexp_spread(..) => Missing::LiteralSpread,
         Parsed::Pexp_await(_) => Missing::Async,
         Parsed::Pexp_break
         | Parsed::Pexp_continue

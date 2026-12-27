@@ -141,6 +141,10 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Tuple(parts) | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
             }
+            Form::Spread(_, elements) => {
+                let elements = parsed.spread_element_list(elements);
+                self.children(elements.iter().map(|element| element.expr()));
+            }
             Form::Template(template) => self.children(template.values.iter().copied()),
             Form::Tagged(template) => {
                 self.child(template.tag);
@@ -271,6 +275,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             }
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
+            Form::Spread(kind, elements) => {
+                let elements = parsed.spread_element_list(elements);
+                let parts = self.spread_parts(kind, elements, made, ty);
+                ExpressionDesc::Texp_spread(kind, self.typed.push_expr_list(&parts))
+            }
             Form::Template(template) => self.template(template, made),
             Form::Tagged(template) => self.tagged_template(template, made),
         };
@@ -280,7 +289,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     }
 
     /// A node without attributes. O(1).
-    fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
+    pub(super) fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
         let typed = Expression::new(desc, loc, ty, self.env);
         self.typed.push_expr(typed)
     }
