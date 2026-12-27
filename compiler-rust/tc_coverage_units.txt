@@ -126,7 +126,7 @@ runtime InlineRecord packages/@rescript/runtime/Stdlib_Promise.res
 runtime InlineRecord packages/@rescript/runtime/Stdlib_Promise.resi
 runtime Module packages/@rescript/runtime/Stdlib_RegExp.res
 runtime Module packages/@rescript/runtime/Stdlib_RegExp.resi
-runtime Checked packages/@rescript/runtime/Stdlib_Result.res
+runtime Compiled packages/@rescript/runtime/Stdlib_Result.res
 runtime Compiled packages/@rescript/runtime/Stdlib_Result.resi
 runtime Compiled packages/@rescript/runtime/Stdlib_Set.res
 runtime Compiled packages/@rescript/runtime/Stdlib_Set.resi
@@ -254,7 +254,7 @@ tests/tests ModuleType tests/tests/src/async_await.res
 tests/tests Checked tests/tests/src/async_directive_wrapper_test.res
 tests/tests ModuleType tests/tests/src/async_in_functor_test.res
 tests/tests Module tests/tests/src/async_inline.res
-tests/tests Checked tests/tests/src/async_inside_loop.res
+tests/tests Compiled tests/tests/src/async_inside_loop.res
 tests/tests Checked tests/tests/src/async_jsx.res
 tests/tests Compiled tests/tests/src/async_returned_function_test.res
 tests/tests ObjectType tests/tests/src/attr_test.res
@@ -449,8 +449,8 @@ tests/tests Compiled tests/tests/src/float_record.res
 tests/tests Compiled tests/tests/src/float_record.resi
 tests/tests Compiled tests/tests/src/float_test.res
 tests/tests Compiled tests/tests/src/for_loop_test.res
-tests/tests Checked tests/tests/src/for_of_private_iterable_test.res
-tests/tests Checked tests/tests/src/for_of_test.res
+tests/tests Compiled tests/tests/src/for_of_private_iterable_test.res
+tests/tests Compiled tests/tests/src/for_of_test.res
 tests/tests Compiled tests/tests/src/for_range_finish_name.res
 tests/tests Compiled tests/tests/src/for_side_effect_test.res
 tests/tests WarningAttribute tests/tests/src/format_regression.res
@@ -642,7 +642,7 @@ tests/tests Checked tests/tests/src/infer_type_test.resi
 tests/tests Checked tests/tests/src/inferred_signature_polymorphic.res
 tests/tests Compiled tests/tests/src/inline_arg_order_cross_module_lib.res
 tests/tests Compiled tests/tests/src/inline_arg_order_cross_module_test.res
-tests/tests Checked tests/tests/src/inline_arg_order_test.res
+tests/tests Compiled tests/tests/src/inline_arg_order_test.res
 tests/tests Compiled tests/tests/src/inline_chain_test.res
 tests/tests InlineRecord tests/tests/src/inline_condition_with_pattern_matching.res
 tests/tests Module tests/tests/src/inline_const.res
@@ -705,7 +705,7 @@ tests/tests Compiled tests/tests/src/local_exception_test.res
 tests/tests ModuleType tests/tests/src/local_module_type_alias.res
 tests/tests Module tests/tests/src/local_module_type_alias_test.res
 tests/tests Compiled tests/tests/src/loop_control_test.res
-tests/tests Checked tests/tests/src/loop_head_function_indentation_test.res
+tests/tests Compiled tests/tests/src/loop_head_function_indentation_test.res
 tests/tests Compiled tests/tests/src/loop_regression_test.res
 tests/tests Compiled tests/tests/src/lowering_conditional_loop.res
 tests/tests Compiled tests/tests/src/lowering_nested_rec.res
@@ -743,6 +743,8 @@ tests/tests Checked tests/tests/src/module_sibling_alias.res
 tests/tests Module tests/tests/src/module_sibling_alias_use.res
 tests/tests Compiled tests/tests/src/module_splice_test.res
 tests/tests Compiled tests/tests/src/module_test.res
+tests/tests Include tests/tests/src/module_type_beside_module_source.res
+tests/tests ModuleType tests/tests/src/module_type_beside_module_test.res
 tests/tests ModuleType tests/tests/src/module_type_name_alias.res
 tests/tests Module tests/tests/src/module_type_name_alias_test.res
 tests/tests Checked tests/tests/src/module_type_of_alias.res
@@ -801,6 +803,9 @@ tests/tests Checked tests/tests/src/object_poly_field.resi
 tests/tests InlineRecord tests/tests/src/object_type_spreads.res
 tests/tests Include tests/tests/src/offset.res
 tests/tests Compiled tests/tests/src/omit_trailing_undefined_in_external_calls.res
+tests/tests Module tests/tests/src/open_alias_source.res
+tests/tests ModuleType tests/tests/src/open_alias_test.res
+tests/tests Module tests/tests/src/open_alias_unit.res
 tests/tests ModuleType tests/tests/src/opened_functor.res
 tests/tests ModuleType tests/tests/src/opened_functor_by_path.res
 tests/tests Module tests/tests/src/opened_functor_test.res
@@ -1093,7 +1098,7 @@ tests/tests Checked tests/tests/src/todo_shadowing_test.res
 tests/tests Checked tests/tests/src/toplevel_throw_statement.res
 tests/tests Compiled tests/tests/src/topsort_test.res
 tests/tests Compiled tests/tests/src/tramp_fib_test.res
-tests/tests Checked tests/tests/src/try_finally_test.res
+tests/tests Compiled tests/tests/src/try_finally_test.res
 tests/tests Compiled tests/tests/src/tuple_alloc.res
 tests/tests Compiled tests/tests/src/tuple_match_exception_test.res
 tests/tests Newtype tests/tests/src/type_abbreviation_chain.res
