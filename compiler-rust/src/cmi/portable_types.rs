@@ -248,6 +248,22 @@ impl PortablePersStruct {
 
 #[cfg(test)]
 impl PortablePersStruct {
+    /// As [`PortablePersStruct::with_published_graph`], of a copy of the unit in `ctx`
+    /// that `edit` changed first.
+    pub(crate) fn with_edited_graph<R>(
+        self: &Arc<Self>,
+        ctx: &TypeContext,
+        edit: impl FnOnce(&PersStruct),
+        read: impl FnOnce(&super::shared_reader::PublishedGraph) -> R,
+    ) -> R {
+        let ps = internalize_pers_struct(self.clone(), ctx);
+        edit(&ps);
+        let stamps = PublicationStamps::new(ctx, ps.ps_stamps);
+        let (graph, _) =
+            signature_builder::build(&ps, ctx, None, &stamps).expect("published graph");
+        read(&graph)
+    }
+
     /// O(1) plus `f`: the frozen graph of a unit published as one.
     pub(crate) fn with_shared_graph<R>(
         &self,

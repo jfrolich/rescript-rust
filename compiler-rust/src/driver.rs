@@ -667,16 +667,14 @@ where
             }
             let type_ctx = made.get_or_init(|| attempt_type_context(unit, None));
             type_ctx.set_current_time(types::next_stamp(checked));
-            let (mut tctx, env) = in_process_type_check_context(type_ctx, unit, syntax.arena, unit.mode);
+            let mut tctx = unit_type_check_context(type_ctx, unit, syntax.arena, unit.mode);
             tctx.derived_census = syntax.arena.derived_census.clone();
-            // It opens what the new checker has opened.
-            let typed = env.ok().map(|env| {
-                let segment = checked.publish(&checked_unit, deprecated).expect("`rows::missing`");
-                let (typed, coercion) =
-                    rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
-                Made { tctx, typed, env, segment, coercion }
-            });
-            Accepted { answered: None, typed }
+            // Without the opens: the tree names what the new checker resolved.
+            let env = crate::types::env::initial_env(type_ctx);
+            let segment = checked.publish(&checked_unit, deprecated).expect("`rows::missing`");
+            let (typed, coercion) =
+                rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
+            Accepted { answered: None, typed: Some(Made { tctx, typed, env, segment, coercion }) }
         },
     );
     match &answer {
@@ -712,7 +710,6 @@ pub(crate) mod checker_probe {
         static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
         static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static UNMARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         static KEPT: std::cell::Cell<Option<Missing>> = const { std::cell::Cell::new(None) };
     }
@@ -776,22 +773,6 @@ pub(crate) mod checker_probe {
 
     pub(super) fn set_compiled() {
         COMPILED.set(true);
-    }
-
-    /// From now on general forms made on this thread lose the `@warning("-32")` of the
-    /// derive, for which the new checker declines a unit still (`WarningAttribute`).
-    pub(crate) fn unmark_general_forms() {
-        UNMARKED.set(true);
-    }
-
-    pub(super) fn general_form(
-        arena: &crate::parse_arena::ParseArena,
-        mut structure: super::Structure,
-    ) -> super::Structure {
-        if UNMARKED.get() {
-            crate::tc::derived_tests::without_attributes(arena, &mut structure);
-        }
-        structure
     }
 
     pub(crate) fn answer_next(answer: Answer) {
@@ -6993,8 +6974,6 @@ pub fn run_implementation_frontend(
             parser.arena_mut().derived_census = Some(census);
         }
     }
-    #[cfg(test)]
-    let structure = checker_probe::general_form(parser.arena(), structure);
     Ok(ImplementationFrontend {
         structure,
         warnings_fatal: ppx_warnings_have_errors,
@@ -10410,6 +10389,24 @@ fn in_process_type_check_context<'a>(
     arena: &'a ParseArena,
     mode: crate::types::context::CheckMode,
 ) -> (TypeCheckContext<'a>, crate::types::typemod::TypeModResult<Env>) {
+    let mut tctx = unit_type_check_context(type_ctx, unit, arena, mode);
+    let env = initial_type_env(
+        &mut tctx,
+        &unit.file_config.open_modules(unit.options),
+        unit.file_config.nopervasives(unit.options),
+        unit.module_name,
+    );
+    (tctx, env)
+}
+
+/// [`in_process_type_check_context`] without an environment: the units, the options and
+/// the warnings of the unit.
+fn unit_type_check_context<'a>(
+    type_ctx: &'a TypeContext,
+    unit: &CheckUnit<'a>,
+    arena: &'a ParseArena,
+    mode: crate::types::context::CheckMode,
+) -> TypeCheckContext<'a> {
     let CheckUnit { options, registry, module_name, file_config,
         frontend_warning_specs, .. } = *unit;
     type_ctx.set_explain_mode(mode);
@@ -10427,13 +10424,7 @@ fn in_process_type_check_context<'a>(
     apply_file_config_warning_options(&mut tctx, file_config);
     let pers_env = unit_persistent_env(type_ctx, registry, module_name, options);
     tctx.set_persistent_env(pers_env);
-    let env = initial_type_env(
-        &mut tctx,
-        &file_config.open_modules(options),
-        file_config.nopervasives(options),
-        module_name,
-    );
-    (tctx, env)
+    tctx
 }
 
 /// The persistent environment a unit is checked in: the registry's units, the

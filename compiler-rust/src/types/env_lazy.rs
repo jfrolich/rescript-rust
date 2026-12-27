@@ -337,8 +337,20 @@ pub(crate) fn label_descrs(
     ctx: &super::context::TypeContext,
     adjust: impl FnOnce(&mut [LabelDescription]),
 ) -> Vec<LabelDescription> {
+    label_family(res_ty, decl, private, ctx, adjust).map_or_else(Vec::new, |labels| labels.to_vec())
+}
+
+/// [`label_descrs`] returning the stored array itself, `None` for a type that is no
+/// record. One description a label.
+pub(crate) fn label_family(
+    res_ty: super::type_expr::TypeExprRef,
+    decl: &TypeDeclaration,
+    private: super::asttypes::PrivateFlag,
+    ctx: &super::context::TypeContext,
+    adjust: impl FnOnce(&mut [LabelDescription]),
+) -> Option<Arc<Vec<LabelDescription>>> {
     let super::decl::TypeKind::TypeRecord(labels, repr) = &decl.type_kind else {
-        return Vec::new();
+        return None;
     };
     let mut descs: Vec<LabelDescription> = labels
         .iter()
@@ -358,12 +370,12 @@ pub(crate) fn label_descrs(
         })
         .collect();
     adjust(&mut descs);
-    ctx.alloc_label_array(|lbl_all| {
+    Some(ctx.alloc_label_family(|lbl_all| {
         for desc in &mut descs {
             desc.lbl_all = lbl_all;
         }
         descs
-    })
+    }))
 }
 
 /// [`label_descrs`] returning only the handle of the tied array.
@@ -373,12 +385,9 @@ pub(crate) fn label_descrs_array(
     ctx: &super::context::TypeContext,
     adjust: impl FnOnce(&mut [LabelDescription]),
 ) -> super::decl::LabelArrayRef {
-    let mut handle = super::decl::LabelArrayRef::NONE;
-    let descs = label_descrs(res_ty, decl, decl.type_private, ctx, adjust);
-    if let Some(first) = descs.first() {
-        handle = first.lbl_all;
-    }
-    handle
+    label_family(res_ty, decl, decl.type_private, ctx, adjust)
+        .and_then(|labels| labels.first().map(|first| first.lbl_all))
+        .unwrap_or(super::decl::LabelArrayRef::NONE)
 }
 
 #[cfg(test)]

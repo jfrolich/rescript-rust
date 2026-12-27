@@ -71,6 +71,11 @@ pub(crate) enum Missing {
     Exception,
     /// The walk declined the item.
     Item,
+    /// A type of another unit that is declared in a module type there, so that no path
+    /// from the unit names it. The checker declines a path to one
+    /// (`Declined::AbstractModule`), but not through an alias of the module around it,
+    /// whose declaration is entered beside the type the alias spells.
+    Unnamed,
 }
 
 /// An expression the tree has a node for.
@@ -303,7 +308,7 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
         Item::Derived(item) => return Ok(ItemForm::Derived(item)),
-        Item::Nothing => return Ok(ItemForm::Nothing),
+        Item::Nothing | Item::Warnings(_) => return Ok(ItemForm::Nothing),
         Item::Module(_) => Missing::Module,
         Item::Open(_) => Missing::Open,
         Item::Exception(_) => Missing::Exception,

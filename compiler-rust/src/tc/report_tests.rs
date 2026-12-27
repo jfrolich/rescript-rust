@@ -1,11 +1,10 @@
 //! Warnings of whole units, with their places and texts, against today's checker
 //! (R5b-5).
 
-use super::Declined;
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::graph::NONE;
 use super::nested_values::{WarningRow, compare_rows};
-use super::report::report;
+use super::report::{Unprinted, report};
 use super::scope::WarningKind;
 use super::unit::{Opens, Unit};
 use crate::diagnostics::WarningConfig;
@@ -441,5 +440,5 @@ fn a_warning_without_a_text_declines() {
     let sets = &mut worker.scopes.warning_sets;
     sets.start(WarningConfig::everything());
     worker.scopes.warn(WarningKind::AmbiguousName, 0, 0, 0);
-    assert_eq!(report(worker, &unit), Err(Declined::WarningAttribute));
+    assert_eq!(report(worker, &unit), Err(Unprinted));
 }

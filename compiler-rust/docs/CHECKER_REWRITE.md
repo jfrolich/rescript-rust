@@ -12129,7 +12129,7 @@ constructor's `lid.loc`; unused type, constructor and label are R4's
 scope of an attribute (`Builtin_attributes.warning_scope`, typetexp.ml:
 281, typedecl.ml:1553) changes which warnings are active for a node: a
 declaration, a member or an annotation with one of the three attributes that do
-so declines (`Declined::WarningAttribute`; 10.19, decision 70) until R5b builds the scope.
+so opens a scope (10.22, decisions 240 to 246).
 
 ### 10.5 What is declined
 
@@ -12146,7 +12146,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `RecursiveModule`, `ModuleType`, `Include` | `module rec`, `module type`, `include` | R6d |
 | `Exception` | `exception E` | R6e |
 | `ExtensionItem` | `%%ext` that no ppx took: today's checker refuses it | R8c |
-| `WarningAttribute` | `warning`, `warnerror`, `ppwarning`, wherever it stands (10.19, decision 70) | R5b |
 | `Interface` | an implementation with an interface, of which every item is built | R6f |
 | `GadtConstructor` | `type t = A: t` (`pcd_res`) | R6c |
 | `PrivateRow` | `type t = private [> #a]`, `private {..}` (`is_fixed_type`) | R6b |
@@ -12160,7 +12159,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `PolyType` | `'a. 'a => 'a` (until R5a-2) | R5a-2 |
 | `PackageType` | `module(S)` in an annotation | R6d |
 | `ExtensionType` | `%ext` in an annotation | R6e |
-| `AbstractModule` | a path of a type through a module of a named module type, or a functor's parameter | R6d |
+| `AbstractModule` | a path of any item, an `open` or an alias through a module of a named module type, or a functor's parameter | R6d |
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
@@ -13560,8 +13559,7 @@ forward order (`type t<'b, 'a> = (('a as 'b), 'b, 'a)` keeps the name
 
 **Owed.** Two declarations of one name in a unit ("Multiple definition of
 the type name", typemod.ml): done, 10.19, decision 64. A warning attribute
-on a parameter declines (`WarningAttribute`): R5b, which builds the warning
-scope it opens (10.5). The variance written on a parameter: done, 10.17. A
+on a parameter: done, R5b-5, decisions 240 to 246. The variance written on a parameter: done, 10.17. A
 declaration of more than 65,535 parameters declines (`Arity`:
 `TypeInfo::arity` is 16 bits).
 
@@ -14440,14 +14438,14 @@ call. The numbers follow 10.17's.
 
     | Found by | Reasons | Why there |
     |---|---|---|
-    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
-    | scan, in a declaration | `WarningAttribute`, `Arity`, `PrivateRow`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem` | the tree says it |
+    | scan, in a declaration | `Arity`, `PrivateRow`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
-    | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
+    | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `MissingType` | what a path names is known when it is looked up |
 
-    One reason is found by both: `WarningAttribute`, a feature that can
-    stand anywhere. `Constraint`, `TiedRecursion` and `ForeignConstraint` were
+    One reason is found by both: `UnreadAttribute`, an attribute only a PPX writes, whose
+    template does not decode. `Constraint`, `TiedRecursion` and `ForeignConstraint` were
     reasons until R5a-8 (10.21). `NotBuilt`, `AliasType` and
     `DictType` are gone: nothing made them. What declined as `NotBuilt` in the
     walk could not be reached and is an assertion.
@@ -14528,7 +14526,7 @@ call. The numbers follow 10.17's.
 
     | Attribute | Where it is read | Answer | Taken by |
     |---|---|---|---|
-    | `warning`, `warnerror`, `ppwarning` | a declaration, a member, an annotation (`warning_scope`, builtin_attributes.ml:141-170) | `WarningAttribute` | R5b |
+    | `warning`, `warnerror`, `ppwarning` | a declaration, a member, an annotation (`warning_scope`, builtin_attributes.ml:141-170) | none since R5b-5: decisions 240 to 246 | done |
     | `deprecated` | a type, at each use (`check_deprecated`, typetexp.ml:105) | none, a warning at the use | R5b-5 |
     | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | none (`Decls::represented`) | R6e |
     | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | none (`Decls::represented`) | R6e |
@@ -16319,7 +16317,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     - *The check of a match reports again* (`partial_pred` types a pattern, and `type_pat` calls `check_deprecated` for each constructor, typecore.ml:1559), each attempt anew:
       the constructor at the root of a case that is not the first, with arguments or without, a second time at the case's place; one in a part of a pattern or in a missing case without a place (`Reported::loc` is `NONE`), before warning 8.
       `Walker::possible` raises these rows.
-    `DeprecatedType` is gone from `Declined`; `WarningAttribute` goes with the reading of `@warning`.
+    `DeprecatedType` and `WarningAttribute` are gone from `Declined`.
 119. **Scopes of types in a module.** A type of a module declared before a variable was left weak can fill it, a later one cannot (`init_def`, 1696), as for items (82).
     At the end of a module with a weak variable OCaml lowers those below the module's own time (`lower_nongen`, 1561): `module M = {type t = A; let r = ref(None)}`, `M.r := Some(M.A)` is refused and
     `Some(1)` accepted, while `let r2 = ref(None)` after `M` takes `M.A`. So, only when a module leaves one: its types get the scope `entry + 1`, the types of its
@@ -16340,6 +16338,55 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     `Include`, `AbstractModule`. Items of an interface: R6f. `Open` goes. `-no-alias-deps` (env.ml:1136) is used for the map of a namespace only, which is no source a checker gets.
 124. **What is told to others.** Publication (10.23): the module rows of a unit are written from the tables of its exported modules; until its writer has them, a unit with a module is
     checked and compared and not published. R5b-6: 126 and 129 meet the frames here. R5c: a row's `resolved` may be a member of a module of the unit; the import list follows `read_units`, where an alias that nobody reads through is `READ` too, as in OCaml.
+
+**`@warning`, `@warnerror`, `@ppwarning`** (decisions 240 to 246). OCaml's answers, from programs run through the compiler with no attribute, with the
+warning off, with it an error, with a message, and with a payload that is no list; 244 and which of two sets 39 needs are read (typecore.ml:4998-5117), and agree with the programs.
+
+*Where one may stand and what it covers.* "47" is how often a payload that is no list is reported up to the end of type checking; translation reports it once
+more for a binding, for an expression and for a module expression.
+
+| Place | covers | 47 | does not cover |
+|---|---|---:|---|
+| floating `@@` in a structure or a signature | the items after it, to the end of that structure, modules in them too | 1, and 1 by the frontend when only `@@` stand before it | items before it, what is outside |
+| a binding of a `let` | its pattern, its variables, its body, the check of its pattern | 5, or 4 for one after the binding at which `List.exists` stops (244) | the other bindings; 39 is asked of the first, and must be on outside too |
+| a pattern of a parameter or a case | the pattern and the variables of it (26, 27) | 2 | 8 of the function, 11 and 57 of the case |
+| a pattern of a `let`, or in another pattern | types and labels in it (3, 9, 41, 52) | 1 | its variables: `let @warning("-26") a` still warns |
+| an expression, an argument, a default, a field, a case's body | all of it, with the matches in it (4, 8, 11) | 1 | what is around it, an open used in it (44 and 45 are its own, 33 is the open's) |
+| an expression item | the expression and 109 | 1 | |
+| an annotation, an argument of an arrow, a tag, a field of an object | the type in it; of an optional field `y?: t` also the `option` that the compiler writes around it | 1, of an optional field 2 (typedecl.ml:648-665) | |
+| a declaration, a constructor, a label | the types in it | 1 | **34, 37, 30 of itself** |
+| an exception | the types in it | 1 | **38 of itself** |
+| an `external` | its type, its use as FFI, 32 of itself; its attributes in the order they are written, which resolving an FFI external reverses | 1 | |
+| `module M`, and the expression after `=` | what is in it | 1 each | **60 of itself** |
+| an `open` item | its path (3), 33 | 1 | 44 and 45, which have the set of the use |
+| `module M = ..` or `open M` in a block | nothing: the parser drops the attribute | 0 | |
+| a type parameter | a syntax error | | |
+
+*How lists are read.* `parse_opt` is the one reader. `""`, `"+3x"`, `"-1..2"`, `"-3..999"` and a letter alone are lists; `"3"`, `"+"`, `"-3+"`, `"- 3"`, `"-3 "`,
+`"-3.."`, `"-5..3"` are 47 and change nothing. `@warnerror("+3")` does not turn 3 on, `@warning("@3")` does both. Of the attributes of one node the last written is done first, so
+`@warning("-3") @warning("+3")` leaves 3 off, and 47 or 22 of one is under the set the later ones made. `-w` and `-warn-error` are the set the unit starts with.
+
+240. **The set is lexical state, given back by the construct that opened it.** `Annot::open_warnings(attributes, messages)` reads the attributes from the last to the first and keeps the set before
+    in `WarningSets::outer`; `close_warnings` of the same attributes puts it back. Without an attribute it is one test. An `Err` needs no repair: the unit starts again from its own set.
+241. **Whoever gives a set back knows it from the tree or from a frame, not from a flag at each node.** An expression with one of the three has a frame of its own below its
+    own (`FrameKind::Warnings`), which gives the set back and hands the answer on unchanged. The attributes of a PART of a pattern hold to the end of the whole pattern, or of the side of an
+    or-pattern: OCaml types what follows a part in its continuation, inside its scope (`type_pat`, compiler/ml/typecore.ml:1349). So in `(@warning("-3") (a: old), b: old)` neither says 3.
+    `WarningSets::depth` and `leave_to` give the set back there. The end of an annotation, a binding, a declaration or an item reads the attributes once more.
+242. **A binding opens its scope anew each time OCaml does**: for the pattern, in `List.exists`, where its variables are armed, for the body, for 39 (the first binding) and for the check. Only the
+    body says 22 (`~ppwarning:false` elsewhere). An item gives back the set its structure has now; the end of a structure gives back that of its entry.
+243. **What is raised at the end has the set it was armed in** (116), and the table above says where that is: a type, a constructor, an exception and a module are armed after their scope is closed, an
+    `external`, an `open` and the variables of a binding inside it. A pattern of a parameter or of a case opens its scope a second time for its variables.
+244. **`List.exists` stops at the first binding for which one of 32 (in an expression 26), 27, or 39 of a recursive group is on.** The bindings after it are not asked, and so report 47 once
+    less. When none is on nothing is armed.
+245. **The check of a match types its cases again without their attributes** (118): the cases it makes have none, and what it reports has the set of the match.
+246. **A node typed twice reports twice.** The annotation of `let f: type a. ..` is; that of `'a. ..` is not. A second attempt of a speculation starts from the set of the first, and what the first armed is armed again under
+    the set of its own place (`WarningSets::armed_under`), which can be one of an attribute inside the value.
+
+*Uses that OCaml does not follow*: when 39 is on outside and every binding of a used group turns 26, 27, 32 and 39 off, OCaml has not seen the uses (nothing was armed) and opens the scope of the first
+once more to ask for 39, so a payload that is no list in it is reported once more (`Group::followed`).
+
+*Not covered by a run*: signatures with an interface, `module rec`, functors and `include`, which decline for another reason. A derived item next to one of the three stays declined until the generator of
+derived codecs has a node a place.
 
 **The order that decides a message.** Names of the item; the path or the body; for a path its opens, marks and deprecations, module by module; the binding; at the end 111, then 122. For a `let` with attributes: each pattern under its own, each body under its own.
 
@@ -16877,6 +16924,12 @@ offer_unit_to_checker
     bridge has no way to decline: what it cannot turn into a tree is asked before
     `publish`. Those are, until their steps: a unit with any warning (step C), and
     one whose output needs every type (below).
+    A type the tree cannot name is asked as well (`Publisher::names_all`, `Missing::Unnamed`): one that another
+    unit declares in a module type. The walk declines a path to it (`Scopes::lookup_path`). What is left is a type spelled
+    through an alias of its module, `module K = W.J` with `W: S` and `J` declared in `S`: the row of the
+    declaration is entered with it, and has no path (R6d). It is also what keeps a path the walk lets through from
+    being a crash. It is 1 step
+    a type, and the modules around the types are walked once a worker.
 
     *Any warning* is what `Checked::report` (118) says, asked before `publish`: a unit with a
     warning in it takes the old road, and so does one for which it is `Err` (41, 4 for a type
@@ -16972,7 +17025,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 (expansion, layouts, `value_shape`) and where a module path leads.
 
 164. **One environment for all nodes of a unit.** Scopes are over: a path holds an identifier
-    or a unit, never a name to look up. So it is the initial environment, plus the types of
+    or a unit, never a name to look up. So it is the initial environment without the opens (179), plus the types of
     the unit, each under its identifier. `exp_env` is the same `EnvRef` everywhere.
     From R5b-5 on the modules of the unit go in too.
 165. **The units asked.** `loaded_units` decides what an incremental build
@@ -16999,8 +17052,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     Built: `bridge/rows/expressions.rs` and `patterns.rs`, over the tables of `builder.rs`.
     Every node gets its type, since the item reads are made of all of them (165). Patterns come
     from the walk's pool, which has the splits and the implicit `Some`, by the root of each
-    parse node. A value of another unit has the path and the description that the lookup of its
-    written name finds in the environment of 164. The variable `<l>Opt` of a parameter with a
+    parse node. A value of another unit has the path the checker resolved (179). The variable `<l>Opt` of a parameter with a
     default gets its number after every binder of the unit, where today's gets it between them.
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
@@ -17021,7 +17073,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     Descriptions, built: `bridge/members.rs`. `Descriptions::label` and `::constructor` take the
     type index, its path and the position, and call the builders of today's environment on the
     declaration found in the environment of 164: 1 step a member the first time a type is asked
-    for, then O(1). Their types are those of the declaration; a reader that needs the instance
+    for, then O(1) (labels: 178). Their types are those of the declaration; a reader that needs the instance
     puts it in a copy. `external` makes the `ValueDescription` of an external from the parse
     tree, its declared type and its arity, since one that a later value hides is not published.
 169. **A value that is not published**, because a later one has its name, is still an item of
@@ -17067,6 +17119,24 @@ source map. The output is today's.
     `Annot::find_type` left the type index (`CoreTypeRow::type_index`): no second lookup, so a name that an
     open or a later declaration has too is the one it was there. 1 step a node, only when GenType asks; the
     lowering keeps a placeholder. A form without a tree (`forms::written`) has kept the unit on the old road before.
+
+178. **A label is copied when it is asked for.** The array of a record's descriptions is made once and shared
+    with the context's table (`TypeContext::alloc_label_family`). `Descriptions::label` copies the one label a node
+    names, not every label of its record: 1 step a label for the array, 1 for each label asked for
+    (`descriptions_are_linear`).
+
+179. **The tree's environment has no opens.** `Pervasives`, `Stdlib` and the opens of the command line were
+    opened for each unit, only to look the values of other units up by name once more. The walk has resolved
+    them: an identifier's row names its row of `ForeignTypes::values`, and `Publisher::value_components` makes the
+    path from that. A value found through an alias keeps the path as spelled, `Mid.K.one` and not `Low.one`,
+    since the item reads record what is spelled. The positions are those of env.ml:1335-1395: an alias has a
+    place of its own, and a module found behind one has none (`NOPOS`). 1 step a component, once a row of
+    values; no row grew. A form that needs a lookup by name has no tree until it has a path, so its unit
+    takes the old road; no open stays for a rare case.
+    The item reads need what each `-open` resolved to, as it can be found through the one before it. Today's
+    road keeps the paths while it opens; here they are those the checker made for its warnings
+    (`Open::path`), the first opens of the unit after `Pervasives` and `Stdlib`.
+    Tests: `a_value_of_another_unit_has_the_path_it_is_found_by`, `an_external_of_another_unit_compiles_as_todays`.
 
 **Order of building.** A: the fork, units with types and externals and interfaces
 first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
@@ -17365,10 +17435,6 @@ obligation.
 - *A match on the real, untagged JSON type.* Every body of a general form has one: `@spice type t = {x: int}` with plans
   off. The new checker reads such a match since R6e step 4, but the generated units still use a tagged JSON type instead.
   R6g: the 20,000 again, with new seeds and the library as it is.
-- *`@warning("-32")` on the bindings of the general form.* The new checker declines a `let` with one as
-  `WarningAttribute`, so a unit with one item without a plan declines whole: `@spice type t<'a> = {v: 'a}`. So does
-  every general form the driver offers after `Stop::General`: such a unit still takes the old road. The generated
-  units and the test of the second offer have it taken off. R6g, after R5b-5 part 2.
 - *Text and place of the error of a refused unit.* The generated units compare the verdict only: `type plain = {p: int}`,
   then `@spice type t = array<plain>`. R6g, under `RESCRIPT_CHECKER=both`, once the driver takes units with derived items.
 - *A record with a spread*, `@spice type t = {...r, x: int}`: declines as `RecordSpread` in the scan of declarations. R6e

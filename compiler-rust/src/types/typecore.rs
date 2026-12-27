@@ -3355,7 +3355,7 @@ fn transl_type_aux(
                     .iter()
                     .position(|&param| ctx.repr(param) == manifest)
             {
-                crate::types::ctype::name_constrained_variant(ctx, &path, params[at], &params);
+                crate::types::ctype::name_component_variant(ctx, &path, params[at], &params);
             }
             for ((param_ty, arg_ty), arg) in
                 params.iter().zip(arg_refs.iter()).zip(parsed_args.iter())

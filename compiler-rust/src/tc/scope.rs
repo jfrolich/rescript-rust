@@ -705,9 +705,10 @@ pub enum WarningKind {
     DeprecatedInclusion,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
-    /// formed, 1 for a payload that is no string.
+    /// formed, 1 for a payload that is no string; `b`: 1 for `@warnerror`.
     IllegalPayload,
-    /// Warning 22, `@ppwarning`, at the payload.
+    /// Warning 22, `@ppwarning`, at the payload. `a`: its text in
+    /// `Scopes::messages`.
     Preprocessor,
 }
 
@@ -777,6 +778,8 @@ pub struct Scopes {
     pub paths: Vec<PathStep>,
     /// By binder, ascending. Per unit.
     pub deprecations: Vec<Deprecation>,
+    /// The texts of `@ppwarning`, for `WarningKind::Preprocessor`.
+    pub messages: Vec<String>,
     /// The binders whose `@deprecated` says nothing at a use, being a record without a
     /// `reason`, but does in an inclusion (`deprecated_of_attrs`,
     /// compiler/ml/builtin_attributes.ml:60). In order, once
@@ -1034,6 +1037,7 @@ impl Scopes {
         self.notes.clear();
         self.paths.clear();
         self.deprecations.clear();
+        self.messages.clear();
         self.quiet_deprecations.clear();
         for row in self.passed.drain(..) {
             self.passed_heads[row.key as usize] = NONE;
