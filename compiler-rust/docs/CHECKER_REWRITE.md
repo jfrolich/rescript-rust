@@ -16957,7 +16957,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the annotated units of the build's plan (`plan_gentype`), and of those they reach for the written declarations (177) |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. but for GenType, which asks for the annotated units of the build's plan (`plan_gentype`) and those they reach, and has the written types from the new road (177) |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.
@@ -17049,14 +17049,17 @@ source map. The output is today's.
     meanwhile gets an empty store. The bridge's own context lived until the tree was built, so every unit opened
     `Pervasives` and `Stdlib` from nothing. `check_unit` drops it before it calls `read`; a test counts the stores.
 
-177. **GenType reads the declarations of a unit that is only reached as they are written.** An
-    annotated unit takes the old road; of one without an annotation GenType reads the type declarations alone
-    (`main::register_type_declarations`), and `rows::tree` gives them (`TreeReader::Declarations`). Fields,
-    constructors and attributes come from the publication and the parse tree. The names of the parameters and
-    the manifest are built from the syntax (`rows/written.rs`), the path of a constructor from the row of its annotation node, where
+177. **GenType reads a unit as it is written.** Of a unit without an annotation that an annotated one reaches it
+    reads the type declarations (`main::register_type_declarations`); of an annotated one also the types of its
+    values, the names of its parameters and the types of its externals. `rows::tree` gives all of them
+    (`TreeReader::GenType`), so neither is kept for GenType. Values, parameters, fields,
+    constructors and attributes come from the tree the lowering gets. The names of the parameters of a declaration, its
+    manifest and the type of an external are built from the syntax (`rows/written.rs`), the path of a constructor from the row of its annotation node, where
     `Annot::find_type` left the type index (`CoreTypeRow::type_index`): no second lookup, so a name that an
-    open or a later declaration has too is the one it was there. 1 step a node, only when GenType asks; the
+    open or a later declaration has too is the one it was there. One `_` for every argument is repeated, as
+    typetexp.ml:360-365 does. 1 step a node, only when GenType asks; the
     lowering keeps a placeholder. A form without a tree (`forms::written`) has kept the unit on the old road before.
+    Tests: `r5c_gentype_tests`.
 
 178. **A label is copied when it is asked for.** The array of a record's descriptions is made once and shared
     with the context's table (`TypeContext::alloc_label_family`). `Descriptions::label` copies the one label a node

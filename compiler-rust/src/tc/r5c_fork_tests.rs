@@ -50,6 +50,8 @@ struct Outcome {
     /// A road may load a unit the other does not when both read an item of it.
     whole: Vec<String>,
     reads: BTreeSet<String>,
+    /// What GenType makes of the unit and says of it, when `CompilerOptions` asks.
+    gentype: String,
 }
 
 /// Every reference of a published graph, by index of its node.
@@ -123,7 +125,7 @@ fn outcome(
     interface: bool,
     text: &str,
 ) -> Result<(Outcome, Option<u64>), String> {
-    let (unit, javascript, warnings, loaded, reads) = if interface {
+    let (unit, javascript, warnings, loaded, reads, gentype) = if interface {
         let done =
             typecheck_interface_source_in_process(text, "Case.resi", "Case", options, registry);
         let done = done.map_err(|error| error.to_string())?;
@@ -134,6 +136,7 @@ fn outcome(
             done.warnings,
             done.loaded_units,
             done.unit_reads,
+            format!("{:#?}", done.gentype),
         )
     } else {
         let done =
@@ -146,6 +149,7 @@ fn outcome(
             done.warnings,
             loaded,
             reads,
+            format!("{:#?}", done.gentype),
         )
     };
     let unit = unit.expect("published");
@@ -163,11 +167,12 @@ fn outcome(
             .filter(|unit| !read.contains_key(&crate::name::Name::new(unit)))
             .collect(),
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
+        gentype,
     };
     Ok((outcome, followed))
 }
 
-fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
+pub(super) fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
     CompilerOptions {
         checker,
         nopervasives: true,
@@ -186,19 +191,19 @@ fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOp
 /// The road a unit offered to the new checker took. `Unlinked`: the new one, and its
 /// fingerprint is that of today's publication without the links.
 #[derive(Clone, Copy, PartialEq)]
-enum Road {
+pub(super) enum Road {
     Old,
     New,
     Unlinked,
 }
 
 /// What a unit has on both roads.
-struct Same {
-    road: Road,
+pub(super) struct Same {
+    pub road: Road,
     /// What the new checker answered.
     answer: Option<Answer>,
     /// The text of its error, `None` when it compiled.
-    error: Option<String>,
+    pub error: Option<String>,
 }
 
 /// The road of a unit that has one outcome on both and is meant to compile, or to end with
@@ -226,7 +231,7 @@ fn compared(
 /// The parameters of a type in an interface are links on today's road, which its
 /// fingerprint counts as nodes; the new road publishes none (decision 163). The
 /// fingerprint of such a unit is compared with the links followed.
-fn both(
+pub(super) fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
@@ -266,7 +271,7 @@ fn both(
 }
 
 /// All that differ are told at once.
-fn none_differs(wrong: &[String]) {
+pub(super) fn none_differs(wrong: &[String]) {
     let count = wrong.len();
     assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
 }
@@ -1544,14 +1549,6 @@ fn gentype_reads_the_declarations_as_they_are_written() {
         assert_eq!(kept(), Some(why), "{text}");
         assert_eq!(old, new, "{text}");
     }
-    // An annotated unit needs its values as well.
-    declarations(
-        &library.registry,
-        CheckerChoice::New,
-        &[],
-        "@genType type t = int",
-    );
-    assert!(!compiled());
 }
 
 /// 1 step a node of a written type and what `Types::convert` costs. The nested type is

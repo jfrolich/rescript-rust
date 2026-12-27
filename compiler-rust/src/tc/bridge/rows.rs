@@ -225,7 +225,8 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
 /// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
 /// as well (decision 165).
 ///
-/// `written`: GenType reads how the declarations are written ([`Builder::written_types`]).
+/// `written`: GenType reads how the declarations and the externals are written
+/// ([`Builder::written_type`]).
 ///
 /// Cost: `own_signature`; 1 step an item, a declaration, a member and a type of one, and a
 /// value; [`Builder::expression`] of each body; a unit read is one lookup.
@@ -345,7 +346,10 @@ pub(crate) fn tree<T: Tree>(
                 let typed = TypedValueDescription {
                     val_id: external.as_ref().map_or(*ident, |external| external.0),
                     val_name: text(unit.arena, tree.pval_name),
-                    val_desc: core_type(builder.typed, value.val_type),
+                    val_desc: match written {
+                        true => builder.written_type(tree.pval_type),
+                        false => core_type(builder.typed, value.val_type),
+                    },
                     val_prim: tree.pval_prim.clone(),
                     val_kind: external
                         .as_ref()
