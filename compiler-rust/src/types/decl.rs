@@ -616,6 +616,33 @@ pub enum SignatureItem {
     SigClassType,
 }
 
+/// Which types of a signature declare a row of their own, read item by item.
+///
+/// `type t = private [> ..]` declares the abstract type `t#row` too, and the
+/// manifest of `t` ends in it. The rows of a recursive group stand before all
+/// its types (compiler/ml/typedecl.ml:1488-1506), so other types can come
+/// between the two.
+///
+/// Cost: a test of the name for each item, and one probe for each type that
+/// comes after a row. Allocates only for a signature that has rows.
+#[derive(Default)]
+pub(crate) struct OwnRows(crate::fast_hash::AHashSet<&'static str>);
+
+impl OwnRows {
+    /// Whether `item`, the next of the signature, is a type whose manifest is
+    /// its own row, and not that of another type.
+    pub(crate) fn declares(&mut self, item: &SignatureItem) -> bool {
+        let SignatureItem::SigType(id, _, _) = item else {
+            return false;
+        };
+        if let Some(owner) = id.name().strip_suffix("#row") {
+            self.0.insert(owner);
+            return false;
+        }
+        !self.0.is_empty() && self.0.contains(id.name())
+    }
+}
+
 /// Return the runtime slot and declaration for the last submodule with the
 /// given name in a signature, using OCaml's component-table slot accounting.
 pub fn signature_runtime_module<'a>(

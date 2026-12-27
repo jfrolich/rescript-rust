@@ -11883,22 +11883,9 @@ fn type_module_expr_with_alias_inner<'a>(
                             if generative {
                                 (**result).clone()
                             } else {
-                                // A stamp names one module: what was found
-                                // through the parameter while its functor was
-                                // checked is about the parameter's type, so
-                                // the argument is bound under a stamp of its
-                                // own.
-                                let argument = tctx.type_ctx.create_ident(param.name());
-                                let result =
-                                    crate::cmi::persistent_env::substitute_functor_result_module_path(
-                                        result,
-                                        param,
-                                        &Path::pident(argument),
-                                        tctx.type_ctx,
-                                    );
                                 let mut nondep_env = env.clone();
                                 nondep_env.add_module_arg(
-                                    argument,
+                                    *param,
                                     crate::types::decl::ModuleDeclaration {
                                         md_type: arg_mty.clone(),
                                         md_attributes: vec![],
@@ -11906,7 +11893,7 @@ fn type_module_expr_with_alias_inner<'a>(
                                         md_path: None,
                                     },
                                 );
-                                nondep_supertype(tctx.type_ctx, &nondep_env, &argument, &result)
+                                nondep_supertype(tctx.type_ctx, &nondep_env, param, result)
                                     .ok_or_else(|| TypeModError::CannotEliminateDependency {
                                         loc,
                                         mty: functor_mty.clone(),

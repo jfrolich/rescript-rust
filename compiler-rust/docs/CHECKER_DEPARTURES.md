@@ -30589,3 +30589,75 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   that of its bodies ("up to 1000 existentials", compiler/ml/typecore.ml:4821-4824). Here an
   arm takes three stamps, so from the 334th on an existential would look younger than the
   level it is used at.
+
+## W — an argument of a private row that loses its module
+
+- **W-1, ours, kept.** A value whose type is a private open row with a type of its
+  module as argument:
+
+  ```rescript
+  module M: {
+    type t<'a> = private [> #a('a)]
+    let mk: 'a => t<'a>
+  } = {
+    type t<'a> = [#a('a) | #b]
+    let mk = x => #a(x)
+  }
+  module N = {
+    type u = A | B
+    let w = (M.mk(A) :> [> #a(u)])
+  }
+  let r: M.t<N.u> = N.w
+  ```
+
+  | OCaml | Ours |
+  |---|---|
+  | "This has type: M.t<u> But it's expected to have type: M.t<N.u>" | accepts, `N.w` is `M.t<N.u>` |
+
+  OCaml names the row `M.t` again when it puts `N.` before the items of `N`, and
+  leaves the arguments as they are (compiler/ml/subst.ml:155-166). The `u` in them is
+  then a name nothing binds. With an annotation inside `N`, `let w: M.t<u> = ..`, both
+  accept. The same for a functor: with `let x = (M.mk(X.e) :> [> #a(X.e)])` in `F`, the
+  argument of `A.x` for `A = F(Int)` is `X.e` with OCaml and `Int.e` here. A library
+  test holds that one; no fixture, since the harnesses record OCaml's answer.
+
+  The other way round, a module inside a block, where `F` holds `type d = D(X.e)` and
+  `let x = (M.mk(D(X.e)) :> [> #a(d)])`:
+
+  ```rescript
+  let z = {
+    module A = F({type e = int; let e = 1})
+    A.x
+  }
+  ```
+
+  OCaml accepts it, since the argument is a `d` that nothing binds and so cannot leave
+  the block. Ours says that `A.d` would escape its scope, as both compilers do for a
+  type written without a private row.
+
+- **W-2, OCaml's, open.** Two units can each publish a type `M.t` of a functor's parameter
+  that is gone, which nothing binds:
+
+  ```rescript
+  // A.res, and B.res with `string` for `int`
+  module D = ((M: {type t = private [> #a(int)]; let v: t}) => {
+    let get = () => (M.v :> [> #a(int)])
+    let use = y => {
+      let _ = [y, get()]
+      switch y { | #a(x) => Int.toString(x) | _ => "none" }
+    }
+  })({
+    type t = [#a(int) | #b]
+    let v: t = #a(1)
+  })
+
+  // U.res
+  B.D.use(A.D.get())
+  ```
+
+  If the numbers of the two `M` are the same, the two types are one: `U` is accepted and
+  gives an `int` to code for a `string`. OCaml refuses this `U` and accepts it with some
+  `let`s before the call, since its answer depends on the numbers `U` has used itself.
+
+  In the same way OCaml can take the `M` of another unit for a module `M` of its own unit
+  and accept an open variant as an `int`. Ours keeps the two apart and refuses.

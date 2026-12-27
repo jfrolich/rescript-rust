@@ -1636,6 +1636,18 @@ impl PersistentEnv {
         self.cache_lookup_entry(name).and_then(|(_, loaded)| loaded)
     }
 
+    /// Every unit this compilation has loaded, for the check of published names.
+    #[cfg(debug_assertions)]
+    fn loaded_structures(&self) -> Vec<Arc<PersStruct>> {
+        self.cache
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
     fn cache_contains_key(&self, name: &str) -> bool {
         let cache = self.cache.lock().unwrap();
         resolve_first_char_case_key(&cache, name).is_some()
@@ -1759,7 +1771,9 @@ impl PersistentEnv {
             .and_then(|opt| opt)
             .map(|ps| {
                 #[cfg(debug_assertions)]
-                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena);
+                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena, || {
+                    self.loaded_structures()
+                });
                 portable_types::publish_signature(ps.as_ref(), ctx, arena, publication, false).0
             })
     }
@@ -1778,10 +1792,11 @@ impl PersistentEnv {
             .and_then(|opt| opt)
             .map(|ps| {
                 #[cfg(debug_assertions)]
-                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena);
-                let (pps, comparison) = portable_types::publish_signature(
-                    ps.as_ref(), ctx, arena, publication, true,
-                );
+                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena, || {
+                    self.loaded_structures()
+                });
+                let (pps, comparison) =
+                    portable_types::publish_signature(ps.as_ref(), ctx, arena, publication, true);
                 (pps, comparison.expect("checked publication"))
             })
     }
@@ -8215,6 +8230,9 @@ impl AliasRewriteSink for AliasPrefixRewrites {
 /// When a module has `module JSON = Stdlib_JSON` (MtyAlias/MtyIdent), record
 /// "Stdlib_JSON" → Pdot(Pident("Stdlib"), "JSON") so that when
 /// Stdlib_JSON.cmi is later loaded, its types get rewritten.
+///
+/// Only a persistent identifier names a unit (compiler/ml/env.ml:865-882): in
+/// `module A = Base` followed by `module B = A`, `B` is no alias of the unit `A`.
 fn collect_alias_rewrites<S: AliasRewriteSink>(
     sig_items: &[SignatureItem],
     module_path: &Path,
@@ -8226,6 +8244,7 @@ fn collect_alias_rewrites<S: AliasRewriteSink>(
                 // Only the first mapping for a name is kept; skip building
                 // the key and path for names already mapped.
                 if let PathView::Pident(alias_id) = alias_path.view()
+                    && alias_id.is_persistent()
                     && !rewrites.has_alias_rewrite(alias_id.name_atom())
                 {
                     let qualified = Path::pdot(*module_path, id.name_atom());

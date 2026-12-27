@@ -2614,7 +2614,7 @@ fn is_incomplete_type_constructor_path(env: &Env, path: &Path) -> bool {
     let PathView::Pident(id) = path.view() else {
         return false;
     };
-    if id.stamp() == 0 || id.is_persistent() {
+    if id.is_persistent() {
         return false;
     }
     let Ok(env_decl) = env.find_type_by_ident(id) else {
@@ -3558,7 +3558,7 @@ fn transl_type_aux(
                         );
                         ty_list.push(v);
                         tctx.universalized = true;
-                        ctx.note_bound_universal();
+                        ctx.note_unit_may_not_include_itself();
                     } else {
                         return Err(TypeCoreError::CannotQuantify {
                             loc,
@@ -21422,6 +21422,23 @@ fn copy_lookup_type_expr_with_paths<TP>(
 where
     TP: Fn(&Path, PathNames) -> Path,
 {
+    copy_lookup_type_node(ctx, ty, cache, type_path, false)
+}
+
+/// [`copy_lookup_type_expr_with_paths`]; with `own_row`, `ty` is the row of the
+/// declaration that is copied and stays a row. OCaml's ends in the identifier
+/// `t#row` in a signature; ours can have its path there, and would become its own
+/// manifest.
+fn copy_lookup_type_node<TP>(
+    ctx: &TypeContext,
+    ty: TypeExprRef,
+    cache: &mut TypeExprRefMap<TypeExprRef>,
+    type_path: &TP,
+    own_row: bool,
+) -> TypeExprRef
+where
+    TP: Fn(&Path, PathNames) -> Path,
+{
     use crate::types::type_expr::{MutabilityRef, RowDesc, RowField};
 
     enum CopyRowFieldPlan {
@@ -21501,6 +21518,24 @@ where
     let placeholder = ctx.new_type(TypeDesc::Tvar(None));
     ctx.set_level(placeholder, level);
     cache.insert(ty, placeholder);
+
+    // subst.ml:155-166 (PR#7348): a row that ends in `m.t#row` is `m.t` again.
+    // OCaml leaves the arguments uncopied. Ours are copied: a caller renames
+    // the copy in place, and must not reach the source.
+    if !own_row
+        && matches!(&*ctx.borrow_desc(ty), TypeDesc::Tvariant(_) | TypeDesc::Tobject { .. })
+        && let Some(TypeDesc::Tconstr { path, args, abbrev }) =
+            crate::types::ctype::private_row_constructor(ctx, ty)
+    {
+        let path = type_path(&path, PathNames::Type);
+        let args = ctx.new_type_list_from(
+            ctx.type_list(args)
+                .iter()
+                .map(|arg| copy_lookup_type_expr_with_paths(ctx, arg, cache, type_path)),
+        );
+        ctx.set_desc(placeholder, TypeDesc::Tconstr { path, args, abbrev });
+        return placeholder;
+    }
 
     let plan = {
         let desc = ctx.borrow_desc(ty);
@@ -21717,7 +21752,7 @@ where
             CopyTypeExprPlan::Tunivar(name) => TypeDesc::Tunivar(name),
             CopyTypeExprPlan::Tpoly { body, vars } => {
                 if !vars.is_empty() {
-                    ctx.note_bound_universal();
+                    ctx.note_unit_may_not_include_itself();
                 }
                 // btype.ml:538-539: the binders before the body.
                 let copied_vars = ctx.new_type_list_from(
@@ -21915,15 +21950,22 @@ fn copy_lookup_type_inlined(
     copy_lookup_type_inlined_with_paths(inlined, ctx, cache, &clone_copy_lookup_path)
 }
 
+/// The copy of a declaration; `own_row` as [`crate::types::decl::OwnRows`]
+/// says of it.
 fn copy_lookup_type_decl_with_paths<TP>(
     decl: &crate::types::decl::TypeDeclaration,
     ctx: &TypeContext,
     cache: &mut TypeExprRefMap<TypeExprRef>,
     type_path: &TP,
+    own_row: bool,
 ) -> crate::types::decl::TypeDeclaration
 where
     TP: Fn(&Path, PathNames) -> Path,
 {
+    // First, since a parameter can be this same node.
+    let type_manifest = own_row.then_some(decl.type_manifest).flatten();
+    let type_manifest =
+        type_manifest.map(|t| copy_lookup_type_node(ctx, t, cache, type_path, true));
     crate::types::decl::TypeDeclaration {
         type_params: decl
             .type_params
@@ -21933,9 +21975,10 @@ where
         type_arity: decl.type_arity,
         type_kind: copy_lookup_type_kind_with_paths(&decl.type_kind, ctx, cache, type_path),
         type_private: decl.type_private,
-        type_manifest: decl
-            .type_manifest
-            .map(|t| copy_lookup_type_expr_with_paths(ctx, t, cache, type_path)),
+        type_manifest: type_manifest.or_else(|| {
+            let manifest = decl.type_manifest?;
+            Some(copy_lookup_type_expr_with_paths(ctx, manifest, cache, type_path))
+        }),
         type_variance: decl.type_variance.clone(),
         type_newtype_level: decl.type_newtype_level,
         type_loc: decl.type_loc,
@@ -21953,27 +21996,6 @@ where
             .as_ref()
             .map(|path| type_path(path, PathNames::Type)),
     }
-}
-
-fn copy_lookup_type_decl(
-    decl: &crate::types::decl::TypeDeclaration,
-    ctx: &TypeContext,
-    cache: &mut TypeExprRefMap<TypeExprRef>,
-) -> crate::types::decl::TypeDeclaration {
-    copy_lookup_type_decl_with_paths(decl, ctx, cache, &clone_copy_lookup_path)
-}
-
-pub(crate) fn copy_lookup_type_decl_for_subst(
-    decl: &crate::types::decl::TypeDeclaration,
-    ctx: &TypeContext,
-) -> crate::types::decl::TypeDeclaration {
-    if ctx.counts_this_call() {
-        return ctx.counted_copy(crate::perf_counters::CopyCause::Lookup, || {
-            copy_lookup_type_decl_for_subst(decl, ctx)
-        });
-    }
-    let mut cache = TypeExprRefMap::new();
-    ctx.with_copy_session(|| copy_lookup_type_decl(decl, ctx, &mut cache))
 }
 
 fn copy_lookup_value_description_with_paths<TP>(
@@ -22151,6 +22173,7 @@ where
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
     I: Iterator<Item = Option<Ident>>,
 {
+    let mut own_rows = crate::types::decl::OwnRows::default();
     sig_items
         .iter()
         .map(|item| {
@@ -22169,7 +22192,11 @@ where
                     crate::types::decl::SignatureItem::SigType(
                         new_id.unwrap_or(*id),
                         std::sync::Arc::new(copy_lookup_type_decl_with_paths(
-                            decl, ctx, cache, type_path,
+                            decl,
+                            ctx,
+                            cache,
+                            type_path,
+                            own_rows.declares(item),
                         )),
                         *rec_status,
                     )
@@ -22750,7 +22777,7 @@ impl Env {
                     // As `module_components_cache_key`: a head that is no unit
                     // and names no module here has nothing to be kept under.
                     let cache_key = match access_path_hint.head_opt() {
-                        Some(id) if id.is_persistent() || id.stamp() == 0 => Some(None),
+                        Some(id) if id.is_persistent() => Some(None),
                         Some(id) => self.module_binding(id).map(Some),
                         None => None,
                     }
@@ -22936,7 +22963,7 @@ impl Env {
             );
             if self_alias
                 && let PathView::Pident(parent_id) = parent.view()
-                && (parent_id.is_persistent() || parent_id.stamp() == 0)
+                && parent_id.is_persistent()
                 && let Some(pers) = pers_env.as_mut()
                 && let Some(parent_ps) = pers.find_pers_struct(parent_id.name(), ctx)
             {
@@ -23069,10 +23096,7 @@ impl Env {
                     // env.ml:865-882: only a persistent identifier names a
                     // unit. One that a unit binds may have a unit's name
                     // (`module A` in unit `A`).
-                    if let Some(pers) = pers_env
-                        .as_mut()
-                        .filter(|_| id.is_persistent() || id.stamp() == 0)
-                    {
+                    if let Some(pers) = pers_env.as_mut().filter(|_| id.is_persistent()) {
                         // OCaml compiler/ml/env.ml:1435-1446 `scrape_alias`
                         // resolves Mty_alias through `find_module`; for
                         // persistent Pidents, env.ml:872-875 returns an
@@ -23758,7 +23782,7 @@ fn path_non_apply_root_is_persistent(path: &Path) -> bool {
 }
 
 fn path_non_apply_root_is_persistent_or_global(path: &Path) -> bool {
-    path_non_apply_root_ident(path).is_some_and(|id| id.is_persistent() || id.stamp() == 0)
+    path_non_apply_root_ident(path).is_some_and(|id| id.is_persistent())
 }
 
 fn is_local_module_access_path(path: &Path) -> bool {
@@ -26081,7 +26105,7 @@ fn path_cache_key(path: &Path) -> Option<String> {
     let head = dotted_head(path)?;
     let mut key = String::with_capacity(48);
     path.write_name_with_paren(&mut key, |_| false);
-    if !(head.is_persistent() || head.stamp() == 0) {
+    if !head.is_persistent() {
         use std::fmt::Write as _;
         let _ = write!(key, "#{}", head.stamp());
     }
@@ -26090,31 +26114,27 @@ fn path_cache_key(path: &Path) -> Option<String> {
 
 /// The key of the components of `module_path` as looked up in `env`; `None`
 /// when they are not kept: below a functor application, and for a head that
-/// names no module here. One probe of the environment for a local head.
+/// names no module here. The components of an application are kept with the
+/// functor's (`fcomp_cache`, compiler/ml/env.ml:1744-1756), so its key has the
+/// binding of the functor's head and any argument. Linear in the path, and one
+/// probe of the environment for a local head.
 pub(crate) fn module_components_cache_key(
     module_path: &Path,
     env: &Env,
 ) -> Option<crate::types::context::QualifiedModuleComponentsCacheKey> {
-    if matches!(module_path.view(), PathView::Papply(_, _)) {
-        // OCaml compiler/ml/env.ml:1744-1756 caches
-        // `components_of_functor_appl` per argument path in `fcomp_cache`.
-        // A Papply has no stable flattened head, but the full path is still
-        // the cache identity; the cache belongs to the functor components, so
-        // cloned Rust Env values must not allocate a second application view.
-        return Some(
-            crate::types::context::QualifiedModuleComponentsCacheKey::new(
-                *module_path,
-                None,
-            ),
-        );
-    }
     // Match `Path.flatten` in compiler/ml/path.ml:63-69: dotted paths whose
     // parent is a functor application have no single stable cache head.
-    if module_path.has_apply_prefix() {
+    if !matches!(module_path.view(), PathView::Papply(..)) && module_path.has_apply_prefix() {
         return None;
     }
-    let id = module_path.head();
-    let head = if id.is_persistent() || id.stamp() == 0 {
+    let mut functor = module_path;
+    let id = loop {
+        match functor.view() {
+            PathView::Pident(id) => break id,
+            PathView::Pdot(parent, _, _) | PathView::Papply(parent, _) => functor = parent,
+        }
+    };
+    let head = if id.is_persistent() {
         None
     } else {
         Some(env.module_binding(id)?)
@@ -27919,7 +27939,7 @@ fn build_module_signature_for_path(
                 // env.ml:865-882: only a persistent ident names a unit; a
                 // local ident (e.g. the type of an inline record path
                 // `variant.Two`) is just not a module.
-                .filter(|_| id.is_persistent() || id.stamp() == 0)
+                .filter(|_| id.is_persistent())
             {
                 if let Some(ps) = pers.find_pers_struct(id.name(), ctx) {
                     let access_path = Path::pident(Ident::create_persistent(id.name()));

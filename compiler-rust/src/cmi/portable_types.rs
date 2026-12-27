@@ -1990,17 +1990,32 @@ pub enum SignaturePublicationMode {
 }
 
 /// Fail if the signature a compile publishes names an item nothing around
-/// the name binds (`published_names`). One serialization and one walk, in
-/// debug builds.
+/// the name binds (`published_names`). A type of a removed functor parameter
+/// may stay unbound, here and in every unit that passes it on: a name one of
+/// the `loaded` units publishes unbound is no fault of this one. A name taken
+/// from a unit by mistake is bound there, and still fails.
+///
+/// One serialization and one walk, in debug builds; of every loaded unit too
+/// when a name is unbound.
 #[cfg(debug_assertions)]
 pub(super) fn assert_published_names_bound(
     ps: &PersStruct,
     ctx: &TypeContext,
     arena: Option<&crate::parse_arena::ParseArena>,
+    loaded: impl FnOnce() -> Vec<Arc<PersStruct>>,
 ) {
-    let (sig, graph, _) =
-        serialize_signature(&ps.ps_sig, ctx, arena, &mut PortableFileNames::default());
-    let unbound = super::published_names::unbound_paths(&sig, &graph);
+    let unbound_in = |ps: &PersStruct, arena, removed: &[crate::ident::Ident]| {
+        let (sig, graph, _) =
+            serialize_signature(&ps.ps_sig, ctx, arena, &mut PortableFileNames::default());
+        super::published_names::unbound_paths(&sig, &graph, removed)
+    };
+    let mut unbound = unbound_in(ps, arena, &ctx.removed_parameters());
+    if !unbound.is_empty() {
+        for unit in loaded().iter().filter(|unit| unit.ps_name != ps.ps_name) {
+            let passed_on = unbound_in(unit, None, &[]);
+            unbound.retain(|name| !passed_on.contains(name));
+        }
+    }
     assert!(
         unbound.is_empty(),
         "{} publishes names no item of it binds: {unbound:?}",

@@ -462,6 +462,7 @@ tests/tests Compiled tests/tests/src/function_directives_no_inline.res
 tests/tests ModuleType tests/tests/src/functor_alias_source.res
 tests/tests Module tests/tests/src/functor_alias_use.res
 tests/tests Module tests/tests/src/functor_app_test.res
+tests/tests ModuleType tests/tests/src/functor_application_kept_test.res
 tests/tests Module tests/tests/src/functor_argument_alias_include.res
 tests/tests Module tests/tests/src/functor_argument_alias_interface.res
 tests/tests Module tests/tests/src/functor_argument_alias_interface.resi
@@ -746,6 +747,7 @@ tests/tests Checked tests/tests/src/module_type_of_alias.res
 tests/tests ModuleType tests/tests/src/module_type_of_alias_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_constrained.res
 tests/tests Checked tests/tests/src/module_type_of_constrained_test.res
+tests/tests Module tests/tests/src/module_type_of_named_as_its_file_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_nested_test.res
 tests/tests Checked tests/tests/src/module_type_of_nested_types.res
 tests/tests Checked tests/tests/src/module_type_of_numbering.res
@@ -865,6 +867,10 @@ tests/tests Checked tests/tests/src/print_alpha_test.res
 tests/tests Compiled tests/tests/src/privateRecordMutation.res
 tests/tests Compiled tests/tests/src/privateRecordMutation.resi
 tests/tests WarningAttribute tests/tests/src/privateRecordMutation_test.res
+tests/tests Module tests/tests/src/private_row_argument_test.res
+tests/tests Module tests/tests/src/private_row_functor_argument_test.res
+tests/tests Module tests/tests/src/private_row_group.res
+tests/tests Include tests/tests/src/private_row_group_test.res
 tests/tests Module tests/tests/src/private_row_module.res
 tests/tests WarningAttribute tests/tests/src/private_row_switch_test.res
 tests/tests Checked tests/tests/src/queue_402.res
