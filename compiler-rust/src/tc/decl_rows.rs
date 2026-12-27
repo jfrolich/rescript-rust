@@ -73,9 +73,19 @@ impl Checks {
             order.then(left.nth.cmp(&right.nth))
         });
         if end != NONE {
-            self.row_parts.push(RowPart { name: NONE, nth: 0, node: end, optional: false, settable: false });
+            self.row_parts.push(RowPart {
+                name: NONE,
+                nth: 0,
+                node: end,
+                optional: false,
+                settable: false,
+            });
         }
-        let row = Row { start, end: self.row_parts.len() as u32, closed };
+        let row = Row {
+            start,
+            end: self.row_parts.len() as u32,
+            closed,
+        };
         self.rows.insert(at, row);
         row
     }
@@ -96,7 +106,13 @@ impl Checks {
             };
             let ty = slot(c, manifest, node, 0);
             let settable = cell_mutable(&c.g, cell_repr(&c.g, Ty(mutability)));
-            self.row_parts.push(RowPart { name, nth: 0, node: ty, optional: false, settable });
+            self.row_parts.push(RowPart {
+                name,
+                nth: 0,
+                node: ty,
+                optional: false,
+                settable,
+            });
             at = slot(c, manifest, node, 1);
         }
     }
@@ -122,10 +138,21 @@ impl Checks {
                 if !either || field.link >= node.arity() {
                     for nth in 0..field.types.len {
                         let node = slot(c, manifest, node, field.types.start + nth);
-                        self.row_parts.push(RowPart { name: field.name, nth, node, optional: either, settable: false });
+                        self.row_parts.push(RowPart {
+                            name: field.name,
+                            nth,
+                            node,
+                            optional: either,
+                            settable: false,
+                        });
                     }
                 } else {
-                    kind = self.read_reference(c, manifest, field.name, slot(c, manifest, node, field.link));
+                    kind = self.read_reference(
+                        c,
+                        manifest,
+                        field.name,
+                        slot(c, manifest, node, field.link),
+                    );
                 }
                 if matches!(kind, RowFieldKind::Absent) {
                     self.row_parts.truncate(first);
@@ -134,7 +161,13 @@ impl Checks {
                 let either = matches!(kind, RowFieldKind::Either { .. });
                 fixed_tags &= !either;
                 if self.row_parts.len() == first {
-                    self.row_parts.push(RowPart { name: field.name, nth: 0, node: NONE, optional: either, settable: false });
+                    self.row_parts.push(RowPart {
+                        name: field.name,
+                        nth: 0,
+                        node: NONE,
+                        optional: either,
+                        settable: false,
+                    });
                 }
             }
             let more = slot(c, manifest, node, row.more);
@@ -148,9 +181,18 @@ impl Checks {
 
     /// `rows::field_repr` of a tag whose reference is the template node `at`:
     /// its types are added and its kind is the answer. O(chain).
-    fn read_reference(&mut self, c: &Checker, manifest: u32, name: u32, mut at: u32) -> RowFieldKind {
+    fn read_reference(
+        &mut self,
+        c: &Checker,
+        manifest: u32,
+        name: u32,
+        mut at: u32,
+    ) -> RowFieldKind {
         let first = self.row_parts.len();
-        let mut kind = RowFieldKind::Either { constant: false, matched: false };
+        let mut kind = RowFieldKind::Either {
+            constant: false,
+            matched: false,
+        };
         loop {
             let node = node_of(c, at);
             if node.tag() != TUPLE {
@@ -176,7 +218,13 @@ impl Checks {
                 let nth = (self.row_parts.len() - first) as u32;
                 let node = slot(c, manifest, node, index);
                 let optional = !matches!(kind, RowFieldKind::Present);
-                self.row_parts.push(RowPart { name, nth, node, optional, settable: false });
+                self.row_parts.push(RowPart {
+                    name,
+                    nth,
+                    node,
+                    optional,
+                    settable: false,
+                });
             }
             if matches!(kind, RowFieldKind::Present) {
                 return kind;
@@ -201,7 +249,10 @@ impl Checks {
                     super::steps::tick();
                     left.name == right.name
                 });
-            return used.last().filter(|part| same && part.name == NONE).map(|part| part.node);
+            return used
+                .last()
+                .filter(|part| same && part.name == NONE)
+                .map(|part| part.node);
         }
         let names = &c.extras.names;
         let text = names.text(wanted.name);
@@ -209,9 +260,15 @@ impl Checks {
             if part.name == NONE {
                 return std::cmp::Ordering::Greater;
             }
-            names.text(part.name).cmp(text).then(part.nth.cmp(&wanted.nth))
+            names
+                .text(part.name)
+                .cmp(text)
+                .then(part.nth.cmp(&wanted.nth))
         });
-        found.ok().map(|at| used[at].node).filter(|&node| node != NONE)
+        found
+            .ok()
+            .map(|at| used[at].node)
+            .filter(|&node| node != NONE)
     }
 }
 

@@ -1427,7 +1427,8 @@ impl Decls {
                 at += 1;
             }
         }
-        for part in parts.clone() {
+        let rows = !self.checks.rows.is_empty();
+        for part in parts.clone().filter(|_| rows) {
             #[cfg(test)]
             super::steps::tick();
             let Part { parent, at, .. } = self.checks.parts[part as usize];
@@ -1470,7 +1471,8 @@ impl Decls {
         let parts = self.parts_of(index);
         // Below an object or a variant the kernel unifies the arguments with an
         // instance of the parameters, as OCaml does: it looks for no names.
-        if parts.clone().any(|part| {
+        let rows = !self.checks.rows.is_empty();
+        if rows && parts.clone().any(|part| {
             #[cfg(test)]
             super::steps::tick();
             let shape = self.checks.parts[part as usize].shape;

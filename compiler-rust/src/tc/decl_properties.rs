@@ -954,7 +954,10 @@ impl Decls {
             };
             let row = c.breaks_cycles(node);
             let unplaced = if row { None } else { c.unplaced(node) };
-            self.properties.unplaced = self.properties.unplaced.or(unplaced);
+            // A field of an object is no type of a parameter: a class of its own.
+            if unplaced == Some(Declined::PackageType) {
+                self.properties.unplaced = unplaced;
+            }
             let opaque = opaque || unplaced.is_some();
             if row {
                 let mut types = Vec::new();

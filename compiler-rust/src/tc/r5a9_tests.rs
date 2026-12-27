@@ -912,9 +912,11 @@ fn a_constrained_variant_is_named_after_its_type() {
         let rows = &new.signature.variants;
         assert_eq!(rows.iter().any(|row| row.name != NONE), named, "{text}");
     }
-    // In a declaration of this unit it is declined for the variant below it.
-    let declined = published(&mut side, "type t = Dep.c<[#b]>").map(drop);
-    assert_eq!(declined, Err(Stop::Declined(Declined::PolyVariantType)));
+    // In a declaration of this unit.
+    let text = "type t = Dep.c<[#b]>\ntype u<'a> = Dep.d<[#b(int) | #c('a)], 'a>";
+    let new = published(&mut side, text).unwrap_or_else(|stop| panic!("{text}\n{stop:?}"));
+    let old = todays_answer(&library.registry, text).expect(text);
+    assert_same_text(text, &old, &new);
 }
 
 /// A `let` that is `@deprecated` says nothing in its own unit and warns in every
