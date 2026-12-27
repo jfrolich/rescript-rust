@@ -421,6 +421,13 @@ impl Dependency {
         }
     }
 
+    pub fn set_name(&mut self, new: &str) {
+        match self {
+            Dependency::Shorthand(name) => new.clone_into(name),
+            Dependency::Qualified(q) => new.clone_into(&mut q.name),
+        }
+    }
+
     /// `Some(list)` restricts to those features; `None` means "all features" for this dep.
     pub fn features(&self) -> Option<&Vec<String>> {
         match self {
@@ -1214,6 +1221,9 @@ pub fn resolve_active_features(
 ) -> Result<AHashSet<String>> {
     let mut closure: AHashSet<String> = AHashSet::new();
 
+    // Sorted: the first cycle found is the error.
+    let mut requested: Vec<&String> = requested.iter().collect();
+    requested.sort_unstable();
     for feature in requested {
         expand_feature(feature, features_map, &mut closure, &mut Vec::new())?;
     }

@@ -1,4 +1,4 @@
-//! A declaration's types as they are written, which GenType reads (R5c,
+//! The types of a declaration and of an external as they are written, which GenType reads (R5c,
 //! CHECKER_REWRITE.md 10.24, decision 177): names of variables, aliases, labels and
 //! attributes from the syntax, the path of a constructor from the row the annotation walk
 //! left where it resolved it.
@@ -66,7 +66,7 @@ impl Builder<'_, '_> {
 
     /// The type written at `root`, as `transl_type_aux` (typetexp.ml:281-588) gives it.
     /// 1 step a node, and `Types::convert` of its type. A loop, no recursion.
-    fn written_type(&mut self, root: CoreTypeIdx) -> TCoreTypeIdx {
+    pub(super) fn written_type(&mut self, root: CoreTypeIdx) -> TCoreTypeIdx {
         let parsed = self.parsed;
         let mut tasks = vec![Task::Open(root)];
         let mut made: Vec<TCoreTypeIdx> = Vec::new();
@@ -143,14 +143,22 @@ impl Builder<'_, '_> {
                 TypedCoreTypeDesc::Ttyp_tuple(types)
             }
             Written::Constructor(lid, parts) => {
-                // One `_` that stands for several arguments (typetexp.ml:360-365) is
-                // refused in a declaration, but for the open row of a private type,
-                // which has no tree.
-                let first = made.len() - parsed.type_list(parts).len();
-                let types = self.typed.push_core_type_list(&made[first..]);
-                made.truncate(first);
                 let type_index = self.held.annotations[node.0 as usize].type_index;
                 debug_assert_ne!(type_index, NONE);
+                let first = made.len() - parsed.type_list(parts).len();
+                // One `_` stands for every argument (typetexp.ml:360-365). GenType reads
+                // that it is one, so they may share the node of the last.
+                if let &[any] = parsed.type_list(parts)
+                    && matches!(
+                        parsed.get_core_type(any).ptyp_desc,
+                        ast::CoreTypeDesc::Ptyp_any
+                    )
+                {
+                    let arity = usize::from(self.held.types.info(type_index).arity);
+                    made.resize(first + arity, made[first]);
+                }
+                let types = self.typed.push_core_type_list(&made[first..]);
+                made.truncate(first);
                 let path = self.types.path(type_index);
                 TypedCoreTypeDesc::Ttyp_constr(path, lid, types)
             }

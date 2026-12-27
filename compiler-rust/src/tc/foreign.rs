@@ -271,6 +271,18 @@ pub struct Origin {
     pub instance: u32,
 }
 
+/// A value of another unit that this unit uses, one row a spelling: 12 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct ForeignValue {
+    /// A row of `Scopes::imported_members`.
+    pub member: u32,
+    /// The spelling of its module, `NONE` without an alias on the way.
+    pub instance: u32,
+    /// What the walk keeps for it, `WalkState::schemes`.
+    pub scheme: u32,
+}
+
 /// The table of a worker: which declarations of the units it knows this unit
 /// has entered.
 #[derive(Default)]
@@ -296,11 +308,11 @@ pub struct ForeignTypes {
     /// ([`ForeignTypes::stand_for`]). They have no row in `rows`.
     stand_ins: Vec<u32>,
     /// By row of `Scopes::imported_members`, for a value without a spelling: its
-    /// row of `WalkState::schemes`, or `NONE`; one beyond the end has none. The
+    /// row of `values`, or `NONE`; one beyond the end has none. The
     /// entries are the worker's, what they hold is the unit's, as in `slots`.
     value_slots: Vec<u32>,
-    /// The rows of `value_slots` this unit wrote.
-    values: Vec<u32>,
+    /// The values used in this unit, which an identifier's `ExprRow::resolved` names.
+    pub values: Vec<ForeignValue>,
     /// By [`Name`]: the type index of a predefined type, or `NONE`; a name
     /// beyond the end is none. Written once, by
     /// [`ForeignTypes::set_predefined`].
@@ -391,10 +403,12 @@ impl ForeignTypes {
             super::steps::tick();
             slots[at as usize] = NONE;
         }
-        for member in values.drain(..) {
+        for row in values.drain(..) {
             #[cfg(test)]
             super::steps::tick();
-            value_slots[member as usize] = NONE;
+            if row.instance == NONE {
+                value_slots[row.member as usize] = NONE;
+            }
         }
         instances.reset();
         work.clear();
@@ -412,29 +426,35 @@ impl ForeignTypes {
             + self.exception_rows.len()
     }
 
-    /// What [`ForeignTypes::set_value`] kept for a value, or `NONE`. O(1): one
+    /// The row of `values` that [`ForeignTypes::set_value`] made, or `NONE`. O(1): one
     /// load, or one probe of `instances` for a path through an alias.
     #[inline]
     pub fn known_value(&self, member: u32, instance: u32) -> u32 {
         if instance != NONE {
-            return self.instances.scheme(instance, member);
+            return self.instances.value(instance, member);
         }
         let known = self.value_slots.get(member as usize);
         known.copied().unwrap_or(NONE)
     }
 
-    /// Amortized O(1): `scheme` is kept for a value that had none.
-    pub fn set_value(&mut self, member: u32, instance: u32, scheme: u32) {
-        if instance != NONE {
-            self.instances.set_scheme(instance, member, scheme);
-            return;
+    /// Amortized O(1): `scheme` is kept for a value that had no row, and its row given.
+    pub fn set_value(&mut self, member: u32, instance: u32, scheme: u32) -> u32 {
+        let row = self.values.len() as u32;
+        if instance == NONE {
+            let at = member as usize;
+            if at >= self.value_slots.len() {
+                self.value_slots.resize(at + 1, NONE);
+            }
+            self.value_slots[at] = row;
+        } else {
+            self.instances.set_value(instance, member, row);
         }
-        let at = member as usize;
-        if at >= self.value_slots.len() {
-            self.value_slots.resize(at + 1, NONE);
-        }
-        self.value_slots[at] = scheme;
-        self.values.push(member);
+        self.values.push(ForeignValue {
+            member,
+            instance,
+            scheme,
+        });
+        row
     }
 
     /// The type of a value, row `value` of the `values` of `origin`'s unit, as
@@ -608,7 +628,7 @@ impl ForeignTypes {
     }
 
     /// The spelling of the last of `modules`, the modules of a path in order
-    /// (`Scopes::type_path`), or `NONE` when none is an alias: what a type
+    /// (`Scopes::lookup_path`), or `NONE` when none is an alias: what a type
     /// read from it is spelled with, and `scope::Open::root` of an open of
     /// it. The path starts with the spelling of the open its first module was
     /// found through. `open` is that of the last component when `modules` is

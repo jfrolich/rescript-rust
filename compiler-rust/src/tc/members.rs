@@ -1171,7 +1171,7 @@ impl<'a> Walker<'a> {
         if instance == NONE {
             return Ok(row);
         }
-        let known = foreign.instances.scheme(instance, binder);
+        let known = foreign.instances.value(instance, binder);
         if known != NONE {
             return Ok(known);
         }
@@ -1182,7 +1182,7 @@ impl<'a> Walker<'a> {
             self.decls.exceptions_through.push([new, instance]);
             self.decls.same_exception(row, new);
             let instances = &mut self.annot.st.foreign.instances;
-            instances.set_scheme(instance, binder, new);
+            instances.set_value(instance, binder, new);
             return Ok(new);
         }
         let mut types = Vec::with_capacity(member.types().len());
@@ -1205,7 +1205,7 @@ impl<'a> Walker<'a> {
             ..member
         });
         self.decls.same_exception(row, new);
-        foreign.instances.set_scheme(instance, binder, new);
+        foreign.instances.set_value(instance, binder, new);
         Ok(new)
     }
 

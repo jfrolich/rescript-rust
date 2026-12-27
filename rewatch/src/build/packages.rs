@@ -9,12 +9,12 @@ use crate::helpers::emojis::*;
 use crate::project_context::{MonoRepoContext, ProjectContext};
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, anyhow};
-use console::style;
 use log::debug;
 use rayon::prelude::*;
 use rescript_compiler::gentype::module_resolver::{
     Dependency as GentypeDependency, DependencyModule, ListDependencies,
 };
+use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 use std::error;
 use std::fmt;
@@ -68,7 +68,12 @@ pub struct Package {
     /// Verified against the executable snapshot for this build only.
     pub prebuilt: bool,
     pub check_only: bool,
+    /// The key of the package in the map of packages: the name it is installed
+    /// under. A folder installed under several is one package, with one of them.
     pub name: String,
+    /// The name the JavaScript imports the package by: that of its
+    /// configuration, or the installed name of an npm alias.
+    pub import_name: String,
     pub config: config::Config,
     pub source_folders: AHashSet<config::PackageSource>,
     // these are the relative file paths (relative to the package root)
@@ -614,12 +619,17 @@ fn issues_url_from_repository(repo: &str) -> String {
     format!("{cleaned}/issues")
 }
 
+/// The package in `package_path`. `installed_name` is the name its dependents have
+/// it under, `None` for the root. For an npm alias (`"pc-old": "npm:pc@1"`)
+/// that is not the name in its package.json; it is the one an import finds
+/// the package by. The namespace stays that of its own name.
 fn make_package(
     config: config::Config,
     package_path: &Path,
-    is_root: bool,
+    installed_name: Option<&str>,
     is_local_dep: bool,
 ) -> Result<Package> {
+    let is_root = installed_name.is_none();
     let source_folders = match config.sources.to_owned() {
         Some(config::OneOrMore::Single(source)) => get_source_dirs(source, None),
         Some(config::OneOrMore::Multiple(sources)) => {
@@ -656,15 +666,20 @@ This inconsistency will cause issues with package resolution.\n",
             config.name,
         );
     }
+    let (name, import_name) = match installed_name {
+        Some(installed) if installed != package_name => (installed.to_owned(), installed.to_owned()),
+        _ => (package_name, config.name.clone()),
+    };
 
     Ok(Package {
         prebuilt: false,
         check_only: false,
-        name: package_name,
-        config: config.to_owned(),
+        name,
+        import_name,
         source_folders,
         source_files: None,
         namespace: config.get_namespace(),
+        config,
         modules: None,
         // we canonicalize the path name so it's always the same
         path: package_path
@@ -693,7 +708,7 @@ fn read_packages(
             .path
             .parent()
             .ok_or_else(|| anyhow!("Could not the read parent folder or a rescript.json file"))?;
-        make_package(config.to_owned(), folder, true, true)?
+        make_package(config.to_owned(), folder, None, true)?
     };
 
     map.insert(current_package.name.to_string(), current_package);
@@ -710,12 +725,48 @@ fn read_packages(
 
     for d in dependencies.iter() {
         if !map.contains_key(&d.name) {
-            let package = make_package(d.config.to_owned(), &d.path, false, d.is_local_dep)?;
+            let package = make_package(d.config.to_owned(), &d.path, Some(&d.name), d.is_local_dep)?;
             map.insert(d.name.to_string(), package);
         }
     }
+    name_shared_folders(&mut map);
 
     Ok(map)
+}
+
+/// Leaves one package of a folder that is installed under several names: its
+/// modules are of one package, and one worker writes its build record. It
+/// is the root, or the first by name that is not an alias, or the first.
+/// Dependencies on the other names become dependencies on it. O(packages),
+/// a sort of them, and their dependencies when a folder has several names.
+fn name_shared_folders(packages: &mut AHashMap<String, Package>) {
+    let mut chosen: AHashMap<&Path, (bool, bool, &String)> = AHashMap::new();
+    for (name, package) in by_name(packages) {
+        let candidate = (!package.is_root, *name != package.config.name, name);
+        let first = chosen.entry(&package.path).or_insert(candidate);
+        *first = candidate.min(*first);
+    }
+    if chosen.len() == packages.len() {
+        return;
+    }
+    let renamed: AHashMap<String, String> = packages
+        .iter()
+        .map(|(name, package)| (name, chosen[package.path.as_path()].2))
+        .filter(|(name, chosen)| name != chosen)
+        .map(|(name, chosen)| (name.clone(), chosen.clone()))
+        .collect();
+    packages.retain(|name, _| !renamed.contains_key(name));
+    for package in packages.values_mut() {
+        let config = &mut package.config;
+        for dependency in (config.dependencies.iter_mut())
+            .chain(config.dev_dependencies.iter_mut())
+            .flatten()
+        {
+            if let Some(name) = renamed.get(dependency.name()) {
+                dependency.set_name(name);
+            }
+        }
+    }
 }
 
 /// `get_source_files` is essentially a wrapper around `read_structure`, which read a
@@ -767,10 +818,16 @@ fn extend_with_children(
     mut build: AHashMap<String, Package>,
     prod: bool,
 ) -> Result<AHashMap<String, Package>> {
-    for (_key, package) in build.iter_mut() {
+    // In the order of the names: the first folder that cannot be read is the
+    // error.
+    let mut packages: Vec<_> = build.iter_mut().collect();
+    packages.sort_unstable_by_key(|(name, _)| *name);
+    for (_key, package) in packages {
         let _span = info_span!("build.load_package_sources", package = %package.name).entered();
         let mut map: AHashMap<PathBuf, SourceFileMeta> = AHashMap::new();
-        let sources: Vec<config::PackageSource> = package.source_folders.iter().cloned().collect();
+        let mut sources: Vec<config::PackageSource> = package.source_folders.iter().cloned().collect();
+        // A file two folders list is what the later says: the inner folder.
+        sources.sort_by(|a, b| (&a.dir, a.is_type_dev()).cmp(&(&b.dir, b.is_type_dev())));
         let source_maps = sources
             .par_iter()
             .map(|source| {
@@ -1010,7 +1067,7 @@ fn compute_active_features(
 ) -> Result<AHashMap<String, AHashSet<String>>> {
     let mut result: AHashMap<String, AHashSet<String>> = AHashMap::new();
 
-    for (package_name, package) in packages {
+    for (package_name, package) in by_name(packages) {
         let request = if package.is_root {
             match cli_features {
                 None => FeatureRequest::All,
@@ -1159,9 +1216,87 @@ fn create_dir(path: &Path) -> Result<()> {
     helpers::create_path(path).map_err(|e| anyhow!("Could not create {}: {e}", path.display()))
 }
 
+/// The packages in the order of their names: what a build reports, or
+/// chooses, must not follow the order of the hash map.
+fn by_name(packages: &AHashMap<String, Package>) -> Vec<(&String, &Package)> {
+    let mut packages: Vec<_> = packages.iter().collect();
+    packages.sort_unstable_by_key(|(name, _)| *name);
+    packages
+}
+
+/// The files that name one module twice, found while the packages are parsed:
+/// each entry is a module name and a file that has it.
+#[derive(Default)]
+struct DuplicateModules(Vec<(String, PathBuf)>);
+
+impl DuplicateModules {
+    /// `existing` has the name `module_name` that `file` has too: a duplicate,
+    /// unless it is that file, as two entries of `sources` can lead to. O(1).
+    fn add(
+        &mut self,
+        packages: &AHashMap<String, Package>,
+        module_name: &str,
+        existing: &Module,
+        file: PathBuf,
+    ) {
+        let package = &packages[&existing.package_name];
+        let existing = match &existing.source_type {
+            SourceType::SourceFile(source_file) => package.path.join(&source_file.implementation.path),
+            SourceType::MlMap(_) => namespace_file(package),
+        };
+        if existing != file {
+            self.0.push((module_name.to_string(), existing));
+            self.0.push((module_name.to_string(), file));
+        }
+    }
+
+    /// The first module by name with its first two files by path, whatever
+    /// order they were found in. `root` is the directory paths are shown from.
+    fn error(mut self, root: &Path) -> Option<anyhow::Error> {
+        self.0.sort();
+        self.0.dedup();
+        let [(module_name, first), (_, second)] = self.0.get(..2)? else {
+            return None;
+        };
+        // Package paths are canonical.
+        let root = root
+            .canonicalize()
+            .map(StrippedVerbatimPath::to_stripped_verbatim_path)
+            .unwrap_or_else(|_| root.to_path_buf());
+        let display = |path: &Path| path.strip_prefix(&root).unwrap_or(path).display().to_string();
+        let is_source = |path: &Path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(helpers::is_source_file)
+        };
+        let advice = if is_source(first) && is_source(second) {
+            "Rename one of these files."
+        } else {
+            "A namespace is a module too: change it, or rename the file."
+        };
+        Some(anyhow!(
+            "Duplicate module name: {module_name}. Found in {} and {}. {advice}",
+            display(first),
+            display(second),
+        ))
+    }
+}
+
+/// The configuration that gives a package its namespace.
+fn namespace_file(package: &Package) -> PathBuf {
+    match package.config.path.file_name() {
+        Some(name) => package.path.join(name),
+        None => package.path.clone(),
+    }
+}
+
+/// Fill the modules of `build_state` from the sources of `packages`. A module
+/// name belongs to one file of one package, or to one namespace: any other
+/// file with it is an error.
 fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String, Package>) -> Result<()> {
     let package_specs = build_state.get_root_config().get_package_specs();
-    for (package_name, package) in packages.iter() {
+    let mut duplicates = DuplicateModules::default();
+    for (package_name, package) in by_name(packages) {
         debug!("Parsing package: {package_name}");
         if let Some(package_modules) = &package.modules {
             build_state.module_names.extend(package_modules.iter().cloned())
@@ -1253,46 +1388,42 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
                 })
                 .collect::<AHashSet<String>>();
 
-            build_state.insert_module(
-                &helpers::file_path_to_module_name(&mlmap, &packages::Namespace::NoNamespace),
-                Module {
-                    deps_dirty: false,
-                    source_type: SourceType::MlMap(MlMap { parse_dirty: false }),
-                    deps,
-                    dependents: AHashSet::new(),
-                    package_name: package.name.to_owned(),
-                    compile_dirty: false,
-                    // Not sure if this is correct
-                    is_type_dev: false,
-                },
-            );
+            let module_name = helpers::file_path_to_module_name(&mlmap, &packages::Namespace::NoNamespace);
+            if let Some(existing) = build_state.modules.get(&module_name) {
+                duplicates.add(packages, &module_name, existing, namespace_file(package));
+            } else {
+                build_state.insert_module(
+                    &module_name,
+                    Module {
+                        deps_dirty: false,
+                        source_type: SourceType::MlMap(MlMap { parse_dirty: false }),
+                        deps,
+                        dependents: AHashSet::new(),
+                        package_name: package.name.to_owned(),
+                        compile_dirty: false,
+                        // Not sure if this is correct
+                        is_type_dev: false,
+                    },
+                );
+            }
         }
 
         debug!("Building source file-tree for package: {}", package.name);
         if let Some(source_files) = &package.source_files {
+            // The implementations first, so that a name that is taken is never
+            // that of the file's own interface.
+            let mut interfaces = Vec::new();
+            // Reported after the loop, in the order of the paths.
+            let mut mismatched_interfaces = Vec::new();
+            let mut skipped_interfaces = Vec::new();
             for (file, metadata) in source_files.iter() {
-                let namespace = package.namespace.to_owned();
-
                 let extension = file.extension().unwrap().to_str().unwrap();
-                let module_name = helpers::file_path_to_module_name(file, &namespace);
-
                 if helpers::is_implementation_file(extension) {
-                    // Store duplicate paths in an Option so we can build the error after the entry borrow ends.
-                    let mut duplicate_paths: Option<(PathBuf, PathBuf)> = None;
-                    match build_state.modules.entry(module_name.to_string()) {
-                        Entry::Occupied(mut entry) => {
-                            let module = entry.get_mut();
-                            if let SourceType::SourceFile(ref mut source_file) = module.source_type {
-                                if &source_file.implementation.path != file {
-                                    duplicate_paths = Some((
-                                        Path::new(&package.path).join(&source_file.implementation.path),
-                                        Path::new(&package.path).join(file),
-                                    ));
-                                }
-                                source_file.implementation.path = file.to_owned();
-                                source_file.implementation.last_modified = metadata.modified;
-                                source_file.implementation.parse_dirty = true;
-                            }
+                    let module_name = helpers::file_path_to_module_name(file, &package.namespace);
+                    match build_state.modules.entry(module_name) {
+                        Entry::Occupied(entry) => {
+                            let file = package.path.join(file);
+                            duplicates.add(packages, entry.key(), entry.get(), file);
                         }
                         Entry::Vacant(entry) => {
                             entry.insert(Module {
@@ -1317,115 +1448,84 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
                             });
                         }
                     }
-                    if let Some((existing_path, duplicate_path)) = duplicate_paths {
-                        let root_path = build_state.get_root_config().path.clone();
-                        let root = root_path.parent().map(PathBuf::from).unwrap_or(root_path);
-                        let existing_display = existing_path.strip_prefix(&root).unwrap_or(&existing_path);
-                        let duplicate_display = duplicate_path.strip_prefix(&root).unwrap_or(&duplicate_path);
-                        let mut first = existing_display.to_string_lossy().to_string();
-                        let mut second = duplicate_display.to_string_lossy().to_string();
-                        if second < first {
-                            std::mem::swap(&mut first, &mut second);
-                        }
-                        return Err(anyhow!(
-                            "Duplicate module name: {module_name}. Found in {} and {}. Rename one of these files.",
-                            first,
-                            second
-                        ));
-                    }
                 } else {
-                    // remove last character of string: resi -> res
-                    let mut implementation_filename = file.to_owned();
-                    let extension = implementation_filename.extension().unwrap().to_str().unwrap();
-                    implementation_filename = match extension {
-                        "resi" => implementation_filename.with_extension("res"),
-                        _ => implementation_filename,
-                    };
-                    match source_files.get(&implementation_filename) {
-                        None => {
-                            if let Some(implementation_path) = source_files.keys().find(|path| {
-                                let extension = path.extension().and_then(|ext| ext.to_str());
-                                matches!(extension, Some(ext) if helpers::is_implementation_file(ext))
-                                    && helpers::file_path_to_module_name(path, &namespace) == module_name
-                            }) {
-                                let implementation_display =
-                                    implementation_path.to_string_lossy().to_string();
-                                let interface_display = file.to_string_lossy().to_string();
-                                return Err(anyhow!(
-                                    "Implementation and interface have different path names or different cases: `{}` vs `{}`",
-                                    implementation_display,
-                                    interface_display
-                                ));
-                            }
-                            eprintln!(
-                                "warning: no implementation file found for interface file (skipping): {}",
-                                file.to_string_lossy()
-                            )
-                        }
-                        Some(_) => {
-                            build_state
-                                .modules
-                                .entry(module_name.to_string())
-                                .and_modify(|module| {
-                                    if let SourceType::SourceFile(ref mut source_file) = module.source_type {
-                                        source_file.interface = Some(Interface {
-                                            path: file.to_owned(),
-                                            parse_state: ParseState::Pending,
-                                            compile_state: CompileState::Pending,
-                                            last_modified: metadata.modified,
-                                            parse_dirty: true,
-                                            compile_warnings: None,
-                                        });
-                                    }
-                                })
-                                .or_insert(Module {
-                                    deps_dirty: true,
-                                    source_type: SourceType::SourceFile(SourceFile {
-                                        gentype_annotations: [None; 2],
-                                        // this will be overwritten later
-                                        implementation: Implementation {
-                                            path: implementation_filename,
-                                            parse_state: ParseState::Pending,
-                                            compile_state: CompileState::Pending,
-                                            last_modified: metadata.modified,
-                                            parse_dirty: true,
-                                            compile_warnings: None,
-                                        },
-                                        interface: Some(Interface {
-                                            path: file.to_owned(),
-                                            parse_state: ParseState::Pending,
-                                            compile_state: CompileState::Pending,
-                                            last_modified: metadata.modified,
-                                            parse_dirty: true,
-                                            compile_warnings: None,
-                                        }),
-                                    }),
-                                    deps: AHashSet::new(),
-                                    dependents: AHashSet::new(),
-                                    package_name: package.name.to_owned(),
-                                    compile_dirty: true,
-                                    is_type_dev: metadata.is_type_dev,
-                                });
-                        }
-                    }
+                    interfaces.push((file, metadata));
                 }
+            }
+            for (file, metadata) in interfaces {
+                let module_name = helpers::file_path_to_module_name(file, &package.namespace);
+                let implementation_filename = match file.extension().and_then(|ext| ext.to_str()) {
+                    Some("resi") => file.with_extension("res"),
+                    _ => file.to_owned(),
+                };
+                if !source_files.contains_key(&implementation_filename) {
+                    let implementation = source_files
+                        .keys()
+                        .filter(|path| {
+                            let extension = path.extension().and_then(|ext| ext.to_str());
+                            matches!(extension, Some(ext) if helpers::is_implementation_file(ext))
+                                && helpers::file_path_to_module_name(path, &package.namespace) == module_name
+                        })
+                        .min();
+                    match implementation {
+                        Some(implementation) => mismatched_interfaces.push((implementation, file)),
+                        None => skipped_interfaces.push(file),
+                    }
+                    continue;
+                }
+                // Not on another file's module: that file and the
+                // implementation are duplicates.
+                if let Some(module) = build_state.modules.get_mut(&module_name)
+                    && module.package_name == package.name
+                    && let SourceType::SourceFile(source_file) = &mut module.source_type
+                    && source_file.implementation.path == implementation_filename
+                {
+                    source_file.interface = Some(Interface {
+                        path: file.to_owned(),
+                        parse_state: ParseState::Pending,
+                        compile_state: CompileState::Pending,
+                        last_modified: metadata.modified,
+                        parse_dirty: true,
+                        compile_warnings: None,
+                    });
+                }
+            }
+            skipped_interfaces.sort();
+            for file in skipped_interfaces {
+                eprintln!(
+                    "warning: no implementation file found for interface file (skipping): {}",
+                    file.to_string_lossy()
+                );
+            }
+            if let Some((implementation, interface)) = mismatched_interfaces.into_iter().min() {
+                return Err(anyhow!(
+                    "Implementation and interface have different path names or different cases: `{}` vs `{}`",
+                    implementation.to_string_lossy(),
+                    interface.to_string_lossy()
+                ));
             }
         }
     }
 
-    Ok(())
+    duplicates
+        .error(build_state.project_context.get_root_path())
+        .map_or(Ok(()), Err)
 }
 
+/// The first of `dependencies` that does not allow `package`. A list of
+/// allowed dependents names a package by its own name or by the one it is
+/// installed under, which an npm alias makes another.
 fn get_unallowed_dependents(
     packages: &AHashMap<String, Package>,
-    package_name: &String,
+    package: &Package,
     dependencies: &Vec<String>,
 ) -> Option<String> {
     for deps_package_name in dependencies {
         if let Some(deps_package) = packages.get(deps_package_name) {
             let deps_allowed_dependents = deps_package.config.allowed_dependents.to_owned();
             if let Some(allowed_dependents) = deps_allowed_dependents
-                && !allowed_dependents.contains(package_name)
+                && !allowed_dependents.contains(&package.name)
+                && !allowed_dependents.contains(&package.config.name)
             {
                 return Some(deps_package_name.to_string());
             }
@@ -1440,7 +1540,7 @@ struct UnallowedDependency {
 }
 
 pub fn validate_packages_dependencies(packages: &AHashMap<String, Package>) -> bool {
-    let mut detected_unallowed_dependencies: AHashMap<String, UnallowedDependency> = AHashMap::new();
+    let mut detected_unallowed_dependencies: BTreeMap<String, UnallowedDependency> = BTreeMap::new();
 
     for (package_name, package) in packages {
         let dependencies = &package.config.get_dependency_names();
@@ -1453,7 +1553,7 @@ pub fn validate_packages_dependencies(packages: &AHashMap<String, Package>) -> b
         .iter()
         .for_each(|(dependency_type, dependencies)| {
             if let Some(unallowed_dependency_name) =
-                get_unallowed_dependents(packages, package_name, dependencies)
+                get_unallowed_dependents(packages, package, dependencies)
             {
                 let empty_unallowed_deps = UnallowedDependency {
                     deps: vec![],
@@ -1588,6 +1688,7 @@ mod test {
         Package {
             prebuilt: false,
             check_only: false,
+            import_name: args.name.clone(),
             name: args.name.clone(),
             config: config::tests::create_config(config::tests::CreateConfigArgs {
                 name: args.name,
@@ -1907,6 +2008,7 @@ mod test {
         super::Package {
             prebuilt: false,
             check_only: false,
+            import_name: "root".to_string(),
             name: "root".to_string(),
             config,
             source_folders: AHashSet::new(),
@@ -1993,6 +2095,7 @@ mod test {
             super::Package {
                 prebuilt: false,
                 check_only: false,
+                import_name: "root".to_string(),
                 name: "root".to_string(),
                 config: root_config,
                 source_folders: AHashSet::new(),
@@ -2048,6 +2151,7 @@ mod test {
             super::Package {
                 prebuilt: false,
                 check_only: false,
+                import_name: "root".to_string(),
                 name: "root".to_string(),
                 config: root_config,
                 source_folders: AHashSet::new(),
@@ -2121,6 +2225,7 @@ mod test {
             super::Package {
                 prebuilt: false,
                 check_only: false,
+                import_name: "root".to_string(),
                 name: "root".to_string(),
                 config: root_config,
                 source_folders: AHashSet::new(),

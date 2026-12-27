@@ -55,14 +55,16 @@ use super::expand::{ExpandMode, Scope, TypeTable};
 use super::graph::{ARROW, CONSTR, GENERIC, Mode, NONE, Node, TUPLE, Ty, VAR};
 use super::unify::Checker;
 use super::segment::{PathRow, SchemeRoot, Segment, SignatureKind};
-use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry, PersistentEnv};
+use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry, PersStruct, PersistentEnv};
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
+use crate::ident::Ident;
 use crate::types::context::TypeContext;
 use crate::types::ctype;
 use crate::types::decl::SignatureItem;
 use crate::types::env::{Env, initial_env};
+use crate::types::path::Path;
 use crate::types::type_expr::{GENERIC_LEVEL, TypeDesc, TypeExprRef};
 
 /// Template reference flag of a node relative to an instance's first node
@@ -1266,6 +1268,24 @@ pub(crate) struct Old {
     base: i32,
 }
 
+/// O(type declarations + their parameters): names the static variant of each type of the
+/// unit, `Case.rv`, as OCaml does when it reads the components of a module
+/// (`Datarepr.set_row_name`, compiler/ml/datarepr.ml:299-309, env.ml:1670). The old side
+/// names it at each expansion; the new checker does when it reads another unit
+/// (`foreign::name_variant`), which the conversion of a whole unit does not go through.
+/// The late types are local identifiers and have no name.
+fn name_variants(ctx: &TypeContext, unit: &PersStruct, plan: Plan) {
+    for item in unit.ps_sig.iter() {
+        if let SignatureItem::SigType(id, declaration, _) = item
+            && let Some(manifest) = declaration.type_manifest
+            && !(plan.has(SCOPED) && LATE.contains(&id.name()))
+        {
+            let path = Path::pdot(Path::pident(Ident::create_persistent("Case")), id.name());
+            ctype::name_component_variant(ctx, &path, manifest, &declaration.type_params);
+        }
+    }
+}
+
 /// O(the unit): the old checker's context for a case, built as the driver
 /// builds one.
 fn old_context(program: &Program, plan: Plan) -> Old {
@@ -2304,9 +2324,10 @@ impl New {
         let plan = plan.into();
         let tier = plan.tier;
         let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
-        let segment = program
-            .unit
-            .with_published_graph(&ctx, |published| {
+        let segment = program.unit.with_edited_graph(
+            &ctx,
+            |unit| name_variants(&ctx, unit, plan),
+            |published| {
                 from_old(Input::new(
                     &published.graph,
                     &published.signature,
@@ -2315,8 +2336,8 @@ impl New {
                     &published.names,
                     [0; 32],
                 ))
-            })
-            .expect("published graph");
+            },
+        );
         let pools = &segment.signature;
         let roots: Vec<SchemeRoot> = pools
             .ordered_items
@@ -4046,10 +4067,10 @@ mod tests {
              1 = &2[0]obj{&3[0]hd: &4[0]poly(@1;); &5[0]tl: &6[0]poly(@0;); &7[0]nil}\n\
              2 = &8[0]po<&9[0]string>\n",
             "0 = &0[0]rv\n\
-             1 = &1[0][closed #Nil #Cons(&2[0](&3[0]int, @0)) | &4[0]nil]\n\
+             1 = &1[0][closed #Nil #Cons(&2[0](&3[0]int, @0)) | &4[0]nil as rv<>]\n\
              2 = @0\n",
             "0 = &0[0]pv<&1[0]string>\n\
-             1 = &2[0][closed #Nil #Cons(&3[0](@1, @0)) | &4[0]nil]\n\
+             1 = &2[0][closed #Nil #Cons(&3[0](@1, @0)) | &4[0]nil as pv<@1 >]\n\
              2 = &5[0]pv<&6[0]string>\n",
         ];
         for (value, expected) in expected.into_iter().enumerate() {

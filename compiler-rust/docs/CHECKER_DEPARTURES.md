@@ -30645,9 +30645,37 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   allows this and no more. A further text it lets through is logged as
   `tc-further-text`. Test: `an_operand_says_its_warnings_once`.
 
-## X — an object in a record that is spread with an argument
+## X — the place of a derived codec
 
-- **X-1, both checkers accept, kept.** A record with a parameter is spread with a type
+- **X-1, kept.** The codecs of a plan that holds have no place in the source; those of the general
+  form have the place of the declaration. For a name of a type with arguments, as an argument of
+  the type an item follows, today's checker gives the plan up and the new checker keeps it:
+
+  ```rescript
+  // Cs.res
+  @spice type c = array<int>
+  // Case.res
+  @spice type u = array<Cs.c>
+  ```
+
+  The same inside one unit, and with `option`, `Null.t` or an array of the JSON type behind the name.
+
+  | Published place of | Today's checker | New checker |
+  |---|---|---|
+  | `u_encode`, `u_encodeJson`, `u_decode` | the declaration of `u` | none (`_none_`) |
+
+  Today's checker then takes the whole unit in its general form, so the same holds for the other
+  codecs of the unit that have a plan.
+
+  Who can see it: a reader of the published place, such as the editor's jump to the definition of
+  a codec, which finds none there, as for every other codec of a plan. Types, JavaScript, warnings
+  and fingerprint are equal. Today's `identity_endpoint` (`types/derived.rs`) stops at a type with
+  arguments because it follows names only; `not_json` (`tc/derived.rs`) sees that such a type is
+  not the JSON type. Held by `a_name_of_an_applied_type_keeps_the_plan_and_no_place`.
+
+## Y — an object in a record that is spread with an argument
+
+- **Y-1, both checkers accept, kept.** A record with a parameter is spread with a type
   put in for it, and one of its fields is an object:
 
   ```rescript
@@ -30667,10 +30695,10 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   module type or as `type u = b = {o: {"m": int}}`.
 
   Both of ours keep the binder, so a spread type is the type written out, and `g` is an
-  `int`. Keeping it refuses nothing that OCaml accepts; X-2 and X-4 are other faults of the
+  `int`. Keeping it refuses nothing that OCaml accepts; Y-2 and Y-4 are other faults of the
   same substitution, and there it does.
 
-- **X-2, both checkers refuse, kept.** A parameter that occurs below the binder of a
+- **Y-2, both checkers refuse, kept.** A parameter that occurs below the binder of a
   polymorphic field keeps its variance when the record is spread. In OCaml it has none:
 
   ```rescript
@@ -30709,7 +30737,7 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   knows the types it has visited by id, and stops at the type inside. A parameter that also
   occurs outside a binder has the variance it has there.
 
-- **X-3, both checkers accept, kept.** A field whose type is not the spread's argument
+- **Y-3, both checkers accept, kept.** A field whose type is not the spread's argument
   itself, read from a record with a parameter of its own:
 
   ```rescript
@@ -30721,7 +30749,7 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   OCaml refuses `g`: `t<string> => array<array<'_b>>` cannot be generalized. Written out it
   accepts `g`, as ours do. The cause in OCaml is not looked for.
 
-- **X-4, the new checker refuses.** A value of such a record whose field has another type:
+- **Y-4, the new checker refuses.** A value of such a record whose field has another type:
 
   ```rescript
   type q<'a> = {p: array<'a>}

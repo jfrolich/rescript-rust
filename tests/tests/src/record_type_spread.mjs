@@ -33,6 +33,22 @@ let ownSpread = {
 
 let ownIdentity = ownSpread_identity("");
 
+let Original = {};
+
+let inner = {
+  name: "b"
+};
+
+let ofModule = {
+  inner: inner
+};
+
+let Kinds = {};
+
+function sameKind(a, b) {
+  return a === b;
+}
+
 let v = {
   y: 3,
   x: 3
@@ -81,6 +97,17 @@ let swappedSpread = {
   second: "b"
 };
 
+let Alias;
+
+let throughAlias = {
+  inner: {
+    name: "a"
+  },
+  count: 1
+};
+
+let KindsAlias;
+
 export {
   getY,
   getX,
@@ -94,5 +121,13 @@ export {
   swappedSpread,
   ownSpread,
   ownIdentity,
+  Original,
+  Alias,
+  throughAlias,
+  inner,
+  ofModule,
+  Kinds,
+  KindsAlias,
+  sameKind,
 }
 /* ownIdentity Not a pure module */

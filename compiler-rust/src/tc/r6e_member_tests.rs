@@ -1360,7 +1360,7 @@ fn a_value_of_an_inline_record_is_published() {
 }
 
 /// An object in a record that is spread with an argument is the object written out. OCaml
-/// crashes or refuses at its first use (CHECKER_DEPARTURES, X-1).
+/// crashes or refuses at its first use (CHECKER_DEPARTURES, Y-1).
 #[test]
 fn an_object_of_a_spread_with_an_argument_is_used() {
     answers(
@@ -1413,7 +1413,7 @@ fn an_object_of_a_spread_with_an_argument_is_used() {
 
 /// A parameter below the binder of a polymorphic field keeps its variance in a spread.
 /// OCaml accepts every one of these programs, and those refused here are unsound there
-/// (CHECKER_DEPARTURES, X-2).
+/// (CHECKER_DEPARTURES, Y-2).
 #[test]
 fn a_spread_keeps_the_variance_below_a_binder() {
     answers(

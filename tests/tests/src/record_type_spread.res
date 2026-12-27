@@ -79,3 +79,25 @@ type own<'z> = {value: 'z, identity: 'z. 'z => 'z}
 type ownSpread = {...own<int>}
 let ownSpread: ownSpread = {value: 1, identity: x => x}
 let ownIdentity = ownSpread.identity("")
+
+// A record of a module of this file, also through an alias of the module. The type of a
+// field is one of the module.
+module Original = {
+  type inner = {name: string}
+  type outer = {inner: inner}
+}
+module Alias = Original
+type throughAlias = {...Alias.outer, count: int}
+let throughAlias: throughAlias = {inner: {name: "a"}, count: 1}
+type ofModule = {...Original.outer}
+let inner: Original.inner = {name: "b"}
+let ofModule: ofModule = {inner: inner}
+
+// The abbreviation of an enumeration of a module, through an alias of the module, is
+// compared as the enumeration is: with ===.
+module Kinds = {
+  type kind = First | Second
+}
+module KindsAlias = Kinds
+type kind = KindsAlias.kind
+let sameKind = (a: kind, b: kind) => a == b

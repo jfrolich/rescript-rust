@@ -7,8 +7,8 @@ tests/tests ExtensibleType 11
 tests/tests FunctorApplication 1
 tests/tests GadtMatch 1
 tests/tests Include 41
-tests/tests Module 99
-tests/tests ModuleType 97
+tests/tests Module 100
+tests/tests ModuleType 99
 tests/tests NamedVariant 1
 tests/tests Newtype 14
 tests/tests ObjectType 1

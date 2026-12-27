@@ -138,6 +138,131 @@ fn a_unit_of_two_verdicts_does_not_compile() {
     assert_eq!(build.compile("Case", "type t = int", false).1, None);
 }
 
+/// A spread `...t` whose `t` is named in each of these ways has the answer of OCaml, which
+/// is the same for all of them: `Ctype.extract_concrete_typedecl` looks the declaration up
+/// in the environment (compiler/ml/record_type_spread.ml:122-131), where the types a module
+/// declares are named through it.
+#[test]
+fn a_spread_finds_the_type_however_its_module_is_named() {
+    // Around the declarations BODY, and the path of the module that has them.
+    let modules = [
+        ("module M = {BODY}", "M."),
+        ("module M = {BODY}\nmodule N = M", "N."),
+        ("module M = {BODY}\nmodule N = M\nmodule O = N", "O."),
+        ("module M = {BODY}\nmodule K = {module N = M}", "K.N."),
+        (
+            "module M = {BODY}\nmodule K = {module N = M}\nmodule P = K",
+            "P.N.",
+        ),
+        ("module M = {module I = {BODY}}\nmodule N = M", "N.I."),
+        (
+            "module M = {module I = {module J = {BODY}}}\nmodule N = M\nmodule O = N.I",
+            "O.J.",
+        ),
+        ("module M = {BODY}\nmodule K = {module N = M}\nopen K", "N."),
+        ("module M = {BODY}\nmodule N = M\nopen N", ""),
+        ("module M = {BODY}\nmodule N = {include M}", "N."),
+        (
+            "module M = {BODY}\nmodule K = {module N = M}\nmodule Q = {include K}",
+            "Q.N.",
+        ),
+        (
+            "module F = (X: {type x}) => {BODY}\nmodule N = F({type x = int})",
+            "N.",
+        ),
+        (
+            "module F = (X: {type x}) => {BODY}\nmodule N = F({type x = int})\nmodule O = N",
+            "O.",
+        ),
+        ("module M: {BODY} = {BODY}\nmodule N = M", "N."),
+    ];
+    // The declarations, the type with the spread, a use of it, and whether it is accepted.
+    let shapes = [
+        (
+            "type u = U\ntype t = {x: u, @as(\"k\") z?: string}",
+            "type q = {...%t, y: int}\nlet v: q = {x: %U, y: 1}\nlet w = v.x",
+            true,
+        ),
+        (
+            "type u = U\ntype t = {x: u}",
+            "type q = {...%t}\nlet v: q = {x: %U}",
+            true,
+        ),
+        (
+            "type t<'a, 'b> = {x: 'a, mutable y: array<'b>}",
+            "type q<'c> = {...%t<'c, int>, z: int}\nlet v: q<string> = {x: \"\", y: [1], z: 1}\nlet () = v.y = []",
+            true,
+        ),
+        (
+            "type t<'a, 'b> = {x: 'a, mutable y: array<'b>}",
+            "type q<'c> = {...%t<'c, int>, z: int}\nlet v: q<string> = {x: 1, y: [1], z: 1}",
+            false,
+        ),
+        (
+            "type s<'a> = {x: 'a}\ntype t<'a> = s<'a>",
+            "type q = {...%t<int>, z: int}\nlet v: q = {x: 1, z: 1}",
+            true,
+        ),
+        (
+            "type t<'a> = {f: 'b. ('b, 'a) => 'b}",
+            "type q = {...%t<int>, z: int}\nlet v: q = {f: (x, _) => x, z: 1}\nlet w = v.f(\"\", 1)",
+            true,
+        ),
+        (
+            "type u = U\ntype t = {x: u}",
+            "type q = A({...%t, y: int}) | B\nlet v = A({x: %U, y: 1})",
+            true,
+        ),
+        (
+            "type t = {x: int}",
+            "type q = {...%t, x: int}\nlet v: q = {x: 1}",
+            false,
+        ),
+        (
+            "type t = {x: int}",
+            "type q = {...%t}\nlet v: q = {\"x\": 1}",
+            false,
+        ),
+        (
+            "type t = {\"x\": int}",
+            "type q = {...%t}\nlet v: q = {\"x\": 1}",
+            true,
+        ),
+        ("type t = {\"x\": int}", "type q = {...%t, y: int}", false),
+        ("type t", "type q = {...%t, y: int}", false),
+        ("type t = A", "type q = {...%t, y: int}", false),
+        (
+            "type u = U\ntype t = | @as(\"a\") A(u) | B({x: u}) | C",
+            "type q = | ...%t | D\nlet v: q = A(%U)\nlet f = (x: q) => switch x {| A(_) => 1 | B(_) => 2 | C | D => 3}",
+            true,
+        ),
+        ("type t<'a> = A('a)", "type q = | ...%t<int> | D", false),
+        ("type t = A | B", "type q = | ...%t | B", false),
+    ];
+    let mut build = Build::new();
+    build.options.checker = CheckerChoice::Old;
+    let check = |build: &Build, text: &str, accepted: bool| {
+        let (compiled, _) = build.compile("Case", text, false);
+        assert_eq!(compiled.is_ok(), accepted, "{text}\n{compiled:?}");
+    };
+    for (at, (body, uses, accepted)) in shapes.into_iter().enumerate() {
+        for (module, path) in modules {
+            let module = module.replace("BODY", body);
+            let uses = uses.replace('%', path);
+            check(&build, &format!("{module}\n{uses}"), accepted);
+        }
+        let unit = format!("L{at}");
+        build.add(&unit, &format!("{body}\nmodule Sub = {{{body}}}"));
+        for module in [
+            format!("module N = {unit}"),
+            format!("module N = {unit}.Sub"),
+        ] {
+            let uses = uses.replace('%', "N.");
+            check(&build, &format!("{module}\n{uses}"), accepted);
+        }
+    }
+}
+
 /// `-open Mid -open K` with `module K` in `Mid` opens `Mid.K`, also when there
 /// is a unit `K`: the reads name what was opened, not what was written.
 #[test]

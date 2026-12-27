@@ -12,7 +12,7 @@ use crate::types::decl::{
 };
 use crate::types::decl_loc::DeclLoc;
 use crate::types::env::Env;
-use crate::types::env_lazy::{constructors_of_type_path, label_descrs};
+use crate::types::env_lazy::{constructors_of_type_path, label_family};
 use crate::types::path::Path;
 use crate::types::variant_runtime::{Block, ConstructorCase};
 use std::sync::Arc;
@@ -23,11 +23,21 @@ pub(crate) struct Descriptions<'a> {
     ctx: &'a TypeContext,
     /// The environment every node of the unit has (decision 164).
     env: &'a Env,
-    /// By type index: where its members start in the table of their kind, or
-    /// [`NONE`].
+    /// By type index: a record's row of `records`, where a variant starts in
+    /// `constructors`, or [`NONE`].
     first: Vec<u32>,
-    labels: Vec<Arc<LabelDescription>>,
+    records: Vec<Record>,
+    /// The labels asked for, by the place of their record and their position.
+    labels: Vec<Option<Arc<LabelDescription>>>,
     constructors: Vec<Arc<ConstructorDescription>>,
+}
+
+/// A record that was asked for.
+struct Record {
+    /// The array `lbl_all` names.
+    all: Arc<Vec<LabelDescription>>,
+    /// Where its labels start in [`Descriptions::labels`].
+    first: u32,
 }
 
 impl<'a> Descriptions<'a> {
@@ -37,6 +47,7 @@ impl<'a> Descriptions<'a> {
             ctx,
             env,
             first: vec![NONE; types],
+            records: Vec::new(),
             labels: Vec::new(),
             constructors: Vec::new(),
         }
@@ -45,7 +56,8 @@ impl<'a> Descriptions<'a> {
     /// The label at `position` of record `owner`, a type index with the path
     /// `path`. Its `lbl_res` and `lbl_arg` are those of the declaration: a caller
     /// that needs the types of a use puts them in a copy. `inline`: the constructor
-    /// whose inline record it is. O(1); the first time for a type 1 step a label.
+    /// whose inline record it is. O(1), and one copy the first time for a label; the
+    /// first time for a type 1 step a label.
     pub(crate) fn label(
         &mut self,
         owner: u32,
@@ -55,21 +67,30 @@ impl<'a> Descriptions<'a> {
     ) -> &Arc<LabelDescription> {
         let first = &mut self.first[owner as usize];
         if *first == NONE {
-            *first = self.labels.len() as u32;
+            *first = self.records.len() as u32;
             let ctx = self.ctx;
             let declared = match inline {
                 Some(constructor) => inline_declaration(constructor),
                 None => declaration(ctx, self.env, path),
             };
             let result = ctx.new_generic_constr(path, declared.type_params.clone());
-            let labels = label_descrs(result, &declared, declared.type_private, ctx, |_| {});
-            self.labels.extend(labels.into_iter().map(|label| {
-                #[cfg(test)]
-                crate::tc::steps::tick();
-                Arc::new(label)
-            }));
+            let all = label_family(result, &declared, declared.type_private, ctx, |_| {})
+                .expect("a label is of a record");
+            #[cfg(test)]
+            all.iter().for_each(|_| crate::tc::steps::tick());
+            let start = self.labels.len();
+            self.labels.resize(start + all.len(), None);
+            self.records.push(Record {
+                all,
+                first: start as u32,
+            });
         }
-        &self.labels[(*first + position) as usize]
+        let Record { all, first } = &self.records[*first as usize];
+        self.labels[(first + position) as usize].get_or_insert_with(|| {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            Arc::new(all[position as usize].clone())
+        })
     }
 
     /// The same of a constructor of a variant, with `cstr_res` and `cstr_args` of

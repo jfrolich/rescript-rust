@@ -13,6 +13,7 @@ use super::decl_oracle::{
 use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
+use super::{Declined, Stop};
 use crate::cmi::persistent_env::{
     CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
 };
@@ -21,7 +22,9 @@ use crate::cmi::portable_types::{
     remap_signature_refs, signature_fingerprint,
 };
 use crate::context::IdGenerator;
-use crate::driver::checker_probe::{Answer, compiled, kept, last, read};
+use crate::driver::checker_probe::{
+    Answer, ask_node_types, compiled, kept, last, node_types, read,
+};
 use crate::driver::{
     CheckerChoice, CompilerOptions, compile_source_in_process,
     typecheck_interface_source_in_process,
@@ -32,6 +35,7 @@ use crate::parser::ast::{ExpressionDesc, StructureItemDesc};
 use crate::parser::code_frame::without_styles;
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
+use crate::types::node_types::{MADE_NONE, NodeTypes};
 use crate::types::thread_store::stores_made;
 use crate::types::type_expr::TypeExprRef;
 use std::collections::BTreeSet;
@@ -39,17 +43,21 @@ use std::sync::Arc;
 
 /// What a build reads of a compiled unit.
 #[derive(Debug, PartialEq)]
-struct Outcome {
+pub(super) struct Outcome {
     /// `exact_signature` of what the unit publishes.
-    signature: String,
-    fingerprint: u64,
-    javascript: String,
-    warnings: String,
+    pub signature: String,
+    pub fingerprint: u64,
+    pub javascript: String,
+    pub warnings: String,
     /// The units loaded of which no item is read: a build records those as read whole, and
     /// asks of the others only the items (`written_interface`, rewatch/src/build/incremental.rs).
     /// A road may load a unit the other does not when both read an item of it.
     whole: Vec<String>,
     reads: BTreeSet<String>,
+    /// What GenType makes of the unit and says of it, when `CompilerOptions` asks.
+    gentype: String,
+    /// The types of the nodes of the typed tree, those GenType reads apart.
+    types: NodeTypes,
 }
 
 /// Every reference of a published graph, by index of its node.
@@ -117,13 +125,14 @@ fn followed_fingerprint(mut published: PortableSignature, fingerprint: u64) -> O
 
 /// Compile a unit on one road; the error is the text a user sees. And
 /// [`followed_fingerprint`] of what it publishes.
-fn outcome(
+pub(super) fn outcome(
     registry: &ModuleRegistry,
     options: &CompilerOptions,
     interface: bool,
     text: &str,
 ) -> Result<(Outcome, Option<u64>), String> {
-    let (unit, javascript, warnings, loaded, reads) = if interface {
+    ask_node_types();
+    let (unit, javascript, warnings, loaded, reads, gentype) = if interface {
         let done =
             typecheck_interface_source_in_process(text, "Case.resi", "Case", options, registry);
         let done = done.map_err(|error| error.to_string())?;
@@ -134,6 +143,7 @@ fn outcome(
             done.warnings,
             done.loaded_units,
             done.unit_reads,
+            format!("{:#?}", done.gentype),
         )
     } else {
         let done =
@@ -146,6 +156,7 @@ fn outcome(
             done.warnings,
             loaded,
             reads,
+            format!("{:#?}", done.gentype),
         )
     };
     let unit = unit.expect("published");
@@ -163,11 +174,13 @@ fn outcome(
             .filter(|unit| !read.contains_key(&crate::name::Name::new(unit)))
             .collect(),
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
+        gentype,
+        types: node_types().expect("the types of an accepted unit"),
     };
     Ok((outcome, followed))
 }
 
-fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
+pub(super) fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
     CompilerOptions {
         checker,
         nopervasives: true,
@@ -185,20 +198,20 @@ fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOp
 
 /// The road a unit offered to the new checker took. `Unlinked`: the new one, and its
 /// fingerprint is that of today's publication without the links.
-#[derive(Clone, Copy, PartialEq)]
-enum Road {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Road {
     Old,
     New,
     Unlinked,
 }
 
 /// What a unit has on both roads.
-struct Same {
-    road: Road,
+pub(super) struct Same {
+    pub road: Road,
     /// What the new checker answered.
-    answer: Option<Answer>,
+    pub answer: Option<Answer>,
     /// The text of its error, `None` when it compiled.
-    error: Option<String>,
+    pub error: Option<String>,
 }
 
 /// The road of a unit that has one outcome on both and is meant to compile, or to end with
@@ -226,7 +239,7 @@ fn compared(
 /// The parameters of a type in an interface are links on today's road, which its
 /// fingerprint counts as nodes; the new road publishes none (decision 163). The
 /// fingerprint of such a unit is compared with the links followed.
-fn both(
+pub(super) fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
@@ -266,7 +279,7 @@ fn both(
 }
 
 /// All that differ are told at once.
-fn none_differs(wrong: &[String]) {
+pub(super) fn none_differs(wrong: &[String]) {
     let count = wrong.len();
     assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
 }
@@ -291,14 +304,85 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
     none_differs(&wrong);
 }
 
+/// The modules in `W: S`, whose type is a named module type, and paths to them.
+fn behind_a_module_type() -> Library {
+    Library::new(&[
+        (
+            "Low",
+            "module M = {\ntype t = A | B(int)\ntype r = {x: int}\nexception Bad(t)\nlet v = A\nlet one = 1\nmodule N = {type u = Up(int)}\n}",
+        ),
+        (
+            "Mid",
+            "module type S = {module I = Low.M\nmodule J: {type t = C}}\nmodule W: S = {module I = Low.M\nmodule J = {type t = C}}\nmodule K = W.I\nmodule L = {module K = W.J}",
+        ),
+    ])
+}
+
+/// Every module of type `S` has the items `S` declares, so what is read through one is not
+/// named by the item found: it is `Mid.W.I.t` and no `Mid.I.t`. The unit goes by the old
+/// road, also when it opens the module or gives it a name, whatever kind of item it reads.
+#[test]
+fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
+    let library = behind_a_module_type();
+    let mut wrong = Vec::new();
+    for text in [
+        "let a = Mid.W.I.A",
+        "let a = Mid.W.J.C",
+        "let a = Mid.W.I.N.Up(1)",
+        "let a = {Mid.W.I.x: 1}",
+        "let f = (r: Low.M.r) => r.Mid.W.I.x",
+        "let f = x => switch x { | Mid.W.I.A => 1 | Mid.W.I.B(n) => n }",
+        "let f = x => switch x { | {Mid.W.I.x: n} => n }",
+        "let a = Mid.W.I.Bad(Low.M.A)",
+        "let a = Mid.W.I.v",
+        "let a = (x: Mid.W.I.t) => x",
+        "open Mid.W.I\nlet a = A",
+        "open Mid.W.I.N\nlet a = Up(1)",
+        "open Mid\nlet a = W.J.C",
+        "let f = () => {open Mid.W.J\nC}",
+        "module X = Mid.W.I\nlet a = X.A",
+        "module X = Mid.W.I.N\nlet a = X.Up(1)",
+        "let f = () => {module X = Mid.W.I\nX.one}",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        let same = both(&library.registry, options, false, text);
+        match same.map(|same| (same.road == Road::Old, same.answer, same.error)) {
+            Ok((true, Some(Ok(Err(Stop::Declined(Declined::AbstractModule)))), None)) => {}
+            Ok((old, answer, error)) => {
+                wrong.push(format!("{text}\n--- old road {old}, {answer:?}, {error:?}"));
+            }
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// An alias of such a module has a path of its own.
+#[test]
+fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
+    let texts = [
+        "let a = Mid.K.A",
+        "let a = (Mid.K.N.Up(1), {Mid.K.x: 1}, Mid.K.v)",
+        "let f = x => switch x { | Mid.K.A => 1 | Mid.K.B(n) => n }",
+    ];
+    let library = behind_a_module_type();
+    compile_as_todays(&library, &[&[]], &texts);
+    // `J` is declared in `S` itself, and what an alias spells is entered as declared too.
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let _ = kept();
+    let road = compared(&library.registry, options, false, "let a = Mid.L.K.C", None);
+    assert!(matches!(road, Ok(Road::Old)));
+    assert_eq!(kept(), Some(Missing::Unnamed));
+}
+
 /// What the typed tree has no form for yet, in an expression, a pattern, a declaration, or
 /// only in the type of a value of another unit. The new checker accepts each, and the unit
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
-    use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
-    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
+    use Missing::{Coercion, LocalModule, Module, Object};
+    use Missing::{Exception, ExtensionPattern, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
@@ -344,8 +428,9 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("module M = {let x = 1}\nlet y = M.x", Module),
         ("module M = Far\nlet x = 1", Module),
         ("%%private(let x = 1)\nlet y = x", Module),
-        ("open Far\nlet x = 1", Open),
-        ("let f = () => {open Far\n1}", LocalOpen),
+        // Below an open, of either kind.
+        ("open Far\nlet x = o", Object),
+        ("let f = () => {open Far\ntag}", PolyVariant),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
         // A `switch` with a tree, but for the cases of exceptions: they would be cases of
         // the value. Only a named exception marks its pattern.
@@ -374,7 +459,9 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
         ("let f = g => try g() catch { | _ => 1 }", Try),
         ("let f = c => while c() { () }", Loop),
-        ("let f = g => { g(); 1 }", Sequence),
+        // In a sequence, before and after one with a tree.
+        ("let f = (g, c) => { g(); while c() { () }; 1 }", Loop),
+        ("let f = (g, x) => { let y = `a${x}`; g(y); y }", Template),
         ("let f = x => `a${x}`", Template),
         ("let x = dict{\"a\": 1}", Dict),
         ("let f = x => [1, ...x]", LiteralSpread),
@@ -588,6 +675,99 @@ fn an_expression_compiles_as_todays() {
     }
 }
 
+/// Only the `None` made for an argument that is left out is compared without its type: one
+/// that is written has it, as an argument beside such a one and anywhere else.
+#[test]
+fn a_none_that_is_written_is_compared_with_its_type() {
+    let library = Library::new(&[]);
+    let text = "let f = (~a: option<int>=?, ~b: option<string>=?, x: int) => (a, b, x)\n\
+                let y = f(~a=?None, 1)\n\
+                let z = f(~b=?None, 2)\n\
+                let w: option<bool> = None";
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let same = both(&library.registry, options.clone(), false, text);
+    let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+    assert!(same.road == Road::New);
+    for checker in [CheckerChoice::Old, CheckerChoice::New] {
+        let options = CompilerOptions {
+            checker,
+            ..options.clone()
+        };
+        let unit = outcome(&library.registry, &options, false, text).expect(text);
+        let nones = unit.0.types.other.iter().map(String::as_str);
+        let nones: Vec<&str> = nones
+            .filter(|line| *line == MADE_NONE || line.starts_with("Texp_construct"))
+            .collect();
+        let expected = [
+            "Texp_construct: option(int(),)",
+            MADE_NONE,
+            MADE_NONE,
+            "Texp_construct: option(string(),)",
+            "Texp_construct: option(bool(),)",
+        ];
+        assert_eq!(nones, expected);
+    }
+}
+
+/// Externals of another unit: named by its unit, through an alias, and after an `-open` of
+/// either; called, given on, and with fewer arguments.
+#[test]
+fn an_external_of_another_unit_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Low",
+            "type u = unit\nexternal same: 'a => 'a = \"%identity\"\nexternal less: ('a, 'a) => bool = \"%lessthan\"\n@val external v: string = \"v\"\n@val external done: int => unit = \"done\"\n@val external also: int => u = \"also\"\n@module(\"m\") external f: (~a: int=?, int) => string = \"f\"\n@send external g: (string, int) => int = \"g\"\n@set external q: (string, int) => unit = \"q\"\n@variadic @module(\"m\") @scope(\"s\") external j: array<string> => string = \"j\"\n@return(nullable) @val external n: int => option<int> = \"n\"\n@inline let i = 3\nmodule M = {\n  let one = 1\n  @module(\"./near\") external near: int => int = \"near\"\n  external id: 'a => 'a = \"%identity\"\n}",
+        ),
+        ("Mid", "module L = Low\nmodule K = Low.M"),
+    ]);
+    let written = [
+        "let r_x = {L}same(1)\nlet r_f = {L}same\nlet r_y = {L}less(1, 2)\nlet r_z = {L}less(\"a\", \"b\")\nlet r_l = {L}less",
+        "let r_x = {L}v\nlet r_f = x => {L}done(x)\nlet r_g = {L}done\nlet r_h = x => {L}also(x)\nlet r_i = {L}i\nlet () = {L}also(1)",
+        "let r_x = {L}f(1)\nlet r_y = {L}f(~a=2, 3)\nlet r_f = {L}f(~a=1, ...)\nlet r_g = {L}f\nlet r_z = {L}g(r_x, 1)\nlet r_s = (o, t) => {L}f(~a=?o, t)\nlet r_q = () => {L}q(r_x, r_z)",
+        "let r_x = {L}j([\"a\"])\nlet r_f = y => {L}j(y)\nlet r_o = {L}n(1)\nlet r_g = {L}n",
+        "let r_x = {K}near(1)\nlet r_f = {K}near\nlet r_y = {K}id({K}one)\nlet r_a = [{K}one, {K}one]",
+    ];
+    for (opens, unit, module) in [
+        (&["Pervasives"][..], "Low.", "Low.M."),
+        (&["Pervasives"][..], "Mid.L.", "Mid.K."),
+        (&["Pervasives", "Low"][..], "", "M."),
+        (&["Pervasives", "Mid"][..], "L.", "K."),
+        (&["Pervasives", "Mid.L", "Mid.K"][..], "", ""),
+        // `K` is found through the open before it.
+        (&["Pervasives", "Mid", "K"][..], "L.", ""),
+    ] {
+        let texts = written.map(|text| text.replace("{L}", unit).replace("{K}", module));
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        compile_as_todays(&library, &[opens], &texts);
+    }
+}
+
+/// A build follows the modules the opens resolved to, in an interface as well: `K` is
+/// `Mid.K`, found through the open before it, and the unit's own name is passed over.
+#[test]
+fn an_open_found_through_another_is_read_as_todays() {
+    let library = Library::new(&[
+        ("Low", "module M = {type a = int}"),
+        ("Mid", "module K = Low.M\nmodule L = Low"),
+        ("Top", "module Q = Mid"),
+    ]);
+    for opens in [
+        &["Mid", "K"][..],
+        &["Mid.K"],
+        &["Top", "Q", "K"],
+        &["Top.Q", "L.M"],
+        &["Case", "Mid", "Case", "L", "M"],
+    ] {
+        for interface in [false, true] {
+            let options = options(CheckerChoice::Old, opens, "-a");
+            let road = compared(&library.registry, options, interface, "type t = int", None);
+            let road = road.unwrap_or_else(|error| panic!("{opens:?}: {error}"));
+            assert!(road != Road::Old, "{opens:?} by the old road");
+        }
+    }
+}
+
 /// The values a unit exports, in order, for each form of a pattern that binds several
 /// names. The order is OCaml's (`bound_idents`, compiler/ml/typedtree.ml:494-513), which
 /// was asked for each: it is the order of `export {..}`. Only the rest of a record is
@@ -770,6 +950,124 @@ fn a_written_promise_compiles_as_todays() {
         "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
     ];
     compile_as_todays(&library, &[&[]], &texts);
+}
+
+/// `e; e`. The first three are of the series of R5b-6.
+const SEQUENCES: &[&str] = &[
+    "let f = g => { g(); g(); 1 }",
+    "let f = g => { let _ = g(1); g(2); let x = g(3); x }",
+    "let f = (g, c) => { if c { g() }; { g(); () }; (g(), 2) }",
+    // In every place an expression has: an argument, a condition, a guard, a body, a field.
+    "let f = (g, h) => h({ g(); 1 }, ~a={ g(); 2 })",
+    "let f = (g, c) => if { g(); c } { g(); 1 } else { g(); 2 }",
+    "let f = (g, x) => switch { g(); x } { | Some(y) if { g(); y > 1 } => { g(); y } | _ => { g(); 0 } }",
+    "type t = {mutable a: int, b: int}\nlet f = (g, r) => { r.a = { g(); 1 }; r.a = r.b; {...r, b: { g(); r.a }} }",
+    "let f = g => [{ g(); 1 }, { g(); 2 }]\nlet h = g => ({ g(); 1 }, Some({ g(); 2 }))",
+    // The variable of a statement, the binder of one, and what is shadowed after it.
+    "let f = x => { let y = x + 1; ignore(y); let x = y; ignore(x); x + y }",
+    "let f = (g, x) => { ignore(x => x); let h = (~a=1, ()) => { g(a); a }; ignore(h()); h(~a=x, ()) }",
+    "let r = ref(0)\nr := 1\nlet f = () => { r := r.contents + 1; r.contents }",
+    "let f = g => { @a g(1); @b { g(2); 3 } }",
+    "{ ignore(1); ignore(2) }",
+    "let rec f = (n, g) => { g(n); if n > 0 { g(n); f(n - 1, g) } }",
+];
+
+#[test]
+fn a_sequence_compiles_as_todays() {
+    let library = Library::new(&[(
+        "Pervasives",
+        &format!(
+            "{OPERATORS}\n\
+             external ignore: 'a => unit = \"%ignore\"\n\
+             external \\\"-\": ('a, 'a) => 'a = \"%sub\"\n\
+             external ref: 'a => ref<'a> = \"%makeref\"\n\
+             external \\\":=\": (ref<'a>, 'a) => unit = \"%refset\""
+        ),
+    )]);
+    compile_as_todays(&library, &[&["Pervasives"]], SEQUENCES);
+}
+
+/// `open`, as an item and in an expression.
+const OPENS: &[&str] = &[
+    "open Low\nlet x = a",
+    "open Low\nlet x = 1",
+    "open! Low\nlet y = (A, {p: 1}, f(~l=2, 3))",
+    "open Low.In\nlet x = (deep, D(1))",
+    "open Low\nopen In\nlet x = (a, deep)",
+    // One hides what the other has, and the unit both.
+    "open Low\nopen High\nlet x = a\nlet a = 1\nlet y = a",
+    "open High\nopen Low\nlet x = a\nopen High\nlet y = a",
+    // Aliases: one in a unit, one of a unit, one through a unit.
+    "open High.Same\nlet x = a",
+    "open High\nopen Same\nlet x = a\nlet y: t = B(2)",
+    "open High.Inner\nlet x = deep\nlet f = x => switch x { | D(n) => n | E => 0 }",
+    // Types and patterns, declarations and externals.
+    "open Low\ntype u = {t: t, r: r}\nlet f = (u: u) => switch u.t { | A => u.r.p | B(n) => n }",
+    "open Low\nexternal g: t => r = \"g\"\nlet x = g(A).p\nlet h = r => {...r, p: 2}",
+    "@@a(\"b\")\n@c open Low\nlet x = a",
+    // In an expression, and the scope after it.
+    "let f = () => {open Low\na}\nlet a = 2\nlet g = () => a",
+    "let f = a => {let b = a\nopen Low\n(a, b)}",
+    "let f = a => {let g = () => {open Low\na}\n(g(), a)}",
+    "let f = () => {open Low\nopen In\n(a, deep)}\nlet g = () => {open! Low\nopen High\na}",
+    "let f = () => {open High\nopen Same\nf(~l=1, a)}",
+    "let f = x => {open Low\nswitch x { | A => {open In\ndeep} | B(n) => n }}",
+    "let f = (~x=1) => {open Low\nx}\nlet g = (~x={open Low\na}, ()) => x",
+    "let f = () => {open Low\nlet a = 1\na}\nopen High\nlet y = a",
+    "let f = () => ({open Low\na}, @u {open High\na})",
+    "let f = () => {open Low\n(a: int)}\nlet g = (): Low.t => {open Low\nA}",
+    "let f = () => {let {p} = {open Low\nmake()}\np}",
+    "let f = g => {g()\nopen Low\ng()\na}",
+    // Typed twice.
+    "let f = x => {let r = {...{open Low\nmake()}, p: 1}\nr.p + x}\nlet y = Low.f(~l={open Low\na}, 1)",
+    "let rec g = n => {open Low\nif n > a { g(a) } else { n }}",
+];
+
+fn opened_units() -> Library {
+    Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Low",
+            "type t = A | B(int)\ntype r = {p: int}\nlet a = 1\nlet f = (~l, x) => (l, x)\nlet make = () => {p: 1}\nmodule In = {type u = D(int) | E\nlet deep = 2}",
+        ),
+        (
+            "High",
+            "let a = \"high\"\nmodule Same = Low\nmodule Inner = Low.In",
+        ),
+    ])
+}
+
+/// The JavaScript with its map, what the unit reads, and what it publishes, also when the
+/// unit starts with an open of the command line.
+#[test]
+fn an_open_compiles_as_todays() {
+    let opens: [&[&str]; 3] = [
+        &["Pervasives"],
+        &["Pervasives", "High"],
+        &["Pervasives", "Low"],
+    ];
+    compile_as_todays(&opened_units(), &opens, OPENS);
+}
+
+#[test]
+fn an_open_of_an_interface_is_as_todays() {
+    let library = opened_units();
+    let mut wrong = Vec::new();
+    for text in [
+        "open Low\nlet x: t",
+        "open Low\nopen In\nlet x: u => t\ntype a = A(r)",
+        "open High\nopen Same\nlet x: t\nopen! Inner\nlet y: u",
+        "open High.Inner\nexternal x: u => int = \"x\"",
+        "open Low\ntype t = int\nlet x: t",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, options, true, text, None) {
+            Ok(Road::New) => {}
+            Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for
@@ -983,7 +1281,7 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
 /// its reader gets a generic one (`newpersty`, compiler/ml/subst.ml:116-119).
 #[test]
 fn a_variable_an_expansion_drops_is_published_generic() {
-    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []\ntype rec k<_> = K(int): k<drop<'c>>\nlet one = () => 1";
+    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []\ntype rec k<_> = K(int): k<drop<'c>>\nlet one = () => 1\ntype box<'a> = {mutable v: array<'a>}\nlet box = (): box<'a> => {v: []}\nlet put = (b: box<'a>, x: 'a) => b.v = [x]\nlet str = (x: box<array<drop<string>>>) => x";
     for (case, reader) in [
         ("let v = Far.mk()", "let w = Case.v"),
         (
@@ -997,6 +1295,12 @@ fn a_variable_an_expansion_drops_is_published_generic() {
         ("let k = Far.kept()", "let w = [Case.k, [1]]"),
         // The result a constructor states; of a literal it would be generalized.
         ("let v = Far.K(Far.one())", "let w = Case.v"),
+        // The variable of `r` is of the unit before the type is, so the `array` that takes
+        // its place, above the dropped variable, is not generic either.
+        (
+            "let r = Far.box()\nlet s = Far.put(r, Far.mk())\nlet q = [r]",
+            "let u = Far.str(Case.r)\nlet w = (Case.r, Case.q)",
+        ),
     ] {
         chains_agree(&[("Far", far), ("Case", case), ("Use", reader)]);
     }
@@ -1004,7 +1308,7 @@ fn a_variable_an_expansion_drops_is_published_generic() {
 
 /// What a build reads of an implementation and its interface.
 #[derive(Debug, PartialEq)]
-struct Pair {
+pub(super) struct Pair {
     interface: Outcome,
     javascript: String,
     warnings: String,
@@ -1023,15 +1327,32 @@ fn interfaced(
     roads: [CheckerChoice; 2],
     format: ModuleFormat,
     warnings: &str,
+    texts: [&str; 3],
+) -> (Result<Pair, String>, bool) {
+    let library = Library::new(&[("Far", "type f = F(int)\nlet far = F(1)")]);
+    interfaced_with(
+        library,
+        |checker| options(checker, &[], warnings),
+        roads,
+        format,
+        texts,
+    )
+}
+
+/// [`interfaced`] beside the units of `library`, with the options `base` gives a checker.
+pub(super) fn interfaced_with(
+    mut library: Library,
+    base: impl Fn(CheckerChoice) -> CompilerOptions,
+    roads: [CheckerChoice; 2],
+    format: ModuleFormat,
     [interface, implementation, reader]: [&str; 3],
 ) -> (Result<Pair, String>, bool) {
-    let mut library = Library::new(&[("Far", "type f = F(int)\nlet far = F(1)")]);
     let options = |checker| CompilerOptions {
         output_module_format: Some(format),
         // The JavaScript has its map in it, and no location comes from a publication.
         source_map: SourceMapMode::Inline,
         keep_locs: false,
-        ..options(checker, &[], warnings)
+        ..base(checker)
     };
     let on = options(roads[0]);
     let registry = &library.registry;
@@ -1341,9 +1662,9 @@ fn the_new_road_is_linear() {
 }
 
 fn linear() {
-    let registry = ModuleRegistry::new();
+    let registry = opened_units().registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 9] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 11] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -1373,6 +1694,13 @@ fn linear() {
             0 => "let a = [0".to_string(),
             _ => format!(", {at}"),
         }),
+        ("statements", &|at| match at {
+            0 => "let f = g => {\n".to_string(),
+            _ => format!("g({at})\n"),
+        }),
+        ("opens", &|at| {
+            format!("open Low\nlet x{at} = {{open Low\na}}\n")
+        }),
     ];
     for (shape, line) in shapes {
         let [small, large] = [1_000, 10_000].map(|n| {
@@ -1383,6 +1711,7 @@ fn linear() {
             match shape {
                 "cases" => text.push_str("| _ => 0\n}\n"),
                 "elements" => text.push(']'),
+                "statements" => text.push_str("}\n"),
                 _ => {}
             }
             println!("{shape} {n}");
@@ -1406,8 +1735,17 @@ fn declarations(
     opens: &[&str],
     text: &str,
 ) -> String {
+    declarations_with(registry, options(road, opens, "-a"), text)
+}
+
+/// [`declarations`] of a unit compiled with `options`.
+pub(super) fn declarations_with(
+    registry: &ModuleRegistry,
+    options: CompilerOptions,
+    text: &str,
+) -> String {
     use crate::gentype::main::type_declarations_of_module;
-    compile_for_gentype(registry, GENTYPED, road, opens, text);
+    compile_for_gentype(registry, GENTYPED, options, text);
     let kept = type_declarations_of_module(GENTYPED);
     assert_eq!(kept.len(), 1, "{text}");
     format!("{:#?}", kept[0].1.decode())
@@ -1421,15 +1759,13 @@ const GENTYPED: &str = "GentypeOfTheFork";
 fn compile_for_gentype(
     registry: &ModuleRegistry,
     unit: &str,
-    road: CheckerChoice,
-    opens: &[&str],
+    mut options: CompilerOptions,
     text: &str,
 ) {
     // A directory that is not there: nothing is written.
     let root = std::env::temp_dir().join("gentype-of-the-fork");
     let file = root.join(format!("src/{unit}.res"));
     let file = file.to_str().expect("a name");
-    let mut options = options(road, opens, "-a");
     let root = root.to_str().expect("a name").to_string();
     let flags = [
         "-bs-project-root".to_string(),
@@ -1532,14 +1868,6 @@ fn gentype_reads_the_declarations_as_they_are_written() {
         assert_eq!(kept(), Some(why), "{text}");
         assert_eq!(old, new, "{text}");
     }
-    // An annotated unit needs its values as well.
-    declarations(
-        &library.registry,
-        CheckerChoice::New,
-        &[],
-        "@genType type t = int",
-    );
-    assert!(!compiled());
 }
 
 /// 1 step a node of a written type and what `Types::convert` costs. The nested type is
@@ -1554,13 +1882,8 @@ fn written_types_are_linear() {
         [format!("type t = ({wide})"), format!("type t = {deep}")].map(|text| {
             steps::scope(|| {
                 let _ = compiled();
-                compile_for_gentype(
-                    &library.registry,
-                    "GentypeSteps",
-                    CheckerChoice::New,
-                    &[],
-                    &text,
-                );
+                let options = options(CheckerChoice::New, &[], "-a");
+                compile_for_gentype(&library.registry, "GentypeSteps", options, &text);
                 assert!(compiled());
             })
         })

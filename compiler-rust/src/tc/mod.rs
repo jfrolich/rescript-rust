@@ -233,7 +233,9 @@ pub(crate) mod scope_trace;
 pub(crate) mod scope_oracle;
 
 #[cfg(test)]
-mod derived_tests;
+mod derived_road_tests;
+#[cfg(test)]
+pub(crate) mod derived_tests;
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
@@ -264,6 +266,8 @@ mod driver_tests;
 mod r5c_tests;
 #[cfg(test)]
 mod r5c_fork_tests;
+#[cfg(test)]
+mod r5c_gentype_tests;
 #[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
