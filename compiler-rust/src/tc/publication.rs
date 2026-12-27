@@ -1027,7 +1027,8 @@ impl Publisher {
 
     /// Whether [`Publisher::components`] is the path of every type entered: false when a
     /// type, or the alias it is spelled through, is declared in a module type. 1 step a
-    /// type and a module of [`Instances::modules`], and [`Places::has_path`].
+    /// type and a module of [`Instances::modules`], [`Places::has_path`], and
+    /// `Places::new` once a worker and unit.
     ///
     /// [`Instances::modules`]: super::instance::Instances::modules
     pub(super) fn names_all(&mut self, scopes: &Scopes, foreign: &ForeignTypes) -> bool {
