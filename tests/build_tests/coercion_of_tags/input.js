@@ -33,6 +33,8 @@ assert.deepEqual(numbers, [
   "text 1.5",
   "num 2",
 ]);
+const { results: payloads } = await run("Payloads");
+assert.deepEqual(payloads, ["text Obj", "any", "any", "none", "text A"]);
 
 // A coercion that would give a value no case matches, or one of the wrong type.
 const refused = {
@@ -54,6 +56,39 @@ let f = (x: [#1]) => (x :> target)`,
   "a number where no case has its text": `
 @unboxed type target = Num(int) | Flag(bool)
 let f = (x: [#1 | #2]) => (x :> target)`,
+  "a text to a constructor with a payload": `
+type target = P(int) | Q(string)
+let f = (x: [#P]) => (x :> target)`,
+  "a text to the `@as` of a constructor with a payload": `
+type target = | A | @as("P") Other({"y": int})
+let f = (x: [#P]) => (x :> target)`,
+  "a text to an inline record": `
+@unboxed type target = Obj({y: int})
+let f = (x: [#Obj]) => (x :> target)`,
+  "a text to an unboxed function": `
+@unboxed type target = | @as("Fn") Call(int => int)
+let f = (x: [#Fn]) => (x :> target)`,
+  "one text of two to a constructor with a payload": `
+type target = A | B(int)
+let f = (x: [#A | #B]) => (x :> target)`,
+  "a text to an abstract payload": `
+module M: {type t} = {type t = string}
+@unboxed type target = | @as("A") Own(M.t)
+let f = (x: [#A]) => (x :> target)`,
+  "a number to an abstract payload": `
+module M: {type t} = {type t = string}
+@unboxed type target = | @as("1") One | Own(M.t)
+let f = (x: [#1]) => (x :> target)`,
+  "a number to a private payload": `
+module M: {type t = private int} = {type t = int}
+@unboxed type target = | @as("1") One | Own(M.t)
+let f = (x: [#1]) => (x :> target)`,
+  "a tag with a payload": `
+type target = A(int)
+let f = (x: [#A(int)]) => (x :> target)`,
+  "a tag another file requires to a constructor with a payload": `
+type target = A(int) | B(string)
+let f = (x: Tags.held<_>) => (x.value :> target)`,
   "a number to a string": "let f = (x: [#1 | #2]) => (x :> string)",
   "a tag that is only possible": "let f = (x: Tags.maybe<_>) => (x.value :> string)",
 };

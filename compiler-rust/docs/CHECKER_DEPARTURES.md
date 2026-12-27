@@ -30686,13 +30686,39 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   let f = (x: [#1 | #2]) => (x :> target)
   ```
 
-  and `f(#1)` is `1`, which no case of a match on `target` is. The same for the `string`
-  payload of an unboxed variant. Here a tag that is a number, and that OCaml accepts, must
-  also be a case at run time, by the facts the switch is made from: an `int` or `float`
-  payload of an unboxed variant, or `@as` with that number. So `#1` coerces to
-  `Text(string) | Num(int)` as in OCaml, to `Text(string)` alone it does not, and of
-  `[#1 | #2]` to `@as(1) One | Text(string)` the `#2` is refused. Nothing that OCaml refuses
-  is accepted: `#1` to `string`, to `@as(1)` alone and to `Num(int)` alone.
+  and `f(#1)` is `1`, which no case of a match on `target` is. Nor does it ask whether the
+  constructor has a payload:
+
+  ```rescript
+  type target = P(int) | Q(string)
+  let f = (x: [#P]) => (x :> target)
+  ```
+
+  `f(#P)` is the string `"P"`, and a match on it takes the arm of `Q` with the payload
+  `undefined`. Here each tag that OCaml accepts must also be a case at run time
+  (`tag_has_a_case`, `src/types/ctype.rs`):
+
+  - a constructor without a payload whose name or `@as` is the value, a text for a text and a
+    number for a number;
+  - in an unboxed variant, a payload of the type `string` for a text, `int` or `float` for a
+    number, `unknown` for both.
+
+  The payload's type counts as it is after its public abbreviations are expanded. An abstract
+  type is no case, nor a private abbreviation: the value is not one its module made. A tag with
+  a payload coerces to no variant, as in OCaml.
+
+  | Tags | Target | Here |
+  |---|---|---|
+  | `#1` | `@unboxed` `Text(string) \| Num(int)` | accepted |
+  | `#1` | `@unboxed` `Text(string)` | refused |
+  | `#1`, `#2` | `@unboxed` `@as(1) One \| Text(string)` | refused, for `#2` |
+  | `#Obj` | `@unboxed` `Obj({y: int}) \| Text(string)` | accepted, it is a `Text` |
+  | `#Obj` | `@unboxed` `Obj({y: int})` | refused |
+  | `#1` | `@unboxed` `@as("1") One \| Any(unknown)` | accepted, it is an `Any` |
+  | `#1` | `@unboxed` `@as("1") One \| Own(M.t)`, `M.t` abstract | refused |
+
+  Nothing that OCaml refuses is accepted: `#1` to `string`, to `@as(1)` alone and to `Num(int)`
+  alone.
 
 - **Y-2, kept.** A tag that a constraint of another file makes required coerces:
 
@@ -30716,8 +30742,8 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   the type of `let r = () => ref(make().q)` in `A.res` is a copy without the link, and there
   `(A.r().contents :> string)` is accepted.
 
-  The coercion is safe: the row says that every tag is there and has no payload, which is what
-  the coercion asks of a row that is written out. A tag that is only possible stays refused.
+  The answer is the one for the same row written out, Y-1 included: the row says that every tag
+  is there and has no payload. A tag that is only possible stays refused.
 
   No fixture for what is accepted here or refused by Y-1: the harnesses record OCaml's answer.
   Test: `tests/build_tests/coercion_of_tags`. The refusal in one file is the fixture

@@ -5472,45 +5472,59 @@ fn variant_constructor_matches_polyvariant_label(
     constructor.cd_id.name() == label
 }
 
-/// Whether a value of the tag is one of the variant's cases at run time, given that OCaml
-/// finds its text there. A name that is a number is that number, no string, but OCaml
-/// compares texts only (variant_coercion.ml:248-268): it takes `#1` for `@as("1")` and for a
-/// `string` payload, and a match on the coerced value then finds no case.
+/// Whether a tag without a payload is one of the variant's cases at run time. OCaml compares
+/// texts only (variant_coercion.ml:248-268): it takes `#A` for `A(int)`, whose values are
+/// objects, and `#1`, a number, for `@as("1")` and for a `string` payload. A match on the
+/// coerced value then finds no case, or reads a payload that is not there.
 ///
-/// The cases are those the switch of an untagged variant is made from (`MatchingFacts`),
-/// which tests numbers and literals apart from strings: beside `Text(string)`, `Num(int)`
-/// and `@as(1) One` take `#1`.
+/// The cases are a constructor without a payload that is represented by the value, and in an
+/// unboxed variant a payload whose type holds it: `string` for a text, `int` or `float` for a
+/// number, `unknown` for both. The payload's type is expanded as far as it is public; any other
+/// type, such as an abstract one, does not say that the value is one of its own.
 ///
-/// Cost: O(name) for a name that is no number, otherwise O(cases of the variant).
-fn number_tag_has_a_case(
+/// Cost: O(constructors), and in an unboxed variant one expansion a payload.
+fn tag_has_a_case(
     ctx: &TypeContext,
-    decl: &crate::types::TypeDeclaration,
+    env: &Env,
+    constructors: &[crate::types::decl::ConstructorDeclaration],
     label: &str,
+    unboxed: bool,
 ) -> bool {
-    use crate::types::variant_runtime::{BlockType, same_literal_value};
-    let Some(number) = crate::types::typecore::hash_number_as_i32(label) else {
-        return true;
+    use crate::types::VariantLiteralTag;
+    use crate::types::decl::ConstructorArguments;
+    use crate::types::predef::{path_float, path_int, path_string, path_unknown};
+    let number = crate::types::typecore::hash_number_as_i32(label);
+    let value = match number {
+        Some(number) => VariantLiteralTag::Int(number.into()),
+        None => VariantLiteralTag::String(label.to_owned()),
     };
-    let Some(layout) = decl.variant_layout_ref() else {
-        return false;
+    let holds_the_value = |payload| match &*ctx.get_desc(expand_head(ctx, env, payload)) {
+        TypeDesc::Tconstr { path, .. } if path.same(&path_unknown()) => true,
+        TypeDesc::Tconstr { path, .. } if number.is_some() => {
+            path.same(&path_int()) || path.same(&path_float())
+        }
+        TypeDesc::Tconstr { path, .. } => path.same(&path_string()),
+        _ => false,
     };
-    let layout = ctx.variant_layout(layout);
-    let facts = &layout.matching_facts;
-    let number = crate::types::VariantLiteralTag::Int(number.into());
-    facts
-        .block_types
+    constructors
         .iter()
-        .any(|kind| matches!(kind, BlockType::Number | BlockType::Unknown))
-        || facts
-            .literal_tags
-            .iter()
-            .any(|literal| same_literal_value(literal, &number))
+        .any(|constructor| match &constructor.cd_args {
+            ConstructorArguments::CstrTuple(args) => match args.as_slice() {
+                [] => crate::types::variant_runtime::same_literal_value(
+                    &crate::types::variant_layout::declared_tag(constructor).literal,
+                    &value,
+                ),
+                [payload] => unboxed && holds_the_value(*payload),
+                _ => false,
+            },
+            ConstructorArguments::CstrRecord(_) => false,
+        })
 }
 
 fn can_coerce_polyvariant_to_variant(
     ctx: &TypeContext,
+    env: &Env,
     row: &RowDesc,
-    decl: &crate::types::TypeDeclaration,
     constructors: &[crate::types::decl::ConstructorDeclaration],
     unboxed: bool,
 ) -> bool {
@@ -5530,7 +5544,7 @@ fn can_coerce_polyvariant_to_variant(
                     unboxed,
                 )
             })
-            && number_tag_has_a_case(ctx, decl, label)
+            && tag_has_a_case(ctx, env, constructors, label, unboxed)
     })
 }
 
@@ -6660,8 +6674,8 @@ fn subtype_rec(
                 && let crate::types::TypeKind::TypeVariant(constructors, _) = &decl.type_kind
                 && can_coerce_polyvariant_to_variant(
                     ctx,
+                    env,
                     &row,
-                    &decl,
                     constructors,
                     variant_runtime_configuration(ctx, &decl).unboxed,
                 )
