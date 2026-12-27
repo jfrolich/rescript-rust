@@ -21,18 +21,24 @@ use crate::types::typedtree::{
 use std::sync::Arc;
 
 impl<'b, 'a: 'b> Builder<'b, 'a> {
-    /// The binder of the exception `member`, or `None` for one of another unit. O(1); the
-    /// first time a fill of a table by member and 1 step a binder.
+    /// The binder of the exception `member`, also of a row it has under an alias, or `None`
+    /// for one of another unit. O(1); the first time a fill of a table by member, 1 step a
+    /// binder and 1 a row under an alias.
     fn exception_binder(&mut self, member: u32) -> Option<Binder> {
         if self.exceptions.is_empty() {
             let binders = &self.held.scopes.binders;
-            self.exceptions = vec![(NONE, None); self.held.decls.members.len()];
+            self.exceptions = vec![(NONE, 0, None); self.held.decls.members.len()];
             for (binder, kind) in binders.kind.iter().enumerate() {
                 #[cfg(test)]
                 crate::tc::steps::tick();
                 if *kind == BinderKind::Extension {
                     self.exceptions[binders.payload[binder] as usize].0 = binder as u32;
                 }
+            }
+            for &[row, declared] in &self.held.decls.aliased_exceptions {
+                #[cfg(test)]
+                crate::tc::steps::tick();
+                self.exceptions[row as usize].0 = self.exceptions[declared as usize].0;
             }
         }
         let binder = self.exceptions[member as usize].0;
@@ -54,10 +60,12 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
 
     /// `Datarepr.extension_descr` (compiler/ml/datarepr.ml:190-214) of the exception
     /// `member`. Its location and its attributes nobody reads after the checker.
-    /// O(1); the first time [`Builder::exception_path`], 1 step an argument and
-    /// `Types::convert`.
+    /// O(1); the first time, and for one of the unit the first time after a module has
+    /// ended, [`Builder::exception_path`], 1 step an argument and `Types::convert`.
     pub(super) fn exception(&mut self, member: u32) -> Arc<ConstructorDescription> {
-        if let Some((_, Some(known))) = self.exceptions.get(member as usize) {
+        if let Some((binder, ended, Some(known))) = self.exceptions.get(member as usize)
+            && (*binder == NONE || *ended == self.ended)
+        {
             return known.clone();
         }
         let args = self.exception_arguments(member);
@@ -75,7 +83,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             cstr_attributes: Vec::new(),
             cstr_inlined: None,
         });
-        self.exceptions[member as usize].1 = Some(description.clone());
+        let row = &mut self.exceptions[member as usize];
+        (row.1, row.2) = (self.ended, Some(description.clone()));
         description
     }
 

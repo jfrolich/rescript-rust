@@ -34,8 +34,12 @@ pub(super) struct Builder<'b, 'a> {
     /// By row of `ForeignTypes::values`: what [`Builder::value`] gave for it.
     imports: Vec<Option<(Path, Arc<ValueDescription>)>>,
     /// By member, once an exception is asked for: the binder of one of the unit or a
-    /// predefined one, else [`NONE`], and the description once it is made.
-    pub(super) exceptions: Vec<(u32, Option<Arc<ConstructorDescription>>)>,
+    /// predefined one, else [`NONE`], and the description once it is made, with what
+    /// `ended` was then.
+    pub(super) exceptions: Vec<(u32, u32, Option<Arc<ConstructorDescription>>)>,
+    /// How many members of modules that have ended there are. The path of an exception is
+    /// another once a module around it has ended.
+    pub(super) ended: u32,
     /// Of every identifier that is no external: nobody reads more of it.
     regular: Arc<ValueDescription>,
     /// By binder, for a value or a module of a module that has ended: that module and the
@@ -88,6 +92,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             initial,
             externals: Vec::new(),
             exceptions: Vec::new(),
+            ended: 0,
             imports: vec![None; held.values.len()],
             regular: Arc::new(super::regular(ctx.predef_unit())),
             calls,
@@ -107,17 +112,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     /// in the description of an exception. O(1).
     pub(super) fn end_member(&mut self, binder: Binder, module: Binder, position: i32) {
         self.members[binder.0 as usize] = (module.0, position);
-        let binders = &self.held.scopes.binders;
-        let at = binder.0 as usize;
-        if binders.kind[at] == BinderKind::Extension
-            && let Some(known) = self.exceptions.get_mut(binders.payload[at] as usize)
-        {
-            known.1 = None;
-        }
+        self.ended += 1;
     }
 
-    /// The path of a value, an exception or a module of the unit from where the tree is now: through the
-    /// modules around it that have ended. 1 step a module.
+    /// The path of a value, an exception or a module of the unit from where the tree is now:
+    /// through the modules around it that have ended. 1 step a module.
     pub(super) fn own_path(&self, binder: Binder) -> Path {
         let (mut at, mut names) = (binder, Vec::new());
         while let Some(&(module, position)) = self.members.get(at.0 as usize)

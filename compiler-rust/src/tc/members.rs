@@ -397,6 +397,7 @@ impl Decls {
     /// `new` is the row under an alias of the exception `member`: what is said of the use
     /// of a deprecated one is said of it. One binary search when it is.
     fn same_exception(&mut self, member: u32, new: u32) {
+        self.aliased_exceptions.push([new, member]);
         if self.members[member as usize].flags & MEMBER_WARNS == 0 {
             return;
         }

@@ -1228,6 +1228,9 @@ const MODULES: &[&str] = &[
     // an alias, before and after its module has ended, and one of its name in another.
     "module M = {exception E(int)\nlet a = 1\nexception F = E\nlet b = E(2)\nlet f = x => switch x { | E(n) => n | F(_) => a | _ => 0 }}\nlet y = (M.a, M.b, M.E(3), M.F(4))\nlet g = x => switch x { | M.E(n) => n | _ => M.f(x) }\nmodule N = M\nlet z = N.E(5)\nexception G = N.F",
     "module M = {module N = {exception E\nexception D(string)}\nlet x = N.E\nexception E = N.E\nmodule O = {exception E\nlet y = E}}\nlet z = [M.x, M.E, M.N.E, M.O.E, M.O.y, M.N.D(\"\")]\nopen M.N\nlet w = (E, D(\"a\"))",
+    // One that is named before the module around its own has ended, and after.
+    "module M = {module N = {exception E(int)\nexception D}\nmodule A = N\nlet x = (N.E(1), A.E(2), A.D)\nlet f = e => switch e { | A.E(n) => n | N.D => 1 | _ => 0 }}\nlet y = (M.N.E(3), M.A.E(4), M.A.D, M.N.D)\nexception F = M.A.E\nmodule B = M.A\nlet g = e => switch e { | B.E(n) => n | M.N.E(n) => n + 1 | F(n) => n | _ => 0 }",
+    "module M = {type t = A(int)\nmodule N = {exception E(t)\nlet x = E(A(1))}\nmodule K = N\nlet x = try {throw(K.E(A(2)))} catch { | N.E(A(n)) => n | _ => 0 }}\nlet y = try {throw(M.K.E(M.A(3)))} catch { | M.N.E(M.A(n)) => n | _ => 0 }",
     "exception E\nmodule M = {let a = E\nexception E(int)\nlet b = E(1)\nlet f = () => {exception E(string)\nE(\"\")}}\nlet c = (E, M.E(1))",
 ];
 
