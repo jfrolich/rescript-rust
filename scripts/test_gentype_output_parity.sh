@@ -635,14 +635,15 @@ echo "Rust target:    $RUST_TARGET"
 echo "Rewatch target: $REWATCH_TARGET"
 echo "Cache:          $CACHE_DIR"
 
-run_suite "typescript-react-example" "$PROJECT_ROOT/tests/gentype_tests/typescript-react-example"
+run_suite "typescript-react-example" "$PROJECT_ROOT/tests/gentype_tests/typescript-react-example" Docstrings
+# Its one unit has an object, which the new type checker leaves to today's.
 run_suite "stdlib-no-shims" "$PROJECT_ROOT/tests/gentype_tests/stdlib-no-shims"
 # Declarations GenType reads of modules without an annotation. Its imports name files no
 # one writes, so there is no TypeScript check of it.
 run_suite "written-types" "$PROJECT_ROOT/tests/gentype_tests/written-types" Declared
 # Imports of the types of dependencies. No one writes the files they name, so there is no
 # TypeScript check of it.
-run_suite "dependency-types" "$PROJECT_ROOT/tests/gentype_tests/dependency-types"
+run_suite "dependency-types" "$PROJECT_ROOT/tests/gentype_tests/dependency-types" Shape
 total_suites=$((total_suites + 1))
 if REWATCH_EXECUTABLE="$REWATCH_BIN" bash "$PROJECT_ROOT/rewatch/tests/watch/33-watch-gentype-road.sh"; then
     passed_suites=$((passed_suites + 1))

@@ -918,7 +918,8 @@ fn type_expr_is_immediate(
     // `compiler/ml/ctype.ml:4492-4512`.
     match &*ctx.get_desc(ctx.repr(ty)) {
         crate::types::type_expr::TypeDesc::Tconstr { path, .. } => {
-            find_type_decl_for_path(env, ctx, path).is_some_and(|decl| decl.type_immediate)
+            crate::types::ctype::lookup_type_decl_for_path(ctx, env, path)
+                .is_some_and(|decl| decl.type_immediate)
         }
         crate::types::type_expr::TypeDesc::Tvariant(row) => {
             let row = crate::types::btype::row_repr(ctx, &ctx.row_desc(row));
@@ -1695,56 +1696,6 @@ fn unwrap_poly_type(ctx: &crate::types::context::TypeContext, ty: TypeExprRef) -
     }
 }
 
-pub(crate) fn find_type_decl_for_path(
-    env: &Env,
-    ctx: &crate::types::context::TypeContext,
-    path: &Path,
-) -> Option<crate::types::TypeDeclaration> {
-    // `Env.lookup_type` on qualified paths currently falls back to leaf-name
-    // lookup, which can select an unrelated declaration with the same type
-    // name. Keep direct env lookup for simple identifiers only.
-    if let PathView::Pident(_) = path.view() {
-        if let Ok(type_decl) = env.lookup_type(path) {
-            return Some((*type_decl).clone());
-        }
-    }
-    if let Some(type_decl) = crate::types::ctype::resolve_type_through_modules(ctx, path) {
-        return Some(type_decl);
-    }
-
-    // Try resolving through module aliases visible in the local env.
-    if let PathView::Pdot(parent, type_name, _) = path.view() {
-        if let PathView::Pident(parent_id) = parent.view() {
-            if let Ok(module_desc) = env.find_module_same(parent_id) {
-                use crate::types::decl::ModuleType;
-                use crate::types::decl::SignatureItem;
-                match &module_desc.md_type {
-                    ModuleType::MtyAlias(_, alias_path) => {
-                        let resolved_path = Path::pdot(**alias_path, type_name.as_str());
-                        if let Some(type_decl) =
-                            crate::types::ctype::resolve_type_through_modules(ctx, &resolved_path)
-                        {
-                            return Some(type_decl);
-                        }
-                    }
-                    ModuleType::MtySignature(sig_items) => {
-                        for item in sig_items.iter() {
-                            if let SignatureItem::SigType(id, decl, _) = item {
-                                if id.name() == type_name.as_str() {
-                                    return Some((**decl).clone());
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    None
-}
-
 fn extract_concrete_type_decl_for_record_spread(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -1760,7 +1711,7 @@ fn extract_concrete_type_decl_for_record_spread(
             _ => return None,
         };
 
-        let decl = find_type_decl_for_path(env, ctx, &path)?;
+        let decl = crate::types::ctype::lookup_type_decl_for_path_pub(ctx, env, &path)?;
         if !matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract) {
             return Some((path, ctx.type_list(args).to_vec(), decl));
         }

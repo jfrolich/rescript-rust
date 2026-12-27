@@ -1112,6 +1112,7 @@ mod tests {
         Package {
             prebuilt: false,
             check_only: false,
+            import_name: name.to_string(),
             name: name.to_string(),
             config: config::tests::create_config(config::tests::CreateConfigArgs {
                 name: name.to_string(),
