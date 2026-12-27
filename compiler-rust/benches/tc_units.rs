@@ -9,7 +9,8 @@
 //! `Dep`, compiled before the first round, and `calls:KIND:LINES` one call of a
 //! kind of [`CALLS`] a line: less the line of `calls:name:LINES`, which calls
 //! nothing, that is the call with its constants. A kind of [`MODULES`] is a value of
-//! another module a line, less the line of `calls:module-name:LINES`. No unit opens anything. One that is
+//! another module a line, less the line of `calls:module-name:LINES`.
+//! `match:KIND:LINES` is a unit of [`matches`]. No unit opens anything. One that is
 //! not accepted ends the run: a verdict has no cost to compare.
 //!
 //! What one side does and the other does not:
@@ -23,6 +24,7 @@
 use rescript_compiler::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry, PersistentEnv};
 use rescript_compiler::context::IdGenerator;
 use rescript_compiler::driver::{CompilerOptions, compile_source_in_process};
+use rescript_compiler::ident::{Ident, UNIT_STAMP_OFFSET};
 use rescript_compiler::parse_arena::ParseArena;
 use rescript_compiler::parser::Parser;
 use rescript_compiler::parser::ast::StructureItem;
@@ -43,6 +45,14 @@ use std::sync::Arc;
 /// checker allocates, so with another its figure is another.
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// A type context whose stamps start where the driver's do (`fresh_type_context`),
+/// after those of the predefined types: among them, today's checker refuses `string`.
+fn context() -> TypeContext {
+    Ident::set_current_time(999);
+    let stamps = IdGenerator::with_start_stamp(UNIT_STAMP_OFFSET + 1_000);
+    TypeContext::new(Arc::new(stamps))
+}
 
 /// The units `Dep`, `Pervasives` and `Many`, for both checkers.
 struct Dep {
@@ -131,6 +141,45 @@ fn calls(kind: &str, lines: usize) -> String {
     out
 }
 
+/// The unit of `match:KIND:LINES`: one match of `lines` cases, or matches of three cases
+/// on `lines` lines, a small one on four. O(lines).
+fn matches(kind: &str, lines: usize) -> String {
+    let join = |count: usize, one: &dyn Fn(usize) -> String| -> String {
+        (0..count).map(|at| one(at) + "\n").collect()
+    };
+    match kind {
+        "constructors" => format!(
+            "type t<'a> =\n{}let f = (x: t<int>) => switch x {{\n{}}}\n",
+            join(lines, &|at| format!("| T{at}('a)")),
+            join(lines, &|at| format!("| T{at}(y) => y"))
+        ),
+        "pairs" => format!(
+            "let f = (x: int, y: string) => switch (x, y) {{\n{}| _ => 0 }}\n",
+            join(lines, &|at| format!("| ({at}, \"b\") => {at}"))
+        ),
+        "option" => join(lines.div_ceil(4), &|at| {
+            format!(
+                "let f{at} = (x: option<int>) => switch x {{\n| Some(1) => 2\n| Some(y) => y\n| None => 0 }}"
+            )
+        }),
+        "variant" => {
+            String::from("type t = A(int) | B | C(string)\n")
+                + &join(lines.div_ceil(4), &|at| {
+                    format!(
+                        "let f{at} = (x: t) => switch x {{\n| A(y) => y\n| B => 3\n| C(_) => 0 }}"
+                    )
+                })
+        }
+        "binding-or" => {
+            String::from("type t = A(int) | B | C(int)\n")
+                + &join(lines.div_ceil(3), &|at| {
+                    format!("let f{at} = (x: t) => switch x {{\n| A(y) | C(y) => y\n| B => 3 }}")
+                })
+        }
+        kind => panic!("no kind of match `{kind}`"),
+    }
+}
+
 impl Dep {
     fn new() -> Dep {
         let mut registry = ModuleRegistry::new();
@@ -147,7 +196,7 @@ impl Dep {
                 compile_source_in_process(text, &file, name, &options, &registry, false, None)
                     .expect("the unit compiles");
             let unit = compiled.pers_struct.expect("the unit is published");
-            let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+            let ctx = context();
             let segment = published_segment(&unit, &ctx).expect("the unit is converted");
             let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false);
             registry.register_module_arc(name, unit, info);
@@ -206,14 +255,19 @@ fn parsed(name: &str, text: &str) -> (ParseArena, Vec<StructureItem>) {
     (arena, structure)
 }
 
-/// Today's checker: a type context, the environments and `type_structure`,
-/// as the driver does for a unit.
+/// Today's checker: a type context, the environments, `type_structure` and the checks
+/// that wait for the end of the unit, as the driver does.
 fn old(dep: &Dep, arena: &ParseArena, structure: &[StructureItem]) -> bool {
-    let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+    let ctx = context();
     let mut check = TypeCheckContext::new(&ctx, arena);
     check.set_persistent_env(PersistentEnv::from_registry(&dep.registry));
     let env = initial_env(&ctx);
-    type_structure(&mut check, &env, arena, structure).is_ok()
+    let answer = type_structure(&mut check, &env, arena, structure).map(drop);
+    let answer = answer.and_then(|()| check.flush_value_usage_checks().map_err(Into::into));
+    if let Err(error) = &answer {
+        eprintln!("{error:?}");
+    }
+    answer.is_ok()
 }
 
 fn new(
@@ -249,7 +303,7 @@ fn main() {
     let [checker, rounds, sources @ ..] = &args[..] else {
         // `cargo bench` and `cargo test --benches` run every bench without a
         // word of its own.
-        println!("tc_units old|new ROUNDS LINES|over:LINES|calls:KIND:LINES|FILE..");
+        println!("tc_units old|new ROUNDS LINES|over:LINES|calls:KIND:LINES|match:KIND:LINES|FILE..");
         return;
     };
     let rounds: usize = rounds.parse().expect("a number of rounds");
@@ -261,6 +315,10 @@ fn main() {
                 Err(_) if source.starts_with("calls:") => {
                     let (kind, lines) = source[6..].split_once(':').expect("a kind and lines");
                     calls(kind, lines.parse().expect("a number of lines"))
+                }
+                Err(_) if source.starts_with("match:") => {
+                    let (kind, lines) = source[6..].split_once(':').expect("a kind and lines");
+                    matches(kind, lines.parse().expect("a number of lines"))
                 }
                 Ok(lines) => generated(lines, false),
                 Err(_) if source.starts_with("over:") => {

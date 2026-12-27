@@ -3900,12 +3900,7 @@ fn strengthen_signature_for_module_access_path(
     let mut index = 0;
     while index < sig.len() {
         let item = &sig[index];
-        if let SignatureItem::SigType(id, decl, _) = item
-            && matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract)
-            && let Some(SignatureItem::SigType(next_id, next_decl, _)) = sig.get(index + 1)
-            && next_decl.type_private == PrivateFlag::Private
-            && id.name().strip_suffix("#row") == Some(next_id.name())
-        {
+        if super::decl::strengthening_drops(sig, index) {
             index += 1;
             continue;
         }
