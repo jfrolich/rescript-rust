@@ -150,6 +150,7 @@ const VALUES: &[&str] = &[
     "@genType let f = param => param\n@genType let g = (_, _) => 1\n@genType let h = (Some(x) | None as x, _) => x",
     "@genType let await_ = 1\n@genType let \\\"Upper\" = 2\n@genType let \\\"exotic name\" = 3",
     "@@genType\nlet x = 1\nlet f = y => y",
+    "open Far\n@genType let y = one\n@genType let f = (x: t, y: again<int>) => {open N\n(x, y, (z: d<t>) => z)}",
     "let x = 1",
 ];
 
@@ -547,7 +548,6 @@ fn an_annotated_unit_with_a_missing_form_takes_the_old_road() {
         "module M = {\n  @genType let x = 1\n}\n@genType let y = M.x",
         // An alias is followed through the environment of its module.
         "@genType module M = Far\n@genType let y = M.one",
-        "open Far\n@genType let y = one",
     ];
     annotated(&library, &gentyped(&[]), &texts, Road::Old);
 }

@@ -1021,7 +1021,7 @@ fn what_is_published() {
         (
             "type a = int\nlet f = () => {module M = {exception E}\nM.E}\nexception E(int)",
             Some(3),
-            Some(Missing::Exception),
+            Some(Missing::LocalModule),
         ),
         (
             "type a = int\nlet f = () => {module M = {type t = A\nlet x = 1}\nM.x}\ntype b = string",

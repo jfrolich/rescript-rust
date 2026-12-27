@@ -69,11 +69,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.exprs.pop().expect("the root")
     }
 
-    fn child(&mut self, node: ExprIdx) {
+    pub(super) fn child(&mut self, node: ExprIdx) {
         self.expr_tasks.push(Task::Enter(node));
     }
 
-    fn children(&mut self, nodes: impl IntoIterator<Item = ExprIdx>) {
+    pub(super) fn children(&mut self, nodes: impl IntoIterator<Item = ExprIdx>) {
         self.expr_tasks.extend(nodes.into_iter().map(Task::Enter));
     }
 
@@ -121,10 +121,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 if let Some((yes, no)) = boolean_match_arms(parsed, cases) {
                     return self.children([yes, no]);
                 }
-                for case in parsed.case_list(cases) {
-                    self.children(case.pc_guard);
-                    self.child(case.pc_rhs);
-                }
+                self.open_cases(cases);
             }
             Form::Construct(_, parts) => {
                 let (parts, _) = self.arguments(node, parsed.expr_list(parts.txt));
@@ -143,6 +140,14 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Sequence(first, rest) => self.children([first, rest]),
             Form::Tuple(parts) | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
+            }
+            Form::Dict(entries) => self.open_dict(entries),
+            Form::Loop(form) => self.open_loop(form),
+            Form::LetException(_, below) => self.child(below),
+            Form::Try(body, cases, finally) => {
+                self.child(body);
+                self.open_cases(cases);
+                self.children(finally);
             }
         }
     }
@@ -233,20 +238,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 ExpressionDesc::Texp_ifthenelse(made[0], made[1], Some(made[2]))
             }
             Form::Match(_, cases) => {
-                let written = parsed.case_list(cases);
-                let mut cases = Vec::with_capacity(written.len());
-                let mut rest = made[1..].iter().copied();
-                for case in written {
-                    let root = self.root(case.pc_lhs);
-                    cases.push(Case {
-                        c_lhs: self.pattern(root),
-                        c_guard: case.pc_guard.map(|_| rest.next().expect("a guard")),
-                        c_rhs: rest.next().expect("a body"),
-                    });
-                }
-                let cases = self.typed.push_cases(cases);
+                let [values, exceptions] = self.cases(cases, &made[1..]);
                 let partial = partial(row.resolved & PARTIAL != 0);
-                ExpressionDesc::Texp_match(made[0], cases, TCaseList::EMPTY, partial)
+                ExpressionDesc::Texp_match(made[0], values, exceptions, partial)
             }
             Form::Construct(lid, parts) => {
                 let (_, tuple) = self.arguments(node, parsed.expr_list(parts.txt));
@@ -281,6 +275,19 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Sequence(..) => ExpressionDesc::Texp_sequence(made[0], made[1]),
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
+            Form::Dict(entries) => self.dict(entries, made),
+            Form::Loop(form) => self.a_loop(form, made),
+            Form::LetException(tree, _) => {
+                let declared = self.local_exception(tree, row.resolved);
+                ExpressionDesc::Texp_letexception(declared, made[0])
+            }
+            // Whether the handlers are all of them does not matter: what none takes is
+            // raised again.
+            Form::Try(_, cases, finally) => {
+                let [handlers, _] = self.cases(cases, &made[1..]);
+                let finally = finally.map(|_| *made.last().expect("a finally"));
+                ExpressionDesc::Texp_try(made[0], handlers, finally)
+            }
         };
         let typed = Expression::new(desc, expression.pexp_loc, ty, self.env);
         let typed = self.typed.with_exp_attributes(typed, attributes);
