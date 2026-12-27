@@ -12545,7 +12545,13 @@ fn transl_modtype<'a>(
 /// `unify_param` its `env`, compiler/ml/typetexp.ml:376). What stands after
 /// the signature gets the environment before it back.
 ///
-/// Cost: one environment handle a signature and one an item.
+/// The warning state before the signature comes back as well, also after an
+/// error: `Typemod.transl_signature` runs in `warning_scope []`
+/// (typemod.ml:915), so a floating `@@warning` holds to the end of its
+/// signature.
+///
+/// Cost: one environment handle and one copy of the warning state a signature
+/// and one environment handle an item.
 pub fn transl_signature<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -12553,7 +12559,11 @@ pub fn transl_signature<'a>(
     items: &[crate::parser::ast::SignatureItem],
 ) -> TypeModResult<crate::types::typedtree::TypedSignature> {
     let outer = tctx.unify_state.env().cloned();
+    tctx.drain_open_slot_uses();
+    let previous_config = tctx.warning_config.clone();
     let result = transl_signature_items(tctx, env, arena, items);
+    tctx.drain_open_slot_uses();
+    tctx.warning_config = previous_config;
     match outer {
         Some(outer) => tctx.unify_state.set_env(&outer),
         None => {

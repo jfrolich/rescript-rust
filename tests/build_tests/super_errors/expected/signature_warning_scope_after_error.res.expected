@@ -1,0 +1,25 @@
+
+  [1;33mWarning number 3[0m
+  [36m/.../fixtures//signature_warning_scope_after_error.res[0m:[2m4:18-20[0m
+
+  2 [2m│[0m @deprecated("use int")
+  3 [2m│[0m type old = int
+  [1;33m4[0m [2m│[0m let before = (a: [1;33mold[0m, unused) => a
+  5 [2m│[0m 
+  6 [2m│[0m module type S = {
+
+  deprecated: old
+  use int
+
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures//signature_warning_scope_after_error.res[0m:[2m8:10-16[0m
+
+   6 [2m│[0m module type S = {
+   7 [2m│[0m   @@warning("-a")
+   [1;31m8[0m [2m│[0m   let v: [1;31mmissing[0m
+   9 [2m│[0m }
+  10 [2m│[0m 
+
+  This type constructor, `missing`, can't be found.
+  If you wanted to write a recursive type, don't forget the `rec` in `type rec`

@@ -1,0 +1,66 @@
+
+  [1;33mWarning number 3[0m
+  [36m/.../fixtures//signature_warning_scope.res[0m:[2m10:30-32[0m
+
+   8 [2m│[0m   let v: old
+   9 [2m│[0m }
+  [1;33m10[0m [2m│[0m let deprecatedAfterOff = (a: [1;33mold[0m) => a
+  11 [2m│[0m let partialAfterOff = x =>
+  12 [2m│[0m   switch x {
+
+  deprecated: old
+  use int
+
+
+  [1;33mWarning number 8[0m
+  [36m/.../fixtures//signature_warning_scope.res[0m:[2m12:3-14:3[0m
+
+  10 [2m│[0m let deprecatedAfterOff = (a: old) => a
+  11 [2m│[0m let partialAfterOff = x =>
+  [1;33m12[0m [2m│[0m   [1;33mswitch x {[0m
+  [1;33m13[0m [2m│[0m [1;33m  | Some(_) => 1[0m
+  [1;33m14[0m [2m│[0m [1;33m  }[0m
+  15 [2m│[0m 
+  16 [2m│[0m module type On = {
+
+  You forgot to handle a possible case here, for example: 
+  | None
+
+
+  [1;33mWarning number 3[0m
+  [36m/.../fixtures//signature_warning_scope.res[0m:[2m30:32-34[0m
+
+  28 [2m│[0m   }
+  29 [2m│[0m }
+  [1;33m30[0m [2m│[0m let deprecatedAfterError = (a: [1;33mold[0m) => a
+  31 [2m│[0m 
+  32 [2m│[0m module M: {
+
+  deprecated: old
+  use int
+
+
+  [1;33mWarning number 3[0m
+  [36m/.../fixtures//signature_warning_scope.res[0m:[2m38:33-35[0m
+
+  36 [2m│[0m   let v = 1
+  37 [2m│[0m }
+  [1;33m38[0m [2m│[0m let deprecatedAfterModule = (a: [1;33mold[0m) => a
+  39 [2m│[0m 
+  40 [2m│[0m let inFunction = () => {
+
+  deprecated: old
+  use int
+
+
+  [1;33mWarning number 3[0m
+  [36m/.../fixtures//signature_warning_scope.res[0m:[2m47:9-11[0m
+
+  45 [2m│[0m     let v = 1
+  46 [2m│[0m   }
+  [1;33m47[0m [2m│[0m   (N.v: [1;33mold[0m)
+  48 [2m│[0m }
+  49 [2m│[0m 
+
+  deprecated: old
+  use int
