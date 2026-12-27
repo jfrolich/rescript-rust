@@ -8,6 +8,7 @@
 use super::super::pattern::{IMPLICIT_OPTION, Pat, PatKind, REST};
 use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
+use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::parse_arena::{
     CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
     StrIdx, TypeList, VbList,
@@ -24,8 +25,6 @@ use crate::parser::ast::{
 pub(crate) enum Missing {
     /// A warning, or a report that is refused.
     Warning,
-    /// A derived item (decision 231).
-    Derived,
     /// `#a`, as an expression, a pattern or a part of a type.
     PolyVariant,
     /// An object, its members, or its type.
@@ -296,6 +295,8 @@ pub(in crate::tc) enum ItemForm<'a> {
     Evaluated(ExprIdx, &'a Attributes),
     Declared(&'a ValueDescription),
     Open(&'a OpenDescription),
+    /// The codecs of a type (decision 231): `rows::derived` makes their table.
+    Derived(DerivedIdx),
     Nothing,
 }
 
@@ -312,8 +313,8 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
         Item::Open(open) => return Ok(ItemForm::Open(open)),
+        Item::Derived(item) => return Ok(ItemForm::Derived(item)),
         Item::Nothing => return Ok(ItemForm::Nothing),
-        Item::Derived(_) => Missing::Derived,
         Item::Module(_) => Missing::Module,
         Item::Exception(_) => Missing::Exception,
         Item::Declined(_) => Missing::Item,

@@ -3,6 +3,7 @@
 //! parse tree, facts from the worker, declarations from the publication.
 
 mod builder;
+mod derived;
 mod expressions;
 mod patterns;
 mod written;
@@ -18,6 +19,7 @@ use super::forms::{self, ItemForm, Missing, asked};
 use super::members::external;
 use super::to_old::own_signature;
 use super::types::Types;
+use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::ident::Ident;
 use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION_BASE};
 use crate::parser::ast::{self, RecFlag};
@@ -66,6 +68,7 @@ enum ItemDesc {
     /// after it and to other units (decision 182).
     Included(TypedValueDescription, ValueDescription, SignatureItem),
     Let(RecFlag, TVbList),
+    Derived(DerivedIdx),
     Evaluated(TExprIdx, ast::Attributes),
     Open(OpenDeclaration),
     Attribute(ast::Attribute),
@@ -104,6 +107,7 @@ impl Tree for (Structure, Env) {
                     ItemDesc::Let(recursive, bindings) => {
                         StructureItemDesc::Tstr_value(recursive, bindings)
                     }
+                    ItemDesc::Derived(idx) => StructureItemDesc::Tstr_derived(idx),
                     ItemDesc::Evaluated(expression, attributes) => {
                         StructureItemDesc::Tstr_eval(expression, attributes)
                     }
@@ -145,7 +149,10 @@ impl Tree for TypedSignature {
                     ItemDesc::Attribute(attribute) => {
                         TypedSignatureItemDesc::Tsig_attribute(attribute)
                     }
-                    ItemDesc::Let(..) | ItemDesc::Evaluated(..) | ItemDesc::Included(..) => {
+                    ItemDesc::Let(..)
+                    | ItemDesc::Derived(_)
+                    | ItemDesc::Evaluated(..)
+                    | ItemDesc::Included(..) => {
                         unreachable!("an interface has no expression and no `include`")
                     }
                 },
@@ -386,7 +393,7 @@ pub(crate) fn tree<T: Tree>(
                 })
             }
             ItemForm::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
-            ItemForm::Values(recursive, bindings) => {
+            item @ (ItemForm::Values(..) | ItemForm::Derived(_)) => {
                 let end = *ends.next().expect("a row an item") as usize;
                 for &binder in &held.w.exports[bound..end] {
                     signature.push(match exported(held.scopes, binder) {
@@ -400,7 +407,16 @@ pub(crate) fn tree<T: Tree>(
                     });
                 }
                 bound = end;
-                ItemDesc::Let(recursive, builder.items(bindings))
+                match item {
+                    ItemForm::Values(recursive, bindings) => {
+                        ItemDesc::Let(recursive, builder.items(bindings))
+                    }
+                    ItemForm::Derived(idx) => {
+                        builder.derived(idx);
+                        ItemDesc::Derived(idx)
+                    }
+                    _ => unreachable!("the arm's pattern"),
+                }
             }
             ItemForm::Evaluated(expression, attributes) => {
                 ItemDesc::Evaluated(builder.expression(expression), attributes.clone())
