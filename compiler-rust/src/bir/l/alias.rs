@@ -1685,8 +1685,9 @@ mod tests {
 
     /// Fresh identifiers and their order: every binder of the copied body
     /// (function, `let`, `let rec`, handler, exception, the three loops) is
-    /// renamed in the order `Lam_bounded_vars.rewrite` does it, a `for`
-    /// loop's start expression twice. The comparison checks each stamp.
+    /// renamed in the order `Lam_bounded_vars.rewrite` does it, except that a
+    /// `for` loop's start expression is renamed once. The comparison checks
+    /// each stamp.
     #[test]
     fn a_copied_body_renames_every_binder_in_the_legacy_order() {
         let mut a = LamArena::new();
@@ -1707,8 +1708,8 @@ mod tests {
         let root = a.let_(LetKind::Strict, f, function, both);
         let stats = compare(a, root);
         assert_eq!(count(&stats, "inline-application"), 2);
-        // x, h, exn, i, t (twice), r, p, item: nine renames a copy.
-        assert_eq!(stats.renames.len(), 18);
+        // x, h, exn, i, t, r, p, item: eight renames a copy.
+        assert_eq!(stats.renames.len(), 16);
         assert_eq!(stats.labels.len(), 2);
     }
 

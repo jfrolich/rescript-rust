@@ -6,7 +6,7 @@
 //! carry OCaml's own answers (the released OCaml-built compiler, each file
 //! alone).
 
-use super::decl::{PREDEFINED, STUB};
+use super::decl::{DeclErrorKind, PREDEFINED, STUB};
 use super::decl_oracle::*;
 use super::expand::{ABBREV, ExpandMode, PLAIN_PARAMS};
 use super::graph::{CONSTR, Mode, NONE, Node, Ty, VAR};
@@ -16,6 +16,8 @@ use super::scope::{Key, WarningKind};
 use super::steps;
 use super::walk::typetexp::TypeVars;
 use super::{Declined, Stop};
+use crate::cmi::persistent_env::ModuleRegistry;
+use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::{RecFlag, StructureItemDesc};
 use crate::parser::{Parser, module};
 use std::cell::RefCell;
@@ -106,6 +108,522 @@ fn generated_faults_and_one_member_cycles_are_refused() {
                 ..Tally::default()
             }
         );
+    }
+}
+
+/// Which error OCaml has for a cycle, at which declaration, and the type it
+/// names. Those without an error OCaml accepts.
+const CYCLES: &[(&str, u32, &str)] = &[
+    ("type rec t = t", 1, "The type abbreviation t is cyclic"),
+    (
+        "type rec t = array<t>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = array<option<array<t>>>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = int => t",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t<'a> = t<array<'a>>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t<'a> = array<t<array<'a>>>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = u and u = t",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec t = array<u> and u = option<t>",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec a = int and t = u and u = (int, t)",
+        18,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec t<'a> = u<'a> and u<'a> = ('a, t<int>)",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec t<'a> = (u<t<'a>>, int) and u<'a> = array<'a>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    // Every manifest is walked before any member.
+    (
+        "type rec r = {x: t} and t = array<t>",
+        21,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec r = {x: array<t>} and t = u and u = array<t>",
+        1,
+        "The definition of r contains a cycle: t",
+    ),
+    (
+        "type rec v = A(u) | B(array<u>) and u = array<w> and w = u",
+        1,
+        "The definition of v contains a cycle: w",
+    ),
+    (
+        "type rec t = {x: int => u} and u = v and v = u",
+        1,
+        "The definition of t contains a cycle: =>",
+    ),
+    // Nothing is above what is below a row.
+    (
+        "type rec g0 = {\"x\": g0}\nand g1 = int => g1",
+        25,
+        "The type abbreviation g1 is cyclic",
+    ),
+    (
+        "type rec g0 = [#A(g0)]\nand g1 = int => g1",
+        24,
+        "The type abbreviation g1 is cyclic",
+    ),
+    (
+        "type rec t = [#A(u)] and u = array<u>",
+        22,
+        "The type abbreviation u is cyclic",
+    ),
+    (
+        "type rec t = {\"x\": u} and u = array<v> and v = u",
+        1,
+        "The definition of t contains a cycle: v",
+    ),
+    (
+        "type rec t = [#A(array<u>)] and u = v and v = array<u>",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    // A private abbreviation is walked like another.
+    (
+        "type rec t = private t",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = private array<t>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t = private u and u = private t",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec t = private array<u> and u = option<t>",
+        1,
+        "The definition of t contains a cycle: u",
+    ),
+    (
+        "type rec r = {x: t} and t = private array<t>",
+        21,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec r = {x: array<t>} and t = private u and u = private array<t>",
+        1,
+        "The definition of r contains a cycle: t",
+    ),
+    (
+        "type rec v = private A(u) and u = array<w> and w = private u",
+        1,
+        "The definition of v contains a cycle: w",
+    ),
+    (
+        "type rec t<'a> = private array<t<array<'a>>>",
+        1,
+        "The type abbreviation t is cyclic",
+    ),
+    (
+        "type rec t<'a> = private {x: t<array<'a>>}",
+        0,
+        "",
+    ),
+    (
+        "type rec t<'a> = private array<u<'a>> and u<'a> = {x: t<array<'a>>}",
+        0,
+        "",
+    ),
+    ("type rec t = [#A(t)]", 0, ""),
+];
+
+/// A type used with other parameters where private abbreviations are, as in
+/// [`CYCLES`]: a way back can start at one, and does not lead through one
+/// (compiler/ml/env.ml:1032-1044), and an argument is not a parameter through one.
+const PRIVATE_WAYS: &[(&str, u32, &str)] = &[
+    (
+        "type g<'a> = int\ntype rec b<'a> = private {\"x\": a<'a>} and a<'a> = {\"y\": b<int>}",
+        18,
+        "In the definition of a, type",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<p<'a, int>> and p<'a, 'b> = g<d<'a>>",
+        0,
+        "",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<(p<'a, int>, p<'a, string>)> and p<'a, 'b> = g<d<'a>>",
+        0,
+        "",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<p<'a, 'a>> and p<'a, 'b> = g<d<'b>>",
+        0,
+        "",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a, 'b> = private g<p<'a, 'b>> and p<'a, 'b> = g<d<'b, 'a>>",
+        18,
+        "In the definition of p, type",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<d<array<'a>>>",
+        18,
+        "In the definition of d, type",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<p<'a, int>> and p<'a, 'b> = g<q<'a>> and q<'a> = g<d<'a>>",
+        0,
+        "",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<p<'a, int>> and p<'a, 'b> = g<q<'b>> and q<'a> = g<d<'a>>",
+        18,
+        "In the definition of q, type",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<e<'a>> and e<'a> = private g<d<array<'a>>>",
+        0,
+        "",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<e<'a>> and e<'a> = private g<p<'a>> and p<'a> = g<e<int>>",
+        52,
+        "In the definition of p, type",
+    ),
+    (
+        "type g<'a> = int\ntype h<'a> = private 'a\ntype rec t<'a> = g<t<h<'a>>>",
+        42,
+        "In the definition of t, type",
+    ),
+    (
+        "type g<'a> = int\ntype h<'a> = private 'a\ntype rec t<'a> = private g<t<h<'a>>>",
+        42,
+        "In the definition of t, type",
+    ),
+    (
+        "type g<'a> = int\ntype rec t<'a> = g<t<h<'a>>> and h<'a> = private 'a",
+        18,
+        "In the definition of t, type",
+    ),
+    (
+        "type g<'a> = int\ntype h<'a> = 'a\ntype rec t<'a> = private g<t<h<'a>>>",
+        0,
+        "",
+    ),
+    (
+        "type g<'a> = int\ntype h<'a> = private g<'a>\ntype rec t<'a> = g<h<t<int>>>",
+        45,
+        "In the definition of t, type",
+    ),
+    (
+        "type h<'a> = private int\ntype rec t<'a> = h<t<int>>",
+        26,
+        "In the definition of t, type",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<(p<'a>, p<int>)> and p<'a> = int",
+        0,
+        "",
+    ),
+    (
+        "type g<'a> = int\ntype rec d<'a> = private g<(p<'a>, p<int>)> and p<'a> = g<d<string>>",
+        18,
+        "In the definition of p, type",
+    ),
+    (
+        "type g<'a> = int\ntype rec d = private g<p<int>> and p<'a> = g<d>",
+        0,
+        "",
+    ),
+    (
+        "type g<'a> = int\ntype rec d = private g<p<int>> and p<'a> = g<(d, p<'a>)>",
+        0,
+        "",
+    ),
+    (
+        "type g<'a> = int\ntype rec x<'a> = g<d<int>> and d<'a> = private g<p<'a>> and p<'a> = g<(d<'a>, x<'a>)>",
+        45,
+        "In the definition of x, type",
+    ),
+    (
+        "type rec a<'a> = {\"x\": b, \"y\": 'a}\nand b = private array<a<int>>",
+        0,
+        "",
+    ),
+    (
+        "type rec a<'a> = {\"x\": b, \"y\": 'a}\nand b = {z: a<int>}",
+        0,
+        "",
+    ),
+    (
+        "type rec a<'a> = private {\"x\": b, \"y\": 'a}\nand b = array<a<int>>",
+        1,
+        "In the definition of b, type",
+    ),
+    (
+        "type rec a<'a> = [#A(b) | #B('a)]\nand b = private a<int>",
+        0,
+        "",
+    ),
+    (
+        "type rec a<'a> = {\"x\": b<'a>}\nand b<'a> = private array<a<array<'a>>>",
+        31,
+        "In the definition of a, type",
+    ),
+    // The private type is behind another name.
+    (
+        "type g<'a> = int\ntype rec h<'a> = private 'a\nand k<'a> = h<'a>\nand t<'a> = g<t<k<'a>>>",
+        64,
+        "In the definition of t, type",
+    ),
+    (
+        "type g<'a> = int\ntype h<'a> = private 'a\ntype rec k<'a> = h<'a>\nand t<'a> = g<t<k<'a>>>",
+        65,
+        "In the definition of t, type",
+    ),
+];
+
+/// The error of the unit just refused in the words of the compiler, a type by
+/// its head: a cycle, or "In the definition of".
+fn said(side: &NewSide) -> String {
+    let Some(error) = side.decls.error else {
+        return "nothing".to_string();
+    };
+    // A predefined type has no declaration to take the name from.
+    let named = |row: u32| match PREDEFINED.get(row as usize) {
+        Some(predefined) => predefined.name,
+        None => side.scopes.names.text(side.decls.rows[row as usize].name),
+    };
+    let node = side.c.g.nodes[error.left.0 as usize];
+    let head = |node: Node| match node.tag() {
+        CONSTR => named(node.a).to_string(),
+        super::graph::TUPLE => "(".to_string(),
+        super::graph::ARROW => "=>".to_string(),
+        tag => panic!("tag {tag}"),
+    };
+    match error.kind {
+        DeclErrorKind::RecursiveAbbrev => format!("The type abbreviation {} is cyclic", head(node)),
+        DeclErrorKind::CycleInDefinition => format!(
+            "The definition of {} contains a cycle: {}",
+            named(error.definition),
+            head(node)
+        ),
+        DeclErrorKind::ParametersDiffer => {
+            format!("In the definition of {}, type", named(error.definition))
+        }
+        kind => format!("{kind:?}"),
+    }
+}
+
+#[test]
+fn cycles_have_ocamls_errors() {
+    let mut side = NewSide::as_built();
+    for &(text, column, ocaml) in CYCLES.iter().chain(PRIVATE_WAYS) {
+        let (result, arena) = side.check_with_arena(text);
+        if ocaml.is_empty() {
+            assert!(result.is_ok(), "{text}: {result:?}");
+        } else {
+            assert_eq!(result, Err(Stop::Error), "{text}");
+            assert_eq!(said(&side), ocaml, "{text}");
+            let loc = side.decls.error.expect(text).loc;
+            assert_eq!(
+                arena.loc_start(LocIdx(loc)).cnum as u32 + 1,
+                column,
+                "{text}"
+            );
+        }
+        side.reset();
+    }
+}
+
+/// The error of `text`, which was just refused, is that of today's checker: its
+/// kind, the declaration it names and where it is. Which kind it is: cyclic, a
+/// cycle in a definition, other parameters, or another error, not compared.
+fn same_error(side: &NewSide, arena: &ParseArena, text: &str, today: &str) -> usize {
+    let words = today.split_whitespace().collect::<Vec<_>>().join(" ");
+    let forms = [" is cyclic", " contains a cycle: ", "In the definition of "];
+    let form = forms.iter().position(|form| words.contains(form));
+    if form.is_some() {
+        let new = said(side);
+        // Of the type that is named, its head.
+        let (error, head) = match new.split_once("cycle: ") {
+            Some((_, head)) => (&new[..new.len() - head.len()], head),
+            None => (new.as_str(), ""),
+        };
+        let named = words.split_once(error).map(|(_, named)| named);
+        let same = named.is_some_and(|named| match head {
+            "=>" => named.contains("=>"),
+            head => named
+                .strip_prefix(head)
+                .is_some_and(|rest| head == "(" || !rest.starts_with(char::is_alphanumeric)),
+        });
+        assert!(same, "{text}\nnew: {new}\ntoday: {words}");
+        let loc = side.decls.error.expect(text).loc;
+        let start = arena.loc_start(LocIdx(loc));
+        let place = format!("Case.res:{}:{}", start.line, start.cnum - start.bol + 1);
+        assert!(
+            words.contains(&place),
+            "{text}\nnew: {place}\ntoday: {words}"
+        );
+    }
+    form.unwrap_or(3)
+}
+
+/// The errors of generated groups with a cycle or with a use that has other
+/// parameters are those of today's checker. A group with tied parameters is
+/// declined.
+#[test]
+fn generated_cycles_have_todays_errors() {
+    let registry = ModuleRegistry::new();
+    let mut side = NewSide::as_built();
+    let mut counts = [0; 4];
+    let generators: [&dyn Fn(u64) -> Group; 6] = [
+        &generate,
+        &generate_ring,
+        &generate_hidden_ring,
+        &generate_mutual,
+        &generate_abbreviations,
+        &generate_head_cycle,
+    ];
+    for make in generators {
+        for seed in 0..1_000 {
+            let text = source(&make(seed));
+            let (result, arena) = side.check_with_arena(&text);
+            if result == Err(Stop::Error) {
+                let today = todays_answer(&registry, &text).expect_err(&text);
+                counts[same_error(&side, &arena, &text, &today)] += 1;
+            }
+            side.reset();
+        }
+    }
+    println!("cyclic, in a definition, parameters, other: {counts:?}");
+    assert!(counts[..3].iter().all(|&count| count >= 100), "{counts:?}");
+}
+
+/// Generated groups with about half of their abbreviations private: the verdict
+/// and the error of today's checker. A cycle has no error when the walk that names
+/// it runs out of steps, which expansions inside each other double: 1 in 100 at most.
+#[test]
+fn generated_private_abbreviations_have_todays_answers() {
+    let registry = ModuleRegistry::new();
+    let mut side = NewSide::as_built();
+    let (mut accepted, mut unnamed, mut counts) = (0, 0, [0; 4]);
+    let generators: [&dyn Fn(u64) -> Group; 3] = [
+        &generate_ring,
+        &generate_hidden_ring,
+        &generate_abbreviations,
+    ];
+    for make in generators {
+        for seed in 0..2_000 {
+            let mut rng = Rng(seed);
+            let mut changed = false;
+            let private = |line: &str| match line.split_once(" = ") {
+                Some((head, body)) if !body.starts_with(['{', '|', '[']) && rng.below(2) == 0 => {
+                    changed = true;
+                    format!("{head} = private {body}\n")
+                }
+                _ => format!("{line}\n"),
+            };
+            let text: String = source(&make(seed)).lines().map(private).collect();
+            if !changed {
+                continue;
+            }
+            let (result, arena) = side.check_with_arena(&text);
+            match (&result, todays_answer(&registry, &text)) {
+                (Ok(_), Ok(_)) => accepted += 1,
+                (Err(Stop::Error), Err(today))
+                    if side.decls.error.is_none()
+                        && [" is cyclic", " contains a cycle:"]
+                            .iter()
+                            .any(|cycle| today.contains(cycle)) =>
+                {
+                    unnamed += 1;
+                }
+                (Err(Stop::Error), Err(today)) => {
+                    counts[same_error(&side, &arena, &text, &today)] += 1;
+                }
+                (Err(Stop::Declined(_)), _) => {}
+                (new, today) => panic!("{text}\nnew: {new:?}\ntoday: {today:?}"),
+            }
+            side.reset();
+        }
+    }
+    println!("accepted {accepted}, without an error {unnamed}, cyclic, in a definition, parameters, other: {counts:?}");
+    assert!(accepted >= 500 && counts[2] >= 100, "{accepted} {counts:?}");
+    assert!(unnamed * 100 <= counts.iter().sum::<usize>(), "{unnamed} {counts:?}");
+}
+
+/// To name a cycle takes linear steps: behind n declarations that lead to it or
+/// not, in one of n members, and in a type n deep.
+#[test]
+fn naming_a_cycle_is_linear() {
+    type Shape<'a> = (&'a str, usize, &'a dyn Fn(usize) -> String);
+    let shapes: [Shape<'_>; 4] = [
+        ("a chain before it", 1_000, &|n| {
+            let chain: String = (0..n)
+                .map(|at| format!("and a{at} = a{}\n", at + 1))
+                .collect();
+            format!("type rec z = int\n{chain}and a{n} = int\nand b = c\nand c = b\n")
+        }),
+        ("a ring", 1_000, &|n| {
+            let ring: String = (1..n)
+                .map(|at| format!("and a{at} = a{}\n", (at + 1) % n))
+                .collect();
+            format!("type rec a0 = a1\n{ring}")
+        }),
+        ("the last member", 1_000, &|n| {
+            let fields: String = (0..n).map(|at| format!("f{at}: array<int>, ")).collect();
+            format!("type rec r = {{{fields}g: b}} and b = c and c = b\n")
+        }),
+        // Not deeper: the parser is recursive.
+        ("below arrows", 100, &|n| {
+            format!("type rec t = {}u and u = t\n", "int => ".repeat(n))
+        }),
+    ];
+    for (name, small, shape) in shapes {
+        let [small, large] = [small, 10 * small].map(|n| {
+            let mut side = NewSide::as_built();
+            let text = shape(n);
+            let steps = steps::scope(|| assert_eq!(side.check(&text), Err(Stop::Error)));
+            assert!(
+                said(&side).contains("contains a cycle"),
+                "{name}: {}",
+                said(&side)
+            );
+            steps
+        });
+        println!("{name}: {small} {large}");
+        assert!(large <= small * 21 / 2, "{name}: {small} {large}");
     }
 }
 
@@ -1380,8 +1898,7 @@ fn a_swallowed_clash_leaves_no_trace() {
     side.c.g.mode = Mode::Explain;
     side.check("type rec id<'a> = array<'a> and inner").unwrap();
     let id = side.decls.group;
-    side.c.types.rows[id as usize + 1].scope = 5;
-    side.c.types.scoped = 1;
+    side.c.types.give_level(id + 1, 5);
     let b = side.c.g.lists.len() as u32;
     side.c.g.lists.push(Ty(NONE));
     let inner = side.c.g.push(Node {
