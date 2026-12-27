@@ -3,7 +3,9 @@
 //! 231).
 
 use super::decl_oracle::Library;
-use super::derived_tests::{Generator, OWNER, front, tagged_library, without_attributes};
+use super::derived_tests::{
+    Generator, InlineRecords, OWNER, front, tagged_library, without_attributes,
+};
 use super::r5c_fork_tests::{
     Road, Same, both, declarations_with, interfaced_with, options, outcome,
 };
@@ -11,11 +13,12 @@ use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
 use crate::binary_ast::derive::plan::{Obligation, ObligationIdx};
 use crate::driver::checker_probe::{
-    Parsed, attempts, compiled, finished, kept, read, unmark_general_forms,
+    Answer, Parsed, attempts, compiled, finished, kept, read, unmark_general_forms,
 };
 use crate::driver::{CheckerChoice, CompilerOptions, compile_source_in_process};
 use crate::js_ir::ModuleFormat;
 use crate::types::printtyp::Printtyp;
+use crate::types::thread_store::begin_build;
 
 const OPENS: &[&str] = &["Lib", "Owner"];
 
@@ -46,6 +49,49 @@ const UNITS: &[&str] = &[
     // A codec that is an external of the unit.
     "type w = int\nexternal w_encodeJson: w => JSON.t = \"%identity\"\nexternal w_encode: w => JSON.t = \"%identity\"\n@spice.encode type t = {a: w, b: array<w>}\n@spice.encode type u = W(w)",
 ];
+
+/// Variants with inline records: one field and more, optional, with attributes, and in each
+/// direction. The new checker declines an inline record still, so today's compiles them.
+const INLINE: &[&str] = &[
+    "@spice type t = A({x: int})",
+    "@spice type t = A({x: int, y?: string}) | B | C({x: array<int>}) | D(int, string)",
+    "@spice.encode type t = A({x: int, y: option<string>, z?: array<Owner.n>}) | B(bool)",
+    "@spice.decode type t = A({x: int, y: option<string>, z?: array<Owner.n>}) | B(bool)",
+    "@spice type t = A({@spice.key(\"k\") x: int, @spice.default(0) y: int, @spice.key(\"l\") z?: float}) | B({x: string})",
+    "@spice type r = {x: int, y: string}\n@spice type t = A({y: int, x: r}) | B({x: string, y?: r})\nlet v = t_encode(A({y: 1, x: {x: 2, y: \"\"}}))\nlet w = x => switch x { | A({y}) => y | B({x}) => Array.length([x]) }",
+];
+
+/// Whether a unit with an inline record that compiles goes by the new road; the old one is
+/// for `Declined::InlineRecord` alone.
+fn inline_by_new(road: Road, answer: &Option<Answer>, text: &str) -> bool {
+    let declined = Some(Ok(Err(Stop::Declined(Declined::InlineRecord))));
+    assert!(
+        road == Road::New || *answer == declined,
+        "{answer:?}\n{text}"
+    );
+    road == Road::New
+}
+
+#[test]
+fn an_inline_record_with_codecs_compiles_as_todays() {
+    let tagged = tagged_library();
+    for library in [RECORD_LIBRARY, tagged.as_str()] {
+        let library = Library::new(&[("Lib", library), ("Owner", OWNER)]);
+        for text in INLINE {
+            match both(&library.registry, deriving(CheckerChoice::Old), false, text) {
+                Ok(Same {
+                    road,
+                    answer,
+                    error,
+                }) => {
+                    assert_eq!(error, None, "{text}");
+                    inline_by_new(road, &answer, text);
+                }
+                Err(difference) => panic!("{difference}"),
+            }
+        }
+    }
+}
 
 #[test]
 fn a_derived_item_compiles_as_todays() {
@@ -114,6 +160,90 @@ fn a_generated_derived_item_compiles_as_todays() {
     let new = roads.iter().filter(|(fate, _)| fate.starts_with("New"));
     let new: u64 = new.map(|(_, count)| count).sum();
     assert!(new * 5 >= count * 2, "{new} of {count} by the new road");
+}
+
+/// Variants with inline records: the unit, the unit behind an interface with the same
+/// declarations and behind one that hides them, and a second unit that reads it as each
+/// road published it. `TC_COUNT` units from seed `TC_FROM` on.
+#[test]
+fn a_generated_inline_record_compiles_as_todays() {
+    use CheckerChoice::{New, Old};
+    let number = |name, or| std::env::var(name).map_or(or, |text| text.parse().unwrap());
+    let (from, count): (u64, u64) = (number("TC_FROM", 0), number("TC_COUNT", 100));
+    unmark_general_forms();
+    let tagged = tagged_library();
+    let library = || Library::new(&[("Lib", &tagged), ("Owner", OWNER)]);
+    // Accepted, by the new road, of those with a reader by the new road.
+    let (mut accepted, mut by_new, mut readers) = (0u32, 0, 0);
+    let mut wrong = Vec::new();
+    for seed in from..from + count {
+        // The type pool of one build has no room for the libraries of two thousand seeds.
+        begin_build();
+        let format = match seed % 2 {
+            0 => ModuleFormat::EsModule,
+            _ => ModuleFormat::CommonJs,
+        };
+        let deriving = |checker| CompilerOptions {
+            output_module_format: Some(format),
+            ..deriving(checker)
+        };
+        let InlineRecords { unit, reader } = Generator::inline_records(seed);
+        match both(&library().registry, deriving(Old), false, &unit) {
+            Ok(Same { error: Some(_), .. }) => continue,
+            Ok(Same { road, answer, .. }) => {
+                accepted += 1;
+                by_new += u32::from(inline_by_new(road, &answer, &unit));
+            }
+            Err(difference) => {
+                wrong.push(format!("seed {seed}\n{difference}"));
+                continue;
+            }
+        }
+        // Behind an interface.
+        for interface in [unit.as_str(), "type t"] {
+            let texts = [interface, &unit, "let y = 1"];
+            let of = |road| interfaced_with(library(), deriving, [road; 2], format, texts).0;
+            let (old, new) = (of(Old), of(New));
+            if old != new || old.is_err() {
+                wrong.push(format!(
+                    "seed {seed}, behind {interface}\n{unit}\n--- old\n{old:#?}\n--- new\n{new:#?}"
+                ));
+            }
+        }
+        // Read by a second unit.
+        let read = [Old, New].map(|road| {
+            let mut library = library();
+            library.add("Shape", &unit, &deriving(road)).unwrap();
+            let same = both(&library.registry, deriving(Old), false, &reader);
+            let done = outcome(&library.registry, &deriving(Old), false, &reader);
+            (same, done.map(|done| done.0))
+        });
+        let [(old, old_done), (new, new_done)] = read;
+        if old_done != new_done || old_done.is_err() {
+            wrong.push(format!(
+                "seed {seed}, the reader\n{unit}\n{reader}\n--- old\n{old_done:#?}\n--- new\n{new_done:#?}"
+            ));
+        }
+        for same in [old, new] {
+            match same {
+                Ok(Same { road, answer, .. }) => {
+                    readers += u32::from(inline_by_new(road, &answer, &reader));
+                }
+                Err(difference) => wrong.push(format!("seed {seed}, the reader\n{difference}")),
+            }
+        }
+    }
+    println!(
+        "{count} units, {accepted} accepted, {by_new} by the new road, {readers} readers of {}",
+        2 * accepted
+    );
+    let differ = wrong.len();
+    wrong.truncate(3);
+    assert!(differ == 0, "{differ} differ:\n{}", wrong.join("\n\n"));
+    assert!(
+        u64::from(accepted) * 4 >= count * 3,
+        "{accepted} of {count} accepted"
+    );
 }
 
 /// Units with a plan that does not hold whose general form is accepted.

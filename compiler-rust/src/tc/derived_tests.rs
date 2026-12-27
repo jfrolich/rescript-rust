@@ -1025,9 +1025,84 @@ impl Generator {
             let own = coded(format!("t{at}"), parameter, &this);
             this.known.push(own);
         }
-        let plain = (0..4).fold(text.clone(), |text, at| text.replace(&renamed(at), ""));
+        let plain = without_renames(&text);
         Case { text, plain }
     }
+
+    /// A variant `t` with codecs of which one constructor at least has an inline record,
+    /// after a declaration its fields can name.
+    pub(super) fn inline_records(seed: u64) -> InlineRecords {
+        let mut this = Generator {
+            random: Rng(seed.wrapping_mul(0xd1b5_4a32_d192_ed03) | 1),
+            known: Vec::new(),
+            encoder: true,
+            decoder: true,
+        };
+        (this.encoder, this.decoder) = match this.random.below(5) {
+            0 => (true, false),
+            1 => (false, true),
+            _ => (true, true),
+        };
+        let mark = match (this.encoder, this.decoder) {
+            (true, false) => "@spice.encode",
+            (false, true) => "@spice.decode",
+            _ => "@spice",
+        };
+        let before = this.fields(false);
+        let mut unit = format!("type plain = {{p: int}}\n{mark} type before = {before}\n");
+        this.known.push(Coded {
+            name: "before".into(),
+            encoder: this.encoder,
+            decoder: this.decoder,
+            parameter: false,
+        });
+        let count = 1 + this.random.below(4);
+        let with_record = this.random.below(count);
+        let mut reader = format!(
+            "{mark} type all = {{one: Shape.t, more?: array<Shape.t>}}\n\
+             {mark} type own = Own({{shape: Shape.t, before?: Shape.before}}) | Not\n"
+        );
+        unit.push_str(&format!("{mark} type t ="));
+        for at in 0..count {
+            let arguments = if at == with_record || !this.one_in(3) {
+                // `f0` is there always.
+                let fields = this.fields(false);
+                let optional = if fields.contains("f0?:") { "?" } else { "" };
+                reader.push_str(&format!(
+                    "let f{at} = x => switch x {{ | Shape.C{at}({{f0}} as r) => \
+                     (Some(Shape.C{at}(r)), Some(f0)) | _ => (None, None) }}\n\
+                     let g{at} = x => switch x {{ | Shape.C{at}(r) => \
+                     Shape.C{at}({{...r, f0: {optional}r.f0}}) | other => other }}\n"
+                ));
+                format!("({fields})")
+            } else {
+                let types: Vec<_> = (0..this.random.below(3)).map(|_| this.ty(2)).collect();
+                match types.is_empty() {
+                    true => String::new(),
+                    false => format!("({})", types.join(", ")),
+                }
+            };
+            unit.push_str(&format!(" | C{at}{arguments}"));
+        }
+        unit.push('\n');
+        InlineRecords {
+            unit: without_renames(&unit),
+            reader,
+        }
+    }
+}
+
+/// [`Generator::inline_records`].
+pub(super) struct InlineRecords {
+    pub(super) unit: String,
+    /// A unit that reads the first, named `Shape`: it derives codecs from the variant, and
+    /// matches, copies and makes each of its inline records.
+    pub(super) reader: String,
+}
+
+/// `text` without the [`renamed`] of its members.
+fn without_renames(text: &str) -> String {
+    (0..4).fold(text.to_string(), |text, at| text.replace(&renamed(at), ""))
 }
 
 /// What became of the generated units: how many of each fate, and the first one.

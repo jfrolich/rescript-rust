@@ -1678,16 +1678,24 @@ fn imports_consistent(build_state: &BuildCommandState) -> bool {
     all_clean && root_meta.and_then(|meta| meta.get(META_MODULE_SET)) == Some(&module_set_digest(build_state))
 }
 
-/// Every module's recorded interface digest.
+/// Every module's recorded interface digest, from the record of the package it
+/// is in now: a package a module left can still have a row of it.
 fn recorded_digests(build_state: &BuildCommandState) -> AHashMap<String, u64> {
     let Some(previous) = build_state.previous_in_process.as_ref() else {
         return AHashMap::new();
     };
-    previous
-        .packages
-        .values()
-        .flat_map(|record| record.state.modules.iter())
-        .filter_map(|(module_name, row)| Some((module_name.clone(), row.interface_digest?)))
+    build_state
+        .modules
+        .iter()
+        .filter_map(|(module_name, module)| {
+            let row = previous
+                .packages
+                .get(&module.package_name)?
+                .state
+                .modules
+                .get(module_name)?;
+            Some((module_name.clone(), row.interface_digest?))
+        })
         .collect()
 }
 

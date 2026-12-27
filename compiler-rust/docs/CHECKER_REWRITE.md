@@ -1397,6 +1397,7 @@ therefore visible in a profile whenever something still needs them.
 the rest of each `let` (`type_expect_with_recarg`, 21 MB of a worker's 256 for 10,000 in a release
 build; a debug build stops between 6,000 and 8,000); a scope of n `let`s and an array pattern of n
 names are quadratic, 11.5 G instructions at 10,000 and 7.5 G at 2,000. OCaml takes 1.1 and 0.4.
+The new checker must be linear in the `let`s, of the unit and of one function: `the_walk_is_linear`.
 
 **The order is forced** except for two freedoms: R6a to R6g can be built in
 parallel by different workers once R5c has landed, and R9a to R9c can
@@ -15692,8 +15693,7 @@ name in a new way, tries them again.
 | `if` without lowering the type of the first branch | decision 79, 3292-3331 | the function literal expected to have it lowers it (`Walker::commit_function`), and a `let` its own patterns |
 | `Checker::lower_args` at the callee | 2827-2829 | the same |
 | the callee not lowered after the arguments | 2842 | the same, and `lower_args` of the call around it |
-| `try` without lowering the type of its body (`Walker::resume_try`, R5b-6) | 2909-2940 | not known; ten programs written for it do not show it |
-| `finally` of a `try` in a `let rec` typed as the value of the whole (`Context::SAME` for `GUARD`, walk/recursive.rs, R5b-6) | 2174-2247 | not known; probably that a `try` is dynamic itself |
+| `try` without lowering the type of its body (`Walker::resume_try`, R5b-6) | 2909-2940 | not seen by the 6 programs of `a_handler_does_not_generalize_the_type_of_the_body`, not even with the lowering of `Walker::commit_function` left out too. By reading: a handler names a part of that type only as the parameter of a function literal, whose own level is as high, and the construct around the `try` lowers or generalizes from its own |
 
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in
@@ -15833,10 +15833,20 @@ and those that stay above it. The tree costs each case's own parts once.
   shared heads before it, and a last `_`. *Still quadratic*: cases that stay at a
   split, `(_, 1), (A, 2), (_, 3)`, or-patterns of the first head,
   `A | B`, `C | D`, and ranges. One case with a head among the wildcards is
-  enough: the cases that stay are not split at a later part. *Cubic*: wildcards on both sides,
-  `(A, _)`, `(_, B)`, `(C, _)`: each case is compatible with half of those before it, and
-  `minimal_before` asks those for the ones that cover each other, again for every case
-  (`get_mins` in `check_unused`, 2425). OCaml grows the same way in all of them.
+  enough: the cases that stay are not split at a later part. So are wildcards on both sides,
+  `(A, _)`, `(_, B)`, `(C, _)`: each case is compatible with half of those before it.
+  OCaml grows the same way in all of them, and with the cube in the last: `check_unused`
+  (2425) looks for the ones that cover each other among those, for every case again.
+  `minimal_before` marks a covered case once. What covers it matches all it does, so it is
+  compatible with a later case whenever the covered one is. `minimal_before_each` is
+  OCaml's way, for the tests and for a match with an absent tag, where covering is not
+  transitive. A case that covers two before it is not asked for its own cover, and the last
+  case not at all: of a tag and a `_` that question reads the whole row, so `#a | #b .. | _`
+  would cost the square (`a_match_reads_the_row_once`).
+  So wildcards on both sides cost the square for constructors. For polymorphic tags,
+  `(#a, _), (_, #a), ..`, they still cost nearly the cube: `Covers` of a tag and a `_` reads the
+  row for each pair. 643,977 steps at 100 cases and 12,469,176 at 300, 19 times for three times
+  the cases; OCaml grows the same way.
 - *Three products beside it*: a guarded `_` asks every case before it that counts;
   a literal under an untagged payload looks through the constructors of the types around it
   (`Exhaust::shadowing`); and `Grouping::Covered`, the variables of one guarded case, looks
