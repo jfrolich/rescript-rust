@@ -2030,7 +2030,7 @@ pub(super) fn end_of_aliases(
 ///
 /// Cost: one step an item.
 pub(super) fn strengthen_scraped_signature(
-    sig: &mut [SignatureItem],
+    sig: &mut Signature,
     access_path: &Path,
     last: &Path,
     ctx: &super::context::TypeContext,
@@ -2041,6 +2041,7 @@ pub(super) fn strengthen_scraped_signature(
         PathView::Pident(id) if id.is_persistent() => access_path,
         _ => last,
     };
+    super::decl::drop_rows_of_strengthened(sig);
     strengthen_view_types(sig, &Arc::new(*last), ctx);
     super::typecore::strengthen_sig_module_decls_for_module_access_path(sig, last, ctx);
 }
@@ -2215,7 +2216,7 @@ fn build_local_module_components(
                 _ => None,
             })?
         };
-    let raw_sig = match aliased {
+    let mut raw_sig = match aliased {
         Some(declared_at)
             if matches!(md.md_type, ModuleType::MtyAlias(..)) && !declared_at.same(access_path) =>
         {
@@ -2227,6 +2228,11 @@ fn build_local_module_components(
         }
         _ => raw_sig,
     };
+    if last_alias.is_some() {
+        // The signature an alias is scraped to is strengthened, in both tables
+        // below (compiler/ml/env.ml:1440-1446, 1640).
+        super::decl::drop_rows_of_strengthened(&mut raw_sig);
+    }
     let pident_sibling_alias_name =
         parent_substitution_context
             .as_ref()
@@ -2308,9 +2314,7 @@ fn build_local_module_components(
             ctx,
         );
     }
-    if raw_sig.len() != qualified_sig.len() {
-        return None;
-    }
+    debug_assert_eq!(raw_sig.len(), qualified_sig.len());
     let shared_source_prefix = source_prefix.map(|source| Arc::new(*source));
     if let Some(source) = shared_source_prefix.as_ref()
         && !source.same(access_path)

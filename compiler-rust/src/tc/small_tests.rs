@@ -1418,6 +1418,47 @@ fn a_module_like_that_of_raw_code_is_none() {
     }
 }
 
+/// The handlers of a `try` see the type of its body at the level of the `try`
+/// (compiler/ml/typecore.ml:2909-2914): a `let` in one does not generalize it.
+/// Verdicts of OCaml. The lowering in `Walker::resume_try` shows in none of them
+/// (CHECKER_REWRITE.md 10.22 says why).
+#[test]
+fn a_handler_does_not_generalize_the_type_of_the_body() {
+    let mut side = NewSide::new();
+    for (text, accepted) in [
+        (
+            "let v = try (y => y) catch { | _ => z => {let h = () => z; let _ = (h(): int); h()} }",
+            true,
+        ),
+        (
+            "let v = try (y => y) catch { | _ => z => {let h = () => z; let _ = (h(): int); let _ = (h(): string); z} }",
+            false,
+        ),
+        (
+            "let v = try ((y => y), 1) catch { | _ => (z => {let h = () => z; let _ = (h(): int); let _ = (h(): string); z}, 2) }",
+            false,
+        ),
+        (
+            "let v = switch try (y => y) catch { | _ => z => z } { | f => (f(1), f(\"a\")) }",
+            false,
+        ),
+        (
+            "let v = {let f = try (y => y) catch { | _ => z => z }; (f(1), f(\"a\"))}",
+            false,
+        ),
+        (
+            "let v = switch try (_ => list{}) catch { | _ => _ => list{} } { | f => ((f(1): list<int>), (f(1): list<string>)) }",
+            true,
+        ),
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, old_values(text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
 /// `Rec_check` (compiler/ml/rec_check.ml:170-326) of the small constructs. OCaml's
 /// verdicts; the types are today's checker's too. Wrong bodies: the body of a loop
 /// inspected; the text of a template inspected; a dict or a spread that only guards;
@@ -1465,6 +1506,17 @@ fn small_constructs_in_a_recursive_binding_have_their_verdict() {
         ("let rec x = {let _ = () => assert(x); true}", true),
         ("let rec x = {exception E; {next: Some(x)}}", true),
         ("let rec x = {exception E; x}", false),
+        // What a `finally` ends in is not the value of the `try`. Wrong body: its
+        // context as that of the body (`Context::SAME`), which refuses this.
+        (
+            "let rec x = {let y = try () catch { | _ => () } finally {x}; y}",
+            true,
+        ),
+        (
+            "let rec x = {let y = try (x) catch { | _ => () }; y}",
+            false,
+        ),
+        ("let rec x = {let y = try () catch { | _ => x }; y}", false),
         ("let rec x = {exception E; {next: None}}", true),
         // What is below decides whether the size is known (`is_dynamic`).
         (

@@ -616,6 +616,34 @@ pub enum SignatureItem {
     SigClassType,
 }
 
+/// Whether strengthening leaves out item `at` of `sig`: the abstract type
+/// `t#row` right before the private type `t` it is the row of
+/// (`strengthen_sig`, compiler/ml/mtype.ml:50-53). Strengthened, `t` is an
+/// abbreviation of the module's own `t`. O(1).
+pub(crate) fn strengthening_drops(sig: &[SignatureItem], at: usize) -> bool {
+    let SignatureItem::SigType(id, decl, _) = &sig[at] else {
+        return false;
+    };
+    matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract)
+        && matches!(
+            sig.get(at + 1),
+            Some(SignatureItem::SigType(next_id, next, _))
+                if next.type_private == crate::types::PrivateFlag::Private
+                    && id.name().strip_suffix("#row") == Some(next_id.name())
+        )
+}
+
+/// Leave out of `sig` what strengthening does ([`strengthening_drops`]).
+///
+/// Cost: one step an item, and a copy of the items when there is such a one.
+pub(crate) fn drop_rows_of_strengthened(sig: &mut Signature) {
+    if !(0..sig.len()).any(|at| strengthening_drops(sig, at)) {
+        return;
+    }
+    let kept = (0..sig.len()).filter(|&at| !strengthening_drops(sig, at));
+    *sig = kept.map(|at| sig[at].clone()).collect();
+}
+
 /// Return the runtime slot and declaration for the last submodule with the
 /// given name in a signature, using OCaml's component-table slot accounting.
 pub fn signature_runtime_module<'a>(
