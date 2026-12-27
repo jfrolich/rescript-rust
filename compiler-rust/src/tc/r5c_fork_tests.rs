@@ -223,7 +223,7 @@ fn compared(
     text: &str,
     expected: Option<&str>,
 ) -> Result<Road, String> {
-    let Same { road, error, .. } = both(registry, options, interface, text)?;
+    let Same { road, error, .. } = both_or_refused(registry, options, interface, text)?;
     match (&error, expected) {
         (None, None) => Ok(road),
         (Some(error), Some(expected)) if error.contains(expected) => Ok(road),
@@ -233,15 +233,30 @@ fn compared(
     }
 }
 
-/// The same, or what differs. Two equal errors are the same, so the caller asks whether
-/// it compiled.
+/// The road of a unit that compiles on both to the same, or what differs. Two equal errors
+/// compare nothing, so they are a failure here: a unit that is meant to be refused goes
+/// with its error to [`compared`], a generated one to [`both_or_refused`].
+pub(super) fn both(
+    registry: &ModuleRegistry,
+    options: CompilerOptions,
+    interface: bool,
+    text: &str,
+) -> Result<Same, String> {
+    let same = both_or_refused(registry, options, interface, text)?;
+    match &same.error {
+        None => Ok(same),
+        Some(error) => Err(format!("{text}\n--- refused on both roads\n{error}")),
+    }
+}
+
+/// What is the same, also an error, or what differs. The caller counts the refused.
 ///
 /// The parameters of a type in an interface are links on today's road, which its
 /// fingerprint counts as nodes; the new road publishes none (decision 163). The
 /// fingerprint of such a unit is compared with the links followed.
 ///
 /// The JavaScript has its source map in it: a place that differs is a difference.
-pub(super) fn both(
+pub(super) fn both_or_refused(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
@@ -279,6 +294,50 @@ pub(super) fn both(
         answer: last(),
         error: new.err(),
     })
+}
+
+/// How the units of a generator ended on both roads.
+#[derive(Debug, Default)]
+pub(super) struct Ended {
+    /// By the new road, `Unlinked` among them.
+    pub new: u32,
+    /// Compiled by today's checker.
+    pub old: u32,
+    /// Refused after the new checker was asked.
+    pub refused: u32,
+    /// Refused before a checker was asked: most often a fault of the generator.
+    pub unasked: u32,
+}
+
+impl Ended {
+    pub fn count(&mut self, same: &Same) {
+        *match (&same.error, &same.answer) {
+            (None, _) if same.road == Road::Old => &mut self.old,
+            (None, _) => &mut self.new,
+            (Some(_), Some(_)) => &mut self.refused,
+            (Some(_), None) => &mut self.unasked,
+        } += 1;
+    }
+}
+
+/// Two equal errors are no comparison (`both`), and one that is not the expected neither.
+#[test]
+fn a_unit_that_is_refused_on_both_roads_is_not_the_same() {
+    let library = Library::new(&[]);
+    let options = || options(CheckerChoice::Old, &[], "-a");
+    let mut ended = Ended::default();
+    // The checkers refuse the first, the parser the second.
+    for text in ["let x = no", "let x = ("] {
+        let same = both(&library.registry, options(), false, text);
+        let error = same.err().expect("two errors are no comparison");
+        assert!(error.contains("refused on both roads"), "{error}");
+        for expected in [None, Some("another error")] {
+            let road = compared(&library.registry, options(), false, text, expected);
+            assert!(road.is_err(), "{text}: {expected:?}");
+        }
+        ended.count(&both_or_refused(&library.registry, options(), false, text).expect(text));
+    }
+    assert_eq!((ended.refused, ended.unasked), (1, 1), "{ended:?}");
 }
 
 /// All that differ are told at once.
@@ -349,11 +408,9 @@ fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
     ] {
         let options = options(CheckerChoice::Old, &[], "-a");
         let same = both(&library.registry, options, false, text);
-        match same.map(|same| (same.road == Road::Old, same.answer, same.error)) {
-            Ok((true, Some(Ok(Err(Stop::Declined(Declined::AbstractModule)))), None)) => {}
-            Ok((old, answer, error)) => {
-                wrong.push(format!("{text}\n--- old road {old}, {answer:?}, {error:?}"));
-            }
+        match same.map(|same| (same.road == Road::Old, same.answer)) {
+            Ok((true, Some(Ok(Err(Stop::Declined(Declined::AbstractModule)))))) => {}
+            Ok((old, answer)) => wrong.push(format!("{text}\n--- old road {old}, {answer:?}")),
             Err(difference) => wrong.push(difference),
         }
     }
@@ -540,7 +597,7 @@ fn a_unit_of_declarations_compiles_as_todays() {
             let text = decl_oracle::source(&make(seed));
             let interface = seed % 2 == 1;
             let options = options(CheckerChoice::Old, &[], "-a");
-            match both(&registry, options, interface, &text) {
+            match both_or_refused(&registry, options, interface, &text) {
                 Ok(Same {
                     answer: Some(Ok(Ok(()))),
                     error: Some(error),
@@ -713,7 +770,6 @@ fn a_body_has_the_type_of_the_whole() {
         let same = both(&library.registry, plain.clone(), false, text);
         let same = same.unwrap_or_else(|difference| panic!("{difference}"));
         println!("{:?} {:?}: {text}", same.road, same.answer);
-        assert_eq!(same.error, None, "{text}");
     }
 }
 
@@ -817,8 +873,8 @@ fn every_type_that_is_written_is_read() {
     for &(text, road) in NAMED {
         let mut options = options(CheckerChoice::Old, &[], "-a");
         match both(&library.registry, options.clone(), false, text) {
-            Ok(same) if same.road == road && same.error.is_none() => {}
-            Ok(same) => wrong.push(format!("{text}\n--- {:?} {:?}", same.road, same.error)),
+            Ok(same) if same.road == road => {}
+            Ok(same) => wrong.push(format!("{text}\n--- {:?} {:?}", same.road, same.answer)),
             Err(difference) => wrong.push(difference),
         }
         // Of today's road too, so that the two do not leave out the same.
@@ -1590,18 +1646,12 @@ fn generated_forms_of_control_compile_as_todays() {
         let text = Control::program(seed, false);
         let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
         match both(&library.registry, options, false, &text) {
-            Ok(Same {
-                road: Road::New,
-                error: None,
-                ..
-            }) => taken.push(text),
-            Ok(_) => {}
+            Ok(same) if same.road == Road::New => taken.push(text),
+            Ok(same) => wrong.push(format!("{text}\n--- old road: {:?}", same.answer)),
             Err(difference) => wrong.push(difference),
         }
     }
-    println!("{} of 3000 by the new road", taken.len());
     none_differs(&wrong);
-    assert!(taken.len() >= 1_500, "{}", taken.len());
     for form in [
         "while ",
         " to ",
@@ -1970,96 +2020,112 @@ pub(super) fn interfaced_with(
 fn an_implementation_and_its_interface_compile_as_todays() {
     use CheckerChoice::{New, Old};
     const CELL: &str = "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N | S('a)\n";
-    // The interface, the implementation, a reader, the road of the implementation.
+    // The interface, the implementation, a reader, the error of the implementation; one
+    // that compiles goes by the new road.
     let pairs = [
-        ("let x: int", "let x = 1", "let y = Case.x", true),
+        ("let x: int", "let x = 1", "let y = Case.x", None),
         // Hidden values have a place in the implementation, and the interface has its order.
         (
             "let c: int => int\nlet a: int",
             "let a = 1\nlet b = _ => a\nlet c = x => b(x)",
             "let y = Case.c(Case.a)",
-            true,
+            None,
         ),
         // One a later value of its name hides.
         (
             "let x: string",
             "let x = 1\nlet x = \"a\"",
             "let y = Case.x",
-            true,
+            None,
         ),
-        ("", "let x = 1", "let y = 1", true),
+        ("", "let x = 1", "let y = 1", None),
         (
             "type t\nlet x: t",
             "type t = int\nlet x: t = 1",
             "let y = Case.x",
-            true,
+            None,
         ),
         (
             "type t = A | B(int)\nlet f: t => int",
             "type t = A | B(int)\nlet f = x => switch x { | A => 0 | B(n) => n }",
             "let y = Case.f(B(2))",
-            true,
+            None,
         ),
         // Externals: on both sides, shown as a value, and with a narrower type.
         (
             "external f: int => int = \"f\"\nlet x: int",
             "external f: int => int = \"f\"\nlet x = f(1)",
             "let y = Case.f(Case.x)",
-            true,
+            None,
         ),
         (
             "let f: int => int\nlet x: int",
             "@module(\"m\") external f: int => int = \"g\"\nlet x = 1",
             "let y = Case.f(Case.x)",
-            true,
+            None,
         ),
         (
             "let x: int\nlet id: int => int\nlet add: (int, int) => int",
             "external add: (int, int) => int = \"%addint\"\nlet x = 1\nexternal id: 'a => 'a = \"%identity\"",
             "let y = Case.add(Case.id(1), Case.x)",
-            true,
+            None,
         ),
         (
             "type t\nlet v: t => t",
             "type t = {a: int}\nexternal v: t => t = \"v\"\nlet z = v({a: 1})",
             "let y = Case.v",
-            true,
+            None,
         ),
         (
             "let far: Far.f\nlet n: int",
             "let far = Far.far\nlet n = switch far { | F(n) => n }",
             "let y = Case.n",
-            true,
+            None,
         ),
         // A weak variable: given a type, and hidden.
         (
             "type cell<'a> = {mutable contents: 'a}\ntype opt<'a> = N | S('a)\nlet r: cell<opt<int>>",
             &format!("{CELL}let r = {{contents: N}}"),
             "let y = Case.r.contents",
-            true,
+            None,
         ),
         (
             "let one: int",
             &format!("{CELL}let r = {{contents: N}}\nlet one = 1"),
             "let y = Case.one",
-            true,
+            None,
         ),
         // A name JavaScript does not have.
-        ("let \\\"a-b\": int", "let \\\"a-b\" = 1", "let y = 1", true),
-        ("let x: string", "let x = 1", "let y = 1", false),
-        ("let x: int\nlet y: int", "let x = 1", "let y = 1", false),
+        ("let \\\"a-b\": int", "let \\\"a-b\" = 1", "let y = 1", None),
+        (
+            "let x: string",
+            "let x = 1",
+            "let y = 1",
+            Some("does not match the interface"),
+        ),
+        (
+            "let x: int\nlet y: int",
+            "let x = 1",
+            "let y = 1",
+            Some("is required but not provided"),
+        ),
     ];
     let mut wrong = Vec::new();
-    for (interface, implementation, reader, by_new) in pairs {
+    for (interface, implementation, reader, refused) in pairs {
         let texts = [interface, implementation, reader];
         for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
             let (old, _) = interfaced([Old, Old], format, "-a", texts);
             for roads in [[New, New], [Old, New], [New, Old]] {
                 let (pair, new) = interfaced(roads, format, "-a", texts);
-                if new != (by_new && roads[1] == New) {
+                if new != (refused.is_none() && roads[1] == New) {
                     wrong.push(format!("{texts:?}\n--- {roads:?}: by the new road: {new}"));
                 }
-                if pair != old || pair.is_ok() != by_new {
+                let as_expected = match (&pair, refused) {
+                    (Ok(_), None) => true,
+                    (Err(error), Some(expected)) => error.contains(expected),
+                    _ => false,
+                };
+                if pair != old || !as_expected {
                     wrong.push(format!(
                         "{texts:?}\n--- old\n{old:#?}\n--- {roads:?}\n{pair:#?}"
                     ));
