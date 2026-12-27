@@ -56,6 +56,8 @@ fn transl_decl_arg_type(
     }
 }
 
+/// The type of a field, in the warning scope of the field's attributes
+/// (`transl_labels`, typedecl.ml:193).
 fn transl_label_type(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -63,22 +65,24 @@ fn transl_label_type(
     label: &crate::parser::ast::LabelDeclaration,
     closed: bool,
 ) -> Result<(crate::types::typedtree::TypedCoreType, TypeExprRef), TypeCoreError> {
-    let typ = arena.get_core_type(label.pld_type);
-    if !label.pld_optional {
-        return transl_decl_arg_type(tctx, env, typ, closed);
-    }
-    let option_typ = crate::parser::ast::CoreType {
-        ptyp_desc: crate::parser::ast::CoreTypeDesc::Ptyp_constr((
-            crate::parse_arena::Located {
-                txt: arena.option_lid(),
-                loc: typ.ptyp_loc,
-            },
-            arena.push_shared_type_list(&[label.pld_type]),
-        )),
-        ptyp_loc: typ.ptyp_loc,
-        ptyp_attributes: typ.ptyp_attributes.clone(),
-    };
-    transl_decl_arg_type(tctx, env, &option_typ, closed)
+    with_warning_scope(tctx, arena, &label.pld_attributes, true, |tctx| {
+        let typ = arena.get_core_type(label.pld_type);
+        if !label.pld_optional {
+            return transl_decl_arg_type(tctx, env, typ, closed);
+        }
+        let option_typ = crate::parser::ast::CoreType {
+            ptyp_desc: crate::parser::ast::CoreTypeDesc::Ptyp_constr((
+                crate::parse_arena::Located {
+                    txt: arena.option_lid(),
+                    loc: typ.ptyp_loc,
+                },
+                arena.push_shared_type_list(&[label.pld_type]),
+            )),
+            ptyp_loc: typ.ptyp_loc,
+            ptyp_attributes: typ.ptyp_attributes.clone(),
+        };
+        transl_decl_arg_type(tctx, env, &option_typ, closed)
+    })
 }
 
 fn core_type_has_row_var(arena: &ParseArena, core_type: &crate::parser::ast::CoreType) -> bool {
@@ -15197,13 +15201,8 @@ fn type_structure_item<'a>(
                         for lbl in labels {
                             check_extra_as_attribute(arena, lbl)?;
                             let lbl_name_str = arena.get_string(lbl.pld_name.txt);
-                            // typedecl.ml:223: `transl_labels` translates each
-                            // label in `warning_scope pld_attributes`.
-                            let label_warning_scope =
-                                enter_warning_scope(tctx, arena, &lbl.pld_attributes)?;
                             let (typed_core_type, type_ref) =
                                 transl_label_type(tctx, &temp_env, arena, lbl, true)?;
-                            exit_warning_scope(tctx, label_warning_scope);
                             let mutable_flag = match lbl.pld_mutable {
                                 crate::parser::ast::MutableFlag::Immutable => {
                                     crate::types::MutableFlag::Immutable
