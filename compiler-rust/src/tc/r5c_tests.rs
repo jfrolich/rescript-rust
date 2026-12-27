@@ -4,12 +4,13 @@
 use super::bridge::members::{Descriptions, external};
 use super::bridge::to_old::own_signature;
 use super::bridge::types::{Types, next_stamp};
-use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, NOT_LOCAL, RECORD};
+use super::decl::{self, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, NOT_LOCAL, RECORD};
 use super::decl_oracle::{
     Library, NewSide, parsed, todays_answer_opened, unit_of, without_positions,
 };
 use super::foreign::ForeignType;
 use super::graph::{ARROW, CONSTR, NONE, Ty, VAR};
+use super::pattern;
 use super::publication::publish_unit;
 use super::scope::Binder;
 use super::unit::{self, Item, Opens, Unit, Worker};
@@ -477,15 +478,24 @@ fn a_node_is_converted_once() {
 }
 
 /// Steps of [`Types::new`] and of the conversion of every value.
-fn convert_steps(text: &str) -> u64 {
+/// `depth`: also of that many arrays in each other, whose nodes are made here, since the
+/// parser would recurse on a text for them.
+fn convert_steps(text: &str, depth: usize) -> u64 {
     let library = Library::new(&[("Dep", "module M = {\n  type t<'a> = A('a)\n}")]);
     let mut side = library.worker();
     let steps = walked(&mut side, &[], text, |side| {
-        let values = exported(side);
+        let mut roots: Vec<Ty> = exported(side).iter().map(|value| value.1).collect();
+        if depth > 0 {
+            let g = &mut side.worker.c.g;
+            let variable = decl::variable(g);
+            roots.push((0..depth).fold(variable, |ty, _| {
+                pattern::constructor(g, decl::predefined_index("array"), &[ty])
+            }));
+        }
         let ctx = context();
         steps::scope(|| {
             let mut types = Types::new(&mut side.worker, &ctx);
-            for &(_, ty) in &values {
+            for &ty in &roots {
                 types.convert(ty);
             }
         })
@@ -497,12 +507,8 @@ fn convert_steps(text: &str) -> u64 {
 fn a_conversion_is_linear() {
     let lines = |n: usize, line: fn(usize) -> String| (0..n).map(line).collect::<String>();
     let wide = |n| format!("let f = ({}) => 1", lines(n, |at| format!("x{at}, ")));
-    // The variable keeps every type below it from being generic, so they are shared.
-    let deep = |n| {
-        let lets = lines(n, |at| format!("let x{} = [x{at}]\n", at + 1));
-        format!("let f = x0 => {{\n{lets}x{n}\n}}")
-    };
     let foreign = |n| lines(n, |at| format!("let x{at} = Dep.M.A({at})\n"));
+    let deep = |_| "let x = 1".to_string();
     type Make<'a> = &'a dyn Fn(usize) -> String;
     let shapes: [(&str, u64, Make<'_>); 3] = [
         ("parameters", 6, &wide),
@@ -511,11 +517,8 @@ fn a_conversion_is_linear() {
     ];
     for (shape, each, text) in shapes {
         let [small, large] = [1_000, 10_000].map(|n| {
-            let text = text(n);
-            // The parser recurses on a sequence of `let`s.
-            let thread = std::thread::Builder::new().stack_size(1 << 30);
-            let steps = thread.spawn(move || convert_steps(&text));
-            steps.unwrap().join().unwrap()
+            let depth = if shape == "depth" { n } else { 0 };
+            convert_steps(&text(n), depth)
         });
         println!("{shape}: {small} steps at 1,000, {large} at 10,000");
         assert!(

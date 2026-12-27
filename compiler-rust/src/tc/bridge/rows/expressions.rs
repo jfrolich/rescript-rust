@@ -8,6 +8,7 @@ use super::super::super::scope::Resolved;
 use super::super::super::walk::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
 use super::super::forms::{self, Form, asked};
 use super::builder::{Builder, noloc};
+use super::open_path;
 use crate::parse_arena::{ExprIdx, LocIdx};
 use crate::parser::ast::{self, ExpressionDesc as Parsed, FunParam, PexpFun, RecFlag};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
@@ -20,8 +21,8 @@ use crate::types::typecore::{
     convert_arg_label_for_ctx, make_none_constructor, make_some_constructor,
 };
 use crate::types::typedtree::{
-    ApplyArg, Case, Expression, ExpressionDesc, FunctionParam, Partial, Pattern, PatternDesc,
-    TExprIdx, TPatIdx, TVbList, ValueBinding,
+    ApplyArg, Case, EnvRef, ExpExtra, Expression, ExpressionDesc, FunctionParam, Partial, Pattern,
+    PatternDesc, TExprIdx, TPatIdx, TVbList, ValueBinding,
 };
 use std::sync::Arc;
 
@@ -84,6 +85,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Ident(_) | Form::Constant(_) => {}
             Form::Braces(braces) => self.child(braces.expr),
             Form::Constraint(inner) => self.child(inner),
+            Form::Open(_, _, body) => self.child(body),
             Form::Let(_, bindings, below) => {
                 let bindings = parsed.vb_list(bindings);
                 self.children(bindings.iter().map(|binding| binding.pvb_expr));
@@ -138,6 +140,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             }
             Form::Field(record, _) => self.child(record),
             Form::SetField(record, _, value) => self.children([record, value]),
+            Form::Sequence(first, rest) => self.children([first, rest]),
             Form::Tuple(parts) | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
             }
@@ -166,6 +169,17 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             }
             Form::Constraint(_) => {
                 self.typed.expr_mut(made[0]).exp_type = ty;
+                return made[0];
+            }
+            // The body, with what was opened for it, which the item reads name
+            // (compiler/ml/typecore.ml:3809).
+            Form::Open(hides, lid, _) => {
+                let path = open_path(self.held.scopes, row.resolved);
+                let extra = ExpExtra::Texp_open(hides, path, lid, EnvRef::NONE);
+                let mut body = self.typed.expr(made[0]).clone();
+                let extra = (extra, expression.pexp_loc, attributes);
+                self.typed.prepend_exp_extra(&mut body, extra);
+                *self.typed.expr_mut(made[0]) = body;
                 return made[0];
             }
             Form::Ident(lid) => {
@@ -264,6 +278,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 let label = self.label(row.resolved);
                 ExpressionDesc::Texp_setfield(made[0], lid, label, made[1])
             }
+            Form::Sequence(..) => ExpressionDesc::Texp_sequence(made[0], made[1]),
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
         };

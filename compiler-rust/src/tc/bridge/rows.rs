@@ -35,8 +35,8 @@ use crate::types::path::{NOPOS, Path};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
-    EnvRef, ModuleCoercion, PrimitiveCoercion, Structure, StructureItem, StructureItemDesc,
-    TCoreTypeIdx, TExprIdx, TVbList, TypedArena, TypedConstructorArguments,
+    EnvRef, ModuleCoercion, OpenDeclaration, PrimitiveCoercion, Structure, StructureItem,
+    StructureItemDesc, TCoreTypeIdx, TExprIdx, TVbList, TypedArena, TypedConstructorArguments,
     TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc, TypedLabelDeclaration,
     TypedSignature, TypedSignatureItem, TypedSignatureItemDesc, TypedTypeDeclaration,
     TypedTypeKind, TypedValueDescription,
@@ -70,6 +70,7 @@ enum ItemDesc {
     Let(RecFlag, TVbList),
     Derived(DerivedIdx),
     Evaluated(TExprIdx, ast::Attributes),
+    Open(OpenDeclaration),
     Attribute(ast::Attribute),
 }
 
@@ -110,6 +111,7 @@ impl Tree for (Structure, Env) {
                     ItemDesc::Evaluated(expression, attributes) => {
                         StructureItemDesc::Tstr_eval(expression, attributes)
                     }
+                    ItemDesc::Open(open) => StructureItemDesc::Tstr_open(open),
                     ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
                 },
                 str_loc: item.loc,
@@ -143,6 +145,7 @@ impl Tree for TypedSignature {
                     ItemDesc::Value(value) => {
                         TypedSignatureItemDesc::Tsig_value(arena.push_value_description(value))
                     }
+                    ItemDesc::Open(open) => TypedSignatureItemDesc::Tsig_open(open),
                     ItemDesc::Attribute(attribute) => {
                         TypedSignatureItemDesc::Tsig_attribute(attribute)
                     }
@@ -264,6 +267,8 @@ pub(crate) fn tree<T: Tree>(
     let held = split.1;
     let mut builder = Builder::new(split, ctx, &mut check.typed, unit.arena, &env);
     let (mut ends, mut arities) = (held.w.item_ends.iter(), held.w.arities.iter());
+    // In the order of the walk, those of expressions too.
+    let mut opens = held.scopes.opens.iter();
     // The values of the items before, in `WalkState::exports`.
     let mut bound = 0;
     // The externals, by binder, with their place in `signature` and in the source.
@@ -373,6 +378,19 @@ pub(crate) fn tree<T: Tree>(
                 };
                 signature.push(item);
                 desc
+            }
+            ItemForm::Open(open) => {
+                let row = opens.find(|row| {
+                    #[cfg(test)]
+                    crate::tc::steps::tick();
+                    row.loc == open.popen_loc.0
+                });
+                ItemDesc::Open(OpenDeclaration {
+                    open_path: open_path(held.scopes, row.expect("the walk opened it").path),
+                    open_txt: open.popen_lid,
+                    open_override: open.popen_override,
+                    open_attributes: open.popen_attributes.clone(),
+                })
             }
             ItemForm::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
             item @ (ItemForm::Values(..) | ItemForm::Derived(_)) => {
@@ -498,7 +516,7 @@ fn load_units(scopes: &Scopes, check: &mut TypeCheckContext<'_>) {
 /// (`TypeCheckContext::command_line_opens`): the path as the checker spells it, through the
 /// open it was found by. The opens a unit starts with are its first and have no location;
 /// `Pervasives` and `Stdlib` come before those, and today's road does not name them either.
-/// 1 step an open and 1 a component.
+/// 1 step an open and [`open_path`].
 fn command_line_opens(scopes: &Scopes, unit: &Unit<'_>) -> Vec<Path> {
     let named = (unit.opens.modules.iter())
         .filter(|&module| module != unit.name)
@@ -506,26 +524,31 @@ fn command_line_opens(scopes: &Scopes, unit: &Unit<'_>) -> Vec<Path> {
     let initial = (scopes.opens.iter())
         .take_while(|open| open.loc == NONE)
         .count();
-    let mut names = Vec::new();
     let opened = scopes.opens[initial - named..initial].iter().map(|open| {
         #[cfg(test)]
         crate::tc::steps::tick();
-        let mut at = open.path;
-        while at != NONE {
-            #[cfg(test)]
-            crate::tc::steps::tick();
-            let step = scopes.paths[at as usize];
-            names.push(scopes.names.text(step.name));
-            at = step.parent;
-        }
-        let root = names.pop().expect("an open has a path");
-        let mut path = Path::pident(Ident::create_persistent(root));
-        while let Some(name) = names.pop() {
-            path = Path::pdot_pos(path, name, NOPOS);
-        }
-        path
+        open_path(scopes, open.path)
     });
     opened.collect()
+}
+
+/// The path of an open of another unit's module, row `at` of `Scopes::paths`: as the
+/// checker resolved it, through the open it was found by. 1 step a component.
+fn open_path(scopes: &Scopes, mut at: u32) -> Path {
+    let mut names = Vec::new();
+    while at != NONE {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        let step = scopes.paths[at as usize];
+        names.push(scopes.names.text(step.name));
+        at = step.parent;
+    }
+    let root = names.pop().expect("an open has a path");
+    let mut path = Path::pident(Ident::create_persistent(root));
+    while let Some(name) = names.pop() {
+        path = Path::pdot_pos(path, name, NOPOS);
+    }
+    path
 }
 
 fn item_loc(items: Items<'_>, at: usize) -> LocIdx {
