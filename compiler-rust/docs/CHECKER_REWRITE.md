@@ -15693,8 +15693,7 @@ name in a new way, tries them again.
 | `if` without lowering the type of the first branch | decision 79, 3292-3331 | the function literal expected to have it lowers it (`Walker::commit_function`), and a `let` its own patterns |
 | `Checker::lower_args` at the callee | 2827-2829 | the same |
 | the callee not lowered after the arguments | 2842 | the same, and `lower_args` of the call around it |
-| `try` without lowering the type of its body (`Walker::resume_try`, R5b-6) | 2909-2940 | not known; ten programs written for it do not show it |
-| `finally` of a `try` in a `let rec` typed as the value of the whole (`Context::SAME` for `GUARD`, walk/recursive.rs, R5b-6) | 2174-2247 | not known; probably that a `try` is dynamic itself |
+| `try` without lowering the type of its body (`Walker::resume_try`, R5b-6) | 2909-2940 | not seen by the 6 programs of `a_handler_does_not_generalize_the_type_of_the_body`, not even with the lowering of `Walker::commit_function` left out too. By reading: a handler names a part of that type only as the parameter of a function literal, whose own level is as high, and the construct around the `try` lowers or generalizes from its own |
 
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in

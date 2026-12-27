@@ -8,9 +8,10 @@ the same parsed units once and eleven times under cachegrind; the difference, by
 ten and by the lines, is what the check calls execute a line. The peak memory is
 that of the run of one round less that of a run of none, without Valgrind.
 SOURCE is a number of lines to generate, `over:LINES` for a unit that uses another,
-`calls:KIND:LINES` for lines that are one kind of call each (`CALLS` of the bench), or a
-file that names no other unit. A source a checker does not accept has no row, and the
-run fails after the others. Each gets rows of its own; `--together` is one table of all.
+`calls:KIND:LINES` for lines that are one kind of call each (`CALLS` of the bench),
+`match:KIND:LINES` for matches of one kind (`matches` of the bench), or a file that names
+no other unit. A source a checker does not accept has no row, and the run fails after the
+others. Each gets rows of its own; `--together` is one table of all.
 The two do not do the same work: benches/tc_units.rs says what differs.
 """
 import argparse

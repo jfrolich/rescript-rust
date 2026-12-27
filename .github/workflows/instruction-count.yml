@@ -186,8 +186,9 @@ jobs:
           calls=$(printf 'calls:%s:1000 ' name plain generic labels labels-exchanged \
             optional-given optional-left-out partial operator operators-nested \
             module-name local-alias unit unit-first unit-alias unit-alias-first unit-alias-nested)
-          # shellcheck disable=SC2086 # one word a kind of call
-          python3 scripts/tc_meter.py "$bench" 1000 10000 over:10000 $calls --work-dir "$RUNNER_TEMP/meter" --summary "$GITHUB_STEP_SUMMARY"
+          matches=$(printf 'match:%s:1000 ' constructors pairs option variant binding-or)
+          # shellcheck disable=SC2086 # one word a kind
+          python3 scripts/tc_meter.py "$bench" 1000 10000 over:10000 $calls $matches --work-dir "$RUNNER_TEMP/meter" --summary "$GITHUB_STEP_SUMMARY"
           for checker in old new; do
             echo "::group::$checker by function"
             cg_annotate --show-percs=yes --threshold=0.5 "$RUNNER_TEMP/meter/1-$checker-11.cachegrind" | head -120
