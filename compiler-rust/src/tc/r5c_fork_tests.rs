@@ -227,12 +227,15 @@ fn compared(
 /// The parameters of a type in an interface are links on today's road, which its
 /// fingerprint counts as nodes; the new road publishes none (decision 163). The
 /// fingerprint of such a unit is compared with the links followed.
+///
+/// The JavaScript has its source map in it: a place that differs is a difference.
 pub(super) fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
     text: &str,
 ) -> Result<Same, String> {
+    options.source_map = SourceMapMode::Inline;
     options.checker = CheckerChoice::Old;
     let mut old = outcome(registry, &options, interface, text);
     let _ = (compiled(), last());
@@ -631,6 +634,10 @@ const EXPRESSIONS: &[&str] = &[
     "@module(\"m\") external f: (~a: int=?, int) => string = \"f\"\n@send external g: (string, int) => int = \"g\"\n@new external n: int => string = \"N\"\n@get external p: string => int = \"p\"\n@set external q: (string, int) => unit = \"q\"\nlet x = f(1)\nlet y = f(~a=2, 3)\nlet z = g(x, p(n(1)))\nlet r = () => q(x, z)\nlet s = (o, t) => f(~a=?o, t)",
     "@variadic @module(\"m\") @scope(\"s\") external j: array<string> => string = \"j\"\nlet x = j([\"a\", \"b\"])\nlet f = y => j(y)\n@val external j: int => int = \"k\"\nlet z = j(1)\n@return(nullable) @val external n: int => option<int> = \"n\"\nlet o = n(1)",
     "@module(\"./m\") external f: int => int = \"f\"\nlet x = f(1)\nlet g = f\nlet h = y => f(y)\n@module(\"./m\") external f: (string, ~a: int=?) => string = \"f\"\nlet z = f(\"a\", ~a=1)\n@module(\"./m\") external v: int = \"v\"\nlet w = v",
+    // Externals that are not published: each use is at its external in the source map.
+    "@module(\"./m\") external f: int = \"default\"\nlet g = [f, f]\nlet f = 3",
+    "@module(\"./m\") external f: int => int = \"f\"\nlet x = f(1)\n@module(\"./n\") external f: int => int = \"f\"\nlet y = () => f(1)\nlet f = 3",
+    "type t = {a: int}\n@module(\"./m\") external mk: (~a: int=?, int) => t = \"mk\"\nlet x = mk(~a=1, 2).a\nlet y = mk(2)\nlet z = mk\nlet mk = 1",
     "let f = 1\n@module(\"./m\") external f: unit => int = \"f\"\n@module(\"./n\") external default: Low.t => int = \"default\"\nlet x = f()\n@module(\"n\") external f: unit => int = \"f\"\nlet y = f()\n@module(\"./m\") @new external c: int => string = \"C\"\nlet d = c(1)",
     "@inline let a = 1\n@inline let b = \"b\"\nlet c = (a, b, true)",
     "@inline let f = x => x\nlet g = @inline (x => x)\nlet h = {@inline x => x}",
