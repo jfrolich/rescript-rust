@@ -18374,6 +18374,37 @@ let f = switch x {
             .unwrap();
     }
 
+    /// Any default is enough, however short: typing its match makes the next
+    /// identifiers' stamps more than 1000 larger (`set_current_time`), so those of a
+    /// later parameter's existentials are past the levels reserved for them.
+    #[test]
+    fn an_existential_after_a_short_default_keeps_its_level() {
+        let program = |params: &str, body: &str| {
+            typecheck_result(&format!(
+                "type rec k = K('a, 'a => int): k\ntype cell<'a> = {{mutable contents: 'a}}\n\
+                 type box = {{k: k}}\nlet f = ({params}) => {body}\n"
+            ))
+        };
+        for params in [
+            "~d=1, K(v, h)",
+            "K(v, h), ~d=1",
+            "K(w, i), ~d=1, K(v, h)",
+            "~d=1, ~e=2, y, ~l as K(v, h)",
+            "~d=1, {k: K(v, h)}",
+            "~d=1, (K(v, h), _)",
+            "~d=((K(w, i)) => i(w))(K(1, x => x)), K(v, h)",
+            "~d as (a, b)=(1, 2), K(v, h)",
+        ] {
+            for body in ["h(v)", "{let c = {contents: v}\nh(c.contents)}", "((~u=1, K(w, i)) => i(w) + h(v))(K(1, x => x))"] {
+                let source = body.replace("i(w) + h(v)", "{let _ = i(w)\nh(v)}");
+                program(params, &source).unwrap_or_else(|error| panic!("({params}) => {body}: {error:?}"));
+            }
+            for body in ["v", "h(1)", "(v: int)", "{contents: v}"] {
+                assert!(program(params, body).is_err(), "({params}) => {body} is refused");
+            }
+        }
+    }
+
     /// The same count over nested matches, parameters and equations.
     #[test]
     fn nested_matches_bind_more_than_a_thousand_existentials() {
