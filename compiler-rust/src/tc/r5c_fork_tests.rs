@@ -1460,9 +1460,14 @@ impl Control {
     fn int(&mut self, depth: u32) -> String {
         let choice = self.rng.below(match (depth, self.meeting) {
             (0, _) => 3,
-            (_, false) => 12,
-            (_, true) => 20,
+            (_, false) => 20,
+            (_, true) => 28,
         });
+        let choice = if !self.meeting && choice >= 12 {
+            choice + 8
+        } else {
+            choice
+        };
         let below = depth.saturating_sub(1);
         match choice {
             12 | 13 => format!("{{ show(0); {}; {} }}", self.step(below), self.int(below)),
@@ -1493,6 +1498,43 @@ impl Control {
                 let (value, name) = (self.int(below), self.name());
                 let body = self.under(&name, |of| of.int(below));
                 format!("{{ let {name}: Op.num = {value}; {body} }}")
+            }
+            20 => format!(
+                "len(`a${{str({})}}b${{str({})}}`)",
+                self.int(below),
+                self.int(below)
+            ),
+            21 => format!("len(`${{{{ let s = str({}); s }}}}`)", self.int(below)),
+            22 => format!(
+                "count`a${{{}}}\\u${{{}}}`",
+                self.int(below),
+                self.int(below)
+            ),
+            23 => format!(
+                "sum([{}, ...[{}], ...many({}), 1])",
+                self.int(below),
+                self.int(below),
+                self.int(below)
+            ),
+            24 => format!("sum([...many({}), {}])", self.int(below), self.int(below)),
+            25 => format!(
+                "first(list{{{}, ...list{{{}, 2}}, {}}})",
+                self.int(below),
+                self.int(below),
+                self.int(below)
+            ),
+            26 => {
+                let value = self.int(below);
+                format!(
+                    "{{ let made: int => int = %raw(\"x => x\")\n made({value}) + (%raw(`1`): int) }}"
+                )
+            }
+            27 => {
+                let (value, name) = (self.int(below), self.name());
+                let body = self.under(&name, |of| of.int(below));
+                format!(
+                    "{{ let _ = assert({value} > 0); switch Some({value}) {{ | Some({name}) => {body} | None => assert(false) }} }}"
+                )
             }
             0 => format!("{}", self.rng.below(9)),
             1 | 2 if !self.ints.is_empty() => self.used(),
@@ -1563,9 +1605,14 @@ impl Control {
     fn unit(&mut self, depth: u32) -> String {
         let choice = self.rng.below(match (depth, self.meeting) {
             (0, _) => 2,
-            (_, false) => 8,
-            (_, true) => 12,
+            (_, false) => 10,
+            (_, true) => 14,
         });
+        let choice = if !self.meeting && choice >= 8 {
+            choice + 4
+        } else {
+            choice
+        };
         let below = depth.saturating_sub(1);
         match choice {
             8 | 9 => format!("{{ show(0); {}; {} }}", self.step(below), self.unit(below)),
@@ -1573,6 +1620,7 @@ impl Control {
                 let (open, body) = (self.open(), self.under("op", |of| of.unit(below)));
                 format!("{{ {open}\n{body} }}")
             }
+            12 | 13 => format!("assert({} > 1)", self.int(below)),
             0 if self.looping => self.pick(&["break", "continue"]).to_string(),
             0 | 1 => format!("show({})", self.int(below)),
             2 => format!("if {} > 1 {{ {} }}", self.int(below), self.unit(below)),
@@ -1633,7 +1681,7 @@ impl Control {
 /// What the programs of [`Control`] use.
 pub(super) fn control_library() -> Library {
     let runtime = format!(
-        "{OPERATORS}\nexternal raise: exn => 'a = \"%raise\"\n@val external show: int => unit = \"show\""
+        "{OPERATORS}\nexternal raise: exn => 'a = \"%raise\"\n@val external show: int => unit = \"show\"\n@val external len: string => int = \"len\"\n@val external str: int => string = \"String\"\n@val external sum: array<int> => int = \"sum\"\n@val external many: int => array<int> = \"many\"\n@val external first: list<int> => int = \"first\"\n@module(\"m\") external count: taggedTemplate<int, int> = \"count\""
     );
     Library::new(&[
         ("Pervasives", &runtime),
@@ -1642,6 +1690,8 @@ pub(super) fn control_library() -> Library {
             "exception E\nexception H(int)\nmodule M = {\n  let x = 1\n  exception F(int)\n}",
         ),
         ("Near", "include Far.M"),
+        ("Primitive_array", "let spread = (a: array<array<'a>>) => a"),
+        ("Primitive_list", "let spread = (a: array<list<'a>>) => a"),
         (
             "Primitive_exceptions",
             "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
@@ -1679,6 +1729,12 @@ fn generated_forms_of_control_compile_as_todays() {
         "Far.H",
         "Near.F",
         "raise(",
+        "len(`",
+        "count`",
+        "sum([",
+        "first(list{",
+        "%raw(",
+        "assert(",
     ] {
         let with = taken.iter().filter(|text| text.contains(form)).count();
         println!("{form}: {with}");
@@ -2372,9 +2428,23 @@ fn linear() {
     let exceptions = "let internalToException = (e: exn) => e";
     let plain = options(CheckerChoice::Old, &[], "-a");
     (library.add("Primitive_exceptions", exceptions, &plain)).expect("a library");
+    library
+        .add(
+            "Primitive_array",
+            "let spread = (a: array<array<'a>>) => a",
+            &plain,
+        )
+        .expect("a library");
+    library
+        .add(
+            "Primitive_list",
+            "let spread = (a: array<list<'a>>) => a",
+            &plain,
+        )
+        .expect("a library");
     let registry = library.registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 18] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 24] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -2431,6 +2501,24 @@ fn linear() {
             0 => "let f = g => switch g() {\n| exception Not_found => 0\n".to_string(),
             _ => format!("| exception Failure(\"a{at}\") => {at}\n"),
         }),
+        ("array of spreads", &|at| match at {
+            0 => "let f = x => [0".to_string(),
+            _ => format!(", ...x, {at}, {at}"),
+        }),
+        ("array after a spread", &|at| match at {
+            0 => "let f = x => [...x".to_string(),
+            _ => format!(", {at}"),
+        }),
+        ("list of spreads", &|at| match at {
+            0 => "let f = x => list{0".to_string(),
+            _ => format!(", ...x, {at}"),
+        }),
+        ("template", &|at| match at {
+            0 => "let f = x => `a".to_string(),
+            _ => format!("${{x}}b{at}"),
+        }),
+        ("raws", &|at| format!("let r{at}: int = %raw(`{at}`)\n")),
+        ("asserts", &|at| format!("let a{at} = x => assert(x)\n")),
         ("entries", &|at| match at {
             0 => "let d = dict{\"a\": 0".to_string(),
             _ => format!(", \"a{at}\": {at}"),
@@ -2444,7 +2532,9 @@ fn linear() {
             }
             match shape {
                 "cases" | "handlers" | "cases of exceptions" => text.push_str("| _ => 0\n}\n"),
-                "entries" => text.push('}'),
+                "entries" | "list of spreads" => text.push('}'),
+                "array of spreads" | "array after a spread" => text.push(']'),
+                "template" => text.push('`'),
                 "elements" => text.push(']'),
                 "statements" => text.push_str("}\n"),
                 _ => {}
