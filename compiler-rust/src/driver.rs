@@ -613,7 +613,7 @@ fn offer_unit_to_checker<'a, S, T: crate::tc::bridge::rows::Tree>(
 where
     crate::tc::unit::Items<'a>: From<&'a S>,
 {
-    use crate::tc::bridge::{rows, types};
+    use crate::tc::bridge::{forms, rows, types};
     use crate::tc::Stop;
     use crate::tc::unit::{Items, Opens, Unit};
     let CheckUnit { filename, registry, module_name, file_config, .. } = *unit;
@@ -661,7 +661,7 @@ where
             }
             let missing = match written && rows::has_module(&checked.w) {
                 // The modules GenType reads are not looked at yet.
-                true => Some(Missing::Module),
+                true => Some(forms::Missing::Module),
                 false => rows::missing(checked, &checked_unit),
             };
             if let Some(missing) = missing {
