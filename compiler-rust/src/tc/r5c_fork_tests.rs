@@ -13,6 +13,7 @@ use super::decl_oracle::{
 use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
+use super::{Declined, Stop};
 use crate::cmi::persistent_env::{
     CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
 };
@@ -289,6 +290,77 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
         }
     }
     none_differs(&wrong);
+}
+
+/// The modules in `W: S`, whose type is a named module type, and paths to them.
+fn behind_a_module_type() -> Library {
+    Library::new(&[
+        (
+            "Low",
+            "module M = {\ntype t = A | B(int)\ntype r = {x: int}\nexception Bad(t)\nlet v = A\nlet one = 1\nmodule N = {type u = Up(int)}\n}",
+        ),
+        (
+            "Mid",
+            "module type S = {module I = Low.M\nmodule J: {type t = C}}\nmodule W: S = {module I = Low.M\nmodule J = {type t = C}}\nmodule K = W.I\nmodule L = {module K = W.J}",
+        ),
+    ])
+}
+
+/// Every module of type `S` has the items `S` declares, so what is read through one is not
+/// named by the item found: it is `Mid.W.I.t` and no `Mid.I.t`. The unit goes by the old
+/// road, also when it opens the module or gives it a name, whatever kind of item it reads.
+#[test]
+fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
+    let library = behind_a_module_type();
+    let mut wrong = Vec::new();
+    for text in [
+        "let a = Mid.W.I.A",
+        "let a = Mid.W.J.C",
+        "let a = Mid.W.I.N.Up(1)",
+        "let a = {Mid.W.I.x: 1}",
+        "let f = (r: Low.M.r) => r.Mid.W.I.x",
+        "let f = x => switch x { | Mid.W.I.A => 1 | Mid.W.I.B(n) => n }",
+        "let f = x => switch x { | {Mid.W.I.x: n} => n }",
+        "let a = Mid.W.I.Bad(Low.M.A)",
+        "let a = Mid.W.I.v",
+        "let a = (x: Mid.W.I.t) => x",
+        "open Mid.W.I\nlet a = A",
+        "open Mid.W.I.N\nlet a = Up(1)",
+        "open Mid\nlet a = W.J.C",
+        "let f = () => {open Mid.W.J\nC}",
+        "module X = Mid.W.I\nlet a = X.A",
+        "module X = Mid.W.I.N\nlet a = X.Up(1)",
+        "let f = () => {module X = Mid.W.I\nX.one}",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        let same = both(&library.registry, options, false, text);
+        match same.map(|same| (same.road == Road::Old, same.answer, same.error)) {
+            Ok((true, Some(Ok(Err(Stop::Declined(Declined::AbstractModule)))), None)) => {}
+            Ok((old, answer, error)) => {
+                wrong.push(format!("{text}\n--- old road {old}, {answer:?}, {error:?}"));
+            }
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// An alias of such a module has a path of its own.
+#[test]
+fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
+    let texts = [
+        "let a = Mid.K.A",
+        "let a = (Mid.K.N.Up(1), {Mid.K.x: 1}, Mid.K.v)",
+        "let f = x => switch x { | Mid.K.A => 1 | Mid.K.B(n) => n }",
+    ];
+    let library = behind_a_module_type();
+    compile_as_todays(&library, &[&[]], &texts);
+    // `J` is declared in `S` itself, and what an alias spells is entered as declared too.
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let _ = kept();
+    let road = compared(&library.registry, options, false, "let a = Mid.L.K.C", None);
+    assert!(matches!(road, Ok(Road::Old)));
+    assert_eq!(kept(), Some(Missing::Unnamed));
 }
 
 /// What the typed tree has no form for yet, in an expression, a pattern, a declaration, or
@@ -585,6 +657,65 @@ fn an_expression_compiles_as_todays() {
         assert!(compiled(), "by the old road");
         let javascript = unit.expect("compiles").0.javascript;
         assert!(javascript.contains(import), "{javascript}");
+    }
+}
+
+/// Externals of another unit: named by its unit, through an alias, and after an `-open` of
+/// either; called, given on, and with fewer arguments.
+#[test]
+fn an_external_of_another_unit_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Low",
+            "type u = unit\nexternal same: 'a => 'a = \"%identity\"\nexternal less: ('a, 'a) => bool = \"%lessthan\"\n@val external v: string = \"v\"\n@val external done: int => unit = \"done\"\n@val external also: int => u = \"also\"\n@module(\"m\") external f: (~a: int=?, int) => string = \"f\"\n@send external g: (string, int) => int = \"g\"\n@set external q: (string, int) => unit = \"q\"\n@variadic @module(\"m\") @scope(\"s\") external j: array<string> => string = \"j\"\n@return(nullable) @val external n: int => option<int> = \"n\"\n@inline let i = 3\nmodule M = {\n  let one = 1\n  @module(\"./near\") external near: int => int = \"near\"\n  external id: 'a => 'a = \"%identity\"\n}",
+        ),
+        ("Mid", "module L = Low\nmodule K = Low.M"),
+    ]);
+    let written = [
+        "let r_x = {L}same(1)\nlet r_f = {L}same\nlet r_y = {L}less(1, 2)\nlet r_z = {L}less(\"a\", \"b\")\nlet r_l = {L}less",
+        "let r_x = {L}v\nlet r_f = x => {L}done(x)\nlet r_g = {L}done\nlet r_h = x => {L}also(x)\nlet r_i = {L}i\nlet () = {L}also(1)",
+        "let r_x = {L}f(1)\nlet r_y = {L}f(~a=2, 3)\nlet r_f = {L}f(~a=1, ...)\nlet r_g = {L}f\nlet r_z = {L}g(r_x, 1)\nlet r_s = (o, t) => {L}f(~a=?o, t)\nlet r_q = () => {L}q(r_x, r_z)",
+        "let r_x = {L}j([\"a\"])\nlet r_f = y => {L}j(y)\nlet r_o = {L}n(1)\nlet r_g = {L}n",
+        "let r_x = {K}near(1)\nlet r_f = {K}near\nlet r_y = {K}id({K}one)\nlet r_a = [{K}one, {K}one]",
+    ];
+    for (opens, unit, module) in [
+        (&["Pervasives"][..], "Low.", "Low.M."),
+        (&["Pervasives"][..], "Mid.L.", "Mid.K."),
+        (&["Pervasives", "Low"][..], "", "M."),
+        (&["Pervasives", "Mid"][..], "L.", "K."),
+        (&["Pervasives", "Mid.L", "Mid.K"][..], "", ""),
+        // `K` is found through the open before it.
+        (&["Pervasives", "Mid", "K"][..], "L.", ""),
+    ] {
+        let texts = written.map(|text| text.replace("{L}", unit).replace("{K}", module));
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        compile_as_todays(&library, &[opens], &texts);
+    }
+}
+
+/// A build follows the modules the opens resolved to, in an interface as well: `K` is
+/// `Mid.K`, found through the open before it, and the unit's own name is passed over.
+#[test]
+fn an_open_found_through_another_is_read_as_todays() {
+    let library = Library::new(&[
+        ("Low", "module M = {type a = int}"),
+        ("Mid", "module K = Low.M\nmodule L = Low"),
+        ("Top", "module Q = Mid"),
+    ]);
+    for opens in [
+        &["Mid", "K"][..],
+        &["Mid.K"],
+        &["Top", "Q", "K"],
+        &["Top.Q", "L.M"],
+        &["Case", "Mid", "Case", "L", "M"],
+    ] {
+        for interface in [false, true] {
+            let options = options(CheckerChoice::Old, opens, "-a");
+            let road = compared(&library.registry, options, interface, "type t = int", None);
+            let road = road.unwrap_or_else(|error| panic!("{opens:?}: {error}"));
+            assert!(road != Road::Old, "{opens:?} by the old road");
+        }
     }
 }
 
@@ -930,7 +1061,7 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
 /// its reader gets a generic one (`newpersty`, compiler/ml/subst.ml:116-119).
 #[test]
 fn a_variable_an_expansion_drops_is_published_generic() {
-    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []\ntype rec k<_> = K(int): k<drop<'c>>\nlet one = () => 1";
+    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []\ntype rec k<_> = K(int): k<drop<'c>>\nlet one = () => 1\ntype box<'a> = {mutable v: array<'a>}\nlet box = (): box<'a> => {v: []}\nlet put = (b: box<'a>, x: 'a) => b.v = [x]\nlet str = (x: box<array<drop<string>>>) => x";
     for (case, reader) in [
         ("let v = Far.mk()", "let w = Case.v"),
         (
@@ -944,6 +1075,12 @@ fn a_variable_an_expansion_drops_is_published_generic() {
         ("let k = Far.kept()", "let w = [Case.k, [1]]"),
         // The result a constructor states; of a literal it would be generalized.
         ("let v = Far.K(Far.one())", "let w = Case.v"),
+        // The variable of `r` is of the unit before the type is, so the `array` that takes
+        // its place, above the dropped variable, is not generic either.
+        (
+            "let r = Far.box()\nlet s = Far.put(r, Far.mk())\nlet q = [r]",
+            "let u = Far.str(Case.r)\nlet w = (Case.r, Case.q)",
+        ),
     ] {
         chains_agree(&[("Far", far), ("Case", case), ("Use", reader)]);
     }

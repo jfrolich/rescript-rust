@@ -1,15 +1,16 @@
 //! What the expressions and the patterns of a unit are built with (R5c,
 //! CHECKER_REWRITE.md 10.24, decision 166).
 
+use super::super::super::foreign::ForeignValue;
 use super::super::super::graph::NONE;
 use super::super::super::scope::{Binder, BinderKind, Resolved, ResolvedKind};
 use super::super::super::walk::rows::CallRow;
 use super::super::members::Descriptions;
+use super::super::to_old::Externals;
 use super::super::types::{Held, Types};
 use super::expressions::Task;
 use super::patterns::PatTask;
-use crate::cmi::persistent_env::PersistentEnv;
-use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, Located, ParseArena, PatIdx};
+use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, PatIdx};
 use crate::types::context::TypeContext;
 use crate::types::decl::{ConstructorDescription, LabelDescription, ValueDescription, ValueKind};
 use crate::types::env::Env;
@@ -27,10 +28,11 @@ pub(super) struct Builder<'b, 'a> {
     /// The one environment of the unit (decision 164), and its place in `ctx`.
     pub(super) initial: &'b Env,
     pub(super) env: EnvRef,
-    units: &'b mut Option<PersistentEnv>,
     pub(super) descriptions: Descriptions<'b>,
     /// The externals of the unit so far, by binder, which rise.
     externals: Vec<(Binder, Arc<ValueDescription>)>,
+    /// By row of `ForeignTypes::values`: what [`Builder::value`] gave for it.
+    imports: Vec<Option<(Path, Arc<ValueDescription>)>>,
     /// Of every identifier that is no external: nobody reads more of it.
     regular: Arc<ValueDescription>,
     /// `Rows::calls` by node; of a node typed twice the last row is last.
@@ -59,7 +61,6 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         typed: &'b mut TypedArena,
         parsed: &'b ParseArena,
         initial: &'b Env,
-        units: &'b mut Option<PersistentEnv>,
     ) -> Builder<'b, 'a> {
         let mut calls = held.w.rows.calls.clone();
         #[cfg(test)]
@@ -74,8 +75,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             parsed,
             env: ctx.store_typed_env(initial),
             initial,
-            units,
             externals: Vec::new(),
+            imports: vec![None; held.values.len()],
             regular: Arc::new(super::regular(ctx.predef_unit())),
             calls,
             expr_tasks: Vec::new(),
@@ -117,15 +118,10 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.descriptions.label(owner, path, position).clone()
     }
 
-    /// The value `resolved` that is written `lid`. One of another unit has the path and
-    /// the description today's lookup finds for the name, which is no value of the unit:
-    /// the checker has resolved it. O(1); an external of the unit one binary search, a
-    /// value of another unit one lookup.
-    pub(super) fn value(
-        &mut self,
-        resolved: Resolved,
-        lid: LidentIdx,
-    ) -> (Path, Arc<ValueDescription>) {
+    /// The value an identifier stands for. No name is looked up: the checker has resolved
+    /// it (decision 179). O(1); an external of the unit one binary search, a value of
+    /// another unit [`Builder::import`] once.
+    pub(super) fn value(&mut self, resolved: Resolved) -> (Path, Arc<ValueDescription>) {
         match resolved.kind() {
             ResolvedKind::Binder(binder) => {
                 let path = Path::pident(self.types.ident(binder));
@@ -153,14 +149,37 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 let at = at.expect("an external is declared before its uses");
                 (path, self.externals[at].1.clone())
             }
-            ResolvedKind::Import(_) => {
-                let written = self.parsed.get_longident(lid);
-                self.initial
-                    .lookup_value_by_lid(written, self.parsed, self.units, self.ctx)
-                    .expect("the checker found the value")
+            ResolvedKind::Import(row) => {
+                if let Some(known) = &self.imports[row as usize] {
+                    return known.clone();
+                }
+                let made = self.import(self.held.values[row as usize]);
+                self.imports[row as usize] = Some(made.clone());
+                made
             }
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
         }
+    }
+
+    /// A value of another unit: the path it is found by, and of an external what the
+    /// lowering reads, its declared type and its primitive. `Types::value_path`; for an
+    /// external O(its description) and `Types::convert`.
+    fn import(&mut self, row: ForeignValue) -> (Path, Arc<ValueDescription>) {
+        let path = self.types.value_path(row);
+        let scopes = self.held.scopes;
+        let (unit, value) = scopes.imported_value(row.member);
+        let segment = &*scopes.units[unit as usize].segment;
+        let primitive = segment.signature.values[value as usize].primitive;
+        if primitive == NONE {
+            return (path, self.regular.clone());
+        }
+        let ty = self.held.w.schemes[row.scheme as usize].ty;
+        let primitive = Externals::new(segment).primitive(primitive);
+        let declared = ValueDescription {
+            val_kind: ValueKind::ValPrim(Arc::new(primitive)),
+            ..super::regular(self.types.convert(ty))
+        };
+        (path, Arc::new(declared))
     }
 
     /// An identifier the bridge made.
