@@ -1024,6 +1024,15 @@ impl<'a> Walker<'a> {
         Flow::Done(typed)
     }
 
+    /// The body of a function or of a case, which was expected to have the type `expected`,
+    /// has an instance of that in the tree, whatever it was typed as: `{exp with exp_type =
+    /// instance env ty_res'}` (compiler/ml/typecore.ml:4169 and 4906). The two are equal, but
+    /// can have different names. [`Walker::instance_of`].
+    pub(super) fn give_type(&mut self, body: ExprIdx, expected: Ty) {
+        let ty = self.instance_of(expected);
+        self.w.rows.set_type(body, ty);
+    }
+
     /// A node was typed, `before` when it had a row: it stands in two places, unless
     /// it is in a value that is typed again. O(1).
     #[inline]

@@ -270,8 +270,9 @@ impl<'a> Walker<'a> {
             return Ok(self.body(cases, at));
         }
         self.leave_scope();
-        if self.w.values[base + RESULT] == NONE {
-            self.w.values[base + RESULT] = child.ty.0;
+        match self.w.values[base + RESULT] {
+            NONE => self.w.values[base + RESULT] = child.ty.0,
+            result => self.give_type(cases[at].pc_rhs, Ty(result)),
         }
         self.w.values[base + POOLED] += 1;
         match Run::of(open).next(self.annot.arena, cases, at + 1) {
@@ -569,7 +570,8 @@ impl<'a> Walker<'a> {
         })
     }
 
-    /// The answer of the innermost frame, a `switch` or a `try`. The copy of the
+    /// The answer of the innermost frame, a `switch` or a `try`. A `try` has the type its
+    /// body has, not the expected one (compiler/ml/typecore.ml:2933). The copy of the
     /// type's generic part.
     fn leave_cases(&mut self) -> Flow {
         let frame = self.w.frames.last().expect("a frame is open");
@@ -577,7 +579,10 @@ impl<'a> Walker<'a> {
         let slots = &self.w.values[base..];
         let (flags, ty, row) = (slots[FLAGS], Ty(slots[RESULT]), slots[ROW]);
         self.pop_frame();
-        let ty = self.instance_of(ty);
+        let ty = match &self.annot.arena.get_expanded_expr(node).pexp_desc {
+            ExpressionDesc::Pexp_try((body, ..)) => self.w.rows.expr(*body).ty,
+            _ => self.instance_of(ty),
+        };
         self.done(node, Typed { ty, flags }, row)
     }
 

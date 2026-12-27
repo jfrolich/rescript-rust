@@ -170,6 +170,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     let inner = self.typed.with_exp_attributes(inner, attributes);
                     *self.typed.expr_mut(made[0]) = inner;
                 }
+                // Another name of it when this is a body (`Walker::give_type`).
+                self.typed.expr_mut(made[0]).exp_type = ty;
                 return made[0];
             }
             Form::Constraint(_) => {
@@ -182,6 +184,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 let path = open_path(self.held.scopes, row.resolved);
                 let extra = ExpExtra::Texp_open(hides, path, lid, EnvRef::NONE);
                 let mut body = self.typed.expr(made[0]).clone();
+                body.exp_type = ty;
                 let extra = (extra, expression.pexp_loc, attributes);
                 self.typed.prepend_exp_extra(&mut body, extra);
                 *self.typed.expr_mut(made[0]) = body;
@@ -238,7 +241,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 ExpressionDesc::Texp_ifthenelse(made[0], made[1], Some(made[2]))
             }
             Form::Match(_, cases) => {
-                let [values, exceptions] = self.cases(cases, &made[1..], ty);
+                let [values, exceptions] = self.cases(cases, &made[1..]);
                 let partial = partial(row.resolved & PARTIAL != 0);
                 ExpressionDesc::Texp_match(made[0], values, exceptions, partial)
             }
@@ -284,7 +287,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             // Whether the handlers are all of them does not matter: what none takes is
             // raised again.
             Form::Try(_, cases, finally) => {
-                let [handlers, exceptions] = self.cases(cases, &made[1..], ty);
+                let [handlers, exceptions] = self.cases(cases, &made[1..]);
                 // `exception p` is no handler: the walk refuses it.
                 debug_assert!(exceptions.is_empty());
                 let finally = finally.map(|_| *made.last().expect("a finally"));
@@ -597,6 +600,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         });
         let sth = ExpressionDesc::Texp_ident(Path::pident(sth), lid, self.made());
         let sth = self.node(sth, default_loc, given);
+        // The body of a case (`Walker::give_type`).
+        self.typed.expr_mut(default).exp_type = given;
         let cases = [(some, sth), (none, default)].map(|(c_lhs, c_rhs)| Case {
             c_lhs,
             c_guard: None,

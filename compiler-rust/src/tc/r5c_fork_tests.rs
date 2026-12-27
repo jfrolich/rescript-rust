@@ -653,14 +653,34 @@ fn an_expression_compiles_as_todays() {
     }
 }
 
-/// The body of a case has the type of the whole, whichever of two equal names its own type
-/// has (compiler/ml/typecore.ml:4169).
+/// The body of a case or a function has the type of the whole, whichever of two equal names
+/// its own type has (compiler/ml/typecore.ml:4906, 4169), and a `try` that of its body
+/// (2933).
 const EQUAL_NAMES: &[&str] = &[
     "let f = c => switch c { | 1 => 1 | 2 => (2: Op.num) | _ => (3: Op.In.num) }",
     "let f = (c, p: Op.num) => switch c { | 1 => p | 2 => (p: Op.In.num) | _ => 3 }",
     "let f = (g, p: Op.num) => try p catch { | _ if g() => (1: Op.In.num) | _ => 2 }",
     "let f = (g, p: Op.num) => switch g() { | exception _ => (1: Op.In.num) | 1 => p | n => n }",
     "let f = (c, p: Op.num) => [switch c { | 1 => p | _ => { let x: Op.In.num = 1; x } }, 2]",
+    "let f = (g, p: Op.In.num): Op.num => try p catch { | _ if g() => (1: Op.In.num) | _ => 2 }",
+    "let f = (g, p: Op.In.num) => ({try p catch { | _ => g }}: Op.num)",
+    "let f = (r: ref<int>): Op.num => { let {contents} = r\n(contents: Op.In.num) }",
+    // Functions: with a result, below a written type, for an abbreviation, and one in one.
+    "let f = (x): Op.num => (x: Op.In.num)",
+    "let f: int => Op.num = x => (x: Op.In.num)",
+    "let f: Op.fn = x => (x: Op.In.num)",
+    "let f = (c, g: Op.fn) => c ? g : x => (x: Op.In.num)",
+    "let f = (g: (int => Op.num) => int) => g(x => (x: Op.In.num))",
+    "let f: int => int => Op.num = x => y => switch x { | 1 => (y: Op.In.num) | _ => x }",
+    "let f: 'a. ('a, int) => Op.num = (_, x) => (x: Op.In.num)",
+    // What is around the body has the type, not what is in it.
+    "let f = (g, p): Op.num => { g()\n(p: Op.In.num) }",
+    "let f: int => Op.num = p => { open Op.In\n(p: num) }",
+    "let f: int => Op.num = p => { exception E\n(p: Op.In.num) }",
+    "let f: int => Op.num = p => {{(p: Op.In.num)}}",
+    // Defaults.
+    "let f = (~a: Op.num={(1: Op.In.num)}, ()) => a",
+    "let f = (~a={(1: Op.In.num)}, ~b: Op.num=a, ()): Op.num => a > b ? a : b",
 ];
 
 /// Units with types to name: `num` in two modules, and an abbreviation without its argument.
@@ -668,7 +688,7 @@ fn named_units() -> Library {
     Library::new(&[
         (
             "Op",
-            "type num = int\ntype drop<'a> = string\nmodule In = {type num = int}",
+            "type num = int\ntype fn = int => num\ntype drop<'a> = string\nmodule In = {type num = int}",
         ),
         (
             "Primitive_exceptions",
@@ -678,12 +698,25 @@ fn named_units() -> Library {
 }
 
 #[test]
-fn the_body_of_a_case_has_the_type_of_the_whole() {
-    compile_as_todays(&named_units(), &[&[]], EQUAL_NAMES);
+fn a_body_has_the_type_of_the_whole() {
+    let mut library = named_units();
+    let plain = options(CheckerChoice::Old, &[], "-a");
+    (library.add("Pervasives", OPERATORS, &plain)).expect("a library");
+    compile_as_todays(&library, &[&["Pervasives"]], EQUAL_NAMES);
+    // By whichever road the checker lets them go.
+    for text in [
+        "type rec t<'a> = I(int): t<int> | S(string): t<string>\nlet f = (x: t<int>): Op.num => switch x { | I(n) => (n: Op.In.num) }",
+        "let f = async (x): Op.num => (x: Op.In.num)",
+        "type rec t<'a> = I(int): t<int> | S(string): t<string>\nlet f: t<int> => Op.num = (I(n)) => (n: Op.In.num)",
+    ] {
+        let same = both(&library.registry, plain.clone(), false, text);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        println!("{:?} {:?}: {text}", same.road, same.answer);
+    }
 }
 
 /// `Op.num` and `Op.In.num`, each written once, in every place a type is written in.
-const WRITTEN: &[(&str, Road)] = &[
+const NAMED: &[(&str, Road)] = &[
     // Two for one expression, whose node has one type in the end.
     ("let f = g => g(({(0: Op.In.num)}: Op.num))", Road::New),
     (
@@ -779,7 +812,7 @@ const WRITTEN: &[(&str, Road)] = &[
 fn every_type_that_is_written_is_read() {
     let library = named_units();
     let mut wrong = Vec::new();
-    for &(text, road) in WRITTEN {
+    for &(text, road) in NAMED {
         let mut options = options(CheckerChoice::Old, &[], "-a");
         match both(&library.registry, options.clone(), false, text) {
             Ok(same) if same.road == road && same.error.is_none() => {}
@@ -1368,7 +1401,7 @@ impl Control {
         let choice = self.rng.below(match (depth, self.meeting) {
             (0, _) => 3,
             (_, false) => 12,
-            (_, true) => 18,
+            (_, true) => 20,
         });
         let below = depth.saturating_sub(1);
         match choice {
@@ -1378,6 +1411,23 @@ impl Control {
                 format!("{{ {open}\n({body}: num) }}")
             }
             16 => format!("({}: Op.num)", self.int(below)),
+            18 | 19 => {
+                let (value, name) = (self.int(below), self.name());
+                let (given, result) = (
+                    self.pick(&["", ": Op.num", ": Op.In.num"]),
+                    self.pick(&["", ": Op.num", ": Op.In.num"]),
+                );
+                // A jump does not leave a function.
+                let looping = std::mem::replace(&mut self.looping, false);
+                let body = self.under(&name, |of| of.int(below));
+                self.looping = looping;
+                match choice {
+                    18 => format!("(({name}{given}){result} => {{ {body} }})({value})"),
+                    _ => format!(
+                        "{{ let fn = (~{name}{given}={{ {value} }}, ()){result} => {{ {body} }}; fn() }}"
+                    ),
+                }
+            }
             17 => {
                 let (value, name) = (self.int(below), self.name());
                 let body = self.under(&name, |of| of.int(below));
