@@ -10221,35 +10221,44 @@ fn approx_modtype_rec<'a>(
                     items.push(SigItem::SigModtype(id, mtd));
                 }
                 PSigDesc::Psig_open(od) => {
-                    // `approx_sig` types the open (compiler/ml/typemod.ml:564-565),
-                    // whose `Typetexp.lookup_module` reports a recursive
-                    // module still bound to its placeholder at the opened
-                    // path (compiler/ml/typemod.ml:92, compiler/ml/typetexp.ml:95-96).
-                    check_recursive_module_reference_lid(
-                        od.popen_lid.txt,
-                        od.popen_lid.loc,
+                    with_warning_scope(
+                        tctx,
                         arena,
-                        &sig_env,
+                        &od.popen_attributes,
+                        true,
+                        |tctx| -> TypeModResult<_> {
+                            // `approx_sig` types the open (compiler/ml/typemod.ml:564-565),
+                            // whose `Typetexp.lookup_module` reports a recursive
+                            // module still bound to its placeholder at the opened
+                            // path (compiler/ml/typemod.ml:92, compiler/ml/typetexp.ml:95-96).
+                            check_recursive_module_reference_lid(
+                                od.popen_lid.txt,
+                                od.popen_lid.loc,
+                                arena,
+                                &sig_env,
+                            )?;
+                            let open_lid = arena.get_longident(od.popen_lid.txt);
+                            crate::types::typecore::mark_open_lid_use(
+                                tctx.type_ctx,
+                                &sig_env,
+                                arena,
+                                open_lid,
+                                crate::types::env::OpenLookupKind::Module,
+                                Some(od.popen_lid.loc),
+                            );
+                            let lookup_env = sig_env.clone();
+                            let _ = crate::types::typecore::open_module_lid_components_into_env(
+                                open_lid,
+                                arena,
+                                &lookup_env,
+                                &mut sig_env,
+                                &mut tctx.persistent_env,
+                                tctx.type_ctx,
+                                None,
+                            );
+                            Ok(())
+                        },
                     )?;
-                    let open_lid = arena.get_longident(od.popen_lid.txt);
-                    crate::types::typecore::mark_open_lid_use(
-                        tctx.type_ctx,
-                        &sig_env,
-                        arena,
-                        open_lid,
-                        crate::types::env::OpenLookupKind::Module,
-                        Some(od.popen_lid.loc),
-                    );
-                    let lookup_env = sig_env.clone();
-                    let _ = crate::types::typecore::open_module_lid_components_into_env(
-                        open_lid,
-                        arena,
-                        &lookup_env,
-                        &mut sig_env,
-                        &mut tctx.persistent_env,
-                        tctx.type_ctx,
-                        None,
-                    );
                 }
                 PSigDesc::Psig_include(incl) => {
                     let mty =
@@ -12838,45 +12847,55 @@ fn transl_signature_items<'a>(
                 // Env.open_signature reports unused/shadow warnings at the
                 // open description location, not the module longident.
                 loc = od.popen_loc;
-                let longident = tctx.resolve_lid(od.popen_lid.txt).clone();
-                let open_lid = arena.get_longident(od.popen_lid.txt);
-                crate::types::typecore::mark_open_lid_use(
-                    tctx.type_ctx,
-                    &sig_env,
+                // typemod.ml:100-104.
+                let path = with_warning_scope(
+                    tctx,
                     arena,
-                    open_lid,
-                    crate::types::env::OpenLookupKind::Module,
-                    Some(od.popen_lid.loc),
-                );
-                let slot = tctx.open_signature_slot(od.popen_override, od.popen_loc);
-                // Resolve the module and extend the environment with opened bindings.
-                // This matches OCaml's transl_signature which calls type_open/Env.open_signature.
-                let path = if let Some(path) = open_direct_persistent_module(
-                    &mut sig_env,
-                    open_lid,
-                    arena,
-                    &mut tctx.persistent_env,
-                    tctx.type_ctx,
-                    slot,
-                ) {
-                    path
-                } else if let Some(path) = {
-                    let lookup_env = sig_env.clone();
-                    crate::types::typecore::open_module_lid_components_into_env(
-                        open_lid,
-                        arena,
-                        &lookup_env,
-                        &mut sig_env,
-                        &mut tctx.persistent_env,
-                        tctx.type_ctx,
-                        slot,
-                    )
-                } {
-                    path
-                } else {
-                    open_failure_path(tctx, &sig_env, arena, &longident, od.popen_lid.loc)?
-                };
-                tctx.set_open_slot_root(slot, &path);
+                    &od.popen_attributes,
+                    true,
+                    |tctx| -> TypeModResult<_> {
+                        let longident = tctx.resolve_lid(od.popen_lid.txt).clone();
+                        let open_lid = arena.get_longident(od.popen_lid.txt);
+                        crate::types::typecore::mark_open_lid_use(
+                            tctx.type_ctx,
+                            &sig_env,
+                            arena,
+                            open_lid,
+                            crate::types::env::OpenLookupKind::Module,
+                            Some(od.popen_lid.loc),
+                        );
+                        let slot = tctx.open_signature_slot(od.popen_override, od.popen_loc);
+                        // Resolve the module and extend the environment with opened bindings.
+                        // This matches OCaml's transl_signature which calls type_open/Env.open_signature.
+                        let path = if let Some(path) = open_direct_persistent_module(
+                            &mut sig_env,
+                            open_lid,
+                            arena,
+                            &mut tctx.persistent_env,
+                            tctx.type_ctx,
+                            slot,
+                        ) {
+                            path
+                        } else if let Some(path) = {
+                            let lookup_env = sig_env.clone();
+                            crate::types::typecore::open_module_lid_components_into_env(
+                                open_lid,
+                                arena,
+                                &lookup_env,
+                                &mut sig_env,
+                                &mut tctx.persistent_env,
+                                tctx.type_ctx,
+                                slot,
+                            )
+                        } {
+                            path
+                        } else {
+                            open_failure_path(tctx, &sig_env, arena, &longident, od.popen_lid.loc)?
+                        };
+                        tctx.set_open_slot_root(slot, &path);
+                        Ok(path)
+                    },
+                )?;
                 TSigDesc::Tsig_open(crate::types::typedtree::OpenDeclaration {
                     open_path: path,
                     open_txt: od.popen_lid,
@@ -16221,84 +16240,95 @@ fn type_structure_item<'a>(
 
         ParsedStructureItemDesc::Pstr_open(open_desc) => {
             // Open declaration: open M
-            let longident = tctx.resolve_lid(open_desc.popen_lid.txt).clone();
-            crate::types::typecore::mark_open_lid_use(
-                tctx.type_ctx,
-                env,
+            // typemod.ml:100-104.
+            let (path, new_env) = with_warning_scope(
+                tctx,
                 arena,
-                &longident,
-                crate::types::env::OpenLookupKind::Module,
-                Some(open_desc.popen_lid.loc),
-            );
-            // OCaml `type_open_` (compiler/ml/typemod.ml:88-89) starts with
-            // `Typetexp.lookup_module ~load:true`, which raises for an unbound module.
-            let Some(fallback_path) = lookup_module_path_by_lid(
-                &longident,
-                arena,
-                env,
-                &mut tctx.persistent_env,
-                tctx.type_ctx,
-            ) else {
-                return Err(TypeModError::CoreError(
-                    crate::types::typecore::unbound_module_lookup_error(
-                        tctx,
+                &open_desc.popen_attributes,
+                true,
+                |tctx| -> TypeModResult<_> {
+                    let longident = tctx.resolve_lid(open_desc.popen_lid.txt).clone();
+                    crate::types::typecore::mark_open_lid_use(
+                        tctx.type_ctx,
                         env,
-                        open_desc.popen_lid.loc,
+                        arena,
                         &longident,
-                    ),
-                ));
-            };
+                        crate::types::env::OpenLookupKind::Module,
+                        Some(open_desc.popen_lid.loc),
+                    );
+                    // OCaml `type_open_` (compiler/ml/typemod.ml:88-89) starts with
+                    // `Typetexp.lookup_module ~load:true`, which raises for an unbound module.
+                    let Some(fallback_path) = lookup_module_path_by_lid(
+                        &longident,
+                        arena,
+                        env,
+                        &mut tctx.persistent_env,
+                        tctx.type_ctx,
+                    ) else {
+                        return Err(TypeModError::CoreError(
+                            crate::types::typecore::unbound_module_lookup_error(
+                                tctx,
+                                env,
+                                open_desc.popen_lid.loc,
+                                &longident,
+                            ),
+                        ));
+                    };
 
-            // Extend the environment with the opened module's bindings using the
-            // same alias-rewritten module resolution path as value lookup.
-            let open_lid = arena.get_longident(open_desc.popen_lid.txt);
-            let mut new_env = env.clone();
-            let slot = tctx.open_signature_slot(open_desc.popen_override, open_desc.popen_loc);
-            let path = if let Some(path) = open_direct_persistent_module(
-                &mut new_env,
-                open_lid,
-                arena,
-                &mut tctx.persistent_env,
-                tctx.type_ctx,
-                slot,
-            ) {
-                // OCaml compiler/ml/typemod.ml:88-90 handles structure opens
-                // through `Env.open_signature`; for persistent roots that reaches
-                // compiler/ml/env.ml:1874-1877 and forces the cached `ps_comps`
-                // table from env.ml:669-678.
-                path
-            } else if let Some(path) = {
-                let lookup_env = env.clone();
-                crate::types::typecore::open_module_lid_components_into_env(
-                    open_lid,
-                    arena,
-                    &lookup_env,
-                    &mut new_env,
-                    &mut tctx.persistent_env,
-                    tctx.type_ctx,
-                    slot,
-                )
-            } {
-                path
-            } else {
-                // OCaml compiler/ml/typemod.ml:88-95 first calls
-                // `Env.open_signature`; only when that fails does it call
-                // `Env.find_module`/`extract_sig_open` to raise
-                // `Structure_expected`. Keep this scrape on the failure path so
-                // successful opens do not force module aliases before the
-                // opened component table is installed.
-                if let Some(err) = structure_expected_error_for_open(
-                    tctx,
-                    env,
-                    arena,
-                    &longident,
-                    open_desc.popen_lid.loc,
-                ) {
-                    return Err(err);
-                }
-                fallback_path
-            };
-            tctx.set_open_slot_root(slot, &path);
+                    // Extend the environment with the opened module's bindings using the
+                    // same alias-rewritten module resolution path as value lookup.
+                    let open_lid = arena.get_longident(open_desc.popen_lid.txt);
+                    let mut new_env = env.clone();
+                    let slot =
+                        tctx.open_signature_slot(open_desc.popen_override, open_desc.popen_loc);
+                    let path = if let Some(path) = open_direct_persistent_module(
+                        &mut new_env,
+                        open_lid,
+                        arena,
+                        &mut tctx.persistent_env,
+                        tctx.type_ctx,
+                        slot,
+                    ) {
+                        // OCaml compiler/ml/typemod.ml:88-90 handles structure opens
+                        // through `Env.open_signature`; for persistent roots that reaches
+                        // compiler/ml/env.ml:1874-1877 and forces the cached `ps_comps`
+                        // table from env.ml:669-678.
+                        path
+                    } else if let Some(path) = {
+                        let lookup_env = env.clone();
+                        crate::types::typecore::open_module_lid_components_into_env(
+                            open_lid,
+                            arena,
+                            &lookup_env,
+                            &mut new_env,
+                            &mut tctx.persistent_env,
+                            tctx.type_ctx,
+                            slot,
+                        )
+                    } {
+                        path
+                    } else {
+                        // OCaml compiler/ml/typemod.ml:88-95 first calls
+                        // `Env.open_signature`; only when that fails does it call
+                        // `Env.find_module`/`extract_sig_open` to raise
+                        // `Structure_expected`. Keep this scrape on the failure path so
+                        // successful opens do not force module aliases before the
+                        // opened component table is installed.
+                        if let Some(err) = structure_expected_error_for_open(
+                            tctx,
+                            env,
+                            arena,
+                            &longident,
+                            open_desc.popen_lid.loc,
+                        ) {
+                            return Err(err);
+                        }
+                        fallback_path
+                    };
+                    tctx.set_open_slot_root(slot, &path);
+                    Ok((path, new_env))
+                },
+            )?;
 
             let desc = StructureItemDesc::Tstr_open(OpenDeclaration {
                 open_path: path,
