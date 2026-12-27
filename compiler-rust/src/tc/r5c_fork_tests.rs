@@ -1417,6 +1417,163 @@ fn whatever_a_module_holds_is_read_through_every_path() {
     none_differs(&wrong);
 }
 
+/// Below `-no-alias-deps`, as the runtime is built, a unit that is only given a name is not
+/// loaded (compiler/ml/env.ml:1136); one of which a member is read is. Without the flag, then
+/// with it. What a build records of a unit that is not of the runtime does not depend on it:
+/// the name takes the whole unit (`unit_reads`), so no change is missed. Of the runtime only
+/// the loaded units are recorded.
+#[test]
+fn a_name_for_a_unit_reads_it_when_a_member_is_read() {
+    let mut library = opened_units();
+    let old = "@@deprecated(\"gone\")\nlet v = 1";
+    let plain = options(CheckerChoice::Old, &["Pervasives"], "-a");
+    library.add("Gone", old, &plain).expect("a library");
+    let mut wrong = Vec::new();
+    for (text, without, units) in [
+        ("module A = Low", &["Low"][..], &[][..]),
+        (
+            "module A = Low\nmodule B = A\nmodule M = {module C = B}",
+            &["Low"][..],
+            &[][..],
+        ),
+        (
+            "module A = Low\nmodule B = High",
+            &["High", "Low"][..],
+            &[][..],
+        ),
+        ("module A = Low.In", &["Low"][..], &["Low"]),
+        ("module A = Low\nmodule B = A.In", &["Low"][..], &["Low"]),
+        ("module A = Low\nlet x = A.a", &["Low"][..], &["Low"]),
+        ("module A = Low\nlet x: A.t = B(1)", &["Low"][..], &["Low"]),
+        (
+            "module A = Low\nopen A\nlet x = make()",
+            &["Low"][..],
+            &["Low"],
+        ),
+        (
+            "module A = High\nlet x = A.Same.a",
+            &["High", "Low"][..],
+            &["High", "Low"],
+        ),
+        (
+            "module A = High\nmodule B = A.Same",
+            &["High"][..],
+            &["High"],
+        ),
+        (
+            "module Low = {let a = 2}\nmodule A = Low\nlet x = A.a",
+            &[][..],
+            &[],
+        ),
+        ("let y = Low.a\nmodule A = Low", &["Low"][..], &["Low"]),
+        ("module A = Gone", &["Gone"][..], &[][..]),
+    ] {
+        for transparent in [false, true] {
+            for warnings in ["-a", "+a-32-60"] {
+                let mut options = options(CheckerChoice::Old, &["Pervasives"], warnings);
+                options.transparent_modules = transparent;
+                let same = compared(&library.registry, options.clone(), false, text, None);
+                match same {
+                    Ok(Road::New) => {}
+                    Ok(_) if warnings != "-a" => {}
+                    Ok(_) => wrong.push(format!("{text}\n--- by the old road, {:?}", kept())),
+                    Err(difference) => wrong.push(difference),
+                }
+                if warnings != "-a" {
+                    continue;
+                }
+                let expected: BTreeSet<&str> = match transparent {
+                    true => units.iter().copied().collect(),
+                    false => without.iter().copied().collect(),
+                };
+                for checker in [CheckerChoice::Old, CheckerChoice::New] {
+                    options.checker = checker;
+                    let done = compile_source_in_process(
+                        text,
+                        "Case.res",
+                        "Case",
+                        &options,
+                        &library.registry,
+                        false,
+                        None,
+                    );
+                    done.expect("it compiles");
+                    let loaded = read().0;
+                    let mut loaded: BTreeSet<_> = loaded.iter().map(String::as_str).collect();
+                    loaded.remove("Pervasives");
+                    if loaded != expected {
+                        wrong.push(format!(
+                            "{text}\n--- {checker:?}, transparent: {transparent}, loads {loaded:?}, not {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// A fault of today's checker (CHECKER_DEPARTURES, AA-1): below an alias of an alias in a
+/// module of the unit it names a type by what the alias stands for. The new checker names it
+/// as OCaml does. When today's is repaired this test fails: then it is to be a program of
+/// [`MODULES`].
+#[test]
+fn a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault() {
+    let library = Library::new(&[(
+        "Low",
+        "module M2 = {type q = int\nlet z: q = 7}\nmodule A1 = M2\nmodule M0 = {module A0 = A1}\nmodule A2 = M0.A0",
+    )]);
+    let text = "module M1 = {module A1 = Low.A2\nmodule A4 = A1}\nlet x = try {let a: M1.A4.q = 7\n(a: int)} catch { | _ => M1.A4.z }";
+    let of = |checker| {
+        let options = options(checker, &[], "-a");
+        let (outcome, _) = outcome(&library.registry, &options, false, text).expect("it compiles");
+        outcome
+    };
+    let old = of(CheckerChoice::Old);
+    let _ = compiled();
+    let new = of(CheckerChoice::New);
+    assert!(compiled(), "by the new road");
+    assert_eq!(old.javascript, new.javascript);
+    let lines = old.signature.lines().zip(new.signature.lines());
+    let differ: Vec<_> = lines.filter(|(old, new)| old != new).collect();
+    assert_eq!(
+        differ,
+        [
+            ("  let x: Low.M2.q", "  let x: M1.A4.q"),
+            ("value x: &0(Low.M2.q)", "value x: &0(^M1.A4.q)"),
+        ]
+    );
+}
+
+/// A fault of today's checker (CHECKER_DEPARTURES, AA-2): below `-no-alias-deps` it says of a
+/// unit that is deprecated, and has only been given a name, that it is, once a member is read
+/// through the name. OCaml and the new checker say nothing (compiler/ml/env.ml:1136-1140).
+/// When today's is repaired this test fails: then the program belongs in
+/// [`a_name_for_a_unit_reads_it_when_a_member_is_read`].
+#[test]
+fn a_member_of_a_deprecated_unit_behind_its_name_has_todays_fault() {
+    let mut library = opened_units();
+    let plain = options(CheckerChoice::Old, &["Pervasives"], "-a");
+    let gone = "@@deprecated(\"gone\")\nlet v = 1";
+    library.add("Gone", gone, &plain).expect("a library");
+    let of = |checker| {
+        let mut options = options(checker, &["Pervasives"], "+a-32-60");
+        options.transparent_modules = true;
+        let text = "module A = Gone\nlet x = A.v";
+        let (outcome, _) = outcome(&library.registry, &options, false, text).expect("it compiles");
+        outcome
+    };
+    let old = of(CheckerChoice::Old);
+    let _ = compiled();
+    let new = of(CheckerChoice::New);
+    assert!(compiled(), "by the new road");
+    assert!(old.warnings.contains("deprecated: module Gone"), "{old:?}");
+    assert_eq!(new.warnings, "");
+    assert_eq!(old.signature, new.signature);
+    assert_eq!(old.javascript, new.javascript);
+    assert_eq!(old.stored, new.stored);
+}
+
 /// Structures and aliases, in both kinds of module and below an open of the command line.
 #[test]
 fn a_module_of_the_unit_compiles_as_todays() {

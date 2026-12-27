@@ -330,6 +330,11 @@ impl Scopes {
                             BinderKind::ModuleAlias => {
                                 #[cfg(test)]
                                 super::steps::tick();
+                                // It may have named the unit without a read
+                                // ([`Scopes::bind_alias`]).
+                                if let ResolvedKind::Unit(unit) = Resolved(payload).kind() {
+                                    self.log_unit(unit, READ);
+                                }
                                 at = At::Resolved(Resolved(payload));
                                 continue;
                             }

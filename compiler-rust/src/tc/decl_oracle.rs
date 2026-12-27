@@ -2340,6 +2340,7 @@ pub(crate) fn unit_of<'a>(arena: &'a ParseArena, structure: &'a [StructureItem])
         items: Items::Implementation(structure),
         has_interface: false,
         keep_locations: true,
+        transparent_modules: false,
         warnings: &crate::tc::warnings::UNSET,
         opens: Opens {
             nopervasives: true,

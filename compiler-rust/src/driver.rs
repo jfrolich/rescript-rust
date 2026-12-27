@@ -626,6 +626,7 @@ where
         has_interface: matches!(items, Items::Implementation(_))
             && unit.has_interface.unwrap_or_else(|| source_has_interface(unit.options, filename)),
         keep_locations: options.keep_locs,
+        transparent_modules: options.transparent_modules,
         warnings: &unit_warning_config(unit, &options),
         opens: Opens {
             nopervasives: file_config.nopervasives(unit.options),
