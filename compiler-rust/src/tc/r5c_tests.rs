@@ -8,10 +8,11 @@ use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, NOT_LOCAL,
 use super::decl_oracle::{
     Library, NewSide, parsed, todays_answer_opened, unit_of, without_positions,
 };
+use super::foreign::ForeignType;
 use super::graph::{ARROW, CONSTR, NONE, Ty, VAR};
 use super::publication::publish_unit;
 use super::scope::Binder;
-use super::unit::{self, Item, Opens, Unit};
+use super::unit::{self, Item, Opens, Unit, Worker};
 use super::walk_oracle::{self, Around, values_of};
 use super::{Stop, member_oracle, steps};
 use crate::cmi::persistent_env::{ModuleRegistry, PersistentEnv};
@@ -22,6 +23,7 @@ use crate::types::context::TypeContext;
 use crate::types::decl::{ConstructorKind, Signature, SignatureItem, ValueDescription, ValueKind};
 use crate::types::decl_loc::DeclLoc;
 use crate::types::env::{Env, initial_env};
+use crate::types::path::PathView;
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
 use crate::types::typecore::TypeCheckContext;
 use std::collections::BTreeMap;
@@ -60,6 +62,93 @@ fn held<T>(
     let result = result.map(|()| read(side, &unit));
     side.worker.reset();
     result
+}
+
+/// A type of another unit has a path when modules alone are around its declaration; one of
+/// a module type has none.
+#[test]
+fn a_type_declared_in_a_module_type_has_no_path() {
+    let library = Library::new(&[(
+        "Dep",
+        "module type S = {type t = A\nmodule I: {type t = B}}\nmodule M = {module N = {type t = C}}\nmodule K = M.N",
+    )]);
+    let mut side = library.worker();
+    for text in ["let a = Dep.M.N.C", "let a = Dep.K.C"] {
+        let done = walked(&mut side, &[], text, |side| {
+            let Worker {
+                publisher,
+                scopes,
+                st,
+                ..
+            } = &mut side.worker;
+            assert!(publisher.names_all(scopes, &st.foreign), "{text}");
+            let row = *st.foreign.rows.last().expect("a type of Dep");
+            let segment = scopes.units[row.unit as usize].segment.clone();
+            let named = (0..segment.type_declarations.len() as u32).map(|declaration| {
+                *st.foreign.rows.last_mut().expect("the same") = ForeignType {
+                    declaration,
+                    instance: NONE,
+                    ..row
+                };
+                publisher.names_all(scopes, &st.foreign)
+            });
+            let named: Vec<bool> = named.collect();
+            *st.foreign.rows.last_mut().expect("the same") = row;
+            named
+        });
+        let named = done.expect(text);
+        let count = |answer| named.iter().filter(|&&named| named == answer).count();
+        assert_eq!([count(true), count(false)], [1, 2], "{text}");
+    }
+}
+
+/// The modules around the types are walked once, not once a type, through an alias too.
+#[test]
+fn whether_types_have_a_path_is_linear() {
+    let thread = std::thread::Builder::new().stack_size(1 << 30);
+    thread.spawn(have_a_path).unwrap().join().unwrap();
+}
+
+fn have_a_path() {
+    const DEPTH: usize = 50;
+    for alias in [false, true] {
+        for n in [1_000u64, 10_000] {
+            let mut dep: String = (0..DEPTH)
+                .map(|at| format!("module M{at} = {{\n"))
+                .collect();
+            dep.extend((0..n).map(|at| format!("type t{at}\n")));
+            dep.push_str(&"}\n".repeat(DEPTH));
+            dep.push_str("module K = M0\n");
+            let library = Library::new(&[("Dep", &dep)]);
+            let mut side = library.worker();
+            let first = if alias { "K" } else { "M0" };
+            let inner: String = (1..DEPTH).map(|at| format!(".M{at}")).collect();
+            let mut text = format!("open Dep.{first}{inner}\n");
+            text.extend((0..n).map(|at| format!("type u{at} = t{at}\n")));
+            let asked = walked(&mut side, &[], &text, |side| {
+                let worker = &mut side.worker;
+                // One through an alias has a row for its declaration as well.
+                let rows = worker.st.foreign.rows.len() as u64;
+                assert!((n..=2 * n).contains(&rows), "{rows}");
+                let steps = [(); 2].map(|()| {
+                    steps::scope(|| {
+                        let publisher = &mut worker.publisher;
+                        assert!(publisher.names_all(&worker.scopes, &worker.st.foreign));
+                    })
+                });
+                (rows, steps)
+            });
+            let (rows, [first, again]) = asked.expect("checked");
+            println!("alias {alias}, {n}, {rows} rows: {first} {again}");
+            let depth = DEPTH as u64;
+            // `Places::new`, once a worker and unit: the types, the modules and the alias.
+            let items = n + depth + 1;
+            assert!(
+                first <= items + rows + 4 * depth && again <= rows + 2 * depth,
+                "{first} {again}"
+            );
+        }
+    }
 }
 
 /// The exported values of the unit held, in order: binder and type.
@@ -258,6 +347,55 @@ fn written_types_print_as_todays() {
             "{text}"
         );
     }
+}
+
+/// The values of other units a unit uses: the path each is found by, a component with its
+/// place among the items of its module that exist at run time, -1 for an external and for
+/// a module found behind an alias, whose path is another's once the alias is followed.
+#[test]
+fn a_value_of_another_unit_has_the_path_it_is_found_by() {
+    let library = Library::new(&[
+        (
+            "Low",
+            "external e: int => int = \"e\"\nlet a = 1\nexception F\ntype t\nmodule type S = {let v: int}\nmodule N = {\n  external g: int => int = \"g\"\n  let x = 1\n  let y = 2\n}\nlet b = 2",
+        ),
+        ("Mid", "let z = 1\nmodule K = Low.N\nmodule L = Low"),
+    ]);
+    let paths = |side: &mut NewSide| {
+        let ctx = context();
+        let (mut types, held) = Types::split(&mut side.worker, &ctx);
+        let mut paths = Vec::new();
+        for &row in held.values {
+            let mut path = types.value_path(row);
+            let mut names = Vec::new();
+            while let PathView::Pdot(parent, name, position) = path.view() {
+                names.push(format!("{name} {position}"));
+                path = *parent;
+            }
+            names.push(path.name().to_string());
+            names.reverse();
+            paths.push(names.join(", "));
+        }
+        paths
+    };
+    let mut side = library.worker();
+    let text = "let u = (Low.a, Low.b, Low.N.x, Low.N.y, Low.e, Low.N.g)\nlet v = (Mid.K.y, Mid.L.b, Mid.L.N.x, Low.N.y, Mid.K.y, Mid.z)";
+    let expected = [
+        "Low, a 0",
+        "Low, b 3",
+        "Low, N 2, x 0",
+        "Low, N 2, y 1",
+        "Low, e -1",
+        "Low, N 2, g -1",
+        "Mid, K 1, y 1",
+        "Mid, L 2, b 3",
+        "Mid, L 2, N -1, x 0",
+        "Mid, z 0",
+    ];
+    assert_eq!(walked(&mut side, &[], text, paths).unwrap(), expected);
+    let opens = ["Mid.K".to_string()];
+    let opened = walked(&mut side, &opens, "let u = (x, Low.N.x)", paths);
+    assert_eq!(opened.unwrap(), ["Mid, K 1, x 0", "Low, N 2, x 0"]);
 }
 
 /// Two uses of one node stay one node, two nodes of one type stay two, and a cycle
@@ -533,7 +671,8 @@ fn a_member_has_the_description_of_its_row() {
     assert!(compared[0] >= 1_000 && compared[1] >= 1_000, "{compared:?}");
 }
 
-/// The members of a type are described once, whoever asks.
+/// The members of a type are described once, whoever asks; of a record, only the labels
+/// asked for are copied.
 #[test]
 fn descriptions_are_linear() {
     for (n, record) in [
@@ -560,7 +699,12 @@ fn descriptions_are_linear() {
             with_environment(side, unit, &registry, |side, ctx, env, _| {
                 let path = Types::new(&mut side.worker, ctx).path(owner);
                 let mut descriptions = Descriptions::new(ctx, env, count);
-                steps::scope(|| {
+                let one = steps::scope(|| match record {
+                    true => drop(descriptions.label(owner, path, n / 2).clone()),
+                    false => drop(descriptions.constructor(owner, path, n / 2).clone()),
+                });
+                assert_eq!(one, u64::from(n) + u64::from(record));
+                one + steps::scope(|| {
                     for position in (0..n).chain(0..n) {
                         match record {
                             true => drop(descriptions.label(owner, path, position).clone()),
@@ -570,7 +714,7 @@ fn descriptions_are_linear() {
                 })
             })
         });
-        assert_eq!(steps, Ok(u64::from(n)));
+        assert_eq!(steps, Ok(u64::from(n) * (1 + u64::from(record))));
     }
 }
 
