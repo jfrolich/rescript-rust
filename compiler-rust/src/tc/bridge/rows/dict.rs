@@ -17,15 +17,19 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     /// O(entries) and their keys.
     pub(super) fn dict(&mut self, entries: &[DictEntry], made: &[TExprIdx]) -> ExpressionDesc {
         let parsed = self.parsed;
-        let entries = entries.iter().zip(made).map(|(entry, &value)| match entry {
-            DictEntry::Pdict_entry(key, _) => {
-                let key = Located {
-                    txt: parsed.get_string(key.txt).to_string(),
-                    loc: key.loc,
-                };
-                TypedDictEntry::Tdict_entry(key, value)
+        let entries = entries.iter().zip(made).map(|(entry, &value)| {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            match entry {
+                DictEntry::Pdict_entry(key, _) => {
+                    let key = Located {
+                        txt: parsed.get_string(key.txt).to_string(),
+                        loc: key.loc,
+                    };
+                    TypedDictEntry::Tdict_entry(key, value)
+                }
+                DictEntry::Pdict_spread(_) => TypedDictEntry::Tdict_spread(value),
             }
-            DictEntry::Pdict_spread(_) => TypedDictEntry::Tdict_spread(value),
         });
         ExpressionDesc::Texp_dict(self.typed.push_dict_entries(entries))
     }

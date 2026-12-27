@@ -284,7 +284,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             // Whether the handlers are all of them does not matter: what none takes is
             // raised again.
             Form::Try(_, cases, finally) => {
-                let [handlers, _] = self.cases(cases, &made[1..]);
+                let [handlers, exceptions] = self.cases(cases, &made[1..]);
+                // `exception p` is no handler: the walk refuses it.
+                debug_assert!(exceptions.is_empty());
                 let finally = finally.map(|_| *made.last().expect("a finally"));
                 ExpressionDesc::Texp_try(made[0], handlers, finally)
             }

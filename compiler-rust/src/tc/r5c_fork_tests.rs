@@ -382,8 +382,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     use Missing::{Assert, Async, LiteralSpread};
     use Missing::{Coercion, LocalModule, Module, Object};
-    use Missing::{PatternSpread, PolyVariant};
-    use Missing::Template;
+    use Missing::{PatternSpread, PolyVariant, Template};
     let library = Library::new(&[
         (
             "Far",
@@ -1961,9 +1960,13 @@ fn the_new_road_is_linear() {
 }
 
 fn linear() {
-    let registry = opened_units().registry;
+    let mut library = opened_units();
+    let exceptions = "let internalToException = (e: exn) => e";
+    let plain = options(CheckerChoice::Old, &[], "-a");
+    (library.add("Primitive_exceptions", exceptions, &plain)).expect("a library");
+    let registry = library.registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 11] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 18] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -2000,6 +2003,30 @@ fn linear() {
         ("opens", &|at| {
             format!("open Low\nlet x{at} = {{open Low\na}}\n")
         }),
+        ("exceptions", &|at| {
+            format!("exception E{at}(int)\nexception F{at} = E{at}\nlet x{at} = F{at}(1)\n")
+        }),
+        ("local exceptions", &|at| {
+            format!("let l{at} = x => {{ exception E(int)\nx(E({at})) }}\n")
+        }),
+        ("loops", &|at| {
+            format!("let f{at} = g => for i in 0 to {at} {{ g(i) }}\n")
+        }),
+        ("tries", &|at| {
+            format!("let f{at} = g => try g() catch {{ | Not_found => 1 | _ => 2 }}\n")
+        }),
+        ("handlers", &|at| match at {
+            0 => "let f = g => try g() catch {\n| Not_found => 0\n".to_string(),
+            _ => format!("| Failure(\"a{at}\") => {at}\n"),
+        }),
+        ("cases of exceptions", &|at| match at {
+            0 => "let f = g => switch g() {\n| exception Not_found => 0\n".to_string(),
+            _ => format!("| exception Failure(\"a{at}\") => {at}\n"),
+        }),
+        ("entries", &|at| match at {
+            0 => "let d = dict{\"a\": 0".to_string(),
+            _ => format!(", \"a{at}\": {at}"),
+        }),
     ];
     for (shape, line) in shapes {
         let [small, large] = [1_000, 10_000].map(|n| {
@@ -2008,7 +2035,8 @@ fn linear() {
                 text = text.replace("type t =", "type rec t =");
             }
             match shape {
-                "cases" => text.push_str("| _ => 0\n}\n"),
+                "cases" | "handlers" | "cases of exceptions" => text.push_str("| _ => 0\n}\n"),
+                "entries" => text.push('}'),
                 "elements" => text.push(']'),
                 "statements" => text.push_str("}\n"),
                 _ => {}
