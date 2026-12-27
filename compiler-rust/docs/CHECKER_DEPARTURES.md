@@ -30672,3 +30672,28 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   and fingerprint are equal. Today's `identity_endpoint` (`types/derived.rs`) stops at a type with
   arguments because it follows names only; `not_json` (`tc/derived.rs`) sees that such a type is
   not the JSON type. Held by `a_name_of_an_applied_type_keeps_the_plan_and_no_place`.
+
+## Y — the number of an existential type
+
+- **Y-1, kept: only the number in an error differs.** Today's checker, after a match on two
+  or more GADTs side by side:
+
+  ```rescript
+  type rec g<_> = Int: g<int> | Pair(g<'a>, g<'b>): g<('a, 'b)>
+  let f = (type a, w: g<a>) => {
+    let _ = switch (w, w) { | (Pair(_, _), Pair(_, Int)) => 1 }
+    switch w { | Pair(_, v) => (v: int) | _ => 1 }
+  }
+  ```
+
+  Both refuse `v` at the same place with the same text, but for the name `$N` of the type
+  that `v` is about. Which matches come before it decides `N` in both.
+
+  The numbers run apart in the check that a match is complete. It types an example with
+  alternatives. When one does not type, OCaml goes on at the last alternative, with what
+  stands before it already typed (`typecore.ml:1851-1858`). Our typing of a pattern returns,
+  so `OrSplits` (`types/typecore.rs`) types the example again from the start, and the
+  existentials before the alternative take new numbers.
+
+  Not repaired: a list of the names given on the way to each alternative would make the
+  numbers equal, and would serve nothing else. The numbers mean nothing outside one message.

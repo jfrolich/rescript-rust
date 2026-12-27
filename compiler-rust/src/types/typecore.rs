@@ -8485,6 +8485,10 @@ pub(crate) fn note_type_use(
 }
 
 /// Type check an expression against an expected type.
+///
+/// A predefined type is expected as `ctx.predef_bool()`, not as `env.type_bool(ctx)`, as in
+/// OCaml: each branch of `expr` then meets an instance of its own, and an error in one names
+/// the type that is expected and not that of the branch before it.
 pub(crate) fn type_expect<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -8916,16 +8920,12 @@ fn type_expect_with_recarg_unscoped<'a>(
 
         ED::Pexp_while(cond_idx, body_idx) => {
             // While loop
-            // OCaml passes Predef.type_bool/unit to type_expect; rue instances each.
-            // Use separate unit types for body and result (matching OCaml's rue pattern).
-            let bool_ty = env.type_bool(ctx);
-
             let cond = tctx.arena.get_expanded_expr(*cond_idx);
             let typed_cond = type_expect(
                 tctx,
                 env,
                 cond,
-                bool_ty,
+                ctx.predef_bool(),
                 Some(ClashSite::WhileCondition),
             )?;
             let body = tctx.arena.get_expanded_expr(*body_idx);
@@ -8953,14 +8953,12 @@ fn type_expect_with_recarg_unscoped<'a>(
 
         ED::Pexp_assert(e_idx) => {
             // Assert expression
-            let bool_ty = env.type_bool(ctx);
-
             let e = tctx.arena.get_expanded_expr(*e_idx);
             let typed_e = type_expect(
                 tctx,
                 env,
                 e,
-                bool_ty,
+                ctx.predef_bool(),
                 Some(ClashSite::AssertCondition),
             )?;
 
@@ -9131,12 +9129,11 @@ fn type_expect_with_recarg_unscoped<'a>(
             }
             let mut values = Vec::with_capacity(template.values.len());
             for value in &template.values {
-                let string_ty = env.type_string(ctx);
                 values.push(type_expect(
                     tctx,
                     env,
                     tctx.arena.get_expanded_expr(*value),
-                    string_ty,
+                    ctx.predef_string(),
                     Some(ClashSite::StringConcat),
                 )?);
             }
@@ -9863,13 +9860,15 @@ fn unified_specialized_type_name(
     }
 }
 
-fn unified_expected_type(env: &Env, ctx: &TypeContext, type_name: &str) -> TypeExprRef {
+/// The type a unified operator is specialized to: what its operand is typed against, and,
+/// as an instance, the type of its result.
+fn unified_type(ctx: &TypeContext, type_name: &str) -> TypeExprRef {
     match type_name {
-        "int" => env.type_int(ctx),
-        "bool" => env.type_bool(ctx),
-        "float" => env.type_float(ctx),
-        "bigint" => env.type_bigint(ctx),
-        "string" => env.type_string(ctx),
+        "int" => ctx.predef_int(),
+        "bool" => ctx.predef_bool(),
+        "float" => ctx.predef_float(),
+        "bigint" => ctx.predef_bigint(),
+        "string" => ctx.predef_string(),
         _ => unreachable!("unknown unified op primitive type"),
     }
 }
@@ -9945,13 +9944,13 @@ fn translate_unified_ops(
                     tctx,
                     env,
                     rhs_expr,
-                    unified_expected_type(env, ctx, type_name),
+                    unified_type(ctx, type_name),
                     None,
                 ) {
                     Ok(e) => e,
                     Err(e) => return Some(Err(e)),
                 };
-                (lhs, rhs, unified_expected_type(env, ctx, type_name))
+                (lhs, rhs, crate::types::instance(ctx, unified_type(ctx, type_name)))
             } else if let Some(type_name) =
                 unified_specialized_type_name(ctx, rhs_type, entry.specialization)
             {
@@ -9959,19 +9958,19 @@ fn translate_unified_ops(
                     tctx,
                     env,
                     lhs_expr,
-                    unified_expected_type(env, ctx, type_name),
+                    unified_type(ctx, type_name),
                     None,
                 ) {
                     Ok(e) => e,
                     Err(e) => return Some(Err(e)),
                 };
-                (lhs, rhs, unified_expected_type(env, ctx, type_name))
+                (lhs, rhs, crate::types::instance(ctx, unified_type(ctx, type_name)))
             } else {
-                let lhs = match type_expect(tctx, env, lhs_expr, env.type_int(ctx), None) {
+                let lhs = match type_expect(tctx, env, lhs_expr, ctx.predef_int(), None) {
                     Ok(e) => e,
                     Err(e) => return Some(Err(e)),
                 };
-                let rhs = match type_expect(tctx, env, rhs_expr, env.type_int(ctx), None) {
+                let rhs = match type_expect(tctx, env, rhs_expr, ctx.predef_int(), None) {
                     Ok(e) => e,
                     Err(e) => return Some(Err(e)),
                 };
@@ -10024,7 +10023,7 @@ fn translate_unified_ops(
             let result_ty = if let Some(type_name) =
                 unified_specialized_type_name(ctx, arg_type, entry.specialization)
             {
-                unified_expected_type(env, ctx, type_name)
+                crate::types::instance(ctx, unified_type(ctx, type_name))
             } else {
                 if let Err(e) =
                     unify_expression_types(tctx, arg.exp_loc, arg_type, env.type_int(ctx), None)
@@ -12054,15 +12053,13 @@ fn type_conditional(
     let loc = expr.pexp_loc;
     let (cond_idx, then_idx, else_idx) = (&cond_idx, &then_idx, &else_idx);
     // If expression
-    let bool_ty = env.type_bool(ctx);
-
     // Condition should be bool
     let cond = tctx.arena.get_expanded_expr(*cond_idx);
     let typed_cond = type_expect(
         tctx,
         env,
         cond,
-        bool_ty,
+        ctx.predef_bool(),
         Some(ClashSite::IfCondition),
     )?;
     let then_branch = tctx.arena.get_expanded_expr(*then_idx);
@@ -12985,13 +12982,12 @@ fn type_pending_case_body(
     // after every pattern in `pat_env_list` has been built.
     // Type check the guard if present.
     let typed_guard = if let Some(guard) = &pending.parsed_case.pc_guard {
-        let bool_ty = env.type_bool(tctx.type_ctx);
         let guard_expr = tctx.arena.get_expanded_expr(*guard);
         Some(type_expect_with_module_unpacks(
             tctx,
             &pending.case_env,
             guard_expr,
-            bool_ty,
+            tctx.type_ctx.predef_bool(),
             &pending.unpacks,
             Some(ClashSite::IfCondition),
         )?)
@@ -13973,25 +13969,18 @@ fn type_for(
     let end_expr = arena.get_expanded_expr(end_expr);
     let body = arena.get_expanded_expr(body);
     let ctx = tctx.type_ctx;
-    // OCaml passes Predef.type_int (generic singleton) to type_expect for each bound.
-    // Inside type_expect, `rue` calls instance(ty_expected) — creating a FRESH copy
-    // for each expression. Match this by creating separate int types per bound.
-    let start_int_ty = env.type_int(ctx);
-    let end_int_ty = env.type_int(ctx);
-
-    // Type check bounds with separate expected types
     let typed_start = type_expect(
         tctx,
         env,
         start_expr,
-        start_int_ty,
+        ctx.predef_int(),
         Some(ClashSite::ForLoopCondition),
     )?;
     let typed_end = type_expect(
         tctx,
         env,
         end_expr,
-        end_int_ty,
+        ctx.predef_int(),
         Some(ClashSite::ForLoopCondition),
     )?;
 

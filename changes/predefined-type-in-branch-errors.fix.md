@@ -1,0 +1,1 @@
+- Name the expected `bool`, `int` or `string`, not the type of the branch before it, when a branch in a condition, guard, loop bound or template of a GADT case has another type.
