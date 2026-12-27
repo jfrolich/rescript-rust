@@ -17,7 +17,7 @@ use super::decl::{Decls, PREDEFINED, ROW_OF};
 use super::foreign::ForeignType;
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::outside::NoOutside;
+use super::outside::Declines;
 use super::report::Reported;
 use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
 use super::scope::{BinderKind, HIDDEN, Key, Scopes, TableId};
@@ -574,7 +574,7 @@ impl<'a> Printer<'a> {
                     for ty in types {
                         if !kept
                             .iter()
-                            .any(|&before| self.c.equal(&mut NoOutside, false, &[ty], &[before]))
+                            .any(|&before| self.c.equal(&mut Declines, false, &[ty], &[before]))
                         {
                             kept.push(ty);
                         }
