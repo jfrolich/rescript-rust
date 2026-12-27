@@ -1256,9 +1256,10 @@ fn record_lubs<'p>(
                     out.push((*lid2, lbl2.clone(), *p2, *o2));
                     j += 1;
                 } else {
-                    if o1 != o2 {
-                        return Err(Empty);
-                    }
+                    // The flag says how the field was written, not what it matches:
+                    // `a: A` has its `Some` since it was typed, so it meets
+                    // `a: ?Some(A)`. OCaml calls the two disjoint (parmatch.ml:1841)
+                    // and then forgets a handler that is needed (THREE_TREES 11.4).
                     let p = pa.intern(lub_cow(pa, pa.pat(*p1), pa.pat(*p2))?);
                     out.push((*lid1, lbl1.clone(), p, *o1));
                     i += 1;
@@ -2066,6 +2067,11 @@ where
                     Ok((p, prepend_row(expanded, rem)))
                 }
                 PatternDesc::Tpat_any => Ok((
+                    p,
+                    prepend_row(fields.iter().map(|(_, _, f, _)| pa.pat(*f)), rem),
+                )),
+                // One that names no field, as in `matcher_record`.
+                PatternDesc::Tpat_record(fields2, _, _) if fields2.is_empty() => Ok((
                     p,
                     prepend_row(fields.iter().map(|(_, _, f, _)| pa.pat(*f)), rem),
                 )),
@@ -6289,7 +6295,10 @@ fn matcher_record<'p>(
         PatternDesc::Tpat_or(_, _, _) => Err(MatchError::OrPat),
         PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => line(&[]),
         PatternDesc::Tpat_record(fields, _, _) => match (all_labels.first(), fields.first()) {
-            (None, None) => Ok(rem.to_vec()),
+            // `{_}` and `{...rest}` name no field and match every value, as `_`
+            // does. OCaml drops the row here (matcher_record, matching.ml:1602),
+            // and with it a case that matches (THREE_TREES 11.4).
+            (_, None) => line(&[]),
             (Some(lbl), Some((_, lbl2, _, _))) if same_label_count(pa.ctx, lbl, lbl2) => {
                 line(fields)
             }
