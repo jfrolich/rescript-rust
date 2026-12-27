@@ -794,7 +794,8 @@ fn an_external_is_the_primitive_it_publishes() {
             let mut made = Vec::new();
             let mut published = 0;
             for ((binder, arity, ty), tree) in rows.into_iter().zip(trees) {
-                let value = external(&mut types, unit.arena, tree, ty, arity);
+                let loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
+                let value = external(&mut types, unit.arena, tree, ty, arity, loc);
                 let ident = types.ident(binder);
                 for item in signature.iter() {
                     if let SignatureItem::SigValue(id, known) = item
