@@ -89,8 +89,7 @@ struct Level {
     /// The wanted items that are missing: how many, and the first.
     missing: u32,
     first_missing: u32,
-    /// Those of a module type, or of a module in one: compared both ways, and no type of
-    /// it is strengthened.
+    /// Those of a module type, or of a module in one: compared both ways.
     exact: bool,
     /// Of such: an item of it is not wanted.
     left_over: bool,
@@ -655,12 +654,6 @@ impl Includes {
             true => Ok(()),
             false => Err(self.refuse(Mismatch::Module { have: own, item })),
         }
-    }
-
-    /// Whether the innermost level is one of a module type. O(1).
-    fn is_exact(&self) -> bool {
-        let open = self.open.last().expect("it is open");
-        self.levels[open.level as usize].exact
     }
 
     /// Warning 3 of the module or module type `pair`, whose wanted one is `modules` row
@@ -1309,7 +1302,10 @@ impl Includes {
     ) -> Result<(), Stop> {
         #[cfg(test)]
         super::steps::tick();
-        let exact = self.is_exact();
+        // A module is strengthened, also one in a module type and also reversed; the module
+        // type itself is not (`module_declarations`, compiler/ml/includemod.ml:412-420).
+        let open = self.open.last().expect("it is open");
+        let in_module = self.open.len() > 1 && matches!(open.pass, Pass::Module);
         let Pair { segment, item, .. } = pair;
         let resolved = pair.have.item();
         let row = segment.signature.ordered_items[item as usize];
@@ -1347,12 +1343,10 @@ impl Includes {
             let same = match reverse {
                 true => self
                     .declarations
-                    .reverse(tables, own, origin, declaration)?,
-                false => {
-                    let in_module = self.open.len() > 1 && !exact;
-                    self.declarations
-                        .include(tables, own, in_module, origin, declaration)?
-                }
+                    .reverse(tables, own, in_module, origin, declaration)?,
+                false => self
+                    .declarations
+                    .include(tables, own, in_module, origin, declaration)?,
             };
             if !same {
                 return Err(self.refuse(Mismatch::Type {

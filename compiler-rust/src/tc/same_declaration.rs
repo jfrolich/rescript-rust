@@ -646,6 +646,7 @@ impl Declarations {
         &mut self,
         tables: &mut Tables<'_>,
         have: Have,
+        in_module: bool,
         origin: Origin,
         declaration: u32,
     ) -> Result<bool, Stop> {
@@ -661,6 +662,9 @@ impl Declarations {
             .translate(tables, &mut self.roots, origin, &segment, declaration)?;
         self.have.own = own;
         let manifest = self.have.manifest;
+        if in_module {
+            self.have.strengthen(tables.c);
+        }
         self.compare(tables, NONE, Direction::Reverse { manifest })
     }
 
