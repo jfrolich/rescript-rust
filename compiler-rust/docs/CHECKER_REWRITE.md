@@ -16847,8 +16847,7 @@ offer_unit_to_checker
 
     *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
     construct the new checker covers, and an interface. `rows::missing` leaves a unit
-    with a derived item (231), and one with a module, an alias or an `open`, to the old
-    road. An external of a relative path is an `include`
+    with a module, an alias or an `open` to the old road. An external of a relative path is an `include`
     (182), which both roads make by `typemod::include_external_as_value`. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
     today's road. A reader on the new road gets the segment itself, with the digest a converted one
@@ -16906,7 +16905,7 @@ offer_unit_to_checker
     compared with the OCaml compiler's (`scripts/tc_coverage.py`).
 
     Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
-    (R6b), and derived items (231). `t#row` needs a path through the unit, as in the publication.
+    (R6b). `t#row` needs a path through the unit, as in the publication.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
     is given, through today's constructor of `PortablePersStruct`; so the
     fingerprint, the hashes by item and `published_digest` are the same functions over
@@ -17204,8 +17203,8 @@ inline record of a type with constraints on its parameters.
 
 ### 10.26 R6g as designed: derived items
 
-Replaces 6.10 where they differ. Decisions are numbered from 220. The checker's part is
-built (`tc/derived.rs`); the driver's, the unit reads and the bridge (221, 231) wait for R5c. No cost is measured. The reference is `types/derived.rs`; what a plan is stands in DERIVED_CODECS.md. OCaml has no such
+Replaces 6.10 where they differ. Decisions are numbered from 220. All
+of it is built (`tc/derived.rs`, `tc/bridge/rows/derived.rs`, `take_new_road` in `driver.rs`). The costs below are measured for the check only. The reference is `types/derived.rs`; what a plan is stands in DERIVED_CODECS.md. OCaml has no such
 item: its oracle is the general form, which is ordinary syntax.
 
 **The fallback.**
@@ -17230,7 +17229,8 @@ item: its oracle is the general form, which is ordinary syntax.
      finished with that arena and tree, which its rows are indexed by. When the
      second answer sends the unit down the old road, that road gets the general form already made and starts with
      plans off, as today's loop goes on after `AttemptRetry::DerivedFallback`.
-     Under `both` today's checker decides for itself, and that one falls back and the other does not is a difference.
+     Under `both` today's checker decides for itself, and whether each falls back is not compared: what a unit is
+     refused for, prints and publishes is. An error of the front end on the general form is left to the old road.
 222. **An error inside a discharge is `General`, a decline stays a decline** with its own reason: an
      obligation runs the functions of the walk, and they say what they do not know. `DerivedItem` is never such a
      reason. The first of the two in the order of the obligations wins. `WalkState::error`, which those functions
@@ -17301,7 +17301,7 @@ need no node are taken out of `enter_ident`; the others exist.
      pub struct DerivedRows {
          pub bindings: Vec<Binder>,             // 4
          pub obligations: Vec<ObligationRow>,   // 12
-         pub types: Vec<Ty>,                    // the argument of a label, those of a constructor
+         pub types: Vec<Ty>,                    // the arguments of a constructor
          vars: Vec<Ty>, stack: Vec<Ty>,         // scratch
      }
      #[repr(C)] pub struct ObligationRow { pub resolved: u32, pub ty: Ty, pub types: u32 }
@@ -17310,26 +17310,29 @@ need no node are taken out of `enter_ident`; the others exist.
      `resolved` is what an `ExprRow` has: the `Resolved` of a value, a member; for a type its index. 6.10 gives an
      obligation 4 bytes. That is not enough: `raw_lambda/convert/derived.rs` reads the instance of a value (its
      arity, an optional parameter, the choice of a primitive) and the types of the arguments and the result of a constructor
-     (whether a payload can be `undefined`, the type a match is made at), and of a label its record (`ty`) and its
-     argument (in `types`), for the pattern of an inline record. A later use of the scheme cannot give those back.
+     (whether a payload can be `undefined`, the type a match is made at). A later use of the scheme cannot give
+     those back. A label has only its member: the record of a plan has no parameters, so its declaration says the rest.
      The declared type of an external, which the lowering reads beside the instance, comes with its description, from
      `resolved`.
 231. **The bridge** (R5c, 10.24) fills today's `DerivedTable` from them in `bridge/rows/derived.rs`, 1 step a row,
      and the item is `Tstr_derived`. The lowering and gentype, which read that, stay as they are. The types named
      here are converted by the queue of decision 168; a constant is made again from the parse tree.
-     *Unit reads* are not taken from the typed tree on the new road (165), so `derived.rs` adds an item's to the same
-     set. They are those of today's `Collector::derived`: the paths of the `Value` and `Type` obligations, and the
-     types of the value instances and of the bindings. A read that is missing is a unit that is not built again.
-     A test compares the set with today's, a codec and a type of another unit being named by the item only.
+     *Unit reads*: the tree is today's, so `Collector::derived` reads them from the same table. The tests of the
+     road compare the set with today's.
 232. **An item is an `Item` of a structure**, so inside a module it comes with the frames of R5b-5 (110) and needs
      nothing of its own.
 
 **Order of building.** The two tables and the interpreter; `Value`, `Equal`, `Literal`; `Type`; bindings; labels and
 constructors; `NotJsonIdentity`; `General` in the driver; the bridge; `DerivedItem` leaves `Declined`.
 
-**Expected**, estimated: a value obligation 700 instructions (a lookup 120, an instance of 8 nodes 280, a skeleton
-of 4 nodes 100, a unification 200); a constructor 600; a binding 300 beside its obligations. To be contradicted by
-the meter.
+**Cost.** Measured on 345 application units with 468 plans and 1,242 fields, instructions; the estimate of the design
+in brackets. A further use of a value costs about 3,500 (700): its lookup 950 (120), the instance 370 (280), the
+skeleton 360 (100), the unification 1,700 (200), the rest 170. The first use in a unit costs 4,200 to 5,200 more, which
+translates its type. A constructor `Ok`, `Error`, `Some` or `Object` costs 3,220 (600). A field has 13.2 obligations of a
+value, 5.3 of such a constructor, 6.0 of a label and 1.9 of a type, and costs 81,000 to 91,000: 62% to 70% of the check
+of these units. Of 17,141 obligations of a value 5,368 are distinct pairs of a value and a skeleton in their unit. The
+repeats are at most 25% of these checks, by arithmetic. A repeat cannot skip its unification: in none of them have
+both the value and the skeleton no variable (10.22, "Repeated obligations"). What is left to save is the lookup.
 
 **Tests.** Those of 6.10, with these changes: at most 3 steps an obligation beside the walk's own lookups, and 2 a
 skeleton node, at 1,000 and 10,000, also for one skeleton 10,000 deep; a failing last obligation costs one reset and
@@ -17353,8 +17356,9 @@ obligation.
   off. The new checker reads such a match since R6e step 4, but the generated units still use a tagged JSON type instead.
   R6g: the 20,000 again, with new seeds and the library as it is.
 - *`@warning("-32")` on the bindings of the general form.* The new checker declines a `let` with one as
-  `WarningAttribute`, so a unit with one item without a plan declines whole: `@spice type t<'a> = {v: 'a}`. The generated
-  units have it taken off. R6g, after R5b-5 part 2.
+  `WarningAttribute`, so a unit with one item without a plan declines whole: `@spice type t<'a> = {v: 'a}`. So does
+  every general form the driver offers after `Stop::General`: such a unit still takes the old road. The generated
+  units and the test of the second offer have it taken off. R6g, after R5b-5 part 2.
 - *Text and place of the error of a refused unit.* The generated units compare the verdict only: `type plain = {p: int}`,
   then `@spice type t = array<plain>`. R6g, under `RESCRIPT_CHECKER=both`, once the driver takes units with derived items.
 - *A record with a spread*, `@spice type t = {...r, x: int}`: declines as `RecordSpread` in the scan of declarations. R6e
