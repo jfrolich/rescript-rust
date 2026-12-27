@@ -1348,6 +1348,70 @@ fn an_object_of_a_spread_with_an_argument_is_used() {
     );
 }
 
+/// A parameter below the binder of a polymorphic field keeps its variance in a spread.
+/// OCaml accepts every one of these programs, and those refused here are unsound there
+/// (CHECKER_DEPARTURES, W-2).
+#[test]
+fn a_spread_keeps_the_variance_below_a_binder() {
+    answers(
+        &ModuleRegistry::new(),
+        &[
+            (
+                "type r<'a> = {u: 'z. 'z => 'a}\ntype t<'b> = {...r<'b>}\nlet v: t<int> = {u: _ => 1}\nlet w = (v :> t<string>)",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {u: 'z. 'z => 'a}\ntype t<'b> = A({...r<'b>})\nlet w = (v: t<int>) => (v :> t<string>)",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {set: 'z. ('z, 'a) => unit, get: 'z. 'z => option<'a>}\ntype t<'b> = {...r<'b>}\nlet mk = () => {let c = ref(None)\n {set: (_, x) => c := Some(x), get: _ => c.contents}}\nlet b = mk()",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {u: 'z. ('z, 'a) => 'a}\ntype k<'m> = r<int>\ntype t<'b> = A({...k<'b>})\nlet mk = () => A({u: (_, y) => y})\nlet b = mk()",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {u: 'z. ('z, 'a) => 'a}\ntype t<'b> = A({...r<'b>})\nlet mk = () => A({u: (_, y) => y})\nlet b = mk()",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {u: 'z. ('z, 'a) => 'a}\ntype t<+'b> = {...r<'b>}",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {u: 'z. ('z, 'a) => 'a}\ntype t<-'b> = {...r<'b>}",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {u: 'z. ('z, 'a) => 'a}\ntype t<'b> = {...r<'b>}\nlet mk = () => {u: (_, y) => y}\nlet b: t<int> = mk()",
+                Accepts,
+            ),
+            (
+                "type r<'a, 'p> = {u: 'z. ('z, 'a) => 'a}\ntype t<'b> = {...r<int, 'b>}\nlet mk = (): t<_> => {u: (_, y) => y}\nlet b = mk()",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {u: 'z. 'z => 'a}\ntype t<+'b> = {...r<'b>}\nlet f = (v: t<[#A]>) => (v :> t<[#A | #B]>)",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {u: 'z. ('z, 'a) => 'z}\ntype t<-'b> = {...r<'b>}",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {u: 'z. 'z => 'z, w: 'a}\ntype t<'b> = {...r<'b>}\nlet mk = (): t<_> => {u: x => x, w: None}\nlet b = mk()",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {u: 'z. 'z => 'a}\ntype t<'b> = {...r<option<'b>>}\nlet mk = (): t<_> => {u: _ => None}\nlet b = mk()",
+                Accepts,
+            ),
+        ],
+    );
+}
+
 /// A record whose parameter gets no argument, since the abbreviation that is spread has
 /// others, leaves a variable in the exception (compiler/ml/typedecl.ml:1909-1911).
 #[test]

@@ -30614,3 +30614,66 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   Both of ours keep the binder, so a spread type is the type written out, and `g` is an
   `int`. Keeping it refuses nothing that OCaml accepts; W-2 and W-4 are other faults of the
   same substitution, and there it does.
+
+- **W-2, both checkers refuse, kept.** A parameter that occurs below the binder of a
+  polymorphic field keeps its variance when the record is spread. In OCaml it has none:
+
+  ```rescript
+  type r<'a> = {u: 'z. 'z => 'a}
+  type t<'b> = {...r<'b>}
+  let v: t<int> = {u: _ => 1}
+  let w = (v :> t<string>)
+  let s: string = w.u(0)
+  Console.log(s->String.toUpperCase)
+  ```
+
+  OCaml accepts this program, and its JavaScript stops under node with
+  "TypeError: s.toUpperCase is not a function". Both of ours refuse the coercion, as
+  OCaml does with `type t<'b> = {u: 'z. 'z => 'b}` written out. OCaml also accepts both
+  `t<+'b>` and `t<-'b>` for `u: 'z. ('z, 'a) => 'a`, and generalizes a type variable that
+  is weak, so that this program is accepted and a string can be read where an `int` was
+  put:
+
+  ```rescript
+  type r<'a> = {set: 'z. ('z, 'a) => unit, get: 'z. 'z => option<'a>}
+  type t<'b> = {...r<'b>}
+  let mk = () => {
+    let c = ref(None)
+    {set: (_, x) => c := Some(x), get: _ => c.contents}
+  }
+  let b = mk()
+  ```
+
+  Ours refuse `b`: "contains type variables that cannot be generalized". The same for an
+  inline record, and for a spread of an abbreviation of `r`.
+
+  *Cause, from reading; no OCaml was patched to prove it.* In
+  `| Tpoly (t, tl) -> {t with desc = Tpoly (loop t, ..)}`
+  (compiler/ml/record_type_spread.ml:38) the inner `t` hides the outer one, so the copied
+  binder has the id of the type inside it. `compute_variance` (compiler/ml/typedecl.ml:1076-1083)
+  knows the types it has visited by id, and stops at the type inside. A parameter that also
+  occurs outside a binder has the variance it has there.
+
+- **W-3, both checkers accept, kept.** A field whose type is not the spread's argument
+  itself, read from a record with a parameter of its own:
+
+  ```rescript
+  type q<'a> = {p: array<'a>}
+  type t<'b> = {y: string, ...q<array<'b>>}
+  let g = (r: t<string>) => r.p
+  ```
+
+  OCaml refuses `g`: `t<string> => array<array<'_b>>` cannot be generalized. Written out it
+  accepts `g`, as ours do. The cause in OCaml is not looked for.
+
+- **W-4, the new checker refuses.** A value of such a record whose field has another type:
+
+  ```rescript
+  type q<'a> = {p: array<'a>}
+  type t<'b> = {...q<array<'b>>}
+  let v: t<string> = {p: [[1]]}
+  ```
+
+  `p` is an `array<array<string>>`. OCaml and today's checker accept `v`; the new checker
+  refuses `1`, as all three do when `t` is written out. With the switch (R8c) such code is
+  refused: it belongs in the changelog of the switch.
