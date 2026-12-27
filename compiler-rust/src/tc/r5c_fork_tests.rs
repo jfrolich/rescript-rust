@@ -849,7 +849,7 @@ const OPENS: &[&str] = &[
     "let f = g => {g()\nopen Low\ng()\na}",
     // Typed twice.
     "let f = x => {let r = {...{open Low\nmake()}, p: 1}\nr.p + x}\nlet y = Low.f(~l={open Low\na}, 1)",
-    "let rec f = n => {open Low\nif n > a { f(a) } else { n }}",
+    "let rec g = n => {open Low\nif n > a { g(a) } else { n }}",
 ];
 
 fn opened_units() -> Library {
