@@ -510,6 +510,23 @@ fn serialize_sorted<V: serde::Serialize, S: serde::Serializer>(
 /// [`PersistentEnv::module_js_package_info`] gives them.
 pub type JsPackageInfo = (Arc<str>, Arc<PathBuf>, Option<Arc<str>>);
 
+/// What the JS backend of a module finds out about it, for the modules that use
+/// it: the facts of its `.cmj`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct BackendFacts {
+    /// Whether the module is side-effect free.
+    pub is_pure: bool,
+    /// Closed constant exports.
+    #[serde(serialize_with = "serialize_sorted")]
+    pub cmj_export_constants: Arc<HashMap<String, CmjExportConstant>>,
+    /// Arity metadata for exports.
+    #[serde(serialize_with = "serialize_sorted")]
+    pub cmj_export_arities: Arc<HashMap<String, CmjExportArity>>,
+    /// Non-constant `persistent_closed_lambda` exports, for cross-module
+    /// inlining (js_cmj_format.ml:112-121).
+    pub cmj_export_lambdas: Arc<crate::lambda::CmjExportLambdas>,
+}
+
 /// In-memory module metadata for the `--in-process` build mode.
 ///
 /// When a module is registered in the in-memory registry, these fields
@@ -519,17 +536,9 @@ pub type JsPackageInfo = (Arc<str>, Arc<PathBuf>, Option<Arc<str>>);
 pub struct InMemoryModuleInfo {
     /// Source file path (replaces `.ast` source-path lookup)
     pub source_path: Arc<PathBuf>,
-    /// Whether the module is side-effect free (replaces `.cmj` purity lookup)
-    pub is_pure: bool,
-    /// Closed constant exports (replaces `.cmj` constant lookup)
-    #[serde(serialize_with = "serialize_sorted")]
-    pub cmj_export_constants: Arc<HashMap<String, CmjExportConstant>>,
-    /// Arity metadata for exports (replaces `.cmj` arity lookup)
-    #[serde(serialize_with = "serialize_sorted")]
-    pub cmj_export_arities: Arc<HashMap<String, CmjExportArity>>,
-    /// Non-constant `persistent_closed_lambda` exports (replaces the `.cmj`
-    /// lookup used for cross-module inlining, js_cmj_format.ml:112-121).
-    pub cmj_export_lambdas: Arc<crate::lambda::CmjExportLambdas>,
+    /// What replaces the `.cmj` lookups. `None` from the moment the signature is
+    /// published until the module's own backend has run.
+    pub backend_facts: Option<BackendFacts>,
     /// Whether this module belongs to `@rescript/runtime`
     pub is_runtime: bool,
     /// Package name used by JS import rebasing in `--in-process` builds.
@@ -555,16 +564,23 @@ impl InMemoryModuleInfo {
     ) -> Self {
         Self {
             source_path: Arc::new(source_path),
-            is_pure,
-            cmj_export_constants: Arc::new(cmj_export_constants),
-            cmj_export_arities: Arc::new(HashMap::new()),
-            cmj_export_lambdas: Arc::new(crate::lambda::CmjExportLambdas::default()),
+            backend_facts: Some(BackendFacts {
+                is_pure,
+                cmj_export_constants: Arc::new(cmj_export_constants),
+                ..BackendFacts::default()
+            }),
             is_runtime,
             package_name: None,
             package_root: None,
             js_output_suffix: None,
             package_outputs: Arc::new(Vec::new()),
         }
+    }
+
+    /// The entry of a module whose signature is ready before its JavaScript.
+    pub fn without_backend_facts(mut self) -> Self {
+        self.backend_facts = None;
+        self
     }
 
     /// Set where the module's JavaScript goes, per module system.
@@ -578,7 +594,9 @@ impl InMemoryModuleInfo {
         mut self,
         cmj_export_lambdas: crate::lambda::CmjExportLambdas,
     ) -> Self {
-        self.cmj_export_lambdas = Arc::new(cmj_export_lambdas);
+        self.backend_facts
+            .get_or_insert_default()
+            .cmj_export_lambdas = Arc::new(cmj_export_lambdas);
         self
     }
 
@@ -587,7 +605,9 @@ impl InMemoryModuleInfo {
         mut self,
         cmj_export_arities: HashMap<String, CmjExportArity>,
     ) -> Self {
-        self.cmj_export_arities = Arc::new(cmj_export_arities);
+        self.backend_facts
+            .get_or_insert_default()
+            .cmj_export_arities = Arc::new(cmj_export_arities);
         self
     }
 
@@ -906,7 +926,10 @@ impl ModuleRegistry {
         let mut seeds = Vec::new();
         for (unit, keys) in resolved {
             self.with_info(unit, |info| {
-                let lambdas = &info.cmj_export_lambdas;
+                let Some(facts) = &info.backend_facts else {
+                    return;
+                };
+                let lambdas = &facts.cmj_export_lambdas;
                 if lambdas.is_empty() {
                     return;
                 }
@@ -1246,6 +1269,59 @@ impl ModuleRegistry {
             self.local_module_info.insert(name, info);
         } else {
             self.module_info.insert(name, info);
+        }
+    }
+
+    /// The units of `running` whose facts the JS backend of a unit may ask for,
+    /// given the units its own code names (`InProcessPreJsCompileResult::backend_units`).
+    /// A unit that is not running has its facts, but a body inlined from it can
+    /// name one that runs again: the bodies are followed. A running unit waits
+    /// for what its own bodies name, so those are not, nor are those of a unit
+    /// whose dependencies never run (`may_name_running`). Sorted by name.
+    /// Cost: one step per named unit, and one per node of the inlinable bodies
+    /// that are followed.
+    pub fn running_units_behind(
+        &self,
+        named: impl Iterator<Item = Name>,
+        running: impl Fn(&str) -> bool,
+        may_name_running: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let mut pending: Vec<Name> = named.collect();
+        let mut seen: ahash::AHashSet<Name> = ahash::AHashSet::with_capacity(pending.len());
+        let mut waits = Vec::new();
+        while let Some(unit) = pending.pop() {
+            if !seen.insert(unit) {
+                continue;
+            }
+            if running(unit.as_str()) {
+                waits.push(unit.as_str().to_string());
+                continue;
+            }
+            if !may_name_running(unit.as_str()) {
+                continue;
+            }
+            self.with_info(unit.as_str(), |info| {
+                let Some(facts) = &info.backend_facts else {
+                    return;
+                };
+                for name in facts.cmj_export_lambdas.keys() {
+                    pending.extend(lambda_units_of(&facts.cmj_export_lambdas, name));
+                }
+            });
+        }
+        waits.sort_unstable();
+        waits
+    }
+
+    /// The backend of module `name` will not run, for the module did not compile.
+    /// The units that wait for it still run, and the build drops their results:
+    /// they read the facts OCaml takes for a `.cmj` that is not there
+    /// (`is_pure_module`, compiler/core/lam_compile_env.ml:126-144).
+    /// Cost: one entry copied, for a failed module only.
+    pub fn give_up_backend_facts(&mut self, name: &str) {
+        if let Some(mut info) = self.with_info(name, InMemoryModuleInfo::clone) {
+            info.backend_facts.get_or_insert_default();
+            self.insert_module_info(name.to_string(), info);
         }
     }
 
@@ -1694,6 +1770,23 @@ impl PersistentEnv {
                 }
             })
             .flatten()
+    }
+
+    /// A fact of `name` that its JS backend finds out. The build runs a unit's
+    /// backend after those of the units it asks about
+    /// (`InProcessPreJsCompileResult::backend_units`); a unit missing there
+    /// would give an output that depends on the order of the build.
+    fn backend_fact<R>(&self, name: &str, mut read: impl FnMut(&BackendFacts) -> R) -> Option<R> {
+        let fact = self.in_memory_info_with(name, |info| match &info.backend_facts {
+            Some(facts) => read(facts),
+            // Stop, in a release build too: a guess is a wrong program.
+            None => panic!("the JS backend asks about {name} before that module's own backend ran"),
+        });
+        debug_assert!(
+            fact.is_some() || !self.in_process_mode || self.registry_entry(name).is_none(),
+            "{name} is registered without what its JS backend found out"
+        );
+        fact
     }
 
     /// The unit `name` as the build's registry has it. The unit being compiled
@@ -2441,7 +2534,7 @@ impl PersistentEnv {
     /// In `--in-process` mode, returns the in-memory purity flag instead.
     pub fn module_cmj_is_pure(&self, name: &str) -> Option<bool> {
         // Check in-memory registry first (--in-process mode)
-        if let Some(is_pure) = self.in_memory_info_with(name, |info| info.is_pure) {
+        if let Some(is_pure) = self.backend_fact(name, |facts| facts.is_pure) {
             return Some(is_pure);
         }
 
@@ -2465,8 +2558,7 @@ impl PersistentEnv {
         name: &str,
     ) -> Option<Arc<HashMap<String, CmjExportConstant>>> {
         // Check in-memory registry first (--in-process mode)
-        if let Some(constants) =
-            self.in_memory_info_with(name, |info| info.cmj_export_constants.clone())
+        if let Some(constants) = self.backend_fact(name, |facts| facts.cmj_export_constants.clone())
         {
             return Some(constants);
         }
@@ -2489,9 +2581,7 @@ impl PersistentEnv {
         &self,
         name: &str,
     ) -> Option<Arc<HashMap<String, CmjExportArity>>> {
-        if let Some(arities) =
-            self.in_memory_info_with(name, |info| info.cmj_export_arities.clone())
-        {
+        if let Some(arities) = self.backend_fact(name, |facts| facts.cmj_export_arities.clone()) {
             return Some(arities);
         }
 
@@ -2513,9 +2603,7 @@ impl PersistentEnv {
         &self,
         name: &str,
     ) -> Option<Arc<crate::lambda::CmjExportLambdas>> {
-        if let Some(lambdas) =
-            self.in_memory_info_with(name, |info| info.cmj_export_lambdas.clone())
-        {
+        if let Some(lambdas) = self.backend_fact(name, |facts| facts.cmj_export_lambdas.clone()) {
             return Some(lambdas);
         }
         // In in-process mode the registry is authoritative; do not fall back to
@@ -9210,7 +9298,7 @@ fn lambda_units_of(lambdas: &crate::lambda::CmjExportLambdas, name: &str) -> Vec
     let Some(lambda) = lambdas.get(name) else {
         return Vec::new();
     };
-    crate::lambda::lam_compile::collect_possible_required_modules_for_lambda(lambda)
+    crate::lambda::lam_compile::modules_named_in_lambda(lambda)
         .into_iter()
         .map(|module| module.id.name_atom())
         .collect()
@@ -9230,8 +9318,10 @@ impl super::item_deps::UnitSource for RegistryUnitSource<'_> {
         }
         self.registry
             .with_info(&unit, |info| {
-                lambda_units_of(&info.cmj_export_lambdas, name)
+                let facts = info.backend_facts.as_ref()?;
+                Some(lambda_units_of(&facts.cmj_export_lambdas, name))
             })
+            .flatten()
             .unwrap_or_default()
     }
     fn ignored(&self, unit: Name) -> bool {
@@ -9250,7 +9340,11 @@ impl super::item_deps::UnitSource for RegistryUnitSource<'_> {
         let own_refs = (summary.unit == unit).then(|| &summary.refs);
         let lambdas = if self.lambdas {
             registry
-                .with_info(&unit, |info| Arc::as_ptr(&info.cmj_export_lambdas) as usize)
+                .with_info(&unit, |info| {
+                    let facts = info.backend_facts.as_ref()?;
+                    Some(Arc::as_ptr(&facts.cmj_export_lambdas) as usize)
+                })
+                .flatten()
                 .unwrap_or(0)
         } else if let Some(refs) = own_refs {
             return Some(refs.clone());
@@ -9276,6 +9370,60 @@ impl super::item_deps::UnitSource for RegistryUnitSource<'_> {
             .unwrap()
             .insert(key, refs.clone());
         Some(refs)
+    }
+}
+
+#[cfg(test)]
+mod running_units_tests {
+    use super::*;
+    use crate::lambda::lam_primitive::{ImportSource, Primitive};
+    use crate::lambda::{CmjExportLambdas, LamLoc, Lambda};
+
+    fn reads(unit: &str) -> Lambda {
+        Lambda::LglobalModule(Ident::create_persistent(unit))
+    }
+
+    fn imports(unit: &str) -> Lambda {
+        let module_ = Ident::create_persistent(unit);
+        let source = ImportSource::ImportModule {
+            module_,
+            path: vec!["x".to_string()],
+        };
+        Lambda::prim(Primitive::Pimport(Box::new(source)), vec![], LamLoc::NONE)
+    }
+
+    #[test]
+    fn the_bodies_of_units_that_do_not_run_are_followed() {
+        let mut registry = ModuleRegistry::new();
+        for (unit, bodies) in [
+            ("Kept", vec![reads("Behind"), imports("Imported")]),
+            ("Behind", vec![reads("Deep"), reads("Kept")]),
+            // It waits for `Later` itself.
+            ("Deep", vec![reads("Later")]),
+            ("Runtime", vec![reads("Hidden")]),
+        ] {
+            let bodies = bodies
+                .into_iter()
+                .enumerate()
+                .map(|(i, body)| (format!("f{i}"), body))
+                .collect();
+            let info = InMemoryModuleInfo::new(PathBuf::from(unit), true, HashMap::new(), false)
+                .with_cmj_export_lambdas(CmjExportLambdas::without_locations(bodies));
+            registry.insert_module_info(unit.to_string(), info);
+        }
+        let running = |unit: &str| ["Deep", "Imported", "Later", "Hidden", "Named"].contains(&unit);
+        let behind = |named: &[&str]| {
+            registry.running_units_behind(
+                named.iter().map(|unit| Name::new(unit)),
+                running,
+                |unit| unit != "Runtime",
+            )
+        };
+        assert_eq!(
+            behind(&["Kept", "Runtime", "Named", "Named"]),
+            ["Deep", "Imported", "Named"]
+        );
+        assert!(behind(&["Runtime"]).is_empty());
     }
 }
 
@@ -9309,10 +9457,20 @@ mod snapshot_index_tests {
         assert!(registry.is_pending_stored("M9999"));
         assert_eq!(index.decodes.load(Ordering::Relaxed), 0);
         for _ in 0..10_000 {
-            assert!(registry.module_info.with_value("M7", |info| info.is_pure).unwrap());
+            assert!(
+                registry
+                    .module_info
+                    .with_value("M7", |info| info.backend_facts.as_ref().unwrap().is_pure)
+                    .unwrap()
+            );
         }
         assert_eq!(index.decodes.load(Ordering::Relaxed), 1);
-        assert!(registry.module_info.with_value("M9999", |info| info.is_pure).unwrap());
+        assert!(
+            registry
+                .module_info
+                .with_value("M9999", |info| info.backend_facts.as_ref().unwrap().is_pure)
+                .unwrap()
+        );
         assert_eq!(index.decodes.load(Ordering::Relaxed), 2);
         assert!(registry.module_info.with_value("M10000", |_| ()).is_none());
         assert_eq!(index.decodes.load(Ordering::Relaxed), 2);

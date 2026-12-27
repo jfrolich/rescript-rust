@@ -488,6 +488,8 @@ pub struct RawLambdaConverter<'a, B: RawLambdaBuilder> {
     env: &'a crate::types::env::Env,
     persistent_env: Option<crate::cmi::persistent_env::PersistentEnv>,
     possible_required_modules: ahash::AHashSet<ModuleId>,
+    /// See [`crate::driver::InProcessPreJsCompileResult::imported_units`].
+    imported_units: Vec<crate::name::Name>,
     id_gen: IdGenerator,
     next_static_raise: i32,
     next_negative_raise: i32,
@@ -528,6 +530,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             env,
             persistent_env: None,
             possible_required_modules: ahash::AHashSet::new(),
+            imported_units: Vec::new(),
             id_gen: IdGenerator::new(),
             next_static_raise: 0,
             next_negative_raise: 0,
@@ -563,6 +566,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             env,
             persistent_env: None,
             possible_required_modules: ahash::AHashSet::new(),
+            imported_units: Vec::new(),
             id_gen: IdGenerator::with_start_stamp(start_stamp),
             next_static_raise: 0,
             next_negative_raise: 0,
@@ -599,6 +603,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             env,
             persistent_env: None,
             possible_required_modules: ahash::AHashSet::new(),
+            imported_units: Vec::new(),
             id_gen: IdGenerator::with_start_stamp(start_stamp),
             next_static_raise: 0,
             next_negative_raise: 0,
@@ -654,6 +659,11 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     /// Takes the modules the converted code may require.
     pub fn take_possible_required_modules(&mut self) -> ahash::AHashSet<ModuleId> {
         std::mem::take(&mut self.possible_required_modules)
+    }
+
+    /// Takes the units the translated dynamic imports name, one entry per import.
+    pub fn take_imported_units(&mut self) -> Vec<crate::name::Name> {
+        std::mem::take(&mut self.imported_units)
     }
 
     /// Takes the first error the conversion reported.
@@ -2228,7 +2238,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             }
         }
         match segments(&path, Vec::new()) {
-            Some((module_, path)) => Some(ImportSource::ImportModule { module_, path }),
+            Some((module_, path)) => {
+                self.imported_units.push(module_.name_atom());
+                Some(ImportSource::ImportModule { module_, path })
+            }
             None => {
                 self.report_diagnostic(
                     self.loc(loc),

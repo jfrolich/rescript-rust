@@ -43,7 +43,7 @@ use crate::lambda::lam_compile_context::ExternalArityInfo;
 use crate::lambda::lam_compile_main::ExportValues;
 use crate::lambda::lam_constant::{Constant, PointerInfo};
 use crate::lambda::lam_pass_collect::{KnownArities, Query, get_arity};
-use crate::lambda::lam_primitive::{Cst, Mutable, Primitive};
+use crate::lambda::lam_primitive::{Cst, ImportSource, Mutable, Primitive};
 use crate::lambda::lam_stats::IdentTable;
 use crate::lambda::{Lambda, SwitchCaseTag, SwitchKey, TagInfo};
 use crate::lambda::{LamLoc, LamLocTable};
@@ -6109,8 +6109,8 @@ fn ocaml_sort_modules(modules: &mut [ModuleId]) {
     modules.swap(0, 1);
 }
 
-/// [`collect_possible_required_modules_for_lambda`] over the nodes reachable
-/// from `lam`.
+/// `required_modules` (compiler/core/lam_compile_main.ml:257-284) over the nodes
+/// reachable from `lam`: the modules it reads. A dynamic import is not one.
 pub(crate) fn collect_possible_required_modules_in_arena(
     a: &LamArena,
     lam: Lam,
@@ -6130,10 +6130,9 @@ pub(crate) fn collect_possible_required_modules_in_arena(
     seen
 }
 
-pub(crate) fn collect_possible_required_modules_for_lambda(lam: &Lambda) -> AHashSet<ModuleId> {
-    // OCaml compiler/core/lam_compile_main.ml:277-284 collects into a hash set
-    // and sorts after `populate_required_modules`, so the hash iteration order is
-    // intentionally unobservable here.
+/// The modules a stored body names, read or imported dynamically: where it is
+/// inlined the backend asks for the facts of both. Cost: one step per node.
+pub(crate) fn modules_named_in_lambda(lam: &Lambda) -> AHashSet<ModuleId> {
     let mut seen = AHashSet::new();
     collect_modules_from_lambda(lam, &mut seen);
     seen
@@ -6244,6 +6243,15 @@ fn collect_modules_from_lambda(lam: &Lambda, seen: &mut AHashSet<ModuleId>) {
             collect_modules_from_lambda(body, seen);
         }
         Lambda::Lprim(info) => {
+            if let Primitive::Pimport(source) = &info.primitive
+                && let ImportSource::ImportModule { module_, .. } = source.as_ref()
+            {
+                seen.insert(ModuleId {
+                    id: *module_,
+                    kind: Kind::Ml,
+                    dynamic_import: true,
+                });
+            }
             for arg in &info.args {
                 collect_modules_from_lambda(arg, seen);
             }

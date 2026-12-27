@@ -1,0 +1,1 @@
+- Rust compiler: with `-bs-cross-module-opt`, an incremental build could leave a call that a clean build inlines, and a wrong `Not a pure module` comment, in a module that inlines a function which names a third, changed module.
