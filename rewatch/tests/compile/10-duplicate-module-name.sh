@@ -116,6 +116,16 @@ for _ in 1 2 3 4; do
 done
 built src/Use.mjs '"pa/src/Foo.mjs"'
 
+# Several of them are reported in the order of their paths, in every build.
+project interfaces-alone
+file "$pa/src/Foo.res" 'let who = 1'
+for name in E B D A C; do file "$pa/src/Lone$name.resi" 'let x: int'; done
+for _ in 1 2 3 4 5 6 7 8; do
+  clean_build || fail "interfaces alone are skipped"
+  order=$(sed -n 's/.*(skipping): .*Lone\(.\)\.resi.*/\1/p' "$work/out" | tr -d '\n')
+  [ "$order" = ABCDE ] || fail "interfaces alone in the order '$order'"
+done
+
 project namespaces
 package "$pa" pa '"sources":"src","namespace":"Foo"'
 file "$pb/src/Foo.res" 'let who = "pb"'
@@ -129,6 +139,17 @@ file "$pa/src/Foo.res" 'let who = "pa"'
 file "$root/dev/Foo.res" 'let who = "dev"'
 refused Foo dev/Foo.res node_modules/pa/src/Foo.res
 clean_build --prod || fail "a production build has no dev sources"
+
+# A dev folder inside a folder that is read with its subfolders is a dev folder
+# in every build: its files can use a dev dependency.
+project dev-inside
+package "$root" root '"sources":[{"dir":"src","subdirs":true},{"dir":"src/dev","type":"dev"}],"dev-dependencies":["pb"]'
+file "$root/src/Use.res" 'let x = 1'
+file "$root/src/dev/Dev.res" 'let who = Foo.who'
+file "$pb/src/Foo.res" 'let who = "pb"'
+for _ in 1 2 3 4 5 6 7 8; do
+  clean_build || fail "a dev folder inside a source folder"
+done
 
 # A file that moves to the other package between two builds.
 project moved
@@ -163,6 +184,30 @@ package "$root" root '"sources":"src","dependencies":["pa","pb","pc"]'
 package "$root/node_modules/pc" pc '"sources":"src"'
 file "$root/node_modules/pc/src/Foo.res" 'let who = "root"'
 copy_built node_modules/pc
+
+# Two folders whose package.json has one name, as an npm alias of another
+# version has: still two packages. One folder under two names is one.
+project one-name
+for name in pa pb; do
+  printf '{"name":"pc"}\n' > "$root/node_modules/$name/package.json"
+  file "$root/node_modules/$name/src/Foo.res" "let who = \"$name\""
+done
+refused Foo node_modules/pa/src/Foo.res node_modules/pb/src/Foo.res
+package "$pb" pb '"sources":["src","lib2"]'
+printf '{"name":"pc"}\n' > "$pb/package.json"
+file "$pb/lib2/Foo.res" 'let who = "pb"'
+rm "$pb/src/Foo.res"
+refused Foo node_modules/pa/src/Foo.res node_modules/pb/lib2/Foo.res
+
+if ! is_windows; then
+  project one-folder
+  file "$pa/src/Foo.res" 'let who = "pa"'
+  file "$pa/src/Foo.resi" 'let who: string'
+  mv "$pb" "$root/unused-pb"
+  ln -s pa "$pb"
+  clean_build || fail "one folder under two names"
+  built src/Use.mjs 'src/Foo.mjs"'
+fi
 
 # A watcher reports a file that is added with the name of another package's
 # module, stays, and builds again when the file is gone.

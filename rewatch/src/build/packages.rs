@@ -1179,27 +1179,21 @@ fn by_name(packages: &AHashMap<String, Package>) -> Vec<(&String, &Package)> {
 struct DuplicateModules(Vec<(String, PathBuf)>);
 
 impl DuplicateModules {
-    /// `existing` has the name `module_name` that `file` has too. O(packages), for an
-    /// error only.
+    /// `existing` has the name `module_name` that `file` has too: a duplicate,
+    /// unless it is that file, which two names or two links of one folder
+    /// lead to. O(packages), only for a name that is taken.
     fn add(
         &mut self,
-        packages: &AHashMap<String, Package>,
+        packages: &[(&String, &Package)],
         module_name: &str,
         existing: &Module,
         file: PathBuf,
     ) {
-        // Not by key: the map has a package under the name its dependents use,
-        // which its package.json can contradict.
-        let package = packages
-            .values()
-            .find(|package| package.name == existing.package_name)
-            .expect("a module's package is one of the packages");
-        let existing = match &existing.source_type {
-            SourceType::SourceFile(source_file) => package.path.join(&source_file.implementation.path),
-            SourceType::MlMap(_) => namespace_file(package),
-        };
-        self.0.push((module_name.to_string(), existing));
-        self.0.push((module_name.to_string(), file));
+        let existing = defining_file(packages, module_name, existing);
+        if existing != file {
+            self.0.push((module_name.to_string(), existing));
+            self.0.push((module_name.to_string(), file));
+        }
     }
 
     /// The first module by name with its first two files by path, whatever
@@ -1234,6 +1228,39 @@ impl DuplicateModules {
     }
 }
 
+/// The file `module`, which is named `module_name`, was made of. A module has the
+/// name of its package only, which is that of package.json: two folders can
+/// have one, as an npm alias of another version does. The module is of the
+/// first of them, in the order of `packages`, that has such a file.
+/// O(packages).
+fn defining_file(packages: &[(&String, &Package)], module_name: &str, module: &Module) -> PathBuf {
+    let mut named = packages
+        .iter()
+        .map(|&(_, package)| package)
+        .filter(|package| package.name == module.package_name);
+    let file = match &module.source_type {
+        SourceType::SourceFile(source_file) => {
+            let path = &source_file.implementation.path;
+            named
+                .find(|package| {
+                    let files = package.source_files.as_ref();
+                    files.is_some_and(|files| files.contains_key(path))
+                        && helpers::file_path_to_module_name(path, &package.namespace) == module_name
+                })
+                .map(|package| package.path.join(path))
+        }
+        SourceType::MlMap(_) => named
+            .find(|package| {
+                package.namespace.to_suffix().is_some_and(|namespace| {
+                    let mlmap = namespaces::mlmap_path(package, &namespace);
+                    helpers::file_path_to_module_name(&mlmap, &Namespace::NoNamespace) == module_name
+                })
+            })
+            .map(namespace_file),
+    };
+    file.expect("a module is of one of the packages")
+}
+
 /// The configuration that gives a package its namespace.
 fn namespace_file(package: &Package) -> PathBuf {
     match package.config.path.file_name() {
@@ -1248,7 +1275,8 @@ fn namespace_file(package: &Package) -> PathBuf {
 fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String, Package>) -> Result<()> {
     let package_specs = build_state.get_root_config().get_package_specs();
     let mut duplicates = DuplicateModules::default();
-    for (package_name, package) in by_name(packages) {
+    let packages = by_name(packages);
+    for &(package_name, package) in &packages {
         debug!("Parsing package: {package_name}");
         if let Some(package_modules) = &package.modules {
             build_state.module_names.extend(package_modules.iter().cloned())
@@ -1342,7 +1370,7 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
 
             let module_name = helpers::file_path_to_module_name(&mlmap, &packages::Namespace::NoNamespace);
             if let Some(existing) = build_state.modules.get(&module_name) {
-                duplicates.add(packages, &module_name, existing, namespace_file(package));
+                duplicates.add(&packages, &module_name, existing, namespace_file(package));
             } else {
                 build_state.insert_module(
                     &module_name,
@@ -1362,30 +1390,20 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
 
         debug!("Building source file-tree for package: {}", package.name);
         if let Some(source_files) = &package.source_files {
+            // The implementations first, so that a name that is taken is never
+            // that of the file's own interface.
+            let mut interfaces = Vec::new();
             // Reported after the loop, in the order of the paths.
             let mut mismatched_interfaces = Vec::new();
             let mut skipped_interfaces = Vec::new();
             for (file, metadata) in source_files.iter() {
-                let namespace = package.namespace.to_owned();
-
                 let extension = file.extension().unwrap().to_str().unwrap();
-                let module_name = helpers::file_path_to_module_name(file, &namespace);
-
                 if helpers::is_implementation_file(extension) {
-                    match build_state.modules.entry(module_name.to_string()) {
-                        Entry::Occupied(mut entry) => {
-                            let module = entry.get_mut();
-                            match &mut module.source_type {
-                                // Its interface was met before it.
-                                SourceType::SourceFile(source_file)
-                                    if module.package_name == package.name
-                                        && &source_file.implementation.path == file =>
-                                {
-                                    source_file.implementation.last_modified = metadata.modified;
-                                    source_file.implementation.parse_dirty = true;
-                                }
-                                _ => duplicates.add(packages, &module_name, module, package.path.join(file)),
-                            }
+                    let module_name = helpers::file_path_to_module_name(file, &package.namespace);
+                    match build_state.modules.entry(module_name) {
+                        Entry::Occupied(entry) => {
+                            let file = package.path.join(file);
+                            duplicates.add(&packages, entry.key(), entry.get(), file);
                         }
                         Entry::Vacant(entry) => {
                             entry.insert(Module {
@@ -1411,79 +1429,45 @@ fn parse_packages_inner(build_state: &mut BuildState, packages: &AHashMap<String
                         }
                     }
                 } else {
-                    // remove last character of string: resi -> res
-                    let mut implementation_filename = file.to_owned();
-                    let extension = implementation_filename.extension().unwrap().to_str().unwrap();
-                    implementation_filename = match extension {
-                        "resi" => implementation_filename.with_extension("res"),
-                        _ => implementation_filename,
-                    };
-                    match source_files.get(&implementation_filename) {
-                        None => {
-                            let implementation = source_files
-                                .keys()
-                                .filter(|path| {
-                                    let extension = path.extension().and_then(|ext| ext.to_str());
-                                    matches!(extension, Some(ext) if helpers::is_implementation_file(ext))
-                                        && helpers::file_path_to_module_name(path, &namespace) == module_name
-                                })
-                                .min();
-                            match implementation {
-                                Some(implementation) => mismatched_interfaces.push((implementation, file)),
-                                None => skipped_interfaces.push(file),
-                            }
-                        }
-                        Some(_) => {
-                            build_state
-                                .modules
-                                .entry(module_name.to_string())
-                                .and_modify(|module| {
-                                    // Not on another file's module: that file
-                                    // and the implementation are duplicates.
-                                    if let SourceType::SourceFile(ref mut source_file) = module.source_type
-                                        && module.package_name == package.name
-                                        && source_file.implementation.path == implementation_filename
-                                    {
-                                        source_file.interface = Some(Interface {
-                                            path: file.to_owned(),
-                                            parse_state: ParseState::Pending,
-                                            compile_state: CompileState::Pending,
-                                            last_modified: metadata.modified,
-                                            parse_dirty: true,
-                                            compile_warnings: None,
-                                        });
-                                    }
-                                })
-                                .or_insert(Module {
-                                    deps_dirty: true,
-                                    source_type: SourceType::SourceFile(SourceFile {
-                                        gentype_annotations: [None; 2],
-                                        // this will be overwritten later
-                                        implementation: Implementation {
-                                            path: implementation_filename,
-                                            parse_state: ParseState::Pending,
-                                            compile_state: CompileState::Pending,
-                                            last_modified: metadata.modified,
-                                            parse_dirty: true,
-                                            compile_warnings: None,
-                                        },
-                                        interface: Some(Interface {
-                                            path: file.to_owned(),
-                                            parse_state: ParseState::Pending,
-                                            compile_state: CompileState::Pending,
-                                            last_modified: metadata.modified,
-                                            parse_dirty: true,
-                                            compile_warnings: None,
-                                        }),
-                                    }),
-                                    deps: AHashSet::new(),
-                                    dependents: AHashSet::new(),
-                                    package_name: package.name.to_owned(),
-                                    compile_dirty: true,
-                                    is_type_dev: metadata.is_type_dev,
-                                });
-                        }
+                    interfaces.push((file, metadata));
+                }
+            }
+            for (file, metadata) in interfaces {
+                let module_name = helpers::file_path_to_module_name(file, &package.namespace);
+                let implementation_filename = match file.extension().and_then(|ext| ext.to_str()) {
+                    Some("resi") => file.with_extension("res"),
+                    _ => file.to_owned(),
+                };
+                if !source_files.contains_key(&implementation_filename) {
+                    let implementation = source_files
+                        .keys()
+                        .filter(|path| {
+                            let extension = path.extension().and_then(|ext| ext.to_str());
+                            matches!(extension, Some(ext) if helpers::is_implementation_file(ext))
+                                && helpers::file_path_to_module_name(path, &package.namespace) == module_name
+                        })
+                        .min();
+                    match implementation {
+                        Some(implementation) => mismatched_interfaces.push((implementation, file)),
+                        None => skipped_interfaces.push(file),
                     }
+                    continue;
+                }
+                // Not on another file's module: that file and the
+                // implementation are duplicates.
+                if let Some(module) = build_state.modules.get_mut(&module_name)
+                    && module.package_name == package.name
+                    && let SourceType::SourceFile(source_file) = &mut module.source_type
+                    && source_file.implementation.path == implementation_filename
+                {
+                    source_file.interface = Some(Interface {
+                        path: file.to_owned(),
+                        parse_state: ParseState::Pending,
+                        compile_state: CompileState::Pending,
+                        last_modified: metadata.modified,
+                        parse_dirty: true,
+                        compile_warnings: None,
+                    });
                 }
             }
             skipped_interfaces.sort();
