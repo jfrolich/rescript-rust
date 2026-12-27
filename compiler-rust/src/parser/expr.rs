@@ -1156,9 +1156,9 @@ fn parse_parameter(p: &mut Parser<'_>) -> Option<super::core::FundefParameter> {
         } else {
             pat
         };
-        let mut pattern_attrs = attrs;
-        pattern_attrs.extend(pat.ppat_attributes);
-        pat.ppat_attributes = pattern_attrs;
+        // Its own attributes first, unlike those of `~name as pattern`
+        // (res_core.ml:1907).
+        pat.ppat_attributes.extend(attrs);
 
         // Check for default value (= expr) - this means it's a labeled param missing the ~
         if p.token == Token::Equal {

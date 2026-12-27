@@ -1,0 +1,20 @@
+// Of nested attributes on a parameter the inner ones are printed first.
+let inner = (@b @a x) => x
+let two = (@b @a x, y) => x
+let written = (@a @b x, @d @e @c _) => x
+let three = (@b @c @a x) => x
+let tuple = (@b @a (x, y)) => x
+let typed = (@b @a x: int) => x
+let unit = (@b @a ()) => 1
+let record = async (@b @a {x, y}) => x
+
+// Not those of an alias, a labelled parameter or a case.
+let alias = (@a (@b x) as y) => y
+let labelled = (@a @b @c ~x as {y}) => y
+let defaulted = (@a ~x=1, @c @b z) => x
+
+let case = x =>
+  switch x {
+  | @a @b Some(@c @d _) => 1
+  | @a @b None | Some(_) => 2
+  }
