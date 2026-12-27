@@ -4,6 +4,7 @@
 //! into the context the rest of the compile runs in.
 
 use super::super::decl::Decls;
+use super::super::expand::TypeTable;
 use super::super::foreign::{ForeignTypes, ForeignValue};
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::super::include::Includes;
@@ -58,6 +59,7 @@ pub(crate) struct Held<'a> {
     pub(crate) decls: &'a Decls,
     pub(crate) w: &'a WalkState,
     pub(crate) includes: &'a Includes,
+    pub(crate) types: &'a TypeTable,
     /// By `CoreTypeIdx`.
     pub(crate) annotations: &'a [CoreTypeRow],
     /// `ForeignTypes::values`.
@@ -95,6 +97,7 @@ impl<'a> Types<'a> {
             decls,
             w,
             includes,
+            types: &c.types,
             annotations: &st.rows,
             values: &st.foreign.values,
         };

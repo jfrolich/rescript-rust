@@ -14,8 +14,9 @@ use crate::parse_arena::{
     StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun,
-    RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
+    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, OpenDescription, OverrideFlag,
+    PexpApply, PexpBraces, PexpFun, RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding,
+    ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -45,7 +46,6 @@ pub(crate) enum Missing {
     Substitution,
     Async,
     LocallyAbstractType,
-    Sequence,
     Jsx,
     Template,
     Dict,
@@ -58,12 +58,9 @@ pub(crate) enum Missing {
     Assert,
     LocalException,
     LocalModule,
-    LocalOpen,
     Extension,
     /// A module of the unit, an alias too.
     Module,
-    /// `open M`, as an item.
-    Open,
     /// An exception: the item, and what no function here sees, `Rows::unbridged`. That is
     /// a `switch` with a case `exception _` or `exception e`, whose pattern has no mark, so
     /// that it would be a case of the value, and an exception that is built, `Not_found`
@@ -75,6 +72,11 @@ pub(crate) enum Missing {
     /// from the unit names it. The checker declines a path to one
     /// (`Declined::AbstractModule`), but not through an alias of the module around it,
     /// whose declaration is entered beside the type the alias spells.
+    ///
+    /// It gets no form and no exception until the checker tells the types of two modules
+    /// of one named module type apart when aliases lead to them: it takes them for one
+    /// type (`[Mid.Kj.C, Mid.Kv.C]` with `Kj = W.J`, `Kv = V.J`, `W: S` and `V: S`), and
+    /// only this reason sends such a unit to today's checker, which refuses it.
     Unnamed,
 }
 
@@ -95,6 +97,8 @@ pub(in crate::tc) enum Form<'a> {
     SetField(ExprIdx, Located<LidentIdx>, ExprIdx),
     Tuple(ExprList),
     Array(ExprList),
+    Sequence(ExprIdx, ExprIdx),
+    Open(OverrideFlag, Located<LidentIdx>, ExprIdx),
 }
 
 /// Whether each `let` has its type beside the pattern, if any, and none of its own
@@ -157,7 +161,7 @@ pub(in crate::tc) fn expression<'a>(
         | Parsed::Pexp_object_set(_)
         | Parsed::Pexp_object_literal(_) => Missing::Object,
         Parsed::Pexp_coerce(_) => Missing::Coercion,
-        Parsed::Pexp_sequence(..) => Missing::Sequence,
+        Parsed::Pexp_sequence(first, rest) => return Ok(Form::Sequence(*first, *rest)),
         Parsed::Pexp_jsx_element(_) => Missing::Jsx,
         Parsed::Pexp_template(_) | Parsed::Pexp_tagged_template(_) => Missing::Template,
         Parsed::Pexp_dict(_) => Missing::Dict,
@@ -178,7 +182,7 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_newtype(_) => Missing::LocallyAbstractType,
         Parsed::Pexp_pack(_) => Missing::Package,
         Parsed::Pexp_letmodule(_) => Missing::LocalModule,
-        Parsed::Pexp_open(_) => Missing::LocalOpen,
+        Parsed::Pexp_open(parts) => return Ok(Form::Open(parts.0, parts.1, parts.2)),
         Parsed::Pexp_extension(_) => Missing::Extension,
     })
 }
@@ -290,6 +294,7 @@ pub(in crate::tc) enum ItemForm<'a> {
     Values(RecFlag, &'a [ValueBinding]),
     Evaluated(ExprIdx, &'a Attributes),
     Declared(&'a ValueDescription),
+    Open(&'a OpenDescription),
     /// The codecs of a type (decision 231): `rows::derived` makes their table.
     Derived(DerivedIdx),
     Nothing,
@@ -307,10 +312,10 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
             return Ok(ItemForm::Evaluated(expression, attributes));
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
+        Item::Open(open) => return Ok(ItemForm::Open(open)),
         Item::Derived(item) => return Ok(ItemForm::Derived(item)),
         Item::Nothing | Item::Warnings(_) => return Ok(ItemForm::Nothing),
         Item::Module(_) => Missing::Module,
-        Item::Open(_) => Missing::Open,
         Item::Exception(_) => Missing::Exception,
         Item::Declined(_) => Missing::Item,
     })
