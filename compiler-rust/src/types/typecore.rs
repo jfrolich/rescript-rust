@@ -1515,6 +1515,10 @@ pub struct TypeCheckContext<'a> {
     pub(crate) deprecated_function_call: bool,
     /// Mirrors OCaml's Clflags.transparent_modules from `-no-alias-deps`.
     pub transparent_modules: bool,
+    /// What each `-open` of the unit resolved to, in order: a name may come
+    /// from an earlier open. Set with the initial environment, read by
+    /// [`super::unit_reads`].
+    pub command_line_opens: Vec<Path>,
     /// Whether the module being typed is in the body of an applicative
     /// functor, which may make no types of its own: `funct_body` of
     /// `type_module` (typemod.ml:1256).
@@ -1682,6 +1686,7 @@ impl<'a> TypeCheckContext<'a> {
             experimental_let_unwrap: false,
             deprecated_function_call: false,
             transparent_modules: false,
+            command_line_opens: Vec::new(),
             in_applicative_functor_body: false,
         }
     }
