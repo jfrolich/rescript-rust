@@ -9543,9 +9543,13 @@ pub struct InProcessPreJsCompileResult {
     pub derived_census: Option<Box<crate::derived_census::Census>>,
     /// The unit's Lambda program, or None when compilation stopped after typing.
     pub lowered_lambda: Option<crate::lambda::arena::LamProgram>,
-    /// The modules the program references, whose `.cmj` metadata the JS
-    /// backend may read.
+    /// The modules the program references (`required_modules`,
+    /// compiler/core/lam_compile_main.ml:257-284).
     pub possible_required_modules: AHashSet<ModuleId>,
+    /// The units the program's dynamic imports name, one entry per import.
+    /// `required_modules` leaves them out, and so must
+    /// `possible_required_modules`: a unit in it is imported for its effects.
+    pub imported_units: Vec<crate::name::Name>,
     /// The paths through module fields to the nested `make` functions the
     /// final signature exports (`Translmod.flat_make_paths`).
     pub flat_make_paths: Vec<crate::lambda::FlatMakePath>,
@@ -9593,6 +9597,22 @@ pub struct InProcessPreJsCompileResult {
     /// The collector the check of this unit reports to
     /// ([`CompilerOptions::derived_differences`]).
     pub derived_differences: Option<DerivedDifferences>,
+}
+
+impl InProcessPreJsCompileResult {
+    /// The units whose `.cmj` metadata the JS backend may read: it must not run
+    /// before theirs is final. A dynamic import counts, for its unit is asked
+    /// whether it is pure (`populate_required_modules`,
+    /// compiler/core/lam_compile_env.ml:146-153). For the units that an inlined
+    /// body names see `ModuleRegistry::running_units_behind`.
+    /// Cost: one step per module referenced and per dynamic import. A unit can
+    /// come more than once.
+    pub fn backend_units(&self) -> impl Iterator<Item = crate::name::Name> + '_ {
+        self.possible_required_modules
+            .iter()
+            .map(|module| module.id.name_atom())
+            .chain(self.imported_units.iter().copied())
+    }
 }
 
 /// The `.cmj` metadata of an in-process compile, available after the JS
@@ -11731,6 +11751,7 @@ fn compile_until_js(
         raw_warnings,
         raw_diagnostic,
         raw_possible_required_modules,
+        imported_units,
         flat_make_paths,
         lam_locs,
     ) = match crate::timing::measure(crate::timing::Phase::Lambda, || {
@@ -11793,6 +11814,7 @@ fn compile_until_js(
         let raw_warnings = raw_converter.take_warnings();
         let raw_diagnostic = raw_converter.take_diagnostic();
         let possible_required_modules = raw_converter.take_possible_required_modules();
+        let imported_units = raw_converter.take_imported_units();
         let flat_make_paths = raw_converter.take_flat_make_paths();
         let lam_locs = raw_converter.take_lam_locs();
         tctx.derived_census = raw_converter.derived_census.take();
@@ -11802,6 +11824,7 @@ fn compile_until_js(
             raw_warnings,
             raw_diagnostic,
             possible_required_modules,
+            imported_units,
             flat_make_paths,
             lam_locs,
         ))
@@ -11991,6 +12014,7 @@ fn compile_until_js(
         derived_census: tctx.derived_census.take(),
         lowered_lambda: Some(lowered_lambda),
         possible_required_modules,
+        imported_units,
         flat_make_paths,
         ident_stamp_at_js_boundary,
         file_directives: Vec::new(),
