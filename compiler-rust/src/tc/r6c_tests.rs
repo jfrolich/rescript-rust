@@ -3665,7 +3665,9 @@ fn matches_on_gadts_are_linear() {
     let list = |n: usize, sep: &str, one: &dyn Fn(usize) -> String| {
         (0..n).map(one).collect::<Vec<_>>().join(sep)
     };
-    let shapes: &[(&str, &dyn Fn(usize) -> String, u64)] = &[
+    /// Its name, the unit of a size, and the most steps an element.
+    type Shape<'a> = (&'a str, &'a dyn Fn(usize) -> String, u64);
+    let shapes: &[Shape<'_>] = &[
         (
             "cases with an equation each",
             &|n| {
