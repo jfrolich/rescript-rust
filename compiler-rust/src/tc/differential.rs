@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use super::outside::{Completion, DeclMatch, Outside};
 use super::bridge::from_old::{Input, from_old};
-use super::expand::{ExpandMode, TypeTable};
+use super::expand::{ExpandMode, Scope, TypeTable};
 use super::graph::{ARROW, CONSTR, GENERIC, Mode, NONE, Node, TUPLE, Ty, VAR};
 use super::unify::{Checker, Clash};
 use super::segment::{PathRow, SchemeRoot, Segment, SignatureKind};
@@ -382,8 +382,8 @@ pub(crate) enum Op {
     /// 1 of the second field) at the current level: an open row whose one
     /// field is `Reither (_, _, true, ref None)`, with the operand as its
     /// argument when bit 2 is set. With bit 3 the row is over the row
-    /// variable of the operand, when that is a variant: two variants with
-    /// one row variable. [`PARTIAL`].
+    /// variable of the operand, when that is a variant with one: two variants
+    /// with one row variable. [`PARTIAL`].
     Tag(u16, u8),
 }
 
@@ -1132,9 +1132,10 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                     follow.push(if rng.below(2) == 0 { Op::Generalize(next) } else { Op::GeneralizeStructure(next) });
                     Op::Tag(a, rng.below(8) as u8)
                 }
-                // Two variants over one row variable, copied together. No
-                // other operation of a case sees them: the plain copy
-                // makes two variants of them, OCaml's one (section 8.14).
+                // Two variants over one row variable, copied together by
+                // each of the copies, and a tag given to the first of the
+                // two in the copy: OCaml's copy has one variant, so the
+                // other has the tag too (section 8.14). The case ends there.
                 9 | 10 => {
                     let mut end = vec![Op::BeginDef, Op::Instance(value)];
                     let part = next + 1;
@@ -1149,7 +1150,19 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                         1 => Op::GeneralizeStructure(part + 2),
                         _ => Op::Var,
                     });
-                    end.push(Op::Partial(part + 2));
+                    let (copied, source) = (part + 3, part + 2);
+                    match rng.below(4) {
+                        0 => end.push(Op::Partial(source)),
+                        copy => {
+                            end.push(if copy == 1 { Op::Correct(source) } else { Op::Copy(source) });
+                            end.extend([
+                                Op::Copy(copied),
+                                Op::Child(copied + 1, 0),
+                                Op::Tag(a, rng.below(8) as u8),
+                                Op::Unify(copied + 2, copied + 3),
+                            ]);
+                        }
+                    }
                     ops.extend(end);
                     return ops;
                 }
@@ -1751,7 +1764,12 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
                 let operand = operands[operand as usize];
                 let row_more = match *ctx.get_desc(ctx.repr(operand)) {
                     TypeDesc::Tvariant(row) if flags & 8 != 0 => {
-                        ctx.repr(crate::types::btype::row_more(ctx, &ctx.row_desc(row)))
+                        let more = ctx.repr(crate::types::btype::row_more(ctx, &ctx.row_desc(row)));
+                        if matches!(&*ctx.get_desc(more), TypeDesc::Tvar(..)) {
+                            more
+                        } else {
+                            ctx.new_var(None)
+                        }
                     }
                     _ => ctx.new_var(None),
                 };
@@ -2422,10 +2440,7 @@ impl New {
             row.flags |= NEWTYPE;
             row.newtype = types.newtypes.len() as u32 - 1;
             if level > 1 {
-                if row.scope == 0 {
-                    types.scoped += 1;
-                }
-                row.scope = level;
+                types.give_level(index as u32, level);
             }
         }
         let pools = &self.segment.signature;
@@ -2496,11 +2511,7 @@ impl New {
             let Some(offset) = LATE.iter().position(|late| *late == self.string(name)) else {
                 continue;
             };
-            let row = &mut self.checker.types.rows[index];
-            if row.scope == 0 {
-                self.checker.types.scoped += 1;
-            }
-            row.scope = 2 + offset as u32;
+            self.checker.types.give_level(index as u32, 2 + offset as u32);
         }
     }
 
@@ -2676,8 +2687,11 @@ impl New {
                 let c = &mut self.checker;
                 let root = c.g.repr(operand);
                 let node = c.g.nodes[root.0 as usize];
-                let more = if flags & 8 != 0 && c.is_variant(node) {
-                    c.end_of_row(node).2
+                let end = (flags & 8 != 0 && c.is_variant(node)).then(|| c.end_of_row(node).2);
+                let more = if let Some(end) = end
+                    && c.g.nodes[end.0 as usize].tag() == VAR
+                {
+                    end
                 } else {
                     let level = c.g.level;
                     c.g.push(Node { head: super::graph::VAR, level, a: NONE, b: 0 })
@@ -3285,7 +3299,7 @@ pub(crate) fn run_new(program: &Program, plan: impl Into<Plan>, ops: &[Op], faul
     }
     if fault == Fault::NoScopes {
         for row in &mut new.checker.types.rows {
-            row.scope = 0;
+            row.scope = Scope::NONE;
         }
         new.checker.types.scoped = 0;
     }
@@ -3863,17 +3877,14 @@ mod tests {
         assert!(coverage.deep_traces >= 200, "{coverage:?}");
     }
 
-    /// 10,000 cases with late types, in `Mode::Success`. Three seeds differ
-    /// (section 8.6, decision 13): 16000145 is the old checker's nullary
-    /// shortcut lowering without the environment, where OCaml's expands a
-    /// type below its scope (`update_level !env t1.level t2`,
-    /// compiler/ml/ctype.ml:2255); 49000200 and 49000205 are the retry of
+    /// 10,000 cases with late types, in `Mode::Success`. Two seeds differ
+    /// (section 8.6, decision 13): 49000200 and 49000205 are the retry of
     /// `update_level` forgetting the memos (`backtrack snap`,
     /// ctype.ml:638-639 and btype.ml:773-781) so that unify2's second
     /// expansion is a new node.
     #[test]
     fn scoped_plan_agrees_on_generated_cases() {
-        let known = [16_000_145, 49_000_200, 49_000_205];
+        let known = [49_000_200, 49_000_205];
         let coverage = run_cases_except(Plan::new(Tier::Full, SCOPED), &known);
         assert!(coverage.failures >= 2_000, "{coverage:?}");
         let known = [49_000_183];

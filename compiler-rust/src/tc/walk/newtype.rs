@@ -92,15 +92,15 @@ impl<'a> Walker<'a> {
             level,
             expansion_level: level,
         });
+        let scope = c.types.add_scope(level);
         c.types.rows.push(TypeInfo {
             manifest: NONE,
-            scope: level,
+            scope,
             newtype,
             arity: 0,
             flags: NEWTYPE | LOCAL,
             reserved: PLAIN_PARAMS,
         });
-        c.types.scoped += 1;
         self.decls.rows.resize(type_index as usize, NO_DECL);
         self.decls.rows.push(DeclRow {
             kind: ABSTRACT,

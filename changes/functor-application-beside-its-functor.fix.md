@@ -1,0 +1,1 @@
+- Accept a module compared with its own `module type of` when it holds a functor and an application of it (`module F = ...`, `module A = F(E)`).

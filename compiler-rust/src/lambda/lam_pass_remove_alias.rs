@@ -121,7 +121,8 @@ pub fn simplify_alias(
     let id_gen = meta.id_gen.clone();
     // lam_pass_remove_alias.ml:57-61: inlining keeps the reads of assigned
     // variables in order (see `lam_beta_reduce`). Only SROA, which runs
-    // later, makes assignments now, so this is usually empty.
+    // later, makes assignments, and a body of another module that has one is
+    // not inlined, so this is empty.
     let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(a, lam);
     let result = Simplifier {
         ident_tbl: &mut meta.ident_tbl,

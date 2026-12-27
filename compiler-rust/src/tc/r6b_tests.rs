@@ -572,6 +572,49 @@ const PATTERNS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("let f = x => switch x { | #a(o) => o[\"x\"] | #b => 2 }", None),
     // A tag of a record.
     ("type p = {x: int}\nlet f = x => switch x { | #a({x: 1}) => 1 | #a({x: _}) => 2 | #b => 3 }", None),
+    // A match closes a weak row, which is then static.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 }", None),
+    // Its tag written again ends the row, as any use of it would.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 }\nlet s = () => q.contents = #b", None),
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 }\nlet w = [q.contents, #b]", None),
+    // With an argument.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b(1)}\nlet v = switch q.contents { | #b(x) => x }", None),
+    // An array.
+    ("let q = [#b]\nlet v = switch q { | [#b] => 1 | [] => 2 }", None),
+    // Beside a weak variable that an abbreviation drops, which is asked again.
+    ("type c<'a> = {mutable contents: 'a}\ntype e<'a> = int\nexternal e: c<'a> => e<'a> = \"%identity\"\nlet p = (e({contents: None}), {contents: #a})\nlet v = switch p { | (_, x) => switch x.contents { | #a => 1 } }", None),
+    // The same, left open.
+    ("type c<'a> = {mutable contents: 'a}\ntype e<'a> = int\nexternal e: c<'a> => e<'a> = \"%identity\"\nlet p = (e({contents: None}), {contents: #a})\nlet v = switch p { | (_, x) => switch x.contents { | #a => 1 | _ => 2 } }", Some((ErrorKind::NonGeneralizable, "4:5"))),
+    // A tag that may be absent leaves it weak.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 | #c => 2 }", Some((ErrorKind::NonGeneralizable, "2:5"))),
+    // So does a match that is left open.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #b}\nlet v = switch q.contents { | #b => 1 | _ => 2 }", Some((ErrorKind::NonGeneralizable, "2:5"))),
+];
+
+/// A program for each place where OCaml asks `static_row` that one reaches (the table in
+/// CHECKER_REWRITE.md), as [`EXPRESSIONS`]: a row that a match closed has a variable at
+/// its end, which counts for nothing.
+const STATIC_ROWS: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    // The end of a unification, ctype.ml:2629.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\nlet r = {contents: #a}\nlet w = [q, r]", None),
+    // A tag written where the row has it.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\nlet w = [q.contents, #a]", None),
+    // A coercion, ctype.ml:3503.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\nlet w = (q.contents :> [#a | #b])", None),
+    // A copy of the type matched, subst.ml:192.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\nlet f = x => switch (q.contents, x) { | (#a, #b) => 1 | (#a, #c) => 2 }\nlet g = (x: [< #b | #c]) => switch (q, x) { | (y, #b) => y.contents | (y, #c) => y.contents }", None),
+    // A tag that is absent later, typecore.ml:2398.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 | #b => 2 }\nlet w = (q.contents: [#a])", Some((ErrorKind::PatternTypeClash, "3:41-42"))),
+    // The parameters of an abbreviation, ctype.ml:2433.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\ntype t<'a> = [#x('a)]\nlet f = (x: t<'z>, y: 'z) => y\nlet w = f(#x(q.contents), q.contents)", None),
+    // The name of a declared row, datarepr.ml:305.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\ntype t = [#a]\nlet f = (x: t) => switch x { | #...t as y => (x, y) }\nlet w = f(q.contents)", None),
+    // In a field that is polymorphic.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a}\nlet v = switch q.contents { | #a => 1 }\ntype p<'r> = {f: 'a. 'a => 'r}\nlet w = {f: _ => q.contents}", None),
+    // Inside a row.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a({contents: #b})}\nlet v = switch q.contents { | #a(x) => switch x.contents { | #b => 1 } }", None),
+    // Inside a row, still open.
+    ("type c<'a> = {mutable contents: 'a}\nlet q = {contents: #a({contents: #b})}\nlet v = switch q.contents { | #a(_) => 1 }", Some((ErrorKind::NonGeneralizable, "2:5"))),
 ];
 
 /// Three and more uses of one value (decision 151), and the names of row
@@ -957,6 +1000,11 @@ fn expressions_have_ocamls_verdict_and_todays_types() {
 }
 
 #[test]
+fn static_rows_have_ocamls_verdict_and_todays_types() {
+    as_ocaml(STATIC_ROWS);
+}
+
+#[test]
 fn an_instance_joins_the_variants_of_one_row() {
     as_ocaml(JOINED);
     for &row in GIVEN_BACK {
@@ -1034,10 +1082,29 @@ fn each_case_has_an_instance_of_its_own() {
     as_ocaml(INSTANCES);
 }
 
+/// The text of values without the names of their rows (` name=Far.c<..>`).
+fn unnamed(text: &str) -> String {
+    let mut parts = text.split(" name=");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let mut depth = 0;
+        let end = part.find(|c| {
+            depth += i32::from(c == '<') - i32::from(c == '>');
+            c == '>' && depth == 0
+        });
+        out.push_str(&part[end.expect("a name ends in its arguments") + 1..]);
+    }
+    out
+}
+
 /// Rows of another unit whose tags may be absent: a published row says nothing of
 /// the slot of a tag's reference, which `ForeignTypes::variant` gives when the row
 /// enters. Matched, coerced, spread, opened, closed and copied, each pair of uses in
-/// both orders: today's verdict and types.
+/// both orders: today's verdict, and today's types but for the names of the rows. OCaml
+/// names the variant of every type of another unit (compiler/ml/datarepr.ml:299-309),
+/// keeps the name in a coercion that changes no argument (compiler/ml/ctype.ml:3534) and
+/// passes it on (2570-2582); today's checker leaves some out. The names of the first five
+/// programs are OCaml's.
 #[test]
 fn rows_of_other_units_have_todays_types() {
     let library = Library::new(&[(
@@ -1094,12 +1161,26 @@ fn rows_of_other_units_have_todays_types() {
         "let f = (x: Far.r<[< #a(int) | #k]>) => Far.closed(x.s)",
         "let rec f = x => switch Far.same(x) { | #a(_) => f(#k) | #b(_) => f(x) | #k => 1 }",
     ];
+    for (body, named) in [
+        ("Far.closed((x :> Far.c))", true),
+        ("{let a = switch x { | #...Far.c => 1 }; (a, Far.closed((x :> Far.c)))}", true),
+        ("switch x { | #...Far.c => 1 }", true),
+        ("Far.closed(x)", false),
+        ("Far.closed(Far.same(x))", false),
+    ] {
+        let new = new_values(&mut side, &format!("let f = x => {body}"), WAYS[0]);
+        assert_eq!(format!("{new:?}").contains("name=Far.c<"), named, "{body}: {new:?}");
+    }
     let mut agree = |text: String| {
         let today = old_values_in(&library.registry, &[], &text);
         for ways in WAYS {
             let new = new_values(&mut side, &text, ways);
             assert!(!matches!(new, Verdict::Declined(_)), "{text}: {new:?}");
-            assert_eq!(new, today, "{text}");
+            let [new, today] = [&new, &today].map(|values| format!("{values:?}"));
+            assert_eq!(unnamed(&new), unnamed(&today), "{text}");
+            if new != today {
+                println!("named otherwise: {text:?} {new}");
+            }
         }
         matches!(today, Verdict::Accepted(_))
     };

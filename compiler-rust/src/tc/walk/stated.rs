@@ -58,7 +58,7 @@ impl Walker<'_> {
         let arena = self.annot.arena;
         let paths = std::cell::RefCell::new(SmallVec::<[LidentIdx; 2]>::new());
         let work = &mut self.w.pats.work;
-        any_pattern(arena, std::iter::once(pattern), work, |pattern| {
+        any_pattern(arena, std::iter::once(pattern), work, |pattern, _| {
             if let PatternDesc::Ppat_construct(lid, _) = pattern
                 && let Longident::Ldot(..) = arena.get_longident(lid.txt)
             {

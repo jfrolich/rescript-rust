@@ -95,13 +95,22 @@ impl Checker {
     fn partial_child(&mut self, call: &mut Partial, child: Ty) -> Ty {
         let source = self.g.repr(child);
         let forward = self.g.forward[source.0 as usize];
+        let node = self.g.nodes[source.0 as usize];
         if forward.generation == self.g.copy_generation {
             // `Tsubst ty -> ty`.
-            return self.forwarded(forward.target);
+            if forward.target & ROW_COPIED == 0 || !self.is_variant(node) {
+                return self.forwarded(forward.target);
+            }
+            // A node inside the chain of a copied row. OCaml marks the row
+            // variable alone, so this one is asked for its level first, and
+            // only when it is copied it is that row's variant (`ty.desc <-
+            // Tsubst ty2`, 809).
+            if node.level == GENERIC || self.partial_holds(call, source) {
+                return Ty(forward.target & !ROW_COPIED);
+            }
         }
         #[cfg(test)]
         super::steps::tick();
-        let node = self.g.nodes[source.0 as usize];
         let level = self.g.level;
         if node.level != GENERIC && !self.partial_holds(call, source) {
             #[cfg(test)]
@@ -210,15 +219,6 @@ impl Checker {
                         node.tag() == VAR && node.level == GENERIC
                     })
                 };
-                // The variables of a polymorphic type before its body, which
-                // may be reached through a row that ends in one
-                // (btype.ml:537-539).
-                if descriptor == Some(ExtraDescriptor::Poly) {
-                    for index in 1..node.arity() {
-                        let univar = self.g.lists[(node.b + index) as usize];
-                        self.partial_child(call, univar);
-                    }
-                }
                 filled.b = self.g.lists.len() as u32;
                 if memo != 0 {
                     self.g.lists.push(Ty(super::graph::NONE));
@@ -260,6 +260,8 @@ impl Checker {
     ///
     /// O(fields + chain), one step a field, plus one more a field for a
     /// closed row that is not fixed; the row [`Checker::copy_flat_row`] makes.
+    /// The nodes of the chain are forwarded as its row variable is, so that
+    /// the next variant that leads into it stops there.
     fn partial_row(
         &mut self,
         call: &mut Partial,
@@ -267,17 +269,29 @@ impl Checker {
         node: Node,
         copy: Ty,
     ) -> Option<Node> {
-        let (mut last, last_node, more) = self.end_of_row(node);
-        let rest = self.g.nodes[more.0 as usize];
-        let forward = self.g.forward[more.0 as usize];
-        let met = forward.generation == self.g.copy_generation;
-        if met && forward.target & ROW_COPIED != 0 {
-            let variant = Ty(forward.target & !ROW_COPIED);
-            self.g.nodes[copy.0 as usize] = super::expand::link_node(node, variant);
+        let mut last_node = node;
+        let (more, rest, forward) = loop {
+            let (more, rest) = self.next_row(last_node);
+            let forward = self.g.forward[more.0 as usize];
+            if forward.generation == self.g.copy_generation && forward.target & ROW_COPIED != 0 {
+                let variant = Ty(forward.target & !ROW_COPIED);
+                self.g.nodes[copy.0 as usize] = super::expand::link_node(node, variant);
+                #[cfg(test)]
+                arms::count(arms::Arm::RowAgain);
+                return None;
+            }
+            if !self.is_variant(rest) {
+                break (more, rest, forward);
+            }
             #[cfg(test)]
-            arms::count(arms::Arm::RowAgain);
-            return None;
-        }
+            super::steps::tick();
+            last_node = rest;
+        };
+        let ExtraDescriptor::Variant(row) = self.extras.descriptors[last_node.a as usize] else {
+            unreachable!("a variant node");
+        };
+        let mut last = self.extras.variants[row as usize];
+        let met = forward.generation == self.g.copy_generation;
         let (keep, level) = (rest.level != GENERIC, self.g.level);
         let univar = self.is_univar(more);
         let mut new_more = if met {
@@ -315,10 +329,19 @@ impl Checker {
         // the fields. `copy_flat_row` puts `new_more` in the next list slot,
         // where [`Checker::partial_child`] reads it.
         self.g.nodes[copy.0 as usize].b = self.g.lists.len() as u32;
-        self.g.forward[more.0 as usize] = Forward {
+        let claim = Forward {
             generation: self.g.copy_generation,
             target: copy.0 | ROW_COPIED,
         };
+        self.g.forward[more.0 as usize] = claim;
+        let (mut at, mut inner) = self.next_row(node);
+        while self.is_variant(inner) {
+            // One that is a type of its own has a copy in the queue.
+            if self.g.forward[at.0 as usize].generation != claim.generation {
+                self.g.forward[at.0 as usize] = claim;
+            }
+            (at, inner) = self.next_row(inner);
+        }
         let kept = if keep { rest.level } else { super::graph::NONE };
         let how = FlatRow {
             last,

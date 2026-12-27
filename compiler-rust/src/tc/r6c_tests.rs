@@ -4,7 +4,7 @@
 
 use super::arms::ArmId;
 use super::decl::DeclErrorKind;
-use super::decl_oracle::{Library, NewSide, Rng, Verdict, parsed, unit_of};
+use super::decl_oracle::{Library, NewSide, Rng, Verdict, old_judge, parsed, unit_of};
 use super::member_oracle::PROMISES;
 use super::r6b_tests::{as_ocaml, as_ocaml_in};
 use super::r6e_tests::{Says, compiled};
@@ -70,16 +70,6 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("type m<'a>\ntype rec t<_> = C('b): t<m<'c>>", Accepts),
     ("type rec t<_> = C('b): t<array<'c>>", Accepts),
     ("type d<'a> = int\ntype rec t<_> = C('b): t<d<'b>>", Refuses),
-    // A constraint is asked of a result and of an argument.
-    (
-        "type rec c<'a> = C(int): c<int> constraint 'a = int",
-        Accepts,
-    ),
-    (
-        "type rec c<'a> = C(int): c<string> constraint 'a = int",
-        Refuses,
-    ),
-    ("type rec c<'a> = C('a): c<'a> constraint 'a = int", Refuses),
     // Immediate: no constructor has an argument.
     (
         "@immediate type rec i<_> = P: i<int> | Q: i<string>",
@@ -128,6 +118,37 @@ fn stated_results_have_ocamls_answers() {
     let registry = ModuleRegistry::new();
     for (text, ocaml) in PROGRAMS {
         matches(&registry, &format!("{G}{text}\n"), *ocaml);
+    }
+}
+
+/// A constraint is asked of a result and of an argument. A build declines each
+/// ([`Declined::ConstrainedRecursion`]); the answer is that of the checks.
+#[test]
+fn a_constraint_is_asked_of_a_result() {
+    let registry = ModuleRegistry::new();
+    let mut side = NewSide::new();
+    for (text, ocaml) in [
+        (
+            "type rec c<'a> = C(int): c<int> constraint 'a = int",
+            Accepts,
+        ),
+        (
+            "type rec c<'a> = C(int): c<string> constraint 'a = int",
+            Refuses,
+        ),
+        ("type rec c<'a> = C('a): c<'a> constraint 'a = int", Refuses),
+    ] {
+        let says = compiled(&registry, text);
+        assert!(
+            matches!(says, Says::Declined(Declined::ConstrainedRecursion)),
+            "{text}\n{says:?}"
+        );
+        let (checked, _) = side.check_with_arena(text);
+        side.reset();
+        match ocaml {
+            Accepts => assert!(checked.is_ok(), "{text}\n{checked:?}"),
+            Refuses => assert_eq!(checked, Err(Stop::Error), "{text}"),
+        }
     }
 }
 
@@ -293,8 +314,8 @@ fn errors_and_warning_62_stand_where_ocaml_has_them() {
     side.reset();
 }
 
-/// A type over `'v0` to `'v2`; the group's types have two parameters. The first of
-/// `t2` is constrained.
+/// A type over `'v0` to `'v2`; the types `t0` to `t2` have two parameters. The
+/// first of `t2` is constrained, but in [`Place::Plain`].
 fn ty(rng: &mut Rng, depth: u32) -> String {
     let below = |rng: &mut Rng| ty(rng, depth.saturating_sub(1));
     match rng.below(if depth == 0 { 6 } else { 15 }) {
@@ -314,12 +335,26 @@ fn ty(rng: &mut Rng, depth: u32) -> String {
     }
 }
 
-fn unit(rng: &mut Rng) -> String {
-    let mut text = String::from(
-        "type abstract<'a>\n\
+/// Where `t2` stands, whose parameter has a constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// In the group of `t0` and `t1`: a build declines it.
+    Group,
+    /// Not constrained in the group, which names a type with a constraint: a build
+    /// declines it when the translation comes to that use.
+    Used,
+    /// In the group, without its constraint.
+    Plain,
+    /// Before the group, which it does not name.
+    Before,
+}
+
+fn unit(rng: &mut Rng) -> (String, Place) {
+    const PARTS: &str = "type abstract<'a>\n\
          type drops<'a> = int\n\
-         type elements<'a> = ('b, 'b) constraint 'a = array<'b>\n",
-    );
+         type elements<'a> = ('b, 'b) constraint 'a = array<'b>\n\
+         type both<'a, 'b> = {both: ('a, 'b)}\n";
+    let mut text = String::new();
     let count = 1 + rng.below(2);
     for index in 0..2 {
         text += if index == 0 { "type rec" } else { "and" };
@@ -348,7 +383,7 @@ fn unit(rng: &mut Rng) -> String {
     let uses: Vec<&str> = (0..rng.below(3))
         .map(|_| uses[rng.below(5) as usize])
         .collect();
-    text += &match rng.below(2) {
+    let constrained = match rng.below(2) {
         0 => {
             let fields: Vec<String> = uses
                 .iter()
@@ -356,35 +391,93 @@ fn unit(rng: &mut Rng) -> String {
                 .map(|(at, ty)| format!(", f{at}: {ty}"))
                 .collect();
             format!(
-                "and t2<{sign}'v0, 'v1> = {{f: {}{}}}",
+                " t2<{sign}'v0, 'v1> = {{f: {}{}}}",
                 ty(rng, 1).replace("'v2", "'v1"),
                 fields.concat()
             )
         }
         _ => {
             let args: Vec<String> = uses.iter().map(|ty| format!(", {ty}")).collect();
-            format!("and t2<{sign}'v0, 'v1> = C20('v1{}) | C21", args.concat())
+            format!(" t2<{sign}'v0, 'v1> = C20('v1{}) | C21", args.concat())
         }
     };
-    text + " constraint 'v0 = array<'v2>\n"
+    const CONSTRAINT: &str = " constraint 'v0 = array<'v2>\n";
+    // Whether `group`, without a constraint of its own, names a type with one.
+    let or_declined = |group: &str, place| {
+        let constrained: &[&str] = match place {
+            Place::Before => &["elements<", "t2<"],
+            _ => &["elements<"],
+        };
+        match constrained.iter().any(|used| group.contains(used)) {
+            true => Place::Used,
+            false => place,
+        }
+    };
+    match rng.below(8) {
+        0 => (
+            format!("{PARTS}{text}and{constrained}{CONSTRAINT}"),
+            Place::Group,
+        ),
+        1..=3 => {
+            let group = format!("{text}and{}\n", constrained.replace("'v2", "'v1"));
+            let place = or_declined(&group, Place::Plain);
+            (format!("{PARTS}{group}"), place)
+        }
+        _ => {
+            let (name, body) = constrained.split_once(" = ").expect("a declaration");
+            let body = ["t0<", "t1<", "t2<"]
+                .iter()
+                .fold(body.to_string(), |body, used| body.replace(used, "both<"));
+            let text = match rng.below(4) {
+                0 => text,
+                _ => text.replace("t2<", "both<"),
+            };
+            (
+                format!("{PARTS}type{name} = {body}{CONSTRAINT}{text}"),
+                or_declined(&text, Place::Before),
+            )
+        }
+    }
 }
 
-/// 2,000 groups of two types, against today's checker: the verdict, and all that is
-/// published (variances, immediacy, arguments and results).
+/// 3,000 groups, against today's checker: the verdict, and all that is published
+/// (variances, immediacy, arguments and results). A build declines exactly the groups
+/// that have a constraint or name a type with one, but for an error before that, and the verdict of the checks, which
+/// tests alone ask for, is compared.
 #[test]
 fn generated_groups_agree_with_todays_checker() {
     let registry = ModuleRegistry::new();
-    let (mut accepted, mut refused) = (0, 0);
-    for seed in 0..2_000 {
-        let text = unit(&mut Rng(seed));
-        match compiled(&registry, &text) {
-            Says::Accepted(_) => accepted += 1,
-            Says::Refused(_) => refused += 1,
-            says => panic!("{text}\n{says:?}"),
-        }
+    let mut side = NewSide::new();
+    // By place of the constrained type, and there: accepted, refused.
+    let mut verdicts = [[0; 2]; 4];
+    for seed in 0..3_000 {
+        let (text, place) = unit(&mut Rng(seed));
+        let accepted = match (place, compiled(&registry, &text)) {
+            (Place::Group | Place::Used, Says::Declined(Declined::ConstrainedRecursion)) => {
+                let new = side.check(&text);
+                side.reset();
+                let old = old_judge(&text);
+                match (new, old) {
+                    (Ok(_), Verdict::Accepted(_)) => true,
+                    (Err(Stop::Error), Verdict::Rejected) => false,
+                    (new, old) => panic!("{text}\nnew: {new:?}\ntoday: {old:?}"),
+                }
+            }
+            (Place::Plain | Place::Before, Says::Accepted(_)) => true,
+            (Place::Used | Place::Plain | Place::Before, Says::Refused(_)) => false,
+            (place, says) => panic!("{place:?}\n{text}\n{says:?}"),
+        };
+        verdicts[place as usize][usize::from(!accepted)] += 1;
     }
-    println!("accepted {accepted}, refused {refused}");
-    assert!(accepted >= 300 && refused >= 300, "{accepted} {refused}");
+    println!("by place, accepted and refused: {verdicts:?}");
+    let [_, _, plain, before] = verdicts;
+    for compared in [plain, before] {
+        assert!(compared.iter().all(|&count| count >= 100), "{verdicts:?}");
+    }
+    assert!(
+        (0..2).all(|at| plain[at] + before[at] >= 300),
+        "{verdicts:?}"
+    );
 }
 
 /// Constructors, arguments of a result, existentials, and a sign with as many other
@@ -1271,7 +1364,7 @@ const PATHS: &[(&str, Option<&str>)] = &[
 const MORE: &str =
     "module M = {type rec h<_> = H(int): h<int> | T(string): h<string>}\ntype p = Q(int)\n";
 
-/// Through an alias of a module of the unit, whose types decline (R6d). OCaml accepts them.
+/// Through an alias of a module of the unit. (R6d)
 const ALIASED: &[(&str, Option<&str>)] = &[
     (
         "module N = {type rec g<_> = Int(int): g<int> | Str(string): g<string>}\nmodule O = N\nlet f = (type a, x: O.g<a>): a => switch x { | O.Int(n) => n | N.Str(s) => s }",
@@ -1279,6 +1372,42 @@ const ALIASED: &[(&str, Option<&str>)] = &[
     ),
     (
         "module N = {type rec d<_, _> = D('a, 'b): d<'a, 'b>}\nmodule O = N\nlet f = (type a b, x: O.d<a, b>): (a, b) => switch x { | O.D(p, q) => (p, q) }",
+        None,
+    ),
+    (
+        "module M = {type rec g<_> = Int(int): g<int> | Str(string): g<string>}\nmodule N = M\nlet f = (type a, x: N.g<a>): a => switch x { | N.Int(n) => n | N.Str(s) => s }",
+        None,
+    ),
+    (
+        "module M = {type rec g<_> = Int(int): g<int> | Str(string): g<string>}\nmodule N = M\nlet f = (type a, x: N.g<a>): a => switch x { | N.Int(n) => n | N.Str(_) => 1 }",
+        Some("3:76"),
+    ),
+    (
+        "module M = {type rec g<_> = Int(int): g<int> | Str(string): g<string>}\nmodule N = M\nlet f = (type a, x: M.g<a>): a => switch x { | N.Int(n) => n | M.Str(s) => s }",
+        None,
+    ),
+    (
+        "module M = {type rec g<_> = Int(int): g<int> | Str(string): g<string>}\nmodule N = M\nlet f = (type a, x: N.g<a>, y: M.g<a>): a => switch (x, y) { | (N.Int(n), M.Int(_)) => n | (N.Str(s), M.Str(_)) => s }",
+        None,
+    ),
+    (
+        "module M = {type rec g<_> = Int(int): g<int> | Str(string): g<string>}\nmodule N = M\nlet f = (x: N.g<int>) => switch x { | N.Int(n) => n }",
+        None,
+    ),
+    (
+        "module M = {type d<'a> = D('a) constraint 'a = array<'b>}\nmodule N = M\ntype rec eq<_, _> = Refl: eq<'a, 'a>\nlet f = (type a b, e: eq<N.d<array<a>>, N.d<array<b>>>, x: a): b => switch e { | Refl => x }",
+        None,
+    ),
+    (
+        "module M = {type d<'a> = D('a) constraint 'a = array<'b>}\nmodule N = M\ntype rec eq<_, _> = Refl: eq<'a, 'a>\nlet f = (type a b, e: eq<N.d<array<a>>, M.d<array<b>>>, x: a): b => switch e { | Refl => x }",
+        None,
+    ),
+    (
+        "module M = {type d<'a> = D('a) constraint 'a = array<'b>}\nmodule N = M\ntype rec eq<_, _> = Refl: eq<'a, 'a>\nlet f = (type a, e: eq<N.d<array<a>>, M.d<array<int>>>, x: a): string => switch e { | Refl => x }",
+        Some("4:95"),
+    ),
+    (
+        "module M = {type rec d<'a> = D('b): d<array<'b>> constraint 'a = array<'b>}\nmodule N = M\nlet f = (type a, x: N.d<array<a>>): a => switch x { | N.D(y) => y }",
         None,
     ),
 ];
@@ -1355,7 +1484,7 @@ fn matches_through_a_path_have_ocamls_verdict() {
     let dep = format!("{MATCHED}{MORE}");
     let library = Library::new(&[("Dep", &dep)]);
     let mut wrong = Vec::new();
-    for &(text, ocaml) in PATHS {
+    for &(text, ocaml) in PATHS.iter().chain(ALIASED) {
         // A new worker: `Dep` is read by this unit.
         let mut side = library.worker();
         side.worker.w.stated_matches = true;
@@ -1365,13 +1494,6 @@ fn matches_through_a_path_have_ocamls_verdict() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    for (text, _) in ALIASED {
-        let mut side = library.worker();
-        side.worker.w.stated_matches = true;
-        let checked = side.check(text);
-        let declines = Err(Stop::Declined(Declined::AliasedLocalType));
-        assert_eq!(checked, declines, "{text}");
-    }
 }
 
 /// Patterns of a `let` and of parameters, each after [`MATCHED`]: where OCaml's error

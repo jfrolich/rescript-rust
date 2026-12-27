@@ -27,17 +27,17 @@ const PLANS: [u16; 4] = [
 /// lowered below its scope: the inner `n1` of the expansion is linked to the
 /// expansion its memo has (compiler/ml/ctype.ml:595-604, 1190-1205) and the
 /// lowering ends; today's checker refuses.
-const OLD_DIFFERS: [u64; 1] = [35_000_150];
+const DIFFERS: [u64; 1] = [35_000_150];
 
 /// The copy, `correct_levels` and the question against today's checker,
 /// (`differential::old_partial`): equal up to renaming, with the sharing of nodes, cells and references, and levels.
 /// The seeds are fixed, so the counts are exact; each arm at least 200
-/// times. [`OLD_DIFFERS`] differ, before or after the copy.
+/// times. [`DIFFERS`] differs, before or after the copy.
 #[test]
 fn generated_schemes_agree_with_todays_checker() {
     arms::take();
     let mut differ = Vec::new();
-    for (plan, programs) in PLANS.into_iter().zip([30, 30, 30, 80]) {
+    for (plan, programs) in PLANS.into_iter().zip([150, 150, 150, 80]) {
         let (coverage, mismatches) = run_plan(Plan::new(Tier::Full, plan), 1, programs, 100);
         assert_eq!((coverage.cases + mismatches.len()) as u64, programs * 100);
         differ.extend(
@@ -52,12 +52,10 @@ fn generated_schemes_agree_with_todays_checker() {
     let seeds: Vec<u64> = differ.iter().map(|(_, seed, _)| *seed).collect();
     let unknown = differ
         .iter()
-        .find(|(plan, seed, _)| *plan != PLANS[3] || !OLD_DIFFERS.contains(seed));
-    assert!(
-        seeds == OLD_DIFFERS,
-        "{seeds:?}\n{}",
-        unknown.map_or("", |(_, _, report)| report.as_str())
-    );
+        .filter(|(_, seed, _)| !DIFFERS.contains(seed))
+        .map(|(_, _, report)| report.as_str())
+        .collect::<Vec<_>>();
+    assert!(seeds == DIFFERS, "{seeds:?}\n{}", unknown.join("\n"));
 }
 
 /// The plain copy in the operation's place is reported in every plan.
@@ -249,6 +247,158 @@ fn two_variants_over_one_row_variable_have_one_copy() {
     assert!(arguments.iter().all(|&argument| c.g.repr(argument) == one));
 }
 
+/// `f(#A)` of `let f = (x: [< #A(int) | #B]) => (x, x)`, by each way a scheme
+/// is copied: the result has one variant for the row variable, so both parts
+/// have `#A` (ctype.ml:803-812, subst.ml:183-189). The pair is made as in the
+/// program: two copies of an annotation over a row variable that is not
+/// generic yet.
+#[test]
+fn a_tag_given_to_one_variant_of_a_pair_is_in_the_other() {
+    type Way = fn(&mut Checker, Ty) -> Ty;
+    let ways: [(&str, Way); 5] = [
+        ("copy", |c, ty| c.copy(ty)),
+        ("levels", |c, ty| {
+            let levels = c.duplicate_type(ty);
+            c.copy(levels)
+        }),
+        ("partial", |c, ty| c.instance_partial(ty)),
+        ("label", |c, ty| {
+            let mut vars = Vec::new();
+            let own = univar_at(c, GENERIC);
+            let body = tuple_at(c, GENERIC, &[ty, own]);
+            let poly = poly_of(c, GENERIC, body, &[own]);
+            let body = c.instance_poly(false, false, poly, &mut vars);
+            slot_of(c, body, 0)
+        }),
+        ("twice", |c, ty| {
+            _ = c.copy(ty);
+            c.copy(ty)
+        }),
+    ];
+    for (way, copy) in ways {
+        let mut c = poly_checker();
+        // The copies are inside the binding that is generalized.
+        c.g.level = 3;
+        let more = var_at(&mut c, 3);
+        // `drop_either` is not in play: an open row is never opened.
+        let annotation = row(&mut c, GENERIC, true, more, false, NONE);
+        let (first, second) = (c.copy(annotation), c.copy(annotation));
+        assert_ne!(c.g.repr(first), c.g.repr(second));
+        let scheme = tuple_at(&mut c, 3, &[first, second]);
+        c.g.level = 2;
+        c.generalize(scheme);
+        let before = [shape(&mut c, first), shape(&mut c, second)];
+        c.g.level = 3;
+        let copied = copy(&mut c, scheme);
+        assert_eq!([shape(&mut c, first), shape(&mut c, second)], before);
+        let (rest, int) = (var_at(&mut c, 3), constr_at(&mut c, 3, INT, &[]));
+        let tag = [("A", Tag::Present(Some(int)))];
+        let argument = variant_at(&mut c, 3, &tag, rest, false, NONE);
+        let one = slot_of(&mut c, copied, 0);
+        c.unify(&mut NoOutside, one, argument).unwrap();
+        let two = slot_of(&mut c, copied, 1);
+        assert_eq!(shape(&mut c, two), "[A() B | ']", "{way}");
+        assert_eq!(c.g.repr(one), two, "{way}");
+        assert_eq!([shape(&mut c, first), shape(&mut c, second)], before, "{way}");
+    }
+}
+
+/// A node inside the chain of a row that is a type of its own too: one that is
+/// not generic is forgotten, before the row and after it (ctype.ml:746-764),
+/// and a generic one is the row's copy. It is one node deeper, so that the row is
+/// copied before it is asked.
+#[test]
+fn an_inner_row_is_asked_for_its_own_level() {
+    for (level, inner_first) in [(1, false), (1, true), (GENERIC, false), (GENERIC, true)] {
+        let mut c = checker(Mode::Success);
+        let more = var_at(&mut c, GENERIC);
+        let tag = |tag| [(tag, Tag::Present(None))];
+        let inner = variant_at(&mut c, level, &tag("A"), more, false, NONE);
+        let outer = variant_at(&mut c, GENERIC, &tag("B"), inner, false, NONE);
+        let deeper = tuple_at(&mut c, GENERIC, &[inner]);
+        let parts = if inner_first {
+            [deeper, outer]
+        } else {
+            [outer, deeper]
+        };
+        let source = tuple_at(&mut c, GENERIC, &parts);
+        let copy = c.instance_partial(source);
+        let [one, other] = [0, 1].map(|at| slot_of(&mut c, copy, at));
+        let (of_inner, of_outer) = if inner_first {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        let of_inner = slot_of(&mut c, of_inner, 0);
+        let is_variable = c.g.nodes[of_inner.0 as usize].tag() == VAR;
+        assert_eq!(is_variable, level == 1, "{level} {inner_first}");
+        assert_eq!(
+            of_inner == of_outer,
+            level == GENERIC,
+            "{level} {inner_first}"
+        );
+    }
+}
+
+/// A `Reither` field below the argument of an INNER row of a chain is found.
+#[test]
+fn the_question_reads_below_an_inner_row() {
+    let mut c = checker(Mode::Success);
+    let (end, more) = (var_at(&mut c, GENERIC), var_at(&mut c, GENERIC));
+    let below = variant_at(&mut c, GENERIC, &[("X", Tag::Either(true, None, false))], end, true, NONE);
+    let inner = variant_at(&mut c, GENERIC, &[("A", Tag::Present(Some(below)))], more, false, NONE);
+    let outer = variant_at(&mut c, GENERIC, &[("B", Tag::Present(None))], inner, false, NONE);
+    assert!(c.contains_variant_either(outer));
+}
+
+/// An opened row keeps the tags it says are absent (`not_reither`,
+/// ctype.ml:856): only the `Reither` ones go.
+#[test]
+fn an_opened_row_keeps_its_absent_tags() {
+    let mut c = checker(Mode::Success);
+    let more = var_at(&mut c, GENERIC);
+    let tags = [("A", Tag::Either(true, None, false)), ("X", Tag::Absent)];
+    let source = variant_at(&mut c, GENERIC, &tags, more, true, NONE);
+    let copy = c.instance_partial(source);
+    let (tags, row, _) = read_row(&mut c, copy);
+    assert!(!row.closed);
+    let kinds: Vec<_> = tags.iter().map(|(name, field)| (name.as_str(), field.kind)).collect();
+    assert_eq!(kinds, [("X", super::segment::RowFieldKind::Absent)]);
+}
+
+/// A copied variable has no name (`Tvar _ -> Tvar None`, btype.ml:510), and
+/// so has the one that stands for a forgotten node.
+#[test]
+fn a_copied_variable_has_no_name() {
+    let mut c = checker(Mode::Success);
+    let named = name(&mut c, "a");
+    let of = [GENERIC, 1].map(|level| {
+        let var = var_at(&mut c, level);
+        c.g.nodes[var.0 as usize].a = named;
+        var
+    });
+    let scheme = tuple_at(&mut c, GENERIC, &of);
+    let copy = c.instance_partial(scheme);
+    for at in [0, 1] {
+        let var = slot_of(&mut c, copy, at);
+        assert_eq!(c.g.nodes[var.0 as usize].a, NONE);
+    }
+}
+
+/// A reference the copy shares with its source is at the level of the
+/// source's row variable: the source's own later copies share it too.
+#[test]
+fn a_shared_reference_has_the_level_of_the_row_variable() {
+    let mut c = checker(Mode::Success);
+    let more = var_at(&mut c, 1);
+    let source = row(&mut c, GENERIC, true, more, false, NONE);
+    let copy = c.instance_partial(source);
+    let end = |c: &mut Checker, ty| read_row(c, ty).0[0].1.end;
+    let reference = end(&mut c, copy);
+    assert_eq!(end(&mut c, source), reference);
+    assert_eq!(c.g.nodes[reference.0 as usize].level, 1);
+}
+
 /// A node that is not generic is kept when a universal variable is FREE
 /// below it (ctype.ml:759-764), and forgotten when a polymorphic type below
 /// it, or the node itself, binds every one it reaches (699).
@@ -326,6 +476,14 @@ fn the_copy_of_a_member_joins_its_set() {
     let variant = slot_of(&mut c, copy, 2);
     let end = read_row(&mut c, variant).2;
     assert_eq!(c.instance_level(end), CASE);
+    // A row variable that is a member: the copy's is made by `newty` (826),
+    // which joins nothing.
+    let more = var_at(&mut c, GENERIC);
+    let variant = row(&mut c, GENERIC, false, more, false, NONE);
+    c.add_instances(CASE, &[more]);
+    let copy = c.instance_partial(variant);
+    let end = read_row(&mut c, copy).2;
+    assert_ne!(c.instance_level(end), CASE);
 }
 
 /// Nothing of a call is left for the next one: neither the copies nor the
@@ -496,7 +654,7 @@ fn large(c: &mut Checker, shape: u32, n: u32) -> Ty {
 fn the_operations_are_linear_at_ten_thousand() {
     type Run = fn(&mut Checker, Ty);
     let operations: [(&str, Run, u32); 3] = [
-        ("copy", |c, ty| assert_ne!(c.instance_partial(ty), ty), 8),
+        ("copy", |c, ty| assert_ne!(c.instance_partial(ty), ty), 9),
         ("levels", |c, ty| assert_ne!(c.duplicate_type(ty), ty), 8),
         ("either", |c, ty| _ = c.contains_variant_either(ty), 9),
     ];

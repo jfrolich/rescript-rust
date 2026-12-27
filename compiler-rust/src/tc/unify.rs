@@ -135,6 +135,16 @@ pub enum FrameKind {
     /// nothing of the pair's nodes was written. Popped: nothing. (R3h;
     /// CHECKER_REWRITE 8.9, decision 64)
     Assumed,
+    /// A pair whose heads are not expanded yet, below the parameters of the
+    /// expansion under way: `left` and `right` are the pair, which goes into
+    /// the trace of a clash above, and `extra` the node reached
+    /// (`expand::RIGHT`). Popped: `Checker::expand_on_frames` goes
+    /// on, and then the pair is unified. (R5a-8)
+    Expanding,
+    /// The parameters of an expansion, below the pair of one of them:
+    /// `extra` indexes [`Checker::saved`], the descriptor of the type and
+    /// where `Checker::bind_parameters` is. Popped: the next. (R5a-8)
+    Parameters,
     /// Pattern mode, one attempt that falls back: `left` and `right` are
     /// the two types to reify when it fails. The frame is pushed
     /// PENDING, with [`TRY_ARGUMENT`] or [`TRY_ROWS`] as its `extra`, and
@@ -319,6 +329,10 @@ pub struct Checker {
     /// Depth of [`Checker::unify`] calls in progress; the top-level one opens
     /// the speculation of `Mode::Explain`.
     pub depth: u32,
+    /// Whether an expansion unified a parameter with its argument since
+    /// `Checker::occur_expanding`, the one reader, cleared it: the part of
+    /// `type_changed` (compiler/ml/ctype.ml:1410, 2238) its walk can meet.
+    pub expansion_unified: bool,
     /// The explicit stack of [`Checker::unify`].
     pub frames: Vec<Frame>,
     /// The expansions under way in `Checker::project`, and what their rows
@@ -478,6 +492,7 @@ impl Checker {
             trace: Vec::new(),
             marks: Vec::new(),
             mark_generation: 0,
+            expansion_unified: false,
             pairs: PairSet::default(),
             scopes: Vec::new(),
             scope_floor: 0,
@@ -559,6 +574,7 @@ impl Checker {
             trace,
             marks: _,
             mark_generation: _,
+            expansion_unified,
             pairs,
             scopes,
             scope_floor,
@@ -596,6 +612,7 @@ impl Checker {
         *assume_injective = false;
         *unexplained_failure = false;
         *depth = 0;
+        *expansion_unified = false;
         frames.clear();
         projections.clear();
         projected.clear();
@@ -901,10 +918,11 @@ impl Checker {
                 return Ok(());
             }
             // Two locally abstract types under equations (ctype.ml:
-            // 2258-2269; 8.9, decision 65): for two nullary constructors of
-            // different types, one load; nothing for any other pair.
-            if l.a != r.a
-                && self.arms.in_force != 0
+            // 2258-2269; 8.9, decision 65): one load for two nullary
+            // constructors; nothing for any other pair. One type comes here
+            // when a node has an expansion of its own (2254): the left one
+            // is expanded, and not taken into the right one's set (8.15).
+            if self.arms.in_force != 0
                 && let Some(result) = self.unify_newtypes([left, right], l, r)
             {
                 return result;
@@ -1318,9 +1336,29 @@ impl Checker {
     /// pattern mode R3h; the set per path in the eighth skeleton turn,
     /// CHECKER_REWRITE 8.9, decision 69; one walk for both modes R5a-3,
     /// 10.13, decision 31)
+    ///
+    /// The whole walk is made again while an expansion in it unified a
+    /// constrained parameter ([`Checker::expansion_unified`]): that can have
+    /// changed a part the walk had passed (`while type_changed () := false;
+    /// occur_rec ..; !(type_changed ()) do () done`, 1469-1480). The next
+    /// one finds the expansions memorized, so it ends.
     #[cold]
     #[inline(never)]
     fn occur_expanding(&mut self, node: Ty, ty: Ty) -> Result<(), Clash> {
+        let before = self.expansion_unified;
+        let result = loop {
+            self.expansion_unified = false;
+            let result = self.occur_pass(node, ty);
+            if result.is_err() || !self.expansion_unified {
+                break result;
+            }
+        };
+        self.expansion_unified |= before;
+        result
+    }
+
+    /// One walk of [`Checker::occur_expanding`], whose text describes it.
+    fn occur_pass(&mut self, node: Ty, ty: Ty) -> Result<(), Clash> {
         let pattern = self.umode == UnifyMode::Pattern;
         let marks = [
             self.fresh_marks(),
@@ -1523,8 +1561,20 @@ impl Checker {
         if pattern && self.assumed_equal(left_head, right) {
             return Ok(());
         }
-        // `never_expands` answers without `expand_once`.
+        // `never_expands` answers without `expand_once`, and `expand_on_frames`
+        // looks in the memo before it.
         self.check_env_of(left, right);
+        if (self.types.unifies_params || self.types.open_group) && !pattern && self.gadt == 0 {
+            let frame = Frame {
+                left,
+                right,
+                kind: FrameKind::Expanding,
+                extra: left_head.0,
+            };
+            if self.expand_on_frames(frame)? {
+                return Ok(());
+            }
+        }
         let mut expanded_left = if self.never_expands(left_head) {
             left_head
         } else {
@@ -2597,6 +2647,9 @@ impl Checker {
                 FrameKind::Fields => self.saved.truncate(frame.extra as usize),
                 FrameKind::Field => self.unify_field(frame)?,
                 FrameKind::FieldEnd | FrameKind::Assumed => {}
+                FrameKind::Expanding | FrameKind::Parameters => {
+                    unreachable!("a declaration group is unified in expression mode")
+                }
                 FrameKind::RowField => self.unify_row_field(frame)?,
                 FrameKind::RowFieldEnd => self.row_field_end(frame)?,
                 FrameKind::RowEnd => self.row_end(frame),
@@ -2642,11 +2695,14 @@ impl Checker {
         let mut swapped = false;
         for index in base..self.frames.len() {
             let frame = self.frames[index];
-            if frame.kind == FrameKind::Linked || frame.kind == FrameKind::Assumed {
+            if matches!(
+                frame.kind,
+                FrameKind::Linked | FrameKind::Assumed | FrameKind::Expanding
+            ) {
                 let entry = [frame.left, frame.right];
                 self.trace
                     .push(if swapped { [entry[1], entry[0]] } else { entry });
-                swapped ^= frame.extra & SWAPPED != 0;
+                swapped ^= frame.kind != FrameKind::Expanding && frame.extra & SWAPPED != 0;
             } else if frame.kind == FrameKind::FieldEnd {
                 // `(Tfield f1, Tfield f2) :: trace` (ctype.ml:2489-2506).
                 let entry = self.field_trace_pair(frame.left, frame.right);
@@ -2860,6 +2916,23 @@ impl Checker {
                     // The two flags go back (8.9, decision 64).
                     FrameKind::Flags => self.put_flags(frame.extra),
                     FrameKind::Assumed => {}
+                    FrameKind::Parameters => {
+                        // A clash here is the pair's of the frame below.
+                        if self.next_parameters(frame).is_err() {
+                            return Err([Ty(NONE), Ty(NONE)]);
+                        }
+                    }
+                    FrameKind::Expanding => {
+                        let again = match self.expand_on_frames(frame) {
+                            Ok(false) => {
+                                self.unify_expanded(outside, frame.left, frame.right).map(|()| true)
+                            }
+                            other => other,
+                        };
+                        if again.is_err() {
+                            return Err([frame.left, frame.right]);
+                        }
+                    }
                     // Never above the base of this loop: `late_pair`
                     // runs it above the frame. (R3s)
                     FrameKind::Untrace => self.gadt &= !GADT_TRACING,

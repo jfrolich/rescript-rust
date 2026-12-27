@@ -904,6 +904,7 @@ fn kept(worker: &Worker) -> Vec<usize> {
     ]
     .into_iter()
     .chain(decls.uses.lengths())
+    .chain(st.foreign.path_lengths())
     .chain(w.possible.lengths())
     .collect()
 }

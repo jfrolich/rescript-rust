@@ -778,17 +778,46 @@ fn an_inclusion_marks_the_constructors() {
 #[test]
 fn the_types_of_a_refused_unit_are_taken_back() {
     let mut side = side_of("type t\nlet one = 1\ntype u = t");
+    // A type of the unit behind each type of `Want` it has, and each path read by the
+    // comparison, which goes in the order of `Want`: `int` at `one`, `t` at `u`.
     let live = |side: &NewSide, _: &Includes| side.worker.st.foreign.live();
     let refused = "type t = int\nlet one = \"\"\ntype u = int";
-    assert_eq!(included(&mut side, refused, live), (Err(Stop::Error), 2));
+    assert_eq!(included(&mut side, refused, live), (Err(Stop::Error), 3));
     let missing = included(&mut side, "type u = int", live);
     assert_eq!(missing, (Err(Stop::Error), 1));
     let accepted = "type u = string\ntype t = string\nlet one = 1";
-    assert_eq!(included(&mut side, accepted, live), (Ok(()), 2));
+    assert_eq!(included(&mut side, accepted, live), (Ok(()), 4));
     let differs = "type t = int\nlet one = 1\ntype u = string";
-    assert_eq!(included(&mut side, differs, live), (Err(Stop::Error), 2));
+    assert_eq!(included(&mut side, differs, live), (Err(Stop::Error), 4));
     let again = "type t = string\nlet one = 1\ntype u = string";
-    assert_eq!(included(&mut side, again, live), (Ok(()), 2));
+    assert_eq!(included(&mut side, again, live), (Ok(()), 4));
+}
+
+/// The type an interface names several times is the unit's own, also for a worker that
+/// has read the interface for another unit, or for this one with its types in other
+/// places: neither the stand-in nor what a path names is left from before.
+#[test]
+fn a_path_of_an_interface_names_the_type_of_the_unit_of_now() {
+    const ONE: &str = "let one = (x: t, _: t) => x";
+    let mut side = side_of(&format!("type t\n{ONE}"));
+    let answer = |side: &mut NewSide, have: &str| included(side, have, |_, _| ()).0;
+    let user = |side: &mut NewSide| {
+        let (arena, structure) = parsed("let f = (x: Want.t) => Want.one(x, x)");
+        let checked = side
+            .worker
+            .check_unit(&unit_of(&arena, &structure), &mut side.units);
+        checked.map(drop)
+    };
+    for _ in 0..2 {
+        assert_eq!(answer(&mut side, &format!("type t = int\n{ONE}")), Ok(()));
+        assert_eq!(user(&mut side), Ok(()));
+        // `z` has the type index that `t` had.
+        let moved = "type z = int\ntype t = string";
+        assert_eq!(answer(&mut side, &format!("{moved}\n{ONE}")), Ok(()));
+        let other = format!("{moved}\nlet one = (x: z, _: z) => x");
+        assert_eq!(answer(&mut side, &other), Err(Stop::Error));
+        assert_eq!(user(&mut side), Ok(()));
+    }
 }
 
 /// Ten times the members, types or private steps are ten times the steps. Fields

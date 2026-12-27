@@ -1,6 +1,7 @@
 //! `{a, ...R.t<..> as rest}` in a pattern (CHECKER_REWRITE.md 10.22, decisions 340 to
 //! 347). Line numbers without a file are compiler/ml/typecore_record_rest.ml's.
 
+use super::Stop;
 use super::decl::{NOT_LOCAL, RECORD, RECORD_ARRAY, own_type, variable};
 use super::expand::{PLAIN_PARAMS, PRIVATE};
 use super::graph::{CONSTR, NONE, Ty};
@@ -9,7 +10,6 @@ use super::pattern::{FIELD_OPTIONAL, constructor};
 use super::scope::{Binder, BinderKind, WarningKind};
 use super::segment::RecordRepresentationRow;
 use super::walk::{ErrorKind, Walker};
-use super::{Declined, Stop};
 use crate::parse_arena::PatIdx;
 use crate::parser::ast::{CoreTypeDesc, RecordPatRest};
 
@@ -209,9 +209,8 @@ impl<'a> Walker<'a> {
             self.w.pats.overlaps.truncate(first);
         } else {
             self.w.pats.overlaps[first] = count as u32;
+            // Once: a rest is not typed again (decision 345).
             self.warn(WarningKind::RestOverlap, whole, first as u32);
-            // OCaml says it again where a case is typed again (decision 345).
-            return Err(Stop::Declined(Declined::RestOverlap));
         }
         Ok(())
     }
@@ -258,7 +257,7 @@ impl<'a> Walker<'a> {
 
     /// `Record_array`. O(1).
     fn is_array(&self, owner: u32) -> bool {
-        let row = self.decls.row_of(owner);
+        let row = self.decls.row_of(self.declared_type(owner));
         if row.kind != NOT_LOCAL {
             return row.flags & RECORD_ARRAY != 0;
         }
@@ -270,20 +269,20 @@ impl<'a> Walker<'a> {
     }
 
     /// `Record_runtime.declaration_name` of a field: what `@as` gives, else its name.
-    /// Of another unit O(1) and a hash; of this one the cost of `Decls::runtime_name`.
+    /// Of another unit O(1), and a hash the first time; of this one the cost of `Decls::runtime_name`.
     fn runtime_name(&mut self, owner: u32, position: u32) -> Name {
         let run = self.members_of(owner);
         if run.row == NONE {
-            return self.decls.runtime_name(run.first + position);
+            let declared = self.known_members(self.declared_type(owner));
+            return self.decls.runtime_name(declared.first + position);
         }
         let row = self.annot.st.foreign.rows[run.row as usize];
-        let scopes = &mut *self.annot.scopes;
-        let segment = &*scopes.units[row.unit as usize].segment;
+        let segment = &*self.annot.scopes.units[row.unit as usize].segment;
         let first = segment.type_declarations[row.declaration as usize].members;
         let label = segment.members[(first + position) as usize].args;
         let name = segment.signature.labels[label as usize].runtime_name;
         if name != NONE {
-            return scopes.names.intern(segment.text(name));
+            return self.annot.scopes.segment_name(row.unit, name);
         }
         self.member_name(owner, position)
     }
