@@ -252,7 +252,7 @@ impl<'a> Walker<'a> {
     /// scope, the variables the level outside, and what follows stays a level up.
     ///
     /// Cost: 1 step a binder made in the module and a member of it, and
-    /// `Checker::lower_variables` of its values. A module in n others that all leave
+    /// `ForeignTypes::scope_aliases` and `Checker::lower_variables` of its values. A module in n others that all leave
     /// the variable pays it n times, as OCaml does.
     #[cold]
     fn close_weak(&mut self, open: &OpenStructure) {
@@ -269,6 +269,8 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        let foreign = &mut self.annot.st.foreign;
+        foreign.scope_aliases(self.annot.c, open.names.first, open.floor + 1);
         let leaving = &mut self.w.leaving;
         leaving.values.clear();
         let (tables, values) = (&mut leaving.tables, &mut leaving.values);
@@ -324,6 +326,19 @@ impl<'a> Walker<'a> {
         }
         self.decls.check_group(&mut self.annot, recursive, group)?;
         let first = self.decls.group;
+        if open.node != NONE {
+            // Its variant is named outside the module and not inside
+            // (`Datarepr.set_row_name`, compiler/ml/env.ml:1670); here the type has one
+            // row for both.
+            for type_index in first..first + self.decls.group_len {
+                let row = self.decls.rows[type_index as usize];
+                let params = row.params as usize..row.params as usize + usize::from(row.arity);
+                let params = &self.decls.params[params];
+                if foreign::needs_a_name(self.annot.c, type_index, params, row.manifest) {
+                    return Err(Stop::Declined(Declined::NamedVariant));
+                }
+            }
+        }
         // `check_abbrev` of each (compiler/ml/typedecl.ml:1674), the last step of a group.
         for (type_index, declaration) in (first..).zip(group) {
             if declaration.ptype_manifest.is_some()
@@ -418,7 +433,16 @@ impl<'a> Walker<'a> {
         match built_module(self.annot.arena, binding.pmb_expr).map_err(Stop::Declined)? {
             Built::Path(lid) => {
                 let (name, loc) = (&binding.pmb_name, binding.pmb_loc.0);
-                self.bind_alias(name, loc, &binding.pmb_attributes, lid)?;
+                // As the types of `type_item`.
+                if self.w.weak {
+                    self.annot.c.g.begin_def();
+                }
+                let scoped = self.w.structures.last().expect("an item is checked").scoped;
+                let scope = match self.w.weak || scoped {
+                    true => self.annot.c.g.level,
+                    false => 0,
+                };
+                self.bind_alias(name, loc, &binding.pmb_attributes, lid, scope)?;
             }
             Built::Structure => {
                 let walk = self.w.frames.last().expect("the structure's").walk;
@@ -458,14 +482,16 @@ impl<'a> Walker<'a> {
         read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)
     }
 
-    /// `module N = M`. A type spelled through a module of this unit is not published
-    /// yet.
+    /// `module N = M`. `scope` is that of the types spelled through it
+    /// (`ForeignTypes::set_alias`). A type spelled through a module of this unit is not
+    /// published yet.
     fn bind_alias(
         &mut self,
         name: &StringLoc,
         loc: u32,
         attributes: &Attributes,
         lid: &Loc<LidentIdx>,
+        scope: u32,
     ) -> Result<(), Stop> {
         self.w.unpublished = true;
         let item = self.module_row(name, loc, attributes);
@@ -478,6 +504,7 @@ impl<'a> Walker<'a> {
             .bind_alias(item, path, lid.loc.0, modules, units);
         match bound {
             Ok(binder) => {
+                self.annot.st.foreign.set_alias(binder.0, scope);
                 read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)
             }
             Err(error) => Err(self.no_module(error, lid.loc.0)),
@@ -590,6 +617,13 @@ impl<'a> Walker<'a> {
             return Err(Stop::Declined(Declined::RepeatedField));
         }
         let built = built_module(self.annot.arena, parts.1).map_err(Stop::Declined)?;
+        // The body meets a type from outside whatever is expected (`type_exp`,
+        // compiler/ml/typecore.ml:2574): a type of the module that would leave is a clash
+        // where it arises, and an abbreviation of it is expanded there.
+        let walk = match walk.expected {
+            Ty(NONE) => walk.expect(super::super::decl::variable(&mut self.annot.c.g)),
+            _ => walk,
+        };
         self.push_frame(node, FrameKind::LetModule, walk);
         let vars = &mut self.annot.st.vars;
         let slots = [self.annot.c.g.level, vars.global_level, vars.narrow()];
@@ -601,7 +635,9 @@ impl<'a> Walker<'a> {
             }
             Built::Path(lid) => {
                 self.annot.scopes.enter();
-                self.bind_alias(&parts.0, NONE, &Attributes::new(), lid)?;
+                self.annot.c.g.begin_def();
+                let scope = self.annot.c.g.level;
+                self.bind_alias(&parts.0, NONE, &Attributes::new(), lid, scope)?;
                 Ok(self.let_module_body(NONEXPANSIVE))
             }
         }
@@ -624,8 +660,9 @@ impl<'a> Walker<'a> {
         self.child(parts.2, walk.expect(walk.expected))
     }
 
-    /// The module or the body of a `let module` is done. A type of the module in the
-    /// body's is `Scoping_let_module` (3748).
+    /// The module or the body of a `let module` is done. A type of the module that would
+    /// leave has met the type from outside in the body: `Scoping_let_module` (3748) is
+    /// for an expected type that is generic, which no caller gives.
     pub(super) fn resume_let_module(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
         let open = self.w.frames[frame];
         if open.state == 0 {

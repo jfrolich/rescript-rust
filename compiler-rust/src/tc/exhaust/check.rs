@@ -43,8 +43,9 @@ impl On {
 /// A warning, with the texts it is printed with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// 4: the declaration of the type.
-    Fragile(u32),
+    /// 4: the declaration of the type, and [`Host::binder_count`]: a module bound
+    /// later is one the match stands in.
+    Fragile(u32, u32),
     /// 8: a value no case matches, and what is said of it.
     Partial(String),
     /// 11, 12: why, or nothing.
@@ -117,6 +118,8 @@ pub trait Host: Types {
     /// `extendable_path` (2165).
     fn is_extendable(&self, owner: u32) -> bool;
     fn is_on(&self, warning: On) -> bool;
+    /// How many binders the unit has so far. O(1).
+    fn binder_count(&self) -> u32;
     fn warn(&mut self, loc: u32, found: Found);
     /// `partial_pred` (compiler/ml/typecore.ml:1925).
     fn possible(&mut self, pat: u32, explode: u32, mode: PossibleMode)
@@ -1060,7 +1063,7 @@ impl Exhaust {
         for at in 0..self.owners.len() {
             let owner = self.owners[at];
             if self.m.exhaust(host, &self.rows, owner).is_none() {
-                host.warn(loc, Found::Fragile(owner));
+                host.warn(loc, Found::Fragile(owner, host.binder_count()));
             }
         }
     }

@@ -1029,10 +1029,29 @@ fn each_case_has_an_instance_of_its_own() {
     as_ocaml(INSTANCES);
 }
 
+/// The text of values without the names of their rows (` name=Far.c<..>`).
+fn unnamed(text: &str) -> String {
+    let mut parts = text.split(" name=");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let mut depth = 0;
+        let end = part.find(|c| {
+            depth += i32::from(c == '<') - i32::from(c == '>');
+            c == '>' && depth == 0
+        });
+        out.push_str(&part[end.expect("a name ends in its arguments") + 1..]);
+    }
+    out
+}
+
 /// Rows of another unit whose tags may be absent: a published row says nothing of
 /// the slot of a tag's reference, which `ForeignTypes::variant` gives when the row
 /// enters. Matched, coerced, spread, opened, closed and copied, each pair of uses in
-/// both orders: today's verdict and types.
+/// both orders: today's verdict, and today's types but for the names of the rows. OCaml
+/// names the variant of every type of another unit (compiler/ml/datarepr.ml:299-309),
+/// keeps the name in a coercion that changes no argument (compiler/ml/ctype.ml:3534) and
+/// passes it on (2570-2582); today's checker leaves some out. The names of the first five
+/// programs are OCaml's.
 #[test]
 fn rows_of_other_units_have_todays_types() {
     let library = Library::new(&[(
@@ -1089,12 +1108,26 @@ fn rows_of_other_units_have_todays_types() {
         "let f = (x: Far.r<[< #a(int) | #k]>) => Far.closed(x.s)",
         "let rec f = x => switch Far.same(x) { | #a(_) => f(#k) | #b(_) => f(x) | #k => 1 }",
     ];
+    for (body, named) in [
+        ("Far.closed((x :> Far.c))", true),
+        ("{let a = switch x { | #...Far.c => 1 }; (a, Far.closed((x :> Far.c)))}", true),
+        ("switch x { | #...Far.c => 1 }", true),
+        ("Far.closed(x)", false),
+        ("Far.closed(Far.same(x))", false),
+    ] {
+        let new = new_values(&mut side, &format!("let f = x => {body}"), WAYS[0]);
+        assert_eq!(format!("{new:?}").contains("name=Far.c<"), named, "{body}: {new:?}");
+    }
     let mut agree = |text: String| {
         let today = old_values_in(&library.registry, &[], &text);
         for ways in WAYS {
             let new = new_values(&mut side, &text, ways);
             assert!(!matches!(new, Verdict::Declined(_)), "{text}: {new:?}");
-            assert_eq!(new, today, "{text}");
+            let [new, today] = [&new, &today].map(|values| format!("{values:?}"));
+            assert_eq!(unnamed(&new), unnamed(&today), "{text}");
+            if new != today {
+                println!("named otherwise: {text:?} {new}");
+            }
         }
         matches!(today, Verdict::Accepted(_))
     };
