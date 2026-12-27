@@ -723,6 +723,8 @@ const EQUAL_NAMES: &[&str] = &[
     "let f = (c, p: Op.num) => [switch c { | 1 => p | _ => { let x: Op.In.num = 1; x } }, 2]",
     "let f = (g, p: Op.In.num): Op.num => try p catch { | _ if g() => (1: Op.In.num) | _ => 2 }",
     "let f = (g, p: Op.In.num) => ({try p catch { | _ => g }}: Op.num)",
+    // No braces around the open, which give the type once more.
+    "let f = (c, p: Op.num) => switch c { | 1 => p | _ => open Op.In\n(p: num) }",
     "let f = (r: ref<int>): Op.num => { let {contents} = r\n(contents: Op.In.num) }",
     // Functions: with a result, below a written type, for an abbreviation, and one in one.
     "let f = (x): Op.num => (x: Op.In.num)",
