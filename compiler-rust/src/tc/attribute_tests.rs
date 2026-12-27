@@ -224,6 +224,10 @@ const PROGRAMS: &[Program] = &[
     ("@deprecated(\"o\") type option<'a> = O('a)\ntype t = {y?: § old, z: old}", &[("", "3@7:16-18 3@7:16-18 3@7:24-26"), ("@warning(\"-3\")", "3@7:38-40"), ("@ppwarning(\"pp\")", "22@7:26-29 3@7:32-34 22@7:26-29 3@7:32-34 3@7:40-42"), ("@warning(\"+\")", "47@7:15-22 3@7:29-31 47@7:15-22 3@7:29-31 3@7:37-39"), ("@warning(3)", "47@7:15-22 3@7:27-29 47@7:15-22 3@7:27-29 3@7:35-37"), ("@warnerror(\"+3\")", "3!@7:32-34 3!@7:32-34 3@7:40-42")]),
     ("@deprecated(\"o\") type option<'a> = O('a)\n@@warning(\"-3\")\ntype t = {y?: @warning(\"+3\") int}", &[("", "3@8:30-32")]),
     ("@deprecated(\"o\") type option<'a> = O('a)\ntype t = {y?: @warning(\"-3\") int, z?: int}", &[("", "3@7:39-41")]),
+    ("§ external e: old => int = \"e\"", &[("", "3@6:14-16"), ("@warning(\"-3\") @warning(\"+3\")", ""), ("@warning(\"+3\") @warning(\"-3\")", "3@6:43-45"), ("@ppwarning(\"a\") @ppwarning(\"b\")", "22@6:28-30 22@6:12-14 3@6:45-47"), ("@warnerror(\"+3\") @warnerror(\"-3\")", "3!@6:47-49")]),
+    ("§ @val external e: old => int = \"e\"", &[("", "3@6:19-21"), ("@warning(\"-3\") @warning(\"+3\")", ""), ("@warning(\"+3\") @warning(\"-3\")", "3@6:48-50"), ("@ppwarning(\"a\") @ppwarning(\"b\")", "22@6:28-30 22@6:12-14 3@6:50-52"), ("@warnerror(\"+3\") @warnerror(\"-3\")", "3!@6:52-54")]),
+    ("§ external e: old => int = \"%identity\"", &[("", "3@6:14-16"), ("@warning(\"-3\") @warning(\"+3\")", ""), ("@warning(\"+3\") @warning(\"-3\")", "3@6:43-45"), ("@ppwarning(\"a\") @ppwarning(\"b\")", "22@6:28-30 22@6:12-14 3@6:45-47"), ("@warnerror(\"+3\") @warnerror(\"-3\")", "3!@6:47-49")]),
+    ("module M = {§ external e: old => int = \"e\"}", &[("", "3@6:26-28"), ("@warning(\"-3\") @warning(\"+3\")", ""), ("@warning(\"+3\") @warning(\"-3\")", "3@6:55-57"), ("@ppwarning(\"a\") @ppwarning(\"b\")", "22@6:40-42 22@6:24-26 3@6:57-59"), ("@warnerror(\"+3\") @warnerror(\"-3\")", "3!@6:59-61")]),
 ];
 
 #[test]

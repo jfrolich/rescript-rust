@@ -1246,7 +1246,7 @@ pub(crate) fn include_external_as_value<'a>(
 /// The attributes of a value declaration in the order they are written: the
 /// scope of its warnings reads them so. Resolving an FFI external reverses
 /// those it keeps (ast_external_process.ml, `parse_external_attributes`).
-fn written_attributes(
+pub(crate) fn written_attributes(
     vd: &crate::parser::ast::ValueDescription,
 ) -> std::borrow::Cow<'_, Attributes> {
     match &vd.pval_prim {

@@ -22,6 +22,7 @@ use crate::parser::ast::{
     Attributes, ExpressionDesc, ExtensionConstructor, ExtensionConstructorKind, Loc, ModuleBinding,
     OpenDescription, OverrideFlag, StringLoc, TypeDeclaration, TypeKind,
 };
+use crate::types::typemod::written_attributes;
 
 /// What the frame of a structure asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,8 +192,8 @@ impl<'a> Walker<'a> {
                     return self.enter_expression_item(node, attributes);
                 }
                 Item::Declared(value, loc) => {
-                    self.annot
-                        .open_warnings(&value.pval_attributes, Messages::Say)?;
+                    let written = written_attributes(value);
+                    self.annot.open_warnings(&written, Messages::Say)?;
                     self.declared_value(value, loc)?;
                     self.annot.close_warnings(&value.pval_attributes);
                 }
