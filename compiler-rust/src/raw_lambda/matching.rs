@@ -7680,10 +7680,10 @@ fn transl_extension_path<B: RawLambdaBuilder>(
 
 /// `path` with the place of each module of the unit it goes through and of what it ends at:
 /// the target of an alias can come without them (`tc::publication`), and a read of a local
-/// module goes by the place. O(1) for a path that has them or starts at a unit, else one
+/// module goes by the place. The module can have a named type, or be an alias
+/// (`Env::module_signature`). O(1) for a path that has them or starts at a unit, else one
 /// lookup and one scan of a signature for each that is missing.
 fn placed(env: &Env, path: &crate::types::path::Path) -> crate::types::path::Path {
-    use crate::types::decl::ModuleType;
     use crate::types::path::Path;
 
     let (mut missing, mut at) = (false, path);
@@ -7701,11 +7701,9 @@ fn placed(env: &Env, path: &crate::types::path::Path) -> crate::types::path::Pat
         root = prefix;
     }
     names.into_iter().rev().fold(*root, |module, (name, pos)| {
-        let found = || match &env.lookup_module(&module).ok()?.md_type {
-            ModuleType::MtySignature(items) => runtime_field_position(items, name.as_str()),
-            _ => None,
-        };
+        let found = || runtime_field_position(env.module_signature(&module)?, name.as_str());
         let pos = if pos < 0 { found().unwrap_or(pos) } else { pos };
+        debug_assert!(pos >= 0, "no place of {name} in {module:?}");
         Path::pdot_pos(module, name, pos)
     })
 }
