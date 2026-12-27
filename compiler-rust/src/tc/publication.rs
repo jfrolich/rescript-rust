@@ -485,7 +485,8 @@ impl Publisher {
 
     /// The path row of a type index: a type of the unit has one from the
     /// start, a predefined one gets its identifier, one of another unit the
-    /// path its row spells. O(1) once known.
+    /// path its row spells, an inline record that of its constructor. O(1) once
+    /// known, and a binary search of the inline records before.
     fn path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, type_index: u32) -> u32 {
         let known = self.paths[type_index as usize];
         if known != NONE {
@@ -496,7 +497,10 @@ impl Publisher {
                 let ident = out.ident(declared.name, type_index as i32 + 1, NONE);
                 push(&mut out.w.rows.paths, PathRow::Ident(ident))
             }
-            None => self.foreign_path(worker, out, type_index),
+            None => match worker.decls.constructor_of(type_index) {
+                Some(member) => self.inline_path(worker, out, member),
+                None => self.foreign_path(worker, out, type_index),
+            },
         };
         self.paths[type_index as usize] = path;
         path
@@ -538,6 +542,23 @@ impl Publisher {
                 position: NOPOS,
             },
         )
+    }
+
+    /// The path `t.A` of the inline record of the constructor `member`
+    /// (compiler/ml/datarepr.ml:171): `let A(r) = ..` binds a value of that type. Never
+    /// an exception's, since no pattern of one is irrefutable. O(1) and the path of `t`.
+    /// (R6e)
+    fn inline_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, member: u32) -> u32 {
+        let (owner, _) = worker.decls.place_of(&worker.c.g, member);
+        debug_assert_ne!(owner, EXN, "a value of an exception's inline record");
+        let parent = self.path(worker, out, owner);
+        let name = worker.decls.members[member as usize].name;
+        let row = PathRow::Dot {
+            parent,
+            name: out.name(worker.scopes, name.0),
+            position: NOPOS,
+        };
+        push(&mut out.w.rows.paths, row)
     }
 
     /// O(1), after [`Places::new`] once.
@@ -725,6 +746,7 @@ struct Source<'a> {
     c: &'a mut Checker,
     scopes: &'a Scopes,
     foreign: &'a ForeignTypes,
+    decls: &'a Decls,
 }
 
 /// What is written.
@@ -971,6 +993,7 @@ pub(super) fn publish_unit(
         c,
         scopes,
         foreign: &st.foreign,
+        decls,
     };
     let mut out = Out {
         graph: Graph::default(),

@@ -841,7 +841,7 @@ fn answers(registry: &ModuleRegistry, programs: &[(&str, Ocaml)]) {
             Accepts => matches!(says, Says::Accepted(_)),
             Refuses => matches!(says, Says::Refused(_)),
         };
-        assert!(same, "OCaml {ocaml:?}: {text}\n{says:?}");
+        assert!(same, "expected {ocaml:?}: {text}\n{says:?}");
     }
 }
 
@@ -1016,7 +1016,7 @@ fn variant_spreads_are_linear() {
 }
 
 /// OCaml takes the empty binder off the field of an object that is put through
-/// arguments (compiler/ml/record_type_spread.ml:43), so it refuses the first two of
+/// arguments (compiler/ml/record_type_spread.ml:37), so it refuses the first two of
 /// these, `{"m": int}` against itself, and stops with an assertion at the third
 /// (compiler/ml/typecore.ml:2559). Today's checker takes it off too, but refuses
 /// neither; the third is not asked of it.
@@ -1215,6 +1215,85 @@ fn a_constructor_spreads_a_record_of_another_unit() {
         // Each fills them for itself.
         answers(&registry_of(DEP), &[(program, Accepts)]);
     }
+}
+
+/// A `let` of a constructor binds a value whose type is an inline record, which the unit
+/// publishes as `t.A`. No pattern of an exception does: it can fail.
+#[test]
+fn a_value_of_an_inline_record_is_published() {
+    answers(
+        &ModuleRegistry::new(),
+        &[
+            ("type t = A({x: int})\nlet A(r) = A({x: 1})", Accepts),
+            (
+                "type t = A({x: int})\nlet A(r) = A({x: 1})\nlet y = r.x",
+                Accepts,
+            ),
+            (
+                "type t = A({x: int})\nlet f = () => {let A(r) = A({x: 1}); r.x}",
+                Accepts,
+            ),
+            (
+                "type t = A({x: int}) | B({x: int})\nlet A(r) | B(r) = A({x: 1})",
+                Refuses,
+            ),
+            (
+                "type t = A({x: int})\nmodule M = {let A(r) = A({x: 1})}",
+                Accepts,
+            ),
+            (
+                "type t = A({x: int})\nlet (A(r), z) = (A({x: 1}), 2)",
+                Accepts,
+            ),
+            (
+                "type t = A({x: int})\nlet A(_ as r) = A({x: 1})\nlet g = () => r.x",
+                Accepts,
+            ),
+            (
+                "type t = A({x: int})\nlet v = A({x: 1})\nlet A(r) = v\nlet w = A(r)",
+                Accepts,
+            ),
+            (
+                "type t<'a> = A({x: 'a, y: array<'a>})\nlet A(r) = A({x: 1, y: []})\nlet p: int = r.x",
+                Accepts,
+            ),
+            (
+                "@unboxed type t = A({x: int})\nlet A(r) = A({x: 1})",
+                Accepts,
+            ),
+            ("type t<'a> = A({x: 'a})\nlet A(r) = A({x: None})", Accepts),
+            (
+                "exception E({c: int})\nlet f = v => switch v { | E(r) => r.c | _ => 0 }\nlet E(r) = E({c: 1})\nexception F = E\nlet F(s) = F({c: 2})",
+                Refuses,
+            ),
+            (
+                "type t = A({x: int}) | B({x: int})\nlet A(r) = A({x: 1})\nlet B(s) = B({x: 1})",
+                Refuses,
+            ),
+        ],
+    );
+    let registry = registry_of(
+        "type t<'a, 'b> = A({x: 'b, y: array<'a>, z: int})\nexception E({c: int})\nmodule M = {type t = A({m: int})\n exception G({g: string})}\nmodule N = M\n",
+    );
+    answers(
+        &registry,
+        &[
+            ("let Dep.A(p) = Dep.A({x: \"\", y: [1], z: 1})", Accepts),
+            (
+                "let Dep.M.A(m) = Dep.M.A({m: 1})\nlet Dep.N.A(n) = Dep.N.A({m: 1})\nlet a = (Dep.N.A(m), Dep.M.A(n))",
+                Accepts,
+            ),
+            (
+                "let Dep.E(d) = Dep.E({c: 3})\nlet Dep.M.G(e) = Dep.M.G({g: \"\"})\nlet Dep.N.G(h) = Dep.N.G({g: \"\"})",
+                Refuses,
+            ),
+            ("exception F = Dep.E\nlet F(d) = F({c: 3})", Refuses),
+            (
+                "type u = Dep.M.t = A({m: int})\nlet A(m) = A({m: 1})",
+                Accepts,
+            ),
+        ],
+    );
 }
 
 #[test]
