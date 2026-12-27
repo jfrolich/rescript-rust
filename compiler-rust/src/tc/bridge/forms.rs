@@ -13,8 +13,9 @@ use crate::parse_arena::{
     StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun,
-    RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
+    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, OpenDescription, OverrideFlag,
+    PexpApply, PexpBraces, PexpFun, RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding,
+    ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -58,12 +59,9 @@ pub(crate) enum Missing {
     Assert,
     LocalException,
     LocalModule,
-    LocalOpen,
     Extension,
     /// A module of the unit, an alias too.
     Module,
-    /// `open M`, as an item.
-    Open,
     /// An exception: the item, and what no function here sees, `Rows::unbridged`. That is
     /// a `switch` with a case `exception _` or `exception e`, whose pattern has no mark, so
     /// that it would be a case of the value, and an exception that is built, `Not_found`
@@ -91,6 +89,7 @@ pub(in crate::tc) enum Form<'a> {
     Tuple(ExprList),
     Array(ExprList),
     Sequence(ExprIdx, ExprIdx),
+    Open(OverrideFlag, Located<LidentIdx>, ExprIdx),
 }
 
 /// Whether each `let` has its type beside the pattern, if any, and none of its own
@@ -174,7 +173,7 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_newtype(_) => Missing::LocallyAbstractType,
         Parsed::Pexp_pack(_) => Missing::Package,
         Parsed::Pexp_letmodule(_) => Missing::LocalModule,
-        Parsed::Pexp_open(_) => Missing::LocalOpen,
+        Parsed::Pexp_open(parts) => return Ok(Form::Open(parts.0, parts.1, parts.2)),
         Parsed::Pexp_extension(_) => Missing::Extension,
     })
 }
@@ -286,6 +285,7 @@ pub(in crate::tc) enum ItemForm<'a> {
     Values(RecFlag, &'a [ValueBinding]),
     Evaluated(ExprIdx, &'a Attributes),
     Declared(&'a ValueDescription),
+    Open(&'a OpenDescription),
     Nothing,
 }
 
@@ -301,10 +301,10 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
             return Ok(ItemForm::Evaluated(expression, attributes));
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
+        Item::Open(open) => return Ok(ItemForm::Open(open)),
         Item::Nothing => return Ok(ItemForm::Nothing),
         Item::Derived(_) => Missing::Derived,
         Item::Module(_) => Missing::Module,
-        Item::Open(_) => Missing::Open,
         Item::Exception(_) => Missing::Exception,
         Item::Declined(_) => Missing::Item,
     })

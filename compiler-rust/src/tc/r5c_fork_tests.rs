@@ -297,7 +297,7 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
-    use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
+    use Missing::{Coercion, LocalModule, Module, Object};
     use Missing::{Exception, ExtensionPattern, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
@@ -344,8 +344,9 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("module M = {let x = 1}\nlet y = M.x", Module),
         ("module M = Far\nlet x = 1", Module),
         ("%%private(let x = 1)\nlet y = x", Module),
-        ("open Far\nlet x = 1", Open),
-        ("let f = () => {open Far\n1}", LocalOpen),
+        // Below an open, of either kind.
+        ("open Far\nlet x = o", Object),
+        ("let f = () => {open Far\ntag}", PolyVariant),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
         // A `switch` with a tree, but for the cases of exceptions: they would be cases of
         // the value. Only a named exception marks its pattern.
@@ -807,6 +808,89 @@ fn a_sequence_compiles_as_todays() {
         &format!("{OPERATORS}\nexternal ignore: 'a => unit = \"%ignore\""),
     )]);
     compile_as_todays(&library, &[&["Pervasives"]], SEQUENCES);
+}
+
+/// `open`, as an item and in an expression.
+const OPENS: &[&str] = &[
+    "open Low\nlet x = a",
+    "open Low\nlet x = 1",
+    "open! Low\nlet y = (A, {p: 1}, f(~l=2, 3))",
+    "open Low.In\nlet x = (deep, D(1))",
+    "open Low\nopen In\nlet x = (a, deep)",
+    // One hides what the other has, and the unit both.
+    "open Low\nopen High\nlet x = a\nlet a = 1\nlet y = a",
+    "open High\nopen Low\nlet x = a\nopen High\nlet y = a",
+    // Aliases: one in a unit, one of a unit, one through a unit.
+    "open High.Same\nlet x = a",
+    "open High\nopen Same\nlet x = a\nlet y: t = B(2)",
+    "open High.Inner\nlet x = deep\nlet f = x => switch x { | D(n) => n | E => 0 }",
+    // Types and patterns, declarations and externals.
+    "open Low\ntype u = {t: t, r: r}\nlet f = (u: u) => switch u.t { | A => u.r.p | B(n) => n }",
+    "open Low\nexternal g: t => r = \"g\"\nlet x = g(A).p\nlet h = r => {...r, p: 2}",
+    "@@a(\"b\")\n@c open Low\nlet x = a",
+    // In an expression, and the scope after it.
+    "let f = () => {open Low\na}\nlet a = 2\nlet g = () => a",
+    "let f = a => {let b = a\nopen Low\n(a, b)}",
+    "let f = a => {let g = () => {open Low\na}\n(g(), a)}",
+    "let f = () => {open Low\nopen In\n(a, deep)}\nlet g = () => {open! Low\nopen High\na}",
+    "let f = () => {open High\nopen Same\nf(~l=1, a)}",
+    "let f = x => {open Low\nswitch x { | A => {open In\ndeep} | B(n) => n }}",
+    "let f = (~x=1) => {open Low\nx}\nlet g = (~x={open Low\na}, ()) => x",
+    "let f = () => {open Low\nlet a = 1\na}\nopen High\nlet y = a",
+    "let f = () => ({open Low\na}, @u {open High\na})",
+    "let f = () => {open Low\n(a: int)}\nlet g = (): Low.t => {open Low\nA}",
+    "let f = () => {let {p} = {open Low\nmake()}\np}",
+    "let f = g => {g()\nopen Low\ng()\na}",
+    // Typed twice.
+    "let f = x => {let r = {...{open Low\nmake()}, p: 1}\nr.p + x}\nlet y = Low.f(~l={open Low\na}, 1)",
+    "let rec f = n => {open Low\nif n > a { f(a) } else { n }}",
+];
+
+fn opened_units() -> Library {
+    Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Low",
+            "type t = A | B(int)\ntype r = {p: int}\nlet a = 1\nlet f = (~l, x) => (l, x)\nlet make = () => {p: 1}\nmodule In = {type u = D(int) | E\nlet deep = 2}",
+        ),
+        (
+            "High",
+            "let a = \"high\"\nmodule Same = Low\nmodule Inner = Low.In",
+        ),
+    ])
+}
+
+/// The JavaScript with its map, what the unit reads, and what it publishes, also when the
+/// unit starts with an open of the command line.
+#[test]
+fn an_open_compiles_as_todays() {
+    let opens: [&[&str]; 3] = [
+        &["Pervasives"],
+        &["Pervasives", "High"],
+        &["Pervasives", "Low"],
+    ];
+    compile_as_todays(&opened_units(), &opens, OPENS);
+}
+
+#[test]
+fn an_open_of_an_interface_is_as_todays() {
+    let library = opened_units();
+    let mut wrong = Vec::new();
+    for text in [
+        "open Low\nlet x: t",
+        "open Low\nopen In\nlet x: u => t\ntype a = A(r)",
+        "open High\nopen Same\nlet x: t\nopen! Inner\nlet y: u",
+        "open High.Inner\nexternal x: u => int = \"x\"",
+        "open Low\ntype t = int\nlet x: t",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, options, true, text, None) {
+            Ok(Road::New) => {}
+            Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for
@@ -1384,9 +1468,9 @@ fn the_new_road_is_linear() {
 }
 
 fn linear() {
-    let registry = ModuleRegistry::new();
+    let registry = opened_units().registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 10] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 11] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -1419,6 +1503,9 @@ fn linear() {
         ("statements", &|at| match at {
             0 => "let f = g => {\n".to_string(),
             _ => format!("g({at})\n"),
+        }),
+        ("opens", &|at| {
+            format!("open Low\nlet x{at} = {{open Low\na}}\n")
         }),
     ];
     for (shape, line) in shapes {
