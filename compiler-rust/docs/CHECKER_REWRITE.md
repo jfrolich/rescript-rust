@@ -16869,8 +16869,10 @@ offer_unit_to_checker
     `publish`. Those are, until their steps: a unit with any warning (step C), and
     one whose output needs every type (below).
     A type the tree cannot name is asked as well (`Publisher::names_all`, `Missing::Unnamed`): one that another
-    unit declares in a module type. The walk declines a path to it (`Scopes::lookup_path`), so no unit is kept for
-    that reason; it is there so that a path the walk lets through costs a second check and is no crash. It is 1 step
+    unit declares in a module type. The walk declines a path to it (`Scopes::lookup_path`). What is left is a type spelled
+    through an alias of its module, `module K = W.J` with `W: S` and `J` declared in `S`: the row of the
+    declaration is entered with it, and has no path (R6d). It is also what keeps a path the walk lets through from
+    being a crash. It is 1 step
     a type, and the modules around the types are walked once a worker.
 
     *Any warning* is what `Checked::report` (118) says, asked before `publish`: a unit with a

@@ -350,10 +350,17 @@ fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
 fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
     let texts = [
         "let a = Mid.K.A",
-        "let a = (Mid.L.K.C, Mid.K.N.Up(1), {Mid.K.x: 1}, Mid.K.v)",
+        "let a = (Mid.K.N.Up(1), {Mid.K.x: 1}, Mid.K.v)",
         "let f = x => switch x { | Mid.K.A => 1 | Mid.K.B(n) => n }",
     ];
-    compile_as_todays(&behind_a_module_type(), &[&[]], &texts);
+    let library = behind_a_module_type();
+    compile_as_todays(&library, &[&[]], &texts);
+    // `J` is declared in `S` itself, and what an alias spells is entered as declared too.
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let _ = kept();
+    let road = compared(&library.registry, options, false, "let a = Mid.L.K.C", None);
+    assert!(matches!(road, Ok(Road::Old)));
+    assert_eq!(kept(), Some(Missing::Unnamed));
 }
 
 /// What the typed tree has no form for yet, in an expression, a pattern, a declaration, or
