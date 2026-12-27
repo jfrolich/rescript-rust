@@ -22,6 +22,16 @@ let DeepSub = {
   }
 };
 
+let Original = {};
+
+let inner = {
+  name: "b"
+};
+
+let ofModule = {
+  inner: inner
+};
+
 let v = {
   y: 3,
   x: 3
@@ -65,6 +75,15 @@ let v3 = {
   d: undefined
 };
 
+let Alias;
+
+let throughAlias = {
+  inner: {
+    name: "a"
+  },
+  count: 1
+};
+
 export {
   getY,
   getX,
@@ -75,5 +94,10 @@ export {
   v1,
   v2,
   v3,
+  Original,
+  Alias,
+  throughAlias,
+  inner,
+  ofModule,
 }
 /* No side effect */

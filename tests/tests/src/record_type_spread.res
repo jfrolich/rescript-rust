@@ -67,3 +67,16 @@ type variant<'f> = One({...f<int>}) | Two({...f<string>}) | Three({...f<'f>})
 let v1 = One({a: "", b: 1, c: None, d: None})
 let v2 = Two({a: "", b: "1", c: None, d: None})
 let v3 = Three({a: "", b: true, c: None, d: None})
+
+// A record of a module of this file, also through an alias of the module. The type of a
+// field is one of the module.
+module Original = {
+  type inner = {name: string}
+  type outer = {inner: inner}
+}
+module Alias = Original
+type throughAlias = {...Alias.outer, count: int}
+let throughAlias: throughAlias = {inner: {name: "a"}, count: 1}
+type ofModule = {...Original.outer}
+let inner: Original.inner = {name: "b"}
+let ofModule: ofModule = {inner: inner}
