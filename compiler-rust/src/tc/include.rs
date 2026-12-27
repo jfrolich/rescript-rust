@@ -15,6 +15,7 @@
 
 use super::bridge::to_old::Externals;
 use super::decl::Decls;
+use super::expand::TypeInfo;
 use super::foreign::{Named, Origin, declined, is_deprecated};
 use super::graph::{NONE, Ty};
 use super::module::Structure;
@@ -156,6 +157,8 @@ struct Open {
     /// The wanted side is the one that has the items.
     reverse: bool,
     pass: Pass,
+    /// Where those of the module type begin in [`Includes::turned`].
+    turned: u32,
 }
 
 /// Why a [`Level`] is open. A module type is compared both ways, and `warned` is how many
@@ -442,6 +445,10 @@ pub struct Includes {
     /// By row of `SignaturePools::modules` of the wanted unit: the [`Resolved`] it is
     /// paired with.
     paired_modules: Vec<u32>,
+    /// The wanted unit.
+    unit: u32,
+    /// The types whose rows say what the wanted declarations do, and what they said.
+    turned: Vec<(u32, TypeInfo)>,
     /// The units of the levels of other units' modules.
     units: Vec<Given>,
     /// Of each level that is such a module, once it was open: its runtime items by kind
@@ -475,6 +482,8 @@ impl Includes {
             open,
             pairs,
             paired_modules,
+            unit,
+            turned,
             units,
             given_places,
             first,
@@ -493,6 +502,8 @@ impl Includes {
         open.clear();
         pairs.clear();
         paired_modules.clear();
+        *unit = 0;
+        turned.clear();
         units.clear();
         given_places.clear();
         *first = 0;
@@ -534,7 +545,7 @@ impl Includes {
             let level = self.levels[open.level as usize];
             if open.next == level.pairs.start + level.pairs.len {
                 let warned = tables.scopes.warnings.len() as u32;
-                if let Some((level, reverse, pass)) = self.finish(tables.scopes, warned)? {
+                if let Some((level, reverse, pass)) = self.finish(tables, warned)? {
                     self.enter(tables, have, &units, level, reverse, pass)?;
                 }
                 continue;
@@ -722,10 +733,99 @@ impl Includes {
         Err(Stop::Declined(Declined::ModuleType))
     }
 
+    /// The types of level `root`, of a module type, and of the modules in it say what the
+    /// wanted declarations do: reversed, these are the ones OCaml has in its environment
+    /// (`signatures`, compiler/ml/includemod.ml:280). `type u; type t = u` is `type t; type
+    /// u = t` when `t` leads to `u` there. A private row ends in a
+    /// `t#row` of its own then, also when the unit has a name of another one for it.
+    ///
+    /// Cost: 1 step an item, `ForeignTypes::restate` a type.
+    fn turn(&mut self, tables: &mut Tables<'_>, root: u32) -> Result<(), Stop> {
+        let segment = tables.scopes.units[self.unit as usize].segment.clone();
+        let (mut types, mut rows) = (Vec::new(), Vec::new());
+        let start = self.turned.len();
+        let mut levels = vec![root];
+        while let Some(at) = levels.pop() {
+            let pairs = self.levels[at as usize].pairs;
+            for at in pairs.start..pairs.start + pairs.len {
+                #[cfg(test)]
+                super::steps::tick();
+                let (item, have, inner) = self.pairs[at as usize];
+                let declaration = segment.signature.ordered_items[item as usize].declaration;
+                match segment.signature.ordered_items[item as usize].kind {
+                    SignatureKind::Type => {
+                        let own = type_of(tables, have)?;
+                        match row_owner(&segment, item) {
+                            Some(_) => {
+                                let foreign = &tables.st.foreign;
+                                let end = foreign.new_row(
+                                    tables.c,
+                                    tables.scopes,
+                                    self.unit,
+                                    declaration,
+                                );
+                                rows.push((own, declaration, end));
+                            }
+                            None => types.push((own, declaration)),
+                        }
+                    }
+                    // One that is no alias.
+                    SignatureKind::Module if inner < ONE_ALIAS => levels.push(inner),
+                    _ => {}
+                }
+            }
+        }
+        let foreign = &mut tables.st.foreign;
+        for &(_, declaration, end) in &rows {
+            foreign.stand_in(self.unit, declaration, end);
+        }
+        for (own, declaration) in types {
+            self.turned.push((own, tables.c.types.rows[own as usize]));
+            foreign
+                .restate(
+                    tables.c,
+                    &mut tables.st.declared,
+                    tables.scopes,
+                    tables.units,
+                    [self.unit, declaration],
+                    own,
+                )
+                .map_err(Stop::Declined)?;
+        }
+        // Only the declarations above end in the new ones: what is translated later names the
+        // unit's, also when this module type is compared again.
+        for &(own, declaration, _) in &rows {
+            foreign.stand_in(self.unit, declaration, own);
+        }
+        let c = &mut *tables.c;
+        for &(own, _) in &self.turned[start..] {
+            c.types.mark_rows(
+                own as usize..own as usize + 1,
+                &c.g.template_nodes,
+                &c.g.template_lists,
+                &c.g.template_pools,
+                &c.extras.descriptors,
+            );
+        }
+        c.cleanup_abbrev();
+        Ok(())
+    }
+
+    /// The rows of [`Includes::turn`] since `from` say again what the unit does. 1 step a
+    /// type.
+    fn turn_back(&mut self, c: &mut Checker, from: u32) {
+        for (own, info) in self.turned.drain(from as usize..) {
+            #[cfg(test)]
+            super::steps::tick();
+            c.types.rows[own as usize] = info;
+        }
+        c.cleanup_abbrev();
+    }
+
     /// Start to compare level `at`: all its missing items are one error.
     fn enter(
         &mut self,
-        tables: &Tables<'_>,
+        tables: &mut Tables<'_>,
         have: Structure,
         units: &[Given],
         at: u32,
@@ -752,6 +852,14 @@ impl Includes {
             Some(given) => self.place_given(&given.segment, level.given),
         };
         let len = self.given_places.len() as u32 - start;
+        let outer = self.open.last().map_or(0, |open| open.turned);
+        let turned = match pass {
+            Pass::Module => outer,
+            _ => self.turned.len() as u32,
+        };
+        if reverse && !matches!(pass, Pass::Module) {
+            self.turn(tables, at)?;
+        }
         self.open.push(Open {
             level: at,
             next: level.pairs.start,
@@ -760,6 +868,7 @@ impl Includes {
             first_row: self.rows.len() as u32,
             reverse,
             pass,
+            turned,
         });
         Ok(())
     }
@@ -767,8 +876,16 @@ impl Includes {
     /// The items of the innermost level are included. What each row of a module says is
     /// moved once. The answer: a level to compare the other way. `warned` is how many
     /// warnings there are.
-    fn finish(&mut self, scopes: &Scopes, warned: u32) -> Result<Option<(u32, bool, Pass)>, Stop> {
+    fn finish(
+        &mut self,
+        tables: &mut Tables<'_>,
+        warned: u32,
+    ) -> Result<Option<(u32, bool, Pass)>, Stop> {
         let open = self.open.pop().expect("it is open");
+        if open.reverse && !matches!(open.pass, Pass::Module) {
+            self.turn_back(tables.c, open.turned);
+        }
+        let scopes = &*tables.scopes;
         let first = open.first_row as usize;
         let rows = &self.rows[first..];
         let in_place =
@@ -963,6 +1080,7 @@ impl Includes {
     fn pair(&mut self, tables: &mut Tables<'_>, have: Structure, want: Wanted) -> Result<(), Stop> {
         let segment = tables.scopes.units[want.unit as usize].segment.clone();
         self.first = have.first;
+        self.unit = want.unit;
         self.levels.push(Level::new(NONE, want.signature));
         let mut at = 0;
         while at < self.levels.len() {

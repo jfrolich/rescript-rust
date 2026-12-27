@@ -39,7 +39,8 @@ use super::decl::{
     MEMBER_WARNS, MemberRow, capture_manifest, own_type, shape_of_params,
 };
 use super::expand::{
-    ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS, PRIVATE, Scope, TypeInfo,
+    ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, LOCAL, MAY_NEG, MAY_POS, PLAIN_PARAMS, PREDEF,
+    PRIVATE, ROW_TYPE, Scope, TypeInfo,
 };
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::instance::{Given, Instances};
@@ -976,6 +977,66 @@ impl ForeignTypes {
         self.stand_ins_of = Some(unit);
     }
 
+    /// Declaration `declaration` of `unit`, which has a stand-in, is type `own` from now
+    /// on. O(1).
+    pub fn stand_in(&mut self, unit: u32, declaration: u32, own: u32) {
+        let at = self.bases.entry(unit, declaration);
+        self.slots[at.expect("it has a stand-in") as usize] = own;
+    }
+
+    /// A new type that is what declaration `declaration` of `unit` says, an abstract one:
+    /// nothing leads to it. The cost of `declaration_row`. (R6d)
+    pub fn new_row(&self, c: &mut Checker, scopes: &Scopes, unit: u32, declaration: u32) -> u32 {
+        let segment = &*scopes.units[unit as usize].segment;
+        declaration_row(c, segment, segment.type_declarations[declaration as usize])
+    }
+
+    /// The row of type `own` says what declaration `declaration` of `unit` does, which it
+    /// stands for: how it expands, and nothing of its variance. The caller puts the row
+    /// back, and forgets what was expanded. The cost of [`ForeignTypes::translate`] and [`ForeignTypes::close`]. (R6d)
+    pub fn restate(
+        &mut self,
+        c: &mut Checker,
+        declared: &mut DeclaredParams,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        [unit, declaration]: [u32; 2],
+        own: u32,
+    ) -> Result<(), Declined> {
+        let (first_type, first_row) = (self.rows.len(), c.types.rows.len());
+        let segment = scopes.units[unit as usize].segment.clone();
+        let decl = segment.type_declarations[declaration as usize];
+        let at = own as usize;
+        let before = c.types.rows[at];
+        let info = declaration_info(&segment, decl);
+        c.types.rows[at] = TypeInfo {
+            scope: before.scope,
+            newtype: before.newtype,
+            flags: info.flags | before.flags & LOCAL,
+            reserved: info.reserved | before.reserved & (PREDEF | ROW_TYPE),
+            ..info
+        };
+        // What the declaration of `own` left by its index, which `translate` writes. The bits
+        // of its constrained parameters are those of the wanted one, or the unit is refused.
+        let params = declared.of.get(at).copied();
+        self.translate(
+            c,
+            declared,
+            scopes,
+            source,
+            ForeignType {
+                unit,
+                declaration,
+                type_index: own,
+                instance: NONE,
+            },
+        )?;
+        if let Some(of) = declared.of.get_mut(at) {
+            *of = params.unwrap_or(NONE);
+        }
+        self.close(c, declared, scopes, source, first_type, first_row)
+    }
+
     /// The entry of a declaration in `slots`. O(1), but the first time a
     /// worker needs one of the unit: `declarations` entries, filled with
     /// `NONE`.
@@ -1580,6 +1641,23 @@ fn keeps_its_manifest(decl: TypeDecl) -> bool {
 fn declaration_row(c: &mut Checker, segment: &Segment, decl: TypeDecl) -> u32 {
     #[cfg(test)]
     super::steps::tick();
+    let info = declaration_info(segment, decl);
+    let occurs = c.types.occurs.len() as u32;
+    let first = decl.variance as usize;
+    let variance = &segment.signature.variance[first..first + usize::from(decl.arity)];
+    let mut injective = 0;
+    for (parameter, &variance) in variance.iter().enumerate() {
+        c.types.occurs.push(variance);
+        if variance & super::decl_properties::INJECTIVE != 0 {
+            injective |= 1u32.checked_shl(parameter as u32).unwrap_or(0);
+        }
+    }
+    push_row(c, info, occurs, injective)
+}
+
+/// The row of a declaration, without its manifest. O(1), and
+/// `plain_parameters`.
+fn declaration_info(segment: &Segment, decl: TypeDecl) -> TypeInfo {
     let mut flags = 0;
     if decl.kind != DeclarationKind::Abstract {
         flags |= DATATYPE;
@@ -1594,7 +1672,7 @@ fn declaration_row(c: &mut Checker, segment: &Segment, decl: TypeDecl) -> u32 {
         };
     }
     let immediate = decl.flags & DECL_IMMEDIATE != 0;
-    let info = TypeInfo {
+    TypeInfo {
         manifest: NONE,
         scope: Scope::NONE,
         newtype: NONE,
@@ -1606,18 +1684,7 @@ fn declaration_row(c: &mut Checker, segment: &Segment, decl: TypeDecl) -> u32 {
             } else {
                 0
             },
-    };
-    let occurs = c.types.occurs.len() as u32;
-    let first = decl.variance as usize;
-    let variance = &segment.signature.variance[first..first + usize::from(decl.arity)];
-    let mut injective = 0;
-    for (parameter, &variance) in variance.iter().enumerate() {
-        c.types.occurs.push(variance);
-        if variance & super::decl_properties::INJECTIVE != 0 {
-            injective |= 1u32.checked_shl(parameter as u32).unwrap_or(0);
-        }
     }
-    push_row(c, info, occurs, injective)
 }
 
 /// A new row for a spelling of the type `target`: `expand::ALIAS`, whose

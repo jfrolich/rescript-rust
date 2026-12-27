@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use super::decl::{
     ABSTRACT, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
     MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, OPEN, PRIVATE, RECORD, RECORD_ARRAY,
-    ROW_OF, STATED, VARIANT, own_type, predefined_index,
+    STATED, VARIANT, own_type, predefined_index,
 };
 use super::decl_properties::{INJECTIVE, INV, NEG, POS};
 use super::expand::{ExpandMode, MAY_NEG, MAY_POS};
@@ -120,8 +120,11 @@ enum Members {
 enum Direction {
     Include,
     /// The two sides of an inclusion swapped (`check_modtype_equiv`,
-    /// compiler/ml/includemod.ml:426).
-    Reverse,
+    /// compiler/ml/includemod.ml:426), while the rows of the types say what the wanted
+    /// declarations do. `manifest`: that of the wanted declaration, not strengthened.
+    Reverse {
+        manifest: Ty,
+    },
     /// `~equality:true`: what a re-export repeats.
     Repeat,
 }
@@ -635,7 +638,9 @@ impl Declarations {
     }
 
     /// [`Declarations::include`] the other way: whether the wanted declaration is what
-    /// type `have` asks for, and its cost. When `have` states something about its values
+    /// type `have` asks for, and its cost, while the rows of the types say what the wanted
+    /// declarations do ([`ForeignTypes::restate`](super::foreign::ForeignTypes::restate)).
+    /// When `have` states something about its values
     /// at run time and the wanted one, a variant or record, does not, it declines.
     pub fn reverse(
         &mut self,
@@ -649,11 +654,14 @@ impl Declarations {
         if let Have::Own { type_index } = have {
             self.have.shape = tables.decls.shape(type_index).clone();
         }
+        let own = self.have.own;
         std::mem::swap(&mut self.have, &mut self.want);
         let segment = tables.scopes.units[origin.unit as usize].segment.clone();
         self.have
             .translate(tables, &mut self.roots, origin, &segment, declaration)?;
-        self.compare(tables, NONE, Direction::Reverse)
+        self.have.own = own;
+        let manifest = self.have.manifest;
+        self.compare(tables, NONE, Direction::Reverse { manifest })
     }
 
     /// The declaration `have` into [`Declarations::have`].
@@ -842,13 +850,13 @@ impl Declarations {
         let (have, want) = (&self.have, &self.want);
         // `compare_runtime_annotations`: what the unit's type is at run time.
         if want.shape != ValueShape::Unstated && want.shape != have.shape {
-            // Reversed, `have` is the wanted declaration, whose own type is another.
+            // Reversed, what the unit's type states is not what is wanted.
             let own = match (direction, have.kind) {
                 (Direction::Include | Direction::Repeat, _) => {
                     own_type(&mut tables.c.g, have.own, have.params())
                 }
-                (Direction::Reverse, ABSTRACT) => have.manifest,
-                (Direction::Reverse, _) => return Err(Stop::Declined(Declined::ModuleType)),
+                (Direction::Reverse { manifest }, ABSTRACT) => manifest,
+                (Direction::Reverse { .. }, _) => return Err(Stop::Declined(Declined::ModuleType)),
             };
             let mut annot = Annot {
                 c: &mut *tables.c,
@@ -950,10 +958,6 @@ impl Declarations {
             if !self.equal(tables) {
                 return Some(Difference::Constraint);
             }
-            // The structure's type stands for the wanted one, which is another.
-            if direction == Direction::Reverse {
-                return (manifest.0 != NONE).then_some(Difference::Manifest);
-            }
             // The type a re-export repeats is the head of its manifest, over the same
             // parameters.
             if manifest.0 == NONE || self.have.own == NONE {
@@ -1013,11 +1017,9 @@ impl Declarations {
         if end.tag() != CONSTR {
             return None;
         }
-        // Reversed it is the `t#row` itself, and both are rows of one type.
-        let reversed = direction == Direction::Reverse && {
-            let own = tables.decls.row_of(end.a).flags & ROW_OF != 0;
-            own || c.types.row_owner(end.a) != NONE
-        };
+        // Reversed it is the `t#row` itself, when the declaration writes its row out: a name
+        // of another private row is no such pair (`is_absrow`, 78-85).
+        let reversed = matches!(direction, Direction::Reverse { .. }) && c.row_rest(want).is_some();
         if !reversed {
             let row = c.expand_head(more, ExpandMode::Safe).ok()?;
             c.row_rest(row)?;
