@@ -298,8 +298,8 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     use Missing::{Assert, Async, LiteralSpread};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
-    use Missing::{Sequence, Template};
     use Missing::{PatternSpread, PolyVariant};
+    use Missing::{Sequence, Template};
     let library = Library::new(&[
         (
             "Far",
@@ -886,6 +886,249 @@ fn an_exception_of_an_interface_compiles_as_todays() {
         }
     }
     none_differs(&wrong);
+}
+
+/// Programs of the forms of control below each other, all well typed: an `int` or a `unit`
+/// at every place.
+struct Control {
+    rng: decl_oracle::Rng,
+    /// The names in scope of type `int`, and how many were made.
+    ints: Vec<String>,
+    made: usize,
+    looping: bool,
+}
+
+impl Control {
+    fn pick(&mut self, texts: &[&'static str]) -> &'static str {
+        texts[self.rng.below(texts.len() as u64) as usize]
+    }
+
+    fn name(&mut self) -> String {
+        self.made += 1;
+        // One in three has the name of one before it.
+        match self.rng.below(3) {
+            0 if !self.ints.is_empty() => self.used(),
+            _ => format!("x{}", self.made),
+        }
+    }
+
+    fn used(&mut self) -> String {
+        let at = self.rng.below(self.ints.len() as u64) as usize;
+        self.ints[at].clone()
+    }
+
+    /// `below` with `name` in scope.
+    fn under(&mut self, name: &str, below: impl FnOnce(&mut Self) -> String) -> String {
+        self.ints.push(name.to_string());
+        let text = below(self);
+        self.ints.pop();
+        text
+    }
+
+    /// The text of an exception with an argument that `name` is.
+    fn raised(&mut self, argument: &str) -> String {
+        let head = self.pick(&["E", "F", "G", "Far.M.F", "Near.F", "Far.H"]);
+        format!("{head}({argument})")
+    }
+
+    /// Handlers, or cases of exceptions, each after `before`.
+    fn handlers(&mut self, depth: u32, before: &str) -> String {
+        let mut out = String::new();
+        for _ in 0..1 + self.rng.below(3) {
+            let name = self.name();
+            let (pattern, body) = match self.rng.below(4) {
+                0 => {
+                    let head = self.pick(&[
+                        "Not_found",
+                        "Far.E",
+                        "N",
+                        "Failure(\"a\")",
+                        "End_of_file | N",
+                    ]);
+                    (format!("({head})"), self.int(depth))
+                }
+                1 => ("Failure(_)".to_string(), self.int(depth)),
+                _ => {
+                    let pattern = self.raised(&name);
+                    let guard = match self.rng.below(3) {
+                        0 => format!(" if {name} > {}", self.rng.below(5)),
+                        _ => String::new(),
+                    };
+                    let body = self.under(&name, |of| of.int(depth));
+                    (format!("{pattern}{guard}"), body)
+                }
+            };
+            out.push_str(&format!("| {before}{pattern} => {body} "));
+        }
+        if self.rng.below(2) == 0 {
+            out.push_str(&format!("| {before}_ => {} ", self.int(depth)));
+        }
+        out
+    }
+
+    fn int(&mut self, depth: u32) -> String {
+        let choice = self.rng.below(if depth == 0 { 3 } else { 12 });
+        let below = depth.saturating_sub(1);
+        match choice {
+            0 => format!("{}", self.rng.below(9)),
+            1 | 2 if !self.ints.is_empty() => self.used(),
+            1 | 2 => "1".to_string(),
+            3 => format!("({} + {})", self.int(below), self.int(below)),
+            4 => format!(
+                "({} > {} ? {} : {})",
+                self.int(below),
+                self.int(below),
+                self.int(below),
+                self.int(below)
+            ),
+            5 => {
+                let argument = self.int(below);
+                format!("raise({})", self.raised(&argument))
+            }
+            6 | 7 => {
+                // A jump does not leave a `finally`.
+                let (body, handlers) = (self.int(below), self.handlers(below, ""));
+                let looping = std::mem::replace(&mut self.looping, false);
+                let end = match self.rng.below(3) {
+                    0 => format!(" finally {{ {} }}", self.unit(below)),
+                    _ => String::new(),
+                };
+                self.looping = looping;
+                format!("(try {body} catch {{ {handlers}}}{end})")
+            }
+            8 | 9 => {
+                let (matched, name) = (self.int(below), self.name());
+                let value = self.under(&name, |of| of.int(below));
+                let handlers = self.handlers(below, "exception ");
+                match self.rng.below(2) {
+                    0 => format!("(switch {matched} {{ {handlers}| {name} => {value} }})"),
+                    _ => format!("(switch {matched} {{ | 1 => 2 {handlers}| {name} => {value} }})"),
+                }
+            }
+            10 => {
+                let kind = self.pick(&["E(int)", "F = E", "G = Far.M.F", "E(int)"]);
+                format!("{{ exception {kind}\n{} }}", self.int(below))
+            }
+            _ => {
+                let name = self.name();
+                let (one, other) = (self.int(below), self.int(below));
+                let spread = self.pick(&["", "...d, ", "...dict{\"b\": 1}, "]);
+                let found = self.under(&name, |of| of.int(below));
+                format!(
+                    "(switch dict{{{spread}\"a\": {one}, \"c\": {other}}} {{ | dict{{\"a\": {name}}} => {found} | _ => 0 }})"
+                )
+            }
+        }
+    }
+
+    fn unit(&mut self, depth: u32) -> String {
+        let choice = self.rng.below(if depth == 0 { 2 } else { 8 });
+        let below = depth.saturating_sub(1);
+        match choice {
+            0 if self.looping => self.pick(&["break", "continue"]).to_string(),
+            0 | 1 => format!("show({})", self.int(below)),
+            2 => format!("if {} > 1 {{ {} }}", self.int(below), self.unit(below)),
+            3 => {
+                let handlers =
+                    self.pick(&["| _ => ()", "| Not_found => ()", "| E(_) => () | N => ()"]);
+                format!("try {{ {} }} catch {{ {handlers} }}", self.unit(below))
+            }
+            _ => {
+                let name = self.name();
+                let first = self.int(below);
+                let looping = std::mem::replace(&mut self.looping, true);
+                let body = match choice {
+                    // A `while` binds nothing.
+                    4 => self.unit(below),
+                    _ => self.under(&name, |of| of.unit(below)),
+                };
+                self.looping = looping;
+                match choice {
+                    4 => format!("while {first} > 1 {{ {body} }}"),
+                    5 => format!("for {name} in {first} to 3 {{ {body} }}"),
+                    6 => format!("for {name} in 3 downto {first} {{ {body} }}"),
+                    _ => format!("for {name} of [{first}, 2] {{ {body} }}"),
+                }
+            }
+        }
+    }
+
+    fn program(seed: u64) -> String {
+        let mut of = Control {
+            rng: decl_oracle::Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            ints: Vec::new(),
+            made: 0,
+            looping: false,
+        };
+        let mut out = "exception E(int)\nexception F = E\nexception G(int)\nexception N\nlet d = dict{\"a\": 1}\n".to_string();
+        for at in 0..1 + of.rng.below(3) {
+            let depth = 2 + of.rng.below(3) as u32;
+            let name = format!("p{at}");
+            let body = match of.rng.below(2) {
+                0 => of.under(&name, |of| of.int(depth)),
+                _ => of.under(&name, |of| of.unit(depth)),
+            };
+            out.push_str(&format!("let f{at} = {name} => {{ {body} }}\n"));
+        }
+        out
+    }
+}
+
+/// Every form is met by the new road with every other below it.
+#[test]
+fn generated_forms_of_control_compile_as_todays() {
+    let runtime = format!(
+        "{OPERATORS}\nexternal raise: exn => 'a = \"%raise\"\n@val external show: int => unit = \"show\""
+    );
+    let library = Library::new(&[
+        ("Pervasives", &runtime),
+        (
+            "Far",
+            "exception E\nexception H(int)\nmodule M = {\n  let x = 1\n  exception F(int)\n}",
+        ),
+        ("Near", "include Far.M"),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ]);
+    let (mut taken, mut wrong) = (Vec::new(), Vec::new());
+    for seed in 0..3_000 {
+        let text = Control::program(seed);
+        let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+        match both(&library.registry, options, false, &text) {
+            Ok(Same {
+                road: Road::New,
+                error: None,
+                ..
+            }) => taken.push(text),
+            Ok(_) => {}
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    println!("{} of 3000 by the new road", taken.len());
+    none_differs(&wrong);
+    assert!(taken.len() >= 1_500, "{}", taken.len());
+    for form in [
+        "while ",
+        " to ",
+        " downto ",
+        " of [",
+        "break",
+        "continue",
+        "try ",
+        "finally",
+        "| exception ",
+        "{ exception ",
+        "dict{",
+        "Far.H",
+        "Near.F",
+        "raise(",
+    ] {
+        let with = taken.iter().filter(|text| text.contains(form)).count();
+        println!("{form}: {with}");
+        assert!(with >= 100, "{form}: {with}");
+    }
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for
