@@ -321,6 +321,8 @@ pub enum ErrorKind {
     /// `Inlined_record_escape` and `Inlined_record_expected`. (R6e)
     InlinedRecordEscape,
     InlinedRecordExpected,
+    /// `Unbound_type_var_ext`: a variable in the inline record of an exception. (R6e)
+    UnboundInException,
     InvalidInterval,
     /// `a`: the `Name`, as of the next.
     OrPatternVariables,

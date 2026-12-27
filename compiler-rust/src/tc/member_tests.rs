@@ -114,6 +114,7 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::ConstructorArityMismatch => "arity",
         ErrorKind::InlinedRecordEscape => "escape",
         ErrorKind::InlinedRecordExpected => "expected",
+        ErrorKind::UnboundInException => "unbound in exception",
         ErrorKind::InvalidInterval => "interval",
         ErrorKind::OrPatternVariables => "or-pattern",
         ErrorKind::OrPatternTypeClash => "or-clash",

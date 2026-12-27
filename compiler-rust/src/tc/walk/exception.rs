@@ -121,6 +121,15 @@ impl<'a> Walker<'a> {
         if let Some(first) = fields {
             self.decls
                 .lift(&mut self.annot, member, first, [false, false], None);
+            // `closed_extension_constructor` (compiler/ml/typedecl.ml:1909-1911). `'a` and
+            // `_` are refused where they are written; a spread gives a variable when
+            // its record has a parameter and the type written has no argument for it.
+            // The parameters of the inline record are the variables of its fields.
+            let inline = self.decls.inline_type(&self.annot.c.g, member);
+            if self.annot.c.types.info(inline).arity != 0 {
+                let loc = declared.pext_loc.0;
+                return Err(self.refuse(ErrorKind::UnboundInException, loc, NONE));
+            }
         }
         if flags & MEMBER_WARNS != 0 {
             match reason_of(arena, &declared.pext_attributes)? {

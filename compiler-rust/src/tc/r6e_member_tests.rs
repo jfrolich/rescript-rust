@@ -1296,6 +1296,49 @@ fn a_value_of_an_inline_record_is_published() {
     );
 }
 
+/// A record whose parameter gets no argument, since the abbreviation that is spread has
+/// others, leaves a variable in the exception (compiler/ml/typedecl.ml:1909-1911).
+#[test]
+fn a_spread_leaves_no_variable_in_an_exception() {
+    answers(
+        &ModuleRegistry::new(),
+        &[
+            (
+                "type r<'a> = {p: 'a}\ntype k = r<int>\nexception E({...k})",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {p: 'a}\ntype k<'m, 'n> = r<int>\nexception E({...k<int, string>})",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {p: 'a}\ntype k<'m> = r<int>\nexception E({...k<string>})\nlet f = v => switch v { | E({p}) => (p: string) | _ => \"\" }",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {p: 'a}\nexception E({...r<int>, q: string})",
+                Accepts,
+            ),
+            (
+                "type r<'a> = {p: 'a}\ntype k = r<int>\nlet f = () => {exception E({...k})\n 1}",
+                Refuses,
+            ),
+            (
+                "type r<'a> = {p: int}\ntype k = r<int>\nexception E({...k})",
+                Accepts,
+            ),
+            (
+                "type o<'a> = {\"p\": 'a}\ntype k = o<int>\nexception E({...k})",
+                Accepts,
+            ),
+            (
+                "type r = {p: 'a. 'a => 'a}\nexception E({...r})\nexception F = E",
+                Accepts,
+            ),
+        ],
+    );
+}
+
 #[test]
 fn an_inline_record_has_the_parameters_and_the_privacy_of_its_type() {
     for private in [false, true] {
