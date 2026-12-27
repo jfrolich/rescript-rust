@@ -25,6 +25,8 @@
 - Build system: with OpenTelemetry export on (`OTEL_EXPORTER_OTLP_ENDPOINT`), `rescript build` and `rescript watch` print logs at the `-v`/`-vv` verbosity again instead of every debug line; records are still exported at `RUST_LOG`'s level, `debug` by default. https://github.com/jfrolich/rescript-rust/pull/240
 - JSX v4: keep `@directive` on an async component's own function instead of its generated sync wrapper, so `@react.component let make = @directive("'use cache';") async (...) => ...` compiles to an async function that starts with `'use cache'` (ReScript 12 dropped the directive; Next.js rejects it on a sync function).
 - End a `@@warning` or `@@warnerror` with the signature it stands in, instead of applying it to the rest of the file.
+- Respect `@warning`, `@warnerror` and `@ppwarning` on patterns, `open`, `exception`, `type t +=`, fields of inline records, module types, recursive modules, and modules, includes and constructors in signatures.
+- Format nested attributes of a parameter, `(@a (@b x)) => x`, in the order the parser of the OCaml compiler gives them.
 
 #### :memo: Documentation
 

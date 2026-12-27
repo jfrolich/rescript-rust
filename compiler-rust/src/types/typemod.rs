@@ -17148,6 +17148,9 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                         .collect();
 
                     for (cstr_idx, cstr) in cstrs.iter().enumerate() {
+                        // typedecl.ml:638.
+                        let cstr_warning_scope =
+                            enter_warning_scope(tctx, arena, &cstr.pcd_attributes)?;
                         if let Some((source_cstrs, is_pdot_source)) = &spread_sources[cstr_idx] {
                             // typedecl.ml:477-500: the `...t` constructor gets an
                             // ident and its argument is translated, then it is
@@ -17173,6 +17176,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                                 internal_cstrs.push(spread.internal);
                                 typed_tree_cstrs.push(spread.typed);
                             }
+                            exit_warning_scope(tctx, cstr_warning_scope);
                             continue;
                         }
                         let cstr_name = arena.get_string(cstr.pcd_name.txt);
@@ -17324,6 +17328,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                             ctx.restore_global_level(global_level);
                             tctx.type_variables = type_variables;
                         }
+                        exit_warning_scope(tctx, cstr_warning_scope);
 
                         internal_cstrs.push(crate::types::ConstructorDeclaration {
                             cd_id: cstr_id,
