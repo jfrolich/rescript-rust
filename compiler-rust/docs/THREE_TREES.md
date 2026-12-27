@@ -9952,6 +9952,15 @@ but for the three cases at the end of 8
     }
     ```
 
+24. *An optional field written in two ways.* `a: A` and `a: ?Some(A)` match the
+    same value and are the same pattern once typed. OCaml still compares how they
+    were written when it intersects two rows (`record_lubs`, `parmatch.ml:1841`)
+    and takes them for disjoint. A field that a pattern leaves out counts as
+    written like the first one it names, so `{c: A}` beside `{a: ?Some(B)}` can do
+    it too. A handler that a false guard goes to is then left out, and the
+    compiler stops with `Not_found`. Here the match goes on with the next case
+    (`tests/build_tests/match_optional_field`).
+
 #### T6d: statements, functions, JSX and the program
 
 Status: built, and called by `emit/build.rs` (T6f):

@@ -1,1 +1,2 @@
-
+- A case with a record pattern that names no field, `{_}` or `{...rest}`, was skipped for some values when an earlier case read fields of the same record.
+- A `switch` that wrote an optional record field both as `field: value` and as `field: ?Some(value)` could throw `undefined` when a guard was false, instead of going on with the next case.

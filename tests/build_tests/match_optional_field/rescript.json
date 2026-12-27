@@ -1,0 +1,9 @@
+{
+  "name": "match_optional_field",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  }
+}

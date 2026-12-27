@@ -1256,9 +1256,10 @@ fn record_lubs<'p>(
                     out.push((*lid2, lbl2.clone(), *p2, *o2));
                     j += 1;
                 } else {
-                    if o1 != o2 {
-                        return Err(Empty);
-                    }
+                    // The flag says how the field was written, not what it matches:
+                    // `a: A` has its `Some` since it was typed, so it meets
+                    // `a: ?Some(A)`. OCaml calls the two disjoint (parmatch.ml:1841)
+                    // and then forgets a handler that is needed (THREE_TREES 11.4).
                     let p = pa.intern(lub_cow(pa, pa.pat(*p1), pa.pat(*p2))?);
                     out.push((*lid1, lbl1.clone(), p, *o1));
                     i += 1;
