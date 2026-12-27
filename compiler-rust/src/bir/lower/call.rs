@@ -69,7 +69,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     .resolver
                     .and_then(|r| r.module_cmj_export_lambdas(module_name))
                 {
-                    if let Some(crate::lambda::Lambda::Lfunction(function)) = exports.get(name) {
+                    if let Some(crate::lambda::Lambda::Lfunction(function)) = exports.to_inline(name) {
                         if function.params.len() == self.source.lists.get(operands).len() - 1
                             && crate::lambda::lam_analysis::attr_can_be_inlined(&function.attr)
                         {

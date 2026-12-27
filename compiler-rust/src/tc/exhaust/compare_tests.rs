@@ -659,10 +659,10 @@ fn of_the_walk(side: &mut NewSide, text: &str) -> Vec<(LocIdx, Says)> {
     let worker = &side.worker;
     let says = |warning: &Warning| {
         let says = match &worker.w.found[warning.a as usize] {
-            Found::Fragile(owner) if worker.decls.row_of(*owner).kind == NOT_LOCAL => {
+            Found::Fragile(owner, _) if worker.decls.row_of(*owner).kind == NOT_LOCAL => {
                 Says::Fragile(side.foreign_path(*owner))
             }
-            Found::Fragile(owner) => {
+            Found::Fragile(owner, _) => {
                 let name = worker.decls.row_of(*owner).name;
                 Says::Fragile(worker.scopes.names.text(name).to_string())
             }

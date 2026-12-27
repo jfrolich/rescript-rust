@@ -19,7 +19,7 @@ use super::super::scope::{
     BinderKind, Found, Key, Namespace, ResolvedKind, Scopes, UnitSource,
 };
 use super::super::segment::{EXTENDED, ExtraDescriptor};
-use super::super::unify::Checker;
+use super::super::unify::{Checker, Clash};
 use super::super::unit::changes_warnings_any;
 use super::rowtype::RowState;
 use super::super::{Declined, Stop};
@@ -346,6 +346,10 @@ pub struct AnnotState {
     /// The error of an annotation, written with its `Stop::Error`; that of a
     /// path is [`AnnotState::unbound`]. (R5b-1)
     pub failed: Option<Error>,
+    /// The recursive group being translated named a type whose parameters are
+    /// no distinct variables (`Declined::ConstrainedRecursion`). Cleared by
+    /// `Decls::enter`. (R5a-8)
+    pub tied: bool,
     /// Which argument of a constructor clashed with its parameter, or
     /// [`NONE`]: the type with its arguments did. (R5b-1)
     clashed: u32,
@@ -382,6 +386,7 @@ impl AnnotState {
             modules,
             unbound,
             failed,
+            tied,
             clashed: _,
             delayed,
             set_aside,
@@ -399,6 +404,7 @@ impl AnnotState {
         modules.clear();
         *unbound = None;
         *failed = None;
+        *tied = false;
         delayed.clear();
         set_aside.clear();
     }
@@ -552,9 +558,8 @@ impl Annot<'_> {
     ///   waits for the declaration it stands in).
     /// - *Type index.* The payload of the binder, or
     ///   `ForeignTypes::enter` of another unit's declaration, with the
-    ///   spelling of its module when the path goes through an alias. A type
-    ///   of this unit read through an alias declines
-    ///   (`Declined::AliasedLocalType`).
+    ///   spelling of its module when the path goes through an alias, and
+    ///   `ForeignTypes::own_type` of one of this unit read through an alias.
     ///
     /// A path that names nothing is `Stop::Error`, with its kind, the failing
     /// component and `loc` in [`AnnotState::unbound`]
@@ -602,17 +607,12 @@ impl Annot<'_> {
                 if self.scopes.binders.kind[binder.0 as usize] == BinderKind::Type =>
             {
                 self.scopes.mark_type(binder);
+                let type_index = self.scopes.binders.payload[binder.0 as usize];
                 if found.layer != NONE || !self.st.modules.is_empty() {
-                    let AnnotState {
-                        foreign, modules, ..
-                    } = &mut *self.st;
-                    let instance =
-                        foreign.module_instance(self.scopes, self.units, modules, found.layer);
-                    if instance != NONE {
-                        return Err(Stop::Declined(Declined::AliasedLocalType));
-                    }
+                    let type_index = self.named_through(found.layer, type_index)?;
+                    return Ok((found.item.0, type_index));
                 }
-                Ok((found.item.0, self.scopes.binders.payload[binder.0 as usize]))
+                Ok((found.item.0, type_index))
             }
             ResolvedKind::Import(row) => {
                 let AnnotState {
@@ -634,6 +634,36 @@ impl Annot<'_> {
             }
             _ => unreachable!("{NOT_A_FRAME}"),
         }
+    }
+
+    /// The type `type_index` of this unit as the path just found names it, its modules in
+    /// [`AnnotState::modules`]: `ForeignTypes::own_type` of one below an alias, any other
+    /// itself. The cost of these and of `ForeignTypes::module_instance`.
+    pub(in crate::tc) fn named_through(
+        &mut self,
+        layer: u32,
+        type_index: u32,
+    ) -> Result<u32, Stop> {
+        let AnnotState {
+            declared,
+            foreign,
+            modules,
+            ..
+        } = &mut *self.st;
+        let instance = foreign.module_instance(self.scopes, self.units, modules, layer);
+        if instance == NONE {
+            return Ok(type_index);
+        }
+        foreign
+            .own_type(
+                self.c,
+                declared,
+                self.scopes,
+                self.units,
+                instance,
+                type_index,
+            )
+            .map_err(Stop::Declined)
     }
 
     /// The [`Name`] of the last component of a path; a functor application
@@ -682,10 +712,7 @@ impl Annot<'_> {
             Ok(found) => {
                 self.scopes
                     .use_modules(modules, &path[..path.len() - 1], loc);
-                Ok(Found {
-                    layer: NONE,
-                    ..found
-                })
+                Ok(found)
             }
             Err(error) => {
                 // The modules before the failing one are used, and reported when
@@ -758,7 +785,7 @@ impl Annot<'_> {
         );
         let arity = u32::from(self.c.types.info(type_index).arity);
         let mark = self.st.values.len();
-        let fits = self.fits(type_index, arity, args);
+        let fits = self.fits(type_index, arity, args).is_some();
         self.st.values.truncate(mark);
         if fits {
             for at in args..args + arity {
@@ -801,44 +828,47 @@ impl Annot<'_> {
     }
 
     /// The arguments of `node` unified with an instance of the parameters of
-    /// its type, for `Decls::settle_parameters`; undone, and `false`, when
-    /// they clash. The cost of [`Annot::fits`]; for arguments that are no
-    /// instance as they stand, of [`Annot::unify_instances`]. (R5a-8)
-    pub fn settle(&mut self, node: Node) -> bool {
+    /// its type, for `Decls::settle_parameters`: whether that was done, `false`
+    /// for arguments that are an instance as they stand and in which
+    /// [`Annot::fits`] joined no nodes. Undone when they clash. The cost of
+    /// [`Annot::fits`]; for arguments that are no instance as they stand, of
+    /// [`Annot::unify_instances`]. (R5a-8)
+    pub fn settle(&mut self, node: Node) -> Result<bool, Clash> {
         let mark = self.st.values.len();
         let first = node.b as usize + 1;
         let arguments = first..first + node.arity() as usize;
         self.st.values.extend_from_slice(&self.c.g.lists[arguments]);
         let fits = self.fits(node.a, node.arity(), mark as u32);
         self.st.values.truncate(mark + node.arity() as usize);
-        if fits {
+        if let Some(joined) = fits {
             self.st.values.truncate(mark);
-            return true;
+            return Ok(joined);
         }
         let start = self.st.declared.of[node.a as usize];
         let trace = self.c.trace.len();
         let token = self.c.g.speculate();
-        let settled = self.unify_instances(start, node.arity(), mark as u32).is_ok();
-        if settled {
+        let settled = self.unify_instances(start, node.arity(), mark as u32);
+        if settled.is_ok() {
             self.c.g.keep(token);
         } else {
             self.c.restore(token);
             self.c.trace.truncate(trace);
         }
         self.st.values.truncate(mark);
-        settled
+        settled.map(|()| true).map_err(|_stop| Clash)
     }
 
     /// Whether the `arity` arguments at `args` have, without an expansion,
     /// the structure of the declared parameters, and one node, or one
     /// constructor without arguments, wherever those have one; two nodes of
-    /// that become one. Not asked below a binder: a universal variable there clashes
+    /// that become one, and `Some(true)` says that some did. Not asked below a binder: a universal variable there clashes
     /// (`occur_univar`, compiler/ml/ctype.ml:1570-1615). The parts are left on
     /// [`AnnotState::values`]. 1 step a node of the parameters. (R5a-8)
-    fn fits(&mut self, type_index: u32, arity: u32, args: u32) -> bool {
+    fn fits(&mut self, type_index: u32, arity: u32, args: u32) -> Option<bool> {
         if !self.st.vars.univars.is_empty() {
-            return false;
+            return None;
         }
+        let mut joined = false;
         let rows = self.st.declared.patterns(self.c, type_index, arity);
         let first = self.st.values.len();
         for row in rows.clone() {
@@ -862,8 +892,9 @@ impl Annot<'_> {
                 if one && other != value {
                     // What the unification of the two leaves.
                     self.c.g.link(value, other);
+                    joined = true;
                     if left.level > right.level && self.c.lower(other, right.level).is_err() {
-                        return false;
+                        return None;
                     }
                 }
                 other == value || one
@@ -871,10 +902,10 @@ impl Annot<'_> {
                 declared.tag() == VAR || same_head(self.c, self.c.g.nodes[value.0 as usize], declared)
             };
             if !fits {
-                return false;
+                return None;
             }
         }
-        !rows.is_empty()
+        (!rows.is_empty()).then_some(joined)
     }
 
     /// `globalize_used_variables env fixed` (compiler/ml/typetexp.ml:
@@ -1236,6 +1267,7 @@ impl Annot<'_> {
             b,
         });
         if !plain {
+            self.st.tied |= self.c.types.open_group;
             self.unify_params(type_index, base as u32, constr)?;
         }
         Ok(constr)

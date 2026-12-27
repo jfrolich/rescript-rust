@@ -367,6 +367,45 @@ fn a_shared_part_of_a_generic_value_is_its_own() {
     }
 }
 
+/// The type a path names in another unit's types, read directly and through an alias
+/// of the unit or of a module of it, in each order: read first one way it is not
+/// spelled so the other way. Today's checker gives each signature.
+#[test]
+fn a_path_of_a_type_is_spelled_as_it_is_read() {
+    let library = Library::new(&[
+        (
+            "Dep",
+            "module M = {type t = A\ntype u<'a> = {f: 'a, g: t}\nlet one = A\nlet two = x => {f: x, g: A}}\n\
+             module N = M\nlet a = (M.A, 1)\nlet b = x => [M.two(x)]\nlet c = N.one",
+        ),
+        ("Via", "module D = Dep\nmodule E = Dep.M\nlet d = Dep.a\nlet e = D.b(1)"),
+    ]);
+    let uses = [
+        "Dep.a",
+        "Dep.b(1)",
+        "Dep.c",
+        "Dep.M.two(1)",
+        "Dep.N.two(1)",
+        "Via.D.a",
+        "Via.D.b(1)",
+        "Via.D.M.one",
+        "Via.E.two(1)",
+        "Via.d",
+        "Via.e",
+    ];
+    let mut side = library.worker();
+    for first in uses {
+        for second in uses {
+            let text = format!("let a = {first}\nlet b = {second}\nlet c = {first}");
+            for ways in WAYS {
+                let new = new_values(&mut side, &text, ways);
+                assert!(matches!(new, Verdict::Accepted(_)), "{text}: {new:?}");
+                assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
+            }
+        }
+    }
+}
+
 /// What a unit calls its labels, its members, its types and its modules is read
 /// from the segment it has now: compiled again with the same names in other
 /// places, on a worker that has read the unit before. Today's checker gives each
