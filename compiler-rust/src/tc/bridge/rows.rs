@@ -253,7 +253,10 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
 /// `written`: GenType reads how the declarations and the externals are written
 /// ([`Builder::written_type`]).
 ///
-/// Cost: `own_signature`; 1 step an item, a declaration, a member and a type of one, and a
+/// The types of other units the source names go to `check` beside the tree
+/// (`TypeCheckContext::named_types`): a node has one type, so the tree does not keep each.
+///
+/// Cost: `own_signature`; `Types::named`; 1 step an item, a declaration, a member and a type of one, and a
 /// value; [`Builder::expression`] of each body; a unit read is one lookup.
 pub(crate) fn tree<T: Tree>(
     checked: &mut Checked<'_>,
@@ -468,7 +471,9 @@ pub(crate) fn tree<T: Tree>(
             &env,
         )
     });
+    let named = builder.types.named();
     drop(builder);
+    check.named_types = named;
     (T::new(check, items, signature, env), coercion)
 }
 

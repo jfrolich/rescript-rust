@@ -682,6 +682,129 @@ fn the_body_of_a_case_has_the_type_of_the_whole() {
     compile_as_todays(&named_units(), &[&[]], EQUAL_NAMES);
 }
 
+/// `Op.num` and `Op.In.num`, each written once, in every place a type is written in.
+const WRITTEN: &[(&str, Road)] = &[
+    // Two for one expression, whose node has one type in the end.
+    ("let f = g => g(({(0: Op.In.num)}: Op.num))", Road::New),
+    (
+        "let f = (g, p) => g(({(p: Op.In.num)}: Op.num), 1)",
+        Road::New,
+    ),
+    ("let x = ({(0: Op.num)}: Op.In.num)", Road::New),
+    (
+        "let f = () => { let _ = ({({(0: Op.In.num)}: Op.num)}: int); 1 }",
+        Road::New,
+    ),
+    ("let x: Op.num = ({(1: Op.In.num)}: int)", Road::New),
+    (
+        "let f = () => { open Op.In\n({ open Op\n(1: num) }: num) }",
+        Road::New,
+    ),
+    (
+        "let f = (c, p: Op.num) => switch c { | 1 => p | 2 => ({(p: Op.In.num)}: int) | _ => 3 }",
+        Road::New,
+    ),
+    // Parameters, results, defaults and patterns.
+    ("let f = (): Op.num => {(1: Op.In.num)}", Road::New),
+    ("let f = (~a: Op.In.num=({(1: Op.num)})) => a", Road::New),
+    ("let f = (p: Op.num): Op.In.num => p", Road::New),
+    (
+        "let g = ((x: Op.In.num, y): (Op.num, int)) => x + y",
+        Road::New,
+    ),
+    (
+        "let f = (c: Op.num) => switch c { | (1: Op.In.num) => 2 | _ => 3 }",
+        Road::New,
+    ),
+    (
+        "let f = ((Some(_: Op.In.num) | None): option<Op.num>) => 1",
+        Road::New,
+    ),
+    ("let x: Op.num = { let (y: Op.In.num) = 1\ny }", Road::New),
+    (
+        "let f: 'a. ('a, Op.num) => Op.In.num = (_, n) => n",
+        Road::New,
+    ),
+    // An argument that the abbreviation leaves out, alone and below another type.
+    (
+        "let f = (x: Op.drop<Op.In.num>, y: Op.num) => (x, y)",
+        Road::New,
+    ),
+    (
+        "let f = g => g(({(\"a\": Op.drop<(Op.num, array<Op.In.num>)>)}: string))",
+        Road::New,
+    ),
+    // Declarations and externals.
+    (
+        "type t = {a: Op.num, b: Op.drop<Op.In.num>}\nlet f = x => x.a",
+        Road::New,
+    ),
+    (
+        "type t<'a> = A(Op.num) | B('a) constraint 'a = Op.In.num\nlet x = 1",
+        Road::New,
+    ),
+    (
+        "external f: Op.num => Op.In.num = \"f\"\nlet g = f",
+        Road::New,
+    ),
+    (
+        "@val external f: Op.drop<Op.num> => array<Op.In.num> = \"f\"\nlet x = 1",
+        Road::New,
+    ),
+    ("exception E(Op.num, Op.In.num)", Road::New),
+    (
+        "let f = () => { exception E(Op.num, Op.In.num)\n1 }",
+        Road::New,
+    ),
+    // These have no tree yet: today's road reads them.
+    ("let f = (x: Op.num) => (x :> Op.In.num)", Road::Old),
+    ("let f = x => (x: Op.num :> Op.In.num)", Road::Old),
+    (
+        "let f = () => { module M = {type t = (Op.num, Op.In.num)}\n1 }",
+        Road::Old,
+    ),
+    (
+        "let f = (type a, x: a, y: Op.num): Op.In.num => y",
+        Road::Old,
+    ),
+    (
+        "module type S = {type t}\nlet f = (x: module(S with type t = Op.In.num), y: Op.num) => (x, y)",
+        Road::Old,
+    ),
+];
+
+/// A build compiles a unit again when a type it names is another one, so the unit reads each
+/// type that is written, also one that no node of the tree has in the end.
+#[test]
+fn every_type_that_is_written_is_read() {
+    let library = named_units();
+    let mut wrong = Vec::new();
+    for &(text, road) in WRITTEN {
+        let mut options = options(CheckerChoice::Old, &[], "-a");
+        match both(&library.registry, options.clone(), false, text) {
+            Ok(same) if same.road == road && same.error.is_none() => {}
+            Ok(same) => wrong.push(format!("{text}\n--- {:?} {:?}", same.road, same.error)),
+            Err(difference) => wrong.push(difference),
+        }
+        // Of today's road too, so that the two do not leave out the same.
+        for checker in [CheckerChoice::Old, CheckerChoice::New] {
+            options.checker = checker;
+            let Ok((unit, _)) = outcome(&library.registry, &options, false, text) else {
+                continue;
+            };
+            for name in [
+                "segs: [\"num\"], kind: Type",
+                "segs: [\"In\", \"num\"], kind: Type",
+            ] {
+                if !unit.reads.iter().any(|read| read.contains(name)) {
+                    wrong.push(format!("{text}\n--- {name} is not read"));
+                }
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
 /// Only the `None` made for an argument that is left out is compared without its type: one
 /// that is written has it, as an argument beside such a one and anywhere else.
 #[test]

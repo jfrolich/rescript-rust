@@ -1519,6 +1519,10 @@ pub struct TypeCheckContext<'a> {
     /// from an earlier open. Set with the initial environment, read by
     /// [`super::unit_reads`].
     pub command_line_opens: Vec<Path>,
+    /// The types of other units the source names, as the new checker resolved them
+    /// (`tc::bridge::rows::tree`), read by [`super::unit_reads`]. Empty for a unit of this
+    /// checker, whose tree has every type as written.
+    pub named_types: Vec<Path>,
     /// Whether the module being typed is in the body of an applicative
     /// functor, which may make no types of its own: `funct_body` of
     /// `type_module` (typemod.ml:1256).
@@ -1687,6 +1691,7 @@ impl<'a> TypeCheckContext<'a> {
             deprecated_function_call: false,
             transparent_modules: false,
             command_line_opens: Vec::new(),
+            named_types: Vec::new(),
             in_applicative_functor_body: false,
         }
     }
