@@ -17,7 +17,7 @@ use crate::parser::ast::{PrimitiveRepr, ValueDescription};
 /// `Ctype.get_arity` (compiler/ml/ctype.ml:4582-4585), shifted by one, and in
 /// bit 0 `prim_from_constructor`: the type is written as a constructor and
 /// expands to the arrow. `None` when it is no arrow. One `Checker::expand_head`.
-fn arity(c: &mut Checker, ty: Ty) -> Result<Option<u32>, Stop> {
+pub(in crate::tc) fn arity(c: &mut Checker, ty: Ty) -> Result<Option<u32>, Stop> {
     let head = c
         .expand_head(ty, ExpandMode::Safe)
         .map_err(|_| Stop::Error)?;

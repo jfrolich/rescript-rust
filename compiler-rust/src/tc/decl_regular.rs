@@ -7,9 +7,9 @@
 //! the manifest for every use it expands, so it is made here for a group that
 //! is refused already, and never for an accepted one.
 
-use super::decl::{DeclError, DeclErrorKind, Decls, own_type};
+use super::decl::{DeclError, DeclErrorKind, Decls, expansion_flag, own_type};
 use super::decl_constraints::binds_variables;
-use super::expand::{ABBREV, PRIVATE};
+use super::expand::PRIVATE;
 use super::graph::{CONSTR, NONE, Node, Ty, VAR};
 use super::walk::typetexp::Annot;
 use crate::parser::ast::TypeDeclaration;
@@ -45,9 +45,10 @@ impl Decls {
         // What `Decls::stop_expansions` took from a use that is no instance:
         // here such a use is an error.
         for type_index in self.group..self.group + self.group_len {
+            let row = self.rows[type_index as usize];
             let info = &mut annot.c.types.rows[type_index as usize];
             if info.manifest != NONE {
-                info.flags |= ABBREV;
+                info.flags |= expansion_flag(row.kind, row.flags);
             }
         }
         let mut fuel = LIMIT;

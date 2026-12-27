@@ -66,8 +66,7 @@ fn unsatisfied(text: &str) -> bool {
         .is_err_and(|error| error.contains("Constraints are not satisfied"))
 }
 
-/// A private type, which declines before R6f (`Declined::PrivateType`), is
-/// marked by hand in a group that is installed: its written signs count
+/// A type is marked private by hand in a group that is installed: its written signs count
 /// (compiler/ml/typedecl.ml:1244-1247), for itself and for what uses it.
 /// The judge is today's checker on the same group with every definition
 /// private.

@@ -12,7 +12,9 @@ use super::exhaust::check_delayed;
 use super::expand::TypeTable;
 use super::foreign;
 use super::graph::{CONSTR, Graph, NONE, Ty};
+use super::include::{Includes, Mismatch, Tables, Wanted};
 use super::module::Structure;
+use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind};
 use super::publication::{Publisher, publish_unit};
 use super::scope::{
@@ -242,8 +244,7 @@ pub struct Group {
 }
 
 /// The first feature of the unit, in the order of its items, that no slice
-/// builds. A unit with an interface declines when nothing else does: its
-/// inclusion in the interface is a part of its check and is not built. No `let`
+/// builds. No `let`
 /// is entered: what is in one declines where the walk meets it (CHECKER_REWRITE
 /// 10.22, decision 91), and no module either.
 ///
@@ -264,9 +265,6 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
             | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
-    }
-    if unit.has_interface {
-        return Err(Declined::Interface);
     }
     Ok(())
 }
@@ -301,19 +299,15 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     if u16::try_from(declaration.ptype_params.len()).is_err() {
         return Err(Declined::Arity);
     }
-    let abstract_kind = declaration.ptype_kind == TypeKind::Ptype_abstract;
-    if !abstract_kind && declaration.ptype_manifest.is_some() {
-        return Err(Declined::Reexport);
-    }
-    if declaration.ptype_private == PrivateFlag::Private {
-        if !is_fixed(arena, declaration) {
-            return Err(Declined::PrivateType);
-        }
+    if declaration.ptype_private == PrivateFlag::Private && is_fixed(arena, declaration) {
         // `t#row` would need the constraint too (typedecl.ml:1490), and a type
         // that holds itself through its alias a name (`name_recursion`,
         // 1474-1486).
         let aliased = declaration.ptype_manifest.is_some_and(|root| {
-            matches!(arena.get_core_type(root).ptyp_desc, CoreTypeDesc::Ptyp_alias(_))
+            matches!(
+                arena.get_core_type(root).ptyp_desc,
+                CoreTypeDesc::Ptyp_alias(_)
+            )
         });
         if aliased || !declaration.ptype_cstrs.is_empty() {
             return Err(Declined::PrivateRow);
@@ -426,6 +420,8 @@ pub struct Worker {
     /// Scratch of [`Checked::publish`], and where the items of the units it
     /// named are declared.
     pub(super) publisher: Publisher,
+    /// The inclusion of the unit in its interface.
+    pub includes: Includes,
 }
 
 /// The declarations of a unit checked to its end, in the worker that checked
@@ -493,6 +489,7 @@ impl Worker {
             st: AnnotState::default(),
             w: WalkState::default(),
             publisher: Publisher::default(),
+            includes: Includes::default(),
         };
         worker.w.reset();
         worker.scopes.enter();
@@ -513,14 +510,14 @@ impl Worker {
     /// has read: on `Err` at once, and when the answer is dropped.
     ///
     /// Nothing is printed, published or kept: a warning is a row that goes
-    /// with the unit. An implementation with an interface, and any unit with
-    /// an item that [`Item`] declines, is
+    /// with the unit. A unit with an item that [`Item`] declines is
     /// `Stop::Declined`; one with a derived item whose plan does not hold is
     /// `Stop::General`, and is to be offered from its general form. So `Ok` says that every item was checked. The
     /// interface itself is a unit like any other.
     ///
     /// Cost: [`scan_unit`]; the opens, a few steps each; then `Walker::unit`; at the
-    /// end [`Worker::check_exports`], `Scopes::mark_exported` and [`check_delayed`]. A unit
+    /// end [`Worker::check_exports`] and `Scopes::mark_exported`, or for a unit with an
+    /// interface [`Worker::include_interface`], and [`check_delayed`]. A unit
     /// that the scan declines makes no node. No allocation but the growth of
     /// the worker's pools.
     pub fn check_unit(
@@ -569,13 +566,95 @@ impl Worker {
         let mut walker = self.walker(unit, source);
         let names = walker.unit()?;
         self.c.set_env(self.scopes.environment);
-        self.check_exports(names)?;
-        self.scopes.mark_exported(names.log);
+        // `type_implementation_more` (compiler/ml/typemod.ml:1829-1878): with an
+        // interface neither the names in JavaScript nor the variables that are not
+        // generic are asked of the implementation, and what the interface does not
+        // have is not exported.
+        if unit.has_interface {
+            self.include_interface(unit, names, own, source)?;
+        } else {
+            self.check_exports(names)?;
+            self.scopes.mark_exported(names.log);
+        }
         check_delayed(&mut self.walker(unit, source))?;
         match self.w.rows.shared_node {
             true => Err(Stop::Declined(Declined::SharedNode)),
             false => Ok(()),
         }
+    }
+
+    /// The variables of the `let`s that are `@deprecated` with the binders an inclusion
+    /// tells: only another unit sees that attribute, and the interface is one
+    /// (compiler/ml/typemod.ml:1444-1469). 1 step a variable, and a sort.
+    pub(super) fn tell_deprecated_lets(&mut self) {
+        if self.w.deprecated.is_empty() {
+            return;
+        }
+        for row in &self.w.deprecated {
+            let variables = &self.w.exports[row.start as usize..row.end as usize];
+            for &variable in variables {
+                #[cfg(test)]
+                super::steps::tick();
+                self.scopes.quiet_deprecations.push(variable);
+            }
+        }
+        self.scopes.quiet_deprecations.sort_unstable();
+    }
+
+    /// The inclusion of the unit in its interface, which was compiled before it and is
+    /// what `source` has of the unit's own name. It comes before the delayed checks: a
+    /// match on a weak variable is checked with the type the interface gives it. The
+    /// code of the unit does not see the interface, and it is not logged as read.
+    ///
+    /// Its error has the place of the item, or none: `Includes::mismatch` says whether
+    /// the interface or the file has it. Cost: `Includes::include`. (R6f)
+    fn include_interface(
+        &mut self,
+        unit: &Unit<'_>,
+        have: Structure,
+        own: Name,
+        source: &mut dyn UnitSource,
+    ) -> Result<(), Stop> {
+        let Some(segment) = source.interface(unit.name) else {
+            return Err(Stop::Declined(Declined::Interface));
+        };
+        let Some(published) = segment.signature.unit else {
+            return Err(Stop::Declined(Declined::Interface));
+        };
+        self.tell_deprecated_lets();
+        let want = Wanted {
+            unit: self.scopes.known_unit(own, segment),
+            signature: published.signature,
+        };
+        // The set the unit began with, which has the `@@warning`s before its first
+        // item and none after it (`warning_scope`, compiler/ml/typemod.ml:1717).
+        let last = std::mem::take(&mut self.scopes.warning_sets.current);
+        let mut tables = Tables {
+            c: &mut self.c,
+            scopes: &mut self.scopes,
+            decls: &mut self.decls,
+            st: &mut self.st,
+            schemes: &self.w.schemes,
+            units: source,
+            arena: unit.arena,
+            items: unit.items,
+            arities: &self.w.arities,
+        };
+        let answer = self.includes.include(&mut tables, have, want);
+        self.scopes.warning_sets.current = last;
+        if answer == Err(Stop::Error) {
+            let binder = match self.includes.mismatch {
+                Some(Mismatch::Value { have, .. } | Mismatch::Type { have, .. }) => have.0,
+                Some(Mismatch::Missing { .. } | Mismatch::Exception { .. }) | None => NONE,
+            };
+            let loc = self.scopes.binders.loc.get(binder as usize);
+            self.w.error = Some(Error {
+                kind: ErrorKind::NotIncluded,
+                loc: loc.copied().unwrap_or(NONE),
+                a: binder,
+            });
+        }
+        answer
     }
 
     /// The walk over `unit`. O(1).
@@ -640,7 +719,11 @@ impl Worker {
         let mut leaving = std::mem::take(&mut self.w.leaving);
         self.collect_exports(names, &mut leaving);
         // The inclusion in the inferred signature comes before the variables.
-        let shown = if fixed { self.shown_row_type(&leaving) } else { None };
+        let shown = if fixed {
+            self.shown_row_type(&leaving)
+        } else {
+            None
+        };
         let not_general = match self.w.weak && shown.is_none() {
             true => self.not_general(&leaving),
             false => None,
@@ -877,9 +960,11 @@ impl Worker {
             st,
             w,
             publisher: _,
+            includes,
         } = self;
         decls.reset(c, scopes, st);
         w.reset();
+        includes.reset();
     }
 }
 
