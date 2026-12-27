@@ -29,6 +29,7 @@ pub(super) struct Place<'a> {
     pub(super) ends: std::slice::Iter<'a, u32>,
     pub(super) arities: std::slice::Iter<'a, u32>,
     pub(super) modules: std::slice::Iter<'a, Binder>,
+    pub(super) extensions: std::slice::Iter<'a, Binder>,
     /// What was made of the items before, and what they declare.
     pub(super) made: Vec<TypedItem>,
     pub(super) signature: Signature,
@@ -51,6 +52,7 @@ impl<'a> Place<'a> {
             ends: rows.item_ends.iter(),
             arities: rows.arities.iter(),
             modules: rows.modules.iter(),
+            extensions: rows.extensions.iter(),
             members: 0,
             runtime: 0,
         }

@@ -672,6 +672,11 @@ impl<'a> Walker<'a> {
         }
         self.leave_scope();
         let partial = self.check_parameters(frame.node, &params, types)?;
+        // That of an `async` one stands in a call (`Walker::async_body`), which has it.
+        if self.w.values[base] != NONE && !fun.is_async {
+            let result = Ty(self.w.values[base + 1]);
+            self.give_type(arena.nary_fun_body(fun), result);
+        }
         let ty = match self.w.values[base] {
             NONE => {
                 let result = match fun.is_async {

@@ -105,7 +105,6 @@ impl<'a> Walker<'a> {
         entries: &'a [DictEntry],
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        self.w.rows.unbridged = true;
         let types = self.enter_container(node, DICT, walk)?;
         for entry in entries {
             let ty = match entry {

@@ -33,6 +33,9 @@ pub(super) struct Builder<'b, 'a> {
     externals: Vec<(Binder, Arc<ValueDescription>)>,
     /// By row of `ForeignTypes::values`: what [`Builder::value`] gave for it.
     imports: Vec<Option<(Path, Arc<ValueDescription>)>>,
+    /// By member, once an exception is asked for: the binder of one of the unit or a
+    /// predefined one, else [`NONE`], and the description once it is made.
+    pub(super) exceptions: Vec<(u32, Option<Arc<ConstructorDescription>>)>,
     /// Of every identifier that is no external: nobody reads more of it.
     regular: Arc<ValueDescription>,
     /// By binder, for a value or a module of a module that has ended: that module and the
@@ -84,6 +87,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             env: ctx.store_typed_env(initial),
             initial,
             externals: Vec::new(),
+            exceptions: Vec::new(),
             imports: vec![None; held.values.len()],
             regular: Arc::new(super::regular(ctx.predef_unit())),
             calls,
@@ -99,14 +103,22 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.externals.push((binder, Arc::new(value.clone())));
     }
 
-    /// `binder` is in `module`, which has ended: from here on it is named through it. O(1).
+    /// `binder` is in `module`, which has ended: from here on it is named through it, also
+    /// in the description of an exception. O(1).
     pub(super) fn end_member(&mut self, binder: Binder, module: Binder, position: i32) {
         self.members[binder.0 as usize] = (module.0, position);
+        let binders = &self.held.scopes.binders;
+        let at = binder.0 as usize;
+        if binders.kind[at] == BinderKind::Extension
+            && let Some(known) = self.exceptions.get_mut(binders.payload[at] as usize)
+        {
+            known.1 = None;
+        }
     }
 
-    /// The path of a value or a module of the unit from where the tree is now: through the
+    /// The path of a value, an exception or a module of the unit from where the tree is now: through the
     /// modules around it that have ended. 1 step a module.
-    fn own_path(&self, binder: Binder) -> Path {
+    pub(super) fn own_path(&self, binder: Binder) -> Path {
         let (mut at, mut names) = (binder, Vec::new());
         while let Some(&(module, position)) = self.members.get(at.0 as usize)
             && module != NONE
@@ -134,8 +146,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.types.place_of(self.held.decls, member)
     }
 
-    /// `Descriptions::constructor` of a member.
+    /// `Descriptions::constructor` of a member, or [`Builder::exception`].
     pub(super) fn constructor(&mut self, member: u32) -> Arc<ConstructorDescription> {
+        if self.held.decls.is_extension(member) {
+            return self.exception(member);
+        }
         let (owner, position) = self.owner(member);
         self.constructor_of(owner, position)
     }

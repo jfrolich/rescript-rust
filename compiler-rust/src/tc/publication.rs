@@ -16,7 +16,7 @@ use super::decl::{
 };
 use super::decl_runtime::Represented;
 use super::expand::MEMO_PRIVATE;
-use super::foreign::{ForeignTypes, ForeignValue};
+use super::foreign::{ForeignException, ForeignTypes, ForeignValue};
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
@@ -65,6 +65,8 @@ struct Places {
     types: Vec<u32>,
     /// By `values` row.
     values: Vec<ValuePlace>,
+    /// By `extensions` row.
+    extensions: Vec<ValuePlace>,
     /// By `modules` row.
     modules: Vec<ModulePlace>,
     /// By signature: the `modules` row of the structure it is, or `NONE` for
@@ -77,7 +79,7 @@ struct Places {
     unit_path: (u32, u32),
 }
 
-/// A value of another unit: 8 bytes.
+/// A value or an exception of another unit: 8 bytes.
 #[derive(Clone, Copy)]
 struct ValuePlace {
     signature: u32,
@@ -108,6 +110,13 @@ impl Places {
                     position: NOPOS,
                 };
                 pools.values.len()
+            ],
+            extensions: vec![
+                ValuePlace {
+                    signature: NONE,
+                    position: NOPOS,
+                };
+                pools.extensions.len()
             ],
             modules: vec![
                 ModulePlace {
@@ -140,7 +149,11 @@ impl Places {
                             position += 1;
                         }
                     }
-                    SignatureKind::Extension => position += 1,
+                    SignatureKind::Extension => {
+                        let place = &mut places.extensions[item.declaration as usize];
+                        (place.signature, place.position) = (signature, position);
+                        position += 1;
+                    }
                     SignatureKind::Module => {
                         let place = &mut places.modules[item.declaration as usize];
                         (place.signature, place.position) = (signature, position);
@@ -229,6 +242,8 @@ struct OwnModule {
     ident: u32,
     /// Its path row in the signature being written, when that is not `ident`.
     here: u32,
+    /// The path row of its place in the unit, `M.N`, once its item is written.
+    place: u32,
 }
 
 /// A path that is right in one signature only: `t` in the module that declares it, `M.t`
@@ -350,6 +365,7 @@ impl Publisher {
                     inside: at,
                     ident: NONE,
                     here: NONE,
+                    place: NONE,
                 });
                 let binders = &scopes.binders;
                 if binders.kind[binder as usize] != BinderKind::Module {
@@ -1124,6 +1140,23 @@ impl Publisher {
         );
     }
 
+    /// The same of an exception, whose name is `name`. O(1), then 1 step a module.
+    pub(super) fn exception_components<'s>(
+        &mut self,
+        scopes: &'s Scopes,
+        foreign: &'s ForeignTypes,
+        aliases: &[(u32, u32)],
+        row: ForeignException,
+        name: &'s str,
+        names: &mut Vec<Component<'s>>,
+    ) {
+        let slot = &scopes.units[row.unit as usize];
+        let place = self.places(row.unit, slot).extensions[row.extension as usize];
+        names.push((name, place.position));
+        let module = (row.unit, place.signature);
+        self.module_components(scopes, foreign, aliases, module, row.instance, names);
+    }
+
     /// Those of the module that `signature` of `unit` is the structure of, as `instance`
     /// has it. A module found behind an alias has no known place: its path is another's
     /// once the alias is followed. The alias itself has its own. In place of an alias of
@@ -1490,11 +1523,18 @@ fn write_signature(
                         present: false,
                     },
                 };
+                // Its place, as today's checker writes it in the module around it
+                // (`md_path`): the fingerprint has it.
+                let place = match signed.module {
+                    NONE => path,
+                    around => out.dot(publisher.modules[publisher.own_module(around)].place, name),
+                };
+                publisher.modules[own].place = place;
                 let row = ModuleRow {
                     module_type: push(&mut out.w.rows.module_types, module_type),
                     attributes: out.attributes(&binding.pmb_attributes),
                     loc: out.loc(binding.pmb_loc.0),
-                    path,
+                    path: place,
                 };
                 let declaration = push(&mut out.w.rows.modules, row);
                 out.w.rows.ordered_items.push(SignatureItemRow {
