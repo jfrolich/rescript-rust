@@ -309,11 +309,14 @@ fn agreed(library: &Library, opens: &[String], texts: impl Iterator<Item = Strin
 fn converted_types_print_as_todays() {
     let library = Library::new(&walk_oracle::LIBRARY);
     for around in [Around::Nothing, Around::Library, Around::Opened] {
-        let texts =
-            (0..3_000).map(|seed| walk_oracle::source(&walk_oracle::generate(seed, around)));
-        let agreed = agreed(&library, &around.opens(), texts);
+        let opens = around.opens();
+        let texts = (0..3_000).map(|seed| {
+            let items = walk_oracle::generate(seed, around);
+            walk_oracle::source(&walk_oracle::accepted(&library.registry, &opens, &items))
+        });
+        let agreed = agreed(&library, &opens, texts);
         println!("{around:?}: {agreed} of 3000 compared");
-        assert!(agreed >= 300, "{around:?}: {agreed}");
+        assert_eq!(agreed, 3_000, "{around:?}");
     }
 }
 
@@ -452,8 +455,10 @@ fn a_conversion_keeps_the_nodes() {
     let (mut units, mut twins) = (0, 0);
     for around in [Around::Nothing, Around::Library, Around::Opened] {
         for seed in 0..3_000 {
-            let text = walk_oracle::source(&walk_oracle::generate(seed, around));
-            let met = walked(&mut side, &around.opens(), &text, compared_nodes);
+            let (items, opens) = (walk_oracle::generate(seed, around), around.opens());
+            let items = walk_oracle::accepted(&library.registry, &opens, &items);
+            let text = walk_oracle::source(&items);
+            let met = walked(&mut side, &opens, &text, compared_nodes);
             if let Ok(met) = met {
                 units += 1;
                 twins += usize::from(met.twins > 0);
@@ -461,7 +466,8 @@ fn a_conversion_keeps_the_nodes() {
         }
     }
     println!("{units} units, {twins} with two nodes of one type");
-    assert!(units >= 1_000 && twins >= 100, "{units} {twins}");
+    // Every unit is accepted, as its items are; 1,820 of them had two such nodes.
+    assert!(units == 9_000 && twins >= 1_500, "{units} {twins}");
 
     let cyclic = "type p<'a> = int\nlet f = (x: (p<('b, 'c)> as 'b), y: 'c) => (x, y)";
     let met = walked(&mut side, &[], cyclic, compared_nodes).expect("accepted");

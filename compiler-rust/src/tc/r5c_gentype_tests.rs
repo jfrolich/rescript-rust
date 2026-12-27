@@ -8,9 +8,12 @@ use super::decl_oracle::{
 };
 use super::derived_road_tests::UNITS;
 use super::derived_tests::{OWNER, tagged_library};
-use super::r5c_fork_tests::{Control, Road, Same, both, control_library, none_differs, options};
+use super::r5c_fork_tests::{
+    Control, Ended, Road, both, both_but_for_sharing, both_or_refused, control_library,
+    none_differs, options,
+};
 use super::steps;
-use super::walk_oracle::{self, Around};
+use super::walk_oracle::{self, Around, Item};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::driver::checker_probe::compiled;
@@ -82,9 +85,6 @@ fn annotated(library: &Library, options: &CompilerOptions, texts: &[&str], road:
                 continue;
             }
             match both(&library.registry, options.clone(), interface, text) {
-                Ok(Same {
-                    error: Some(error), ..
-                }) => wrong.push(format!("{text}\n{error}")),
                 Ok(same) if (same.road == Road::Old) != (road == Road::Old) => {
                     wrong.push(format!("{text}\n--- by the other road"));
                 }
@@ -243,8 +243,8 @@ fn an_annotated_derived_item_compiles_as_todays() {
         let mut wrong = Vec::new();
         for text in &texts {
             match both(&library.registry, options.clone(), false, text) {
-                Ok(same) if same.road == Road::New && same.error.is_none() => {}
-                Ok(same) => wrong.push(format!("{text}\n--- {:?} {:?}", same.road, same.error)),
+                Ok(same) if same.road == Road::New => {}
+                Ok(same) => wrong.push(format!("{text}\n--- {:?} {:?}", same.road, same.answer)),
                 Err(difference) => wrong.push(difference),
             }
         }
@@ -268,19 +268,35 @@ fn generated_forms_that_meet_compile_as_todays() {
         library.add(name, text, &options).expect(name);
     }
     let (mut taken, mut wrong) = (Vec::new(), Vec::new());
-    let mut refused = 0;
+    let mut ended = Ended::default();
     for seed in 0..3_000 {
         let text = Control::program(seed, true);
-        match both(&library.registry, options.clone(), false, &text) {
-            Ok(Same { error: Some(_), .. }) => refused += 1,
-            Ok(same) if same.road == Road::New => taken.push(text),
-            Ok(same) => wrong.push(format!("{text}\n--- old road: {:?}", same.answer)),
-            Err(difference) => wrong.push(difference),
+        let same = match both_but_for_sharing(&library.registry, options.clone(), false, &text) {
+            Ok(same) => same,
+            Err(difference) => {
+                wrong.push(difference);
+                continue;
+            }
+        };
+        ended.count(&same);
+        if same.sharing {
+            println!("{text}\n--- other closed nodes are shared");
+        }
+        match same.error {
+            None if same.road == Road::New => taken.push(text),
+            None => wrong.push(format!("{text}\n--- old road: {:?}", same.answer)),
+            Some(error) if same.answer.is_none() => println!("{text}\n--- unasked: {error}"),
+            Some(_) => {}
         }
     }
-    println!("{} of 3000 by the new road, {refused} refused", taken.len());
+    println!("{ended:?}");
     none_differs(&wrong);
-    assert!(taken.len() >= 1_500, "{}", taken.len());
+    // None of 13,000 when this was written, and 2 of 10,000 of the programs that the
+    // generator wrote before it had literals: more is another cause.
+    assert!(ended.sharing <= 1, "{ended:?}");
+    // The parser takes every program.
+    assert_eq!(ended.unasked, 0, "{ended:?}");
+    assert!(taken.len() >= 2_900, "{ended:?}");
     for form in [
         "@genType let",
         "\nopen Same\n",
@@ -441,7 +457,7 @@ fn generated_annotated_declarations_compile_as_todays() {
     let mut counts = Vec::new();
     let mut wrong = Vec::new();
     for (class, make) in classes {
-        let (mut taken, mut readers, mut cyclic) = (0, 0, 0);
+        let (mut ended, mut readers, mut cyclic) = (Ended::default(), 0, 0);
         for seed in 0..200 {
             let mut rng = Rng(seed);
             let text = with_annotations(&mut rng, &decl_oracle::source(&make(seed)));
@@ -450,9 +466,13 @@ fn generated_annotated_declarations_compile_as_todays() {
                 continue;
             }
             let registry = ModuleRegistry::new();
-            match both(&registry, gentyped(&[]), seed % 2 == 1, &text) {
-                Ok(same) if same.road == Road::Old || same.error.is_some() => continue,
-                Ok(_) => taken += 1,
+            match both_or_refused(&registry, gentyped(&[]), seed % 2 == 1, &text) {
+                Ok(same) => {
+                    ended.count(&same);
+                    if same.road == Road::Old || same.error.is_some() {
+                        continue;
+                    }
+                }
                 Err(difference) => wrong.push(difference),
             }
             let mut library = Library::new(&[]);
@@ -469,14 +489,13 @@ fn generated_annotated_declarations_compile_as_todays() {
             );
             match both(&library.registry, gentyped(&[]), false, &reader) {
                 Ok(same) => {
-                    assert!(same.error.is_none(), "{text}\n{reader}\n{:?}", same.error);
                     readers += usize::from(same.road != Road::Old);
                 }
                 Err(difference) => wrong.push(format!("{text}\n{difference}")),
             }
         }
-        println!("{class}: {taken} of 200 by the new road, {readers} readers, {cyclic} cyclic");
-        counts.push((class, taken, readers, cyclic));
+        println!("{class}: {ended:?}, {readers} readers, {cyclic} cyclic");
+        counts.push((class, ended.new, readers, cyclic));
     }
     none_differs(&wrong);
     for (class, taken, readers, cyclic) in counts {
@@ -494,23 +513,40 @@ fn generated_annotated_values_compile_as_todays() {
     let mut wrong = Vec::new();
     for around in [Around::Nothing, Around::Library, Around::Opened] {
         let opens = around.opens();
-        let opens: Vec<&str> = opens.iter().map(String::as_str).collect();
-        let options = gentyped(&opens);
-        let mut taken = 0;
+        let names: Vec<&str> = opens.iter().map(String::as_str).collect();
+        let options = gentyped(&names);
+        // The units as they are made, and what is accepted of those that are refused.
+        let (mut whole, mut parts, mut empty) = (Ended::default(), Ended::default(), 0);
         for seed in 0..2_000 {
-            let text = walk_oracle::source(&walk_oracle::generate(seed, around));
-            let text = with_annotations(&mut Rng(seed), &text);
-            match both(&library.registry, options.clone(), false, &text) {
-                Ok(same) => taken += usize::from(same.road == Road::New && same.error.is_none()),
-                Err(difference) => wrong.push(difference),
+            let items = walk_oracle::generate(seed, around);
+            let mut end = |items: &[Item], ended: &mut Ended| {
+                let text = with_annotations(&mut Rng(seed), &walk_oracle::source(items));
+                match both_or_refused(&library.registry, options.clone(), false, &text) {
+                    Ok(same) => {
+                        ended.count(&same);
+                        same.error.is_some()
+                    }
+                    Err(difference) => {
+                        wrong.push(difference);
+                        false
+                    }
+                }
+            };
+            if end(&items, &mut whole) {
+                let items = walk_oracle::accepted(&library.registry, &opens, &items);
+                if walk_oracle::has_a_value(&items) {
+                    end(&items, &mut parts);
+                } else {
+                    empty += 1;
+                }
             }
         }
-        println!("{around:?}: {taken} of 2000 by the new road");
-        counts.push((around, taken));
+        println!("{around:?}: {whole:?}, of the refused {parts:?}, {empty} without a value");
+        counts.push((around, whole.new + parts.new));
     }
     none_differs(&wrong);
     for (around, taken) in counts {
-        assert!(taken >= 100, "{around:?}: {taken}");
+        assert!(taken >= 1_500, "{around:?}: {taken}");
     }
 }
 
@@ -566,7 +602,7 @@ fn written_type(rng: &mut Rng, depth: u32) -> String {
 fn generated_externals_compile_as_todays() {
     let _alone = alone();
     let library = library();
-    let (mut taken, mut wrong) = (0, Vec::new());
+    let (mut ended, mut wrong) = (Ended::default(), Vec::new());
     for seed in 0..1_500 {
         let mut rng = Rng(seed);
         let mut text = "@genType type own<'p, 'q> = {p: 'p, q: 'q}\n".to_string();
@@ -576,14 +612,14 @@ fn generated_externals_compile_as_todays() {
                 "@genType.import(\"./m\") external f{at}: {ty} = \"f{at}\"\n"
             ));
         }
-        match both(&library.registry, gentyped(&[]), seed % 2 == 1, &text) {
-            Ok(same) => taken += usize::from(same.road != Road::Old && same.error.is_none()),
+        match both_or_refused(&library.registry, gentyped(&[]), seed % 2 == 1, &text) {
+            Ok(same) => ended.count(&same),
             Err(difference) => wrong.push(difference),
         }
     }
-    println!("{taken} of 1500 by the new road");
+    println!("externals: {ended:?}");
     none_differs(&wrong);
-    assert!(taken >= 700, "{taken}");
+    assert!(ended.new >= 700, "{ended:?}");
 }
 
 /// A form without a tree keeps the whole unit on the old road, where it stands beside an

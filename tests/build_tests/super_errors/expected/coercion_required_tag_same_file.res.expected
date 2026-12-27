@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/coercion_required_tag_same_file.res[0m:[2m5:26-42[0m
+
+  3 [2m│[0m type held<'b> = {of_: option<needs<'b>>, value: 'b} constraint 'b = [< #
+    [2m│[0m A]
+  4 [2m│[0m 
+  [1;31m5[0m [2m│[0m let f = (x: held<_>) => ([1;31mx.value :> string[0m)
+  6 [2m│[0m 
+
+  Type [#A] is not a subtype of string

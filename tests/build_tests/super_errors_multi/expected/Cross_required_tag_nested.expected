@@ -1,0 +1,15 @@
+We've found a bug for you!
+  /.../fixtures/Cross_required_tag_nested/User.res:3:23-25
+
+  1 │ type valid<'b> = {f: Tags.n<'b>}
+  2 │ 
+  3 │ type missing = Tags.n<[#B]>
+  4 │ 
+
+  This type [#B] should be an instance of type [< Tags.q]
+  
+  The first polymorphic variant is closed and doesn't include the constructor: #A.
+  
+  Possible solutions:
+  - Either make the first variant open so it can accept additional constructors. To do this, make sure the type starts with [> instead of [
+  - Or add the missing constructor to it.

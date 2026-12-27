@@ -16919,8 +16919,8 @@ offer_unit_to_checker
 
     The compiler does not see a new meaning of a node that has a tree already. Four of those
     are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a `let`
-    that has one, a mark of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not,
-    has no tree), and a new field of `PexpFun`. What only the walk knows it tells `rows::missing`
+    that has one, a mark of a pattern (`Pat::flags`: any bit but the implicit `Some`, the rest
+    of a record and an exception, known or not, has no tree), and a new field of `PexpFun`. What only the walk knows it tells `rows::missing`
     (`Rows::unbridged`). An exception is one of those meanings, and has a tree: `Not_found` is a constructor by
     its syntax, and a case `exception _` has a pattern without a mark, so the builders ask the member and the
     list of the cases.
@@ -17042,6 +17042,9 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     *Arrays and lists with spreads* (`Form::Spread`, `rows/spreads.rs`): the elements are the children. The tree has the
     parts that are concatenated (`Ast_spread.parts`, ast_spread.ml:47): what is spread, and literals of the items
     between, which no row has. They get the type of the whole.
+    *`assert`* (`Form::Assert`): the condition is the child. *`%raw`* (`Form::Raw`, `rows/raw.rs`): the walk types
+    the local module and the call that the front end writes for it as one node (`walk::raw::raw_code`), and the
+    tree has both again, with the external made from the text.
 
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
