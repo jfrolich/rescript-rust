@@ -432,8 +432,6 @@ fn what_is_not_built_declines_under_its_name() {
         ("{x: int, @foo @warning(\"-30\") y: int}", WarningAttribute),
         ("{...k, x: int}", RecordSpread),
         ("{x: int, ...k}", RecordSpread),
-        ("private {x: int}", PrivateType),
-        ("k = {x: int}", Reexport),
         ("{x: int, y: 'a. ('a as 'b) => 'b}", PolyType),
         ("{x: int, y: module(S)}", PackageType),
         ("{x: int, y: @warning(\"-3\") int}", WarningAttribute),
@@ -680,9 +678,7 @@ fn records_are_linear() {
             )
         },
         true,
-        // 1 of them the end of the unit: the label asked for its name in JavaScript
-        // (`JsNames::clash` looks at each binding).
-        30 + 1,
+        30,
     );
     linear(
         "a record with binders",

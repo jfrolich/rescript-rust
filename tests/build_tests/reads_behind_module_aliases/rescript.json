@@ -1,0 +1,9 @@
+{
+  "name": "reads_behind_module_aliases",
+  "sources": "src",
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false
+  },
+  "suffix": ".mjs"
+}

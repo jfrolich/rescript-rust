@@ -35,8 +35,9 @@ use crate::types::typemod::{
     process_constructor_tag,
 };
 use crate::types::variant_layout::{
-    Case, Payload, RuntimeAnnotation, RuntimeTypes, annotated_shape, annotation_error,
-    check_annotation_of, is_annotation_attribute, layout_of, shape_of,
+    Case, Payload, RuntimeAnnotation, RuntimeTypes, Undefinedness, annotated_shape,
+    annotation_error, check_annotation_of, is_annotation_attribute, kind_of, layout_of, shape_of,
+    undefinedness,
 };
 use crate::types::variant_runtime::{
     BlockType, ClassName, Configuration, ConstructorCase, Instance, Layout, LiteralTag,
@@ -146,6 +147,11 @@ impl<'a, 'b> Types<'a, 'b> {
         }
     }
 
+    /// `OwnTypes::declared`.
+    fn declared_type(&self, type_index: u32) -> u32 {
+        self.annot.st.foreign.own.declared(type_index)
+    }
+
     /// O(1): the type index of a constructor, not expanded.
     fn constructor(&mut self, ty: Ty) -> Option<u32> {
         #[cfg(test)]
@@ -161,7 +167,7 @@ impl<'a, 'b> Types<'a, 'b> {
         if type_index < self.decls.first {
             return Declared::Predefined(type_index);
         }
-        let row = self.decls.row_of(type_index);
+        let row = self.decls.row_of(self.declared_type(type_index));
         if row.kind != NOT_LOCAL {
             return Declared::Own(row);
         }
@@ -211,7 +217,7 @@ impl<'a, 'b> Types<'a, 'b> {
             Declared::Predefined(_) => false,
             Declared::Own(_) => self
                 .decls
-                .representation(type_index)
+                .representation(self.declared_type(type_index))
                 .is_some_and(|row| row.unboxed),
             Declared::Foreign(segment, declaration) => {
                 let decl = segment.type_declarations[declaration as usize];
@@ -340,7 +346,7 @@ impl<'a, 'b> Types<'a, 'b> {
         if is_option_or_unit(names, |at| Some(members[at].types().len())) {
             return false;
         }
-        let Some(layout) = self.decls.layout(type_index) else {
+        let Some(layout) = self.decls.layout(self.declared_type(type_index)) else {
             return true;
         };
         for (at, case) in layout.constructors.iter().enumerate() {
@@ -426,7 +432,7 @@ impl RuntimeTypes for Types<'_, '_> {
         let type_index = self.constructor(ty)?;
         Some(match self.declared(type_index) {
             Declared::Predefined(at) => predefined_shape(at),
-            Declared::Own(_) => self.decls.shape(type_index).clone(),
+            Declared::Own(_) => self.decls.shape(self.declared_type(type_index)).clone(),
             Declared::Foreign(segment, declaration) => {
                 let details = segment.signature.type_details[declaration as usize];
                 segment.value_shape(details.shape)
@@ -735,6 +741,34 @@ impl Decls {
             }
         }
         Ok(())
+    }
+
+    /// `compare_runtime_annotations` (compiler/ml/includecore.ml:535-566): whether `own`,
+    /// a type of the unit over its parameters, has the values that `wanted`, what an
+    /// interface states of it, says. The questions of [`undefinedness`], or [`kind_of`].
+    pub(super) fn has_shape(
+        &mut self,
+        annot: &mut Annot<'_>,
+        own: Ty,
+        wanted: &ValueShape,
+    ) -> Result<bool, Stop> {
+        // As in `check_annotations`.
+        let token = annot.c.g.speculate();
+        let mut types = Types::new(self, annot);
+        let same = match wanted {
+            ValueShape::Unstated => true,
+            ValueShape::NeverUndefined => matches!(
+                undefinedness(&mut types, own),
+                Undefinedness::CannotBeUndefined | Undefinedness::Unseen
+            ),
+            ValueShape::RecognizedAs(shape) => {
+                kind_of(&mut types, own).as_ref() == Some(&shape.block_type)
+            }
+        };
+        let stop = types.stop;
+        annot.c.restore(token);
+        annot.c.cleanup_abbrev();
+        stop.map_or(Ok(same), Err)
     }
 
     /// The error of an annotation, for the reporter. Cold.

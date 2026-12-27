@@ -306,7 +306,7 @@ fn publish_signature(
     type_ctx: &TypeContext,
     arena: &ParseArena,
     publication: SignaturePublicationMode,
-    checked: Option<std::sync::Arc<crate::tc::segment::Segment>>,
+    checked: Option<std::sync::Arc<Answered>>,
 ) -> Result<(Option<std::sync::Arc<PortablePersStruct>>, Option<crate::cmi::signature_check::PreparedReport>)> {
     let (unit, report) = if let Some(check) = &options.signature_check {
         match env.extract_module_update_checked(module_name, type_ctx, Some(arena), publication) {
@@ -320,9 +320,20 @@ fn publish_signature(
         use crate::tc::bridge::from_old::{check_published, hold_segment};
         match (options.checker, checked) {
             (CheckerChoice::Both, checked) => {
-                check_published(unit, checked.as_deref()).map_err(anyhow::Error::msg)?;
+                let segment = checked.as_ref().and_then(|checked| checked.segment.as_deref());
+                let compared = checked.as_ref().and_then(|checked| checked.compared.as_ref());
+                let values = compared.and_then(|compared| compared.values.as_deref());
+                check_published(unit, segment, values).map_err(anyhow::Error::msg)?;
+                if segment.is_some() || values.is_some() {
+                    log::debug!(target: "rescript_checker", "tc-checked {filename}");
+                }
             }
-            (CheckerChoice::New, Some(segment)) => hold_segment(unit, segment, type_ctx),
+            (CheckerChoice::New, Some(checked)) => {
+                let checked = std::sync::Arc::into_inner(checked).expect("only the unit's compile has it");
+                if let Some(segment) = checked.segment {
+                    hold_segment(unit, segment, type_ctx);
+                }
+            }
             _ => {}
         }
     }
@@ -555,14 +566,31 @@ mod checker_choice_tests {
     }
 }
 
+/// What the new checker says of a unit it accepted, for its publication.
+struct Answered {
+    /// What it published; `None` for a unit that publishes nothing yet.
+    segment: Option<std::sync::Arc<crate::tc::segment::Segment>>,
+    /// What else is compared under `Both`.
+    compared: Option<crate::tc::nested_values::Compared>,
+}
+
 /// A unit the new checker checked to its end.
 struct Accepted<'a, T> {
-    /// What it published, when that is compared.
-    published: Option<crate::tc::segment::Segment>,
+    /// What is compared under `Both`.
+    answered: Option<Answered>,
     /// What [`type_structure_two_modes`] hands to its continuation, when the rest of
     /// the compile takes it from the new checker.
-    /// With its publication.
-    typed: Option<(TypeCheckContext<'a>, T, Env, crate::tc::segment::Segment)>,
+    typed: Option<Made<'a, T>>,
+}
+
+/// The typed tree of a unit the new checker checked, and what goes with it.
+struct Made<'a, T> {
+    tctx: TypeCheckContext<'a>,
+    typed: T,
+    env: Env,
+    segment: crate::tc::segment::Segment,
+    /// To the interface of the unit, when it has one.
+    coercion: Option<crate::types::typedtree::ModuleCoercion>,
 }
 
 /// What the new checker says of a unit, or why it did not
@@ -613,20 +641,29 @@ where
         },
         |checked, deprecated| {
             if unit.options.checker == CheckerChoice::Both {
-                // One with a module of its own publishes nothing yet, and is not compared.
+                // An interface has published, and the implementation is compared with it.
+                if checked_unit.has_interface {
+                    return Accepted { answered: None, typed: None };
+                }
+                // One with a module of its own publishes nothing yet: its values are compared.
                 let published = checked.publish(&checked_unit, deprecated).ok();
-                return Accepted { published, typed: None };
+                let warnings = checked.report(&checked_unit);
+                let values = published.is_none()
+                    .then(|| checked.values());
+                let compared = Some(crate::tc::nested_values::Compared { values, warnings });
+                let answered = Some(Answered { segment: published.map(std::sync::Arc::new), compared });
+                return Accepted { answered, typed: None };
             }
             let written = matches!(unit.whole_tree, Some(TreeReader::Declarations));
             if let Some(reader) = unit.whole_tree && !written {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {reader:?}");
-                return Accepted { published: None, typed: None };
+                return Accepted { answered: None, typed: None };
             }
             if let Some(missing) = rows::missing(checked, &checked_unit) {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {missing:?}");
                 #[cfg(test)]
                 checker_probe::set_kept(missing);
-                return Accepted { published: None, typed: None };
+                return Accepted { answered: None, typed: None };
             }
             let type_ctx = made.get_or_init(|| attempt_type_context(unit, None));
             type_ctx.set_current_time(types::next_stamp(checked));
@@ -635,13 +672,19 @@ where
             // It opens what the new checker has opened.
             let typed = env.ok().map(|env| {
                 let segment = checked.publish(&checked_unit, deprecated).expect("`rows::missing`");
-                let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
-                (tctx, typed, env, segment)
+                let (typed, coercion) =
+                    rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
+                Made { tctx, typed, env, segment, coercion }
             });
-            Accepted { published: None, typed }
+            Accepted { answered: None, typed }
         },
     );
     match &answer {
+        // `both` says `tc-checked` of what it has compared (`publish_signature`), and until
+        // then that only the verdict is known.
+        Ok(Ok(_)) if unit.options.checker == CheckerChoice::Both => {
+            log::debug!(target: "rescript_checker", "tc-verdict-only {filename}");
+        }
         Ok(Ok(_)) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
         Ok(Err(Stop::Error)) => log::debug!(target: "rescript_checker", "tc-refused {filename}"),
         // It is offered again from its general form, whose answer the coverage counts.
@@ -685,7 +728,7 @@ pub(crate) mod checker_probe {
         LAST.set(Some(said));
         match NEXT.take() {
             Some(next) => next.map(|next| {
-                next.map(|()| super::Accepted { published: Some(Default::default()), typed: None })
+                next.map(|()| super::Accepted { answered: Some(super::Answered { segment: Some(Default::default()), compared: None }), typed: None })
             }),
             None => answer,
         }
@@ -8437,7 +8480,6 @@ pub fn initial_type_env(
                 ctx,
                 None,
             ) {
-                env.mark_implicit_open_root(name);
                 // OCaml `Res_compmisc.initial_env` opens implicit modules
                 // through `type_open` (compiler/core/res_compmisc.ml:48-63). In
                 // in-process and standalone builds alike, that reaches
@@ -8453,7 +8495,8 @@ pub fn initial_type_env(
         if compiling_module == Some(module_name.as_str()) {
             continue;
         }
-        crate::types::typemod::type_command_line_open(tctx, &mut env, module_name)?;
+        let opened = crate::types::typemod::type_command_line_open(tctx, &mut env, module_name)?;
+        tctx.command_line_opens.push(opened);
     }
     Ok(env)
 }
@@ -9202,7 +9245,7 @@ fn push_config_run_warnings(
 /// `iter_on_config_str`: only the first `@@config` among the leading
 /// attributes is processed (compiler/frontend/ast_config.ml:55-65).
 fn first_config_attribute_of_structure<'s>(
-    structure: &'s Structure,
+    structure: &'s [crate::parser::ast::StructureItem],
     arena: &ParseArena,
 ) -> Option<&'s crate::parser::ast::Attribute> {
     for item in structure {
@@ -9218,7 +9261,7 @@ fn first_config_attribute_of_structure<'s>(
 
 /// `iter_on_config_sig` (compiler/frontend/ast_config.ml:72-81).
 fn first_config_attribute_of_signature<'s>(
-    signature: &'s Signature,
+    signature: &'s [crate::parser::ast::SignatureItem],
     arena: &ParseArena,
 ) -> Option<&'s crate::parser::ast::Attribute> {
     for item in signature {
@@ -9262,7 +9305,7 @@ fn validate_file_config_from_signature(
 
 /// Extract `@@config({flags: [...]})` overrides from a parsed structure.
 pub fn extract_file_config_from_structure(
-    structure: &Structure,
+    structure: &[crate::parser::ast::StructureItem],
     arena: &crate::parse_arena::ParseArena,
 ) -> FileConfigOverrides {
     process_file_config(
@@ -9277,7 +9320,7 @@ pub fn extract_file_config_from_structure(
 
 /// Extract `@@config({flags: [...]})` overrides from a parsed signature.
 pub fn extract_file_config_from_signature(
-    signature: &Signature,
+    signature: &[crate::parser::ast::SignatureItem],
     arena: &crate::parse_arena::ParseArena,
 ) -> FileConfigOverrides {
     process_file_config(
@@ -10510,7 +10553,10 @@ struct AttemptOutput {
     signature_report: Option<Box<crate::cmi::signature_check::PreparedReport>>,
     /// What the new checker published of the unit; `None` under `Old`, and for a unit it
     /// did not accept.
-    checked: Option<std::sync::Arc<crate::tc::segment::Segment>>,
+    checked: Option<std::sync::Arc<Answered>>,
+    /// To the unit's interface, for a unit with one that is compiled from what the new
+    /// checker made of it: that checker has compared the two.
+    coercion: Option<Box<crate::types::typedtree::ModuleCoercion>>,
     #[cfg(feature = "test-hooks")]
     force_unexplained_failure: bool,
 }
@@ -10521,6 +10567,7 @@ impl AttemptOutput {
         Self {
             stderr: Vec::new(), publication: AttemptPublication::Pending, mode, signature_report: None,
             checked: None,
+            coercion: None,
             #[cfg(feature = "test-hooks")]
             force_unexplained_failure: false,
         }
@@ -10624,7 +10671,7 @@ enum NewRoad<S, R> {
     Old {
         offered: CheckerAnswer<()>,
         /// Shared by the attempts, each of which publishes today's signature anew.
-        published: Option<std::sync::Arc<crate::tc::segment::Segment>>,
+        answered: Option<std::sync::Arc<Answered>>,
         /// Where the location scopes of a context made here stopped.
         next_scope: Option<u32>,
         /// The syntax of the unit without plans, when one of them did not hold.
@@ -10637,7 +10684,7 @@ enum NewAttempts<R> {
     Compiled(Result<R>),
     Old {
         offered: CheckerAnswer<()>,
-        published: Option<std::sync::Arc<crate::tc::segment::Segment>>,
+        answered: Option<std::sync::Arc<Answered>>,
         next_scope: Option<u32>,
     },
 }
@@ -10664,9 +10711,9 @@ where
         NewAttempts::Compiled(output) => {
             NewRoad::Compiled(Box::new(made.into_inner().expect("the context of the tree")), output)
         }
-        NewAttempts::Old { offered, published, next_scope } => NewRoad::Old {
+        NewAttempts::Old { offered, answered, next_scope } => NewRoad::Old {
             offered,
-            published,
+            answered,
             next_scope,
             general: general.into_inner().map(Box::new),
         },
@@ -10698,20 +10745,21 @@ where
         syntax = general.get_or_init(|| without_plans).borrowed();
         answer = offer_unit_to_checker(unit, syntax, made);
     }
-    let old = |offered, published: Option<_>| NewAttempts::Old {
+    let old = |offered, answered: Option<_>| NewAttempts::Old {
         offered,
-        published: published.map(std::sync::Arc::new),
+        answered: answered.map(std::sync::Arc::new),
         next_scope: None,
     };
-    let (tctx, typed, env, segment) = match answer {
+    let Made { tctx, typed, env, segment, coercion } = match answer {
         Ok(Ok(Accepted { typed: Some(typed), .. })) => typed,
-        Ok(Ok(Accepted { published, .. })) => return old(Ok(Ok(())), published),
+        Ok(Ok(Accepted { answered, .. })) => return old(Ok(Ok(())), answered),
         Ok(Err(stop)) => return old(Ok(Err(stop)), None),
         Err(error) => return old(Err(error), None),
     };
     let filename = unit.filename;
     let mut reports = AttemptOutput::new(unit.mode);
-    reports.checked = Some(std::sync::Arc::new(segment));
+    reports.checked = Some(std::sync::Arc::new(Answered { segment: Some(std::sync::Arc::new(segment)), compared: None }));
+    reports.coercion = coercion.map(Box::new);
     let output = {
         let type_ctx = made.get().expect("the context of the tree");
         let output = finish(type_ctx, tctx, Ok((typed, env)), syntax, &mut reports);
@@ -10724,7 +10772,7 @@ where
             log::debug!(target: "rescript_checker", "tc-left {filename} {error}");
             return NewAttempts::Old {
                 offered: Ok(Ok(())),
-                published: None,
+                answered: None,
                 next_scope: Some(type_ctx.next_location_scope()),
             };
         } else {
@@ -10802,13 +10850,13 @@ where
 {
     use crate::types::context::CheckMode;
     let CheckUnit { filename, options, .. } = unit;
-    let (offered, published, mut resume_scopes, without_plans) = match options.checker {
+    let (offered, answered, mut resume_scopes, without_plans) = match options.checker {
         CheckerChoice::Old => (None, None, None, None),
         CheckerChoice::New | CheckerChoice::Both => {
             match take_new_road(&unit, first, fallback, &mut finish) {
                 NewRoad::Compiled(type_ctx, output) => return (*type_ctx, output),
-                NewRoad::Old { offered, published, next_scope, general } => {
-                    (Some(offered), published, next_scope, general.map(|general| *general))
+                NewRoad::Old { offered, answered, next_scope, general } => {
+                    (Some(offered), answered, next_scope, general.map(|general| *general))
                 }
             }
         }
@@ -10896,12 +10944,15 @@ where
             continue;
         }
         if let Some(offered) = &offered
+            // A refusal of a unit whose items are typed is of what `finish` asks of it: its
+            // interface, its names, its weak variables. It is compared after that.
+            && !(typed.is_ok() && matches!(offered, Ok(Err(crate::tc::Stop::Error))))
             && let Err(difference) = verdicts_agree(options.checker, filename, offered, typed.is_ok())
         {
             return (type_ctx, Err(anyhow::Error::msg(difference)));
         }
         let mut reports = AttemptOutput::new(attempt.mode);
-        reports.checked.clone_from(&published);
+        reports.checked.clone_from(&answered);
         #[cfg(feature = "test-hooks")]
         {
             reports.force_unexplained_failure = attempt.mode == CheckMode::Success
@@ -10910,6 +10961,12 @@ where
                 });
         }
         let output = finish(&type_ctx, tctx, typed, syntax, &mut reports);
+        if output.is_ok()
+            && let Some(offered) = &offered
+            && let Err(difference) = verdicts_agree(options.checker, filename, offered, true)
+        {
+            return (type_ctx, Err(anyhow::Error::msg(difference)));
+        }
         // Location retries request another parse, not an explanation of this
         // check. Leave its reports and counters private; the located compile
         // will explain any actual failure on its own syntax.
@@ -11342,7 +11399,15 @@ fn compile_until_js(
     // against it (marking the included declarations used) before the delayed
     // checks, as the file compile does.
     let mut interface_inclusion = None;
-    if has_interface {
+    if let Some(coercion) = attempt_output.coercion.take() {
+        // `implementation_interface_signature` reads it.
+        if let Some(units) = &mut tctx.persistent_env {
+            let name = interface_unit_name(options.current_unit_name().as_deref(), filename);
+            load_interface_unit(units, filename, &name, type_ctx);
+        }
+        // A unit with a warning is today's checker's.
+        interface_inclusion = Some(CompunitInclusion { coercion: *coercion, warnings: Vec::new() });
+    } else if has_interface {
         match check_compunit_inclusion_for_errors(
             &mut tctx,
             &env,
@@ -11410,7 +11475,7 @@ fn compile_until_js(
             type_ctx,
             &tctx.typed,
             &typed_structure,
-            &options.open_modules,
+            &tctx.command_line_opens,
         )
     } else {
         Vec::new()
@@ -11510,7 +11575,11 @@ fn compile_until_js(
         // nodes, but keep the result private until all validation has passed.
         let pers_struct = if options.publish_in_process_signature {
             let _publication_guard = crate::perf_counters::SignaturePublication::begin();
-            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, attempt_output.checked.take())?;
+            let checked = attempt_output.checked.take();
+            if let Some(compared) = checked.as_ref().and_then(|checked| checked.compared.as_ref()) {
+                compared.warnings_agree(arena, filename, &tctx.warnings).map_err(anyhow::Error::msg)?;
+            }
+            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, checked)?;
             attempt_output.signature_report(report)?;
             signature
         } else { None };
@@ -12326,7 +12395,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             type_ctx,
             &tctx.typed,
             &typed_signature,
-            &options.open_modules,
+            &tctx.command_line_opens,
         )
     } else {
         Vec::new()
@@ -12566,7 +12635,7 @@ mod tests {
     #[test]
     fn two_mode_attempts_keep_only_the_final_check() {
         assert_eq!(std::mem::size_of::<super::CheckAttempt>(), 2);
-        assert_eq!(std::mem::size_of::<super::AttemptOutput>(), 6 * std::mem::size_of::<usize>());
+        assert_eq!(std::mem::size_of::<super::AttemptOutput>(), 7 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<super::CheckUnit<'_>>(), 10 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<super::UnitSyntax<'_, super::Structure>>(), 3 * std::mem::size_of::<usize>());
         for (source, attempts) in [("let x = 1", 1), ("let x: bool = 1", 2)] {

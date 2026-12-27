@@ -547,8 +547,9 @@ impl Scopes {
     /// one [`Scopes::module_shape`] of the module so far and one
     /// [`Scopes::search`] in its table. `modules` receives the module of
     /// every component before the last, in order (cleared first; no
-    /// allocation when it has capacity), for [`Scopes::use_modules`]. The
-    /// answer's `layer` is the layer the first component was found through.
+    /// allocation when it has capacity), for [`Scopes::use_modules`]. Only the
+    /// first component has the layer it was found through: the open is used with that
+    /// name, and hides nothing of a name further on.
     ///
     /// Cost: 1 step a component, plus the searches and the alias steps.
     pub fn lookup_path(
@@ -615,7 +616,6 @@ impl Scopes {
             },
             None => return Err(path_error(PathErrorKind::Unbound, 0)),
         };
-        let layer = current.layer;
         let mut first_abstract = NONE;
         for (index, &name) in rest.iter().enumerate() {
             #[cfg(test)]
@@ -651,11 +651,7 @@ impl Scopes {
                 None => return Err(path_error(PathErrorKind::Unbound, index + 1)),
             };
         }
-        let found = Found {
-            item: current.item,
-            layer,
-        };
-        Ok((found, first_abstract))
+        Ok((current, first_abstract))
     }
 
     /// What `paths` row `path` of `unit`'s segment names as a type: the

@@ -4,7 +4,9 @@
 
 use super::decl_oracle::Library;
 use super::derived_tests::{Generator, OWNER, front, tagged_library, without_attributes};
-use super::r5c_fork_tests::{Road, Same, both, declarations_with, options, outcome};
+use super::r5c_fork_tests::{
+    Road, Same, both, declarations_with, interfaced_with, options, outcome,
+};
 use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
 use crate::binary_ast::derive::plan::{Obligation, ObligationIdx};
@@ -184,6 +186,70 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
     }
 }
 
+/// A unit with derived items and an interface: the codecs have their places in the
+/// coercion, whatever the interface hides or puts in another order.
+#[test]
+fn a_derived_item_behind_an_interface_compiles_as_todays() {
+    use CheckerChoice::{New, Old};
+    unmark_general_forms();
+    let tagged = tagged_library();
+    let reader = "let y = Case.t_encode";
+    // The interface, the implementation, a reader.
+    let pairs = [
+        (
+            "@spice type t = {x: int}",
+            "@spice type t = {x: int}",
+            reader,
+        ),
+        (
+            "let last: int\ntype t\nlet t_decode: JSON.t => result<t, Spice.decodeError>\nlet t_encode: t => JSON.t",
+            "let first = 0\n@spice type t = {a: string, b?: array<int>}\nlet last = first",
+            reader,
+        ),
+        (
+            "let x: int",
+            "@spice type t = A | B(int)\nlet x = 1",
+            "let y = Case.x",
+        ),
+        // An external after the codecs, shown as a value.
+        (
+            "let id: int => int\n@spice type t = int",
+            "@spice type t = int\nexternal id: int => int = \"id\"",
+            reader,
+        ),
+        // A plan that does not hold.
+        (
+            "let x: int\n@spice type t = array<Owner.j>",
+            "@spice type t = array<Owner.j>\nlet x = 1",
+            reader,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for library in [RECORD_LIBRARY, tagged.as_str()] {
+        for (interface, implementation, reader) in pairs {
+            let texts = [interface, implementation, reader];
+            for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
+                let of = |roads| {
+                    let library = Library::new(&[("Lib", library), ("Owner", OWNER)]);
+                    interfaced_with(library, deriving, roads, format, texts)
+                };
+                let (old, _) = of([Old, Old]);
+                for roads in [[New, New], [Old, New], [New, Old]] {
+                    let (pair, new) = of(roads);
+                    if new != (roads[1] == New) || pair != old || pair.is_err() {
+                        wrong.push(format!(
+                            "{texts:?}\n--- old\n{old:#?}\n--- {roads:?}, by the new road: {new}\n{pair:#?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let differ = wrong.len();
+    wrong.truncate(2);
+    assert!(differ == 0, "{differ} differ:\n{}", wrong.join("\n\n"));
+}
+
 /// The general form that the new checker asked for is given to today's when that one is
 /// declined too, so today's checker does not try the plan once more.
 #[test]
@@ -213,7 +279,7 @@ fn a_plan_that_does_not_hold_is_not_tried_by_todays_checker() {
 /// checker gives the plan up there (`identity_endpoint` of `types/derived.rs`), and the
 /// codecs of the general form have the place of the declaration. The new checker sees that
 /// the type is not the JSON type and keeps the plan, whose codecs have no place on either
-/// road. Nothing else differs (CHECKER_DEPARTURES.md, W-1).
+/// road. Nothing else differs (CHECKER_DEPARTURES.md, X-1).
 #[test]
 fn a_name_of_an_applied_type_keeps_the_plan_and_no_place() {
     let mut library = Library::new(&[("Lib", RECORD_LIBRARY), ("Owner", OWNER)]);

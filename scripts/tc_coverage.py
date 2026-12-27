@@ -61,7 +61,6 @@ GENERAL = "General"
 REASONS = [
     "Arity",
     "Expression",
-    "RestOverlap",
     "RepeatedField",
     "SharedNode",
     "Jsx",
@@ -82,8 +81,6 @@ REASONS = [
     "InlineRecord",
     "RecordSpread",
     "VariantSpread",
-    "Reexport",
-    "PrivateType",
     "ObjectType",
     "PolyVariantType",
     "PolyType",
@@ -91,10 +88,11 @@ REASONS = [
     "ExtensionType",
     "AbstractModule",
     "FunctorApplication",
-    "AliasedLocalType",
+    "NamedVariant",
     "MissingType",
     "ModulePath",
     "ExpansionLimit",
+    "ConstrainedRecursion",
 ]
 
 

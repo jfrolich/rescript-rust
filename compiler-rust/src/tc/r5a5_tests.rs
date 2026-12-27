@@ -289,8 +289,6 @@ fn what_is_not_built_declines_under_its_name() {
         ("A | @foo @ppwarning(\"x\") B(int)", WarningAttribute),
         ("A | B({x: int})", InlineRecord),
         ("A | ...k", VariantSpread),
-        ("private A | B", PrivateType),
-        ("k = K | L", Reexport),
         ("A | B(int, module(S))", PackageType),
     ] {
         for text in [
@@ -574,9 +572,7 @@ fn variants_are_linear() {
             )
         },
         true,
-        // 1 of them the end of the unit: the constructor asked for its name in
-        // JavaScript (`JsNames::clash` looks at each binding).
-        30 + 1,
+        30,
     );
 }
 
