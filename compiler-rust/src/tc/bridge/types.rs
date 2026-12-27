@@ -22,6 +22,7 @@ use crate::name::Name;
 use crate::types::context::TypeContext;
 use crate::types::decl_loc::DeclLoc;
 use crate::types::path::Path;
+use crate::types::predef;
 use crate::types::type_expr::{TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
 
 /// No node: the null reference of `TypeExprRef` is that of a real one.
@@ -272,6 +273,18 @@ impl<'a> Types<'a> {
         path
     }
 
+    /// The path of each type of another unit the source names, in the order written.
+    /// 1 step a name and [`Types::path`].
+    pub(crate) fn named(&mut self) -> Vec<Path> {
+        let foreign = self.foreign;
+        let paths = foreign.named.iter().map(|&type_index| {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            self.path(type_index)
+        });
+        paths.collect()
+    }
+
     /// The path a value of another unit is found by, as `path` for a type: through the
     /// alias it is spelled with. Its components.
     pub(crate) fn value_path(&mut self, row: ForeignValue) -> Path {
@@ -279,6 +292,36 @@ impl<'a> Types<'a> {
         let (scopes, foreign) = (self.scopes, self.foreign);
         (self.publisher).value_components(scopes, foreign, row, &mut self.components);
         self.joined()
+    }
+
+    /// The path of an exception: of the unit or a predefined one by its `binder`, else
+    /// that of `member`, as [`Types::value_path`] gives a value's. `name` is its own.
+    pub(crate) fn exception_path(
+        &mut self,
+        binder: Option<Binder>,
+        member: u32,
+        name: name_table::Name,
+    ) -> Path {
+        match binder {
+            Some(binder) if binder.0 >= self.scopes.frozen.binders => {
+                Path::pident(self.ident(binder))
+            }
+            Some(_) => Path::pident(predef::exception(self.scopes.names.text(name))),
+            None => {
+                self.components.clear();
+                let (scopes, foreign) = (self.scopes, self.foreign);
+                let row = foreign.exception_of(member).expect("of another unit");
+                let name = scopes.names.text(name);
+                (self.publisher).exception_components(
+                    scopes,
+                    foreign,
+                    row,
+                    name,
+                    &mut self.components,
+                );
+                self.joined()
+            }
+        }
     }
 
     /// The path of `components`, which it empties.

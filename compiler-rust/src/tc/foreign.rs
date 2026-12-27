@@ -338,6 +338,10 @@ pub struct ForeignTypes {
     /// `instances`; asked once an exception written. (R5b-6)
     pub exceptions: Vec<ForeignException>,
     exception_rows: AHashMap<ForeignException, u32>,
+    /// The type of each name of one the source writes, in the order resolved
+    /// (`Annot::use_type`): what the unit reads by naming it, whatever becomes of the
+    /// type. A name written twice is there twice.
+    pub named: Vec<u32>,
     /// Scratch of `Scopes::published_type`.
     walk: PathWalk,
 }
@@ -375,8 +379,10 @@ impl ForeignTypes {
             own,
             exceptions,
             exception_rows,
+            named,
             walk: _,
         } = self;
+        named.clear();
         aliases.clear();
         own.reset();
         for exception in exceptions.drain(..) {

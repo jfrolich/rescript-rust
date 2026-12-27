@@ -3,9 +3,16 @@
 //! parse tree, facts from the worker, declarations from the publication.
 
 mod builder;
+mod cases;
 mod derived;
+mod dict;
+mod exceptions;
 mod expressions;
+mod loops;
 mod patterns;
+mod raw;
+mod spreads;
+mod templates;
 mod written;
 
 use self::builder::Builder;
@@ -36,10 +43,10 @@ use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
     EnvRef, ModuleCoercion, OpenDeclaration, PrimitiveCoercion, Structure, StructureItem,
-    StructureItemDesc, TCoreTypeIdx, TExprIdx, TVbList, TypedArena, TypedConstructorArguments,
-    TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc, TypedLabelDeclaration,
-    TypedSignature, TypedSignatureItem, TypedSignatureItemDesc, TypedTypeDeclaration,
-    TypedTypeKind, TypedValueDescription,
+    StructureItemDesc, TCoreTypeIdx, TExprIdx, TExtIdx, TVbList, TypedArena,
+    TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc,
+    TypedLabelDeclaration, TypedSignature, TypedSignatureItem, TypedSignatureItemDesc,
+    TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
 };
 use crate::types::typemod::{include_external_as_value, primitive_description_from_value_decl};
 
@@ -71,6 +78,7 @@ enum ItemDesc {
     Derived(DerivedIdx),
     Evaluated(TExprIdx, ast::Attributes),
     Open(OpenDeclaration),
+    Exception(TExtIdx),
     Attribute(ast::Attribute),
 }
 
@@ -82,6 +90,8 @@ impl Tree for (Structure, Env) {
         env: Env,
     ) -> Self {
         let mut typed = Vec::with_capacity(items.len());
+        // The lowering reads it of `exception F = E`.
+        let environment = check.type_ctx.store_typed_env(&env);
         for item in items {
             typed.push(StructureItem {
                 str_desc: match item.desc {
@@ -112,10 +122,11 @@ impl Tree for (Structure, Env) {
                         StructureItemDesc::Tstr_eval(expression, attributes)
                     }
                     ItemDesc::Open(open) => StructureItemDesc::Tstr_open(open),
+                    ItemDesc::Exception(declared) => StructureItemDesc::Tstr_exception(declared),
                     ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
                 },
                 str_loc: item.loc,
-                str_env: EnvRef::NONE,
+                str_env: environment,
             });
         }
         let structure = Structure {
@@ -146,6 +157,9 @@ impl Tree for TypedSignature {
                         TypedSignatureItemDesc::Tsig_value(arena.push_value_description(value))
                     }
                     ItemDesc::Open(open) => TypedSignatureItemDesc::Tsig_open(open),
+                    ItemDesc::Exception(declared) => {
+                        TypedSignatureItemDesc::Tsig_exception(declared)
+                    }
                     ItemDesc::Attribute(attribute) => {
                         TypedSignatureItemDesc::Tsig_attribute(attribute)
                     }
@@ -218,9 +232,9 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
     if end.is_some() {
         return end;
     }
-    // What the syntax and the patterns do not tell: see `Missing::Exception`.
+    // What the syntax and the patterns do not tell.
     if rows.unbridged {
-        return Some(Missing::Exception);
+        return Some(Missing::Unbridged);
     }
     let worker = checked.worker();
     if !(worker.publisher).names_all(&worker.scopes, &worker.st.foreign) {
@@ -242,7 +256,10 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
 /// `written`: GenType reads how the declarations and the externals are written
 /// ([`Builder::written_type`]).
 ///
-/// Cost: `own_signature`; 1 step an item, a declaration, a member and a type of one, and a
+/// The types of other units the source names go to `check` beside the tree
+/// (`TypeCheckContext::named_types`): a node has one type, so the tree does not keep each.
+///
+/// Cost: `own_signature`; `Types::named`; 1 step an item, a declaration, a member and a type of one, and a
 /// value; [`Builder::expression`] of each body; a unit read is one lookup.
 pub(crate) fn tree<T: Tree>(
     checked: &mut Checked<'_>,
@@ -270,6 +287,7 @@ pub(crate) fn tree<T: Tree>(
     let (mut ends, mut arities) = (held.w.item_ends.iter(), held.w.arities.iter());
     // In the order of the walk, those of expressions too.
     let mut opens = held.scopes.opens.iter();
+    let mut exceptions = held.w.extensions.iter();
     // The values of the items before, in `WalkState::exports`.
     let mut bound = 0;
     // The externals, by binder, with their place in `signature` and in the source.
@@ -320,11 +338,17 @@ pub(crate) fn tree<T: Tree>(
                     // Decision 169.
                     None => {
                         let ty = held.w.schemes[binders.payload[at] as usize].ty;
+                        let loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
                         let value = match arity {
                             Some(arity) => {
-                                external(&mut builder.types, unit.arena, tree, ty, arity)
+                                external(&mut builder.types, unit.arena, tree, ty, arity, loc)
                             }
-                            None => regular(builder.types.convert(ty)),
+                            // An external of a relative path: the lowering of the item
+                            // puts what it makes at it in the source map.
+                            None => ValueDescription {
+                                val_loc: loc,
+                                ..regular(builder.types.convert(ty))
+                            },
                         };
                         SignatureItem::SigValue(builder.types.ident(binder), value)
                     }
@@ -396,6 +420,18 @@ pub(crate) fn tree<T: Tree>(
                     open_attributes: open.popen_attributes.clone(),
                 })
             }
+            ItemForm::Exception(tree) => {
+                let &binder = exceptions.next().expect("a binder an exception");
+                let item = published.next().expect("an exception is published");
+                let SignatureItem::SigTypext(ident, declared, _) = &item else {
+                    unreachable!("the items of a publication are in their order")
+                };
+                debug_assert_eq!(*ident, builder.types.ident(binder));
+                let member = held.scopes.binders.payload[binder.0 as usize];
+                let desc = builder.extension(tree, *ident, member, declared.clone());
+                signature.push(item);
+                ItemDesc::Exception(desc)
+            }
             ItemForm::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
             item @ (ItemForm::Values(..) | ItemForm::Derived(_)) => {
                 let end = *ends.next().expect("a row an item") as usize;
@@ -443,7 +479,9 @@ pub(crate) fn tree<T: Tree>(
             &env,
         )
     });
+    let named = builder.types.named();
     drop(builder);
+    check.named_types = named;
     (T::new(check, items, signature, env), coercion)
 }
 
