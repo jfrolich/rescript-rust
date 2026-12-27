@@ -500,7 +500,7 @@ fn new_answer(side: &mut NewSide, opens: &[String], text: &str) -> Result<Vec<St
         let worker = &side.worker;
         for row in &worker.scopes.warnings {
             if row.kind == WarningKind::Match
-                && let Found::Fragile(owner) = worker.w.found[row.a as usize]
+                && let Found::Fragile(owner, _) = worker.w.found[row.a as usize]
             {
                 let typ = side.foreign_path(owner);
                 out.push(line(row.loc, &Warning::FragileMatch { typ }));
