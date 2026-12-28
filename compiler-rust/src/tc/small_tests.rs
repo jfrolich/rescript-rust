@@ -4,6 +4,7 @@
 use super::decl_oracle::{Library, NewSide, Published, Verdict, old_judge_in, parsed, unit_of};
 use super::graph::NONE;
 use super::member_oracle::PROMISES;
+use super::member_tests::{Answer, Both};
 use super::pattern::{PatKind, PossibleMode};
 use super::scope::{BinderKind, Warning, WarningKind};
 use super::unit::{Items, Worker};
@@ -2312,4 +2313,84 @@ fn small_constructs_are_linear() {
         |n| format!("let f = c => {{ {} }}", "assert(c); ".repeat(n)),
         40,
     );
+}
+
+/// The arguments of an exception name types of another unit, which no group of types
+/// before it has prepared. After `p` the drop of `'a` was read as a use that keeps it,
+/// and the exception refused.
+#[test]
+fn an_exception_names_types_of_another_unit() {
+    let mut both = Both::over(&[(
+        "Aa",
+        "type t<'a> = array<'a>\ntype drop<'a> = int\ntype pair<'a> = 'b constraint 'a = ('b, 'c)\n",
+    )]);
+    for before in [
+        "",
+        "type p<'y> = array<'y>\n",
+        "type p<'y, 'z> = (array<'y>, 'z)\n",
+        "type p<'y> = int\n",
+    ] {
+        for arguments in [
+            "Aa.t<int>",
+            "Aa.drop<'a> as 'a",
+            "(int, Aa.drop<'a>) as 'a",
+            "array<Aa.drop<array<'a>>> as 'a",
+            "{\"y\": Aa.t<int>}",
+            "[#a(Aa.t<int>)]",
+            "Aa.pair<(int, string)>",
+            "Aa.t<Aa.t<int>>, Aa.drop<int>",
+        ] {
+            for text in [
+                format!("{before}exception E({arguments})\n"),
+                format!("{before}let f = () => {{ exception E({arguments}); 1 }}\n"),
+                format!(
+                    "{before}module M = {{ type u<'a> = array<'a>\nexception E({arguments}) }}\n"
+                ),
+            ] {
+                let today = both.today(&text, &[]);
+                assert!(matches!(today, Answer::Values(_)), "{text}");
+                for ways in WAYS {
+                    assert_eq!(both.new_answer(&text, &[], ways), today, "{text}");
+                }
+            }
+        }
+        for (arguments, unbound) in [
+            ("Aa.t<[> #a]>", true),
+            ("Aa.drop<[> #a]>", true),
+            ("Aa.t<'a>", false),
+        ] {
+            let text = format!("{before}exception E({arguments})\n");
+            let today = both.today(&text, &[]);
+            let Answer::Refused(report) = &today else {
+                panic!("{text}")
+            };
+            assert_eq!(report.kind == "variable", unbound, "{text}");
+            for ways in WAYS {
+                assert_eq!(both.new_answer(&text, &[], ways), today, "{text}");
+            }
+        }
+    }
+}
+
+/// Each exception prepares only the types entered since the one before.
+#[test]
+fn exceptions_that_name_types_are_linear() {
+    let types: String = (0..10_000)
+        .map(|at| format!("type t{at}<'a> = array<'a>\n"))
+        .collect();
+    let units = Library::new(&[("Aa", &types)]).segments;
+    let of = |argument: fn(usize) -> String| {
+        move |count: usize| -> String {
+            (0..count)
+                .map(|at| format!("exception E{at}({})\n", argument(at)))
+                .collect()
+        }
+    };
+    linear_among(
+        &units,
+        "one type each",
+        of(|at| format!("Aa.t{at}<int>")),
+        90,
+    );
+    linear_among(&units, "one type for all", of(|_| "Aa.t0<int>".into()), 60);
 }

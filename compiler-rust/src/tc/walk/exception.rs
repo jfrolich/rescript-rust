@@ -75,7 +75,10 @@ impl<'a> Walker<'a> {
                 for &ty in &self.decls.types[types..] {
                     self.annot.c.generalize(ty);
                 }
-                if !self.decls.no_variable(self.annot.c, types)? {
+                if !self
+                    .decls
+                    .no_variable(self.annot.c, &self.annot.st.foreign, types)?
+                {
                     let kind = ErrorKind::UnboundVariableInExtension;
                     return Err(self.refuse(kind, declared.pext_loc.0, NONE));
                 }
