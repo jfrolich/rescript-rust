@@ -1711,6 +1711,124 @@ fn generated_functions_behind_names_compile_as_todays() {
     }
 }
 
+/// Units whose tags are not in the order of their names, and not in that of today's table
+/// either: `#x | #y | #z | #w` is `#z | #w | #y | #x` in it.
+const ORDERS: &[&str] = &[
+    "let v: [#Linear | #Exponential | #z]",
+    "let v: [#x | #y | #z | #w]\nlet w: ([#1 | #2 | #3], array<[#z | #b | #a]>)",
+    "let f: ([#x(int) | #y | #z(string, int) | #w]) => [> #q | #c]",
+    "let f: ([< #x | #y | #z | #w > #y] as 'a) => 'a",
+    "type t = [#z | #b | #a]\nlet v: [t | #y | #q]\nlet w: t",
+    "type r = {a: [#z | #b | #a]}\ntype c = A([#q | #c])\nexception E([#x | #y | #w])\nlet v: (r, c, [#x | #w])",
+    "@val external v: [#Linear | #Exponential | #z] => int = \"v\"",
+];
+
+/// An interface is not normalized (compiler/ml/typemod.ml:1865), its values neither: the
+/// published signature and its digest are today's, tag for tag.
+#[test]
+fn an_interface_keeps_the_order_of_its_tags() {
+    let library = Library::new(&[]);
+    let mut wrong = Vec::new();
+    for text in ORDERS {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match both(&library.registry, options, true, text) {
+            Ok(same) if same.road != Road::Old => {}
+            Ok(same) => wrong.push(format!("{text}\n--- by the old road: {:?}", same.answer)),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+    // The old road alone has an object or a module in an interface yet: the form that brings
+    // one moves its text to [`ORDERS`].
+    by_the_old_road(
+        &library,
+        true,
+        &[
+            "let v: {\"z\": int, \"b\": string, \"a\": [#z | #b | #a]}\ntype t = {\"z\": int, \"b\": int}",
+            "module type S = {\n  let v: [#z | #b | #a]\n}\nmodule M: S\nmodule F: (X: S) => {\n  let w: [#x | #y | #w]\n}",
+            "module M: {\n  type t = [#z | #b | #a]\n  let v: t\n  let w: [#x | #w]\n}\nmodule A = M\nlet w: [A.t | #y]",
+        ],
+    );
+}
+
+fn by_the_old_road(library: &Library, interface: bool, texts: &[&str]) {
+    for text in texts {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match both(&library.registry, options, interface, text) {
+            Ok(same) => assert_eq!(same.road, Road::Old, "{text}"),
+            Err(difference) => panic!("{difference}"),
+        }
+    }
+}
+
+/// An implementation is: the values of the unit and of its modules, and no declaration
+/// (compiler/ml/typemod.ml:1732).
+#[test]
+fn an_implementation_has_the_tags_of_its_values_by_name() {
+    let library = Library::new(&[]);
+    let texts = [
+        "let v: [#Linear | #Exponential | #z] = #z\nlet f = (x: [#x | #y | #z | #w]) => x",
+        "module M = {\n  type t = [#z | #b | #a]\n  let v: [#z | #b | #a] = #b\n  let w = (x: [t | #y | #q]) => x\n  module N = {\n    let v: array<[#x | #w]> = [#x]\n  }\n}\nmodule A = M\nlet v = (M.v, A.N.v)",
+        "type r = {a: [#z | #b | #a]}\ntype c = A([#q | #c])\nexception E([#x | #y | #w])\nlet f = r => r.a\nlet g = x => switch x { | A(y) => y }\nlet h = E(#w)",
+        "@val external v: [#Linear | #Exponential | #z] => int = \"v\"\nlet g = v",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+    // `normalize_modtype` leaves a module type, the parameter of a functor and the fields of an
+    // object in a declaration as they are. The new road has none of these in an
+    // implementation yet: the form that brings one moves its text to `texts`.
+    by_the_old_road(
+        &library,
+        false,
+        &[
+            "module type S = {\n  let v: [#z | #b | #a]\n}\nlet v: [#z | #b | #a] = #b",
+            "module F = (X: {let v: [#z | #b | #a]}) => {\n  let w: [#z | #b | #a] = X.v\n}",
+            "type t = {\"z\": int, \"b\": int, \"a\": int}\nlet f = (x: {\"z\": int, \"b\": int, \"a\": int}) => x",
+        ],
+    );
+}
+
+/// Warning 8 names the missing tags in the order the other unit publishes them.
+#[test]
+fn a_reader_is_warned_of_the_tags_in_the_order_of_the_interface() {
+    for row in ["#Linear | #Exponential | #z", "#x | #y | #z | #w"] {
+        warned_as_todays(row);
+    }
+}
+
+fn warned_as_todays(row: &str) {
+    let first = row.split(" | ").next().expect("a tag");
+    let row = format!("[{row}]");
+    let reader = format!(
+        "let f = () => switch Shown.v {{ | {first} => 1 }}\nlet g = () => switch Shown.r.a {{ | {first} => 1 }}"
+    );
+    for (interface, text) in [
+        (
+            true,
+            format!("type r = {{a: {row}}}\nlet v: {row}\nlet r: r"),
+        ),
+        (
+            false,
+            format!("type r = {{a: {row}}}\nlet v: {row} = {first}\nlet r: r = {{a: {first}}}"),
+        ),
+    ] {
+        let mut said = Vec::new();
+        for checker in [CheckerChoice::Old, CheckerChoice::New] {
+            let on = options(checker, &[], "+8");
+            let mut library = Library::new(&[]);
+            if interface {
+                library.add_interface("Shown", &text, &on).expect(&text);
+            } else {
+                library.add("Shown", &text, &on).expect(&text);
+            }
+            assert_eq!(compiled(), checker == CheckerChoice::New, "{text}");
+            let (read, _) = outcome(&library.registry, &on, false, &reader).expect(&reader);
+            assert!(read.warnings.contains("| #z"), "{}", read.warnings);
+            said.push(read.warnings);
+        }
+        assert_eq!(said[0], said[1], "{text}");
+    }
+}
+
 /// A build follows the modules the opens resolved to, in an interface as well: `K` is
 /// `Mid.K`, found through the open before it, and the unit's own name is passed over.
 #[test]

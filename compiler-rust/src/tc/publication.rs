@@ -26,7 +26,7 @@ use super::scope::{
 use super::segment::{self, *};
 use super::segment_writer::{Writer, push, tail};
 use super::unify::Checker;
-use super::unit::{Group, Item, Unit, Worker, exported};
+use super::unit::{Group, Item, Items, Unit, Worker, exported};
 use super::walk::WalkState;
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
@@ -708,10 +708,11 @@ impl Publisher {
 
     /// A variant or an object, `false` for any other node. A chain of variants is one
     /// row, a reference is what it is settled to, and the fields of an object are new
-    /// nodes. The type of a value is normalized (`normalize_type`,
+    /// nodes. [`Of::Shown`] is normalized (`normalize_type`,
     /// compiler/ml/ctype.ml:4333-4373): tags and fields by name, no absent tag, no
-    /// second type equal to an earlier one of its tag. A declaration keeps the order
-    /// of its annotation, in which another unit's warning 8 names missing tags.
+    /// second type equal to an earlier one of its tag, and `source` marked
+    /// [`NORMALIZED`]. [`Of::Written`] keeps the order it was typed in, in which another
+    /// unit's warning 8 names missing tags.
     ///
     /// 1 step a tag, a type of one and a field, and a sort for a value;
     /// `Checker::equal` a pair of the types of one tag.
@@ -740,6 +741,9 @@ impl Publisher {
         node.head = TUPLE | EXTENDED | (out.graph.lists.len() as u32 - slots) << 8;
         node.a = push(&mut out.w.rows.descriptor_extras, extra);
         node.b = slots;
+        if of == Of::Shown {
+            worker.c.g.nodes[source.0 as usize].head |= NORMALIZED;
+        }
         true
     }
 
@@ -772,7 +776,7 @@ impl Publisher {
             rest = worker.c.g.repr(rest);
         }
         let names = &worker.names.scopes.names;
-        if of == Of::Value {
+        if of == Of::Shown {
             fields.sort_by(|left, right| names.text(Name(left.0)).cmp(names.text(Name(right.0))));
         }
         let mut list = self.node(&mut worker.c.g, &mut out.graph, rest);
@@ -818,7 +822,7 @@ impl Publisher {
                 let now = field_repr(&worker.c.g, node.b, node.arity(), field);
                 let first = types.len();
                 match now.kind {
-                    RowFieldKind::Absent if of == Of::Value => continue,
+                    RowFieldKind::Absent if of == Of::Shown => continue,
                     RowFieldKind::Absent => {}
                     RowFieldKind::Present if now.first.0 == NONE => {}
                     RowFieldKind::Present => types.push(now.first),
@@ -826,8 +830,8 @@ impl Publisher {
                         field_types(&worker.c.g, node.b, node.arity(), field, &mut types);
                         // The first can equal none before it.
                         let compared = match of {
-                            Of::Value => first + 1,
-                            Of::Declaration => types.len(),
+                            Of::Shown => first + 1,
+                            Of::Written => types.len(),
                         };
                         let mut kept = compared;
                         for at in compared..types.len() {
@@ -861,7 +865,7 @@ impl Publisher {
             node = next;
         };
         let names = &worker.names.scopes.names;
-        if of == Of::Value {
+        if of == Of::Shown {
             tags.sort_unstable_by(|left, right| {
                 names.text(Name(left.0)).cmp(names.text(Name(right.0)))
             });
@@ -1281,11 +1285,14 @@ fn module_row(out: &mut impl PathRows, segment: &Segment, module: u32, parent: u
 }
 
 /// What a type is of: `normalize_signature` changes those of values only, not those of
-/// types and exceptions (compiler/ml/typemod.ml:1732-1735).
+/// types and exceptions (compiler/ml/typemod.ml:1732-1735), and only an implementation
+/// without an interface has it called (compiler/ml/typemod.ml:1865).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Of {
-    Value,
-    Declaration,
+    /// A value the implementation shows, its own or one of a module in it.
+    Shown,
+    /// Any other.
+    Written,
 }
 
 /// What is read of the worker. `c` is written by path compression, and by the
@@ -1568,6 +1575,10 @@ fn write_signature(
     let mut bound = rows.first_export;
     let mut arities = rows.arities.iter().copied();
     let mut deprecated = rows.deprecated.iter().peekable();
+    let values = match unit.items {
+        Items::Implementation(_) if !unit.has_interface => Of::Shown,
+        _ => Of::Written,
+    };
     for at in 0..items.len() {
         #[cfg(test)]
         super::steps::tick();
@@ -1646,7 +1657,7 @@ fn write_signature(
                     let ty = w.schemes[binders.payload[at] as usize].ty;
                     let ty = publisher.node(&mut source.c.g, &mut out.graph, ty);
                     let ty = out.w.root(ty);
-                    publisher.fill(&mut filled, Of::Value, source, out);
+                    publisher.fill(&mut filled, values, source, out);
                     out.w.close_scheme(first);
                     let let_attributes = match (&item, deprecated.peek()) {
                         (Item::Values(_, bindings), Some(run)) if run.start <= place => {
@@ -1686,7 +1697,7 @@ fn write_signature(
                     let ty = publisher.node(&mut source.c.g, &mut out.graph, ty);
                     out.w.root(ty);
                 }
-                publisher.fill(&mut filled, Of::Declaration, source, out);
+                publisher.fill(&mut filled, Of::Written, source, out);
                 out.w.close_scheme(first);
                 let path = publisher.path(source.names, out, EXN);
                 let order = out.w.rows.ordered_items.len() as u32;
@@ -1823,7 +1834,7 @@ fn write_signature(
                 let text = source.names.scopes.names.text(member.name);
                 (text, types, result, member.flags)
             });
-            publisher.fill(&mut filled, Of::Declaration, source, out);
+            publisher.fill(&mut filled, Of::Written, source, out);
             out.w.close_scheme(roots);
             // `map_rec_type_with_row_types` (compiler/ml/typemod.ml:478-484).
             let status = match (recursive, at.wrapping_sub(row_types as usize)) {

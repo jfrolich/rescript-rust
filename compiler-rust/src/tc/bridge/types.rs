@@ -12,7 +12,7 @@ use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Named, PathRows, Publisher, stamp_of};
 use super::super::rows::{Extras, field_repr, field_types};
 use super::super::scope::{Binder, Key, Scopes};
-use super::super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind, RowFieldRow};
+use super::super::segment::{EXTENDED, ExtraDescriptor, NORMALIZED, RowFieldKind, RowFieldRow};
 use super::super::unit::{Group, Worker};
 use super::super::walk::WalkState;
 use super::super::walk::typetexp::CoreTypeRow;
@@ -389,7 +389,13 @@ impl<'a> Types<'a> {
     /// fields as they are here. A tag has the kind and the types it has now, and no reference
     /// two rows share: nothing is unified any more. 1 step a tag, a type and an argument of
     /// the name, the chains of the references, and a sort of the tags.
+    ///
+    /// A row in the type of a value that is shown is normalized ([`NORMALIZED`]): one row,
+    /// with its tags settled and by name. Any other is as it was typed, for GenType follows
+    /// no link (compiler/gentype/translate_type_expr_from_types.ml:445): `let v: [> #a] = #b`
+    /// has a row of `#a` that goes on in one of `#b`.
     fn variant<const PLACED: bool>(&mut self, mut node: Node, mut row: u32) -> RowDescRef {
+        let normalized = node.head & NORMALIZED != 0;
         let mut row_fields = Vec::new();
         let (row, more) = loop {
             let last = self.extras.variants[row as usize];
@@ -399,19 +405,29 @@ impl<'a> Types<'a> {
             for &field in fields {
                 #[cfg(test)]
                 crate::tc::steps::tick();
-                if let Some(converted) = self.tag::<PLACED>(node, field) {
+                let settled = self.tag::<PLACED>(node, field);
+                let converted = match normalized {
+                    true => settled,
+                    false => Some(self.as_typed(field, settled)),
+                };
+                if let Some(converted) = converted {
                     let name = self.scopes.names.text(name_table::Name(field.name));
                     row_fields.push((Label::new(name), converted));
                 }
             }
             let more = self.g.repr(self.g.lists[(node.b + last.more) as usize]);
+            if !normalized {
+                break (last, more);
+            }
             let next = self.g.nodes[more.0 as usize];
             match (next.head & EXTENDED != 0).then(|| self.extras.descriptors[next.a as usize]) {
                 Some(ExtraDescriptor::Variant(inner)) => (node, row) = (next, inner),
                 _ => break (last, more),
             }
         };
-        row_fields.sort_by(|(left, _), (right, _)| left.cmp(right));
+        if normalized {
+            row_fields.sort_by(|(left, _), (right, _)| left.cmp(right));
+        }
         let row_more = self.node::<PLACED>(more);
         let row_name = (row.name != NONE).then(|| {
             let path = match PLACED {
@@ -429,6 +445,24 @@ impl<'a> Types<'a> {
             row_fixed: row.fixed,
             row_name,
         })
+    }
+
+    /// `field` before what it was settled to since, `settled` as [`Types::tag`] has it: a
+    /// possible tag with a link when it is another now. O(1).
+    fn as_typed(&self, field: RowFieldRow, settled: Option<RowField>) -> RowField {
+        let settled = settled.unwrap_or(RowField::Rabsent);
+        let RowFieldKind::Either { constant, matched } = field.kind else {
+            return settled;
+        };
+        match settled {
+            RowField::Reither { constant: now, .. } if now == constant => settled,
+            settled => RowField::Reither {
+                constant,
+                types: Vec::new(),
+                matched,
+                link: self.ctx.alloc_row_field(Some(settled)),
+            },
+        }
     }
 
     /// The tag `field` of the variant `node` as it is now, `None` when it is absent. 1 step a

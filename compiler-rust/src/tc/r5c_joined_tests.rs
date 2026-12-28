@@ -114,3 +114,48 @@ fn a_row_of_a_module_is_read_from_another_unit_as_todays() {
     }
     none_differs(&wrong);
 }
+
+/// GenType reads the type of a `let`'s pattern as it stands: `normalize_signature` wrote it
+/// when it is in the type of a value the unit shows (compiler/ml/typemod.ml:1722-1737), and
+/// then the tags are settled and by name. The pattern of `let v: t = e` has an instance of `t`
+/// that is not the value's (compiler/ml/typecore.ml:1859-1890), so it is as it was typed but
+/// for what a `_` stands for; so is a value that a later one hides.
+const ORDERS: &[&str] = &[
+    "@genType let v: [#z | #b | #a] = #b\n@genType let w: array<[#q | #c]> = [#c]",
+    "let g = (x: [#z | #b | #a]) => x\n@genType let v = g(#b)\n@genType let f = (x: [#z | #b | #a]) => x",
+    "@genType let f: [#z | #b | #a] => array<[#q | #c]> = _ => [#c]\n@genType let h = f",
+    "let g = (x: [#z | #b | #a]) => x\n@genType let v: (_, [#q | #c]) = (g(#b), #c)\n@genType let w: array<_> = [g(#a)]",
+    "let e = ((#b: [#z | #b | #a]), [(#c: [#q | #c])])\n@genType let (v, w) = e\n@genType let (a, b): ([#z | #b | #a], array<[#q | #c]>) = e",
+    "@genType let f = (x): [#z | #b | #a] => x\n@genType let g: 'a. ('a, [#z | #b | #a]) => 'a = (x, _) => x",
+    "@genType type t = [#z | #b | #a]\n@genType let v: t = #b\n@genType type r = {a: [#z | #b | #a]}\n@genType let f = r => r.a\n@genType let g = (r): [#z | #b | #a] => r.a",
+    "@genType.import(\"./m\") external f: [#z | #b | #a] => array<[#q | #c]> = \"f\"\n@genType let g = f",
+    "module M = {\n  @genType let v: [#z | #b | #a] = #b\n  @genType let f = (x: [#z | #b | #a]) => x\n  module N = {\n    @genType let w: [#q | #c] = #c\n  }\n}\n@genType let v = M.v\n@genType let w: [#q | #c] = M.N.w\n@genType let f = M.f",
+    "%%private(let x = (y: [#z | #b | #a]) => y)\nlet z = (y: [#z | #b | #a]) => y\n@genType let z = (z, x)",
+    // Not settled: a tag that may have an argument is unknown to it, and what was added to an
+    // open row stands in the next one.
+    "@genType let v: [< #z | #b | #a] = #b\n@genType let w: [< #z | #a(int)] = #a(1)\n@genType let x: [> #z | #a] = #z\n@genType let y: [> #z | #a] = #q",
+    "@genType let f: [< #z | #b(int) | #a] => int = x => switch x { | #z => 1 | #a => 2 }\n@genType let g: [< #z | #y | #a] => int = x => switch x { | #z => 1 | #a => 2 }",
+    "@genType let f = (x: [< #z | #b(int) | #a]) => x\n@genType let g = x => switch x { | #z => 1 | #b(n) => n | #a => 2 }\n@genType let h = x => switch x { | #z => 1 | _ => 2 }",
+    "@genType let f = (x: [< #a(int) | #b], y) => switch y { | #a(z) => (z, x) | #b => (2, x) }\n@genType let g: [> #z] => [> #z] = x => switch x { | #q => #z | y => y }\n@genType let h = g(#c)",
+];
+
+#[test]
+fn generated_tags_have_todays_order() {
+    let _alone = alone();
+    let library = library();
+    annotated(&library, &gentyped(&[]), ORDERS, Road::New);
+    // Nothing of an interface is normalized.
+    let interfaces = [
+        "@genType let v: [#z | #b | #a]\n@genType let w: array<[#q | #c]>",
+        "@genType type t = [#z | #b | #a]\n@genType let f: (t, [#x | #y | #w]) => [#q | #c]",
+    ];
+    let mut wrong = Vec::new();
+    for text in interfaces {
+        match both(&library.registry, gentyped(&[]), true, text) {
+            Ok(same) if same.road != Road::Old => {}
+            Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+}
