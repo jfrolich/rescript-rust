@@ -6,8 +6,8 @@
 use super::aliased::OwnType;
 use super::decl::{
     Decls, DeprecatedException, EXN, MEMBER_ARGS_SHIFT, MEMBER_FIELDS, MEMBER_INLINE,
-    MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN, RECORD, STATED,
-    VARIANT,
+    MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN,
+    RECORD, STATED, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::{ForeignException, Named};
@@ -585,7 +585,7 @@ impl Decls {
 
     /// The inline record of the constructor `member` of another unit, a type of this
     /// one: its labels are those of the row `arguments` of the unit `unit`
-    /// ([`Decls::lift`]). One `NameTable::intern` a label. (R6e)
+    /// ([`Decls::lift`]). One `NameTable::intern` a label, two for one with `@as`. (R6e)
     fn inline_labels(
         &mut self,
         annot: &mut Annot<'_>,
@@ -607,6 +607,12 @@ impl Decls {
             let name = pools.identifiers[label.ident as usize].name;
             let mutable = if label.mutable { MEMBER_MUTABLE } else { 0 };
             let optional = if label.optional { MEMBER_OPTIONAL } else { 0 };
+            let mut flags = mutable | optional | 1 << MEMBER_ARGS_SHIFT;
+            if label.runtime_name != NONE {
+                let runtime = names.intern(segment.text(label.runtime_name));
+                self.renamed.push((self.members.len() as u32, runtime));
+                flags |= MEMBER_RENAMED;
+            }
             // `Decls::lift` writes the types.
             self.members.push(MemberRow {
                 name: names.intern(segment.text(name)),
