@@ -20,8 +20,30 @@ let Nested = {
   Alias: undefined
 };
 
+function make() {
+  return 4;
+}
+
+let Impl = {
+  make: make
+};
+
+let Shapes = {
+  Impl: Impl
+};
+
+let Wrapped = {
+  Module_named_as_its_file: undefined,
+  Alias: undefined
+};
+
+let Shapes$Impl$make = make;
+
 export {
   Base,
   Nested,
+  Shapes,
+  Wrapped,
+  Shapes$Impl$make,
 }
 /* No side effect */

@@ -219,9 +219,10 @@ fn the_path_of_a_private_row_leads_to_its_item() {
             continue;
         }
         rows += 1;
-        let path = segment.type_declarations[item.declaration as usize].path;
-        assert_eq!(item_at(&segment, path), Ok(at as u32));
-        // The manifest of the item after it ends in that path.
+        // The declaration is under its own identifier, as today's checker has it.
+        let own = segment.type_declarations[item.declaration as usize].path;
+        assert_eq!(pools.paths[own as usize], PathRow::Ident(item.ident));
+        // The manifest of the item after it ends in a path that leads to the row.
         let owner = pools.ordered_items[at + 1];
         assert_eq!(
             segment.text(pools.identifiers[owner.ident as usize].name),
@@ -229,9 +230,14 @@ fn the_path_of_a_private_row_leads_to_its_item() {
         );
         let nodes = segment.template_nodes.iter().chain(&segment.nodes);
         let named = nodes
-            .filter(|node| node.tag() == CONSTR && node.a == path)
+            .filter(|node| node.tag() == CONSTR && item_at(&segment, node.a) == Ok(at as u32))
             .count();
         assert!(named > 0, "row {rows}");
+        let nodes = segment.template_nodes.iter().chain(&segment.nodes);
+        let by_identifier = nodes
+            .filter(|node| node.tag() == CONSTR && node.a == own)
+            .count();
+        assert_eq!(by_identifier, 0, "row {rows}");
     }
     assert_eq!(rows, 3);
 }

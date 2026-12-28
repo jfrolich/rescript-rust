@@ -483,7 +483,9 @@ impl<'a> Walker<'a> {
         let mut result = Ty(self.w.values[base + 1]);
         if fun.is_async {
             let first = params.first().expect("a function has a parameter");
-            result = self.async_body(first.p_pat, result)?;
+            result = self.async_body(open.node, first.p_pat, result)?;
+            // Of the body, for `resume_function`.
+            self.w.values[base + 1] = result.0;
         }
         Ok(self.child(
             self.annot.arena.nary_fun_body(fun),
@@ -686,13 +688,31 @@ impl<'a> Walker<'a> {
         }
         self.leave_scope();
         let partial = self.check_parameters(frame.node, &params, types)?;
-        let ty = match self.w.values[base] {
+        // That of an `async` one stands in a call, whose type it is (`Rows::promises`).
+        if self.w.values[base] != NONE {
+            let result = Ty(self.w.values[base + 1]);
+            let body = arena.nary_fun_body(fun);
+            match fun.is_async {
+                true => self.leave_argument(body, child.ty, result)?,
+                false => self.give_type(body, result),
+            }
+        }
+        let committed = self.w.values[base];
+        let ty = match committed {
             NONE => {
                 let result = match fun.is_async {
                     true => self.promise(child.ty),
                     false => child.ty,
                 };
                 self.arrow(&params, types, result)
+            }
+            // An arrow of its own (4243-4249) where an abbreviation is expected, which
+            // `leave_argument` can link.
+            arrow if self.node_of(frame.walk.expected).tag() == CONSTR => {
+                let g = &mut self.annot.c.g;
+                let (arrow, level) = (g.repr(Ty(arrow)), g.level);
+                let node = g.nodes[arrow.0 as usize];
+                g.push(Node { level, ..node })
             }
             arrow => Ty(arrow),
         };

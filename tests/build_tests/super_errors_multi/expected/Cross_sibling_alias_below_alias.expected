@@ -1,0 +1,12 @@
+We've found a bug for you!
+  /.../fixtures/Cross_sibling_alias_below_alias/Main.res:2:17-21
+
+  1 │ // What `J` names from around itself is named from `Lib.M`, as in `I`.
+  2 │ let _: string = Pub.v
+  3 │ 
+
+  This has type: Lib.M.o
+  But it's expected to have type: string
+  
+  Possible solutions: 
+  - These types are compatible at runtime. You can use the coercion operator to convert to the expected type: (Pub.v :> string)

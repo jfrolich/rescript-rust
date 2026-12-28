@@ -48,7 +48,7 @@ state() {
     echo "$line" | grep -oE "tc-.*"
     case "$road" in
       compiled) grep -q 'tc-compiled' <<< "$line" ;;
-      kept) grep -q 'tc-kept .*: PolyVariant$' <<< "$line" ;;
+      kept) grep -q 'tc-kept .*: Object$' <<< "$line" ;;
     esac
   done
   clean="$work/clean-$builds"
@@ -77,7 +77,7 @@ state compiled Unused
 success "An annotation has the modules it reaches compiled with their declarations"
 
 edit src/Output.res '@genType let id = (x: Alias.t<int>) => x
-let hue = #red'
+let hue = {"red": 1}'
 state kept Output
 state compiled Base Alias
 grep -q "from './Alias.gen'" src/Output.gen.tsx

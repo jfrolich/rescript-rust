@@ -330,6 +330,11 @@ impl Scopes {
                             BinderKind::ModuleAlias => {
                                 #[cfg(test)]
                                 super::steps::tick();
+                                // It may have named the unit without a read
+                                // ([`Scopes::bind_alias`]).
+                                if let ResolvedKind::Unit(unit) = Resolved(payload).kind() {
+                                    self.log_unit(unit, READ);
+                                }
                                 at = At::Resolved(Resolved(payload));
                                 continue;
                             }
@@ -1109,7 +1114,13 @@ impl Scopes {
                 ResolvedKind::Unit(unit) => self.units[unit as usize].name,
             };
             self.paths.push(PathStep { parent: path, name });
-            path = self.paths.len() as u32 - 1;
+            let row = self.paths.len() as u32 - 1;
+            if path == NONE
+                && let ResolvedKind::Binder(binder) = step.item.kind()
+            {
+                self.own_roots.push((row, binder));
+            }
+            path = row;
         }
         path
     }

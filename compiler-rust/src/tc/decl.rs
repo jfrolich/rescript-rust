@@ -382,12 +382,13 @@ pub const fn predefined_index(name: &str) -> u32 {
     }
 }
 
-/// The lengths of [`Decls::members`] and [`Decls::types`] when the
+/// The lengths of [`Decls::members`], [`Decls::types`] and [`Decls::extensions`] when the
 /// predefined types were made. One a worker. (R5a-5)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeptMembers {
     pub members: u32,
     pub types: u32,
+    pub extensions: u32,
 }
 
 /// The declarations of the unit being checked: parallel pools, cut back
@@ -448,9 +449,13 @@ pub struct Decls {
     /// What `@deprecated` says of an exception of the unit, by member row,
     /// ascending. (R5b-6)
     pub deprecated_exceptions: Vec<DeprecatedException>,
-    /// Of an exception with an inline record that is read through an alias of a module of
-    /// the unit: its member row, which ascends, and the module.
-    pub(super) exceptions_through: Vec<[u32; 2]>,
+    /// `[row, declared, instance]`: the row an exception of the unit has under an alias, that
+    /// of its declaration, and the module it is found in (`Instances::instances`). The first
+    /// ascend.
+    pub aliased_exceptions: Vec<[u32; 3]>,
+    /// The rows of `members` that are an exception ([`Decls::is_extension`]), ascending: the
+    /// predefined ones, those of the unit, of another one and under an alias.
+    pub extensions: Vec<u32>,
     /// By [`Name`]: the row of the declaration of the group that first
     /// had a constructor of that name, or `NONE`; a name beyond the end
     /// has none. Empty of entries but inside [`Decls::duplicates`].
@@ -514,8 +519,9 @@ pub struct Decls {
     /// exception, which one that rebinds it has too. (R6e)
     pub kept_labels: Vec<(crate::parser::ast::Attributes, u32)>,
     /// The types of the inline records, in the order of their type indices: such a
-    /// type, and the row of the constructor it is the argument of. (R6e)
-    pub inlined: Vec<[u32; 2]>,
+    /// type, the row of the constructor it is the argument of, and the type that has the
+    /// constructor. (R6e)
+    pub inlined: Vec<[u32; 3]>,
     /// A record of the group being checked was only spreads and is an object
     /// (`type_record_as_object`, compiler/ml/typedecl.ml:1549). (R6e)
     pub record_as_object: bool,
@@ -722,6 +728,7 @@ impl Decls {
         self.kept = KeptMembers {
             members: self.members.len() as u32,
             types: self.types.len() as u32,
+            extensions: self.extensions.len() as u32,
         };
         self.reset_checker(c);
     }
@@ -763,12 +770,20 @@ impl Decls {
             types,
             flags,
         });
-        self.members.len() as u32 - 1
+        let row = self.members.len() as u32 - 1;
+        self.extensions.push(row);
+        row
     }
 
     /// Whether a member is a constructor of an extensible type. One load. (R5b-6)
     pub fn is_extension(&self, member: u32) -> bool {
         self.members[member as usize].result.0 == self.exn
+    }
+
+    /// The place of the exception `member` in [`Decls::extensions`]. A binary search.
+    pub fn extension(&self, member: u32) -> usize {
+        let found = self.extensions.binary_search(&member);
+        found.expect("every row of an exception is listed")
     }
 
     /// The row of a predefined type in [`Decls::rows`], and for a variant
@@ -873,7 +888,8 @@ impl Decls {
             group_binder,
             warnings,
             deprecated_exceptions,
-            exceptions_through,
+            aliased_exceptions,
+            extensions,
             first_constructor: _,
             first_label: _,
             member_marks: _,
@@ -914,7 +930,8 @@ impl Decls {
         *group_binder = 0;
         warnings.clear();
         deprecated_exceptions.clear();
-        exceptions_through.clear();
+        aliased_exceptions.clear();
+        extensions.truncate(kept.extensions as usize);
         checks.reset();
         written.clear();
         constraints.reset();
@@ -2353,7 +2370,8 @@ impl Decls {
             self.represent(type_index, true);
         }
         self.params.extend_from_slice(&params);
-        self.inlined.push([type_index, member]);
+        let owner = c.g.nodes[row.result.0 as usize].a;
+        self.inlined.push([type_index, member, owner]);
         let types = self.types.len() as u32;
         self.types.push(own);
         self.types.extend(stated);
@@ -2407,17 +2425,22 @@ impl Decls {
     /// The constructor the inline record `type_index` is the argument of, if it is one.
     /// A binary search.
     pub fn constructor_of(&self, type_index: u32) -> Option<u32> {
-        let rows = &self.inlined;
-        let at = rows.binary_search_by_key(&type_index, |row| row[0]).ok()?;
-        Some(rows[at][1])
+        self.inlined(type_index).map(|[_, member, _]| member)
     }
 
-    /// The module the exception `member` is read from, by [`Decls::exceptions_through`]. A
-    /// binary search.
-    pub(super) fn exception_instance(&self, member: u32) -> Option<u32> {
-        let rows = &self.exceptions_through;
+    /// The row of the inline record `type_index` in [`Decls::inlined`]. A binary search.
+    pub(super) fn inlined(&self, type_index: u32) -> Option<[u32; 3]> {
+        let rows = &self.inlined;
+        let at = rows.binary_search_by_key(&type_index, |row| row[0]).ok()?;
+        Some(rows[at])
+    }
+
+    /// The row of the exception `member` in [`Decls::aliased_exceptions`] when an alias
+    /// leads to it. A binary search.
+    pub(super) fn aliased_exception(&self, member: u32) -> Option<[u32; 3]> {
+        let rows = &self.aliased_exceptions;
         let at = rows.binary_search_by_key(&member, |row| row[0]).ok()?;
-        Some(rows[at][1])
+        Some(rows[at])
     }
 
     /// The type that is the argument of `member`, which has [`MEMBER_INLINE`]. O(1).

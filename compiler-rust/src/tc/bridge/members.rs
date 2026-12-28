@@ -6,6 +6,7 @@ use super::types::Types;
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::{self, PrimitiveRepr};
 use crate::types::context::TypeContext;
+use crate::types::ctype::in_process_module_resolution_env;
 use crate::types::decl::{
     ConstructorDescription, LabelDescription, PrimKind, PrimitiveDescription, RecordRepresentation,
     TypeDeclarationRef, TypeKind, ValueDescription, ValueKind,
@@ -13,7 +14,8 @@ use crate::types::decl::{
 use crate::types::decl_loc::DeclLoc;
 use crate::types::env::Env;
 use crate::types::env_lazy::{constructors_of_type_path, label_family};
-use crate::types::path::Path;
+use crate::types::path::{Path, PathView};
+use crate::types::typecore::module_type_label_family;
 use crate::types::variant_runtime::{Block, ConstructorCase};
 use std::sync::Arc;
 
@@ -34,7 +36,8 @@ pub(crate) struct Descriptions<'a> {
 
 /// A record that was asked for.
 struct Record {
-    /// The array `lbl_all` names.
+    /// The array `lbl_all` names: this unit's own, or the one the module of another unit
+    /// keeps, which is not copied.
     all: Arc<Vec<LabelDescription>>,
     /// Where its labels start in [`Descriptions::labels`].
     first: u32,
@@ -56,8 +59,10 @@ impl<'a> Descriptions<'a> {
     /// The label at `position` of record `owner`, a type index with the path
     /// `path`. Its `lbl_res` and `lbl_arg` are those of the declaration: a caller
     /// that needs the types of a use puts them in a copy. `inline`: the constructor
-    /// whose inline record it is. O(1), and one copy the first time for a label; the
-    /// first time for a type 1 step a label.
+    /// whose inline record it is. O(1), and
+    /// one copy the first time for a label. The first time for a type of the unit or an
+    /// inline record 1 step a label; for one of another unit, whose labels the module it is
+    /// in describes once for all units, one lookup and a fill of 8 bytes a label.
     pub(crate) fn label(
         &mut self,
         owner: u32,
@@ -68,16 +73,7 @@ impl<'a> Descriptions<'a> {
         let first = &mut self.first[owner as usize];
         if *first == NONE {
             *first = self.records.len() as u32;
-            let ctx = self.ctx;
-            let declared = match inline {
-                Some(constructor) => inline_declaration(constructor),
-                None => declaration(ctx, self.env, path),
-            };
-            let result = ctx.new_generic_constr(path, declared.type_params.clone());
-            let all = label_family(result, &declared, declared.type_private, ctx, |_| {})
-                .expect("a label is of a record");
-            #[cfg(test)]
-            all.iter().for_each(|_| crate::tc::steps::tick());
+            let all = family(self.ctx, self.env, path, inline);
             let start = self.labels.len();
             self.labels.resize(start + all.len(), None);
             self.records.push(Record {
@@ -158,6 +154,37 @@ fn inline_declaration(constructor: &ConstructorDescription) -> TypeDeclarationRe
     TypeDeclarationRef::Borrowed(declared.expect("an inline record"))
 }
 
+/// The labels of the record type `path`, as [`Descriptions::label`] says. A type of the unit
+/// is an identifier wherever it is declared (`Types::path`): a path with a dot is another
+/// unit's.
+fn family(
+    ctx: &TypeContext,
+    env: &Env,
+    path: Path,
+    inline: Option<&ConstructorDescription>,
+) -> Arc<Vec<LabelDescription>> {
+    if let PathView::Pdot(..) = path.view()
+        && inline.is_none()
+    {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        let mut units = in_process_module_resolution_env(ctx);
+        let stored = module_type_label_family(&path, env, &mut units, ctx);
+        let labels = stored.and_then(|stored| ctx.label_family(stored));
+        return labels.unwrap_or_else(|| panic!("no labels of {}", path.name()));
+    }
+    let declared = match inline {
+        Some(constructor) => inline_declaration(constructor),
+        None => declaration(ctx, env, path),
+    };
+    let result = ctx.new_generic_constr(path, declared.type_params.clone());
+    let all = label_family(result, &declared, declared.type_private, ctx, |_| {})
+        .expect("a label is of a record");
+    #[cfg(test)]
+    all.iter().for_each(|_| crate::tc::steps::tick());
+    all
+}
+
 /// The declaration of a type a member of the unit belongs to. One lookup by the
 /// path's identifiers.
 fn declaration<'a>(ctx: &'a TypeContext, env: &'a Env, path: Path) -> TypeDeclarationRef<'a> {
@@ -167,7 +194,8 @@ fn declaration<'a>(ctx: &'a TypeContext, env: &'a Env, path: Path) -> TypeDeclar
 
 /// An external of the unit: its declared type, and the primitive the publication
 /// writes for it (`publication::Value`). It may not be published, when a later
-/// value has its name. `arity` is its row of `WalkState::arities`. O(its description) and
+/// value has its name. `arity` is its row of `WalkState::arities`, `loc` the place of `tree`:
+/// each use of an external of a module is at it in a source map. O(its description) and
 /// [`Types::convert`].
 pub(crate) fn external(
     types: &mut Types<'_>,
@@ -175,6 +203,7 @@ pub(crate) fn external(
     tree: &ast::ValueDescription,
     ty: Ty,
     arity: u32,
+    loc: DeclLoc,
 ) -> ValueDescription {
     let (prim_name, prim_kind) = match &tree.pval_prim {
         Some(PrimitiveRepr::PrimName(name)) => {
@@ -201,8 +230,8 @@ pub(crate) fn external(
     ValueDescription {
         val_type: types.convert(ty),
         val_kind: ValueKind::ValPrim(Arc::new(primitive)),
-        // The lowering reads neither of the three.
-        val_loc: DeclLoc::none(),
+        val_loc: loc,
+        // The lowering reads neither of the two, and GenType only those of what is published.
         val_attributes: Default::default(),
         val_path: None,
     }

@@ -14,6 +14,6 @@ tests/tests Newtype 14
 tests/tests ObjectType 1
 tests/tests PackageType 1
 tests/tests PolyType 1
-tests/tests PolyVariantType 1
+tests/tests PolyVariantType 4
 tests/tests RecursiveModule 8
 tests/tests WarningAttribute 32

@@ -1,0 +1,1 @@
+- Rust compiler: the new checker's typed tree has arrays and lists with spreads, so a unit with one is compiled from it.

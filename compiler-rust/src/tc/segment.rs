@@ -711,6 +711,13 @@ pub enum InlineConstantRow {
 /// Head flag of an extended descriptor; bit 4 is outside the tag nibble.
 pub const EXTENDED: u32 = 1 << 4;
 
+/// Head flag of a variant or an object of the worker that the publication normalized: it
+/// is in the type of a value the unit shows. `normalize_type` writes its nodes
+/// (compiler/ml/ctype.ml:4318-4375), so the typed tree has them normalized as well, and no
+/// others (`Publisher::fill`, `bridge::types`). Bit 5 is `expand::MEMO_PRIVATE` of a
+/// constructor.
+pub const NORMALIZED: u32 = 1 << 5;
+
 /// Descriptor payload of an `EXTENDED` node, with its children's slot layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtraDescriptor {

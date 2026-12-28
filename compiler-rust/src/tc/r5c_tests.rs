@@ -24,7 +24,7 @@ use crate::types::context::TypeContext;
 use crate::types::decl::{ConstructorKind, Signature, SignatureItem, ValueDescription, ValueKind};
 use crate::types::decl_loc::DeclLoc;
 use crate::types::env::{Env, initial_env};
-use crate::types::path::PathView;
+use crate::types::path::{Path, PathView};
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
 use crate::types::typecore::TypeCheckContext;
 use std::collections::BTreeMap;
@@ -309,11 +309,14 @@ fn agreed(library: &Library, opens: &[String], texts: impl Iterator<Item = Strin
 fn converted_types_print_as_todays() {
     let library = Library::new(&walk_oracle::LIBRARY);
     for around in [Around::Nothing, Around::Library, Around::Opened] {
-        let texts =
-            (0..3_000).map(|seed| walk_oracle::source(&walk_oracle::generate(seed, around)));
-        let agreed = agreed(&library, &around.opens(), texts);
+        let opens = around.opens();
+        let texts = (0..3_000).map(|seed| {
+            let items = walk_oracle::generate(seed, around);
+            walk_oracle::source(&walk_oracle::accepted(&library.registry, &opens, &items))
+        });
+        let agreed = agreed(&library, &opens, texts);
         println!("{around:?}: {agreed} of 3000 compared");
-        assert!(agreed >= 300, "{around:?}: {agreed}");
+        assert_eq!(agreed, 3_000, "{around:?}");
     }
 }
 
@@ -367,15 +370,7 @@ fn a_value_of_another_unit_has_the_path_it_is_found_by() {
         let (mut types, held) = Types::split(&mut side.worker, &ctx);
         let mut paths = Vec::new();
         for &row in held.values {
-            let mut path = types.value_path(row);
-            let mut names = Vec::new();
-            while let PathView::Pdot(parent, name, position) = path.view() {
-                names.push(format!("{name} {position}"));
-                path = *parent;
-            }
-            names.push(path.name().to_string());
-            names.reverse();
-            paths.push(names.join(", "));
+            paths.push(components(types.value_path(row)));
         }
         paths
     };
@@ -399,6 +394,58 @@ fn a_value_of_another_unit_has_the_path_it_is_found_by() {
     assert_eq!(opened.unwrap(), ["Mid, K 1, x 0", "Low, N 2, x 0"]);
 }
 
+/// The same of the exceptions of other units, which have a place at run time.
+#[test]
+fn an_exception_of_another_unit_has_the_path_it_is_found_by() {
+    let library = Library::new(&[
+        (
+            "Low",
+            "external e: int => int = \"e\"\nlet a = 1\nexception F\ntype t\nmodule N = {\n  external g: int => int = \"g\"\n  let x = 1\n  exception G(int)\n}\nexception H",
+        ),
+        ("Mid", "let z = 1\nmodule K = Low.N\nmodule L = Low"),
+    ]);
+    let paths = |side: &mut NewSide| {
+        let worker = &side.worker;
+        let members = 0..worker.decls.members.len() as u32;
+        let foreign = |&member: &u32| {
+            worker.decls.is_extension(member) && worker.st.foreign.exception_of(member).is_some()
+        };
+        let members: Vec<u32> = members.filter(foreign).collect();
+        let ctx = context();
+        let (mut types, held) = Types::split(&mut side.worker, &ctx);
+        let mut paths = Vec::new();
+        for member in members {
+            let name = held.decls.members[member as usize].name;
+            paths.push(components(types.exception_path(None, member, name)));
+        }
+        paths
+    };
+    let mut side = library.worker();
+    let text =
+        "let u = (Low.F, Low.N.G(1), Low.H)\nlet v = (Mid.K.G(1), Mid.L.F, Mid.L.N.G(2), Low.F)";
+    let expected = [
+        "Low, F 1",
+        "Low, N 2, G 1",
+        "Low, H 3",
+        "Mid, K 1, G 1",
+        "Mid, L 2, F 1",
+        "Mid, L 2, N -1, G 1",
+    ];
+    assert_eq!(walked(&mut side, &[], text, paths).unwrap(), expected);
+}
+
+/// The components of a path from the unit on, each with its place.
+fn components(mut path: Path) -> String {
+    let mut names = Vec::new();
+    while let PathView::Pdot(parent, name, position) = path.view() {
+        names.push(format!("{name} {position}"));
+        path = *parent;
+    }
+    names.push(path.name().to_string());
+    names.reverse();
+    names.join(", ")
+}
+
 /// Two uses of one node stay one node, two nodes of one type stay two, and a cycle
 /// stays a cycle, in every generated unit.
 #[test]
@@ -408,8 +455,10 @@ fn a_conversion_keeps_the_nodes() {
     let (mut units, mut twins) = (0, 0);
     for around in [Around::Nothing, Around::Library, Around::Opened] {
         for seed in 0..3_000 {
-            let text = walk_oracle::source(&walk_oracle::generate(seed, around));
-            let met = walked(&mut side, &around.opens(), &text, compared_nodes);
+            let (items, opens) = (walk_oracle::generate(seed, around), around.opens());
+            let items = walk_oracle::accepted(&library.registry, &opens, &items);
+            let text = walk_oracle::source(&items);
+            let met = walked(&mut side, &opens, &text, compared_nodes);
             if let Ok(met) = met {
                 units += 1;
                 twins += usize::from(met.twins > 0);
@@ -417,7 +466,8 @@ fn a_conversion_keeps_the_nodes() {
         }
     }
     println!("{units} units, {twins} with two nodes of one type");
-    assert!(units >= 1_000 && twins >= 100, "{units} {twins}");
+    // Every unit is accepted, as its items are; 1,820 of them had two such nodes.
+    assert!(units == 9_000 && twins >= 1_500, "{units} {twins}");
 
     let cyclic = "type p<'a> = int\nlet f = (x: (p<('b, 'c)> as 'b), y: 'c) => (x, y)";
     let met = walked(&mut side, &[], cyclic, compared_nodes).expect("accepted");
@@ -556,7 +606,7 @@ fn with_environment<T>(
     let ctx = context();
     let mut check = TypeCheckContext::new(&ctx, unit.arena);
     check.set_persistent_env(PersistentEnv::from_registry(registry));
-    let signature = own_signature(&segment, &ctx);
+    let signature = own_signature(&segment, side.worker.publisher.row_types(), &ctx);
     let mut env = initial_env(&ctx);
     for item in signature.iter() {
         if let SignatureItem::SigType(ident, declaration, _) = item {
@@ -707,7 +757,7 @@ fn descriptions_are_linear() {
                 let path = Types::new(&mut side.worker, ctx).path(owner);
                 let mut descriptions = Descriptions::new(ctx, env, count);
                 let one = steps::scope(|| match record {
-                    true => drop(descriptions.label(owner, path, n / 2).clone()),
+                    true => drop(descriptions.label(owner, path, n / 2, None).clone()),
                     false => drop(descriptions.constructor(owner, path, n / 2).clone()),
                 });
                 assert_eq!(one, u64::from(n) + u64::from(record));
@@ -754,7 +804,8 @@ fn an_external_is_the_primitive_it_publishes() {
             let mut made = Vec::new();
             let mut published = 0;
             for ((binder, arity, ty), tree) in rows.into_iter().zip(trees) {
-                let value = external(&mut types, unit.arena, tree, ty, arity);
+                let loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
+                let value = external(&mut types, unit.arena, tree, ty, arity, loc);
                 let ident = types.ident(binder);
                 for item in signature.iter() {
                     if let SignatureItem::SigValue(id, known) = item

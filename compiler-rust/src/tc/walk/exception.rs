@@ -30,9 +30,10 @@ impl<'a> Walker<'a> {
         let (types, len) = match &declared.pext_kind {
             ExtensionConstructorKind::Pext_rebind(lid) => {
                 let member = self.rebound(lid)?;
+                // Its own instance of the types (typedecl.ml:1704, 1898-1918).
                 let row = self.decls.members[member as usize];
-                let inline = row.flags & MEMBER_INLINE != 0;
-                let (types, fields) = if inline {
+                // The labels of its inline record, whose types follow.
+                let (arguments, fields) = if row.flags & MEMBER_INLINE != 0 {
                     let foreign = self.annot.st.foreign.exception_of(member);
                     let published = foreign.map(|exception| {
                         let segment = &self.annot.scopes.units[exception.unit as usize].segment;
@@ -46,8 +47,22 @@ impl<'a> Walker<'a> {
                 } else {
                     (row.types(), None)
                 };
-                let exception =
-                    self.exception_row(declared, types.start as u32, types.len(), fields)?;
+                let mut copies = std::mem::take(&mut self.decls.uses.copies);
+                copies.clear();
+                self.annot.c.g.begin_def();
+                let arguments = &self.decls.types[arguments];
+                (self.annot.c).instance_constructor(arguments, row.result, &mut copies);
+                self.annot.c.g.end_def();
+                let types = self.decls.types.len();
+                for ty in copies.drain(..) {
+                    #[cfg(test)]
+                    super::super::steps::tick();
+                    self.annot.c.generalize(ty);
+                    self.decls.types.push(ty);
+                }
+                self.decls.uses.copies = copies;
+                let len = self.decls.types.len() - types;
+                let exception = self.exception_row(declared, types as u32, len, fields)?;
                 self.w.rows.rebinds.push([exception, member, lid.loc.0]);
                 return Ok(exception);
             }
@@ -207,7 +222,6 @@ impl<'a> Walker<'a> {
         below: ExprIdx,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        self.w.rows.unbridged = true;
         let member = self.exception(declared)?;
         self.push_frame(node, FrameKind::LetException, walk);
         self.w.frames.last_mut().expect("just pushed").state = member;

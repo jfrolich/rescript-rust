@@ -1,0 +1,1 @@
+- Rust compiler: a module that imports another one dynamically (`await Target`, `import(Target.x)`) waits for that module's code generation. Depending on the order of the build, it ended with `Target Not a pure module` for a module without effects, and the modules that use it kept an import they do not need.

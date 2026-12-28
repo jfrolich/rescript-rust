@@ -8,8 +8,7 @@ use super::super::super::scope::Resolved;
 use super::super::super::walk::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
 use super::super::forms::{self, Form, asked};
 use super::builder::{Builder, noloc};
-use super::open_path;
-use crate::parse_arena::{ExprIdx, LocIdx};
+use crate::parse_arena::{ExprIdx, LocIdx, Located};
 use crate::parser::ast::{self, ExpressionDesc as Parsed, FunParam, PexpFun, RecFlag};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 use crate::types::asttypes::ArgLabel;
@@ -18,7 +17,7 @@ use crate::types::path::Path;
 use crate::types::tast_arena::{TCaseList, TExprList};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::{
-    convert_arg_label_for_ctx, make_none_constructor, make_some_constructor,
+    convert_arg_label_for_ctx, make_none_constructor, make_some_constructor, source_loc,
 };
 use crate::types::typedtree::{
     ApplyArg, Case, EnvRef, ExpExtra, Expression, ExpressionDesc, FunctionParam, Partial, Pattern,
@@ -69,11 +68,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.exprs.pop().expect("the root")
     }
 
-    fn child(&mut self, node: ExprIdx) {
+    pub(super) fn child(&mut self, node: ExprIdx) {
         self.expr_tasks.push(Task::Enter(node));
     }
 
-    fn children(&mut self, nodes: impl IntoIterator<Item = ExprIdx>) {
+    pub(super) fn children(&mut self, nodes: impl IntoIterator<Item = ExprIdx>) {
         self.expr_tasks.extend(nodes.into_iter().map(Task::Enter));
     }
 
@@ -84,7 +83,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         match asked(forms::expression(parsed, &expression.pexp_desc)) {
             Form::Ident(_) | Form::Constant(_) => {}
             Form::Braces(braces) => self.child(braces.expr),
-            Form::Constraint(inner) => self.child(inner),
+            Form::Constraint(inner) | Form::Await(inner) => self.child(inner),
             Form::Open(_, _, body) => self.child(body),
             Form::Let(_, bindings, below) => {
                 let bindings = parsed.vb_list(bindings);
@@ -121,10 +120,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 if let Some((yes, no)) = boolean_match_arms(parsed, cases) {
                     return self.children([yes, no]);
                 }
-                for case in parsed.case_list(cases) {
-                    self.children(case.pc_guard);
-                    self.child(case.pc_rhs);
-                }
+                self.open_cases(cases);
             }
             Form::Construct(_, parts) => {
                 let (parts, _) = self.arguments(node, parsed.expr_list(parts.txt));
@@ -141,9 +137,31 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Field(record, _) => self.child(record),
             Form::SetField(record, _, value) => self.children([record, value]),
             Form::Sequence(first, rest) => self.children([first, rest]),
-            Form::Tuple(parts) | Form::Array(parts) => {
+            Form::Variant(_, Located { txt: parts, .. })
+            | Form::Tuple(parts)
+            | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
             }
+            Form::Dict(entries) => self.open_dict(entries),
+            Form::Loop(form) => self.open_loop(form),
+            Form::LetException(_, below) => self.child(below),
+            Form::Try(body, cases, finally) => {
+                self.child(body);
+                self.open_cases(cases);
+                self.children(finally);
+            }
+            Form::Spread(_, elements) => {
+                let elements = parsed.spread_element_list(elements);
+                self.children(elements.iter().map(|element| element.expr()));
+            }
+            Form::Assert(condition) => self.child(condition),
+            Form::Template(template) => self.children(template.values.iter().copied()),
+            Form::Tagged(template) => {
+                self.child(template.tag);
+                self.children(template.values.iter().copied());
+            }
+            // The walk typed the whole and nothing in it.
+            Form::Raw(..) => {}
         }
     }
 
@@ -165,6 +183,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     let inner = self.typed.with_exp_attributes(inner, attributes);
                     *self.typed.expr_mut(made[0]) = inner;
                 }
+                // Another name of it when this is a body (`Walker::give_type`).
+                self.typed.expr_mut(made[0]).exp_type = ty;
                 return made[0];
             }
             Form::Constraint(_) => {
@@ -174,14 +194,16 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             // The body, with what was opened for it, which the item reads name
             // (compiler/ml/typecore.ml:3809).
             Form::Open(hides, lid, _) => {
-                let path = open_path(self.held.scopes, row.resolved);
+                let path = self.open_path(row.resolved);
                 let extra = ExpExtra::Texp_open(hides, path, lid, EnvRef::NONE);
                 let mut body = self.typed.expr(made[0]).clone();
+                body.exp_type = ty;
                 let extra = (extra, expression.pexp_loc, attributes);
                 self.typed.prepend_exp_extra(&mut body, extra);
                 *self.typed.expr_mut(made[0]) = body;
                 return made[0];
             }
+            Form::Await(operand) => return self.awaited(node, operand, made[0], ty),
             Form::Ident(lid) => {
                 let (path, value) = self.value(Resolved(row.resolved));
                 ExpressionDesc::Texp_ident(path, lid, value)
@@ -211,7 +233,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     ExpressionDesc::Texp_let(recursive, bindings, made[written.len()])
                 }
             }
-            Form::Function(fun) => self.function(expression.pexp_loc, fun, row.resolved, made),
+            Form::Function(fun) => self.function(node, fun, row.resolved, made),
             Form::Apply(apply) => ExpressionDesc::Texp_apply {
                 funct: made[0],
                 args: match self.call(node) {
@@ -233,29 +255,14 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 ExpressionDesc::Texp_ifthenelse(made[0], made[1], Some(made[2]))
             }
             Form::Match(_, cases) => {
-                let written = parsed.case_list(cases);
-                let mut cases = Vec::with_capacity(written.len());
-                let mut rest = made[1..].iter().copied();
-                for case in written {
-                    let root = self.root(case.pc_lhs);
-                    cases.push(Case {
-                        c_lhs: self.pattern(root),
-                        c_guard: case.pc_guard.map(|_| rest.next().expect("a guard")),
-                        c_rhs: rest.next().expect("a body"),
-                    });
-                }
-                let cases = self.typed.push_cases(cases);
+                let [values, exceptions] = self.cases(cases, &made[1..]);
                 let partial = partial(row.resolved & PARTIAL != 0);
-                ExpressionDesc::Texp_match(made[0], cases, TCaseList::EMPTY, partial)
+                ExpressionDesc::Texp_match(made[0], values, exceptions, partial)
             }
             Form::Construct(lid, parts) => {
                 let (_, tuple) = self.arguments(node, parsed.expr_list(parts.txt));
                 let args = if tuple {
-                    let types = made.iter().map(|&part| self.typed.expr(part).exp_type);
-                    let ty = self.ctx.new_tuple(types.collect());
-                    let list = self.typed.push_expr_list(made);
-                    let tuple = ExpressionDesc::Texp_tuple(list);
-                    let tuple = self.node(tuple, parts.loc, ty);
+                    let tuple = self.tuple(made, parts.loc);
                     self.typed.push_expr_list(&[tuple])
                 } else {
                     self.typed.push_expr_list(made)
@@ -279,27 +286,75 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 ExpressionDesc::Texp_setfield(made[0], lid, label, made[1])
             }
             Form::Sequence(..) => ExpressionDesc::Texp_sequence(made[0], made[1]),
+            Form::Variant(tag, parts) => {
+                let argument = match made {
+                    [] => None,
+                    &[one] => Some(one),
+                    several => Some(self.tuple(several, parts.loc)),
+                };
+                ExpressionDesc::Texp_variant(tag.to_string(), argument)
+            }
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
+            Form::Dict(entries) => self.dict(entries, made),
+            Form::Loop(form) => self.a_loop(form, made),
+            Form::LetException(tree, _) => {
+                let declared = self.local_exception(tree, row.resolved);
+                ExpressionDesc::Texp_letexception(declared, made[0])
+            }
+            // Whether the handlers are all of them does not matter: what none takes is
+            // raised again.
+            Form::Try(_, cases, finally) => {
+                let [handlers, exceptions] = self.cases(cases, &made[1..]);
+                // `exception p` is no handler: the walk refuses it.
+                debug_assert!(exceptions.is_empty());
+                let finally = finally.map(|_| *made.last().expect("a finally"));
+                ExpressionDesc::Texp_try(made[0], handlers, finally)
+            }
+            Form::Spread(kind, elements) => {
+                let elements = parsed.spread_element_list(elements);
+                let parts = self.spread_parts(kind, elements, made, ty);
+                ExpressionDesc::Texp_spread(kind, self.typed.push_expr_list(&parts))
+            }
+            Form::Assert(_) => ExpressionDesc::Texp_assert(made[0]),
+            Form::Template(template) => self.template(template, made),
+            Form::Tagged(template) => self.tagged_template(template, made),
+            Form::Raw(module, code) => self.raw(module, code, ty),
         };
+        self.types.levelled(ty);
         let typed = Expression::new(desc, expression.pexp_loc, ty, self.env);
         let typed = self.typed.with_exp_attributes(typed, attributes);
         self.typed.push_expr(typed)
     }
 
     /// A node without attributes. O(1).
-    fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
+    pub(super) fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
+        self.types.levelled(ty);
         let typed = Expression::new(desc, loc, ty, self.env);
         self.typed.push_expr(typed)
     }
 
-    /// The bindings of an item, bodies included.
-    pub(super) fn items(&mut self, written: &'b [ast::ValueBinding]) -> TVbList {
-        let bodies: Vec<_> = written
+    /// The bindings of an item, bodies included. `read`: GenType reads the type of each pattern
+    /// (`Types::convert_placed`).
+    pub(super) fn items(&mut self, bindings: &'b [ast::ValueBinding], read: bool) -> TVbList {
+        let bodies: Vec<_> = bindings
             .iter()
             .map(|binding| self.expression(binding.pvb_expr))
             .collect();
-        self.bindings(written, &bodies)
+        let made = self.bindings(bindings, &bodies);
+        if read {
+            for (at, binding) in bindings.iter().enumerate() {
+                #[cfg(test)]
+                crate::tc::steps::tick();
+                let root = self.root(binding.pvb_pat);
+                let ty = self
+                    .types
+                    .convert_placed(self.held.w.pats.rows[root as usize].ty);
+                let pattern = self.typed.value_bindings(made)[at].vb_pat;
+                self.typed.pattern_mut(pattern).pat_type = ty;
+            }
+        }
+        made
     }
 
     /// The bindings of a `let` and their bodies. 1 step each and [`Builder::pattern`].
@@ -372,8 +427,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             let field = &fields[place];
             let optional = self.held.decls.members[member as usize].flags & MEMBER_OPTIONAL != 0;
             let value = if optional && !field.opt {
-                // `process_optional_label` (2609-2623).
-                let loc = self.parsed.get_expanded_expr(field.expr).pexp_loc;
+                // `process_optional_label` (2609-2623), before the value is typed.
+                let written = self.parsed.get_expanded_expr(field.expr);
+                let loc = source_loc(self.parsed, written);
                 self.some(value, loc)
             } else {
                 value
@@ -463,16 +519,17 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         }
     }
 
-    /// `Pexp_fun` (compiler/ml/typecore.ml:3888-4250) at `loc`. `partial` is its first
+    /// `Pexp_fun` (compiler/ml/typecore.ml:3888-4250) at `node`. `partial` is its first
     /// entry in `Rows::partial`; `made` the defaults in their order, then the body. 1 step
     /// a parameter and [`Builder::pattern`].
     fn function(
         &mut self,
-        loc: LocIdx,
+        node: ExprIdx,
         fun: &'b PexpFun,
         mut partial_at: u32,
         made: &[TExprIdx],
     ) -> ExpressionDesc {
+        let loc = self.parsed.get_expanded_expr(node).pexp_loc;
         let written = self.parsed.nary_fun_params(fun);
         let prepared = self.parsed.nary_fun_default_bindings(fun);
         let (&body, defaults) = made.split_last().expect("a body");
@@ -514,8 +571,16 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 fp_has_default: false,
             });
         }
+        let mut body = match fun.is_async {
+            true => self.async_body(
+                node,
+                &written[0],
+                prepared.map(|prepared| &prepared[0]),
+                body,
+            ),
+            false => body,
+        };
         // 4178-4190: the first default is the outermost.
-        let mut body = body;
         for binding in lets.into_iter().rev() {
             let ty = self.typed.expr(body).exp_type;
             let bindings = self.typed.push_value_bindings([binding]);
@@ -525,7 +590,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         ExpressionDesc::Texp_function {
             params: self.typed.push_function_params(params),
             body,
-            async_: false,
+            async_: fun.is_async,
         }
     }
 
@@ -592,6 +657,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         });
         let sth = ExpressionDesc::Texp_ident(Path::pident(sth), lid, self.made());
         let sth = self.node(sth, default_loc, given);
+        // The body of a case (`Walker::give_type`).
+        self.typed.expr_mut(default).exp_type = given;
         let cases = [(some, sth), (none, default)].map(|(c_lhs, c_rhs)| Case {
             c_lhs,
             c_guard: None,
@@ -605,6 +672,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     }
 
     fn push_pattern(&mut self, desc: PatternDesc, loc: LocIdx, ty: TypeExprRef) -> TPatIdx {
+        self.types.levelled(ty);
         self.typed
             .push_pattern(Pattern::new(desc, loc, ty, self.env))
     }

@@ -141,7 +141,10 @@ impl SignatureSink for DirectSink {
                     .row_fields
                     .iter()
                     .map(|(label, field)| {
-                        let field = match field {
+                        // The link is not written, so the field is what it leads to
+                        // (`Btype.copy_row`, compiler/ml/btype.ml:371).
+                        let field = btype::row_field_repr_ref(ser.ctx, field);
+                        let field = match &*field {
                             RowField::Rpresent(r) => RowField::Rpresent(r.map(|r| ty(ser, r))),
                             RowField::Reither {
                                 constant,

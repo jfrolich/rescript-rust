@@ -1,0 +1,5 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/module_alias_cycle_through_recursive_group.res[0m
+
+  Illegal recursive module reference

@@ -362,7 +362,7 @@ impl Annot<'_> {
     fn tag(&mut self, label: &str, constant: bool, groups: usize, bounded: bool) -> Result<(), Stop> {
         let name = self.scopes.names.intern(label);
         let top = self.st.rows_open.top_mut();
-        top.name = NONE;
+        (top.name, top.arguments) = (NONE, Range::default());
         let start = top.payloads;
         let kind = if bounded && !self.st.rows_open.is_bound(name) {
             kind_of(constant)
@@ -406,7 +406,7 @@ impl Annot<'_> {
         let rows = &mut self.st.rows_open;
         let alone = rows.parts.len() as u32 == rows.top().first;
         let top = rows.top_mut();
-        top.name = NONE;
+        (top.name, top.arguments) = (NONE, Range::default());
         if alone && constructor.tag() == CONSTR {
             top.name = constructor.a;
             top.arguments = Range {

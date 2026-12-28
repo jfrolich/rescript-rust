@@ -4649,9 +4649,8 @@ fn the_arguments_of_one_type_are_unified_by_the_flags() {
 
 /// Witness: `Pair: t<(int, int)>` against `t<(a, int)>`. Two structures
 /// in pattern mode are assumed equal and NOT linked (`Pattern ->
-/// add_type_equality t1' t2'`, compiler/ml/ctype.ml:2327-2331): the old
-/// checker links them and is no judge here (decision 62). The two
-/// tuples are two nodes afterwards, the equation `n0 := int` is added,
+/// add_type_equality t1' t2'`, compiler/ml/ctype.ml:2327-2331; decision
+/// 62). The two tuples are two nodes afterwards, the equation `n0 := int` is added,
 /// and the table of assumed pairs is empty again. A clash below
 /// (`(n0, (int, int))` against `(int, (int, int, int))`: `unify_list`
 /// of two lengths) leaves both tuples as they

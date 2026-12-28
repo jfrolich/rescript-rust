@@ -16,7 +16,7 @@ use super::declared::Places;
 use super::derived::DerivedRows;
 use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
-use super::graph::{GENERIC, NONE, Ty};
+use super::graph::{ARROW, CONSTR, GENERIC, NONE, Ty};
 use super::module::JsNames;
 use super::name_table::Name;
 use super::names::PathErrorKind;
@@ -51,7 +51,7 @@ mod expr;
 mod loops;
 mod object;
 mod operators;
-mod raw;
+pub(in crate::tc) mod raw;
 mod record;
 pub mod recursive;
 pub mod rows;
@@ -1031,6 +1031,15 @@ impl<'a> Walker<'a> {
         Flow::Done(typed)
     }
 
+    /// The body of a function or of a case, which was expected to have the type `expected`,
+    /// has an instance of that in the tree, whatever it was typed as: `{exp with exp_type =
+    /// instance env ty_res'}` (compiler/ml/typecore.ml:4169 and 4906). The two are equal, but
+    /// can have different names. [`Walker::instance_of`].
+    pub(super) fn give_type(&mut self, body: ExprIdx, expected: Ty) {
+        let ty = self.instance_of(expected);
+        self.w.rows.set_type(body, ty);
+    }
+
     /// A node was typed, `before` when it had a row: it stands in two places, unless
     /// it is in a value that is typed again. O(1).
     #[inline]
@@ -1171,7 +1180,7 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
             ExpressionDesc::Pexp_letmodule(parts) => {
-                if self.is_raw(&parts.0, parts.1, parts.2) {
+                if raw::raw_code(self.annot.arena, parts).is_some() {
                     return Ok(self.raw(node, marked, walk));
                 }
                 return self.enter_let_module(node, parts, walk);
@@ -1269,6 +1278,23 @@ impl<'a> Walker<'a> {
                 Err(self.refuse(ErrorKind::PatternTypeClash, loc, NONE))
             }
         }
+    }
+
+    /// The end of `type_argument` (compiler/ml/typecore.ml:4361) for `node`, typed as `ty`
+    /// against `expected`: the arrow of a function becomes another name of an expected
+    /// abbreviation. Any other type is the expected one already. Two loads, and one
+    /// unification for a function where an abbreviation is expected.
+    #[inline]
+    pub(super) fn leave_argument(
+        &mut self,
+        node: ExprIdx,
+        ty: Ty,
+        expected: Ty,
+    ) -> Result<(), Stop> {
+        if self.node_of(ty).tag() == ARROW && self.node_of(expected).tag() == CONSTR {
+            return self.unify_exp(node, ty, expected);
+        }
+        Ok(())
     }
 
     /// A type of `node` lowered to the current level, which is what unifying it
@@ -1460,5 +1486,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<ExprRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::PatRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::CallRow>(), 12);
+        assert_eq!(std::mem::size_of::<rows::PromiseRow>(), 12);
     }
 }
