@@ -21,7 +21,7 @@ use super::super::scope::{
 };
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::{Checker, Clash};
-use super::super::unit::changes_warnings_any;
+use super::attributes::Messages;
 use super::rowtype::RowState;
 use super::{Error, ErrorKind};
 use crate::intern::StrIdx;
@@ -502,8 +502,7 @@ impl Annot<'_> {
     /// CHECKER_REWRITE 10.5 when the node is ENTERED, before its children:
     /// [`Policy::Univars`] (`PolyType`; 10.12, decision 20), a path
     /// [`Annot::find_type`] cannot follow or whose type it cannot enter, a
-    /// package, an extension, and a node whose attribute changes the warnings
-    /// (`WarningAttribute`). A polymorphic variant and an object are in
+    /// package and an extension. A polymorphic variant and an object are in
     /// `walk/rowtype.rs`.
     ///
     /// On `Err` the two stacks are emptied, the graph's level is put back
@@ -1062,14 +1061,18 @@ impl Annot<'_> {
     /// type is the `option` in scope, which the program may have declared
     /// itself: `type option<'a> = Mine('a)` makes the field a `Mine`, and
     /// `type option = int` makes `x?: int` an error. No node of the tree is
-    /// made. `loc` is that of `styp` (`typ.ptyp_loc`).
+    /// made. `loc` is that of `styp` (`typ.ptyp_loc`). `{typ with ptyp_desc}` has the
+    /// attributes of `styp` too (656), so their scope is opened twice, and `option` is
+    /// looked up in it.
     ///
-    /// Cost: that of the annotation, the 3 steps of [`Annot::find_type`] and
-    /// one node.
+    /// Cost: that of the annotation, the 3 steps of [`Annot::find_type`],
+    /// [`Annot::open_warnings`] and one node.
     pub fn transl_optional(&mut self, root: CoreTypeIdx) -> Result<Ty, Refusal> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
-        let loc = self.arena.get_core_type(root).ptyp_loc.0;
+        let written = self.arena.get_core_type(root);
+        self.open_warnings(&written.ptyp_attributes, Messages::Say)?;
+        let loc = written.ptyp_loc.0;
         let last = Key::new(Name(self.st.option_name), Namespace::Type);
         self.st.modules.clear();
         let found = self.find_in_scope(last, loc)?;
@@ -1084,6 +1087,7 @@ impl Annot<'_> {
         let base = self.st.values.len();
         self.st.values.push(ty);
         let result = self.constructor(type_index, base);
+        self.close_warnings(&written.ptyp_attributes);
         self.st.values.truncate(base);
         // The argument and the whole stand at `styp`.
         let ty = result.map_err(|_misfit| refused(ErrorKind::TypeMismatch, loc))?;
@@ -1125,9 +1129,8 @@ impl Annot<'_> {
     ///   `validate_name`.
     ///
     /// The parser writes nothing else there (264, `assert false`). A
-    /// parameter whose attribute changes the warnings declines
-    /// (`WarningAttribute`, 266-270); only a ppx can write one, the grammar has
-    /// no attribute there. The names a
+    /// parameter whose attribute changes the warnings (266-270) comes from a ppx only:
+    /// the grammar has no attribute there. The names a
     /// declaration has are found by index: 1 step a parameter, whatever
     /// their number. (R5a-3)
     pub fn transl_type_param(&mut self, node: CoreTypeIdx) -> Result<Ty, Refusal> {
@@ -1135,9 +1138,8 @@ impl Annot<'_> {
         super::super::steps::tick();
         let arena = self.arena;
         let core = arena.get_core_type(node);
-        if changes_warnings_any(arena, &core.ptyp_attributes) {
-            return Err(Refusal::Declined(Declined::WarningAttribute));
-        }
+        self.open_warnings(&core.ptyp_attributes, Messages::Say)?;
+        self.close_warnings(&core.ptyp_attributes);
         let global = self.st.vars.global_level;
         let ty = match &core.ptyp_desc {
             CoreTypeDesc::Ptyp_any => {
@@ -1308,6 +1310,8 @@ impl Annot<'_> {
                 None => {
                     self.st.frames.pop();
                     let ty = self.leave(frame)?;
+                    let node = CoreTypeIdx(frame.node);
+                    self.close_warnings(&self.arena.get_core_type(node).ptyp_attributes);
                     self.st.rows[frame.node as usize].ty = ty;
                     self.st.values.truncate(frame.base as usize);
                     self.st.values.push(ty);
@@ -1364,8 +1368,8 @@ impl Annot<'_> {
     /// is translated, its row written and its node pushed on
     /// [`AnnotState::values`]; a tuple, an arrow or a constructor gets
     /// its row (a constructor's with its `Resolved`, found here before
-    /// any argument) and a frame. Every other description, and a node
-    /// whose attribute changes the warnings, declines here, before its children. O(1) plus,
+    /// any argument) and a frame. Every other description declines here, before its
+    /// children. O(1) plus,
     /// for a variable, one [`StrNames::name`] and one
     /// [`TypeVars::used`] (and `Checker::copy` of a generic node), for a
     /// constructor one [`StrNames::name`] and [`Annot::find_type`] (3
@@ -1375,11 +1379,8 @@ impl Annot<'_> {
         super::super::steps::tick();
         let arena = self.arena;
         let core = arena.get_core_type(node);
-        // `Builtin_attributes.warning_scope` (typetexp.ml:281-282) is not
-        // built: CHECKER_REWRITE 10.4. It is all that reads an attribute here.
-        if changes_warnings_any(arena, &core.ptyp_attributes) {
-            return Err(Refusal::Declined(Declined::WarningAttribute));
-        }
+        // Closed when a leaf is translated, or the frame is left.
+        self.open_warnings(&core.ptyp_attributes, Messages::Say)?;
         let leaf = match &core.ptyp_desc {
             // typetexp.ml:296-303.
             CoreTypeDesc::Ptyp_any => {
@@ -1522,6 +1523,7 @@ impl Annot<'_> {
             },
         );
         self.st.values.push(leaf);
+        self.close_warnings(&core.ptyp_attributes);
         Ok(())
     }
 

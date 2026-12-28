@@ -718,28 +718,6 @@ pub(crate) fn invalid_string_escape(
     crate::types::typecore::TypeCoreError::InvalidStringEscapeSequence { loc: error.loc }
 }
 
-fn parser_warning_attribute_payload<'a>(
-    arena: &'a ParseArena,
-    payload: &'a ParsedPayload,
-) -> Result<Option<(String, LocIdx)>, crate::types::typecore::TypeCoreError> {
-    let ParsedPayload::PStr(items) = payload else {
-        return Ok(None);
-    };
-    let [item] = items.as_slice() else {
-        return Ok(None);
-    };
-    let ParsedStructureItemDesc::Pstr_eval(eval_box) = &item.pstr_desc else {
-        return Ok(None);
-    };
-    let (expr_idx, _attrs) = eval_box.as_ref();
-    // builtin_attributes.ml `string_of_payload`: the payload's semantic
-    // string, raising on an invalid template. `@ppwarning` is reported at
-    // the payload item's `pstr_loc`.
-    let spec = crate::ast_payload::semantic_string_of_expression(arena, arena.get_expanded_expr(*expr_idx))
-        .map_err(invalid_string_escape)?;
-    Ok(spec.map(|spec| (spec, item.pstr_loc)))
-}
-
 fn apply_warning_attribute(
     tctx: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
@@ -761,7 +739,7 @@ fn apply_warning_attribute_with_ppwarning(
     match attr_name {
         "warning" | "warnerror" => {
             let errflag = attr_name == "warnerror";
-            let Some((spec, _loc)) = parser_warning_attribute_payload(arena, payload)? else {
+            let Some((spec, _loc)) = crate::ast_payload::warning_payload(arena, payload).map_err(invalid_string_escape)? else {
                 tctx.report_warning(
                     name.loc,
                     Warning::AttributePayload {
@@ -796,7 +774,7 @@ fn apply_warning_attribute_with_ppwarning(
             }
         }
         "ppwarning" if ppwarning => {
-            if let Some((message, loc)) = parser_warning_attribute_payload(arena, payload)? {
+            if let Some((message, loc)) = crate::ast_payload::warning_payload(arena, payload).map_err(invalid_string_escape)? {
                 tctx.report_warning(
                     loc,
                     Warning::Preprocessor {
@@ -1267,7 +1245,7 @@ pub(crate) fn include_external_as_value<'a>(
 /// The attributes of a value declaration in the order they are written: the
 /// scope of its warnings reads them so. Resolving an FFI external reverses
 /// those it keeps (ast_external_process.ml, `parse_external_attributes`).
-fn written_attributes(
+pub(crate) fn written_attributes(
     vd: &crate::parser::ast::ValueDescription,
 ) -> std::borrow::Cow<'_, Attributes> {
     match &vd.pval_prim {

@@ -34,6 +34,7 @@ use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind};
 use super::template::Template;
 use super::unify::{Checker, Prefix};
 use super::walk::Error;
+use super::walk::attributes::Messages;
 use super::walk::typetexp::{Annot, AnnotState, Refusal};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
@@ -945,10 +946,12 @@ impl Decls {
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
         self.enter(annot, recursive, group)?;
-        let translated = group
-            .iter()
-            .enumerate()
-            .try_for_each(|(at, each)| self.translate(annot, recursive, at as u32, each));
+        let translated: Result<(), Stop> = group.iter().enumerate().try_for_each(|(at, each)| {
+            annot.open_warnings(&each.ptype_attributes, Messages::Say)?;
+            self.translate(annot, recursive, at as u32, each)?;
+            annot.close_warnings(&each.ptype_attributes);
+            Ok(())
+        });
         self.tied = annot.st.tied;
         self.decline_tied()?;
         translated?;
@@ -1509,11 +1512,13 @@ impl Decls {
             if !matches!(extra_as_attribute(annot.arena, label), Ok(None)) {
                 return Err(Stop::Error);
             }
+            annot.open_warnings(&label.pld_attributes, Messages::Say)?;
             let ty = if label.pld_optional {
                 self.annotated(annot.transl_optional(label.pld_type))?
             } else {
                 self.annotated(annot.transl_simple_type(label.pld_type, true))?
             };
+            annot.close_warnings(&label.pld_attributes);
             let ty = without_empty_binder(annot.c, ty);
             self.types.push(ty);
         }
@@ -1578,11 +1583,14 @@ impl Decls {
             self.represent_variant(annot.arena, type_index, constructors, unboxed)?;
         }
         for constructor in constructors {
+            // Around the arguments and the result (compiler/ml/typedecl.ml:638).
+            annot.open_warnings(&constructor.pcd_attributes, Messages::Say)?;
             if stated {
                 self.constructor_tag(annot.arena, constructor)?;
             }
             if let Some(result) = constructor.pcd_res {
                 self.stated_constructor(annot, type_index, constructor, result)?;
+                annot.close_warnings(&constructor.pcd_attributes);
                 continue;
             }
             for &argument in tuple_arguments(constructor)? {
@@ -1591,6 +1599,7 @@ impl Decls {
                 let ty = self.annotated(annot.transl_simple_type(argument, true))?;
                 self.types.push(ty);
             }
+            annot.close_warnings(&constructor.pcd_attributes);
         }
         Ok(())
     }

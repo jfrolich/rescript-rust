@@ -483,7 +483,7 @@ fn new_answer(side: &mut NewSide, opens: &[String], text: &str) -> Result<Vec<St
     let mut out: Vec<String> = {
         // Dropped before the worker is used again.
         let checked = side.worker.check_unit(&unit, &mut side.units)?;
-        let reports = checked.report(&unit).map_err(Stop::Declined)?;
+        let reports = checked.report(&unit).expect("every report of the unit prints");
         reports
             .iter()
             .filter(|report| COMPARED.contains(&report.warning.number()))

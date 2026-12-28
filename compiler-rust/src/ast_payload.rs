@@ -46,6 +46,23 @@ pub struct PayloadError {
     pub message: &'static str,
 }
 
+/// The string of a warning attribute and the location of the payload's item, where
+/// `@ppwarning` is reported (`string_of_payload`, compiler/ml/
+/// builtin_attributes.ml:17-22, 152-158). `None` for a payload that is no string.
+pub fn warning_payload(
+    arena: &ParseArena,
+    payload: &Payload,
+) -> Result<Option<(String, LocIdx)>, PayloadError> {
+    let Payload::PStr(items) = payload else {
+        return Ok(None);
+    };
+    let ([item], Some(expression)) = (items.as_slice(), payload_expression(payload)) else {
+        return Ok(None);
+    };
+    let text = semantic_string_of_expression(arena, arena.get_expanded_expr(expression))?;
+    Ok(text.map(|text| (text, item.pstr_loc)))
+}
+
 /// OCaml `Ast_payload.semantic_string_of_expression`: the decoded value of an
 /// ordinary string or a non-interpolated backquoted string.
 pub fn semantic_string_of_expression(
