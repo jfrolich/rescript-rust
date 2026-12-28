@@ -4211,14 +4211,14 @@ fn transl_type_aux(
                 crate::types::env::OpenLookupKind::Modtype,
                 Some(loc),
             );
-            let pack_path = match crate::types::typemod::lookup_modtype_path_by_lid(
+            let (pack_path, attributes) = match crate::types::typemod::lookup_modtype_path_by_lid(
                 &longident,
                 tctx.arena,
                 env,
                 &mut tctx.persistent_env,
                 ctx,
             ) {
-                Some(path) => path,
+                Some(found) => found,
                 None => {
                     let alternatives = crate::types::typemod::unbound_modtype_alternatives(
                         &longident,
@@ -4235,6 +4235,10 @@ fn transl_type_aux(
                 }
             };
 
+            // OCaml finds the module type twice, in the constrained type below
+            // and by itself after the fields (typetexp.ml:575, 578), and both
+            // report a deprecated one.
+            note_modtype_use(tctx, loc, &pack_path, &attributes)?;
             // typetexp.ml:572-576: translate the module type
             // `create_package_mty true` builds, whose `with type` constraints
             // go through `merge_constraint`.
@@ -4265,6 +4269,8 @@ fn transl_type_aux(
                 lids.push(tctx.resolve_lid(field_lid.txt).clone());
                 args.push(field_type_ref);
             }
+
+            note_modtype_use(tctx, loc, &pack_path, &attributes)?;
 
             let package_ty = ctx.new_type(TypeDesc::Tpackage {
                 path: pack_path,
@@ -4591,6 +4597,9 @@ fn extract_type_from_pat_variant_spread(
     };
     let spread_ty = ctx.new_generic_constr(spread_path, vec![]);
 
+    // `!env` (typecore.ml:758): with the equations of the pattern so far.
+    let refined = pattern_env(tctx, env);
+    let env = refined.as_ref().unwrap_or(env);
     crate::types::ctype::subtype_now(ctx, env, spread_ty, expected_ty).map_err(|err| {
         not_subtype_error(tctx.type_ctx, env, lid.loc, err, spread_ty, expected_ty)
     })?;
@@ -8489,6 +8498,25 @@ pub(crate) fn note_type_use(
     Ok(())
 }
 
+/// What the use of a looked-up module type records (typetexp.ml:144,
+/// `check_deprecated` without a context). Look-ups the checker makes for
+/// itself do not go through here.
+/// Cost: O(1) plus a scan of the declaration's attributes.
+pub(crate) fn note_modtype_use(
+    tctx: &mut TypeCheckContext<'_>,
+    loc: LocIdx,
+    path: &Path,
+    attributes: &[crate::types::decl::Attribute],
+) -> TypeCoreResult<()> {
+    record_deprecated_used(tctx, loc, attributes, None)?;
+    if let Some(warning) = deprecated_warning_for_path(path, attributes)
+        .map_err(|loc| invalid_escape_at(tctx.type_ctx, loc))?
+    {
+        tctx.report_warning(loc, warning);
+    }
+    Ok(())
+}
+
 /// Type check an expression against an expected type.
 pub(crate) fn type_expect<'a>(
     tctx: &mut TypeCheckContext<'a>,
@@ -9752,6 +9780,20 @@ fn proper_exp_loc(ta: &TypedArena, exp: &Expression) -> LocIdx {
             _ => None,
         })
         .unwrap_or(exp.exp_loc)
+}
+
+/// The second half of OCaml's `type_argument` (typecore.ml:4361-4364): the type
+/// an argument got against the type it is given to. A clash is reported at
+/// the argument, not at what it is an argument of.
+/// Cost: a unification, and a look at the argument's constraints.
+fn unify_argument(
+    tctx: &mut TypeCheckContext<'_>,
+    argument: &Expression,
+    expected_ty: TypeExprRef,
+    context: Option<ClashSite>,
+) -> TypeCoreResult<()> {
+    let loc = proper_exp_loc(&tctx.typed, argument);
+    unify_expression_types(tctx, loc, argument.exp_type, expected_ty, context)
 }
 
 /// OCaml `rue` (typecore.ml:2606-2608): `unify_exp` of the expression's
@@ -12080,13 +12122,7 @@ fn type_conditional(
                 type_expect(tctx, env, then_branch, expected_ty, return_context)?;
             let typed_else =
                 type_expect(tctx, env, else_branch, expected_ty, return_context)?;
-            unify_expression_types(
-                tctx,
-                loc,
-                typed_else.exp_type,
-                typed_then.exp_type,
-                return_context,
-            )?;
+            unify_argument(tctx, &typed_else, typed_then.exp_type, return_context)?;
             let then_exp_type = typed_then.exp_type;
 
             Ok({
@@ -14597,7 +14633,7 @@ fn type_construct(
     {
         let arg_expr = tctx.arena.get_expanded_expr(*arg_idx);
         let typed_arg = type_expect_with_recarg(tctx, env, arg_expr, *arg_ty, None, recarg)?;
-        unify_expression_types(tctx, loc, typed_arg.exp_type, *arg_ty0, None)?;
+        unify_argument(tctx, &typed_arg, *arg_ty0, None)?;
         typed_args.push(typed_arg);
     }
 
@@ -14674,7 +14710,7 @@ fn type_variant(
 
         if let Some((arg_ty, arg_ty0)) = expected_payload {
             let typed_arg = type_expect(tctx, env, arg_expr, arg_ty, None)?;
-            unify_expression_types(tctx, loc, typed_arg.exp_type, arg_ty0, None)?;
+            unify_argument(tctx, &typed_arg, arg_ty0, None)?;
             return Ok({
                 let typed_node = Expression::new(
                     ExpressionDesc::Texp_variant(
@@ -15308,6 +15344,7 @@ fn type_record(
     // Protect a generic expected type from record typing side effects. This
     // is the copy of OCaml's `instance env ty_expected` (typecore.ml:3044,
     // 3148): the later `instance_in` of the copy, not generic, is the node.
+    let ty_expected = expected_ty;
     let expected_ty = instance_if_generic_in(ctx, env, expected_ty);
 
     // Type check base expression if present.
@@ -15802,7 +15839,11 @@ fn type_record(
                         //   unify env (instance_def ty_res) (instance env ty_expected)
                         //   let ty_arg = instance_def ty_arg
                         let ty_res = crate::types::ctype::instance(ctx, ty_res0);
-                        let expected_record_ty = crate::types::ctype::instance_in(ctx, env, record_ty);
+                        // Each field has an instance of its own of `ty_record`,
+                        // which is `ty_expected` itself (3022, 3111): the
+                        // levels one field lowers are not those of the next.
+                        let ty_record = if record_ty == expected_ty { ty_expected } else { record_ty };
+                        let expected_record_ty = crate::types::ctype::instance_in(ctx, env, ty_record);
                         if let Err(err) = crate::types::unify(
                             ctx,
                             &mut tctx.unify_state,
@@ -15919,13 +15960,7 @@ fn type_record(
             // OCaml `type_argument`: after typing against `ty_expected'`, unify with
             // a fresh `instance` of that type to preserve sharing behavior.
             let field_input_ty_inst = crate::types::ctype::instance_in(ctx, env, field_input_ty);
-            unify_expression_types(
-                tctx,
-                loc,
-                typed_expr.exp_type,
-                field_input_ty_inst,
-                field_context,
-            )?;
+            unify_argument(tctx, &typed_expr, field_input_ty_inst, field_context)?;
             Ok((label_desc, field_input_ty, less_general_expected_ty, poly_field, typed_expr))
         })();
         ctx.end_def();
@@ -17018,7 +17053,7 @@ fn type_constraint(
     // Non-rue handlers (tuple, array, construct) use instance_if_generic
     // to avoid corrupting the generic type.
     let typed_inner = type_expect(tctx, env, inner_expr, ctype_ty, None)?;
-    unify_expression_types(tctx, loc, typed_inner.exp_type, arg_unify_ty, None)?;
+    unify_argument(tctx, &typed_inner, arg_unify_ty, None)?;
 
     rue_unify(tctx, env, loc, result_ty, expected_ty, context)?;
 
