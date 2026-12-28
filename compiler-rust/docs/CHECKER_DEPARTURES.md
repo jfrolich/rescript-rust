@@ -30796,13 +30796,15 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   | First argument of `let f = a => Enc.after(.., Enc.string(""))` | OCaml, today's checker | New checker |
   |---|---|---|
   | `switch Enc.o {\| Some(x) => X \| None => ()}` | two | one |
-  | the same with `Some(_)`, or with `_` for `None` | one | one |
+  | the same with `Some(_)` and `{let w = 1; X}`, or another scope around `X` | two | one |
+  | the same with `Some(_)` and `X` alone, or any of these with `_` for `None` | one | one |
   | `(~k=1) => X`, `(~k=?) => X` | two | one |
   | `(~k) => X` | one | one |
 
   *Traced*, with an OCaml compiler that prints who forgets. In a match with two constructors or more
   in a column the check for missing cases expands the type of each in the scope of the pattern
-  (compiler/ml/parmatch.ml:198), which has no names of the case. A function with an optional
+  (compiler/ml/parmatch.ml:198), so a name made in any scope inside the case is forgotten: that of
+  the names it binds, of a `let`, an `open` or a function. A function with an optional
   parameter makes the `option` of its type twice (compiler/ml/typecore.ml:4000-4003), so the
   function as an argument is unified with the type expected of it part by part, in the scope around
   it. Our check of a match is another algorithm and expands nothing, and our function has the

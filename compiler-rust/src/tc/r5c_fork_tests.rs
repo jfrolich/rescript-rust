@@ -468,6 +468,10 @@ fn a_match_and_an_optional_parameter_keep_a_name() {
             false,
         ),
         (
+            format!("switch Enc.o {{ | Some(_) => {{ let w = 1; {body} }} | None => () }}"),
+            true,
+        ),
+        (
             format!("switch Enc.o {{ | Some(x) => {body} | _ => () }}"),
             false,
         ),
