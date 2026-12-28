@@ -310,6 +310,7 @@ fn a_refused_inline_record_has_ocamls_error() {
         ("...‹Aa.zz›", UnboundType),
         ("...‹Aa.zz›, x: int", UnboundType),
         ("...‹i›", NotAnObject),
+        ("...o, ...‹i›", NotAnObject),
         ("x: int, ‹x›: int", DuplicateLabel),
         ("x: int, ‹@as›(\"x\") y: int", DuplicateLabel),
         ("x: int, y: int, @as(\"x\") ‹y›: int", DuplicateLabel),
