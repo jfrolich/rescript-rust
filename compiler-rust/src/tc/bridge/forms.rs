@@ -53,12 +53,6 @@ pub(crate) enum Missing {
     Todo,
     LocalModule,
     Extension,
-    /// A module of `%%private(..)`, which no signature has.
-    HiddenModule,
-    /// A value of a module that a later one of its name hides: today's checker puts a
-    /// coercion around such a module (`simplify_signature`,
-    /// compiler/ml/typemod.ml:1263-1282).
-    HiddenMember,
     /// What no function here sees, `Rows::unbridged`.
     Unbridged,
     /// An exception whose declaration the bridge does not find. No program is known to have

@@ -67,9 +67,6 @@ fn a_module_with_annotations_compiles_as_todays() {
     for opens in [&[][..], &["Far"][..]] {
         annotated(&library, &gentyped(opens), &texts, Road::New);
     }
-    // A later value of its name hides one of a module.
-    let hidden = "module M = {\n  let x = 1\n  let x = \"a\"\n  @genType let y = x\n}";
-    annotated(&library, &gentyped(&[]), &[hidden], Road::Old);
     // The new checker has no inline record yet.
     let inline = "module M0 = {\n  type t = int\n}\nmodule M = {\n  \
         type t<'a> = A({x: 'a, y?: int}) | B(array<'a>)\n  \

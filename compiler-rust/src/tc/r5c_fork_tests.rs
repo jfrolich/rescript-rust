@@ -44,7 +44,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// What a build reads of a compiled unit.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Outcome {
     /// `exact_signature` of what the unit publishes.
     pub signature: String,
@@ -766,7 +766,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Coercion, HiddenMember, HiddenModule, LocalModule, Object};
+    use Missing::{Coercion, LocalModule, Object};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
@@ -809,13 +809,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let g = Far.tag", PolyVariant),
         ("let y = Far.o", Object),
         ("let f = (x: Far.t) => x", PolyVariant),
-        ("%%private(let x = 1)\nlet y = x", HiddenModule),
-        ("module N = {%%private(let x = 1)\nlet y = x}", HiddenModule),
-        ("module M = {let x = 1\nlet x = 2}", HiddenMember),
-        (
-            "module M = {module N = {let x = 1\nexternal x: int = \"x\"}}",
-            HiddenMember,
-        ),
         // In a module, at any depth.
         (
             "module M = {module N = {let x = #a}\nlet y = 1}",

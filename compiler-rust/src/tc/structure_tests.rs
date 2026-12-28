@@ -920,7 +920,7 @@ fn what_is_published() {
         ("module M = {let x = 1}\nlet y = 1", Some(3), None),
         ("module N = Dep\nlet y = N.v", Some(2), None),
         // A hidden module is no item, nor is what is in it.
-        ("%%private(let x = 1)", Some(0), Some(Missing::HiddenModule)),
+        ("%%private(let x = 1)", Some(0), None),
         (
             "let f = () => {module N = Dep\n1}",
             None,

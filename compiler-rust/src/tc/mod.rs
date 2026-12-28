@@ -277,6 +277,8 @@ mod r5c_gentype_module_tests;
 #[cfg(test)]
 mod r5c_gentype_tests;
 #[cfg(test)]
+mod r5c_hidden_tests;
+#[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
 mod r3_tests;
