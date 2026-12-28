@@ -2161,7 +2161,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<SigTask>(), 8);
         assert_eq!(std::mem::size_of::<Output>(), 104);
         assert_eq!(std::mem::size_of::<Visits>(), 8);
-        assert_eq!(std::mem::size_of::<Rebuild<'static>>(), 584);
+        assert_eq!(std::mem::size_of::<Rebuild<'static>>(), 600);
     }
 
     #[test]

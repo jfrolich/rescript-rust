@@ -30867,3 +30867,20 @@ reports a unit that has it.
   With it OCaml and the new checker say nothing. Today's checker says nothing without the second
   line, and warns with it. Held by
   `a_member_of_a_deprecated_unit_behind_its_name_has_todays_fault`.
+
+## AB — a type that has the name of a private row
+
+- **AB-1, kept.** A private open row `u` has a type `u#row` beside it, which nobody writes
+  (compiler/ml/typedecl.ml:1447-1484). A program can declare a type of that name itself:
+
+  ```rescript
+  type rec \"u#row" = array<t> and t = private [> #a] and u = private [> #b(t)]
+  let f = (x: t, y: u) => (x, y)
+  ```
+
+  OCaml and both checkers accept it, with the same JavaScript. What the two checkers publish
+  has another fingerprint: they differ in which declaration starts the recursive group. A build
+  that changes from one checker to the other checks the units that use it again.
+  With the written type in an item of its own before the private one,
+  `type \"t#row" = int` and `type t = private [> #a]`, OCaml and both checkers refuse the unit with
+  the same message; after it, all accept it and publish the same.

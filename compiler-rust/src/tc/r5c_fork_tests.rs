@@ -1472,6 +1472,40 @@ fn quadratic_shapes() {
     }
 }
 
+/// The name of an open row is a read of its type (`unit_reads::Collector::ty`), and here
+/// nothing else names `Far.t`.
+#[test]
+fn the_name_of_a_row_is_read() {
+    let mut library = Library::new(&[("Far", "type t = [#a | #b(int)]\ntype p<'a> = [#c('a)]")]);
+    let mid = "external w: [> Far.t] = \"w\"\nexternal q: [> Far.p<int>] = \"q\"";
+    library
+        .add("Mid", mid, &options(CheckerChoice::Old, &[], "-a"))
+        .expect("Mid");
+    let texts = [
+        "let f = () => Mid.w",
+        "let f = () => (Mid.q, 1)",
+        "let f = x => switch (x, Mid.w) { | (#a, #a) => 1 | _ => 2 }",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+    for text in texts {
+        let new = options(CheckerChoice::New, &[], "-a");
+        let (outcome, _) = outcome(&library.registry, &new, false, text).expect(text);
+        let name = if text.contains(".q") {
+            "\"p\""
+        } else {
+            "\"t\""
+        };
+        assert!(
+            outcome
+                .reads
+                .iter()
+                .any(|read| read.contains("Far") && read.contains(name)),
+            "{text}: {:?}",
+            outcome.reads
+        );
+    }
+}
+
 #[test]
 fn a_tag_compiles_as_todays() {
     let library = Library::new(&[

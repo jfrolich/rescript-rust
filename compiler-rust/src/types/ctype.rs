@@ -9016,6 +9016,26 @@ fn has_cached_expansion(ctx: &TypeContext, path: &Path, mut memo: AbbrevMemoRef)
     }
 }
 
+/// What OCaml's `unify3` does before the parts of two types are unified
+/// (ctype.ml:2328-2332): in Expression mode `t1` is linked to `link_to`, the
+/// other type as it was written. In Pattern mode nothing is linked, the pair is
+/// only remembered (`unify` did): an equation the parts add holds in one case,
+/// and a link would make the matched type itself equal for the others.
+/// Cost: the occurrence check, one walk over `t2`, in Expression mode only.
+fn link_before_parts(
+    ctx: &TypeContext,
+    state: &UnifyState,
+    t1: TypeExprRef,
+    t2: TypeExprRef,
+    link_to: TypeExprRef,
+) -> TypeResult<()> {
+    if state.mode == UnifyMode::Expression {
+        occur_check(ctx, state.env(), state.mode, t1, t2)?;
+        link_type(ctx, t1, link_to);
+    }
+    Ok(())
+}
+
 /// Internal unification logic: OCaml's `unify3` (compiler/ml/ctype.ml:2304-2440)
 /// on `t1` against `t2`, reached directly or through the expansion cases.
 /// The arms that link `t1` before the children link it to `link_to`: OCaml's
@@ -9198,13 +9218,7 @@ fn unify_types(
             let ret1 = *ret1;
             let ret2 = *ret2;
 
-            // ctype.ml:2197-2201: in Expression mode unify3 runs
-            // `occur !env t1' t2'` before linking and unifying children.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            // OCaml links t1' to the original t2 (`link_to`) before recursively unifying children.
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
             let result = (|| {
                 for (arg1, arg2) in ctx.type_args(args1).iter().zip(ctx.type_args(args2).iter()) {
                     unify(ctx, state, arg1.typ, arg2.typ)?;
@@ -9230,13 +9244,7 @@ fn unify_types(
                 .zip(ctx.type_list(tl2).iter())
                 .collect();
 
-            // ctype.ml:2197-2201: in Expression mode unify3 runs
-            // `occur !env t1' t2'` before linking and unifying children.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            // OCaml links t1' to the original t2 (`link_to`) BEFORE recursing into children
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
 
             let result = (|| {
                 for (a, b) in pairs {
@@ -9449,13 +9457,7 @@ fn unify_types(
             let vars1 = ctx.type_list(*vars1);
             let vars2 = ctx.type_list(*vars2);
 
-            // ctype.ml:2197-2201: in Expression mode unify3 runs
-            // `occur !env t1' t2'` before linking and unifying children.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            // OCaml links t1' to the original t2 (`link_to`) BEFORE recursing into children
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
 
             // ctype.ml unify3: `Tpoly (t1, []), Tpoly (t2, []) -> unify env
             // t1 t2 | Tpoly (t1, tl1), Tpoly (t2, tl2) -> enter_poly !env
@@ -9474,10 +9476,7 @@ fn unify_types(
         }
 
         // Nil types (for objects)
-        (TypeDesc::Tnil, TypeDesc::Tnil) => {
-            link_type(ctx, t1, link_to);
-            Ok(())
-        }
+        (TypeDesc::Tnil, TypeDesc::Tnil) => link_before_parts(ctx, state, t1, t2, link_to),
 
         // Variant types
         (TypeDesc::Tvariant(row1), TypeDesc::Tvariant(row2)) => {
@@ -9500,9 +9499,7 @@ fn unify_types(
             // ctype.ml:2400-2411: in Pattern mode a row clash is undone and
             // retried as a constructor mismatch: both sides are reified and,
             // when generating equations, only their compatibility is tested.
-            // The snapshot also undoes the link of t1.
             let snap = ctx.snapshot_type_state();
-            link_type(ctx, t1, link_to);
             match unify_rows(ctx, state, &row1, &row2) {
                 Err(TypeError::Unify(_)) => {
                     ctx.restore_type_state(snap);
@@ -9528,13 +9525,7 @@ fn unify_types(
             let fields1 = *fields1;
             let fields2 = *fields2;
 
-            // ctype.ml:2197-2201: in Expression mode unify3 runs
-            // `occur !env t1' t2'` before linking and unifying children.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            // OCaml links t1' to the original t2 (`link_to`) BEFORE recursing into children
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
 
             let result = unify_object_fields(ctx, state, fields1, fields2);
             if matches!(result, Err(TypeError::Unify(_))) {
@@ -9567,13 +9558,7 @@ fn unify_types(
             let side2 = (ctx.get_level(t2), *path2, *lids2, *args2);
             let env = state.env().cloned().unwrap_or_else(Env::empty);
 
-            // ctype.ml:2330-2331: in Expression mode unify3 runs
-            // `occur !env t1' t2'` and links t1' to the original t2 before
-            // the arms.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
 
             // ctype.ml:2416-2424.
             let (result, compared) = unify_package(ctx, &env, side1, side2, |tl1, tl2| {
