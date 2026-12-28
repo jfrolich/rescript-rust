@@ -60,7 +60,9 @@ The record of a module is that of its last compile, from whichever root. What
 one root compiled is not done for another one: when a build compiles in a
 package that another root built last, the row of that root keeps which text of
 each module it had compiled (`texts`). Its next build compiles the modules that
-were compiled from another text since, and all that import one of them. Whether
+were compiled from another text since, and all that import one of them. The path
+of a source is part of its text, because the modules that import it name it. A
+root that has no row, because it is new or was away, has compiled none. Whether
 an interface changed cannot be told there, because its digest holds the module
 system of the root. A package that one root builds has no `texts`, and a build
 that compiles nothing writes none.

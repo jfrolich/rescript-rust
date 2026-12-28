@@ -113,7 +113,7 @@ pub struct Root {
     pub sources: String,
     /// Which text of each module this root compiled last, when another root
     /// compiled in the package since: one module a line after its digest
-    /// (`PackageState::digest_of_text`). `None` while the record is as this
+    /// (`PackageState::texts`). `None` while the record is as this
     /// root left it.
     pub texts: Option<String>,
 }
@@ -138,7 +138,8 @@ impl Roots {
     }
 
     /// The modules that another root compiled since `root` did, from a text
-    /// that `root` has not compiled.
+    /// that `root` has not compiled: all of them for a root that never built
+    /// the package as it is configured now, or that was away and is a new one.
     /// Cost: nothing when `root` was the last to compile in the package, else
     /// O(modules of the package).
     pub fn compiled_elsewhere<'a>(
@@ -147,18 +148,22 @@ impl Roots {
         root: &BuildRoot,
         record: &'a PackageState,
     ) -> AHashSet<&'a String> {
-        let Some(texts) = self
-            .rows
-            .get(&key(package, root))
-            .and_then(|row| row.texts.as_ref())
-        else {
+        if !self.configured_as(package, root) {
+            // The JavaScript of a prebuilt package does not come from a build.
+            return if package.prebuilt {
+                AHashSet::new()
+            } else {
+                record.modules.keys().collect()
+            };
+        }
+        let Some(texts) = self.rows[&key(package, root)].texts.as_ref() else {
             return AHashSet::new();
         };
         let texts: AHashSet<&str> = texts.lines().collect();
         record
-            .modules
-            .keys()
-            .filter(|module| !texts.contains(text_line(record, module).as_str()))
+            .texts()
+            .filter(|(_, text)| !texts.contains(text.as_str()))
+            .map(|(module, _)| module)
             .collect()
     }
 
@@ -171,11 +176,7 @@ impl Roots {
             if *key == own {
                 row.texts = None;
             } else if !row.hash.is_empty() && row.texts.is_none() {
-                let texts: Vec<String> = record
-                    .modules
-                    .keys()
-                    .map(|module| text_line(record, module))
-                    .collect();
+                let texts: Vec<String> = record.texts().map(|(_, text)| text).collect();
                 row.texts = Some(texts.join("\n"));
             }
         }
@@ -301,10 +302,6 @@ pub fn implementations<'a>(sources: impl IntoIterator<Item = &'a PathBuf>) -> Ve
                 .is_some_and(helpers::is_implementation_file)
         })
         .collect()
-}
-
-fn text_line(record: &PackageState, module: &str) -> String {
-    format!("{} {module}", record.digest_of_text(module))
 }
 
 fn lines(sources: &[&Path]) -> String {

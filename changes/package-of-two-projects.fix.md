@@ -1,0 +1,1 @@
+- Fix a package that several projects use, when one of its sources moves to another folder: each project compiles its own modules that import it again.
