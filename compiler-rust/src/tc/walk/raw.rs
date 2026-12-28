@@ -125,7 +125,11 @@ impl<'a> Walker<'a> {
     /// unification can fail. `function` says that it is the code of a function, which
     /// does nothing when it is made (`internal.expansive`, whose name says the
     /// opposite, compiler/ml/typecore.ml:2037). One node at most.
+    ///
+    /// The type `_ => _` of the external is generalized (compiler/ml/typetexp.ml:756),
+    /// which forgets the expansions of names without arguments (ctype.ml:519). O(1).
     pub(super) fn raw(&mut self, node: ExprIdx, function: bool, walk: Walk) -> Flow {
+        self.annot.c.forget_simple_memo();
         let ty = match walk.expected.0 {
             NONE => variable(&mut self.annot.c.g),
             _ => self.instance_of(walk.expected),

@@ -311,7 +311,7 @@ pub(super) fn both_or_refused(
 /// [`both_or_refused`], and when the two differ, once more without the sharing of closed
 /// nodes in what is published (CHECKER_DEPARTURES.md, Z-1). The caller counts those, as
 /// this does not say why two nodes are one: the operand of an operator and a step of
-/// today's checker are known, and so is a statement of type `unit`, which is to be repaired (Z-2).
+/// today's checker are known.
 pub(super) fn both_but_for_sharing(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
@@ -455,6 +455,138 @@ fn equal_names_are_shared_otherwise() {
             both(registry, options.clone(), false, text).is_err(),
             "{text}"
         );
+    }
+}
+
+/// `f` with a parameter and a result that are one node, and with two equal ones.
+const ONE_NODE: &str = "value f: &0((&1(Json.t)) => @1)\n";
+const TWO_NODES: &str = "value f: &0((&1(Json.t)) => &2(Json.t))\n";
+
+/// A library whose `Enc.string` answers a name without arguments that is an abbreviation,
+/// and functions that take a function before such an answer.
+fn encoders(options: &CompilerOptions) -> Library {
+    let mut library = Library::new(&[
+        ("Real", "type t = Null | Text(string)"),
+        ("Json", "type t = Real.t"),
+    ]);
+    let enc = "external string: string => Json.t = \"%identity\"
+external run: (string => unit) => unit = \"r\"
+let same = (a: 'a, b: 'a) => ()
+type opt = {x?: int}
+type v = A | B
+external then: (string => unit, 'a) => 'a = \"a\"
+external with: (string => unit, 'b, 'a) => 'a = \"b\"
+external option: (string => unit, option<int>, 'a) => 'a = \"c\"
+external list: (string => unit, list<int>, 'a) => 'a = \"d\"
+external record: (string => unit, opt, 'a) => 'a = \"e\"
+external constant: (string => unit, v, 'a) => 'a = \"f\"
+external after: ('b, 'a) => 'a = \"g\"
+external o: option<int> = \"h\"";
+    library.add("Enc", enc, options).expect("a library");
+    library
+}
+
+/// Where OCaml's own steps expand equal types and so forget a name that the new checker
+/// keeps (CHECKER_DEPARTURES.md, Z-2): the check of a match, in the scope of its patterns
+/// (compiler/ml/parmatch.ml:198), and the `option` that a function makes a second time
+/// (typecore.ml:4000-4003). OCaml's nodes are read from its `.cmi`.
+#[test]
+fn a_match_and_an_optional_parameter_keep_a_name() {
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let library = encoders(&options);
+    let registry = &library.registry;
+    let body = "Enc.same(a, Enc.string(\"\"))";
+    for (first, departs) in [
+        (
+            format!("switch Enc.o {{ | Some(x) => {body} | None => () }}"),
+            true,
+        ),
+        (
+            format!("switch Enc.o {{ | Some(_) => {body} | None => () }}"),
+            false,
+        ),
+        (
+            format!("switch Enc.o {{ | Some(_) => {{ let w = 1; {body} }} | None => () }}"),
+            true,
+        ),
+        (
+            format!("switch Enc.o {{ | Some(x) => {body} | _ => () }}"),
+            false,
+        ),
+        (format!("(~k=1) => {body}"), true),
+        (format!("(~k=?) => {body}"), true),
+        (format!("(~k) => {body}"), false),
+    ] {
+        let text = format!("let f = a => Enc.after({first}, Enc.string(\"\"))");
+        for checker in [CheckerChoice::Old, CheckerChoice::New] {
+            let on = CompilerOptions {
+                checker,
+                ..options.clone()
+            };
+            let unit = outcome(registry, &on, false, &text).expect(&text).0;
+            let two = departs && checker == CheckerChoice::Old;
+            let nodes = if two { TWO_NODES } else { ONE_NODE };
+            assert!(unit.signature.contains(nodes), "{text}\n{}", unit.signature);
+        }
+        let same = both_but_for_sharing(registry, options.clone(), false, &text);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!(
+            (same.road, same.sharing, same.error),
+            (Road::New, departs, None),
+            "{text}"
+        );
+    }
+}
+
+/// Which names are one node after a function that has a scope of its own: an instance
+/// links to the node the expansion memo holds (compiler/ml/ctype.ml:779), and OCaml
+/// forgets that at the next expansion in another environment (1163), also where there is
+/// nothing to expand. Whether the two `t` are one is read from OCaml's `.cmi`.
+///
+/// Wrong bodies: `Walker::leave_statement`, `Walker::construct_types` and, for `{}`,
+/// `Walker::enter_record` without `Checker::check_env`, and `Walker::raw` without
+/// `Checker::forget_simple_memo`.
+#[test]
+fn a_scope_that_is_left_shares_no_name() {
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let library = encoders(&options);
+    let same = "e => Enc.same(a, Enc.string(e))";
+    let end = "Enc.string(\"\")";
+    for (body, shared) in [
+        // A statement.
+        (format!("{{ Enc.run({same}); {end} }}"), false),
+        (
+            format!("{{ Enc.run({same}); Enc.run({same}); {end} }}"),
+            false,
+        ),
+        (
+            format!("{{ while false {{ Enc.run({same}) }}; {end} }}"),
+            false,
+        ),
+        (
+            format!("{{ for _ in 0 to 1 {{ Enc.run({same}) }}; {end} }}"),
+            false,
+        ),
+        (format!("{{ Enc.same(a, Enc.string(\"\")); {end} }}"), true),
+        // An argument between them.
+        (format!("Enc.then({same}, {end})"), true),
+        (format!("Enc.with({same}, 1, {end})"), true),
+        (format!("Enc.constant({same}, A, {end})"), true),
+        (format!("Enc.option({same}, None, {end})"), false),
+        (format!("Enc.option({same}, Some(1), {end})"), false),
+        (format!("Enc.list({same}, list{{}}, {end})"), false),
+        (format!("Enc.record({same}, {{}}, {end})"), false),
+        (format!("Enc.with({same}, %raw(\"1\"), {end})"), false),
+    ] {
+        let text = format!("let f = a => {body}");
+        let same = both(&library.registry, options.clone(), false, &text);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!(same.road, Road::New, "{text}");
+        let unit = outcome(&library.registry, &options, false, &text)
+            .expect("compiled")
+            .0;
+        let ocaml = if shared { ONE_NODE } else { TWO_NODES };
+        assert!(unit.signature.contains(ocaml), "{text}\n{}", unit.signature);
     }
 }
 
@@ -2111,12 +2243,11 @@ fn a_name_for_a_unit_reads_it_when_a_member_is_read() {
     none_differs(&wrong);
 }
 
-/// A fault of today's checker (CHECKER_DEPARTURES, AA-1): below an alias of an alias in a
-/// module of the unit it names a type by what the alias stands for. The new checker names it
-/// as OCaml does. When today's is repaired this test fails: then it is to be a program of
-/// [`MODULES`].
+/// A type below an alias of an alias in a module of the unit is named by the path it is read
+/// at, as in OCaml (`prefix_idents`, compiler/ml/env.ml:1506-1555), and not by what the alias
+/// stands for (`Low.M2.q`).
 #[test]
-fn a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault() {
+fn a_type_below_an_alias_of_an_alias_in_a_module_is_named_as_it_is_read() {
     let library = Library::new(&[(
         "Low",
         "module M2 = {type q = int\nlet z: q = 7}\nmodule A1 = M2\nmodule M0 = {module A0 = A1}\nmodule A2 = M0.A0",
@@ -2132,15 +2263,9 @@ fn a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault() {
     let new = of(CheckerChoice::New);
     assert!(compiled(), "by the new road");
     assert_eq!(old.javascript, new.javascript);
-    let lines = old.signature.lines().zip(new.signature.lines());
-    let differ: Vec<_> = lines.filter(|(old, new)| old != new).collect();
-    assert_eq!(
-        differ,
-        [
-            ("  let x: Low.M2.q", "  let x: M1.A4.q"),
-            ("value x: &0(Low.M2.q)", "value x: &0(^M1.A4.q)"),
-        ]
-    );
+    assert_eq!(old.signature, new.signature);
+    let named = new.signature.lines().any(|line| line == "  let x: M1.A4.q");
+    assert!(named, "{}", new.signature);
 }
 
 /// A fault of today's checker (CHECKER_DEPARTURES, AA-2): below `-no-alias-deps` it says of a

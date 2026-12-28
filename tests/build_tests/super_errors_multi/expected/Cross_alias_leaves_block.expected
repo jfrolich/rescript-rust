@@ -1,0 +1,13 @@
+We've found a bug for you!
+  /.../fixtures/Cross_alias_leaves_block/Main.res:6:15
+
+  4 │   K.v2
+  5 │ }
+  6 │ let _: unit = x
+  7 │ 
+
+  This has type: Units.M1.t2
+  But it's expected to have type: unit
+
+  - Did you mean to assign this to a variable?
+  - If you don't care about the result of this expression, you can assign it to _ via let _ = ... or pipe it to ignore via expression->ignore

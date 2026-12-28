@@ -43,6 +43,8 @@ impl<'a> Walker<'a> {
         self.annot.c.g.end_def();
         let known = self.node_of(typed.ty);
         if known.tag() == CONSTR && known.a == UNIT {
+            // `expand_head` (4784), which for `unit` does only this.
+            self.annot.c.check_env();
             return Ok(());
         }
         if warns {

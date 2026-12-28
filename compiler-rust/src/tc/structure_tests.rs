@@ -55,86 +55,6 @@ fn new(side: &mut NewSide, text: &str) -> Result<(), Stop> {
 struct LetThrough {
     /// Further texts of warning 8 (CHECKER_DEPARTURES.md, W-1).
     texts: usize,
-    /// Units where [`todays_name_of_an_alias`] is the difference.
-    names: usize,
-}
-
-/// Whether two texts of values are the same but for the type `t2` of [`LIBRARY`] read
-/// through its `module M2 = M1`: OCaml names it by the alias (`M2.t2`), as the new checker
-/// does, and today's by the module (`Dep.M1.t2`). The new name is `Dep.M2.t2`, or starts
-/// with a module the program binds once, at its top and as an alias: one bound further in
-/// has ended, and its name would be a fault. Nor is a name let through in a program with
-/// a cell, which can be older than the alias. To be removed when today's names it so too.
-/// O(the texts).
-fn todays_name_of_an_alias(program: &str, old: &Verdict, new: &Verdict) -> bool {
-    let (Verdict::Accepted(old), Verdict::Accepted(new)) = (old, new) else {
-        return false;
-    };
-    fn words(text: &str) -> Vec<&str> {
-        text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
-            .collect()
-    }
-    let without = |text: &str| -> String {
-        let mut kept = text.to_string();
-        let mut names = words(text);
-        // The longest first: one can end in another.
-        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-        for name in names.into_iter().filter(|name| name.ends_with(".t2")) {
-            kept = kept.replace(name, "?");
-        }
-        kept
-    };
-    let alias_at_the_top = |name: &str| {
-        let bound = format!("module {name} = ");
-        let mut places = program.match_indices(&bound).map(|(at, _)| at);
-        let (Some(at), None) = (places.next(), places.next()) else {
-            return false;
-        };
-        let before = &program[..at];
-        before.matches('{').count() == before.matches('}').count()
-            && !program[at + bound.len()..].starts_with('{')
-            && !program.contains("ref(")
-    };
-    let allowed = |name: &str| {
-        name == "Dep.M2.t2"
-            || name == "M2.t2" && alias_at_the_top("M2")
-            || name
-                .strip_suffix(".M2.t2")
-                .is_some_and(|first| !first.contains('.') && alias_at_the_top(first))
-    };
-    let (olds, news) = (words(old), words(new));
-    without(old) == without(new)
-        && olds.len() == news.len()
-        && olds
-            .iter()
-            .zip(news)
-            .all(|(&old, new)| old == new || old == "Dep.M1.t2" && allowed(new))
-}
-
-#[test]
-fn only_the_name_of_an_alias_that_is_there_is_let_through() {
-    let value = |name: &str| Verdict::Accepted(format!("value v: &0({name})"));
-    for (program, name, allowed) in [
-        ("let v = Dep.M2.v2", "Dep.M2.t2", true),
-        ("module M2 = Dep.M2\nlet v = M2.v2", "M2.t2", true),
-        ("module L = Dep\nlet v = L.M2.v2", "L.M2.t2", true),
-        ("let v = {module L = Dep\nL.M2.v2}", "L.M2.t2", false),
-        ("let v = {module M2 = Dep.M2\nM2.v2}", "M2.t2", false),
-        (
-            "module L = Dep\nlet v = {module L = Dep\nL.M2.v2}",
-            "L.M2.t2",
-            false,
-        ),
-        ("module M2 = {type t2 = D}\nlet v = M2.D", "M2.t2", false),
-        ("module L = Dep\nlet v = L.M1.v2", "L.M1.t2", false),
-        ("let v = ref(N)\nmodule L = Dep", "L.M2.t2", false),
-        ("let v = Dep.v0", "Dep.t0", false),
-    ] {
-        let found = todays_name_of_an_alias(program, &value("Dep.M1.t2"), &value(name));
-        assert_eq!(found, allowed, "{program}: {name}");
-    }
-    let (old, new) = (value("Dep.M1.t2, int"), value("Dep.M2.t2, string"));
-    assert!(!todays_name_of_an_alias("", &old, &new));
 }
 
 /// What differs between the checkers in a unit both accept: the types of the values,
@@ -147,9 +67,7 @@ fn difference(
 ) -> Option<String> {
     let old = old_values_in(&library.registry, &[], text);
     let new = new_values(side, text, Ways::default());
-    if old != new && todays_name_of_an_alias(text, &old, &new) {
-        let_through.names += 1;
-    } else if old != new {
+    if old != new {
         return Some(format!("{text}\n  today {old:?}\n  new   {new:?}"));
     }
     let old = todays_reports(library, &[], text);
@@ -222,10 +140,9 @@ fn compare_generated_units() {
         }
     }
     println!(
-        "{} units: {accepted} accepted and compared, {refused} refused, {declined} declined, {unparsed} no program; {} further texts of warning 8 and {} names through an alias let through; {} differ",
+        "{} units: {accepted} accepted and compared, {refused} refused, {declined} declined, {unparsed} no program; {} further texts of warning 8 let through; {} differ",
         texts.len(),
         let_through.texts,
-        let_through.names,
         wrong.len()
     );
     println!("declined: {reasons:?}");
@@ -1589,105 +1506,83 @@ fn a_type_of_the_unit_through_an_alias_has_its_name() {
 /// its module declares itself; any other stays (OCaml's answer to each, by the error of a
 /// value given another type). Wrong bodies: every path; the last component only; the path
 /// of the declaration.
-///
-/// Today's checker renames too much of what a module in the aliased one says: the last
-/// two words of such a program are its name and OCaml's.
 #[test]
 fn a_path_below_an_alias_starts_where_its_module_does() {
     let library = Library::new(&[("Dep", "type t = D\nlet d = D")]);
     let mut side = library.worker();
     let nested = "module M = {type o = O\nmodule I = {type t = T(o)\nlet v = (T(O), O)}\nmodule J = {let v = I.T(O)}\nmodule K = I\nlet w = K.v}\n";
     let phantom = "module T = {type t = X}\nmodule M = {type outer = O\nmodule K = T\nmodule I = {type base = A | B\ntype s<'ty> constraint 'ty = base\ntype o<'ty> constraint 'ty = outer}\ntype d<'ty> constraint 'ty = I.base\ntype i<'ty> constraint 'ty = K.t\ntype j<'ty> constraint 'ty = T.t}\nmodule N = M\n";
-    for (before, value, names, todays) in [
+    for (before, value, names) in [
         (
             "module M = {type t = A\nlet v = A}\nmodule N = M\nmodule O = N\n",
             "O.v",
             &["O.t"][..],
-            None,
         ),
         (
             "module M = {type t = A\ntype pair = (t, t)\nlet v: pair = (A, A)}\nmodule N = M\n",
             "{let (a, _) = N.v\n[a, N.A]}",
             &["N.t"],
-            None,
         ),
-        (nested, "{module N = M\n()}", &[], None),
+        (nested, "{module N = M\n()}", &[]),
         (
             "NESTmodule N = M\n",
             "N.I.v",
             &["N.I.t", "M.o"],
-            Some(("N.o", "M.o")),
         ),
-        ("NESTmodule N = M.I\n", "N.v", &["N.t", "M.o"], None),
+        ("NESTmodule N = M.I\n", "N.v", &["N.t", "M.o"]),
         (
             "NESTmodule N = M\n",
             "N.J.v",
             &["M.I.t"],
-            Some(("N.I.t", "M.I.t")),
         ),
-        ("NESTmodule N = M.J\n", "N.v", &["M.I.t"], None),
-        ("NESTmodule N = M\n", "N.w", &["N.K.t"], None),
+        ("NESTmodule N = M.J\n", "N.v", &["M.I.t"]),
+        ("NESTmodule N = M\n", "N.w", &["N.K.t"]),
         (
             "NESTmodule W = {module N = M}\nmodule Z = W\n",
             "Z.N.K.v",
             &["Z.N.K.t", "M.o"],
-            Some(("Z.N.o", "M.o")),
         ),
         (
             "module M = {module B = Dep\nlet v = B.d}\nmodule N = M\n",
             "N.v",
             &["N.B.t"],
-            None,
         ),
         (
             "module M = {let v = Dep.d}\nmodule N = M\n",
             "N.v",
             &["Dep.t"],
-            None,
         ),
         (
             "module I = {type t = T}\nmodule K = I\nmodule M = {let v = K.T}\nmodule N = M\n",
             "N.v",
             &["K.t"],
-            None,
         ),
         (
             "module M = {type t<'a> = L('a)\nlet mk = x => L(x)}\nmodule N = M\n",
             "N.mk",
             &["N.t"],
-            None,
         ),
         (
             "module M = {type h = [#b | #c]\nlet v: h = #b}\nmodule N = M\n",
             "N.v",
             &["N.h"],
-            None,
         ),
         (
             "module M = {type o = O\ntype t = {a: o, b?: o}}\nmodule N = M\n",
             "x => (x.N.a, x.b)",
             &["N.t", "N.o"],
-            None,
         ),
         (
             "PHANmodule P = N\n",
             "(x: (N.I.s<'a>, N.I.o<'b>, N.d<'c>, N.i<'e>, N.j<'f>)) => x",
             &["N.I.base", "M.outer", "N.K.t", "T.t"],
-            Some(("N.outer", "M.outer")),
         ),
     ] {
         let before = before.replace("NEST", nested).replace("PHAN", phantom);
         let text = format!("{before}let f = {value}");
         assert!(today(&library, &text), "{text}");
         let found = difference(&library, &mut side, &text, &mut LetThrough::default());
-        match (todays, &found) {
-            (Some((name, ocamls)), Some(found)) => {
-                let (old, new) = found.split_once("\n  new   ").expect("both");
-                let (_, old) = old.split_once("\n  today ").expect("both");
-                assert_eq!(old.replace(name, ocamls), new, "{text}");
-            }
-            _ => assert_eq!((todays, &found), (None, &None), "{text}"),
-        }
+        assert_eq!(found, None, "{text}");
         let new = format!("{:?}", new_values(&mut side, &text, Ways::default()));
         for name in names {
             assert!(new.contains(name), "{text}\n  not {name}: {new}");
