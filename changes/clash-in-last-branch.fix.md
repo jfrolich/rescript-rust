@@ -1,0 +1,1 @@
+- Rust compiler: a type clash between the branches of an `if` or a ternary is reported at the last branch, not at the whole expression.

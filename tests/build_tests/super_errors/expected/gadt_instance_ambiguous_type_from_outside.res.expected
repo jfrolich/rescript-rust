@@ -1,0 +1,17 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/gadt_instance_ambiguous_type_from_outside.res[0m:[2m9:18-21[0m
+
+   7 [2m│[0m   mk(e2, x, vs)
+   8 [2m│[0m   switch (e0, e1, e2) {
+   [1;31m9[0m [2m│[0m   | (Refl, Refl, [1;31mRefl[0m) => 1
+  10 [2m│[0m   }
+  11 [2m│[0m }
+
+  This pattern matches values of type [1;31meq<a, a>[0m
+  but a pattern was expected which matches values of type [1;33meq<a, int>[0m
+  
+  The incompatible parts:
+    [1;31ma[0m [2m(defined as[0m [1;31mint[0m[2m)[0m vs [1;33mint[0m
+  This instance of int is ambiguous:
+  it would escape the scope of its equation

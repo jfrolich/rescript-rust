@@ -1,0 +1,58 @@
+Warning number 3
+  /.../fixtures/Cross_deprecated_module_type/User.res:1:20-27
+
+  1 │ module type Same = Legacy.S
+  2 │ module Constrained: Legacy.S = {
+  3 │   let x = 1
+
+  deprecated: Legacy.S
+  old type
+
+
+  Warning number 3
+  /.../fixtures/Cross_deprecated_module_type/User.res:2:21-28
+
+  1 │ module type Same = Legacy.S
+  2 │ module Constrained: Legacy.S = {
+  3 │   let x = 1
+  4 │ }
+
+  deprecated: Legacy.S
+  old type
+
+
+  Warning number 3
+  /.../fixtures/Cross_deprecated_module_type/User.res:5:22-29
+
+  3 │   let x = 1
+  4 │ }
+  5 │ module Functor = (X: Legacy.S) => {
+  6 │   let y = X.x
+  7 │ }
+
+  deprecated: Legacy.S
+  old type
+
+
+  Warning number 3
+  /.../fixtures/Cross_deprecated_module_type/User.res:8:23-32
+
+  6 │   let y = X.x
+  7 │ }
+  8 │ let unpack = (module(X: Legacy.S)) => X.x
+  9 │ 
+
+  deprecated: Legacy.S
+  old type
+
+
+  Warning number 3
+  /.../fixtures/Cross_deprecated_module_type/User.res:8:23-32
+
+  6 │   let y = X.x
+  7 │ }
+  8 │ let unpack = (module(X: Legacy.S)) => X.x
+  9 │ 
+
+  deprecated: Legacy.S
+  old type

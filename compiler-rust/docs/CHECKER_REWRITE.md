@@ -3355,10 +3355,7 @@ why (UNTIL_R3S, EXPLAINED_UNTIL_R3S, EXPLAINED_OLD_DIFFERS; decisions
 agrees, read the ctype.ml lines of the arm first. If your code does
 what they say, stop and report the seed with the lines: do not copy
 the old checker, and do not edit a list yourself. The old checker is
-not a judge of a pattern unification that succeeds on two structures
-(decision 62), and `differential::old_judges` already ends a case
-before one; a seed that differs there means old_judges missed a link:
-report it.
+a judge of every pattern unification (decision 62).
 
 Report the same five bench operations as R3h, before and after. No
 target is set (decision 46).
@@ -5802,13 +5799,13 @@ the reviews above left owed; every test named runs today.
     pattern_unification` (the self-test: the fixed program and 300
     generated cases with the pattern unifications taken out agree),
     `old_side_of_the_pattern_plan_is_not_vacuous` (observed, 1,200
-    cases: 950 pattern unifications that succeed and 493 that fail
-    among the judged operations; 130 cases end with an equation, 3 with
-    two, 183 with a reified type) and
+    cases: 1,027 pattern unifications that succeed and 510 that fail;
+    162 cases end with an equation, 18 with two, 196 with a reified
+    type) and
     `generated_cases_find_a_pattern_unification_in_expression_mode` (the
-    wrong side needs nothing of R3h: of 228 cases with a pattern
-    unification it is reported in 21 that have an equation on the old
-    side and in 58 where only it fails).
+    wrong side needs nothing of R3h: of 239 cases with a pattern
+    unification it is reported in 28 that have an equation on the old
+    side and in 67 where only it fails).
 
 62. **What the old checker does in pattern mode, and where it is a
     judge.** Observed on `differential::tests::PATTERN_PROGRAM`; each
@@ -5852,25 +5849,25 @@ the reviews above left owed; every test named runs today.
       the equations a failed one added.
     - *Rows* (a judge):
       `old_checker_accepts_rows_that_clash_and_are_compatible`.
-    - *Two structures unified in pattern mode are ONE node on the old
-      side* (NOT a judge):
-      `old_checker_links_the_structures_a_pattern_unification_unifies`.
-      OCaml records the pair as assumed equal and links neither
+    - *Two structures unified in pattern mode stay two nodes* (a judge):
+      `old_checker_does_not_link_the_structures_a_pattern_unification_
+      unifies`. OCaml records the pair as assumed equal and links neither
       (`Pattern -> add_type_equality t1' t2'`, ctype.ml:2327-2331). The
-      old checker links them: two tuples of two instances are one node
-      afterwards, and of `[#A(n0) | #B]` against `[#A(int) | #B]` the
-      left row prints `int`: a type equal only under the equations of
-      one case has become the other for good. Three source programs
-      were tried (a constructor whose result names a tuple, the same
-      through a tuple pattern, the same through an abbreviation) and
-      both compilers accept all three: no source program is known that
-      shows it. `differential::old_judges` gives the number of
-      operations of a case before the first pattern unification that
-      succeeds and leaves a structure reachable from an operand a link;
-      `compare` runs both sides on that prefix under `PATTERN` (observed:
-      64 of 1,200 cases are cut). So the generated cases judge failures
-      of structure pairs in pattern mode and never their success; the
-      hand-built tests of 8.9 do, from the OCaml lines.
+      old checker linked them until a program showed it: of
+      `(type a b, p: eq<(b, int), (a, int)>, q: g<a>) => switch (p, q)
+      { | (Refl, S(_)) => 1 | _ => 2 }` it refused a clause OCaml accepts,
+      because a type equal only under the equations of one case had
+      become the other for good; the same with two arrows. The generated
+      cases now judge pattern unifications that succeed on two
+      structures too.
+    - *Every pattern case has an instance scope at the level of its
+      equations* (`differential::open_instance_scopes`), as `init_env`
+      opens one before any pattern (typecore.ml:4818-4826).
+      `Env.add_gadt_instances` fails without one (env.ml:1462-1466), and
+      OCaml and the old checker test the level of an expansion only while
+      a scope is open (ctype.ml:1219-1227), the new one always. So an
+      equation without a scope is no state of a program, and the sides
+      differ there: `an_equation_without_a_scope_is_no_case`.
     - *Ambiguity is not checked on the old side* (NOT a judge, and not
       in R3h): OCaml refuses
       `type rec t<_> = Int: t<int>` /
@@ -5920,11 +5917,10 @@ questions of the sixth turn are decisions 72 to 76.
     judge of ambiguity where it traces. R3s also owns one thing that is
     not ambiguity: the memo of a nullary constructor while tracing
     (decision 79).
-73. **`old_judges` stays** (question 2). The old checker links two
-    structures in pattern mode and no source program shows it; the
-    hand-built tests judge a structure pair that succeeds in pattern
-    mode (`two_structures_are_assumed_equal_and_not_linked`,
-    `pattern_mode_at_ten_thousand`).
+73. **The old checker judges every pattern unification** (question 2;
+    decision 62). The hand-built tests of a structure pair that succeeds
+    in pattern mode (`two_structures_are_assumed_equal_and_not_linked`,
+    `pattern_mode_at_ten_thousand`) stay.
 74. **`free_univar` visits a node again for each context of a
     polymorphic type WITH bound variables, as OCaml does** (question 3;
     decision 59). Accepted; nothing changes.
@@ -6022,8 +6018,10 @@ questions of the sixth turn are decisions 72 to 76.
     the old side prints `po<int>`. Read from the two forms and the
     OCaml arm; why the old side differs was not traced, and no source
     program was tried (the difference is the text of a type in a
-    message after a failed lowering). Listed in
-    `EXPLAINED_OLD_DIFFERS`.
+    message after a failed lowering). Since every pattern case opens a
+    scope (decision 62) the cases are others: this seed agrees, and
+    8,000,063 of the plan with scopes shows the same difference
+    (`EXPLAINED_INSTANCES_DIFFER`); the explained pattern plan has none.
 79. **Until R3s the new side links the copy of a nullary constructor
     where OCaml, tracing, makes a node.** While an equation is in the
     environment `unify` traces GADT instances (`check_trace_gadt_
@@ -9213,7 +9211,9 @@ designed differs from OCaml, where one is known.
    pattern plan and 17,000,064 and 20,000,132 of the plan with scopes
    are therefore the NEW side's difference: `EXPLAINED_NEW_DIFFERS`
    (added, empty until the build) and `EXPLAINED_INSTANCES_DIFFER`
-   (renamed) say so. Decision 79's reading of 20,000,132 was nearer
+   (renamed) say so. (With a scope in every pattern case, decision 62,
+   the explained pattern plan has two more of this cause, 11,000,054 and
+   16,000,053.) Decision 79's reading of 20,000,132 was nearer
    than decision 110's.
    State: made in the review it names (on trunk).
 2. Made, built code: `expand_head` added the chain of instances in
@@ -10649,8 +10649,8 @@ now takes any (its doc comment names the three places).
 
 **The judge.** `generated_schemes_agree_with_todays_checker`: 17,000 generated
 cases of four plans, equal up to renaming with the sharing of nodes, cells and
-references, and levels. All agree but one seed (`DIFFERS` in
-`partial_tests.rs`, with its reason). How often
+references, and levels. All agree. (One seed differed, by a fault of
+today's checker, until every pattern case opened a scope: decision 62.) How often
 each arm was taken:
 
 | Arm | Times |
