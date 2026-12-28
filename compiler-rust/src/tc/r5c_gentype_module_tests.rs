@@ -23,7 +23,9 @@ const MODULES: &[&str] = &[
     "module M = {\n  @genType.import(\"./m\") external f: Far.u<_, int> => int = \"f\"\n  @genType.import(\"./m\") @module(\"./m\") external g: int => int = \"g\"\n}\n@genType let h = M.f",
     "type t = int\nmodule M = {\n  type t = string\n  @genType let f = (x: t) => x\n}\n@genType let g = (x: t, y: M.t) => (x, y)",
     "module M = {\n  type t = string\n}\nopen M\n@genType let g = (x: t) => x\n@genType type u = t",
+    "module M = {\n  @genType let x = 1\n}\n@genType let y = M.x",
     // An alias of another unit, of a module in one, and of a module of this unit.
+    "@genType module M = Far\n@genType let y = M.one",
     "module M = Far\n@genType let g = (x: M.t) => x",
     "module M = Far\nlet x = 1",
     "@genType module M = Far\n@genType let g = (x: M.u<int, M.mine>) => x",

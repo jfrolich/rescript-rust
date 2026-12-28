@@ -638,9 +638,6 @@ fn an_annotated_unit_with_a_missing_form_takes_the_old_road() {
         "@genType.import(\"./m\") external f: {\"x\": int} => int = \"f\"",
         "@genType.import(\"./m\") external f: Far.phantom<[#a], {\"x\": int}, int> => int = \"f\"",
         "@genType type t = [#a | #b(int)]",
-        "module M = {\n  @genType let x = 1\n}\n@genType let y = M.x",
-        // An alias is followed through the environment of its module.
-        "@genType module M = Far\n@genType let y = M.one",
     ];
     annotated(&library, &gentyped(&[]), &texts, Road::Old);
 }
