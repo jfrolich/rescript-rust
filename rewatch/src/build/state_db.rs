@@ -18,6 +18,7 @@
 //! not synced to disk for the same reason.
 
 use super::packages::Package;
+use super::roots::{Root, Roots};
 use ahash::AHashMap;
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags, params};
@@ -52,6 +53,7 @@ const SCHEMA_VERSION: i64 = 30;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE roots (config TEXT PRIMARY KEY, hash TEXT NOT NULL, layouts TEXT NOT NULL, sources TEXT NOT NULL, texts TEXT);
 CREATE TABLE sources (path TEXT PRIMARY KEY, module TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE modules (
     module TEXT PRIMARY KEY,
@@ -164,6 +166,8 @@ fn decode_imports(text: &str) -> Option<Vec<(String, u64)>> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PackageState {
     pub meta: BTreeMap<String, String>,
+    /// The roots that built the package, always all of them.
+    pub roots: Roots,
     /// Source path (relative to the package) to module name.
     pub sources: BTreeMap<PathBuf, String>,
     pub modules: BTreeMap<String, ModuleRow>,
@@ -189,6 +193,32 @@ pub struct PackageState {
     /// every recorded row missing from them is kept (see
     /// `incremental::current_record`).
     pub partial: bool,
+}
+
+impl PackageState {
+    /// Which text the recorded compile of `module` was of: a digest of the
+    /// times of its sources, and of whether it compiled. What it imported is
+    /// not in it, because the digest of an interface differs between roots
+    /// with other module systems (see `incremental::compute_module_inputs`).
+    pub fn digest_of_text(&self, module: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for kind in ["impl", "intf"] {
+            let source = self.deps.get(&format!("{module}:{kind}"));
+            hasher.update(&source.map_or(-1, |source| source.mtime).to_le_bytes());
+        }
+        let compiled = self
+            .modules
+            .get(module)
+            .is_some_and(|row| row.interface_digest.is_some());
+        hasher.update(&[u8::from(compiled)]);
+        hasher.finalize().to_hex()[..16].to_string()
+    }
+
+    /// Whether this is what a clean leaves (see
+    /// `compiler_info::verify_compiler_info_with`): the roots, and no build.
+    pub fn is_cleaned(&self) -> bool {
+        self.sources.is_empty() && self.meta.keys().all(|key| key == META_GENTYPE)
+    }
 }
 
 /// A stored interface to write: its content hash, encoded extras (`None` for
@@ -375,14 +405,9 @@ pub struct SourceDeps {
 
 pub const META_BUILD_STARTED_AT: &str = "build_started_at";
 pub const META_BUILD_OK: &str = "build_ok";
-/// The files the package's sources compile to under the configuration of
-/// the build that recorded it, relative to the package, one per line (see
-/// `incremental::expected_outputs`).
-pub const META_OUTPUTS: &str = "outputs";
-/// The root packages that built the package, one a line: the hash of the text
-/// of the root's configuration at its last build, and the path of that file
-/// (see `incremental::RootConfigs`).
-pub const META_ROOT_CONFIGS: &str = "root_configs";
+/// The extension of the files genType writes, empty without genType (see
+/// `roots::Roots::gentype`).
+const META_GENTYPE: &str = "gentype_extension";
 
 /// Run SQLite's process-wide initialization once, before any connection is
 /// opened. Opening the per-package databases from several worker threads at
@@ -453,6 +478,35 @@ fn read_meta_from(conn: &Connection) -> rusqlite::Result<BTreeMap<String, String
     rows.collect()
 }
 
+/// The recorded roots of the package, none when there is no readable database.
+pub fn read_roots(package: &Package) -> Roots {
+    open_existing(&path(package))
+        .and_then(|conn| read_roots_from(&conn, &read_meta_from(&conn).ok()?).ok())
+        .unwrap_or_default()
+}
+
+fn read_roots_from(conn: &Connection, meta: &BTreeMap<String, String>) -> rusqlite::Result<Roots> {
+    let mut stmt = conn.prepare("SELECT config, hash, layouts, sources, texts FROM roots")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get(0)?,
+            Root {
+                hash: row.get(1)?,
+                layouts: row.get(2)?,
+                sources: row.get(3)?,
+                texts: row.get(4)?,
+            },
+        ))
+    })?;
+    Ok(Roots {
+        rows: rows.collect::<rusqlite::Result<_>>()?,
+        gentype: meta
+            .get(META_GENTYPE)
+            .filter(|value| !value.is_empty())
+            .cloned(),
+    })
+}
+
 /// Everything recorded for the package, `None` when there is no readable
 /// database.
 pub fn read(package: &Package) -> Option<PackageState> {
@@ -465,8 +519,10 @@ pub fn read(package: &Package) -> Option<PackageState> {
         || {
             rayon::join(
                 move || -> rusqlite::Result<_> {
+                    let meta = read_meta_from(&conn)?;
+                    let roots = read_roots_from(&conn, &meta)?;
                     Ok((
-                        read_meta_from(&conn)?,
+                        (meta, roots),
                         read_sources(&conn)?,
                         read_parse_warnings(&conn)?,
                     ))
@@ -481,9 +537,10 @@ pub fn read(package: &Package) -> Option<PackageState> {
             )
         },
     );
-    let (meta, sources, parse_warnings) = meta_sources_warnings.ok()?;
+    let ((meta, roots), sources, parse_warnings) = meta_sources_warnings.ok()?;
     Some(PackageState {
         meta,
+        roots,
         sources,
         modules: modules.ok()?,
         parse_warnings,
@@ -679,6 +736,7 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
     // A partial record of a build that changed nothing keeps the recorded
     // build start, so a no-op build writes nothing.
     if rows_unchanged
+        && previous.roots == new.roots
         && previous.parse_warnings == new.parse_warnings
         && new.reads_updates.is_empty()
         && new.items_updates.is_empty()
@@ -715,6 +773,35 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
                     set_meta.execute(params![key, value])?;
                 }
             }
+
+            if previous.roots.gentype != new.roots.gentype {
+                set_meta.execute(params![
+                    META_GENTYPE,
+                    new.roots.gentype.as_deref().unwrap_or_default()
+                ])?;
+            }
+
+            let mut delete_root = tx.prepare("DELETE FROM roots WHERE config = ?1")?;
+            let mut set_root = tx.prepare(
+                "INSERT OR REPLACE INTO roots (config, hash, layouts, sources, texts) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            sync_rows(
+                &previous.roots.rows,
+                &new.roots.rows,
+                false,
+                |config| delete_root.execute(params![config]).map(drop),
+                |config, root| {
+                    set_root
+                        .execute(params![
+                            config,
+                            root.hash,
+                            root.layouts,
+                            root.sources,
+                            root.texts
+                        ])
+                        .map(drop)
+                },
+            )?;
 
             let mut delete_source = tx.prepare("DELETE FROM sources WHERE path = ?1")?;
             let mut set_source =

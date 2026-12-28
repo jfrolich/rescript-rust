@@ -12,6 +12,7 @@ pub mod parse;
 pub mod plan;
 pub mod pools;
 pub mod qos;
+pub mod roots;
 pub mod state_db;
 pub mod tooling;
 
@@ -425,13 +426,7 @@ fn initialize_build_with_mode(
     let source_map_args = project_context
         .get_root_config()
         .get_source_map_args(source_map_command);
-    // Read before `verify_compiler_info` may clean a package's build state.
     let metas = compiler_info::read_metas(&packages);
-    let recorded_outputs = if check_only {
-        Default::default()
-    } else {
-        clean::recorded_outputs(&metas)
-    };
     // A build cleans the packages another compiler or configuration built.
     // A check writes nothing, so it leaves them and reads no record of theirs.
     let (compiler_check, unreadable_records) = if check_only {
@@ -466,7 +461,6 @@ fn initialize_build_with_mode(
     );
     phase_mark("init:validate");
     build_state.check_only = check_only;
-    build_state.recorded_outputs = recorded_outputs;
     packages::parse_packages(&mut build_state)?;
     phase_mark("init:parse-packages");
 

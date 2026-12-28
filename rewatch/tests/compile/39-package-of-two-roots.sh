@@ -55,3 +55,97 @@ build first
 [[ -f "$root/shared/src/Shared.js" ]] || { error 'The new suffix was not used'; exit 1; }
 [[ ! -f "$root/shared/src/Shared.mjs" ]] || { error 'The output with the old suffix is still there'; exit 1; }
 success "Another suffix replaces the outputs of its project"
+
+runs() {
+  node --preserve-symlinks "$root/first/src/Main.${1}" > /dev/null || { error "$2: the first project does not run"; exit 1; }
+  node --preserve-symlinks "$root/second/src/Main.cjs" > /dev/null || { error "$2: the second project does not run"; exit 1; }
+}
+# Another text, the same meaning.
+change() {
+  printf '\n' >> "$root/$1/rescript.json"
+}
+
+# The configurations of both change, as after a pull. The order of the builds
+# makes no difference.
+for order in 'first second' 'second first'; do
+  read -r one other <<< "$order"
+  change first
+  change second
+  build "$one"
+  build "$other"
+  runs js "Both configurations changed, then $order"
+  build "$one"
+  runs js "Both configurations changed, then $order $one"
+done
+success "The configurations of both projects change"
+
+# The configuration of the package changes too: the record is started again.
+for order in 'first second' 'second first'; do
+  read -r one other <<< "$order"
+  build "$one"
+  change "$other"
+  build "$other"
+  build "$one"
+  change shared
+  build "$other"
+  runs js "The package's configuration changed, then $other"
+  change first
+  build first
+  build second
+  runs js "The package's configuration changed, then both"
+done
+success "The configuration of the package changes"
+
+gone() {
+  local file
+  for file in "$root"/shared/src/"$1".*js; do
+    [[ ! -e "$file" ]] || { error "$2: $(basename "$file") is still there"; exit 1; }
+  done
+}
+# A source takes its outputs for both projects with it.
+build first
+build second
+[[ -f "$root/shared/src/Other.js" && -f "$root/shared/src/Other.cjs" ]] || { error 'Other was not built'; exit 1; }
+rm "$root/shared/src/Other.res"
+build first
+gone Other 'A source was deleted'
+success "The outputs of a deleted source go for both projects"
+
+# A project that is not there loses nothing that has a source, and no more
+# than one that is there keeps the outputs of a deleted source.
+printf 'let value = 3\n' > "$root/shared/src/Third.res"
+build first
+build second
+mv "$root/second" "$root/away"
+build first
+mv "$root/away" "$root/second"
+runs js 'A project was away for one build'
+[[ -f "$root/shared/src/Third.cjs" ]] || { error 'The files of a project that was away are gone'; exit 1; }
+mv "$root/second" "$root/away"
+rm "$root/shared/src/Third.res"
+build first
+gone Third 'A source was deleted while a project was away'
+mv "$root/away" "$root/second"
+build second
+grep -q 'Compiled 0 modules' "$root/out" && { error 'A project that came back was not compiled'; exit 1; }
+runs js 'A project came back'
+success "A project that is moved away and back still runs"
+
+# What one project compiled is not done for the other.
+printf 'let value = 4\n' > "$root/shared/src/Shared.res"
+printf 'let more = Shared.value + 1\n' > "$root/shared/src/User.res"
+build first
+build second
+build first
+grep -q 'Compiled 0 modules' "$root/out" || { cat "$root/out"; error 'Two builds of the same text undo each other'; exit 1; }
+printf 'let value = "five"\n' > "$root/shared/src/Shared.res"
+printf 'let more = Shared.value\n' > "$root/shared/src/User.res"
+change second
+build second
+build first
+for file in Shared.js Shared.cjs; do
+  grep -q 'five' "$root/shared/src/$file" || { error "$file is of the text before the edit"; exit 1; }
+done
+build second
+grep -q 'Compiled 0 modules' "$root/out" || { cat "$root/out"; error 'Two builds of the same text undo each other'; exit 1; }
+success "Each project compiles an edit of the package"

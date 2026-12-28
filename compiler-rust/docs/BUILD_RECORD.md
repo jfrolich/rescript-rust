@@ -52,13 +52,58 @@ the one that was read:
   source can be saved while it is compiled, and a file can be replaced by an
   older one;
 - the configuration of the root package, by the hash of its text. The record
-  has one for each root that built the package, by the path of the file. A root
-  that is new or has another text compiles the package again and cleans
-  nothing: the outputs of the other roots are in the same folders.
+  has one for each root that built the package (`roots`). A root that is new or
+  has another text compiles the package again and cleans nothing: the outputs
+  of the other roots are in the same folders.
 
-The record lists the outputs of one root only: a build from another root with
-the same sources keeps that list, so it removes nothing. The outputs of the
-other root stay when their source goes.
+The record of a module is that of its last compile, from whichever root. What
+one root compiled is not done for another one: when a build compiles in a
+package that another root built last, the row of that root keeps which text of
+each module it had compiled (`texts`). Its next build compiles the modules that
+were compiled from another text since, and all that import one of them. Whether
+an interface changed cannot be told there, because its digest holds the module
+system of the root. A package that one root builds has no `texts`, and a build
+that compiles nothing writes none.
+
+## Which outputs a build removes
+
+A package can be built from several roots, each with its own suffix and output
+folders. The table `roots` has a row for each of them, by the path of the root's
+configuration relative to the package, so that a project that is moved or
+copied as a whole keeps its rows. A row holds the hash of the configuration's
+text, the output layouts (folder and suffix) and the sources of the package
+that the root compiled. Together they give the outputs of that root.
+
+A build writes only the row of its own root. It removes the files that all rows
+together gave before it and no longer give after it. So:
+
+- another suffix or folder of a root removes the old files of that root, unless
+  another row gives them too;
+- a source that is gone from the disk leaves every row, and its outputs for all
+  roots go, whichever root builds next. A source that this root alone leaves
+  out (a dev source, a feature) stays in the rows of the others;
+- another configuration of the package itself, or another compiler, cleans the
+  record. The rows stay without their hash: each root compiles the package
+  again, and its files stay until then;
+- the genType extension is one for all rows. The package says it, not the root.
+
+A root is gone when there is nothing at the path of its configuration. One that
+is there and cannot be read, or that is a broken link, is not gone. The next
+build moves the row of a gone root into the rows of the former roots, one for
+each layout, with the sources of all roots that had it. There are as many as
+there were layouts, not paths. The files stay as long as their source: a folder
+that was moved away for a moment may still use them. It follows that
+
+- a former root that comes back is a new root: it compiles the package again
+  and gets its own row, and the row of the former roots stays;
+- if it comes back with another suffix, its old files stay until their source
+  goes;
+- a root that drops a layout that former roots had too leaves those files.
+
+`rescript clean` removes the record and the files of the root it runs in. Those
+of other roots stay.
+
+## When a time says nothing
 
 Two writes can give a file one time while the clock of the file system stands
 still. A build waits, at most 16 ms in all, before it reads a source saved in

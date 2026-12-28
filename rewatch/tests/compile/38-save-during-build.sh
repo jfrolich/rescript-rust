@@ -123,6 +123,39 @@ writeConfig("esmodule");
 build();
 console.log("- ok: the configuration");
 
+// `Use` has its call to `Lib.twice` inlined, and its source map points into
+// `Lib`. A `Lib` saved once `Use` is written, while `Big` still compiles, moves
+// the lines the map gives.
+const writeLib = lines => fs.writeFileSync(at("src/Lib.res"),
+  `${flags}${"\n".repeat(lines)}external f: int => int = "ff"\nlet twice = a => f(a) + a\n`);
+const writeUse = value => fs.writeFileSync(at("src/Use.res"), `${flags}let used = Lib.twice(${value})\n`);
+async function moveLinesWhileCompiled() {
+  for (let tries = 1; tries <= 20; tries++) {
+    writeLib(0);
+    writeUse(60 + tries);
+    writeBig(60 + tries);
+    const child = spawn(executable, ["build"], {cwd: root, stdio: "ignore"});
+    const exited = new Promise(resolve => child.on("exit", resolve));
+    await until("the output of Use", () => has("src/Use.mjs", `ff(${60 + tries})`));
+    writeLib(tries);
+    const running = child.exitCode === null;
+    assert.equal(await exited, 0);
+    build();
+    const map = read("src/Use.mjs.map");
+    noOp("After a file that a source map points at was saved during a build");
+    fs.rmSync(at("src/Use.mjs"));
+    build();
+    assert.equal(map, read("src/Use.mjs.map"), "A source map kept the lines of a file saved during the build");
+    if (running) return;
+  }
+  throw new Error("No save came while Big was compiled");
+}
+await moveLinesWhileCompiled();
+fs.rmSync(at("src/Use.res"));
+fs.rmSync(at("src/Lib.res"));
+build();
+console.log("- ok: a file that a source map points at");
+
 const log = fs.openSync(at("watch.log"), "w");
 const watcher = spawn(executable, ["watch"], {cwd: root, stdio: ["ignore", log, log]});
 const stopped = new Promise(resolve => watcher.on("exit", resolve));
@@ -141,8 +174,8 @@ console.log("- ok: a watcher");
 // than the output and other than the one that was read; so is a file that an
 // older one replaced.
 fs.rmSync(at("src/Big.res"));
-fs.writeFileSync(at("src/Lib.res"), flags + 'external f: int => int = "ff"\nlet twice = a => f(a) + a\n');
-fs.writeFileSync(at("src/Use.res"), flags + "let used = Lib.twice(3)\n");
+writeLib(0);
+writeUse(3);
 fs.writeFileSync(at("src/Typed.res"), "let a = 1\nlet b = 2\n");
 fs.writeFileSync(at("src/Typed.resi"), "let a: int\nlet b: int\n");
 build();

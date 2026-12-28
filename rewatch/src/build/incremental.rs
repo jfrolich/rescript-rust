@@ -39,6 +39,7 @@
 
 use super::build_types::{BuildCommandState, Module, PendingReads, PointedFile, SourceType};
 use super::packages::Package;
+use super::roots;
 use super::state_db::{self, ItemDigests, ModuleRow, PackageState, SourceDeps, UnitReads};
 use crate::config::Config;
 use ahash::{AHashMap, AHashSet};
@@ -196,47 +197,6 @@ impl UnitDigests {
     }
 }
 
-/// The files the sources of `package_name` compile to under the current
-/// configuration, relative to the package: the JavaScript of every package
-/// spec and, with genType on, the generated TypeScript. Kept in the record so
-/// a later build can remove what a configuration change made obsolete (see
-/// `clean::remove_obsolete_outputs`).
-pub fn expected_outputs(build_state: &BuildCommandState, package_name: &str) -> Vec<String> {
-    let Some(package) = build_state.get_package(package_name) else {
-        return Vec::new();
-    };
-    let root_config = build_state.get_root_config();
-    let gentype_extension = package.config.gentype_config.as_ref().map(|gentype| {
-        gentype
-            .generated_file_extension
-            .as_deref()
-            .unwrap_or(".gen.tsx")
-            .to_string()
-    });
-    let mut outputs = Vec::new();
-    for module in build_state.modules.values() {
-        if module.package_name != package_name {
-            continue;
-        }
-        let SourceType::SourceFile(source_file) = &module.source_type else {
-            continue;
-        };
-        let source = &source_file.implementation.path;
-        for target in super::compile::js_output_targets_for_source(package, source, root_config) {
-            if let Ok(relative) = target.path.strip_prefix(&package.path) {
-                outputs.push(relative.to_string_lossy().into_owned());
-            }
-        }
-        if let (Some(extension), Some(stem)) = (&gentype_extension, source.file_stem()) {
-            let file = source.with_file_name(format!("{}{extension}", stem.to_string_lossy()));
-            outputs.push(file.to_string_lossy().into_owned());
-        }
-    }
-    outputs.sort();
-    outputs.dedup();
-    outputs
-}
-
 /// The build record to save for `package` after this build.
 pub fn current_record(
     build_state: &BuildCommandState,
@@ -252,28 +212,6 @@ pub fn current_record(
     let changed =
         previous.and_then(|previous| changed_modules(build_state, compiles, package_name, previous));
     record.partial = changed.is_some();
-    let root = build_state.get_root_config();
-    let mut root_configs = previous.map(RootConfigs::recorded).unwrap_or_default();
-    // The outputs follow from the sources, which a partial record keeps, and
-    // the configurations of the package and of the root. Those of the package
-    // are of the record (see `compiler_info`).
-    let recorded = previous
-        .filter(|previous| record.partial && previous.clean)
-        .and_then(|previous| previous.state.meta.get(state_db::META_OUTPUTS));
-    let outputs = match (recorded, root_configs.state_of(root)) {
-        (Some(recorded), RootState::AsRead) => recorded.clone(),
-        // The first build from this root leaves what the others made.
-        (Some(recorded), RootState::Unknown) if root_configs.any_exists() => recorded.clone(),
-        _ => expected_outputs(build_state, package_name).join("\n"),
-    };
-    root_configs.set(root);
-    record.meta.insert(
-        state_db::META_ROOT_CONFIGS.to_string(),
-        root_configs.encode(),
-    );
-    record
-        .meta
-        .insert(state_db::META_OUTPUTS.to_string(), outputs);
     if build_state
         .get_package(package_name)
         .is_some_and(|package| package.is_root)
@@ -526,72 +464,32 @@ pub fn current_record(
         .filter(|(_, (package, _))| package == package_name)
         .map(|(key, (_, text))| (key.clone(), text.clone()))
         .collect::<BTreeMap<_, _>>();
-    record
-}
-
-/// The configurations of the root packages that built a package, by the path of
-/// each: the root's configuration says which files a package compiles to, and
-/// how. A module compiled for another text of this root's configuration is
-/// compiled again. The package is not cleaned: it holds the outputs of the
-/// other roots too.
-#[derive(Debug, Default)]
-struct RootConfigs(BTreeMap<String, String>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RootState {
-    /// No recorded build came from this root.
-    Unknown,
-    /// The last one from this root had another configuration.
-    Changed,
-    AsRead,
-}
-
-impl RootConfigs {
-    fn recorded(record: &PackageRecord) -> Self {
-        let row = record.state.meta.get(state_db::META_ROOT_CONFIGS);
-        Self(
-            row.into_iter()
-                .flat_map(|row| row.lines())
-                .filter_map(|line| line.split_once(' '))
-                .map(|(hash, path)| (path.to_string(), hash.to_string()))
-                .collect(),
-        )
-    }
-
-    fn hash(root: &Config) -> String {
-        root.content_hash
-            .map(|hash| hash.to_hex().to_string())
-            .unwrap_or_default()
-    }
-
-    fn state_of(&self, root: &Config) -> RootState {
-        match self.0.get(&*root.path.to_string_lossy()) {
-            None => RootState::Unknown,
-            Some(hash) if *hash == Self::hash(root) => RootState::AsRead,
-            Some(_) => RootState::Changed,
+    if let Some(package) = build_state.get_package(package_name) {
+        let stored;
+        let state = match previous {
+            Some(previous) => &previous.state,
+            // The package was cleaned, or this is the retry with locations.
+            None => {
+                stored = state_db::read(package).unwrap_or_default();
+                &stored
+            }
+        };
+        let root = build_state.get_root_config();
+        let sources = if record.partial {
+            &state.sources
+        } else {
+            &record.sources
+        };
+        let sources = roots::implementations(sources.keys());
+        record.roots = state.roots.after_build(package, root, &sources);
+        // A build that compiled nothing leaves the record to the root whose
+        // compiles it holds.
+        let compiled = changed.is_none_or(|changed| !changed.is_empty());
+        if compiled || !state.roots.configured_as(package, root) {
+            record.roots.taken_over(package, root, state);
         }
     }
-
-    /// Whether one of the roots is still there. Cost: one lookup on disk each.
-    fn any_exists(&self) -> bool {
-        self.0.keys().any(|path| Path::new(path).exists())
-    }
-
-    /// Every module a build from `root` did not find as recorded is compiled
-    /// again or left without a digest, so this holds for all of them.
-    fn set(&mut self, root: &Config) {
-        self.0
-            .insert(root.path.to_string_lossy().into_owned(), Self::hash(root));
-    }
-
-    fn encode(&self) -> String {
-        let lines: Vec<String> = self
-            .0
-            .iter()
-            .map(|(path, hash)| format!("{hash} {path}"))
-            .collect();
-        lines.join("\n")
-    }
+    record
 }
 
 /// The time to record of a file this build read places of: for a source of
@@ -1434,7 +1332,8 @@ pub enum ModuleInputs {
     /// stale whatever its files say, and so is everything that depends on it.
     Unrecorded,
     /// A source, the root's configuration or a file its warnings or source map
-    /// point at is not the one that was read, or an output is missing.
+    /// point at is not the one that this root's last compile read, or an output
+    /// is missing.
     Changed,
     AsRead,
 }
@@ -1457,11 +1356,14 @@ fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, Mo
     let configured: AHashSet<&String> = previous
         .into_iter()
         .flat_map(|previous| &previous.packages)
-        .filter(|(_, record)| {
-            RootConfigs::recorded(record).state_of(root_config) == RootState::AsRead
+        .filter(|(name, record)| {
+            build_state
+                .get_package(name)
+                .is_some_and(|package| record.state.roots.configured_as(package, root_config))
         })
         .map(|(name, _)| name)
         .collect();
+    let elsewhere = compiled_elsewhere(build_state);
     build_state
         .modules
         .par_iter()
@@ -1478,6 +1380,7 @@ fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, Mo
                 Some(_) if package.prebuilt => ModuleInputs::AsRead,
                 Some(record)
                     if configured.contains(&module.package_name)
+                        && !elsewhere.contains(module_name)
                         && files_as_read(build_state, module_name, module, record)
                         && outputs_exist(module, package, root_config) =>
                 {
@@ -1490,6 +1393,49 @@ fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, Mo
         .collect::<Vec<_>>()
         .into_iter()
         .collect()
+}
+
+/// The modules whose JavaScript for this root is of an older text than the
+/// record, because another root compiled in the package since: those compiled
+/// from another text, and those that import one of them, directly or not.
+/// Cost: nothing when this root built all packages last (one lookup for each),
+/// else O(modules + recorded imports).
+fn compiled_elsewhere(build_state: &BuildCommandState) -> AHashSet<&String> {
+    let Some(previous) = build_state.previous_in_process.as_ref() else {
+        return AHashSet::new();
+    };
+    let root = build_state.get_root_config();
+    let mut found: AHashSet<&String> = AHashSet::new();
+    for (name, record) in &previous.packages {
+        if let Some(package) = build_state.get_package(name) {
+            found.extend(
+                record
+                    .state
+                    .roots
+                    .compiled_elsewhere(package, root, &record.state),
+            );
+        }
+    }
+    if found.is_empty() {
+        return found;
+    }
+    let mut importers: AHashMap<&str, Vec<&String>> = AHashMap::new();
+    for record in previous.packages.values() {
+        for (module_name, row) in &record.state.modules {
+            for (unit, _) in row.imports.iter().flat_map(|imports| imports.list()) {
+                importers.entry(unit).or_default().push(module_name);
+            }
+        }
+    }
+    let mut pending: Vec<&String> = found.iter().copied().collect();
+    while let Some(unit) = pending.pop() {
+        for importer in importers.get(unit.as_str()).into_iter().flatten() {
+            if found.insert(importer) {
+                pending.push(importer);
+            }
+        }
+    }
+    found
 }
 
 /// Whether the previous build left every module up to date, decided before

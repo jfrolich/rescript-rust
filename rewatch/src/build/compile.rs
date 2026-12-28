@@ -2305,17 +2305,7 @@ fn js_output_path_for_spec(
     root_config: &config::Config,
     spec: &config::PackageSpec,
 ) -> PathBuf {
-    let suffix = root_config.get_suffix(spec);
-    if spec.in_source {
-        let source_abs = helpers::ocaml_absname(&Path::new(&package.path).join(source_file_path));
-        helpers::get_source_file_from_rescript_file(&source_abs, &suffix)
-    } else {
-        let js_relative = helpers::get_source_file_from_rescript_file(source_file_path, &suffix);
-        Path::new(&package.path)
-            .join("lib")
-            .join(spec.get_out_of_source_dir())
-            .join(js_relative)
-    }
+    super::roots::OutputLayout::of(root_config, spec).output(&package.path, source_file_path)
 }
 
 /// The `-bs-package-output` specs every package of the build compiles with:
