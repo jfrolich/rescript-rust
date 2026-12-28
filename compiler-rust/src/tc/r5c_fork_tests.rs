@@ -1974,6 +1974,62 @@ fn opened_units() -> Library {
     ])
 }
 
+/// Records of other units: found directly, through one alias and two, behind an include, with
+/// parameters at two types in one unit, private, and with a name at run time.
+const FOREIGN_RECORDS: &[&str] = &[
+    "let x: Own.r = {a: 1, c: true}\nlet y = {...x, b: \"b\"}\nlet f = (r: Own.r) => (r.a, r.b)",
+    "let f = (r: One.O.r) => {...r, a: r.a}\nlet x: One.O.r = {a: 1, c: true}",
+    "let f = (r: Two.P.O.r) => {...r, a: r.a}\nlet x: Two.P.O.r = {a: 1, c: true}\nlet g = ({a, ?b}: Two.P.O.r) => (a, b)",
+    "module A = Own\nmodule B = A\nlet x: B.r = {a: 1, c: true}\nlet y: Own.r = {...x, a: 2}\nlet z = (x.a, y.a, x)",
+    "module A = Two.P\nlet f = (r: A.O.r, s: Own.r) => (r.a, s.a, {...s, c: r.c})",
+    "let x: Again.r = {a: 1, c: true}\nlet y: Own.r = x\nlet z = (x.a, y.b)",
+    "let x: Again.p<int> = {v: 1, w: [2]}\nlet y = {...x, w: []}",
+    "let x: Own.p<int> = {v: 1, w: [2]}\nlet y: Own.p<string> = {v: \"a\", w: []}\nlet f = (p: Own.p<'a>) => (p.v, p.w)\nlet z = (x.v, y.v, f(x), f(y))",
+    "let f = (r: Own.hidden) => (r.h, r)\nlet g = ({h}: Own.hidden) => h",
+    "let x: Own.named = {n: 1, m: 2}\nlet f = (r: Own.named) => {\n  r.m = r.n\n  switch r { | {n: 1, m} => m | {n} => n }\n}",
+    "let x: Own.In.r = {a: \"deep\"}\nlet y: Own.r = {a: 1, c: false}\nlet z = (x.a, y.a)",
+    "type r = {a: int}\nlet x: r = {a: 1}\nlet y: Own.In.r = {a: \"deep\"}\nlet z = (x.a, y.a)",
+];
+
+#[test]
+fn a_record_of_another_unit_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Own",
+            "type r = {a: int, b?: string, c: bool}\ntype p<'a> = {v: 'a, w: array<'a>}\ntype hidden = private {h: int}\ntype named = {@as(\"N\") n: int, mutable m: int}\nmodule In = {type r = {a: string}}",
+        ),
+        ("One", "module O = Own"),
+        ("Two", "module P = One"),
+        ("Again", "include Own"),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], FOREIGN_RECORDS);
+}
+
+/// The labels of a record of another unit are described once for all units: one that is not
+/// used costs a unit nothing but the depth of a search.
+#[test]
+fn the_labels_of_another_unit_are_not_described_again() {
+    let new = options(CheckerChoice::New, &[], "-a");
+    let [small, large] = [1_000, 10_000].map(|labels| {
+        let fields: String = (0..labels).map(|at| format!("a{at}?: int, ")).collect();
+        let library = Library::new(&[("Wide", &format!("type t = {{{fields}}}"))]);
+        let text = "let f = (r: Wide.t) => r.a7\nlet x: Wide.t = {a1: 2}";
+        [(); 2].map(|()| {
+            steps::scope(|| {
+                let registry = &library.registry;
+                compile_source_in_process(text, "Case.res", "Case", &new, registry, false, None)
+                    .unwrap();
+                assert!(compiled());
+            })
+        })
+    });
+    println!("{small:?} {large:?}");
+    // The first unit of a worker reads the other one. After it a name is searched for in the
+    // labels, in at most 4 steps more a time.
+    assert!(large[1] <= small[1] + 8 * 4, "{small:?} {large:?}");
+}
+
 /// The JavaScript with its map, what the unit reads, and what it publishes, also when the
 /// unit starts with an open of the command line.
 #[test]

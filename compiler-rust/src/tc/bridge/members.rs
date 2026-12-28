@@ -6,6 +6,7 @@ use super::types::Types;
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::{self, PrimitiveRepr};
 use crate::types::context::TypeContext;
+use crate::types::ctype::in_process_module_resolution_env;
 use crate::types::decl::{
     ConstructorDescription, LabelDescription, PrimKind, PrimitiveDescription, RecordRepresentation,
     TypeDeclarationRef, TypeKind, ValueDescription, ValueKind,
@@ -13,7 +14,8 @@ use crate::types::decl::{
 use crate::types::decl_loc::DeclLoc;
 use crate::types::env::Env;
 use crate::types::env_lazy::{constructors_of_type_path, label_family};
-use crate::types::path::Path;
+use crate::types::path::{Path, PathView};
+use crate::types::typecore::module_type_label_family;
 use std::sync::Arc;
 
 /// The members of the types one unit builds, reads or matches, described by the
@@ -33,7 +35,8 @@ pub(crate) struct Descriptions<'a> {
 
 /// A record that was asked for.
 struct Record {
-    /// The array `lbl_all` names.
+    /// The array `lbl_all` names: this unit's own, or the one the module of another unit
+    /// keeps, which is not copied.
     all: Arc<Vec<LabelDescription>>,
     /// Where its labels start in [`Descriptions::labels`].
     first: u32,
@@ -55,7 +58,9 @@ impl<'a> Descriptions<'a> {
     /// The label at `position` of record `owner`, a type index with the path
     /// `path`. Its `lbl_res` and `lbl_arg` are those of the declaration: a caller
     /// that needs the types of a use puts them in a copy. O(1), and
-    /// one copy the first time for a label; the first time for a type 1 step a label.
+    /// one copy the first time for a label. The first time for a type of the unit 1 step a
+    /// label; for one of another unit, whose labels the module it is in describes once for
+    /// all units, one lookup and a fill of 8 bytes a label.
     pub(crate) fn label(
         &mut self,
         owner: u32,
@@ -65,12 +70,7 @@ impl<'a> Descriptions<'a> {
         let first = &mut self.first[owner as usize];
         if *first == NONE {
             *first = self.records.len() as u32;
-            let (ctx, declared) = (self.ctx, declaration(self.ctx, self.env, path));
-            let result = ctx.new_generic_constr(path, declared.type_params.clone());
-            let all = label_family(result, &declared, declared.type_private, ctx, |_| {})
-                .expect("a label is of a record");
-            #[cfg(test)]
-            all.iter().for_each(|_| crate::tc::steps::tick());
+            let all = family(self.ctx, self.env, path);
             let start = self.labels.len();
             self.labels.resize(start + all.len(), None);
             self.records.push(Record {
@@ -116,6 +116,25 @@ impl<'a> Descriptions<'a> {
             _ => unreachable!("`{{}}` is of a record"),
         }
     }
+}
+
+/// The labels of the record type `path`, as [`Descriptions::label`] says.
+fn family(ctx: &TypeContext, env: &Env, path: Path) -> Arc<Vec<LabelDescription>> {
+    if let PathView::Pdot(..) = path.view() {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        let mut units = in_process_module_resolution_env(ctx);
+        let stored = module_type_label_family(&path, env, &mut units, ctx);
+        let labels = stored.and_then(|stored| ctx.label_family(stored));
+        return labels.unwrap_or_else(|| panic!("no labels of {}", path.name()));
+    }
+    let declared = declaration(ctx, env, path);
+    let result = ctx.new_generic_constr(path, declared.type_params.clone());
+    let all = label_family(result, &declared, declared.type_private, ctx, |_| {})
+        .expect("a label is of a record");
+    #[cfg(test)]
+    all.iter().for_each(|_| crate::tc::steps::tick());
+    all
 }
 
 /// The declaration of a type a member of the unit belongs to. One lookup by the
