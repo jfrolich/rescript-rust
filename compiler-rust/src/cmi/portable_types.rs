@@ -21,6 +21,7 @@ use std::sync::Arc;
 use crate::parse_arena::ParseArena;
 use crate::parser::longident::Longident;
 use crate::types::asttypes::{ArgLabel, Located};
+use crate::types::btype;
 use crate::types::context::TypeContext;
 use crate::types::decl::{
     ConstructorArguments, ConstructorDeclaration, ExtensionConstructor, LabelDeclaration,
@@ -248,6 +249,22 @@ impl PortablePersStruct {
 
 #[cfg(test)]
 impl PortablePersStruct {
+    /// As [`PortablePersStruct::with_published_graph`], of a copy of the unit in `ctx`
+    /// that `edit` changed first.
+    pub(crate) fn with_edited_graph<R>(
+        self: &Arc<Self>,
+        ctx: &TypeContext,
+        edit: impl FnOnce(&PersStruct),
+        read: impl FnOnce(&super::shared_reader::PublishedGraph) -> R,
+    ) -> R {
+        let ps = internalize_pers_struct(self.clone(), ctx);
+        edit(&ps);
+        let stamps = PublicationStamps::new(ctx, ps.ps_stamps);
+        let (graph, _) =
+            signature_builder::build(&ps, ctx, None, &stamps).expect("published graph");
+        read(&graph)
+    }
+
     /// O(1) plus `f`: the frozen graph of a unit published as one.
     pub(crate) fn with_shared_graph<R>(
         &self,
@@ -1690,8 +1707,10 @@ impl<'a, 'f, S: SignatureSink> TypeGraphSerializer<'a, 'f, S> {
         }
     }
 
+    /// The link is not written, so the field is what it leads to (`Btype.copy_row`,
+    /// compiler/ml/btype.ml:371).
     fn serialize_row_field(&mut self, rf: &RowField) -> PortableRowField {
-        match rf {
+        match &*btype::row_field_repr_ref(self.ctx, rf) {
             RowField::Rpresent(opt) => {
                 PortableRowField::Rpresent(opt.map(|t| self.serialize_type(t)))
             }

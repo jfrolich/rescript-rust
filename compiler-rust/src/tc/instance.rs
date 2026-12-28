@@ -95,7 +95,7 @@ pub struct Instances {
     /// The keys of `given`, in the order written, for [`Instances::reset`].
     keys: Vec<u64>,
     /// By [`module_key`] of a module: its instance; by instance and value, with
-    /// [`VALUE`]: the value's row of `WalkState::schemes`.
+    /// [`VALUE`]: the value's row of `ForeignTypes::values`.
     found: AHashMap<u64, u32>,
     /// The keys of `found`.
     found_keys: Vec<u64>,
@@ -197,17 +197,19 @@ impl Instances {
         }
     }
 
-    /// O(1), one probe: the scheme [`Instances::set_scheme`] kept, or [`NONE`].
-    pub fn scheme(&self, instance: u32, value: u32) -> u32 {
+    /// O(1), one probe: the row [`Instances::set_value`] kept, or [`NONE`].
+    pub fn value(&self, instance: u32, value: u32) -> u32 {
         let known = self.found.get(&key(instance, value | VALUE));
         known.copied().unwrap_or(NONE)
     }
 
-    /// Amortized O(1), one probe: the scheme of a value of the prototype.
-    pub fn set_scheme(&mut self, instance: u32, value: u32, scheme: u32) {
+    /// Amortized O(1), one probe: the row of a value of the prototype.
+    /// Of another unit's, that of `ForeignTypes::values`; of this unit's, the scheme of a
+    /// value or the member of an exception. A prototype is of one unit, so no key is both.
+    pub fn set_value(&mut self, instance: u32, value: u32, row: u32) {
         let key = key(instance, value | VALUE);
-        let before = self.found.insert(key, scheme);
-        debug_assert_eq!(before, None, "a value has one scheme");
+        let before = self.found.insert(key, row);
+        debug_assert_eq!(before, None, "a value has one row");
         self.found_keys.push(key);
     }
 

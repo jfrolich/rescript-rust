@@ -30672,3 +30672,207 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   and fingerprint are equal. Today's `identity_endpoint` (`types/derived.rs`) stops at a type with
   arguments because it follows names only; `not_json` (`tc/derived.rs`) sees that such a type is
   not the JSON type. Held by `a_name_of_an_applied_type_keeps_the_plan_and_no_place`.
+
+## Y — coercions of a polymorphic variant to a variant, `string` or `int`
+
+- **Y-1, repaired here: OCaml's answer is unsound.** A tag whose name is a number is that
+  number at run time (`Ext_string.is_valid_hash_number`, by which the tag is written too):
+  `#1` and `#"1"` are `1`, `#0` is `0`; `#"01"`, `#"-1"` and `#"1.0"` are strings, and a
+  number outside int32 is refused where it is written. OCaml compares the name with the text
+  of the constructor (compiler/ml/variant_coercion.ml:248-268), so it accepts
+
+  ```rescript
+  type target = | @as("1") One | @as("2") Two
+  let f = (x: [#1 | #2]) => (x :> target)
+  ```
+
+  and `f(#1)` is `1`, which no case of a match on `target` is. Nor does it ask whether the
+  constructor has a payload:
+
+  ```rescript
+  type target = P(int) | Q(string)
+  let f = (x: [#P]) => (x :> target)
+  ```
+
+  `f(#P)` is the string `"P"`, and a match on it takes the arm of `Q` with the payload
+  `undefined`. Here each tag that OCaml accepts must also be a case at run time
+  (`tag_has_a_case`, `src/types/ctype.rs`):
+
+  - a constructor without a payload whose name or `@as` is the value, a text for a text and a
+    number for a number;
+  - in an unboxed variant, a payload of the type `string` for a text, `int` or `float` for a
+    number, `unknown` for both.
+
+  The payload's type counts as it is after its public abbreviations are expanded. An abstract
+  type is no case, nor a private abbreviation: the value is not one its module made. A tag with
+  a payload coerces to no variant, as in OCaml.
+
+  | Tags | Target | Here |
+  |---|---|---|
+  | `#1` | `@unboxed` `Text(string) \| Num(int)` | accepted |
+  | `#1` | `@unboxed` `Text(string)` | refused |
+  | `#1`, `#2` | `@unboxed` `@as(1) One \| Text(string)` | refused, for `#2` |
+  | `#Obj` | `@unboxed` `Obj({y: int}) \| Text(string)` | accepted, it is a `Text` |
+  | `#Obj` | `@unboxed` `Obj({y: int})` | refused |
+  | `#1` | `@unboxed` `@as("1") One \| Any(unknown)` | accepted, it is an `Any` |
+  | `#1` | `@unboxed` `@as("1") One \| Own(M.t)`, `M.t` abstract | refused |
+
+  Nothing that OCaml refuses is accepted: `#1` to `string`, to `@as(1)` alone and to `Num(int)`
+  alone.
+
+- **Y-2, kept.** A tag that a constraint of another file makes required coerces:
+
+  ```rescript
+  // A.res
+  type s<'x> constraint 'x = [> #A]
+  type c<'b> = {p: option<s<'b>>, q: 'b} constraint 'b = [< #A]
+  type k<'b> = K(option<s<'b>>, 'b) constraint 'b = [< #A]
+  let make = (): c<_> => {p: None, q: #A}
+  // B.res
+  let field = (x: A.c<_>) => (x.q :> string)
+  let constructor = x => switch x { | A.K(_, q) => (q :> string) }
+  let call = () => (A.make().q :> string)
+  let closed = (x: A.c<[#A]>) => (x.q :> string)
+  ```
+
+  OCaml refuses the four, `[#A] is not a subtype of string`. Its coercion reads the tag as the
+  row holds it (compiler/core/matching_polyfill.ml:29-49), its `.cmi` keeps the link by which
+  the constraint made the tag required, and `#A` behind a link does not count. Ours publishes
+  what the link leads to. In one file both refuse, by the same rule. OCaml is not of one mind:
+  the type of `let r = () => ref(make().q)` in `A.res` is a copy without the link, and there
+  `(A.r().contents :> string)` is accepted.
+
+  The answer is the one for the same row written out, Y-1 included: the row says that every tag
+  is there and has no payload. A tag that is only possible stays refused.
+
+  No fixture for what is accepted here or refused by Y-1: the harnesses record OCaml's answer.
+  Test: `tests/build_tests/coercion_of_tags`. The refusal in one file is the fixture
+  super_errors `coercion_required_tag_same_file`.
+
+## Z — which equal names are one node
+
+- **Z-1, kept.** What a unit publishes says for each type whether two places have one node or two
+  equal ones. For names without arguments that is an accident of the order of work: an instance
+  does not copy such a name when the expansion memo has a node of it, but links to that node
+  (compiler/ml/ctype.ml:779). With
+
+  ```rescript
+  // Op.res
+  type num = int
+  module In = {type num = int}
+  ```
+
+  | Program | OCaml | Today's checker | New checker |
+  |---|---|---|---|
+  | `let f = (y: Op.In.num, p) => switch 0 {\| 1 => 0 + (try y catch {\| Failure(_) => y \| _ => p}) \| _ => y}`, the second parameter and the result | two | two | one |
+  | `let f = p => switch [((x): Op.In.num => p)(p), (p: Op.num)] {\| [y] => {show(p); y} \| _ => 0}`, the parameter and the result | two | one | two |
+
+  *Seen:* OCaml's answers are read from its `.cmi`, node by node. In the first program the operand
+  decides it: of four such bodies three differ from OCaml after `0 +`, and none as the argument of
+  a function or bound by a `let`. OCaml types an operand twice (compiler/ml/typecore.ml:4405-4410)
+  and the new checker once (W-1), because twice costs 2^n.
+  *Inferred, not traced:* that the second typing is the step that changes the memo.
+  *Not known:* which step of today's checker departs in the second program. It has no operator.
+
+  Who can see it: the fingerprint of the unit, and so a build in which the next compile is by the
+  other checker. The printed types, the JavaScript and its map are equal. 200 generated projects of
+  four units were built with one checker, one unit was changed, and the next build was with the
+  other, both ways: 400 edits, 0 that ended otherwise than a clean build, and 914 units checked
+  where builds with one checker check 656. The same projects without such functions: 646 and 646.
+  Three in four of the functions were chosen for this difference, so this is no measure of how often
+  it happens; the units had no interfaces, and there were nine kinds of edits.
+
+  Two of 10,000 generated programs differed so, and none of 13,000 since the generator writes
+  literals too. `generated_forms_that_meet_compile_as_todays`
+  compares exactly first, then without the sharing of closed nodes: functions, tuples and
+  constructors with nothing else below them. It prints and counts those, at most 1 of 3,000. Every
+  other test, and `RESCRIPT_CHECKER=both`, is exact. Held by `equal_names_are_shared_otherwise`.
+
+- **Z-2, to be repaired.** The new checker also shares where OCaml and today's checker do not, without an
+  operator:
+
+  ```rescript
+  // Enc.res
+  external string: string => JSON.t = "%identity"
+  external run: (string => unit) => unit = "r"
+  let same = (a: 'a, b: 'a) => ()
+  // Case.res
+  let f = status => {
+    Enc.run(e => Enc.same(status, Enc.string(e)))
+    Enc.string("")
+  }
+  ```
+
+  The parameter and the result are one node in the new checker and two in the others. Cause known:
+  `type_statement` expands the head of each statement (compiler/ml/typecore.ml:4784), which goes
+  through `check_abbrev_env` (compiler/ml/ctype.ml:1163) also for a `unit`, and so forgets the
+  expansions of the function around the first call. `Walker::leave_statement` returns before that
+  for a type that is `unit`. The repair follows. Until then the count of the generated test cannot
+  tell this from Z-1.
+
+- **Z-3, open.** The type of a node inside the tree can have another name: an abbreviation where
+  today's checker has what it stands for, or the reverse. The two are equal types. Not the
+  sharing of Z-1 and Z-2. Of 6,000 generated programs of one `let` with functions as arguments,
+  380 differ so, in four shapes (`num` and `fn` are abbreviations of another unit `Op`):
+
+  | Shape | Program |
+  |---|---|
+  | a parameter with a type of its own below an abbreviation | `let v: fl = (~a: Op.num=1, b) => ..` |
+  | a function whose arrow a later element or branch links | `[x => ap(h, x), mk(1)]`: today the function keeps its own arrow, here it is `Op.fn` |
+  | a constructor given a tuple as it is written | `T((x => x, 1))` |
+  | the `Some` made for an optional field | `{f: mk(1)}` with `f?: ..` |
+
+  In all 380 the JavaScript, its map, the messages, the published types and the fingerprint are
+  equal. *Not shown:* that no message of a program that is refused prints the other name.
+  To be settled, by a repair or a reason, before a reader of the types of nodes takes the tree
+  of the new checker.
+
+## AA — what an alias in a unit says
+
+Both are faults of today's checker. The new one answers as OCaml does, and
+`RESCRIPT_CHECKER=both` reports a unit that has one of them.
+
+- **AA-1, today's fault, repaired by the work on aliases of units.** Below an alias of an alias
+  in a module of the unit, today's checker publishes a type by what the alias stands for:
+
+  ```rescript
+  // Low.res
+  module M2 = {type q = int
+  let z: q = 7}
+  module A1 = M2
+  module M0 = {module A0 = A1}
+  module A2 = M0.A0
+  // Case.res
+  module M1 = {module A1 = Low.A2
+  module A4 = A1}
+  let x = try {let a: M1.A4.q = 7
+  (a: int)} catch { | _ => M1.A4.z }
+  ```
+
+  | | The type of `x` |
+  |---|---|
+  | OCaml | `Case.M1.A4.q` |
+  | New checker | `Case.M1.A4.q` |
+  | Today's checker | `Low.M2.q` |
+
+  With one alias, or with both outside a module, the three agree. The JavaScript is equal. Two of
+  4,248 generated programs of several units differed so. Who can see it: the name of the type in
+  an error or in the editor, and the fingerprint of the unit. Held by
+  `a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault`.
+
+- **AA-2, today's fault, to be repaired.** Below `-no-alias-deps` a unit that is only given a name
+  is not read, and nothing is said of its deprecation (compiler/ml/env.ml:1136-1140):
+
+  ```rescript
+  // Gone.res
+  @@deprecated("gone")
+  let v = 1
+  // Case.res
+  module A = Gone
+  let x = A.v
+  ```
+
+  Without the flag all three say at `Gone` in `module A = Gone` that the module is deprecated.
+  With it OCaml and the new checker say nothing. Today's checker says nothing without the second
+  line, and warns with it. Held by
+  `a_member_of_a_deprecated_unit_behind_its_name_has_todays_fault`.

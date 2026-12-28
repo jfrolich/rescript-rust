@@ -30,7 +30,6 @@ use crate::parse_arena::ParseArena;
 use crate::parser::ast::PrimitiveRepr;
 use crate::types::decl::PrimKind;
 use crate::types::external_ffi_types::inclusion_compatible;
-use std::cell::OnceCell;
 
 /// What an inclusion reads and writes: the kernel asks for one too, between two
 /// packages, where no walk is on the way. Marks go to `scopes`, links to `c`, types
@@ -65,10 +64,8 @@ pub struct Wanted {
 
 /// A wanted item and the binder that gives it.
 #[derive(Clone, Copy)]
-struct Pair<'a, 's> {
+struct Pair<'s> {
     segment: &'s Segment,
-    /// The externals of the segment, made for the first pair of two.
-    published: &'a OnceCell<Externals<'s>>,
     unit: u32,
     /// A row of `ordered_items`.
     item: u32,
@@ -188,12 +185,10 @@ impl Includes {
         let runtime = self.place(tables, have);
         self.pair(tables, have, want)?;
         let segment = tables.scopes.units[want.unit as usize].segment.clone();
-        let published = OnceCell::new();
         for at in 0..self.pairs.len() {
             let (item, binder) = self.pairs[at];
             let pair = Pair {
                 segment: &segment,
-                published: &published,
                 unit: want.unit,
                 item,
                 binder,
@@ -316,7 +311,7 @@ impl Includes {
         &mut self,
         tables: &mut Tables<'_>,
         have: Structure,
-        pair: Pair<'_, '_>,
+        pair: Pair<'_>,
     ) -> Result<(), Stop> {
         #[cfg(test)]
         super::steps::tick();
@@ -404,7 +399,7 @@ impl Includes {
         &mut self,
         tables: &mut Tables<'_>,
         have: Structure,
-        pair: Pair<'_, '_>,
+        pair: Pair<'_>,
         origin: Origin,
         wanted: u32,
     ) -> Result<(), Stop> {
@@ -437,7 +432,7 @@ impl Includes {
         &mut self,
         tables: &mut Tables<'_>,
         have: Structure,
-        pair: Pair<'_, '_>,
+        pair: Pair<'_>,
         primitive: u32,
         wanted: Ty,
     ) -> Result<bool, Stop> {
@@ -452,8 +447,7 @@ impl Includes {
             unreachable!("an external is declared")
         };
         let tree = tree.pval_prim.as_ref().expect("an external");
-        let published = pair.published.get_or_init(|| Externals::new(pair.segment));
-        let want = published.get(primitive);
+        let want = Externals::new(pair.segment).primitive(primitive);
         let want_arity = match arity(tables.c, wanted)? {
             Some(arity) => (arity >> 1) as i32,
             None => want.prim_arity,

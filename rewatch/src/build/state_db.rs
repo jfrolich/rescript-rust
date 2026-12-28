@@ -45,7 +45,8 @@ pub const DB_FILE: &str = "rescript.sqlite";
 // uses of a value of another unit one node.
 // 27: the other files that a module's warnings give places in.
 // 28: and those that its source map gives positions in.
-const SCHEMA_VERSION: i64 = 28;
+// 29: a stored interface says whether the facts of the JS backend are known.
+const SCHEMA_VERSION: i64 = 29;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -918,6 +919,7 @@ mod tests {
         Package {
             prebuilt: false,
             check_only: false,
+            import_name: "pkg".to_string(),
             name: "pkg".to_string(),
             config: config::tests::create_config(config::tests::CreateConfigArgs {
                 name: "pkg".to_string(),

@@ -33,7 +33,10 @@ use crate::raw_lambda::{RawLambda, RawLambdaSwitch};
 use crate::types::asttypes::MutableFlag;
 use crate::types::btype;
 use crate::types::context::TypeContext;
-use crate::types::decl::{ConstructorDescription, ConstructorKind, LabelDescription, RecordRepresentation};
+use crate::types::decl::{
+    ConstructorDescription, ConstructorKind, LabelDescription, RecordRepresentation, SignatureItem,
+};
+use crate::types::env::Env;
 use crate::types::parmatch::{const_compare, int_range, make_int_range};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::type_expr::{RowDesc, RowField};
@@ -1256,9 +1259,10 @@ fn record_lubs<'p>(
                     out.push((*lid2, lbl2.clone(), *p2, *o2));
                     j += 1;
                 } else {
-                    if o1 != o2 {
-                        return Err(Empty);
-                    }
+                    // The flag says how the field was written, not what it matches:
+                    // `a: A` has its `Some` since it was typed, so it meets
+                    // `a: ?Some(A)`. OCaml calls the two disjoint (parmatch.ml:1841)
+                    // and then forgets a handler that is needed (THREE_TREES 11.4).
                     let p = pa.intern(lub_cow(pa, pa.pat(*p1), pa.pat(*p2))?);
                     out.push((*lid1, lbl1.clone(), p, *o1));
                     i += 1;
@@ -2066,6 +2070,11 @@ where
                     Ok((p, prepend_row(expanded, rem)))
                 }
                 PatternDesc::Tpat_any => Ok((
+                    p,
+                    prepend_row(fields.iter().map(|(_, _, f, _)| pa.pat(*f)), rem),
+                )),
+                // One that names no field, as in `matcher_record`.
+                PatternDesc::Tpat_record(fields2, _, _) if fields2.is_empty() => Ok((
                     p,
                     prepend_row(fields.iter().map(|(_, _, f, _)| pa.pat(*f)), rem),
                 )),
@@ -6289,7 +6298,10 @@ fn matcher_record<'p>(
         PatternDesc::Tpat_or(_, _, _) => Err(MatchError::OrPat),
         PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => line(&[]),
         PatternDesc::Tpat_record(fields, _, _) => match (all_labels.first(), fields.first()) {
-            (None, None) => Ok(rem.to_vec()),
+            // `{_}` and `{...rest}` name no field and match every value, as `_`
+            // does. OCaml drops the row here (matcher_record, matching.ml:1602),
+            // and with it a case that matches (THREE_TREES 11.4).
+            (_, None) => line(&[]),
             (Some(lbl), Some((_, lbl2, _, _))) if same_label_count(pa.ctx, lbl, lbl2) => {
                 line(fields)
             }
@@ -7663,7 +7675,52 @@ fn transl_extension_path<B: RawLambdaBuilder>(
         ),
         _ => normalized,
     };
-    transl_normal_path(b, &normalized)
+    transl_normal_path(b, &placed(&env, &normalized))
+}
+
+/// `path` with the place of each module of the unit it goes through and of what it ends at:
+/// the target of an alias can come without them (`tc::publication`), and a read of a local
+/// module goes by the place. The module can have a named type, or be an alias
+/// (`Env::module_signature`). O(1) for a path that has them or starts at a unit, else one
+/// lookup and one scan of a signature for each that is missing.
+fn placed(env: &Env, path: &crate::types::path::Path) -> crate::types::path::Path {
+    use crate::types::path::Path;
+
+    let (mut missing, mut at) = (false, path);
+    while let PathView::Pdot(prefix, _, pos) = at.view() {
+        missing |= *pos < 0;
+        at = prefix;
+    }
+    if !missing || !matches!(at.view(), PathView::Pident(id) if !id.is_global()) {
+        return *path;
+    }
+    let mut names = Vec::new();
+    let mut root = path;
+    while let PathView::Pdot(prefix, name, pos) = root.view() {
+        names.push((*name, *pos));
+        root = prefix;
+    }
+    names.into_iter().rev().fold(*root, |module, (name, pos)| {
+        let found = || runtime_field_position(env.module_signature(&module)?, name.as_str());
+        let pos = if pos < 0 { found().unwrap_or(pos) } else { pos };
+        debug_assert!(pos >= 0, "no place of {name} in {module:?}");
+        Path::pdot_pos(module, name, pos)
+    })
+}
+
+/// The place at run time of `name` in a module. One scan of its items.
+pub(super) fn runtime_field_position(items: &[SignatureItem], name: &str) -> Option<i32> {
+    use crate::types::decl::ValueKind;
+
+    let runtime = items.iter().filter_map(|item| match item {
+        SignatureItem::SigValue(id, value) => {
+            (!matches!(value.val_kind, ValueKind::ValPrim(_))).then_some(id)
+        }
+        SignatureItem::SigModule(id, _, _) | SignatureItem::SigTypext(id, _, _) => Some(id),
+        _ => None,
+    });
+    let mut runtime = runtime.zip(0..);
+    runtime.find_map(|(id, place)| (id.name() == name).then_some(place))
 }
 
 /// Combine constructor matching results.

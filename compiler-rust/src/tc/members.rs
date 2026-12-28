@@ -396,7 +396,8 @@ impl Decls {
 
     /// `new` is the row under an alias of the exception `member`: what is said of the use
     /// of a deprecated one is said of it. One binary search when it is.
-    fn same_exception(&mut self, member: u32, new: u32) {
+    fn same_exception(&mut self, member: u32, new: u32, instance: u32) {
+        self.aliased_exceptions.push([new, member, instance]);
         if self.members[member as usize].flags & MEMBER_WARNS == 0 {
             return;
         }
@@ -1008,12 +1009,14 @@ impl<'a> Walker<'a> {
     /// The row in `Decls::members` of the exception `binder` of this unit, whose own is
     /// `row`, as the path just found names it: below an alias its arguments are of the
     /// types the alias names, so it has a row there, filled at once. One without an
-    /// argument names no type. Cost: `ForeignTypes::module_instance` and a probe, and the
-    /// first time `ForeignTypes::own_member`.
+    /// argument has one too: `E` and `A.E` are two constructors to a match, whose paths are
+    /// compared (`Path.same`, compiler/ml/types.ml:301). Cost:
+    /// `ForeignTypes::module_instance` and a probe, and the first time
+    /// `ForeignTypes::own_member`.
     fn exception_through(&mut self, layer: u32, binder: u32, row: u32) -> Result<u32, Stop> {
         let member = self.decls.members[row as usize];
         let annot = &mut self.annot;
-        if member.types().is_empty() || layer == NONE && annot.st.modules.is_empty() {
+        if layer == NONE && annot.st.modules.is_empty() {
             return Ok(row);
         }
         let AnnotState {
@@ -1026,7 +1029,7 @@ impl<'a> Walker<'a> {
         if instance == NONE {
             return Ok(row);
         }
-        let known = foreign.instances.scheme(instance, binder);
+        let known = foreign.instances.value(instance, binder);
         if known != NONE {
             return Ok(known);
         }
@@ -1049,8 +1052,8 @@ impl<'a> Walker<'a> {
             types: first,
             ..member
         });
-        self.decls.same_exception(row, new);
-        foreign.instances.set_scheme(instance, binder, new);
+        self.decls.same_exception(row, new, instance);
+        foreign.instances.set_value(instance, binder, new);
         Ok(new)
     }
 
@@ -1347,7 +1350,6 @@ impl<'a> Walker<'a> {
     pub fn used_constructor(&mut self, chosen: Chosen, usage: u8, loc: u32) -> Result<u32, Stop> {
         let owner = chosen.owner;
         let member = self.member(owner, chosen.position)?;
-        self.w.rows.unbridged |= owner == EXN;
         if chosen.binder != NONE {
             self.annot.scopes.mark(Binder(chosen.binder), usage);
         }

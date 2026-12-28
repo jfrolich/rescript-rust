@@ -2522,6 +2522,12 @@ impl Env {
         }
     }
 
+    /// [`Env::signature_at`] alone, `None` when the module has none here.
+    pub(crate) fn module_signature(&self, path: &Path) -> Option<&super::decl::Signature> {
+        let found = self.signature_at(path, &mut Following::new());
+        found.ok().map(|(signature, _)| signature)
+    }
+
     /// The signature of the module at `path`, through aliases and module
     /// type names (`scrape_alias`, compiler/ml/env.ml:1437-1439), and the
     /// modules around its items, itself last.

@@ -84,7 +84,7 @@ pub enum PathErrorKind {
     RecursiveModule,
     /// A component is a module whose members are those of a module type: a
     /// module of a named module type or a functor's parameter for
-    /// [`Scopes::type_path`], a module type without a signature for every
+    /// [`Scopes::lookup_path`], a module type without a signature for every
     /// lookup. The unit is declined by the slice that owns module types
     /// (R6d).
     Abstract,
@@ -330,6 +330,11 @@ impl Scopes {
                             BinderKind::ModuleAlias => {
                                 #[cfg(test)]
                                 super::steps::tick();
+                                // It may have named the unit without a read
+                                // ([`Scopes::bind_alias`]).
+                                if let ResolvedKind::Unit(unit) = Resolved(payload).kind() {
+                                    self.log_unit(unit, READ);
+                                }
                                 at = At::Resolved(Resolved(payload));
                                 continue;
                             }
@@ -551,27 +556,15 @@ impl Scopes {
     /// first component has the layer it was found through: the open is used with that
     /// name, and hides nothing of a name further on.
     ///
+    /// A path that goes through a module of a named module type or a functor's parameter
+    /// ([`ModuleShape::Abstract`]) is [`PathErrorKind::Abstract`] at the first such
+    /// component when the item exists, because the row found is the module type's item,
+    /// which every module of that type shares (`module M: S` and `module N: S` have two
+    /// types `t`, and two modules `I`). The other errors come first, as in OCaml. What the
+    /// path names is the module type's too: [`Scopes::module_shape`] says it of a module.
+    ///
     /// Cost: 1 step a component, plus the searches and the alias steps.
     pub fn lookup_path(
-        &mut self,
-        ns: Namespace,
-        path: &[Name],
-        modules: &mut Vec<Found>,
-        source: &mut dyn UnitSource,
-    ) -> Result<Found, PathError> {
-        let (found, _) = self.walk_path(ns, path, modules, source)?;
-        Ok(found)
-    }
-
-    /// [`Scopes::lookup_path`] of a type or a value, for a caller that needs
-    /// the type's identity, or those in the type of the value: a path that goes through a module of a named module
-    /// type or a functor's parameter ([`ModuleShape::Abstract`]) is
-    /// [`PathErrorKind::Abstract`] at the first such component when the type
-    /// exists, because the row found is the module type's item, which every
-    /// module of that type shares (`module M: S` and `module N: S` have two
-    /// types `t`). The other errors come first, as in OCaml. The cost is
-    /// `lookup_path`'s. (R5a-2b)
-    pub fn type_path(
         &mut self,
         ns: Namespace,
         path: &[Name],
@@ -664,7 +657,7 @@ impl Scopes {
     /// on the way are logged. `route` is the signature of the declaration
     /// whose manifest has the path, or [`NONE`] when nobody asks
     /// ([`PublishedType::from_route`]). [`PathErrorKind::Abstract`] and
-    /// [`PathErrorKind::Application`] as in [`Scopes::type_path`]; a member
+    /// [`PathErrorKind::Application`] as in [`Scopes::lookup_path`]; a member
     /// that is not there is [`PathErrorKind::MissingAlias`].
     ///
     /// Cost: 1 step, and a component 1 step, one [`Scopes::module_shape`],
@@ -1121,7 +1114,13 @@ impl Scopes {
                 ResolvedKind::Unit(unit) => self.units[unit as usize].name,
             };
             self.paths.push(PathStep { parent: path, name });
-            path = self.paths.len() as u32 - 1;
+            let row = self.paths.len() as u32 - 1;
+            if path == NONE
+                && let ResolvedKind::Binder(binder) = step.item.kind()
+            {
+                self.own_roots.push((row, binder));
+            }
+            path = row;
         }
         path
     }

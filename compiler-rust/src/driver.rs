@@ -613,7 +613,7 @@ fn offer_unit_to_checker<'a, S, T: crate::tc::bridge::rows::Tree>(
 where
     crate::tc::unit::Items<'a>: From<&'a S>,
 {
-    use crate::tc::bridge::{rows, types};
+    use crate::tc::bridge::{forms, rows, types};
     use crate::tc::Stop;
     use crate::tc::unit::{Items, Opens, Unit};
     let CheckUnit { filename, registry, module_name, file_config, .. } = *unit;
@@ -626,6 +626,7 @@ where
         has_interface: matches!(items, Items::Implementation(_))
             && unit.has_interface.unwrap_or_else(|| source_has_interface(unit.options, filename)),
         keep_locations: options.keep_locs,
+        transparent_modules: options.transparent_modules,
         warnings: &unit_warning_config(unit, &options),
         opens: Opens {
             nopervasives: file_config.nopervasives(unit.options),
@@ -654,12 +655,17 @@ where
                 let answered = Some(Answered { segment: published.map(std::sync::Arc::new), compared });
                 return Accepted { answered, typed: None };
             }
-            let written = matches!(unit.whole_tree, Some(TreeReader::Declarations));
+            let written = matches!(unit.whole_tree, Some(TreeReader::GenType));
             if let Some(reader) = unit.whole_tree && !written {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {reader:?}");
                 return Accepted { answered: None, typed: None };
             }
-            if let Some(missing) = rows::missing(checked, &checked_unit) {
+            let missing = match written && rows::has_module(&checked.w) {
+                // The modules GenType reads are not looked at yet.
+                true => Some(forms::Missing::Module),
+                false => rows::missing(checked, &checked_unit),
+            };
+            if let Some(missing) = missing {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {missing:?}");
                 #[cfg(test)]
                 checker_probe::set_kept(missing);
@@ -667,16 +673,14 @@ where
             }
             let type_ctx = made.get_or_init(|| attempt_type_context(unit, None));
             type_ctx.set_current_time(types::next_stamp(checked));
-            let (mut tctx, env) = in_process_type_check_context(type_ctx, unit, syntax.arena, unit.mode);
+            let mut tctx = unit_type_check_context(type_ctx, unit, syntax.arena, unit.mode);
             tctx.derived_census = syntax.arena.derived_census.clone();
-            // It opens what the new checker has opened.
-            let typed = env.ok().map(|env| {
-                let segment = checked.publish(&checked_unit, deprecated).expect("`rows::missing`");
-                let (typed, coercion) =
-                    rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
-                Made { tctx, typed, env, segment, coercion }
-            });
-            Accepted { answered: None, typed }
+            // Without the opens: the tree names what the new checker resolved.
+            let env = crate::types::env::initial_env(type_ctx);
+            let segment = checked.publish(&checked_unit, deprecated).expect("`rows::missing`");
+            let (typed, coercion) =
+                rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
+            Accepted { answered: None, typed: Some(Made { tctx, typed, env, segment, coercion }) }
         },
     );
     match &answer {
@@ -705,11 +709,14 @@ where
 #[cfg(test)]
 pub(crate) mod checker_probe {
     use crate::tc::bridge::forms::Missing;
+    use crate::types::node_types::NodeTypes;
     use std::cell::RefCell;
     pub(crate) type Answer = Result<Result<(), crate::tc::Stop>, String>;
     thread_local! {
         static LAST: RefCell<Option<Answer>> = const { RefCell::new(None) };
         static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
+        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static TYPES: RefCell<Option<NodeTypes>> = const { RefCell::new(None) };
         static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static UNMARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -749,6 +756,24 @@ pub(crate) mod checker_probe {
     /// [`Read`] of the last implementation compiled to JavaScript.
     pub(crate) fn read() -> Read {
         READ.take()
+    }
+
+    /// Have the next compile that types a tree keep [`node_types`] of it.
+    pub(crate) fn ask_node_types() {
+        ASKED.set(true);
+        TYPES.set(None);
+    }
+
+    pub(super) fn set_types(types: impl FnOnce() -> NodeTypes) {
+        if ASKED.get() {
+            TYPES.set(Some(types()));
+        }
+    }
+
+    /// The types in the tree of the last unit that was accepted since they were asked for.
+    pub(crate) fn node_types() -> Option<NodeTypes> {
+        ASKED.set(false);
+        TYPES.take()
     }
 
     pub(super) fn set_kept(missing: Missing) {
@@ -9524,9 +9549,13 @@ pub struct InProcessPreJsCompileResult {
     pub derived_census: Option<Box<crate::derived_census::Census>>,
     /// The unit's Lambda program, or None when compilation stopped after typing.
     pub lowered_lambda: Option<crate::lambda::arena::LamProgram>,
-    /// The modules the program references, whose `.cmj` metadata the JS
-    /// backend may read.
+    /// The modules the program references (`required_modules`,
+    /// compiler/core/lam_compile_main.ml:257-284).
     pub possible_required_modules: AHashSet<ModuleId>,
+    /// The units the program's dynamic imports name, one entry per import.
+    /// `required_modules` leaves them out, and so must
+    /// `possible_required_modules`: a unit in it is imported for its effects.
+    pub imported_units: Vec<crate::name::Name>,
     /// The paths through module fields to the nested `make` functions the
     /// final signature exports (`Translmod.flat_make_paths`).
     pub flat_make_paths: Vec<crate::lambda::FlatMakePath>,
@@ -9574,6 +9603,22 @@ pub struct InProcessPreJsCompileResult {
     /// The collector the check of this unit reports to
     /// ([`CompilerOptions::derived_differences`]).
     pub derived_differences: Option<DerivedDifferences>,
+}
+
+impl InProcessPreJsCompileResult {
+    /// The units whose `.cmj` metadata the JS backend may read: it must not run
+    /// before theirs is final. A dynamic import counts, for its unit is asked
+    /// whether it is pure (`populate_required_modules`,
+    /// compiler/core/lam_compile_env.ml:146-153). For the units that an inlined
+    /// body names see `ModuleRegistry::running_units_behind`.
+    /// Cost: one step per module referenced and per dynamic import. A unit can
+    /// come more than once.
+    pub fn backend_units(&self) -> impl Iterator<Item = crate::name::Name> + '_ {
+        self.possible_required_modules
+            .iter()
+            .map(|module| module.id.name_atom())
+            .chain(self.imported_units.iter().copied())
+    }
 }
 
 /// The `.cmj` metadata of an in-process compile, available after the JS
@@ -10410,6 +10455,24 @@ fn in_process_type_check_context<'a>(
     arena: &'a ParseArena,
     mode: crate::types::context::CheckMode,
 ) -> (TypeCheckContext<'a>, crate::types::typemod::TypeModResult<Env>) {
+    let mut tctx = unit_type_check_context(type_ctx, unit, arena, mode);
+    let env = initial_type_env(
+        &mut tctx,
+        &unit.file_config.open_modules(unit.options),
+        unit.file_config.nopervasives(unit.options),
+        unit.module_name,
+    );
+    (tctx, env)
+}
+
+/// [`in_process_type_check_context`] without an environment: the units, the options and
+/// the warnings of the unit.
+fn unit_type_check_context<'a>(
+    type_ctx: &'a TypeContext,
+    unit: &CheckUnit<'a>,
+    arena: &'a ParseArena,
+    mode: crate::types::context::CheckMode,
+) -> TypeCheckContext<'a> {
     let CheckUnit { options, registry, module_name, file_config,
         frontend_warning_specs, .. } = *unit;
     type_ctx.set_explain_mode(mode);
@@ -10427,13 +10490,7 @@ fn in_process_type_check_context<'a>(
     apply_file_config_warning_options(&mut tctx, file_config);
     let pers_env = unit_persistent_env(type_ctx, registry, module_name, options);
     tctx.set_persistent_env(pers_env);
-    let env = initial_type_env(
-        &mut tctx,
-        &file_config.open_modules(options),
-        file_config.nopervasives(options),
-        module_name,
-    );
-    (tctx, env)
+    tctx
 }
 
 /// The persistent environment a unit is checked in: the registry's units, the
@@ -10786,14 +10843,16 @@ where
 }
 
 /// Who reads every type of a typed tree, or how a type is written. Only today's checker
-/// gives that, but for [`TreeReader::Declarations`]; the name is the reason logged as `tc-kept`.
+/// gives that, but for [`TreeReader::GenType`]; the name is the reason logged as `tc-kept`.
+///
+/// Before a dump or a tool may read a tree of the new checker, tests have to look at what
+/// only they read: the types of the nodes, and of an `open`, an item or local, its
+/// attributes and whether it is `open!`. No test notices today when those are wrong.
 #[derive(Clone, Copy, Debug)]
 enum TreeReader {
-    /// GenType, for a unit with an annotation.
+    /// GenType, for a unit with an annotation or one that such a unit reaches: how its type
+    /// declarations and its externals are written, which `bridge::rows::tree` gives.
     GenType,
-    /// GenType, for a unit without one that such a unit reaches: how its type declarations
-    /// are written, which `bridge::rows::tree` gives (`main::register_type_declarations`).
-    Declarations,
     /// `-dtypedtree` and the captured intermediates.
     Dump,
     /// A reader of typed trees, and the callers that compile one file or a module.
@@ -10804,17 +10863,14 @@ enum TreeReader {
 ///
 /// GenType looks at no tree of a unit that the build's plan says nobody needs
 /// (`gentype::main`, `unneeded_artifact`): it removes a stale file, by its path.
-fn tree_reader(options: &CompilerOptions, arena: &ParseArena) -> Option<TreeReader> {
+fn tree_reader(options: &CompilerOptions) -> Option<TreeReader> {
     let dumped = |kind: &DumpKind| matches!(kind, DumpKind::TypedTree | DumpKind::TypedTreeLocs);
     if options.typed_trees.is_some() {
         Some(TreeReader::Tool)
     } else if options.capture_intermediates || options.dumps.iter().any(dumped) {
         Some(TreeReader::Dump)
     } else if options.gentype_config.is_some() && !options.check_only && options.gentype_declarations_needed {
-        match arena.has_gentype_annotations() {
-            true => Some(TreeReader::GenType),
-            false => Some(TreeReader::Declarations),
-        }
+        Some(TreeReader::GenType)
     } else {
         None
     }
@@ -11236,7 +11292,7 @@ fn compile_until_js(
             frontend_warning_specs: &frontend_warning_specs,
             derived_plans: options.derived_path.plans_off().is_none(),
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(has_interface),
-            whole_tree: tree_reader(options, arena) },
+            whole_tree: tree_reader(options) },
         UnitSyntax::new(arena, structure, options),
         fallback,
         |tctx, env, syntax| type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -11470,12 +11526,20 @@ fn compile_until_js(
         }
     }
 
+    #[cfg(test)]
+    checker_probe::set_types(|| crate::types::node_types::of_structure(
+        type_ctx,
+        (&tctx.typed, arena),
+        &typed_structure,
+        options.gentype_config.is_some(),
+    ));
     let unit_reads = if options.collect_unit_reads {
         crate::types::unit_reads::structure_reads(
             type_ctx,
             &tctx.typed,
             &typed_structure,
             &tctx.command_line_opens,
+            &tctx.named_types,
         )
     } else {
         Vec::new()
@@ -11697,6 +11761,7 @@ fn compile_until_js(
         raw_warnings,
         raw_diagnostic,
         raw_possible_required_modules,
+        imported_units,
         flat_make_paths,
         lam_locs,
     ) = match crate::timing::measure(crate::timing::Phase::Lambda, || {
@@ -11759,6 +11824,7 @@ fn compile_until_js(
         let raw_warnings = raw_converter.take_warnings();
         let raw_diagnostic = raw_converter.take_diagnostic();
         let possible_required_modules = raw_converter.take_possible_required_modules();
+        let imported_units = raw_converter.take_imported_units();
         let flat_make_paths = raw_converter.take_flat_make_paths();
         let lam_locs = raw_converter.take_lam_locs();
         tctx.derived_census = raw_converter.derived_census.take();
@@ -11768,6 +11834,7 @@ fn compile_until_js(
             raw_warnings,
             raw_diagnostic,
             possible_required_modules,
+            imported_units,
             flat_make_paths,
             lam_locs,
         ))
@@ -11957,6 +12024,7 @@ fn compile_until_js(
         derived_census: tctx.derived_census.take(),
         lowered_lambda: Some(lowered_lambda),
         possible_required_modules,
+        imported_units,
         flat_make_paths,
         ident_stamp_at_js_boundary,
         file_directives: Vec::new(),
@@ -12349,7 +12417,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false),
-            whole_tree: tree_reader(options, arena) },
+            whole_tree: tree_reader(options) },
         // An interface has no derived item that can fall back.
         UnitSyntax::new(arena, signature, options),
         None,
@@ -12390,12 +12458,20 @@ pub fn typecheck_preprocessed_signature_in_process(
             ));
         }
     };
+    #[cfg(test)]
+    checker_probe::set_types(|| crate::types::node_types::of_signature(
+        type_ctx,
+        (&tctx.typed, arena),
+        &typed_signature,
+        options.gentype_config.is_some(),
+    ));
     let unit_reads = if options.collect_unit_reads {
         crate::types::unit_reads::signature_reads(
             type_ctx,
             &tctx.typed,
             &typed_signature,
             &tctx.command_line_opens,
+            &tctx.named_types,
         )
     } else {
         Vec::new()

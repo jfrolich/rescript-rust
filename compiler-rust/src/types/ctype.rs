@@ -5474,8 +5474,58 @@ fn variant_constructor_matches_polyvariant_label(
     constructor.cd_id.name() == label
 }
 
+/// Whether a tag without a payload is one of the variant's cases at run time. OCaml compares
+/// texts only (variant_coercion.ml:248-268): it takes `#A` for `A(int)`, whose values are
+/// objects, and `#1`, a number, for `@as("1")` and for a `string` payload. A match on the
+/// coerced value then finds no case, or reads a payload that is not there.
+///
+/// The cases are a constructor without a payload that is represented by the value, and in an
+/// unboxed variant a payload whose type holds it: `string` for a text, `int` or `float` for a
+/// number, `unknown` for both. The payload's type is expanded as far as it is public; any other
+/// type, such as an abstract one, does not say that the value is one of its own.
+///
+/// Cost: O(constructors), and in an unboxed variant one expansion a payload.
+fn tag_has_a_case(
+    ctx: &TypeContext,
+    env: &Env,
+    constructors: &[crate::types::decl::ConstructorDeclaration],
+    label: &str,
+    unboxed: bool,
+) -> bool {
+    use crate::types::VariantLiteralTag;
+    use crate::types::decl::ConstructorArguments;
+    use crate::types::predef::{path_float, path_int, path_string, path_unknown};
+    let number = crate::types::typecore::hash_number_as_i32(label);
+    let value = match number {
+        Some(number) => VariantLiteralTag::Int(number.into()),
+        None => VariantLiteralTag::String(label.to_owned()),
+    };
+    let holds_the_value = |payload| match &*ctx.get_desc(expand_head(ctx, env, payload)) {
+        TypeDesc::Tconstr { path, .. } if path.same(&path_unknown()) => true,
+        TypeDesc::Tconstr { path, .. } if number.is_some() => {
+            path.same(&path_int()) || path.same(&path_float())
+        }
+        TypeDesc::Tconstr { path, .. } => path.same(&path_string()),
+        _ => false,
+    };
+    constructors
+        .iter()
+        .any(|constructor| match &constructor.cd_args {
+            ConstructorArguments::CstrTuple(args) => match args.as_slice() {
+                [] => crate::types::variant_runtime::same_literal_value(
+                    &crate::types::variant_layout::declared_tag(constructor).literal,
+                    &value,
+                ),
+                [payload] => unboxed && holds_the_value(*payload),
+                _ => false,
+            },
+            ConstructorArguments::CstrRecord(_) => false,
+        })
+}
+
 fn can_coerce_polyvariant_to_variant(
     ctx: &TypeContext,
+    env: &Env,
     row: &RowDesc,
     constructors: &[crate::types::decl::ConstructorDeclaration],
     unboxed: bool,
@@ -5496,6 +5546,7 @@ fn can_coerce_polyvariant_to_variant(
                     unboxed,
                 )
             })
+            && tag_has_a_case(ctx, env, constructors, label, unboxed)
     })
 }
 
@@ -6625,6 +6676,7 @@ fn subtype_rec(
                 && let crate::types::TypeKind::TypeVariant(constructors, _) = &decl.type_kind
                 && can_coerce_polyvariant_to_variant(
                     ctx,
+                    env,
                     &row,
                     constructors,
                     variant_runtime_configuration(ctx, &decl).unboxed,
@@ -7931,6 +7983,10 @@ fn subst_with_memo(
     // than restoring any previous outer context.
     ctx.set_current_abbreviations(AbbrevMemoRef::nil());
 
+    if let TypeDesc::Tconstr { path, .. } = &*ctx.get_desc(ctx.repr(ty)) {
+        name_component_variant(ctx, path, fresh_body, &fresh_params);
+    }
+
     // 6. Unify stub with body (OCaml: !unify' env body0 body'). `unify'` is
     // `unify_var` (ctype.ml:2609-2628), which links a variable without the
     // top-level `unify` snapshot (ctype.ml:2589-2594); a snapshot here would
@@ -7944,7 +8000,6 @@ fn subst_with_memo(
                 &mut unify_state,
                 &fresh_params,
                 args,
-                (ty, fresh_body),
                 clash,
             )
         });
@@ -7975,46 +8030,49 @@ pub(crate) enum Clash {
 }
 
 /// The parameters of an instance of an abbreviation, each unified with its
-/// argument in order. `expansion` is the abbreviation's use and the instance
-/// of its body. 1 `unify_var` a parameter.
+/// argument in order. 1 `unify_var` a parameter.
 fn unify_params(
     ctx: &TypeContext,
     state: &mut UnifyState,
     params: &[TypeExprRef],
     args: crate::types::type_expr::TypeSlice<'_>,
-    expansion: (TypeExprRef, TypeExprRef),
     clash: Clash,
 ) -> TypeResult<()> {
     for (at, (&param, arg)) in params.iter().zip(args.iter()).enumerate() {
         if !btype::is_tvar(ctx, ctx.repr(param)) {
-            return unify_constrained_params(ctx, state, (params, at), args, expansion, clash);
+            return unify_constrained_params(ctx, state, (params, at), args, clash);
         }
         unify_var(ctx, state, param, arg)?;
     }
     Ok(())
 }
 
-/// `Datarepr.set_row_name` (datarepr.ml:299-309), which names the variant an
-/// abbreviation of a module's components is for, where it shows: when a
-/// constraint makes a parameter that variant (`type c<'a> = 'a constraint
-/// 'a = [#a]`). `variant` is then one of `params`, an instance of the
-/// parameters, and an argument unified with it prints as the abbreviation
-/// `path`. Anywhere else the abbreviation is a constructor and prints by its
-/// own path. A type of the scope has no name for its variant, as in OCaml.
+/// `Datarepr.set_row_name` (datarepr.ml:299-309) on `variant`, the fresh
+/// instance of the body of the abbreviation `path`, with `params` the instances
+/// of its parameters. OCaml names the static variant of every type of a
+/// module's components once (env.ml:1670); here each instance gets the name.
+/// A type of the scope has no name for its variant, as in OCaml.
 ///
-/// Cost: O(parameters).
-pub(crate) fn name_constrained_variant(
+/// The name shows where a type unified with the variant is printed, and it
+/// holds the parameters the variant drops: `array<M.tag<'a>>` with
+/// `type tag<'a> = [#T(int)]` stays open in `'a` (`iter_row`, btype.ml:240).
+///
+/// Cost: O(parameters) for a static variant of a module, else O(1).
+pub(crate) fn name_component_variant(
     ctx: &TypeContext,
     path: &Path,
     variant: TypeExprRef,
     params: &[TypeExprRef],
 ) {
+    if !matches!(path.view(), PathView::Pdot(..)) {
+        return;
+    }
     let variant = ctx.repr(variant);
     let TypeDesc::Tvariant(row) = ctx.get_desc(variant).into_desc() else {
         return;
     };
     let row = ctx.row_desc(row);
-    if !matches!(path.view(), PathView::Pdot(..)) || !btype::static_row(ctx, &row) {
+    if !btype::static_row(ctx, &row) {
         return;
     }
     let mut row = btype::row_repr(ctx, &row);
@@ -8035,16 +8093,9 @@ fn unify_constrained_params(
     state: &mut UnifyState,
     (all, first): (&[TypeExprRef], usize),
     args: crate::types::type_expr::TypeSlice<'_>,
-    expansion: (TypeExprRef, TypeExprRef),
     clash: Clash,
 ) -> TypeResult<()> {
     let snapshot = (clash == Clash::Undo).then(|| ctx.snapshot_type_state());
-    let (ty, body) = expansion;
-    if all.iter().any(|&param| ctx.repr(param) == ctx.repr(body))
-        && let TypeDesc::Tconstr { path, .. } = ctx.get_desc(ctx.repr(ty)).into_desc()
-    {
-        name_constrained_variant(ctx, &path, body, all);
-    }
     let unified = all[first..]
         .iter()
         .zip(args.iter().skip(first))
@@ -11628,12 +11679,9 @@ fn generalize_expansive_rec(
 
     match action {
         Action::Constr { path, args } => {
-            let mut variances = lookup_type_decl_for_path(ctx, env, &path)
+            let variances = lookup_type_decl_for_path(ctx, env, &path)
                 .map(|decl| decl.type_variance.clone())
                 .unwrap_or_else(|| vec![Variance::MAY_INV; args.len()]);
-            if !args.is_empty() && variances.iter().all(|v| *v == Variance::NULL) {
-                variances = vec![Variance::MAY_INV; args.len()];
-            }
             for (index, arg) in args.iter().enumerate() {
                 let variance = variances.get(index).copied().unwrap_or(Variance::MAY_INV);
                 if variance.mem(VarianceFlag::MayWeak) {
@@ -12870,7 +12918,7 @@ fn compute_variance_rec(
             let row_fields = row.row_fields.clone();
             let row_more = row.row_more;
             for (_, field) in &row_fields {
-                match field {
+                match &*btype::row_field_repr_ref(ctx, field) {
                     RowField::Rpresent(Some(ty)) => {
                         compute_variance_rec(ctx, env, visited, vari, *ty);
                     }

@@ -7,7 +7,7 @@ use super::derived_tests::{
     Generator, InlineRecords, OWNER, front, tagged_library, without_attributes,
 };
 use super::r5c_fork_tests::{
-    Road, Same, both, declarations_with, interfaced_with, options, outcome,
+    Road, Same, both, both_or_refused, declarations_with, interfaced_with, options, outcome,
 };
 use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
@@ -30,7 +30,7 @@ fn deriving(checker: CheckerChoice) -> CompilerOptions {
 }
 
 /// Every shape a codec has: the same JavaScript, publication and reads, by the new road.
-const UNITS: &[&str] = &[
+pub(super) const UNITS: &[&str] = &[
     "@spice type t = {x: int}",
     "@spice type t = {label: string, value: array<option<int>>}\nlet x = t_encode({label: \"a\", value: []})",
     "@spice type t = {a: option<string>, b?: int, c: Null.t<float>}",
@@ -79,12 +79,7 @@ fn an_inline_record_with_codecs_compiles_as_todays() {
         let library = Library::new(&[("Lib", library), ("Owner", OWNER)]);
         for text in INLINE {
             match both(&library.registry, deriving(CheckerChoice::Old), false, text) {
-                Ok(Same {
-                    road,
-                    answer,
-                    error,
-                }) => {
-                    assert_eq!(error, None, "{text}");
+                Ok(Same { road, answer, .. }) => {
                     inline_by_new(road, &answer, text);
                 }
                 Err(difference) => panic!("{difference}"),
@@ -104,16 +99,11 @@ fn a_derived_item_compiles_as_todays() {
                 let mut options = deriving(CheckerChoice::Old);
                 options.output_module_format = Some(format);
                 match both(&library.registry, options, false, text) {
-                    Ok(Same {
-                        road: Road::New,
-                        error: None,
-                        ..
-                    }) => {}
-                    Ok(Same { answer, error, .. }) => {
-                        wrong.push(format!(
-                            "{text}\n--- expected the new road: {answer:?}, {error:?}"
-                        ));
-                    }
+                    Ok(same) if same.road == Road::New => {}
+                    Ok(same) => wrong.push(format!(
+                        "{text}\n--- expected the new road: {:?}",
+                        same.answer
+                    )),
                     Err(difference) => wrong.push(difference),
                 }
             }
@@ -136,7 +126,7 @@ fn a_generated_derived_item_compiles_as_todays() {
         }
         let text = Generator::case(seed).plain;
         let options = deriving(CheckerChoice::Old);
-        match both(&library.registry, options, false, &text) {
+        match both_or_refused(&library.registry, options, false, &text) {
             Ok(Same {
                 answer: Some(Ok(Ok(()))),
                 error: Some(error),
@@ -188,7 +178,7 @@ fn a_generated_inline_record_compiles_as_todays() {
             ..deriving(checker)
         };
         let InlineRecords { unit, reader } = Generator::inline_records(seed);
-        match both(&library().registry, deriving(Old), false, &unit) {
+        match both_or_refused(&library().registry, deriving(Old), false, &unit) {
             Ok(Same { error: Some(_), .. }) => continue,
             Ok(Same { road, answer, .. }) => {
                 accepted += 1;
@@ -265,7 +255,7 @@ const FALLING: &[&str] = &[
 fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
     let libraries = [RECORD_LIBRARY, &tagged_library()]
         .map(|library| Library::new(&[("Lib", library), ("Owner", OWNER)]));
-    let both = |library: &Library, text: &str| match both(
+    let both = |library: &Library, text: &str| match both_or_refused(
         &library.registry,
         deriving(CheckerChoice::Old),
         false,
@@ -275,7 +265,8 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
             road,
             answer,
             error,
-        }) => (road, answer, error.is_none()),
+            ..
+        }) => (road, answer, error),
         Err(difference) => panic!("{difference}"),
     };
     let marked = Some(Ok(Err(Stop::Declined(Declined::WarningAttribute))));
@@ -283,7 +274,7 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
         for text in FALLING {
             assert_eq!(
                 both(library, text),
-                (Road::Old, marked.clone(), true),
+                (Road::Old, marked.clone(), None),
                 "{text}"
             );
         }
@@ -293,13 +284,15 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
         for text in FALLING {
             assert_eq!(
                 both(library, text),
-                (Road::New, Some(Ok(Ok(()))), true),
+                (Road::New, Some(Ok(Ok(()))), None),
                 "{text}"
             );
         }
         // Refused by both, with today's text.
-        let refused = both(library, "@spice type t = {@spice.default(\"x\") b: int}");
-        assert_eq!(refused, (Road::Old, Some(Ok(Err(Stop::Error))), false));
+        let (road, answer, error) = both(library, "@spice type t = {@spice.default(\"x\") b: int}");
+        assert_eq!((road, answer), (Road::Old, Some(Ok(Err(Stop::Error)))));
+        let error = error.expect("the default is a string");
+        assert!(error.contains("expected to have type"), "{error}");
         for text in UNITS.iter().chain(FALLING) {
             let options = deriving(CheckerChoice::Both);
             let done = compile_source_in_process(
@@ -594,11 +587,7 @@ fn a_type_that_only_a_plan_names_is_read() {
     };
     let text = "@spice.decode type t = {x: int}";
     match both(&library.registry, options.clone(), false, text) {
-        Ok(Same {
-            road,
-            error,
-            answer,
-        }) => assert_eq!((road, error), (Road::New, None), "{answer:?}"),
+        Ok(Same { road, answer, .. }) => assert_eq!(road, Road::New, "{answer:?}"),
         Err(difference) => panic!("{difference}"),
     }
     // `both` compared the reads; here is that this one is among them.

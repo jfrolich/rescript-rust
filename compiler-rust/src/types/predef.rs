@@ -226,6 +226,24 @@ pub fn ident_undefined_recursive_module() -> Ident {
     )
 }
 
+/// The identifier of the predefined exception `name`. O(their number).
+pub(crate) fn exception(name: &str) -> Ident {
+    [
+        ident_match_failure(),
+        ident_invalid_argument(),
+        ident_failure(),
+        ident_js_exn(),
+        ident_not_found(),
+        ident_end_of_file(),
+        ident_division_by_zero(),
+        ident_assert_failure(),
+        ident_undefined_recursive_module(),
+    ]
+    .into_iter()
+    .find(|ident| ident.name() == name)
+    .expect("a predefined exception")
+}
+
 // ============================================================================
 // Constructor idents
 // ============================================================================

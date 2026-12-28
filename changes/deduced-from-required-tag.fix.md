@@ -1,0 +1,1 @@
+- Rust compiler: accept a type variable that only occurs in a polymorphic variant tag which a constraint makes required. The declaration was refused with "a type variable cannot be deduced from the type parameters".

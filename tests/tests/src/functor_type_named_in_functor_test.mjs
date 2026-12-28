@@ -13,11 +13,12 @@ let Two = Applied.Make(Functor_type_named_in_functor.Arg);
 Mocha.describe("Functor_type_named_in_functor_test", () => {
   Mocha.test("a functor type named inside a functor", () => {
     Test_utils.eq("File \"functor_type_named_in_functor_test.res\", line 12, characters 7-14", Functor_type_named_in_functor.same(Functor_type_named_in_functor.Two.made), 1);
-    Test_utils.eq("File \"functor_type_named_in_functor_test.res\", line 13, characters 7-14", Functor_type_named_in_functor.Three.Sub.i, ["a"]);
+    Test_utils.eq("File \"functor_type_named_in_functor_test.res\", line 13, characters 7-14", Functor_type_named_in_functor.Shadowed.made, 1);
+    Test_utils.eq("File \"functor_type_named_in_functor_test.res\", line 14, characters 7-14", Functor_type_named_in_functor.Three.Sub.i, ["a"]);
   });
   Mocha.test("the same from another file", () => {
-    Test_utils.eq("File \"functor_type_named_in_functor_test.res\", line 18, characters 7-14", Two.made, 1);
-    Test_utils.eq("File \"functor_type_named_in_functor_test.res\", line 19, characters 7-14", Two.Sub.i, ["a"]);
+    Test_utils.eq("File \"functor_type_named_in_functor_test.res\", line 19, characters 7-14", Two.made, 1);
+    Test_utils.eq("File \"functor_type_named_in_functor_test.res\", line 20, characters 7-14", Two.Sub.i, ["a"]);
   });
 });
 

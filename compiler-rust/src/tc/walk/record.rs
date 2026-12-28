@@ -476,6 +476,9 @@ impl<'a> Walker<'a> {
     ) -> Result<Option<Flow>, Stop> {
         self.w.values[base + FLAGS] &= typed.flags | SPREAD_EXPANSIVE;
         let attempt = Attempt::of(self.w.values[base + ATTEMPT]);
+        if attempt != Attempt::Second {
+            self.leave_argument(value, typed.ty, Ty(self.w.values[base + FIELD]))?;
+        }
         if attempt == Attempt::Only {
             return Ok(None);
         }

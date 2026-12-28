@@ -546,7 +546,7 @@ impl Annot<'_> {
     /// index: `(Resolved, type index)`.
     ///
     /// - *Find.* A name of one component is `Scopes::find`. A longer path is
-    ///   `Scopes::type_path`: the first component a binder, a member of an
+    ///   `Scopes::lookup_path`: the first component a binder, a member of an
     ///   open or a unit, each later one a search in the table of the module
     ///   before it, aliases followed.
     /// - *Use.* `Scopes::use_modules` of the modules on the way, then
@@ -557,7 +557,8 @@ impl Annot<'_> {
     ///   (`Env.lookup_type` marks it used; inside a recursive group the use
     ///   waits for the declaration it stands in).
     /// - *Type index.* The payload of the binder, or
-    ///   `ForeignTypes::enter` of another unit's declaration, with the
+    ///   `ForeignTypes::enter` of another unit's declaration, noted in
+    ///   `ForeignTypes::named` as a read of the unit, with the
     ///   spelling of its module when the path goes through an alias, and
     ///   `ForeignTypes::own_type` of one of this unit read through an alias.
     ///
@@ -630,6 +631,7 @@ impl Annot<'_> {
                 let type_index = foreign
                     .enter(self.c, declared, self.scopes, self.units, named)
                     .map_err(Stop::Declined)?;
+                foreign.named.push(type_index);
                 Ok((found.item.0, type_index))
             }
             _ => unreachable!("{NOT_A_FRAME}"),
@@ -698,7 +700,7 @@ impl Annot<'_> {
     /// The type or value a path of two or more components names, its modules used at
     /// `loc`; the answer has no layer (the open the path starts in is used
     /// with its first module). 1 step a component to spell the path into
-    /// [`AnnotState::path`], then `Scopes::type_path` and
+    /// [`AnnotState::path`], then `Scopes::lookup_path` and
     /// `Scopes::use_modules`. A loop: a path of n components uses no stack.
     pub(super) fn find_path(
         &mut self,
@@ -708,7 +710,7 @@ impl Annot<'_> {
     ) -> Result<Found, Stop> {
         self.spell(lid)?;
         let AnnotState { path, modules, .. } = &mut *self.st;
-        match self.scopes.type_path(ns, path, modules, self.units) {
+        match self.scopes.lookup_path(ns, path, modules, self.units) {
             Ok(found) => {
                 self.scopes
                     .use_modules(modules, &path[..path.len() - 1], loc);
