@@ -169,6 +169,7 @@ fn another_unit_reads_the_members_that_are_shown() {
         "let y = (Shown.M.x, Shown.M.y, Shown.M.N.z, Shown.M.N.w, Shown.M.last, Shown.M.end)",
         "@genType let y = (Shown.B.x, Shown.B.E(Shown.A.x), Shown.A.N.z, Shown.B.end)\nlet f = e => switch e {\n  | Shown.B.E(x) => x\n  | Shown.M.E(_) => \"\"\n  | _ => Shown.M.x\n}",
         "open Shown.A\nlet x = (x, y, N.w, last, end)\n@genType let make = make",
+        "open Shown.B\nlet x = (x, y, N.w, last, end)\n@genType let make = make",
         "@genType let y = (Shown.M.make, Shown.A.Other.make, Between.C.make, Between.K.y)",
         "let y = (Between.C.x, Between.D.z, Between.x, Between.C.N.w, Between.K.x)",
         "module M = {\n  let make = Shown.M.make\n  @genType @react.component let make = (~x) => make({x: x})\n}",
@@ -201,35 +202,6 @@ fn another_unit_reads_the_members_that_are_shown() {
         }
     }
     none_differs(&wrong);
-}
-
-/// Finding 75: `open` of an alias of an alias of another unit. OCaml and the new road name a
-/// type found through it by the module opened, today's checker by the one that the last
-/// alias stands for. When that is repaired this test fails: then `Shown.B` goes to the
-/// readers of [`another_unit_reads_the_members_that_are_shown`].
-#[test]
-fn an_open_of_an_alias_of_an_alias_names_a_type_as_ocaml_on_the_new_road_alone() {
-    let _alone = alone();
-    let mut library = library();
-    let shown = "module M = {\n  let v = 1\n  type t<'x> = {x: 'x}\n  let v = {x: 1}\n}\n\
-        module A = M\nmodule B = A";
-    library
-        .add("Shown", shown, &gentyped(&[]))
-        .expect("a library");
-    let reader = "open Shown.B\nlet w = v";
-    let answers = [
-        (CheckerChoice::New, "let w: Shown.B.t<int>"),
-        (CheckerChoice::Old, "let w: Shown.M.t<int>"),
-    ];
-    for (checker, expected) in answers {
-        let on = CompilerOptions {
-            checker,
-            ..gentyped(&[])
-        };
-        let (read, _) = outcome(&library.registry, &on, false, reader).expect(reader);
-        assert_eq!(compiled(), checker == CheckerChoice::New);
-        assert!(read.signature.contains(expected), "{}", read.signature);
-    }
 }
 
 /// 1 step or a binary search a value, however many have its name, and nothing more
@@ -321,8 +293,6 @@ struct Entry {
     twice: bool,
     /// Of the other unit.
     far: bool,
-    /// How many aliases one after another it is.
-    aliases: u32,
 }
 
 impl Entry {
@@ -332,7 +302,6 @@ impl Entry {
             inside: None,
             twice: false,
             far: false,
-            aliases: 0,
         }
     }
 
@@ -354,8 +323,6 @@ struct Program {
     hidden: u32,
     /// Uses of a value of the other unit that hides one there.
     far_reads: u32,
-    /// Opens left out: of an alias of an alias of the other unit (finding 75).
-    left_out: u32,
 }
 
 /// Mark those of `names`, of one module, whose name another has; how many are hidden.
@@ -382,7 +349,6 @@ impl Program {
             next: 0,
             hidden: 0,
             far_reads: 0,
-            left_out: 0,
         };
         let count = 4 + program.rng.below(6);
         program.items(count, 0);
@@ -504,10 +470,6 @@ impl Program {
                         continue;
                     };
                     if form == 4 {
-                        if target.far && target.aliases > 1 {
-                            self.left_out += 1;
-                            continue;
-                        }
                         self.text.push_str(&format!("open {path}\n"));
                         let inside = target.inside.expect("a module");
                         self.scope.extend(inside.iter().cloned());
@@ -515,12 +477,7 @@ impl Program {
                     }
                     let name = format!("M{}", self.fresh());
                     self.text.push_str(&format!("module {name} = {path}\n"));
-                    let aliases = target.aliases + 1;
-                    vec![Entry {
-                        name,
-                        aliases,
-                        ..target
-                    }]
+                    vec![Entry { name, ..target }]
                 }
                 _ => self.binding(true),
             };
@@ -539,7 +496,7 @@ fn generated_hidden_values_compile_as_todays() {
     let _alone = alone();
     let mut library = library();
     let (mut wrong, mut ended) = (Vec::new(), [Ended::default(), Ended::default()]);
-    let (mut hiding, mut reading, mut left_out) = (0, 0, 0);
+    let (mut hiding, mut reading) = (0, 0);
     for seed in 0..3_000 {
         for (at, program) in Program::pair(seed).into_iter().enumerate() {
             let text = &program.text;
@@ -559,7 +516,6 @@ fn generated_hidden_values_compile_as_todays() {
                     break;
                 }
             }
-            left_out += program.left_out;
             hiding += u32::from(at == 0 && program.hidden > 0);
             reading += u32::from(at == 1 && program.far_reads > 0);
             if at == 0 {
@@ -574,7 +530,7 @@ fn generated_hidden_values_compile_as_todays() {
     }
     println!(
         "{ended:?}\n{hiding} hide a value of a module, {reading} readers use one that hides \
-         another, {left_out} opens left out"
+         another"
     );
     none_differs(&wrong);
     assert!(ended[0].new >= 2_700 && ended[1].new >= 2_400, "{ended:?}");

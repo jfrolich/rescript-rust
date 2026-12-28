@@ -8347,10 +8347,24 @@ fn add_signature_to_env_with_options_inner(
         match item {
             SignatureItem::SigValue(id, desc) => {
                 // Add value binding with qualified path
-                let mut desc = desc.clone();
                 // env.ml:1874-1877 opens the component table, whose values
-                // were substituted for the component path (env.ml:1537).
-                reroot_value_description(&mut desc, &reroot_prefixes, ctx);
+                // were substituted for the component path (env.ml:1537). A
+                // view's table has them, for every alias on the path; a value
+                // that a later one hides is in no table.
+                let component = match precomputed_components {
+                    Some(crate::types::env_lazy::Components::World(view)) => view
+                        .lookup_value_for_access(id.name())
+                        .filter(|(_, component, _)| component.same(id)),
+                    _ => None,
+                };
+                let mut desc = match component {
+                    Some((_, _, desc)) => desc,
+                    None => {
+                        let mut desc = desc.clone();
+                        reroot_value_description(&mut desc, &reroot_prefixes, ctx);
+                        desc
+                    }
+                };
                 let value_pos = pos;
                 desc.val_path = Some(slot_path(id.name(), value_pos));
                 // OCaml: only increment pos for non-primitive values

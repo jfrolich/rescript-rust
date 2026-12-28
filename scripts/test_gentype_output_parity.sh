@@ -646,7 +646,7 @@ run_suite "written-types" "$PROJECT_ROOT/tests/gentype_tests/written-types" Decl
 # TypeScript check of it.
 run_suite "dependency-types" "$PROJECT_ROOT/tests/gentype_tests/dependency-types" "Shape Alias Aliases"
 # Types of the modules of a unit, by the names they have from each place.
-run_suite "module-types" "$PROJECT_ROOT/tests/gentype_tests/module-types" "Aliased Nested Opened Rebound"
+run_suite "module-types" "$PROJECT_ROOT/tests/gentype_tests/module-types" "Aliased Nested Opened Rebound Tags"
 total_suites=$((total_suites + 1))
 if REWATCH_EXECUTABLE="$REWATCH_BIN" bash "$PROJECT_ROOT/rewatch/tests/watch/33-watch-gentype-road.sh"; then
     passed_suites=$((passed_suites + 1))

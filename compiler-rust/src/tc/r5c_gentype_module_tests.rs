@@ -2,7 +2,9 @@
 //! 10.24): a type is written with the name it has where it is read (`M_t`, `t` in `M`).
 
 use super::decl_oracle::{Library, Rng};
-use super::r5c_fork_tests::{Ended, Road, both, both_but_for_sharing, none_differs, outcome};
+use super::r5c_fork_tests::{
+    Ended, Road, both, both_but_for_sharing, both_or_refused, none_differs, outcome,
+};
 use super::r5c_gentype_tests::{alone, annotated, gentyped, library};
 use super::steps;
 use crate::driver::checker_probe::compiled;
@@ -52,6 +54,8 @@ const MODULES: &[&str] = &[
     "type t = A\n@genType let f = x => switch x { | A => 1 }\nmodule M = {\n  type t = B\n  @genType let f = x => switch x { | B => 1 }\n  @genType let g = (A, B)\n  module N = {\n    @genType let g = (B, A, f)\n  }\n  @genType let h = (B, N.g)\n}\n@genType let g = (A, M.B, M.f, M.h)",
     // Variables that are written.
     "module M = {\n  @genType type t<'a> = {x: 'a, y?: int}\n  @genType let f = (x: t<'k>, y: 'l, z: 'k) => (x, y, z)\n  @genType let g = x => {x: x}\n}\n@genType let h = (x: M.t<'z>, y: 'z) => M.f(x, 1, y)",
+    // The tags of an inferred type are in order beside an alias too.
+    "module T = {\n  @genType let f = (x: [#z | #b | #a]) => x\n  module K = Far.N\n}",
 ];
 
 /// Used where a value is thrown.
@@ -145,31 +149,120 @@ fn a_type_behind_the_aliases_of_a_unit_has_ocamls_name() {
     none_differs(&wrong);
 }
 
-/// `module type of` gives a type the stamp of the one it is copied from. A reader finds the
-/// binder of an identifier by its stamp (`Convert::resolve_scopes`), so the new checker takes
-/// `A.M.o` for `W.M.o`, two types that no program may mix. When that is repaired this fails:
-/// then the program belongs in the test before it, with what OCaml's GenType writes here.
+/// `module type of` copies a signature with its stamps, so `M` has a binder in `W` and one in
+/// the copy, and `A.M.o` is not `W.M.o`. Each comes with what OCaml's GenType writes. Of a
+/// module typed by name the new checker cannot tell the types of the module type yet (R6d):
+/// it leaves the unit to today's, also behind an alias.
 #[test]
-fn a_type_of_a_copied_signature_waits_for_its_binder() {
+fn a_type_of_a_copied_signature_is_that_of_its_module() {
     let _alone = alone();
-    let mid = "module W = {\n  module M = {\n    type o = O\n    module I = {\n      type t = T(o)\n      \
-        let v = T(O)\n      let w = (T(O), O)\n      type r = {f: t}\n      let r = {f: T(O)}\n    }\n  }\n  module N = M\n  module N2 = N\n}\n\
-        module type T = module type of W\nmodule A: T = W\nmodule Q = A.N2.I";
-    let mut library = Library::new(&[]);
-    library.add("Mid", mid, &gentyped(&[])).expect("a library");
-    let text = "@genType let e = Mid.Q.w";
-    let difference = both(&library.registry, gentyped(&[]), false, text).err();
-    let difference = difference.expect("repaired: see above");
-    for (part, times) in [
-        ("e: [Mid_Q_t, Mid_A_M_o]", 1),
-        ("e: [Mid_Q_t, Mid_W_M_o]", 1),
+    let mut wrong = Vec::new();
+    for (copy, road) in [
+        ("module A: module type of W = W", Road::New),
+        (
+            "module type T = module type of W\nmodule A: T = W",
+            Road::Old,
+        ),
     ] {
-        assert_eq!(
-            difference.matches(part).count(),
-            times,
-            "{part}\n{difference}"
+        let mid = format!(
+            "module W = {{\n  module M = {{\n    type o = O\n    module I = {{\n      type t = T(o)\n      \
+             let v = T(O)\n      let w = (T(O), O)\n    }}\n  }}\n  module N = M\n  module N2 = N\n}}\n\
+             {copy}\nmodule B = {{\n  module type T = module type of W\n  module A: T = W\n}}\nmodule Q = A.N2.I"
         );
+        let mut library = Library::new(&[]);
+        library.add("Mid", &mid, &gentyped(&[])).expect("a library");
+        let text = "@genType let e = Mid.Q.w";
+        match both(&library.registry, gentyped(&[]), false, text) {
+            Ok(same) if same.road == road => {}
+            Ok(same) => wrong.push(format!("{copy}\n--- {:?}", same.answer)),
+            Err(difference) => wrong.push(difference),
+        }
+        let file = written(&library, text);
+        if !file.contains("e: [Mid_Q_t, Mid_A_M_o]") {
+            wrong.push(format!("{copy}\n{file}"));
+        }
+        // OCaml refuses each: `Mid.A.M.o` is neither `Mid.W.M.o` nor `Mid.B.A.M.o`.
+        for text in [
+            "let (_, o) = Mid.Q.w\nlet p: Mid.W.M.o = o",
+            "let (_, o) = Mid.Q.w\nlet p: Mid.B.A.M.o = o",
+            "let p: Mid.Q.t = T(Mid.W.M.O)",
+            "let (a, _) = Mid.Q.w\nlet p: Mid.W.M.I.t = a",
+        ] {
+            match both_or_refused(&library.registry, gentyped(&[]), false, text) {
+                Ok(same) if same.error.is_some() => {}
+                Ok(_) => wrong.push(format!("{copy}\n{text}\n--- accepted")),
+                Err(difference) => wrong.push(difference),
+            }
+        }
     }
+    none_differs(&wrong);
+}
+
+/// The types of a copy are not those of the module, for a second unit and for a third that
+/// reads them through it. One of each four has to compile, so types that are no one's show
+/// too. OCaml has the same answers.
+#[test]
+fn a_copied_signature_has_types_of_its_own() {
+    let _alone = alone();
+    let mut wrong = Vec::new();
+    // Abstract types, and constructors behind an alias of an alias.
+    let hidden = (
+        "module W: {\n  module M: {\n    type o\n    let v: o\n  }\n  module N: {\n    let w: M.o\n    \
+         let f: M.o => int\n  }\n} = {\n  module M = {\n    type o = int\n    let v = 1\n  }\n  \
+         module N = {\n    let w = 1\n    let f = x => x\n  }\n}",
+        [
+            ("U.A.N.f(U.A.M.v)", true),
+            ("U.W.N.f(U.A.N.w)", false),
+            ("U.A.N.f(U.W.N.w)", false),
+            ("[U.A.N.w, U.W.M.v]", false),
+        ],
+    );
+    let shown = (
+        "module W = {\n  module M = {\n    type o = O\n    module I = {\n      type t = T(o)\n      \
+         let v = T(O)\n    }\n  }\n  module N = M\n  module N2 = N\n}",
+        [
+            ("[U.A.N2.I.T(U.A.M.O), U.A.N2.I.v]", true),
+            ("U.W.N2.I.T(U.A.M.O)", false),
+            ("U.A.N2.I.T(U.W.M.O)", false),
+            ("[U.A.N2.I.v, U.W.N2.I.v]", false),
+        ],
+    );
+    for ((module, texts), copy) in [hidden, shown].into_iter().flat_map(|program| {
+        [
+            "module A: module type of W = W",
+            "module type T = module type of W\nmodule A: T = W",
+            "module A = {\n  include (W: module type of W)\n}",
+            "module F = (X: {}): (module type of W) => W\nmodule A = F({})",
+        ]
+        .map(|copy| (program, copy))
+    }) {
+        let mut library = Library::new(&[]);
+        for (name, text) in [
+            ("Mid", format!("{module}\n{copy}").as_str()),
+            ("Alias", "module W = Mid.W\nmodule A = Mid.A"),
+            (
+                "Inside",
+                "module W = {\n  include Mid.W\n}\nmodule A = {\n  include Mid.A\n}",
+            ),
+            (
+                "Opened",
+                "open Mid\nmodule W = {\n  include W\n}\nmodule A = A",
+            ),
+        ] {
+            library.add(name, text, &gentyped(&[])).expect(name);
+        }
+        for unit in ["Mid", "Alias", "Inside", "Opened"] {
+            for (text, accepted) in texts {
+                let text = format!("let r = {}", text.replace("U.", &format!("{unit}.")));
+                match both_or_refused(&library.registry, gentyped(&[]), false, &text) {
+                    Ok(same) if same.error.is_none() == accepted => {}
+                    Ok(same) => wrong.push(format!("{copy}\n{text}\n--- {:?}", same.error)),
+                    Err(difference) => wrong.push(format!("{copy}\n{difference}")),
+                }
+            }
+        }
+    }
+    none_differs(&wrong);
 }
 
 /// Finding 76: a module of this unit whose alias goes through one of another unit. OCaml's
@@ -192,24 +285,6 @@ fn the_types_behind_an_alias_through_one_of_a_unit_are_not_generated() {
     let file = written(&library, &through);
     assert!(file.contains("export const b: number"), "{file}");
     assert!(!file.contains("M_t"), "{file}");
-}
-
-/// Today's checker stores a copy of the signature of a module that has an alias into another
-/// module (`copy_lookup_signature_for_subst`, src/types/typemod.rs), so `normalize_signature`
-/// sorts the tags of the copy and those of the tree stay. OCaml stores the signature itself
-/// (compiler/ml/typemod.ml:1451-1471). The new road has what OCaml's GenType writes. When
-/// today's is repaired this test fails: then the program belongs with [`MODULES`].
-#[test]
-fn the_tags_of_a_module_with_an_alias_are_not_in_ocamls_order_today() {
-    let _alone = alone();
-    let library = library();
-    let text = "module T = {\n  @genType let f = (x: [#z | #b | #a]) => x\n  module K = Far.N\n}";
-    let difference = both(&library.registry, gentyped(&[]), false, text).err();
-    let difference = difference.expect("repaired: see above");
-    let (old, new) = difference.split_once("--- new").expect("both roads");
-    let (ocaml, today) = ("[#a()|#b()|#z()|]", "[#a()|#z()|#b()|]");
-    assert!(new.contains(ocaml) && !new.contains(today), "{new}");
-    assert!(old.contains(today), "{old}");
 }
 
 /// What a name stands for.

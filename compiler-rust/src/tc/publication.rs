@@ -1537,7 +1537,28 @@ pub(super) fn publish_unit(
         }
     }
     publisher.make_generic(&mut out.graph);
-    out.w.finish(out.graph, row, NO_DIGEST)
+    let segment = out.w.finish(out.graph, row, NO_DIGEST);
+    #[cfg(debug_assertions)]
+    assert_one_binder(&segment);
+    segment
+}
+
+/// Each identifier a segment binds has a stamp of its own: a reader of the segment finds the
+/// binder of a path by its stamp. `module type of` is the form that copies a signature with
+/// its identifiers (compiler/ml/typemod.ml:1739-1764); the unit scan declines it. Who builds
+/// it numbers the copy anew, or gives each path the binder nearest to it, as
+/// `bridge::from_old` does: without it `A.t` and `W.t` of `module A: module type of W` are
+/// one type to another unit. O(items · log items), in a debug build only.
+#[cfg(debug_assertions)]
+fn assert_one_binder(segment: &Segment) {
+    let pools = &segment.signature;
+    let mut stamps: Vec<i32> = (pools.ordered_items.iter())
+        .filter(|item| item.ident != NONE)
+        .map(|item| pools.identifiers[item.ident as usize].stamp)
+        .collect();
+    stamps.sort_unstable();
+    let twice = stamps.windows(2).find(|pair| pair[0] == pair[1]);
+    assert!(twice.is_none(), "one stamp has two binders: {twice:?}");
 }
 
 /// The items of the structure in row `at` of `Publisher::signed`, in their order: one run
