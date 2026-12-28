@@ -42,9 +42,9 @@ pub enum Declined {
     Include,
     /// `%%ext` that no ppx took: today's checker refuses it. (R8c)
     ExtensionItem,
-    /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
-    /// a member, or on an annotation: they change or raise warnings. (R5b)
-    WarningAttribute,
+    /// What only a PPX or a hand writes: an attribute whose template does not decode, or
+    /// `internal.expansive` on what no `%raw` made. (R5b-5)
+    UnreadAttribute,
     /// An operand of a unified operator that has no base type by itself and has
     /// one when it is expected: not known to happen
     /// (`Walker::resume_operator`).
@@ -105,6 +105,13 @@ pub enum Stop {
     Declined(Declined),
     Error,
     General,
+}
+
+/// An error has no such way: who answers `Stop::Error` has written it down.
+impl From<Declined> for Stop {
+    fn from(declined: Declined) -> Stop {
+        Stop::Declined(declined)
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +257,9 @@ mod walk_tests;
 // Loops, statements, templates and the other small constructs. (R5b-6)
 #[cfg(test)]
 mod small_tests;
+// Annotations that are refused. (R6b)
+#[cfg(test)]
+mod refused_tests;
 // The same for constructors, records, patterns and `switch`. (R5b-2)
 #[cfg(test)]
 mod member_oracle;
@@ -332,6 +342,8 @@ mod report_tests;
 mod include_tests;
 #[cfg(test)]
 mod r6e_annotation_tests;
+#[cfg(test)]
+mod attribute_tests;
 #[cfg(test)]
 mod structure_tests;
 #[cfg(test)]

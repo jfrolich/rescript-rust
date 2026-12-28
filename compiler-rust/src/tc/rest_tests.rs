@@ -36,12 +36,7 @@ fn both_say(both: &mut Both, text: &str, expected: &str) {
     for ways in WAYS {
         let new = both.new_answer(text, &[], ways);
         assert_eq!(place_of(&new, text), expected, "{text} {ways:?}");
-        match (&today, &new) {
-            // Of an annotation today's report has no place or no word.
-            (Answer::Refused(report), Answer::Refused(_))
-                if ["declaration", "other"].contains(&report.kind) => {}
-            _ => assert_eq!(today, new, "{text} {ways:?}"),
-        }
+        assert_eq!(today, new, "{text} {ways:?}");
     }
 }
 
@@ -560,12 +555,7 @@ fn generated_units_over_another_agree() {
 fn answers(both: &mut Both, text: &str) -> (Answer, Option<Answer>) {
     let mut differ = WAYS
         .into_iter()
-        .filter_map(|ways| both.differ(text, &[], ways))
-        // Of an annotation today's report has no word.
-        .filter(|answers| {
-            !matches!(answers, (Answer::Refused(old), Answer::Refused(new))
-                if old.kind == "other" && new.kind == "annotation" && old.place == new.place)
-        });
+        .filter_map(|ways| both.differ(text, &[], ways));
     let other = differ.next().map(|(_, new)| new);
     drop(differ);
     (both.today(text, &[]), other)

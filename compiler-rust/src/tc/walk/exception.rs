@@ -8,6 +8,7 @@ use super::super::graph::NONE;
 use super::super::report::reason_of;
 use super::super::scope::Binder;
 use super::super::{Declined, Stop};
+use super::attributes::Messages;
 use super::{ErrorKind, Flow, FrameKind, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx};
 use crate::parser::ast::{
@@ -21,10 +22,20 @@ impl<'a> Walker<'a> {
     /// `_` are errors there; a row or an object that is open has one without a name
     /// (1909). A stated result declines (R6c).
     ///
+    /// The scope of its attributes is around all of it (1797).
+    ///
     /// Cost: 1 step an argument, its annotation's and its generalization; of
     /// `exception F = E` [`Walker::rebound`].
     fn exception(&mut self, declared: &ExtensionConstructor) -> Result<u32, Stop> {
-        self.no_warning_scope(&declared.pext_attributes)?;
+        self.annot
+            .open_warnings(&declared.pext_attributes, Messages::Say)?;
+        let member = self.exception_member(declared)?;
+        self.annot.close_warnings(&declared.pext_attributes);
+        Ok(member)
+    }
+
+    /// [`Walker::exception`] in the scope of its warnings.
+    fn exception_member(&mut self, declared: &ExtensionConstructor) -> Result<u32, Stop> {
         let level = self.annot.c.g.level;
         self.annot.st.vars.reset(level);
         let (types, len) = match &declared.pext_kind {
@@ -75,7 +86,11 @@ impl<'a> Walker<'a> {
             ) => {
                 self.annot.c.g.begin_def();
                 self.decls.fields.clear();
-                let (len, _) = self.decls.payload(&mut self.annot, NONE, labels, true)?;
+                let payload = self
+                    .decls
+                    .payload(&mut self.annot, NONE, labels, true)
+                    .map_err(|stop| self.payload_refused(stop));
+                let (len, _) = payload?;
                 self.annot.c.g.end_def();
                 let types = self.decls.types.len() - len as usize;
                 for &ty in &self.decls.types[types..] {
@@ -99,14 +114,18 @@ impl<'a> Walker<'a> {
                 for &argument in arguments {
                     #[cfg(test)]
                     super::super::steps::tick();
-                    let ty = self.annot.transl_simple_type(argument, true)?;
+                    let ty = self.annot.transl_simple_type(argument, true);
+                    let ty = self.annotated(ty)?;
                     self.decls.types.push(ty);
                 }
                 self.annot.c.g.end_def();
                 for &ty in &self.decls.types[types..] {
                     self.annot.c.generalize(ty);
                 }
-                if !self.decls.no_variable(self.annot.c, types)? {
+                if !self
+                    .decls
+                    .no_variable(self.annot.c, &self.annot.st.foreign, types)?
+                {
                     let kind = ErrorKind::UnboundVariableInExtension;
                     return Err(self.refuse(kind, declared.pext_loc.0, NONE));
                 }
@@ -114,6 +133,19 @@ impl<'a> Walker<'a> {
             }
         };
         self.exception_row(declared, types, len, None)
+    }
+
+    /// The error of an inline record, which the declarations keep for a group of types:
+    /// that of an exception is the unit's. O(1).
+    #[cold]
+    fn payload_refused(&mut self, stop: Stop) -> Stop {
+        match (stop, self.decls.refused.take()) {
+            (Stop::Error, Some(error)) => self.refuse(error.kind, error.loc, error.a),
+            (stop, _) => {
+                debug_assert_ne!(stop, Stop::Error, "a label is refused with its kind");
+                stop
+            }
+        }
     }
 
     /// The row of an exception whose `len` types start at `types`, those of the labels

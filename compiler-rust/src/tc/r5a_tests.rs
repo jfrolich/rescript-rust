@@ -20,7 +20,7 @@ use super::r4_tests::{Program, old_checker};
 use super::scope::{BinderKind, Key, Namespace, ResolvedKind, Scopes};
 use super::steps;
 use super::unify::Checker;
-use super::walk::typetexp::{Annot, AnnotState, Policy};
+use super::walk::typetexp::{Annot, AnnotState, Policy, Refusal};
 use super::{Declined, Stop};
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{CoreTypeDesc, StructureItemDesc};
@@ -92,12 +92,8 @@ const REJECTED: [&str; 5] = [
 ];
 
 /// Annotations R5a-1 declines, with the variant (CHECKER_REWRITE 10.5).
-const DECLINED: [(&str, Declined); 3] = [
+const DECLINED: [(&str, Declined); 1] = [
     ("module(S)", Declined::PackageType),
-    // On the result, and on the parameter's type: a parameter's own
-    // attributes are not read (typetexp.ml:326-332).
-    ("int => @warning(\"-3\") int", Declined::WarningAttribute),
-    ("array<@warnerror(\"+3\") int>", Declined::WarningAttribute),
 ];
 
 fn external(annotation: &str) -> String {
@@ -207,6 +203,7 @@ fn translate(w: &mut World, arena: &ParseArena, root: CoreTypeIdx, policy: Polic
         units: &mut w.units,
     }
     .transl_type(root, policy)
+    .map_err(Refusal::stop)
 }
 
 /// The canonical form of a node of the new graph, in the syntax of

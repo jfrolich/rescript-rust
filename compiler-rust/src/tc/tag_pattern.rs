@@ -900,7 +900,8 @@ impl<'a> Walker<'a> {
         loc: u32,
     ) -> Result<(u32, u32), Stop> {
         let path = self.annot.arena.get_longident(lid.txt);
-        let (resolved, type_index) = self.annot.find_type(path, lid.loc.0)?;
+        let found = self.annot.find_type(path, lid.loc.0);
+        let (resolved, type_index) = self.annotated(found)?;
         let arity = self.annot.c.types.info(type_index).arity;
         let g = &mut self.annot.c.g;
         let arguments: Vec<Ty> = (0..arity).map(|_| variable(g)).collect();
@@ -981,7 +982,8 @@ impl<'a> Walker<'a> {
     ) -> Result<(u32, Ty), Stop> {
         let loc = lid.loc.0;
         let path = self.annot.arena.get_longident(lid.txt);
-        let (_, owner) = self.annot.find_type(path, loc)?;
+        let found = self.annot.find_type(path, loc);
+        let (_, owner) = self.annotated(found)?;
         let run = self.members_of(owner);
         if run.kind != VARIANT {
             return Err(self.refuse(ErrorKind::NotAVariantType, loc, NONE));

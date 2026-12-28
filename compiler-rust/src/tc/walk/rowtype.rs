@@ -13,10 +13,12 @@ use super::super::expand::ExpandMode;
 use super::super::graph::{CONSTR, NONE, Node, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
 use super::super::rows::{RES_EITHER, RES_KIND, RES_MATCHED, cell_mutable, cell_node, cell_repr};
-use super::super::segment::{EXTENDED, ExtraDescriptor, Range, RowFieldKind, RowFieldRow, VariantRow};
-use super::super::unit::changes_warnings_any;
-use super::super::{Declined, Stop};
-use super::typetexp::Annot;
+use super::super::segment::{
+    EXTENDED, ExtraDescriptor, Range, RowFieldKind, RowFieldRow, VariantRow,
+};
+use super::attributes::Messages;
+use super::typetexp::{Annot, Refusal, refused};
+use super::{Error, ErrorKind};
 use crate::ocaml_hash::ocaml_hashtbl_hash_string;
 use crate::parse_arena::CoreTypeIdx;
 use crate::parser::ast::{Attribute, ClosedFlag, CoreTypeDesc, Label, ObjectField, Payload, RowField};
@@ -257,7 +259,8 @@ impl Annot<'_> {
         &mut self,
         fields: &[RowField],
         bounded: bool,
-    ) -> Result<Option<CoreTypeIdx>, Stop> {
+        loc: u32,
+    ) -> Result<Option<CoreTypeIdx>, Refusal> {
         loop {
             let RowFrame { item, group, entered, types, .. } = *self.st.rows_open.top();
             let Some(field) = fields.get(item as usize) else {
@@ -265,11 +268,12 @@ impl Annot<'_> {
             };
             match field {
                 RowField::Rtag(label, attributes, constant, groups) => {
-                    if group == 0 && entered == 0 && changes_warnings_any(self.arena, attributes) {
-                        return Err(Stop::Declined(Declined::WarningAttribute));
+                    if group == 0 && entered == 0 {
+                        self.open_warnings(attributes, Messages::Say)?;
                     }
                     let Some(written) = groups.get(group as usize) else {
-                        self.tag(&label.txt, *constant, groups.len(), bounded)?;
+                        self.close_warnings(attributes);
+                        self.tag(&label.txt, *constant, groups.len(), bounded, loc)?;
                         self.next_item();
                         continue;
                     };
@@ -291,7 +295,8 @@ impl Annot<'_> {
                         self.st.rows_open.top_mut().entered = 1;
                         return Ok(Some(*inherited));
                     }
-                    self.inherit_tags(bounded)?;
+                    let loc = self.arena.get_core_type(*inherited).ptyp_loc.0;
+                    self.inherit_tags(bounded, loc)?;
                     self.next_item();
                 }
             }
@@ -307,7 +312,7 @@ impl Annot<'_> {
     pub(super) fn object_child(
         &mut self,
         fields: &[ObjectField],
-    ) -> Result<Option<CoreTypeIdx>, Stop> {
+    ) -> Result<Option<CoreTypeIdx>, Refusal> {
         loop {
             let RowFrame { item, entered, payloads, .. } = *self.st.rows_open.top();
             let Some(field) = fields.get(item as usize) else {
@@ -318,12 +323,11 @@ impl Annot<'_> {
                 ObjectField::Oinherit(ty) => (&[][..], *ty),
             };
             if entered == 0 {
-                if changes_warnings_any(self.arena, attributes) {
-                    return Err(Stop::Declined(Declined::WarningAttribute));
-                }
+                self.open_warnings(attributes, Messages::Say)?;
                 self.st.rows_open.top_mut().entered = 1;
                 return Ok(Some(ty));
             }
+            self.close_warnings(attributes);
             match field {
                 ObjectField::Otag(label, ..) => {
                     if !matches!(self.arena.get_core_type(ty).ptyp_desc, CoreTypeDesc::Ptyp_poly(_)) {
@@ -331,11 +335,26 @@ impl Annot<'_> {
                         let poly = self.extended(ExtraDescriptor::Poly, &[body]);
                         self.st.values[payloads as usize] = poly;
                     }
-                    let name = self.st.strs.name(self.arena, &mut self.scopes.names, label.txt);
+                    let name = self
+                        .st
+                        .strs
+                        .name(self.arena, &mut self.scopes.names, label.txt);
                     let mutable = is_settable(self.arena, attributes);
-                    self.add(name, Range { start: payloads, len: 1 }, PartKind::Field { mutable })?;
+                    let loc = self.arena.get_core_type(ty).ptyp_loc.0;
+                    self.add(
+                        name,
+                        Range {
+                            start: payloads,
+                            len: 1,
+                        },
+                        PartKind::Field { mutable },
+                        loc,
+                    )?;
                 }
-                ObjectField::Oinherit(_) => self.inherit_fields()?,
+                ObjectField::Oinherit(ty) => {
+                    let loc = self.arena.get_core_type(*ty).ptyp_loc.0;
+                    self.inherit_fields(loc)?;
+                }
             }
             self.next_item();
         }
@@ -359,7 +378,14 @@ impl Annot<'_> {
     /// one type at most and none when it is a constant too
     /// (`Present_has_conjunction`). The row has no name. O(1) and
     /// [`Annot::add`].
-    fn tag(&mut self, label: &str, constant: bool, groups: usize, bounded: bool) -> Result<(), Stop> {
+    fn tag(
+        &mut self,
+        label: &str,
+        constant: bool,
+        groups: usize,
+        bounded: bool,
+        loc: u32,
+    ) -> Result<(), Refusal> {
         let name = self.scopes.names.intern(label);
         let top = self.st.rows_open.top_mut();
         (top.name, top.arguments) = (NONE, Range::default());
@@ -367,12 +393,12 @@ impl Annot<'_> {
         let kind = if bounded && !self.st.rows_open.is_bound(name) {
             kind_of(constant)
         } else if groups > 1 || (constant && groups != 0) {
-            return Err(Stop::Error);
+            return Err(self.refused_name(ErrorKind::PresentHasConjunction, loc, name));
         } else {
             PartKind::Tag(RowFieldKind::Present)
         };
         let len = groups as u32;
-        self.add(name, Range { start, len }, kind)
+        self.add(name, Range { start, len }, kind, loc)
     }
 
     /// `Rinherit` after its type (compiler/ml/typetexp.ml:497-535). The type is
@@ -381,8 +407,8 @@ impl Annot<'_> {
     /// (`Not_a_variant`, `Unbound_type_constructor_2`), whose tags are added in
     /// its order: `Reither` under a lower bound that does not name them.
     /// O(tags), 1 step each, the expansion and [`Annot::add`].
-    fn inherit_tags(&mut self, bounded: bool) -> Result<(), Stop> {
-        let (ty, head) = self.inherited_type()?;
+    fn inherit_tags(&mut self, bounded: bool, loc: u32) -> Result<(), Refusal> {
+        let (ty, head) = self.inherited_type(ErrorKind::NotAVariant, loc)?;
         let from = self.st.rows_open.inherited.len();
         let mut open = false;
         let inherited = &mut self.st.rows_open.inherited;
@@ -397,9 +423,9 @@ impl Annot<'_> {
                     kind: PartKind::Tag(field.kind),
                 });
             })
-            .ok_or(Stop::Error)?;
+            .ok_or_else(|| self.no_row(ErrorKind::NotAVariant, ty, head, loc))?;
         if open || !closed {
-            return Err(Stop::Error);
+            return Err(self.no_row(ErrorKind::NotAVariant, ty, head, loc));
         }
         let constructor = self.c.g.repr(ty);
         let constructor = self.c.g.nodes[constructor.0 as usize];
@@ -419,9 +445,10 @@ impl Annot<'_> {
             super::super::steps::tick();
             let Inherited { name, ty, mut kind } = self.st.rows_open.inherited[at];
             if bounded && !self.st.rows_open.is_bound(name) {
-                // `assert false` for an absent tag (compiler/ml/typetexp.ml:527).
+                // `assert false` for an absent tag (compiler/ml/typetexp.ml:513), which
+                // no row that is written has.
                 if kind != PartKind::Tag(RowFieldKind::Present) {
-                    return Err(Stop::Error);
+                    return Err(self.no_row(ErrorKind::NotAVariant, ty, head, loc));
                 }
                 kind = kind_of(ty.0 == NONE);
             }
@@ -430,7 +457,7 @@ impl Annot<'_> {
             if len != 0 {
                 self.st.values.push(ty);
             }
-            self.add(name, Range { start, len }, kind)?;
+            self.add(name, Range { start, len }, kind, loc)?;
         }
         self.st.rows_open.inherited.truncate(from);
         Ok(())
@@ -440,11 +467,11 @@ impl Annot<'_> {
     /// is an object whose fields end in `Tnil` (`Opened_object`,
     /// `Not_an_object`, `Unbound_type_constructor_2`). O(fields), 1 step each,
     /// the expansion and [`Annot::add`].
-    pub(super) fn inherit_fields(&mut self) -> Result<(), Stop> {
-        let (_, head) = self.inherited_type()?;
+    pub(super) fn inherit_fields(&mut self, loc: u32) -> Result<(), Refusal> {
+        let (whole, head) = self.inherited_type(ErrorKind::NotAnObject, loc)?;
         let node = self.c.g.nodes[head.0 as usize];
         if self.extra(node) != Some(ExtraDescriptor::Object) {
-            return Err(Stop::Error);
+            return Err(self.no_row(ErrorKind::NotAnObject, whole, head, loc));
         }
         let from = self.st.rows_open.inherited.len();
         let mut rest = self.c.g.lists[node.b as usize];
@@ -463,7 +490,11 @@ impl Annot<'_> {
                     rest = self.c.g.lists[field.b as usize + 1];
                 }
                 Some(ExtraDescriptor::Nil) => break,
-                _ => return Err(Stop::Error),
+                // `{..}`, of which OCaml asks for a field first.
+                _ if self.st.rows_open.inherited.len() == from => {
+                    return Err(self.no_row(ErrorKind::NotAnObject, whole, head, loc));
+                }
+                _ => return Err(refused(ErrorKind::OpenedObject, loc)),
             }
         }
         for at in from..self.st.rows_open.inherited.len() {
@@ -472,18 +503,46 @@ impl Annot<'_> {
             let Inherited { name, ty, kind } = self.st.rows_open.inherited[at];
             let start = self.st.values.len() as u32;
             self.st.values.push(ty);
-            self.add(name, Range { start, len: 1 }, kind)?;
+            self.add(name, Range { start, len: 1 }, kind, loc)?;
         }
         self.st.rows_open.inherited.truncate(from);
         Ok(())
     }
 
     /// The inherited type just translated, taken off the value stack, and
-    /// `expand_head env` of it. The cost of the expansion.
-    fn inherited_type(&mut self) -> Result<(Ty, Ty), Stop> {
+    /// `expand_head env` of it, the error `kind` when it has none. The cost of the
+    /// expansion.
+    fn inherited_type(&mut self, kind: ErrorKind, loc: u32) -> Result<(Ty, Ty), Refusal> {
         let ty = self.st.values.pop().expect("the inherited type");
-        let head = self.c.expand_head(ty, ExpandMode::Safe).map_err(|_clash| Stop::Error)?;
+        let head = self
+            .c
+            .expand_head(ty, ExpandMode::Safe)
+            .map_err(|_clash| refused(kind, loc))?;
         Ok((ty, self.c.g.repr(head)))
+    }
+
+    /// The inherited type `ty`, which is `head` once expanded, has no tags or fields to
+    /// give: `kind`, but `Unbound_type_constructor_2` for a name that stands for a
+    /// variable (compiler/ml/typetexp.ml:499-501, 649-651). O(1).
+    #[cold]
+    fn no_row(&mut self, kind: ErrorKind, ty: Ty, head: Ty, loc: u32) -> Refusal {
+        let written = self.c.g.repr(ty);
+        let written = self.c.g.nodes[written.0 as usize];
+        let variable = self.c.g.nodes[head.0 as usize].tag() == VAR;
+        match variable && written.tag() == CONSTR {
+            true => refused(ErrorKind::NameOfVariable, loc),
+            false => refused(kind, loc),
+        }
+    }
+
+    /// The error `kind` of the tag or field `name`. O(1).
+    #[cold]
+    fn refused_name(&self, kind: ErrorKind, loc: u32, name: Name) -> Refusal {
+        Refusal::Error(Error {
+            kind,
+            loc,
+            a: name.0,
+        })
     }
 
     /// O(1): the descriptor of an extended node.
@@ -497,7 +556,7 @@ impl Annot<'_> {
     /// (`Constructor_mismatch`, `Method_mismatch`). A field is settable when
     /// one of the two is. 1 step, and for a second type of a name that of
     /// `Checker::equal` and of the unification.
-    fn add(&mut self, name: Name, types: Range, kind: PartKind) -> Result<(), Stop> {
+    fn add(&mut self, name: Name, types: Range, kind: PartKind, loc: u32) -> Result<(), Refusal> {
         #[cfg(test)]
         super::super::steps::tick();
         let Some(known) = self.st.rows_open.written(name) else {
@@ -520,10 +579,13 @@ impl Annot<'_> {
                 let left = self.st.values[types.start as usize];
                 let right = self.st.values[before as usize];
                 if !self.c.equal(false, &[left], &[right]) {
-                    self.c.unify(left, right).map_err(|_clash| Stop::Error)?;
+                    let kind = ErrorKind::MethodMismatch;
+                    if self.c.unify(left, right).is_err() {
+                        return Err(self.refused_name(kind, loc, name));
+                    }
                 }
             }
-            _ => self.join_tags(known, name, types, kind)?,
+            _ => self.join_tags(known, name, types, kind, loc)?,
         }
         self.st.values.truncate(types.start as usize);
         Ok(())
@@ -533,7 +595,14 @@ impl Annot<'_> {
     /// they were unified the two `Either` tags have one reference, which the
     /// part keeps for the row made of it. Two rows, `Checker::equal`, and the
     /// unification.
-    fn join_tags(&mut self, known: usize, name: Name, types: Range, kind: PartKind) -> Result<(), Stop> {
+    fn join_tags(
+        &mut self,
+        known: usize,
+        name: Name,
+        types: Range,
+        kind: PartKind,
+        loc: u32,
+    ) -> Result<(), Refusal> {
         let rows = &mut self.st.rows_open;
         let later = rows.parts.len() as u32;
         rows.parts.push(Part {
@@ -551,7 +620,9 @@ impl Annot<'_> {
         }
         // Before the unification: it makes the right node or the left a link.
         let home = self.c.open_row(right);
-        self.c.unify(left, right).map_err(|_clash| Stop::Error)?;
+        if self.c.unify(left, right).is_err() {
+            return Err(self.refused_name(ErrorKind::ConstructorMismatch, loc, name));
+        }
         if matches!(kind, PartKind::Tag(RowFieldKind::Either { .. })) {
             // The slots of the row: the types, `more`, the reference.
             let reference = home.b + home.arity() - 1;
@@ -573,12 +644,13 @@ impl Annot<'_> {
     /// name of the lower bound that no tag has is `Present_has_no_type`; the
     /// tags in the order of [`RowState::sort`]; the row ends in `Tnil` when it
     /// is static, else in a new variable. 3 steps a tag and the sort.
-    pub(super) fn leave_row(&mut self, closed: ClosedFlag) -> Result<Ty, Stop> {
+    pub(super) fn leave_row(&mut self, closed: ClosedFlag, loc: u32) -> Result<Ty, Refusal> {
         let rows = &mut self.st.rows_open;
         let frame = rows.frames.pop().expect("a row is open");
         let (bound, first) = (frame.bound as usize, frame.first as usize);
-        if rows.parts[bound..first].iter().any(|part| part.kind == PartKind::Bound) {
-            return Err(Stop::Error);
+        let unmet = |part: &&Part| part.kind == PartKind::Bound;
+        if let Some(&Part { name, .. }) = rows.parts[bound..first].iter().find(unmet) {
+            return Err(self.refused_name(ErrorKind::PresentHasNoType, loc, name));
         }
         rows.sort(first, &self.scopes.names);
         let settled = rows.parts[first..]

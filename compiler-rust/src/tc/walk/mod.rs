@@ -19,7 +19,6 @@ use super::exhaust::{Case, DelayedMatch};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Ty};
 use super::module::JsNames;
 use super::name_table::Name;
-use super::names::PathErrorKind;
 use super::pattern::{Pats, is_var};
 use super::possible::Possible;
 use super::relate::Coercion;
@@ -27,21 +26,23 @@ use super::same_declaration::Declarations;
 use super::scope::{Binder, TableId};
 use super::template::Template;
 use super::unify::GADT_MEMBER;
-use super::unit::{Group, Item, Items, changes_warnings};
+use super::unit::{Group, Item, Items};
 use super::{Declined, Stop};
 use crate::binary_ast::ppx::PpxWarning;
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
-use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
+use crate::parser::ast::{ExpressionDesc, RecFlag};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 use apply::Matching;
+use attributes::marked_expansive;
 use record::{FirstAttempt, Repeats};
 use rows::{ExprRow, Rows};
 use structure::OpenStructure;
-use typetexp::Annot;
+use typetexp::{Annot, Refusal};
 
 mod apply;
 mod asynchronous;
+pub mod attributes;
 mod bind;
 mod cases;
 mod coerce;
@@ -215,6 +216,9 @@ pub enum FrameKind {
     LetModule,
     /// A local `open`.
     Open,
+    /// The scope of the warnings of `node`, whose own frame is above it: it hands the
+    /// answer on.
+    Warnings,
 }
 
 /// A construct whose children are being typed: 28 bytes.
@@ -381,6 +385,26 @@ pub enum ErrorKind {
     /// A second exception of one name among the items of a unit; `a`: the `Name`.
     RepeatedExtension,
     // Polymorphic variants and objects. (R6b)
+    /// An annotation (compiler/ml/typetexp.ml), as the next eight. `a`: the `Name` of the
+    /// tag or the field, where there is one.
+    PresentHasConjunction,
+    PresentHasNoType,
+    ConstructorMismatch,
+    MethodMismatch,
+    NotAVariant,
+    NotAnObject,
+    OpenedObject,
+    /// `Unbound_type_constructor_2`: what is inherited is the name of a variable.
+    NameOfVariable,
+    /// `Repeated_parameter`.
+    RepeatedParameter,
+    // The labels of a declaration (compiler/ml/typedecl.ml:172-229). (R6e)
+    /// `Duplicate_label`, a name at run time too. `a`: the `Name`.
+    DuplicateLabel,
+    /// `Duplicated_bs_as`: a second `@as` of a name.
+    RepeatedRuntimeName,
+    /// `Object_spread_with_record_field`, at the field. `a`: its `Name`.
+    ObjectSpreadWithField,
     PolyvarLiteralOverflow,
     /// `a`: the `Name`, as of the next.
     UndefinedMethod,
@@ -414,6 +438,15 @@ pub struct Error {
     pub loc: u32,
     /// By [`ErrorKind`], else [`NONE`].
     pub a: u32,
+}
+
+impl Error {
+    /// Which component of the path of a type or a module names nothing. O(1).
+    #[cfg(test)]
+    pub fn component(self) -> Option<usize> {
+        matches!(self.kind, ErrorKind::UnboundType | ErrorKind::UnboundModule)
+            .then_some((self.a >> 8) as usize)
+    }
 }
 
 /// An argument of `ignore` whose type was a variable: 8 bytes, a row of
@@ -939,7 +972,8 @@ impl<'a> Walker<'a> {
                 | FrameKind::Structure
                 | FrameKind::Bindings
                 | FrameKind::LetModule
-                | FrameKind::Open => {}
+                | FrameKind::Open
+                | FrameKind::Warnings => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -1048,17 +1082,25 @@ impl<'a> Walker<'a> {
     }
 
     /// Enter `node` (1 step): a leaf is typed, any other construct pushes its
-    /// frame and asks for a child. `Builtin_attributes.warning_scope`
-    /// (compiler/ml/typecore.ml:2589) is R5b-5's.
+    /// frame and asks for a child.
     fn enter(&mut self, node: ExprIdx, walk: Walk) -> Result<Flow, Stop> {
         #[cfg(test)]
         super::steps::tick();
         let arena = self.annot.arena;
         let expression = arena.get_expanded_expr(node);
-        let marked = self.no_warning_scope(&expression.pexp_attributes)?;
-        if marked && !matches!(expression.pexp_desc, ExpressionDesc::Pexp_letmodule(_)) {
-            // Written by hand: only the code of a `%raw` is marked by a rewrite.
-            return Err(Stop::Declined(Declined::WarningAttribute));
+        // The attributes of an `await` are nobody's: a call stands in its place
+        // (compiler/frontend/bs_builtin_ppx.ml:450, compiler/ml/ast_await.ml:1-9).
+        if !expression.pexp_attributes.is_empty()
+            && !matches!(expression.pexp_desc, ExpressionDesc::Pexp_await(_))
+        {
+            let more = match &expression.pexp_desc {
+                ExpressionDesc::Pexp_let((recursive, bindings, _)) => {
+                    single_record_binding(arena, *recursive, *bindings)
+                        .map_or(&[][..], |binding| &binding.pvb_attributes)
+                }
+                _ => &[],
+            };
+            self.expression_attributes(node, &expression.pexp_attributes, more, walk)?;
         }
         let reason = match &expression.pexp_desc {
             ExpressionDesc::Pexp_braces(braces) => {
@@ -1072,7 +1114,9 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_let((recursive, bindings, _)) => {
                 // compiler/frontend/bs_builtin_ppx.ml:373-400.
                 if let Some(binding) = single_record_binding(arena, *recursive, *bindings) {
-                    self.no_warning_scope(&binding.pvb_attributes)?;
+                    if expression.pexp_attributes.is_empty() {
+                        self.expression_attributes(node, &[], &binding.pvb_attributes, walk)?;
+                    }
                     return Ok(self.enter_switch(node, binding.pvb_expr, walk));
                 }
                 let bindings = arena.vb_list(*bindings);
@@ -1180,8 +1224,9 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
             ExpressionDesc::Pexp_letmodule(parts) => {
-                if raw::raw_code(self.annot.arena, parts).is_some() {
-                    return Ok(self.raw(node, marked, walk));
+                if raw::raw_code(arena, parts).is_some() {
+                    let function = marked_expansive(arena, &expression.pexp_attributes);
+                    return Ok(self.raw(node, function, walk));
                 }
                 return self.enter_let_module(node, parts, walk);
             }
@@ -1231,6 +1276,11 @@ impl<'a> Walker<'a> {
             FrameKind::Bindings => self.resume_bindings(frame, child),
             FrameKind::LetModule => self.resume_let_module(frame, child),
             FrameKind::Open => Ok(self.resume_open(child)),
+            FrameKind::Warnings => {
+                self.pop_frame();
+                self.annot.scopes.warning_sets.leave();
+                Ok(Flow::Done(child))
+            }
         }
     }
 
@@ -1352,25 +1402,17 @@ impl<'a> Walker<'a> {
 
     /// The answer of an annotation, whose error becomes the unit's. One test.
     #[inline]
-    pub fn annotated<T>(&mut self, answer: Result<T, Stop>) -> Result<T, Stop> {
-        match answer {
-            Err(Stop::Error) => Err(self.annotation_error()),
-            answer => answer,
-        }
+    pub fn annotated<T>(&mut self, answer: Result<T, Refusal>) -> Result<T, Stop> {
+        answer.map_err(|refusal| self.annotation_refused(refusal))
     }
 
-    /// The error [`Annot`] kept for its `Stop::Error`. O(1).
+    /// O(1).
     #[cold]
-    fn annotation_error(&mut self) -> Stop {
-        if let Some(unbound) = self.annot.st.unbound {
-            let kind = match unbound.error.kind {
-                PathErrorKind::Unbound => ErrorKind::UnboundType,
-                _ => ErrorKind::UnboundModule,
-            };
-            return self.refuse(kind, unbound.loc, unbound.error.word());
+    fn annotation_refused(&mut self, refusal: Refusal) -> Stop {
+        match refusal {
+            Refusal::Declined(declined) => Stop::Declined(declined),
+            Refusal::Error(error) => self.refuse(error.kind, error.loc, error.a),
         }
-        let error = self.annot.st.failed.expect("written with the error");
-        self.refuse(error.kind, error.loc, error.a)
     }
 
     /// `instance env ty`: the type itself when its root is not generic, one
@@ -1446,27 +1488,6 @@ impl<'a> Walker<'a> {
     pub fn leave_scope(&mut self) {
         self.annot.scopes.leave();
         self.set_environment();
-    }
-
-    /// Decline a node whose attribute changes the warnings. The answer is whether a
-    /// rewrite marked it with `internal.expansive` (compiler/ml/typecore.ml:2037-2041),
-    /// which only the code of a `%raw` has. One test without attributes.
-    #[inline]
-    pub fn no_warning_scope(&self, attributes: &Attributes) -> Result<bool, Stop> {
-        if attributes.is_empty() {
-            return Ok(false);
-        }
-        let mut marked = false;
-        for (name, _) in attributes {
-            match self.annot.arena.get_string(name.txt) {
-                "internal.expansive" => marked = true,
-                name if changes_warnings(name) => {
-                    return Err(Stop::Declined(Declined::WarningAttribute));
-                }
-                _ => {}
-            }
-        }
-        Ok(marked)
     }
 }
 

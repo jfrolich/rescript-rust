@@ -429,10 +429,8 @@ fn what_is_not_built_declines_under_its_name() {
     use Declined::*;
     let mut side = NewSide::new();
     for (body, reason) in [
-        ("{x: int, @foo @warning(\"-30\") y: int}", WarningAttribute),
         ("{x: int, y: 'a. ('a as 'b) => 'b}", PolyType),
         ("{x: int, y: module(S)}", PackageType),
-        ("{x: int, y: @warning(\"-3\") int}", WarningAttribute),
     ] {
         for text in [
             format!("type k = {{x: int}}\ntype t = {body}\n"),

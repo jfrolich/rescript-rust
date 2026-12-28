@@ -6,7 +6,7 @@
 use super::decl_oracle::*;
 use super::expand::{ALIAS, DATATYPE, IMMEDIATE_TYPE, INHERITS, TypeTable};
 use super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
-use super::names::{PathErrorKind, RECURSIVE_MODULE};
+use super::names::{PathError, PathErrorKind, RECURSIVE_MODULE};
 use super::scope::{BinderKind, Key, Namespace, Resolved, Scopes, WarningKind};
 use super::segment::{
     ChildTable, DeclarationKind, ExportItem, ExportKind, IdentRow, ItemStatus, ModuleTypeRow,
@@ -14,6 +14,7 @@ use super::segment::{
     TypeDetailsRow, UNIT_SCOPE,
 };
 use super::template::{Template, TemplatePools};
+use super::walk::ErrorKind;
 use super::{Declined, Stop, steps};
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::longident::Longident;
@@ -761,15 +762,12 @@ fn a_path_that_names_nothing_says_which_component() {
         worker.scopes.bind(binder);
         let (result, arena) = worker.check_with_arena(&text);
         assert_eq!(result, Err(Stop::Error), "{path}");
-        let unbound = worker.st.unbound.expect(path);
-        assert_eq!(
-            (unbound.error.kind, unbound.error.component),
-            (kind, component),
-            "{path}"
-        );
-        assert_eq!(text_at(&arena, &text, unbound.loc), path);
+        let refused = worker.decls.refused.expect(path);
+        assert_eq!(refused.a, PathError { kind, component }.word(), "{path}");
+        assert_eq!(refused.component(), Some(component.into()), "{path}");
+        assert_eq!(text_at(&arena, &text, refused.loc), path);
         worker.reset();
-        assert_eq!(worker.st.unbound, None);
+        assert_eq!(worker.decls.refused, None);
     }
 }
 
@@ -819,12 +817,12 @@ fn an_alias_that_comes_back_to_itself_is_missing() {
             Some(_) => assert_eq!(worker.check(text), Err(Stop::Error), "{count}, {back:?}"),
         });
         if back.is_some() {
-            let error = worker.st.unbound.expect("the path's error").error;
-            assert_eq!(
-                (error.kind, error.component),
-                (PathErrorKind::MissingAlias, 1),
-                "{count}, {back:?}"
-            );
+            let missing = PathError {
+                kind: PathErrorKind::MissingAlias,
+                component: 1,
+            };
+            let refused = worker.decls.refused.expect("the path's error");
+            assert_eq!(refused.a, missing.word(), "{count}, {back:?}");
         }
         steps
     };
@@ -848,14 +846,16 @@ fn an_alias_that_comes_back_to_itself_is_missing() {
     assert!(ring <= 4 * large, "{ring}, {large}");
 }
 
-/// An error that is no path's has no row, also after one that was.
+/// An error that is no path's names no component, also after one that was.
 #[test]
 fn another_error_has_no_path() {
     let library = Library::new(&LIBRARY);
     let mut worker = library.worker();
     assert_eq!(worker.judge("type a = Base.nope"), Verdict::Rejected);
     assert_eq!(worker.check("type a = Base.box"), Err(Stop::Error));
-    assert_eq!(worker.st.unbound, None);
+    let refused = worker.decls.refused.expect("the arity");
+    assert_eq!(refused.kind, ErrorKind::TypeArityMismatch);
+    assert_eq!(refused.component(), None);
 }
 
 #[test]

@@ -729,7 +729,6 @@ pub(crate) mod checker_probe {
         static TYPES: RefCell<Option<NodeTypes>> = const { RefCell::new(None) };
         static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static UNMARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         static KEPT: std::cell::Cell<Option<Missing>> = const { std::cell::Cell::new(None) };
     }
@@ -811,22 +810,6 @@ pub(crate) mod checker_probe {
 
     pub(super) fn set_compiled() {
         COMPILED.set(true);
-    }
-
-    /// From now on general forms made on this thread lose the `@warning("-32")` of the
-    /// derive, for which the new checker declines a unit still (`WarningAttribute`).
-    pub(crate) fn unmark_general_forms() {
-        UNMARKED.set(true);
-    }
-
-    pub(super) fn general_form(
-        arena: &crate::parse_arena::ParseArena,
-        mut structure: super::Structure,
-    ) -> super::Structure {
-        if UNMARKED.get() {
-            crate::tc::derived_tests::without_attributes(arena, &mut structure);
-        }
-        structure
     }
 
     pub(crate) fn answer_next(answer: Answer) {
@@ -7028,8 +7011,6 @@ pub fn run_implementation_frontend(
             parser.arena_mut().derived_census = Some(census);
         }
     }
-    #[cfg(test)]
-    let structure = checker_probe::general_form(parser.arena(), structure);
     Ok(ImplementationFrontend {
         structure,
         warnings_fatal: ppx_warnings_have_errors,

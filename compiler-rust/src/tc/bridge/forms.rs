@@ -374,7 +374,7 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
         Item::Module(_) => return Ok(ItemForm::Module),
         Item::Exception(declared) => return Ok(ItemForm::Exception(declared)),
         Item::Derived(item) => return Ok(ItemForm::Derived(item)),
-        Item::Nothing => return Ok(ItemForm::Nothing),
+        Item::Nothing | Item::Warnings(_) => return Ok(ItemForm::Nothing),
         Item::Declined(_) => Missing::Item,
     })
 }

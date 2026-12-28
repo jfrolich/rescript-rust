@@ -421,7 +421,10 @@ impl<'a> Walker<'a> {
             if entry & (ARMED_OPEN | ARMED_MATCH | ARMED_IGNORED) != 0
                 || scopes.binders.kind[entry as usize] == BinderKind::Let
             {
-                scopes.warning_sets.arm(scopes.armed.len() as u32);
+                // Under the set of its own place, not of this one.
+                let set = scopes.warning_sets.armed_under(at);
+                let place = scopes.armed.len() as u32;
+                scopes.warning_sets.arm_under(place, set);
                 scopes.armed.push(entry);
             }
         }

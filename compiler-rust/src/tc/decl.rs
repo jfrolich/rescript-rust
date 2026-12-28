@@ -32,7 +32,9 @@ use super::scope::{Binder, BinderKind, Key, Namespace, Scopes, WarningKind};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind};
 use super::template::Template;
 use super::unify::{Checker, Prefix};
-use super::walk::typetexp::{Annot, AnnotState};
+use super::walk::{Error, ErrorKind};
+use super::walk::attributes::Messages;
+use super::walk::typetexp::{Annot, AnnotState, Refusal};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
@@ -528,6 +530,8 @@ pub struct Decls {
     /// Written with the `Stop::Error` of [`DeclErrorKind::Annotation`]: the
     /// error of an attribute that says what values are. (R6e)
     pub annotation_error: Option<Box<TypeModError>>,
+    /// The error of the annotation that refused the group: [`Decls::annotated`].
+    pub refused: Option<Error>,
 }
 
 impl Spelled {
@@ -914,6 +918,7 @@ impl Decls {
             inlined,
             record_as_object: _,
             annotation_error,
+            refused,
             #[cfg(test)]
                 decides_constrained_recursion: _,
         } = self;
@@ -948,6 +953,41 @@ impl Decls {
         kept_labels.clear();
         inlined.clear();
         *annotation_error = None;
+        *refused = None;
+    }
+
+    /// The answer of an annotation of a declaration, whose error becomes the group's.
+    /// One test.
+    fn annotated<T>(&mut self, answer: Result<T, Refusal>) -> Result<T, Stop> {
+        answer.map_err(|refusal| match refusal {
+            Refusal::Declined(declined) => Stop::Declined(declined),
+            Refusal::Error(error) => {
+                self.refused = Some(error);
+                Stop::Error
+            }
+        })
+    }
+
+    /// `Stop::Error` of the labels of a record or of an inline record, that of an
+    /// exception too, with its kind and place in [`Decls::refused`]. O(1).
+    #[cold]
+    fn refuse_label(&mut self, kind: ErrorKind, loc: u32, a: u32) -> Stop {
+        self.refused = Some(Error { kind, loc, a });
+        Stop::Error
+    }
+
+    /// No label is left with a second `@as` of a name (`extra_as_attribute`,
+    /// compiler/ml/record_runtime.ml:57). One comparison an attribute.
+    fn one_runtime_name(
+        &mut self,
+        arena: &ParseArena,
+        label: &LabelDeclaration,
+    ) -> Result<(), Stop> {
+        match extra_as_attribute(arena, label) {
+            Ok(None) => Ok(()),
+            Ok(Some(loc)) => Err(self.refuse_label(ErrorKind::RepeatedRuntimeName, loc.0, NONE)),
+            Err(_) => Err(Stop::Declined(Declined::UnreadAttribute)),
+        }
     }
 
     /// `Stop::Error` with its [`DeclError`] written. O(1). (R5a-8)
@@ -1025,10 +1065,12 @@ impl Decls {
         self.fields.clear();
         self.expand_spreads(annot, group)?;
         self.enter(annot, recursive, group)?;
-        let translated = group
-            .iter()
-            .enumerate()
-            .try_for_each(|(at, each)| self.translate(annot, recursive, at as u32, each));
+        let translated: Result<(), Stop> = group.iter().enumerate().try_for_each(|(at, each)| {
+            annot.open_warnings(&each.ptype_attributes, Messages::Say)?;
+            self.translate(annot, recursive, at as u32, each)?;
+            annot.close_warnings(&each.ptype_attributes);
+            Ok(())
+        });
         self.tied = annot.st.tied;
         self.decline_tied()?;
         translated?;
@@ -1177,7 +1219,12 @@ impl Decls {
                     return Err(Stop::Error);
                 };
                 let lid = arena.get_longident(lid.txt);
-                let (_, owner) = annot.find_type(lid, ty.ptyp_loc.0)?;
+                // `CouldNotFindType`, whatever the path lacks (compiler/ml/variant_type_spread.ml:38-40).
+                let found = annot.find_type(lid, ty.ptyp_loc.0);
+                let (_, owner) = found.map_err(|refusal| match refusal {
+                    Refusal::Declined(declined) => Stop::Declined(declined),
+                    Refusal::Error(_) => Stop::Error,
+                })?;
                 let run = self.members_of(annot, owner);
                 if run.kind != VARIANT
                     || run.len == 0
@@ -1563,7 +1610,7 @@ impl Decls {
         annot.c.g.begin_def();
         self.rows[type_index as usize].params = self.params.len() as u32;
         for &(param, _) in &declaration.ptype_params {
-            let param = annot.transl_type_param(param)?;
+            let param = self.annotated(annot.transl_type_param(param))?;
             self.params.push(param);
         }
         // Both sides of every constraint now, unified after the manifest
@@ -1572,14 +1619,14 @@ impl Decls {
         for &(left, right, loc) in &declaration.ptype_cstrs {
             #[cfg(test)]
             super::steps::tick();
-            let left = annot.transl_simple_type(left, false)?;
-            let right = annot.transl_simple_type(right, false)?;
+            let left = self.annotated(annot.transl_simple_type(left, false))?;
+            let right = self.annotated(annot.transl_simple_type(right, false))?;
             self.written.push((left, right, loc.0));
         }
         let unboxed = self.says_unboxed(annot.arena, declaration)?;
         match &declaration.ptype_kind {
             TypeKind::Ptype_record(labels) => {
-                match self.braces(annot, labels, true, true)? {
+                match self.braces(annot, labels, true, Some(declaration.ptype_loc.0))? {
                     Braces::Record { first, array } => {
                         let row = &mut self.rows[type_index as usize];
                         row.kind = RECORD;
@@ -1640,7 +1687,8 @@ impl Decls {
         if let Some(root) = declaration.ptype_manifest {
             // `no_row` (732-738): a fixed type may leave its row open.
             let fixed = self.rows[type_index as usize].flags & FIXED != 0;
-            self.rows[type_index as usize].manifest = annot.transl_simple_type(root, !fixed)?;
+            self.rows[type_index as usize].manifest =
+                self.annotated(annot.transl_simple_type(root, !fixed))?;
         }
         for at in 0..self.written.len() {
             #[cfg(test)]
@@ -1667,14 +1715,14 @@ impl Decls {
 
     /// The fields of a record or of a constructor (compiler/ml/typedecl.ml:239-283,
     /// 660-728), `fixed` as [`Annot::transl_simple_type`] has it. `unique`: a name a
-    /// spread gives twice is refused, which nothing asks of a constructor; there
-    /// the first one is found. [`Decls::labels`] or [`Decls::spread_labels`]. (R6e)
+    /// spread gives twice is refused at this place, which nothing asks of a constructor;
+    /// there the first one is found. [`Decls::labels`] or [`Decls::spread_labels`]. (R6e)
     fn braces(
         &mut self,
         annot: &mut Annot<'_>,
         labels: &[LabelDeclaration],
         fixed: bool,
-        unique: bool,
+        unique: Option<u32>,
     ) -> Result<Braces, Stop> {
         self.new_member_names();
         if labels.iter().any(|label| is_spread(annot.arena, label)) {
@@ -1727,15 +1775,22 @@ impl Decls {
             let flags = mutable | optional | 1 << MEMBER_ARGS_SHIFT;
             let arena = annot.arena;
             let mut name = arena.get_string(label.pld_name.txt);
+            let (own, own_loc) = (label.pld_name.txt, label.pld_name.loc.0);
+            let own = annot.st.strs.name(arena, &mut annot.scopes.names, own);
+            if self.is_marked(annot, own) {
+                return Err(self.refuse_label(ErrorKind::DuplicateLabel, own_loc, own.0));
+            }
             // Compared with the names before this label: `@as("x") x` keeps its
             // name (record_runtime.ml:53-55).
             let renamed = match &label.pld_runtime_name {
                 Some(runtime) => {
                     name = runtime.txt.semantic(arena);
-                    let runtime = annot.scopes.names.intern(name);
-                    if self.is_marked(annot, runtime) {
-                        return Err(Stop::Error);
+                    let name = annot.scopes.names.intern(name);
+                    if self.is_marked(annot, name) {
+                        let loc = runtime.loc.0;
+                        return Err(self.refuse_label(ErrorKind::DuplicateLabel, loc, name.0));
                     }
+                    let runtime = name;
                     Some(runtime)
                 }
                 None => None,
@@ -1754,14 +1809,14 @@ impl Decls {
         for label in labels {
             #[cfg(test)]
             super::steps::tick();
-            if !matches!(extra_as_attribute(annot.arena, label), Ok(None)) {
-                return Err(Stop::Error);
-            }
+            self.one_runtime_name(annot.arena, label)?;
+            annot.open_warnings(&label.pld_attributes, Messages::Say)?;
             let ty = if label.pld_optional {
-                annot.transl_optional(label.pld_type, fixed)?
+                self.annotated(annot.transl_optional(label.pld_type, fixed))?
             } else {
-                annot.transl_simple_type(label.pld_type, fixed)?
+                self.annotated(annot.transl_simple_type(label.pld_type, fixed))?
             };
+            annot.close_warnings(&label.pld_attributes);
             let ty = without_empty_binder(annot.c, ty);
             self.types.push(ty);
         }
@@ -1787,7 +1842,7 @@ impl Decls {
         annot: &mut Annot<'_>,
         labels: &[LabelDeclaration],
         fixed: bool,
-        unique: bool,
+        unique: Option<u32>,
     ) -> Result<Braces, Stop> {
         let arena = annot.arena;
         let mut written = Vec::with_capacity(labels.len());
@@ -1799,20 +1854,22 @@ impl Decls {
                 .names
                 .intern(arena.get_string(label.pld_name.txt));
             let spread = is_spread(arena, label);
-            // Before its own name: `@as("x") x` keeps it.
+            if self.is_marked(annot, name) && !spread {
+                let loc = label.pld_name.loc.0;
+                return Err(self.refuse_label(ErrorKind::DuplicateLabel, loc, name.0));
+            }
+            // Before its own name is marked: `@as("x") x` keeps it.
             let runtime = match &label.pld_runtime_name {
                 Some(runtime) => {
-                    let runtime = annot.scopes.names.intern(runtime.txt.semantic(arena));
-                    if self.is_marked(annot, runtime) {
-                        return Err(Stop::Error);
+                    let name = annot.scopes.names.intern(runtime.txt.semantic(arena));
+                    if self.is_marked(annot, name) {
+                        let loc = runtime.loc.0;
+                        return Err(self.refuse_label(ErrorKind::DuplicateLabel, loc, name.0));
                     }
-                    Some(runtime)
+                    Some(name)
                 }
                 None => None,
             };
-            if self.is_marked(annot, name) && !spread {
-                return Err(Stop::Error);
-            }
             for name in [Some(name), runtime].into_iter().flatten() {
                 self.member_marks[name.0 as usize] = self.member_generation;
             }
@@ -1829,14 +1886,14 @@ impl Decls {
         for (label, row) in labels.iter().zip(&mut written) {
             #[cfg(test)]
             super::steps::tick();
-            if !matches!(extra_as_attribute(arena, label), Ok(None)) {
-                return Err(Stop::Error);
-            }
+            self.one_runtime_name(arena, label)?;
+            annot.open_warnings(&label.pld_attributes, Messages::Say)?;
             row.ty = if label.pld_optional {
-                annot.transl_optional(label.pld_type, fixed)?
+                self.annotated(annot.transl_optional(label.pld_type, fixed))?
             } else {
-                annot.transl_simple_type(label.pld_type, fixed)?
+                self.annotated(annot.transl_simple_type(label.pld_type, fixed))?
             };
+            annot.close_warnings(&label.pld_attributes);
         }
         let mut expanded = Vec::with_capacity(written.len());
         for (label, mut row) in labels.iter().zip(written) {
@@ -1844,12 +1901,17 @@ impl Decls {
                 row.ty = without_empty_binder(annot.c, row.ty);
                 expanded.push(row);
             } else if !self.spread_record(annot, row.ty, &mut expanded)? {
-                if labels.iter().any(|label| !is_spread(arena, label)) {
-                    // `Object_spread_with_record_field`.
-                    return Err(Stop::Error);
+                if let Some(field) = labels.iter().find(|label| !is_spread(arena, label)) {
+                    let name = annot
+                        .scopes
+                        .names
+                        .intern(arena.get_string(field.pld_name.txt));
+                    let kind = ErrorKind::ObjectSpreadWithField;
+                    return Err(self.refuse_label(kind, field.pld_loc.0, name.0));
                 }
                 let spread: Vec<_> = labels.iter().map(|label| label.pld_type).collect();
-                return Ok(Braces::Object(annot.transl_spread_object(&spread, fixed)?));
+                let object = annot.transl_spread_object(&spread, fixed);
+                return Ok(Braces::Object(self.annotated(object)?));
             }
         }
         // A member of another unit was filled on the way: the record's own rows
@@ -1860,8 +1922,11 @@ impl Decls {
         for (at, row) in expanded.iter().enumerate() {
             #[cfg(test)]
             super::steps::tick();
-            if self.is_marked(annot, row.name) && unique {
-                return Err(Stop::Error);
+            let given = self.is_marked(annot, row.name);
+            if let Some(loc) = unique
+                && given
+            {
+                return Err(self.refuse_label(ErrorKind::DuplicateLabel, loc, row.name.0));
             }
             self.member_marks[row.name.0 as usize] = self.member_generation;
             let member = self.members.len() as u32;
@@ -2013,6 +2078,8 @@ impl Decls {
         }
         let first = self.rows[type_index as usize].members;
         for (member, constructor) in (first..).zip(constructors) {
+            // Around the arguments and the result (compiler/ml/typedecl.ml:638).
+            annot.open_warnings(&constructor.pcd_attributes, Messages::Say)?;
             if stated {
                 self.constructor_tag(annot.arena, constructor)?;
             }
@@ -2025,6 +2092,7 @@ impl Decls {
                 }
                 None => self.arguments(annot, member, constructor, true)?,
             }
+            annot.close_warnings(&constructor.pcd_attributes);
         }
         Ok(())
     }
@@ -2137,7 +2205,10 @@ impl Decls {
                 else {
                     unreachable!("`expand_spreads`");
                 };
-                annot.transl_simple_type(ty[0], true)?;
+                let attributes = &constructors[at as usize].pcd_attributes;
+                annot.open_warnings(attributes, Messages::Say)?;
+                self.annotated(annot.transl_simple_type(ty[0], true))?;
+                annot.close_warnings(attributes);
                 continue;
             }
             let member = members.next().expect("a row a constructor");
@@ -2146,6 +2217,7 @@ impl Decls {
                 Spelled::Spread(..) => unreachable!("left above"),
                 Spelled::Written(at) => {
                     let constructor = &constructors[at as usize];
+                    annot.open_warnings(&constructor.pcd_attributes, Messages::Say)?;
                     self.constructor_tag(annot.arena, constructor)?;
                     match constructor.pcd_res {
                         Some(result) => {
@@ -2153,6 +2225,7 @@ impl Decls {
                         }
                         None => self.arguments(annot, member, constructor, true)?,
                     }
+                    annot.close_warnings(&constructor.pcd_attributes);
                 }
                 Spelled::Given(from, _) => {
                     let tag = tags[(member - first) as usize].take();
@@ -2275,7 +2348,7 @@ impl Decls {
                 for &argument in arguments {
                     #[cfg(test)]
                     super::steps::tick();
-                    let ty = annot.transl_simple_type(argument, fixed)?;
+                    let ty = self.annotated(annot.transl_simple_type(argument, fixed))?;
                     self.types.push(ty);
                 }
                 return Ok(());
@@ -2299,7 +2372,7 @@ impl Decls {
         labels: &[LabelDeclaration],
         fixed: bool,
     ) -> Result<(u32, u32), Stop> {
-        Ok(match self.braces(annot, labels, fixed, false)? {
+        Ok(match self.braces(annot, labels, fixed, None)? {
             Braces::Record { first, .. } => {
                 let len = self.members.len() as u32 - first;
                 self.fields.push([member, first]);
@@ -2580,7 +2653,7 @@ impl Decls {
         let aside = annot.st.vars.narrow();
         annot.st.vars.reset(annot.c.g.level);
         self.arguments(annot, member, constructor, false)?;
-        let ty = annot.transl_simple_type(result, false)?;
+        let ty = self.annotated(annot.transl_simple_type(result, false))?;
         let head = annot.c.g.repr(ty);
         let node = annot.c.g.nodes[head.0 as usize];
         if node.tag() != CONSTR || node.a != type_index {

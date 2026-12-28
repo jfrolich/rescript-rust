@@ -1782,7 +1782,7 @@ fn write_signature(
         super::steps::tick();
         let (recursive, declarations) = match items.item(unit.arena, at) {
             Item::Types(recursive, declarations) => (recursive, declarations),
-            Item::Nothing | Item::Evaluated(..) | Item::Open(_) => continue,
+            Item::Nothing | Item::Warnings(_) | Item::Evaluated(..) | Item::Open(_) => continue,
             Item::Module(binding) => {
                 let &Binder(binder) = modules.next().expect("a binder a module");
                 let binders = &source.names.scopes.binders;

@@ -44,7 +44,7 @@ impl Answer {
             self,
             Answer::Unparsed
                 | Answer::Refused(Report {
-                    kind: "declaration",
+                    kind: "declaration" | "unbound type",
                     ..
                 })
         )
@@ -102,7 +102,7 @@ pub(super) fn walk_warnings(arena: &ParseArena, warnings: &[Warning]) -> String 
 }
 
 /// The word of `member_oracle::KINDS` for an error.
-fn word(kind: ErrorKind) -> &'static str {
+pub(super) fn word(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::UnboundValue
         | ErrorKind::UnboundModule
@@ -133,7 +133,9 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::RestUnboxed => "rest unboxed",
         ErrorKind::RestArray => "rest array",
         ErrorKind::RestMutableSource => "rest mutable",
-        ErrorKind::LabelMultiplyDefined => "label twice",
+        ErrorKind::LabelMultiplyDefined | ErrorKind::DuplicateLabel => "label twice",
+        ErrorKind::RepeatedRuntimeName => "as twice",
+        ErrorKind::ObjectSpreadWithField => "object spread",
         ErrorKind::DictKeyMultiplyDefined => "key twice",
         ErrorKind::PolymorphicLabel => "polymorphic",
         ErrorKind::LabelNotMutable | ErrorKind::ObjectFieldNotMutable => "mutable",
@@ -143,14 +145,22 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::RecursivePattern | ErrorKind::RecursiveValue => "recursive",
         ErrorKind::PrivateType => "private",
         ErrorKind::RecordSyntaxOnDict | ErrorKind::FieldAccessOnDict => "dict",
-        ErrorKind::UnboundType => "unbound",
-        ErrorKind::TypeArityMismatch
-        | ErrorKind::UnboundTypeVariable
-        | ErrorKind::InvalidVariableName
-        | ErrorKind::TypeMismatch
-        | ErrorKind::AliasTypeMismatch
-        | ErrorKind::CannotQuantify
-        | ErrorKind::FixedArgument => "annotation",
+        ErrorKind::UnboundType => "unbound type",
+        ErrorKind::TypeMismatch => "type mismatch",
+        ErrorKind::AliasTypeMismatch => "alias",
+        ErrorKind::TypeArityMismatch => "type arity",
+        ErrorKind::PresentHasConjunction => "conjunction",
+        ErrorKind::PresentHasNoType => "no type",
+        ErrorKind::ConstructorMismatch => "tag clash",
+        ErrorKind::NotAVariant => "no row",
+        ErrorKind::NameOfVariable => "name of variable",
+        ErrorKind::InvalidVariableName => "variable name",
+        ErrorKind::CannotQuantify => "quantify",
+        ErrorKind::UnboundTypeVariable => "unbound variable",
+        ErrorKind::MethodMismatch => "field clash",
+        ErrorKind::OpenedObject => "opened",
+        ErrorKind::NotAnObject => "no object",
+        ErrorKind::RepeatedParameter | ErrorKind::FixedArgument => "annotation",
         ErrorKind::NonGeneralizable | ErrorKind::NonGeneralizableModule => "weak",
         ErrorKind::AbstractWrongLabel
         | ErrorKind::ApplyNonFunction
@@ -206,13 +216,7 @@ impl Both {
         }
         match todays_answer_opened(&self.library.registry, opens, text) {
             Ok(signature) => Answer::Values(without_positions(&values_of(&signature))),
-            Err(text) => match report(&text) {
-                Report { kind, .. } if kind == "declaration" => Answer::Refused(Report {
-                    kind,
-                    place: String::new(),
-                }),
-                report => Answer::Refused(report),
-            },
+            Err(text) => Answer::Refused(report(&text)),
         }
     }
 
@@ -234,7 +238,7 @@ impl Both {
             Verdict::Rejected => {
                 let error = self.side.worker.w.error.take();
                 let Some(error) = error else {
-                    // Of a declaration, which writes none.
+                    // Of a declaration, but not of an annotation in it.
                     return Answer::Refused(Report {
                         kind: "declaration",
                         place: String::new(),
