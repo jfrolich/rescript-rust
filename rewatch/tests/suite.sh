@@ -145,6 +145,7 @@ fi
 ./watch/35-watch-folders.sh &&
 ./watch/36-watch-filter.sh &&
 ./watch/37-watch-nested-source-folder.sh &&
+./watch/38-watch-beside-another-project.sh &&
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&

@@ -52,7 +52,7 @@ function run(args, threads) {
 }
 
 // Every table of the record, leaving out times (when the build started, the
-// modification times of sources and configurations).
+// modification times of sources and configurations) and the id of the write.
 function dump() {
   const db = new DatabaseSync(path.join(root, "lib", "rescript", "rescript.sqlite"), {readOnly: true});
   try {
@@ -65,7 +65,7 @@ function dump() {
         const copy = {};
         for (const [column, value] of Object.entries(row)) {
           if (column === "mtime") continue;
-          if (name === "meta" && column === "value" && /_at$|started/.test(row.key)) continue;
+          if (name === "meta" && column === "value" && /_at$|started|^record_id$/.test(row.key)) continue;
           copy[column] = value instanceof Uint8Array ? Buffer.from(value).toString("hex") : value;
         }
         return copy;

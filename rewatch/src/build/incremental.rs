@@ -1634,6 +1634,26 @@ fn module_set_digest(build_state: &BuildCommandState) -> String {
     hasher.finalize().to_hex()[..16].to_string()
 }
 
+/// Whether another build wrote the record of a package since this build state
+/// read it. A watcher keeps the records it read between its builds, and a
+/// build started from another root has another lock.
+/// Cost: one row read per package.
+pub fn recorded_elsewhere(build_state: &BuildCommandState) -> bool {
+    let Some(previous) = build_state.previous_in_process.as_ref() else {
+        return false;
+    };
+    build_state
+        .packages
+        .par_iter()
+        .any(|(package_name, package)| {
+            let read = previous
+                .packages
+                .get(package_name)
+                .map(|record| &record.state);
+            state_db::written_since(package, read)
+        })
+}
+
 /// Whether the previous build left every recorded import consistent (see
 /// `plan`): it finished without errors in every package of this build, and
 /// built the same modules.

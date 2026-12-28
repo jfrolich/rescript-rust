@@ -182,6 +182,23 @@ impl Roots {
         }
     }
 
+    /// All rows of two records of the package that builds wrote side by side.
+    /// For a root in both, all its layouts and sources of either: the files may
+    /// be there. Cost: O(sources of all roots).
+    pub fn joined(mut self, other: &Self) -> Self {
+        let union = |a: &str, b: &str| {
+            let lines: BTreeSet<&str> = a.lines().chain(b.lines()).collect();
+            lines.into_iter().collect::<Vec<_>>().join("\n")
+        };
+        for (key, row) in &other.rows {
+            let joined = self.rows.entry(key.clone()).or_default();
+            joined.layouts = union(&joined.layouts, &row.layouts);
+            joined.sources = union(&joined.sources, &row.sources);
+        }
+        self.gentype = self.gentype.or_else(|| other.gentype.clone());
+        self
+    }
+
     /// The rows for a package whose record is cleaned: the files are still
     /// there, and every root compiles again.
     pub fn without_hashes(mut self) -> Self {

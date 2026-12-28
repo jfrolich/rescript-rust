@@ -21,7 +21,7 @@ use super::packages::Package;
 use super::roots::{Root, Roots};
 use ahash::AHashMap;
 use rayon::prelude::*;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -227,7 +227,11 @@ impl PackageState {
     /// Whether this is what a clean leaves (see
     /// `compiler_info::verify_compiler_info_with`): the roots, and no build.
     pub fn is_cleaned(&self) -> bool {
-        self.sources.is_empty() && self.meta.keys().all(|key| key == META_GENTYPE)
+        self.sources.is_empty()
+            && self
+                .meta
+                .keys()
+                .all(|key| key == META_GENTYPE || key == META_RECORD_ID)
     }
 }
 
@@ -418,6 +422,41 @@ pub const META_BUILD_OK: &str = "build_ok";
 /// The extension of the files genType writes, empty without genType (see
 /// `roots::Roots::gentype`).
 const META_GENTYPE: &str = "gentype_extension";
+/// The identity of the record: a new random one whenever a build writes the
+/// record, so an unchanged id says that no other build wrote it since it was
+/// read. A start time cannot say that: two builds can start in one clock tick,
+/// or with the clock set back.
+const META_RECORD_ID: &str = "record_id";
+
+/// An id no other record has: 128 bits. It stays in the build state, which is
+/// not published, and enters no digest of an interface or of an output.
+/// Cost: O(1).
+fn new_record_id() -> String {
+    use std::hash::BuildHasher;
+    // A thread's first `RandomState` has 128 bits from the system's random
+    // source as its keys, and each later one other keys counted up from those.
+    let half = || {
+        std::collections::hash_map::RandomState::new()
+            .hash_one((SystemTime::now(), std::process::id()))
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
+fn record_id(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![META_RECORD_ID],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Whether another build wrote the package's record since `read` was read from
+/// it, `None` for a package that had none. Cost: O(1), one row read.
+pub fn written_since(package: &Package, read: Option<&PackageState>) -> bool {
+    let id = open_existing(&path(package)).and_then(|conn| record_id(&conn).ok().flatten());
+    id.as_ref() != read.and_then(|read| read.meta.get(META_RECORD_ID))
+}
 
 /// Run SQLite's process-wide initialization once, before any connection is
 /// opened. Opening the per-package databases from several worker threads at
@@ -723,11 +762,53 @@ pub fn write_meta(package: &Package, entries: &[(&str, String)]) {
     }
 }
 
+fn set_record_id(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        params![META_RECORD_ID, new_record_id()],
+    )
+    .map(drop)
+}
+
+/// Write the rows of the roots that differ. Cost: O(their sources).
+fn write_roots(conn: &Connection, previous: &Roots, new: &Roots) -> rusqlite::Result<()> {
+    if previous.gentype != new.gentype {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![META_GENTYPE, new.gentype.as_deref().unwrap_or_default()],
+        )?;
+    }
+    let mut delete_root = conn.prepare("DELETE FROM roots WHERE config = ?1")?;
+    let mut set_root = conn.prepare(
+        "INSERT OR REPLACE INTO roots (config, hash, layouts, sources, texts) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    sync_rows(
+        &previous.rows,
+        &new.rows,
+        false,
+        |config| delete_root.execute(params![config]).map(drop),
+        |config, root| {
+            set_root
+                .execute(params![
+                    config,
+                    root.hash,
+                    root.layouts,
+                    root.sources,
+                    root.texts
+                ])
+                .map(drop)
+        },
+    )
+}
+
 /// Replace the package's build record with `new`, writing only the rows that
-/// differ from `previous` (what was read at the start of the build). A build that
-/// has none, as the retry with source locations, is compared with what is stored:
-/// the rows of a source that is gone must not stay. Metadata keys not in `new` are
-/// kept.
+/// differ from `previous` (what was read at the start of the build). Without
+/// one it is compared with what is stored. Metadata keys not in `new` are kept.
+///
+/// Another build may have written the record since: one started from another
+/// root holds another build lock. `new` then says nothing about what is stored,
+/// nor about which of the two builds wrote each JavaScript file last. Only the
+/// roots of both are kept, and each root compiles the package again.
 pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &PackageState) {
     let stored;
     let previous = match previous {
@@ -775,7 +856,23 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
     let deps_rows = changed_rows(&previous.deps, &new.deps, |row| row.deps.join("\n"));
     let write = || -> rusqlite::Result<()> {
         let mut conn = open_for_write(package)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if record_id(&tx)?.as_ref() != previous.meta.get(META_RECORD_ID) {
+            log::debug!("Another build recorded {} at the same time", package.name);
+            let stored = read_roots_from(&tx, &read_meta_from(&tx)?)?;
+            tx.execute_batch(
+                "DELETE FROM meta; DELETE FROM roots; DELETE FROM sources; DELETE FROM modules;
+                 DELETE FROM parse_warnings; DELETE FROM deps; DELETE FROM reads; DELETE FROM items;
+                 DELETE FROM interfaces; DELETE FROM interface_extras;",
+            )?;
+            write_roots(
+                &tx,
+                &Roots::default(),
+                &stored.joined(&new.roots).without_hashes(),
+            )?;
+            set_record_id(&tx)?;
+            return tx.commit();
+        }
         {
             let mut set_meta = tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
             for (key, value) in &new.meta {
@@ -784,34 +881,8 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
                 }
             }
 
-            if previous.roots.gentype != new.roots.gentype {
-                set_meta.execute(params![
-                    META_GENTYPE,
-                    new.roots.gentype.as_deref().unwrap_or_default()
-                ])?;
-            }
-
-            let mut delete_root = tx.prepare("DELETE FROM roots WHERE config = ?1")?;
-            let mut set_root = tx.prepare(
-                "INSERT OR REPLACE INTO roots (config, hash, layouts, sources, texts) VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            sync_rows(
-                &previous.roots.rows,
-                &new.roots.rows,
-                false,
-                |config| delete_root.execute(params![config]).map(drop),
-                |config, root| {
-                    set_root
-                        .execute(params![
-                            config,
-                            root.hash,
-                            root.layouts,
-                            root.sources,
-                            root.texts
-                        ])
-                        .map(drop)
-                },
-            )?;
+            write_roots(&tx, &previous.roots, &new.roots)?;
+            set_record_id(&tx)?;
 
             let mut delete_source = tx.prepare("DELETE FROM sources WHERE path = ?1")?;
             let mut set_source =
@@ -1061,6 +1132,45 @@ mod tests {
         state
     }
 
+    fn read_without_id(package: &Package) -> Option<PackageState> {
+        let mut state = read(package)?;
+        assert!(state.meta.remove(META_RECORD_ID).is_some());
+        Some(state)
+    }
+
+    /// Two builds that read the same record: the second to write keeps the
+    /// roots of both and nothing else, for its rows are not what the first left.
+    #[test]
+    fn a_record_another_build_wrote_since_keeps_its_roots_only() {
+        let dir = TempDir::new().unwrap();
+        let package = test_package(dir.path());
+        let built = |js, name: &str| {
+            let mut state = state(js, None);
+            let root = Root {
+                hash: "hash".to_string(),
+                layouts: format!("\t.{name}"),
+                sources: "src/A.res".to_string(),
+                texts: None,
+            };
+            state.roots.rows.insert(name.to_string(), root);
+            state
+        };
+        write_record(&package, None, &built(1, "first"));
+        let read_by_both = read(&package);
+        write_record(&package, read_by_both.as_ref(), &built(2, "second"));
+        assert!(written_since(&package, read_by_both.as_ref()));
+        assert!(!written_since(&package, read(&package).as_ref()));
+        assert!(!read(&package).unwrap().is_cleaned());
+
+        write_record(&package, read_by_both.as_ref(), &built(3, "third"));
+        let left = read(&package).unwrap();
+        assert!(left.is_cleaned() && left.modules.is_empty() && left.deps.is_empty());
+        assert_eq!(left.roots.rows.keys().collect::<Vec<_>>(), ["second", "third"]);
+        for (name, root) in &left.roots.rows {
+            assert_eq!((root.hash.as_str(), &root.layouts), ("", &format!("\t.{name}")));
+        }
+    }
+
     #[test]
     fn obsolete_schema_is_rebuilt() {
         let dir = TempDir::new().unwrap();
@@ -1098,7 +1208,7 @@ mod tests {
         let package = test_package(dir.path());
         let first = state(1_700_000_000_123_456_789, Some("warning"));
         write_record(&package, None, &first);
-        assert_eq!(read(&package).as_ref(), Some(&first));
+        assert_eq!(read_without_id(&package).as_ref(), Some(&first));
 
         let mut second = state(1_700_000_001_000_000_000, None);
         second.sources.remove(Path::new("src/A.resi"));
@@ -1114,8 +1224,8 @@ mod tests {
                 gentype_declarations: false,
             },
         );
-        write_record(&package, Some(&first), &second);
-        assert_eq!(read(&package).as_ref(), Some(&second));
+        write_record(&package, read(&package).as_ref(), &second);
+        assert_eq!(read_without_id(&package).as_ref(), Some(&second));
     }
 
     #[test]

@@ -1,1 +1,2 @@
 - Fix a package that several projects use, when one of its sources moves to another folder: each project compiles its own modules that import it again.
+- Fix a project that keeps old JavaScript for a package it shares with another project, when that other project has a watcher running.

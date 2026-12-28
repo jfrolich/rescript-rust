@@ -67,6 +67,14 @@ an interface changed cannot be told there, because its digest holds the module
 system of the root. A package that one root builds has no `texts`, and a build
 that compiles nothing writes none.
 
+Two builds from different roots hold different locks, so they can run side by
+side, and a watcher keeps the records it read between its builds. Every write
+of a record gives it a new random id (`record_id`). A watcher that finds another
+id than it read makes a full build, which reads every record again. A build that
+finds another id when it writes cannot tell which of the two wrote each output
+last. It leaves only the roots of both, without their hashes: each root compiles
+the package again.
+
 ## Which outputs a build removes
 
 A package can be built from several roots, each with its own suffix and output
