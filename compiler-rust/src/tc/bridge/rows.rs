@@ -572,7 +572,7 @@ pub(crate) fn tree<T: Tree>(
             unit.arena,
             &mut builder.types,
             held.includes,
-            (&place.signature, &members),
+            &place.signature,
             &externals,
             &env,
         )
@@ -591,15 +591,16 @@ pub(crate) fn tree<T: Tree>(
 /// The coercion of the unit to its interface from what the inclusion found (decision
 /// 264), as `compunit` of today's checker gives it. `signature` is the unit's own, and
 /// `externals` its externals by binder with their place in it and in the source, which
-/// the publication may have left out. The names of its modules are given their places
-/// (`id_pos_list`, compiler/ml/includemod.ml:300-309). 1 step a module and a runtime item of
-/// the interface, and the type of an external it shows as a value.
+/// the publication may have left out. Its list of modules (`id_pos_list`) is empty: the
+/// lowering takes out of it what is a field of the structure (compiler/ml/translmod.ml:340),
+/// and each module of the unit is one. 1 step a runtime item of the interface, and the type
+/// of an external it shows as a value.
 fn coercion(
     ctx: &TypeContext,
     arena: &ParseArena,
     types: &mut Types<'_>,
     includes: &Includes,
-    (signature, members): (&[SignatureItem], &[(Binder, i32)]),
+    signature: &[SignatureItem],
     externals: &[(Binder, usize, LocIdx)],
     env: &Env,
 ) -> ModuleCoercion {
@@ -636,22 +637,7 @@ fn coercion(
             }
         });
     }
-    let modules = members.iter().filter(|(binder, _)| {
-        #[cfg(test)]
-        crate::tc::steps::tick();
-        matches!(
-            types.kind(*binder),
-            BinderKind::Module | BinderKind::ModuleAlias
-        )
-    });
-    let modules = modules.map(|&(binder, position)| {
-        (
-            types.ident(binder),
-            position as usize,
-            ModuleCoercion::Tcoerce_none,
-        )
-    });
-    ModuleCoercion::Tcoerce_structure(fields, modules.collect(), names)
+    ModuleCoercion::Tcoerce_structure(fields, Vec::new(), names)
 }
 
 /// Load the units whose interface the unit read, as the lookups of today's checker

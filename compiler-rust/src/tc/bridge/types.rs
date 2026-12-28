@@ -11,7 +11,7 @@ use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Publisher, stamp_of};
 use super::super::rows::Extras;
-use super::super::scope::{Binder, BinderKind, Key, Scopes};
+use super::super::scope::{Binder, Key, Scopes};
 use super::super::segment::EXTENDED;
 use super::super::unit::Worker;
 use super::super::walk::WalkState;
@@ -133,11 +133,6 @@ impl<'a> Types<'a> {
         let name = Key(self.scopes.binders.key[binder.0 as usize]).name();
         let stamp = unit_stamp(stamp_of(self.scopes, binder.0));
         Ident::new(self.name(name), stamp, IdentFlags::NONE)
-    }
-
-    /// What kind of name a binder is. O(1).
-    pub(crate) fn kind(&self, binder: Binder) -> BinderKind {
-        self.scopes.binders.kind[binder.0 as usize]
     }
 
     /// How many type indices there are. O(1).
