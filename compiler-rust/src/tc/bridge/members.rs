@@ -118,7 +118,9 @@ impl<'a> Descriptions<'a> {
     }
 }
 
-/// The labels of the record type `path`, as [`Descriptions::label`] says.
+/// The labels of the record type `path`, as [`Descriptions::label`] says. A type of the unit
+/// is an identifier wherever it is declared (`Types::path`): a path with a dot is another
+/// unit's.
 fn family(ctx: &TypeContext, env: &Env, path: Path) -> Arc<Vec<LabelDescription>> {
     if let PathView::Pdot(..) = path.view() {
         #[cfg(test)]

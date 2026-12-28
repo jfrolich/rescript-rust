@@ -24626,9 +24626,10 @@ fn find_type_label_family(
 }
 
 /// The labels of the record type `path` of a module, in the array the module's components
-/// keep of them (compiler/ml/env.ml:1470-1485): it is made once a build for a unit's own
-/// module, and lives as long as the build's world. One lookup of the module and of the name.
-/// `None` when `path` is no such type.
+/// keep of them (compiler/ml/env.ml:1470-1485). The reference names the
+/// pool it is in: that of the build's world for a module as a unit declares it, made once a
+/// build; the worker's or this compilation's for any other module. One lookup
+/// of the module and of the name. `None` when `path` is no such type.
 pub(crate) fn module_type_label_family(
     path: &Path,
     env: &Env,

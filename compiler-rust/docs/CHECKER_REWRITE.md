@@ -17125,11 +17125,14 @@ source map. The output is today's.
     names, not every label of its record: 1 step a label for the array, 1 for each label asked for
     (`descriptions_are_linear`).
     A record of another unit has its array already: the components of the module it is in keep one, which
-    today's checker reads too (`Env.find_type_descrs`, compiler/ml/env.ml:828, 1470-1485). It is made once a
-    build, belongs to the build's world, which every worker's store holds until the next build, and is
-    borrowed, never copied (`module_type_label_family`). The types in it are those of the declaration, so one
-    array stands for every instance. A unit pays nothing for a label it does not use
-    (`the_labels_of_another_unit_are_not_described_again`, `a_record_of_another_unit_compiles_as_todays`).
+    today's checker reads too (`Env.find_type_descrs`, compiler/ml/env.ml:828, 1470-1485). For a module as its
+    unit declares it the array is made once a build and belongs to the build's world, which every worker's store
+    holds until the next build; for any other it is the worker's or the compilation's, and the reference says
+    which. It is borrowed, never copied (`module_type_label_family`). The types in it are those of the
+    declaration, so one array stands for every instance. A type of the unit itself, in a module too, is an
+    identifier and has its labels described here (`a_record_in_a_module_of_the_unit_compiles_as_todays`). A unit
+    pays nothing for a label it does not use (`the_labels_of_another_unit_are_not_described_again`,
+    `a_record_of_another_unit_compiles_as_todays`).
 
 179. **The tree's environment has no opens.** `Pervasives`, `Stdlib` and the opens of the command line were
     opened for each unit, only to look the values of other units up by name once more. The walk has resolved
