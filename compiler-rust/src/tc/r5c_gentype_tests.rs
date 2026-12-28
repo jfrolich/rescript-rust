@@ -152,6 +152,12 @@ const VALUES: &[&str] = &[
     "@@genType\nlet x = 1\nlet f = y => y",
     "open Far\n@genType let y = one\n@genType let f = (x: t, y: again<int>) => {open N\n(x, y, (z: d<t>) => z)}",
     "let x = 1",
+    // Inferred rows: GenType reads their tags as `normalize_type` leaves them.
+    "@genType let swap = x => switch x { | #sunday => #saturday | #saturday => #sunday }",
+    "@genType let f = n => switch n { | 1 => None | 2 => Some(#One(n)) | _ => Some(#Two(1)) }",
+    "@genType let f = x => switch x { | #z => 1 | #b(n) => n | #1 => 2 | _ => 3 }",
+    "@genType let f = (x: [< #z | #a | #b(int) > #z]) => {let _: [< #z | #a] = x\nx}",
+    "@genType let f = (x, y) => (switch x { | #b => #c(x, 1) | _ => #a }, [(#q: [> #q]), y, #p])",
 ];
 
 /// Declarations, externals and values with every annotation, in an implementation and, but

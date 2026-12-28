@@ -12,7 +12,7 @@ use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Publisher, stamp_of};
 use super::super::rows::{Extras, field_repr, field_types};
 use super::super::scope::{Binder, Key, Scopes};
-use super::super::segment::{EXTENDED, RowFieldKind};
+use super::super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind, RowFieldRow};
 use super::super::unit::Worker;
 use super::super::walk::WalkState;
 use super::super::walk::typetexp::CoreTypeRow;
@@ -228,41 +228,36 @@ impl<'a> Types<'a> {
         self.ctx.set_desc(self.forward[ty.0 as usize], desc);
     }
 
-    /// The row of the variant `node`. What it ends in can be a variant of its own, as in
-    /// the worker: every reader follows it (`btype::row_repr`). A tag has the kind and the
-    /// types it has now, and no reference two rows share: nothing is unified any more. 1
-    /// step a tag, a type and an argument of the name, and the chains of the references.
-    fn variant(&mut self, node: Node, row: u32) -> RowDescRef {
-        let row = self.extras.variants[row as usize];
-        let fields =
-            &self.extras.row_fields[row.fields.start as usize..][..row.fields.len as usize];
-        let mut row_fields = Vec::with_capacity(fields.len());
-        for &field in fields {
-            #[cfg(test)]
-            crate::tc::steps::tick();
-            let now = field_repr(self.g, node.b, node.arity(), field);
-            let converted = match now.kind {
-                RowFieldKind::Absent => RowField::Rabsent,
-                RowFieldKind::Present => {
-                    RowField::Rpresent((now.first.0 != NONE).then(|| self.node(now.first)))
+    /// The row of the variant `node`, `row` of the worker, as `normalize_type`
+    /// (compiler/ml/ctype.ml:4333-4365) leaves it in today's tree: a chain of variants is one
+    /// row, its tags are in the order of their names and none is absent. GenType reads the
+    /// fields as they are here. A tag has the kind and the types it has now, and no reference
+    /// two rows share: nothing is unified any more. 1 step a tag, a type and an argument of
+    /// the name, the chains of the references, and a sort of the tags.
+    fn variant(&mut self, mut node: Node, mut row: u32) -> RowDescRef {
+        let mut row_fields = Vec::new();
+        let (row, more) = loop {
+            let last = self.extras.variants[row as usize];
+            let fields =
+                &self.extras.row_fields[last.fields.start as usize..][..last.fields.len as usize];
+            row_fields.reserve(fields.len());
+            for &field in fields {
+                #[cfg(test)]
+                crate::tc::steps::tick();
+                if let Some(converted) = self.tag(node, field) {
+                    let name = self.scopes.names.text(name_table::Name(field.name));
+                    row_fields.push((Label::new(name), converted));
                 }
-                RowFieldKind::Either { constant, matched } => {
-                    let mut types = std::mem::take(&mut self.tag_types);
-                    field_types(self.g, node.b, node.arity(), field, &mut types);
-                    let converted = types.drain(..).map(|ty| self.node(ty)).collect();
-                    self.tag_types = types;
-                    RowField::Reither {
-                        constant,
-                        types: converted,
-                        matched,
-                        link: self.ctx.alloc_row_field(None),
-                    }
-                }
-            };
-            let name = self.scopes.names.text(name_table::Name(field.name));
-            row_fields.push((Label::new(name), converted));
-        }
-        let row_more = self.node(self.g.lists[(node.b + row.more) as usize]);
+            }
+            let more = self.g.repr(self.g.lists[(node.b + last.more) as usize]);
+            let next = self.g.nodes[more.0 as usize];
+            match (next.head & EXTENDED != 0).then(|| self.extras.descriptors[next.a as usize]) {
+                Some(ExtraDescriptor::Variant(inner)) => (node, row) = (next, inner),
+                _ => break (last, more),
+            }
+        };
+        row_fields.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let row_more = self.node(more);
         let row_name = (row.name != NONE).then(|| {
             let path = self.path(row.name);
             self.children(node.b + row.name_arguments.start, row.name_arguments.len);
@@ -274,6 +269,30 @@ impl<'a> Types<'a> {
             row_closed: row.closed,
             row_fixed: row.fixed,
             row_name,
+        })
+    }
+
+    /// The tag `field` of the variant `node` as it is now, `None` when it is absent. 1 step a
+    /// type, and the chain of its reference.
+    fn tag(&mut self, node: Node, field: RowFieldRow) -> Option<RowField> {
+        let now = field_repr(self.g, node.b, node.arity(), field);
+        Some(match now.kind {
+            RowFieldKind::Absent => return None,
+            RowFieldKind::Present => {
+                RowField::Rpresent((now.first.0 != NONE).then(|| self.node(now.first)))
+            }
+            RowFieldKind::Either { constant, matched } => {
+                let mut types = std::mem::take(&mut self.tag_types);
+                field_types(self.g, node.b, node.arity(), field, &mut types);
+                let converted = types.drain(..).map(|ty| self.node(ty)).collect();
+                self.tag_types = types;
+                RowField::Reither {
+                    constant,
+                    types: converted,
+                    matched,
+                    link: self.ctx.alloc_row_field(None),
+                }
+            }
         })
     }
 
