@@ -40,6 +40,9 @@ const MODULES: &[&str] = &[
     "module A = {\n  type t = int\n}\nmodule B = A\nmodule C = {\n  module B = {\n    type t = string\n  }\n  module D = B\n  @genType let y = (x: D.t, z: B.t) => (x, z)\n}\n@genType let y = (x: B.t, z: C.B.t, w: C.D.t) => (x, z, w)",
     // Two modules that have a type of one name, and a module that has the name of a type.
     "module M = {\n  type t = {a: int}\n}\nmodule T = {\n  type t = {b: string}\n}\ntype t = M.t\n@genType let g = (x: M.t, y: T.t, z: t) => (x.a, y.b, z.a, x, y, z)",
+    // One node of a type that two structures name differently: a type that is not
+    // generalized has no instances (the `visit` of `bridge::types::Placed`).
+    "@val external make: unit => array<'a> = \"make\"\n@val external put: (array<'a>, 'a) => unit = \"put\"\nmodule M = {\n  type t = A | B(int)\n  @genType let r = make()\n  put(r, A)\n  module K = {\n    type t = int\n    @genType let p = r\n    @genType let q = (r, (1: t))\n  }\n}\n@genType let u = M.r",
     // A name that is bound again between two values.
     "module M = {\n  type t = int\n}\n@genType let x = (y: M.t) => y\nmodule N = {\n  type t = string\n  @genType let x = (y: M.t, z: t) => (y, z)\n}\n@genType let x = x(1)\n@genType let x = (N.x, x)",
     // A type of the structure around, inferred and written, and what is hidden by one.
@@ -191,6 +194,24 @@ fn the_types_behind_an_alias_through_one_of_a_unit_are_not_generated() {
     assert!(!file.contains("M_t"), "{file}");
 }
 
+/// Today's checker stores a copy of the signature of a module that has an alias into another
+/// module (`copy_lookup_signature_for_subst`, src/types/typemod.rs), so `normalize_signature`
+/// sorts the tags of the copy and those of the tree stay. OCaml stores the signature itself
+/// (compiler/ml/typemod.ml:1451-1471). The new road has what OCaml's GenType writes. When
+/// today's is repaired this test fails: then the program belongs with [`MODULES`].
+#[test]
+fn the_tags_of_a_module_with_an_alias_are_not_in_ocamls_order_today() {
+    let _alone = alone();
+    let library = library();
+    let text = "module T = {\n  @genType let f = (x: [#z | #b | #a]) => x\n  module K = Far.N\n}";
+    let difference = both(&library.registry, gentyped(&[]), false, text).err();
+    let difference = difference.expect("repaired: see above");
+    let (old, new) = difference.split_once("--- new").expect("both roads");
+    let (ocaml, today) = ("[#a()|#b()|#z()|]", "[#a()|#z()|#b()|]");
+    assert!(new.contains(ocaml) && !new.contains(today), "{new}");
+    assert!(old.contains(today), "{old}");
+}
+
 /// What a name stands for.
 #[derive(Clone)]
 enum Entry {
@@ -265,10 +286,25 @@ struct Program {
     /// alias again. So one that goes, itself or by an alias in its target, through a name of a
     /// module around it, and one with the name that an alias in its target goes through.
     left_out: u32,
+    /// The tags are written by name: see [`Program::new`].
+    by_name: bool,
+    /// A module has an alias in it.
+    copied: bool,
 }
 
 impl Program {
+    /// Today's checker has the tags of a module's value out of order when an alias in the
+    /// module goes into another module, also by an `open`
+    /// ([`the_tags_of_a_module_with_an_alias_are_not_in_ocamls_order_today`]), so the tags of
+    /// such a program are written in that order. When it is repaired this is `written(.., false)`.
     fn new(seed: u64) -> Program {
+        match Program::written(seed, false) {
+            program if program.copied => Program::written(seed, true),
+            program => program,
+        }
+    }
+
+    fn written(seed: u64, by_name: bool) -> Program {
         let named = |name: &str, arity| Entry::Type(name.into(), arity);
         let far = vec![
             named("t", 0),
@@ -286,6 +322,8 @@ impl Program {
             scope: vec![Entry::Module("Far".into(), Rc::new(far), Rc::default())],
             next: 0,
             left_out: 0,
+            by_name,
+            copied: false,
         };
         let count = 4 + program.rng.below(6);
         program.items(count, &mut Vec::new());
@@ -319,6 +357,20 @@ impl Program {
             4 => {
                 let parts = [0; 2].map(|_| self.ty(variables, depth + 1));
                 format!("({})", parts.join(", "))
+            }
+            5 => {
+                let parts = [0; 2].map(|_| self.ty(variables, depth + 1));
+                // Not in the order of the names, and the last two not in that of OCaml's
+                // table either.
+                let tags = match self.rng.below(4) {
+                    _ if self.by_name => "#a({}) | #b | #c({'}, int)",
+                    0 => "#a({}) | #b | #c({'}, int)",
+                    1 => "#c({'}, int) | #a({}) | #b",
+                    2 => "#z | #a({}) | #w({'}) | #y",
+                    _ => "#Linear({}) | #Exponential | #z({'})",
+                };
+                let tags = tags.replace("{}", &parts[0]).replace("{'}", &parts[1]);
+                format!("[{tags}]")
             }
             _ => match self.one_of(|entry| matches!(entry, Entry::Type(..))) {
                 Some((path, Entry::Type(_, arity))) if arity > 0 => {
@@ -363,7 +415,9 @@ impl Program {
                     let body = match self.rng.below(32) {
                         0..14 => a,
                         14..22 => format!("{{a{at}: {a}, b{at}?: {b}}}"),
-                        22..31 => format!("A{at} | B{at}({a}, {b}) | C{at}({b})"),
+                        22..29 => format!("A{at} | B{at}({a}, {b}) | C{at}({b})"),
+                        29 => format!("private [> #a({a}) | #d({b})]"),
+                        30 => format!("private [< #a({a}) | #d]"),
                         // No form of the new checker yet.
                         _ => format!("A{at} | C{at}({{c{at}: {a}, d{at}: {b}}})"),
                     };
@@ -385,6 +439,7 @@ impl Program {
                             unreachable!("it was asked for")
                         };
                         let through = passes(&self.scope, &path);
+                        self.copied |= !around.is_empty();
                         let ends_in = |name: &str| {
                             through.iter().any(|part| part == name) || leads_to(&inside, name)
                         };
@@ -434,14 +489,35 @@ impl Program {
                     let [a, b] = [0; 2].map(|_| self.ty(&["'k", "'l"], 0));
                     let value = self.one_of(|entry| matches!(entry, Entry::Value(_)));
                     let value = value.map_or("1".to_string(), |(path, _)| path);
-                    let body = match self.rng.below(5) {
+                    let body = match self.rng.below(8) {
                         0 => value,
                         1 => format!("(x: {a}, y) => (y, x, {value})"),
                         2 => format!("(x: {a}) => {{\n  let z: array<{a}> = [x]\n  z\n}}"),
                         3 => format!("(x: {a}, y: {b}, ~z: option<{b}>=?) => (x, y, z)"),
-                        _ => "x => x".into(),
+                        4 => "x => x".into(),
+                        // With a type of its own (`Ppat_constraint`).
+                        5 => format!(": ({a}, {b}) => ({b}, {a}) = (x, y) => (y, x)"),
+                        6 => format!(": ({a}, _) => array<{a}> = (x, _: {b}) => [x]"),
+                        _ => {
+                            let rows = match self.by_name {
+                                false => [
+                                    "[#z | #c({}) | #a]",
+                                    "[> #z | #y({})]",
+                                    "[< #y | #x({}) | #w]",
+                                ],
+                                true => [
+                                    "[#a | #b({}) | #c]",
+                                    "[> #a | #b({})]",
+                                    "[< #a | #b({}) | #c]",
+                                ],
+                            };
+                            let row = rows[self.rng.below(3) as usize].replace("{}", &a);
+                            format!(": ({row}, {b}) => {b} = (_, y) => y")
+                        }
                     };
-                    self.text.push_str(&format!("{said}let x{at} = {body}\n"));
+                    let sign = if body.starts_with(':') { "" } else { " = " };
+                    self.text
+                        .push_str(&format!("{said}let x{at}{sign}{body}\n"));
                     Entry::Value(format!("x{at}"))
                 }
             };
@@ -458,10 +534,11 @@ fn generated_modules_compile_as_todays() {
     let _alone = alone();
     let library = library();
     let (mut taken, mut wrong) = (Vec::new(), Vec::new());
-    let (mut ended, mut left_out) = (Ended::default(), 0);
+    let (mut ended, mut left_out, mut by_name) = (Ended::default(), 0, 0);
     for seed in 0..3_000 {
         let program = Program::new(seed);
         left_out += program.left_out;
+        by_name += u32::from(program.by_name);
         let options = gentyped(&[]);
         let text = &program.text;
         match both_but_for_sharing(&library.registry, options, false, text, &["Far.mine"]) {
@@ -476,7 +553,7 @@ fn generated_modules_compile_as_todays() {
             Err(difference) => wrong.push(difference),
         }
     }
-    println!("{ended:?}, {left_out} aliases left out");
+    println!("{ended:?}, {left_out} aliases left out, {by_name} with tags by name");
     none_differs(&wrong);
     assert!(taken.len() >= 2_700, "{ended:?}");
     // An external of a relative path (CHECKER_DEPARTURES.md, Z-2).
@@ -488,6 +565,14 @@ fn generated_modules_compile_as_todays() {
         "= M.",
         "external",
         "@@genType",
+        "[#a(",
+        "[#z | #",
+        "[#Linear(",
+        ") => array<",
+        "([> #z | #",
+        "([< #y | #",
+        "private [> #a(",
+        "private [< #a(",
     ] {
         let with = taken.iter().filter(|text| text.contains(form)).count();
         println!("{form:?}: {with}");

@@ -20,8 +20,8 @@ use crate::cmi::persistent_env::{
     CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
 };
 use crate::cmi::portable_types::{
-    HashGraph, PortableSignature, PortableTypeDesc, PortableTypeEntry, SignatureRefMap,
-    remap_signature_refs, signature_fingerprint,
+    HashGraph, PortableRowField, PortableSignature, PortableTypeDesc, PortableTypeEntry,
+    SignatureRefMap, remap_signature_refs, signature_fingerprint,
 };
 use crate::context::IdGenerator;
 use crate::driver::checker_probe::{
@@ -106,9 +106,21 @@ fn references(desc: &mut PortableTypeDesc) -> Vec<&mut usize> {
         | PortableTypeDesc::Tpackage { args, .. } => args.iter_mut().collect(),
         PortableTypeDesc::Tlink(to) | PortableTypeDesc::Tsubst(to) => vec![to],
         PortableTypeDesc::Tpoly { body, vars } => vars.iter_mut().chain([body]).collect(),
-        PortableTypeDesc::Tobject { .. }
-        | PortableTypeDesc::Tfield { .. }
-        | PortableTypeDesc::Tvariant(_) => unreachable!("the new checker types none"),
+        PortableTypeDesc::Tvariant(row) => {
+            let fields = row
+                .row_fields
+                .iter_mut()
+                .flat_map(|(_, field)| match field {
+                    PortableRowField::Rpresent(ty) => ty.as_mut_slice().iter_mut(),
+                    PortableRowField::Reither { types, .. } => types.iter_mut(),
+                    PortableRowField::Rabsent => [].iter_mut(),
+                });
+            let name = row.row_name.iter_mut().flat_map(|name| &mut name.1);
+            fields.chain([&mut row.row_more]).chain(name).collect()
+        }
+        PortableTypeDesc::Tobject { .. } | PortableTypeDesc::Tfield { .. } => {
+            unreachable!("an object has no tree")
+        }
     }
 }
 
@@ -472,6 +484,48 @@ fn equal_names_are_shared_otherwise() {
     }
 }
 
+/// The type of `r` has no instances here: one node for all who read it. OCaml copies it with
+/// the signature of the module (compiler/ml/subst.ml:127-160) and has two nodes in the first
+/// two, read from its `.cmi`, and one in the third (CHECKER_DEPARTURES.md, Z-1). A type that
+/// still has a variable is refused.
+#[test]
+fn a_type_that_is_not_generalized_is_one_node_through_a_module() {
+    let library = Library::new(&[]);
+    let one = "value v: &0(tuple(&1(array<&2(int)>), &3(array<@2>)))\n";
+    let two = "value v: &0(tuple(&1(array<&2(int)>), &3(array<&4(int)>)))\n";
+    for (inside, v, after, today) in [
+        ("put(r, 1)", "(M.r, M.K.p)", "", two),
+        ("put(r, 1)", "(M.r, M.r)", "", one),
+        ("", "(M.r, M.K.p)", "put(M.r, 1)", one),
+    ] {
+        let text = format!(
+            "@val external make: unit => array<'a> = \"make\"\n@val external put: (array<'a>, 'a) => unit = \"put\"\nmodule M = {{\n  let r = make()\n  {inside}\n  module K = {{\n    let p = r\n  }}\n}}\nlet v = {v}\n{after}"
+        );
+        for (checker, nodes) in [(CheckerChoice::Old, today), (CheckerChoice::New, one)] {
+            let on = options(checker, &[], "-a");
+            let unit = outcome(&library.registry, &on, false, &text)
+                .expect(&text)
+                .0;
+            assert_eq!(compiled(), checker == CheckerChoice::New, "{text}");
+            assert!(unit.signature.contains(nodes), "{text}\n{}", unit.signature);
+        }
+        let plain = options(CheckerChoice::Old, &[], "-a");
+        let same = both_but_for_sharing(&library.registry, plain, false, &text, &["int"]);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!((same.sharing, same.error), (today == two, None), "{text}");
+    }
+    for left in ["make()", "id([#a])", "id((x: [< #a | #b]) => x)"] {
+        let text = format!(
+            "@val external make: unit => array<'a> = \"make\"\n@val external id: 'a => 'a = \"id\"\nmodule M = {{\n  let r = {left}\n}}\nlet v = (M.r, M.r)"
+        );
+        let plain = options(CheckerChoice::Old, &[], "-a");
+        let refused = both_or_refused(&library.registry, plain, false, &text);
+        let refused = refused.unwrap_or_else(|difference| panic!("{difference}"));
+        let error = refused.error.expect(&text);
+        assert!(error.contains("generalized"), "{error}");
+    }
+}
+
 /// `f` with a parameter and a result that are one node, and with two equal ones.
 const ONE_NODE: &str = "value f: &0((&1(Json.t)) => @1)\n";
 const TWO_NODES: &str = "value f: &0((&1(Json.t)) => &2(Json.t))\n";
@@ -766,8 +820,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Coercion, LocalModule, Object};
-    use Missing::{PatternSpread, PolyVariant};
+    use Missing::{Coercion, LocalModule, Object, PatternSpread};
     let library = Library::new(&[
         (
             "Far",
@@ -782,15 +835,15 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("Primitive_array", "let spread = (a: array<'a>) => a"),
     ]);
     let texts = [
-        ("let x = #a", PolyVariant),
+        // A tag has a tree: the unit has another form without one.
+        ("let x = #a\nlet y = #b({\"x\": x})", Object),
         (
-            "let f = x => switch x { | #a(1) => 1 | _ => 2 }",
-            PolyVariant,
+            "let f = x => switch x { | #a(1) => 1 | _ => 2 }\nlet g = x => (x :> int)",
+            Coercion,
         ),
         ("let o = {\"x\": 1}\nlet y = o[\"x\"]", Object),
         ("let f = (o: {@set \"x\": int}) => o[\"x\"] = 1", Object),
-        ("type t = [#a | #b(int)]", PolyVariant),
-        ("type t = private [> #a]", PolyVariant),
+        ("type t = [#a | #b({\"x\": int})]", Object),
         ("type t = {\"x\": int}\nexternal x: t = \"x\"", Object),
         ("type t = int\nlet f = (x: t) => (x :> int)", Coercion),
         (
@@ -805,14 +858,11 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
             "type s = A\nlet f = (x: s) => switch x { | ...s => 1 }",
             PatternSpread,
         ),
-        ("let f = x => Far.tag(x)", PolyVariant),
-        ("let g = Far.tag", PolyVariant),
         ("let y = Far.o", Object),
-        ("let f = (x: Far.t) => x", PolyVariant),
         // In a module, at any depth.
         (
-            "module M = {module N = {let x = #a}\nlet y = 1}",
-            PolyVariant,
+            "module M = {module N = {let f = (x: [#a]) => (x :> [#a | #b])}\nlet y = 1}",
+            Coercion,
         ),
         (
             "module M = {type t = int}\nmodule N = {let f = async (x: M.t) => (x :> int)}",
@@ -820,7 +870,7 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ),
         // Below an open, of either kind.
         ("open Far\nlet x = o", Object),
-        ("let f = () => {open Far\ntag}", PolyVariant),
+        ("let f = () => {open Far\no}", Object),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
         // These have a tree, what is in them has none.
         (
@@ -879,6 +929,11 @@ fn a_let_with_a_type_of_its_own_has_no_form() {
 fn a_mark_the_tree_does_not_know_has_no_form() {
     use super::pattern::{EXTENSION, FROM_SPREAD, IMPLICIT_OPTION, Pat, PatKind, REST};
     use super::pattern::{TAGGED, TYPE_SPREAD};
+    let own = [
+        (PatKind::Record, REST),
+        (PatKind::Construct, EXTENSION),
+        (PatKind::Variant, TAGGED),
+    ];
     let of = |kind, flags| {
         let ty = super::graph::Ty(0);
         pattern(Pat {
@@ -892,10 +947,15 @@ fn a_mark_the_tree_does_not_know_has_no_form() {
         .err()
     };
     let marked = |flags| of(PatKind::Any, flags);
-    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED;
-    // A `...rest` has a tree at a record only, an exception where a constructor is.
-    assert_eq!(of(PatKind::Construct, EXTENSION), None);
-    assert_eq!(of(PatKind::Record, REST), None);
+    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD;
+    // A `...rest` has a tree at a record only, an exception where a constructor is, the
+    // mark of a tag at one.
+    for (kind, flag) in own {
+        for bit in (0..8).map(|at| 1u8 << at) {
+            let tree = bit == IMPLICIT_OPTION || bit == flag;
+            assert_eq!(of(kind, bit).is_none(), tree, "{kind:?} {bit}");
+        }
+    }
     assert_eq!((marked(0), marked(IMPLICIT_OPTION)), (None, None));
     for bit in (0..8).map(|at| 1u8 << at) {
         assert_eq!(marked(bit).is_some(), bit != IMPLICIT_OPTION, "{bit}");
@@ -1272,6 +1332,242 @@ fn a_none_that_is_written_is_compared_with_its_type() {
     }
 }
 
+/// Tags with nothing, one and several arguments, below and above the other forms; matched
+/// open and closed, by the type of the value and by one an annotation, a type of the unit
+/// or one of another unit gives; rows that grow, that are fixed, and that a constraint has.
+const TAGS: &[&str] = &[
+    "let a = #a\nlet b = #b(1)\nlet c = #c(1, \"x\")\nlet d = #c((1, \"x\"))\nlet e = #\"a-b\"\nlet n = (#1, #2(\"y\"))",
+    "let a = () => [#a, #b(1), #c(#a, [#d])]\nlet f = x => (x, #e(x))\nlet g = () => f(#z)",
+    "let f = x => switch x { | #a => 0 | #b(n) => n | #c(n, _) => n }\nlet x = f(#b(1))\nlet y = f(#c(1, \"s\"))",
+    "let f = x => switch x { | #a => 0 | #b(1) => 1 | #b(n) => n | _ => 2 }\nlet g = x => switch x { | #a as y => (y, 1) | y => (y, 2) }",
+    "let f = x => switch x { | #a | #b => 1 | #c(#a | #d) => 2 | #c(_) => 3 }",
+    "let f = x => switch x { | (#a, #a) => 1 | (#a, _) => 2 | (_, #a) => 3 | (#b(x), #b(y)) => x + y }",
+    "type t = [#a | #b(int) | #c(int, string)]\nlet x: t = #a\nlet y: t = #c(1, \"a\")\nlet f = (x: t) => switch x { | #a => 1 | #b(n) => n | #c(n, _) => n }",
+    "type t = [#a | #b]\ntype u = [t | #c(t)]\nlet f = (x: t): u => switch x { | #a => #c(#a) | #b => #b }\nlet g = (x: u) => switch x { | #a => 1 | #b => 2 | #c(#a) => 3 | #c(#b) => 4 }",
+    "type rec t = [#nil | #cons(int, t)]\nlet rec f = (x: t) => switch x { | #nil => 0 | #cons(n, r) => n + f(r) }\nlet x = f(#cons(1, #cons(2, #nil)))",
+    "let f = (x: [< #a | #b(int) > #a]) => switch x { | #a => 1 | #b(n) => n }\nlet x = f(#a)\nlet g: [< #a | #b] => int = x => switch x { | #a => 1 | #b => 2 }",
+    "let f = (x: [> #a]) => switch x { | #a => 1 | _ => 2 }\nlet x = f(#z(1))",
+    "let f = x => switch x { | Some(#a) => 1 | Some(#b(Some(n))) => n | Some(#b(None)) | None => 0 }",
+    "type r = {k: [#a | #b], mutable v?: [#x(int)]}\nlet x = {k: #a}\nlet y = {...x, v: #x(1)}\nlet f = r => switch r { | {k: #a, v: #x(n)} => n | {k: #b} => 1 | _ => 2 }\nlet g = r => r.v = Some(#x(2))",
+    "let f = (~k=#a, ~v: option<[#x | #y]>=?, ()) => (k, v)\nlet x = f()\nlet y = f(~k=#b, ~v=#x, ())",
+    "let f = x => switch x { | #a if x == #a => 1 | #a => 2 | #b => 3 }\nlet g = (x: [#a | #b], y) => (x == y, x < y)\nlet h = (x: [#a(int) | #b], y) => x == y",
+    "let f = (x: Far.t) => switch x { | #a => 1 | #b(n) => n }\nlet x = Far.tag(#a)\nlet y = Far.tag\nlet z = Far.make(1)\nlet g = () => switch Far.make(1) { | #a => 1 | #b(n) => n }",
+    "type t = [Far.t | #c]\nlet f = (x: t) => switch x { | #a | #c => 1 | #b(n) => n }\nlet g = (x: Far.t): t => (x :> t)",
+    "type t = [Far.t | #c]\nlet f = (x: t) => switch x { | #a | #c => 1 | #b(n) => n }",
+    // Taken in where the type is no part of a declaration, and with an argument no tag has.
+    "let f = (x: [Far.t | #c]) => switch x { | #a | #c => 1 | #b(n) => n }\nexternal g: [#z | Far.t] => int = \"g\"",
+    "type t = [Far.ph<Far.u> | #c]\nlet x: t = #c",
+    "type p<'a> = [#a('a)]\ntype q = [#b | p<int>]\ntype r = [p<int> | p<int>]\ntype s = [p<int>]\nlet f = (x: q, y: r, z: s) => (x, y, z)",
+    "type t = private [> #a]\ntype u<'a> = private [< #a | #b('a)]\nlet f = (x: t) => x\nlet g = (x: u<int>, y: t) => (x, y)",
+    "type rec t = private [> #a(u)] and u = private [> #b(t)] and v = A(t, u)\nlet f = x => switch x { | A(t, u) => (t, u) }",
+    "let f = (x: Far.p) => switch x { | #a => 1 | _ => 2 }\nlet x = Far.p",
+    "@module(\"m\") external f: ([#a | #b], ~k: [#x(int)]=?) => [#r] = \"f\"\nlet x = f(#a, ~k=#x(1))\nlet g = f(#b, ...)",
+    "@val external f: (@as(\"x\") _, @int [#a | @as(4) #b | #c], @string [@as(\"q\") #d | #e]) => unit = \"f\"\nlet () = f(#b, #d)\nlet g = (x, y) => f(x, y)",
+    "@val external on: (string, @unwrap [#s(string) | #n(int)]) => unit = \"on\"\nlet () = on(\"a\", #s(\"b\"))\nlet () = on(\"a\", #n(1))",
+    "type t<'a> = C('b) constraint 'a = [#a('b)]\nlet f = (C(x): t<[#a(int)]>) => x\nlet y: t<[#a(string)]> = C(\"s\")",
+    "type e = [#a | #b]\nlet all: array<e> = [#a, #b]\nlet name = (e: e) => switch e { | #a => \"a\" | #b => \"b\" }\nlet f = o => switch o { | (#a, 1) | (#b, 2) => true | (_, _) => false }",
+];
+
+/// `#...t`: of one tag, of several, with arguments, in an or-pattern, below `as` and another
+/// form, of a type with a parameter, of a part of the type matched.
+const TYPE_PATTERNS: &[&str] = &[
+    "type t = [#a]\nlet f = x => switch x { | #...t => 1 | _ => 2 }",
+    "type t = [#a(int)]\nlet f = x => switch x { | #...t => 1 | _ => 2 }",
+    "type t = [#a | #b(int) | #c(int, string) | #d]\nlet f = x => switch x { | #...t => 1 | #e => 2 | _ => 3 }",
+    "type t = [#a | #b(int)]\ntype u = [t | #c | #d]\nlet g = (x: t) => switch x { | #a => 1 | #b(n) => n }\nlet f = (x: u) => switch x { | #...t as y => g(y) | #c | #d => 0 }",
+    "type t = [#b | #a]\nlet f = x => switch x { | #...t | #z => 1 | _ => 2 }",
+    "type t = [#b | #a]\nlet f = x => switch x { | #z | #...t | #y(1) => 1 | #y(n) => n }",
+    "type t = [#b | #a]\nlet f = x => switch x { | (#...t, Some(#...Far.t)) => 1 | (#...t, _) => 2 | _ => 3 }",
+    "let f = (x: Far.t) => switch x { | #...Far.t => 1 }\nlet g = (x: [Far.t | #z]) => switch x { | #...Far.t as y => Far.tag(y) | #z => 0 }",
+    "type p<'a> = [#a('a) | #b]\nlet f = x => switch x { | #...p as y => (y, 1) | _ => (#b, 2) }",
+    "module M = {type t = [#a | #b]}\nlet f = x => switch x { | #...M.t => 1 | #c => 2 }",
+];
+
+/// A private row in each of two modules, one of them deeper, beside one of the unit: three
+/// `t#row`, told apart by their declarations.
+const PRIVATE_ROWS: &[&str] = &[
+    "module M = {type t = private [> #a]\nlet f = (x: t) => x}\nmodule N = {type t = private [> #b]\nlet f = (x: t) => x}\nlet f = M.f\nlet g = N.f\nlet h = (x: M.t, y: N.t) => (x, y)",
+    "type t = private [> #z]\nmodule M = {type t = private [> #a]\nmodule N = {type t = private [> #b(int)]\nlet f = (x: t) => x}\nlet f = (x: t, y: N.t) => (x, y)}\nlet f = (x: t, y: M.t, z: M.N.t) => (x, y, z)",
+    "module M = {type rec t = private [> #a(u)] and u = private [> #b(t)]}\nmodule N = {type t<'a> = private [> #a('a)]}\nlet f = (x: M.t, y: M.u, z: N.t<int>) => (x, y, z)",
+    "module M = {type t = private [> #a]}\nmodule A = M\nlet f = (x: A.t): M.t => x",
+    "let f = (x: Rows.M.t, y: Rows.N.In.t) => switch (x, y) { | (#a, #b(n)) => n | _ => 0 }\nlet g = Rows.m\nlet h = Rows.N.In.v\nlet i = Rows.both",
+];
+
+#[test]
+fn a_pattern_of_a_type_and_private_rows_compile_as_todays() {
+    let library = Library::new(&[
+        (
+            "Far",
+            "type t = [#a | #b(int)]\nlet tag = x => switch x { | #a => 1 | #b(n) => n }",
+        ),
+        (
+            "Rows",
+            "module M = {type t = private [> #a]}\nmodule N = {module In = {type t = private [> #b(int)]\nexternal v: t = \"v\"}}\nexternal m: M.t = \"m\"\nlet both = (x: M.t, y: N.In.t) => (x, y)",
+        ),
+    ]);
+    compile_as_todays(&library, &[&[]], TYPE_PATTERNS);
+    compile_as_todays(&library, &[&[]], PRIVATE_ROWS);
+}
+
+/// A row costs a unit what it reads of it: one value of a type of `n` tags, one tag matched,
+/// one operand compared.
+#[test]
+fn a_type_of_many_tags_costs_what_is_read() {
+    let cost = |n: usize, text: &str| {
+        let tags: String = (0..n).map(|at| format!("| #t{at}(int)\n")).collect();
+        let unit = format!(
+            "type t = [\n{tags}]\nexternal v: t = \"v\"\nexternal o: option<t> = \"o\"\nexternal w: [\n{tags}] = \"w\"\ntype tuple = ({})\nexternal p: tuple = \"p\"",
+            "int, ".repeat(n)
+        );
+        let library = Library::new(&[
+            (
+                "Pervasives",
+                "external \\\"==\": ('a, 'a) => bool = \"%equal\"",
+            ),
+            ("Far", &unit),
+        ]);
+        [CheckerChoice::Old, CheckerChoice::New].map(|road| {
+            let on = options(road, &["Pervasives"], "-a");
+            let compile = || {
+                let registry = &library.registry;
+                compile_source_in_process(text, "Case.res", "Case", &on, registry, false, None)
+                    .unwrap();
+            };
+            // The first unit reads the other one.
+            compile();
+            steps::scope(compile)
+        })
+    };
+    // The most steps of the new road a tag. A row that has a name costs what the checker's
+    // import of any declaration costs, 8 a part as the tuple shows, and a tag 2 more for its
+    // row: `bridge::types` converts the name alone. A row without a name is converted.
+    for (text, most) in [
+        ("let x = 1", 0),
+        ("let x = Far.p", 8),
+        ("let x = Far.v", 10),
+        ("let f = (x: Far.t) => x", 10),
+        ("let f = x => x == Far.v", 10),
+        ("let f = () => (Far.o, 1)", 8),
+        (
+            "let f = (x: Far.t) => switch x { | #t1(n) => n | _ => 0 }",
+            18,
+        ),
+        ("let x = Far.w", 17),
+        ("let f = () => (Far.w, 1)", 17),
+        ("let f = x => x == Far.w", 18),
+    ] {
+        let [[_, small], [old, large]] = [10, 1_000].map(|n| cost(n, text));
+        println!("[{small}, {large}], today {old}: {text}");
+        assert!(large <= small + most * 990, "{text}: {small} {large}");
+    }
+}
+
+/// Two shapes whose cost is not linear, in OCaml and on both roads: each private row walks
+/// the list of the expansions memorized before it (`TypeContext::scan_abbrev_chain`), and
+/// each tag of an array makes the chain of its row one longer, which `row_repr` walks
+/// (compiler/ml/btype.ml:126). The new road's steps grow no faster than today's.
+#[test]
+fn private_rows_and_tags_of_an_array_cost_no_more_than_today() {
+    // Both roads go down the row of an array tag by tag: 8 MB for 10,000 in a debug build.
+    let run = || {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(quadratic_shapes)
+    };
+    run().unwrap().join().unwrap();
+}
+
+fn quadratic_shapes() {
+    let private = |n: usize| -> String {
+        (0..n)
+            .map(|at| format!("type t{at} = private [> #a]\n"))
+            .collect()
+    };
+    let array = |n: usize| -> String {
+        let tags: String = (0..n).map(|at| format!("#a{at}, ")).collect();
+        format!("let f = () => [{tags}]")
+    };
+    let library = Library::new(&[]);
+    for (shape, text) in [
+        ("private rows", &private as &dyn Fn(usize) -> String),
+        ("tags of an array", &array),
+    ] {
+        let [small, large] = [1_000, 3_000].map(|n| {
+            let text = text(n);
+            [CheckerChoice::Old, CheckerChoice::New].map(|road| {
+                let on = options(road, &[], "-a");
+                let registry = &library.registry;
+                steps::scope(|| {
+                    compile_source_in_process(
+                        &text, "Case.res", "Case", &on, registry, false, None,
+                    )
+                    .unwrap();
+                })
+            })
+        });
+        println!("{shape}, today and new: {small:?} {large:?}");
+        // large[1] / small[1] <= 1.1 * large[0] / small[0]
+        assert!(
+            10 * large[1] * small[0] <= 11 * large[0] * small[1],
+            "{shape}: {small:?} {large:?}"
+        );
+    }
+}
+
+/// The name of an open row is a read of its type (`unit_reads::Collector::ty`), and here
+/// nothing else names `Far.t`.
+#[test]
+fn the_name_of_a_row_is_read() {
+    let mut library = Library::new(&[("Far", "type t = [#a | #b(int)]\ntype p<'a> = [#c('a)]")]);
+    let mid = "external w: [> Far.t] = \"w\"\nexternal q: [> Far.p<int>] = \"q\"";
+    library
+        .add("Mid", mid, &options(CheckerChoice::Old, &[], "-a"))
+        .expect("Mid");
+    let texts = [
+        "let f = () => Mid.w",
+        "let f = () => (Mid.q, 1)",
+        "let f = x => switch (x, Mid.w) { | (#a, #a) => 1 | _ => 2 }",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+    for text in texts {
+        let new = options(CheckerChoice::New, &[], "-a");
+        let (outcome, _) = outcome(&library.registry, &new, false, text).expect(text);
+        let name = if text.contains(".q") {
+            "\"p\""
+        } else {
+            "\"t\""
+        };
+        assert!(
+            outcome
+                .reads
+                .iter()
+                .any(|read| read.contains("Far") && read.contains(name)),
+            "{text}: {:?}",
+            outcome.reads
+        );
+    }
+}
+
+#[test]
+fn a_tag_compiles_as_todays() {
+    let library = Library::new(&[
+        (
+            "Pervasives",
+            &format!("{OPERATORS}\nexternal \\\"==\": ('a, 'a) => bool = \"%equal\""),
+        ),
+        (
+            "Far",
+            "type t = [#a | #b(int)]\nlet tag = x => switch x { | #a => 1 | #b(n) => n }\nlet make = (n): t => #b(n)\ntype p = private [> #a]\nexternal p: p = \"p\"\ntype ph<'a> = [#a]\ntype u = int",
+        ),
+    ]);
+    // One of them has a coercion, which has no tree.
+    let (coerced, tags): (Vec<&str>, Vec<&str>) =
+        TAGS.iter().copied().partition(|text| text.contains(":>"));
+    assert_eq!(coerced.len(), 1);
+    let opens = [&["Pervasives"][..], &["Pervasives", "Far"][..]];
+    compile_as_todays(&library, &opens, &tags);
+}
+
 /// Externals of another unit: named by its unit, through an alias, and after an `-open` of
 /// either; called, given on, and with fewer arguments.
 #[test]
@@ -1323,6 +1619,256 @@ fn a_function_behind_a_name_with_arguments_compiles_as_todays() {
         "module M = {\n  type u = unit\n  let a = Low.keep((_: u) => 1)\n  let b = Low.keep(() => (() => 1))\n}\nlet a = Low.keep(() => M.a())",
     ];
     compile_as_todays(&library, &[&[]], &texts);
+}
+
+/// Function literals given to what takes a function by a name with arguments: a function, an
+/// external or a constructor, of the unit or of another, one name deep or two. The body of a
+/// literal is again one of these, so they stand below each other's functions.
+struct Named {
+    rng: decl_oracle::Rng,
+}
+
+/// The names of a function and what takes one, in `Low` and in each unit. `u` is `unit`.
+const FUNCTION_NAMES: &str = "type u = unit
+type back<'a, 'b> = 'a => 'b
+type back2<'a, 'b> = back<'a, 'b>
+type later<'a, 'b> = 'a => promise<'b>
+type later2<'a, 'b> = later<'a, 'b>
+type maybe<'a, 'b> = (~o: 'a=?, unit) => 'b
+type maybe2<'a, 'b> = maybe<'a, 'b>
+";
+
+impl Named {
+    fn pick(&mut self, texts: &[&'static str]) -> &'static str {
+        texts[self.rng.below(texts.len() as u64) as usize]
+    }
+
+    /// [`FUNCTION_NAMES`], and for each name `f_`, `e_` and the constructor `C_` with it.
+    fn declarations() -> String {
+        let mut out = FUNCTION_NAMES.to_string();
+        for name in ["back", "back2", "later", "later2", "maybe", "maybe2"] {
+            out.push_str(&format!(
+                "let f_{name} = (f: {name}<'a, 'b>) => f\n\
+                 @module(\"m\") external e_{name}: {name}<'a, 'b> => {name}<'a, 'b> = \"e_{name}\"\n\
+                 type t_{name}<'a, 'b> = C_{name}({name}<'a, 'b>)\n"
+            ));
+        }
+        out
+    }
+
+    /// An `int`.
+    fn int(&mut self, depth: u32) -> String {
+        if depth == 0 {
+            return self.rng.below(9).to_string();
+        }
+        let (name, given) = self.literal(depth - 1);
+        let unit = self.pick(&["", "Low."]);
+        let made = match self.rng.below(4) {
+            0 => format!("switch {unit}C_{name}({given}) {{ | {unit}C_{name}(f) => f }}"),
+            1 => format!("{unit}f_{name}({given})"),
+            2 => format!("{unit}e_{name}({given})"),
+            _ => {
+                let other = self.pick(&["f_", "Low.f_", "e_", "Low.e_"]);
+                format!("{other}{name}({unit}e_{name}({given}))")
+            }
+        };
+        match name.starts_with("later") {
+            true => format!("{{ let g = {made}\nlet _ = g()\n{} }}", self.rng.below(9)),
+            false => format!("{{ let g = {made}\ng() }}"),
+        }
+    }
+
+    /// One of the names, and a literal of its type.
+    fn literal(&mut self, depth: u32) -> (&'static str, String) {
+        let body = self.int(depth);
+        let name = self.pick(&["back", "back2", "later", "later2", "maybe", "maybe2"]);
+        let head = match name {
+            "maybe" | "maybe2" => self.pick(&[
+                "(~o=1, ())",
+                "(~o: option<int>=?, ())",
+                "(~o: option<int>=?, _: u)",
+                "(~o=2, _: Low.u)",
+            ]),
+            _ => self.pick(&["()", "()", "(_: unit)", "(_: u)", "(_: Low.u)", "(x: unit)"]),
+        };
+        let kind = if name.starts_with("later") {
+            "async "
+        } else {
+            ""
+        };
+        (name, format!("{kind}{head} => {{ {body} }}"))
+    }
+
+    fn program(seed: u64) -> String {
+        let mut of = Named {
+            rng: decl_oracle::Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+        };
+        let mut out = Named::declarations();
+        for at in 0..2 {
+            let depth = of.rng.below(4) as u32;
+            let (name, given) = of.literal(depth);
+            let to = of.pick(&["f_", "e_", "C_", "Low.f_", "Low.e_", "Low.C_"]);
+            out.push_str(&format!("let v{at} = {to}{name}({given})\n"));
+            let body = of.int(depth);
+            out.push_str(&format!("let h{at} = () => () => {{ {body} }}\n"));
+        }
+        out
+    }
+}
+
+/// Of a build without [`super::bridge::types`]' base of the levels the literals have a
+/// parameter `param`.
+#[test]
+fn generated_functions_behind_names_compile_as_todays() {
+    let low = Named::declarations();
+    let units = runtime();
+    let mut texts = units
+        .each_ref()
+        .map(|(name, text)| (*name, text.as_str()))
+        .to_vec();
+    texts.push(("Low", &low));
+    let library = Library::new(&texts);
+    let (mut taken, mut wrong) = (Vec::new(), Vec::new());
+    for seed in 0..2_000 {
+        let text = Named::program(seed);
+        let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+        match both(&library.registry, options, false, &text) {
+            Ok(same) if same.road == Road::New => taken.push(text),
+            Ok(same) => wrong.push(format!("{text}\n--- old road: {:?}", same.answer)),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+    let declared = Named::declarations().len();
+    for kind in ["f_", "e_", "C_", "Low.f_", "Low.e_", "Low.C_"] {
+        for name in ["back(", "back2(", "later(", "later2(", "maybe(", "maybe2("] {
+            let form = format!("{kind}{name}");
+            let with = taken
+                .iter()
+                .filter(|text| text[declared..].contains(&form))
+                .count();
+            println!("{form}: {with}");
+            assert!(with >= 100, "{form}: {with}");
+        }
+    }
+}
+
+/// Units whose tags are not in the order of their names, and not in that of today's table
+/// either: `#x | #y | #z | #w` is `#z | #w | #y | #x` in it.
+const ORDERS: &[&str] = &[
+    "let v: [#Linear | #Exponential | #z]",
+    "let v: [#x | #y | #z | #w]\nlet w: ([#1 | #2 | #3], array<[#z | #b | #a]>)",
+    "let f: ([#x(int) | #y | #z(string, int) | #w]) => [> #q | #c]",
+    "let f: ([< #x | #y | #z | #w > #y] as 'a) => 'a",
+    "type t = [#z | #b | #a]\nlet v: [t | #y | #q]\nlet w: t",
+    "type r = {a: [#z | #b | #a]}\ntype c = A([#q | #c])\nexception E([#x | #y | #w])\nlet v: (r, c, [#x | #w])",
+    "@val external v: [#Linear | #Exponential | #z] => int = \"v\"",
+];
+
+/// An interface is not normalized (compiler/ml/typemod.ml:1865), its values neither: the
+/// published signature and its digest are today's, tag for tag.
+#[test]
+fn an_interface_keeps_the_order_of_its_tags() {
+    let library = Library::new(&[]);
+    let mut wrong = Vec::new();
+    for text in ORDERS {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match both(&library.registry, options, true, text) {
+            Ok(same) if same.road != Road::Old => {}
+            Ok(same) => wrong.push(format!("{text}\n--- by the old road: {:?}", same.answer)),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+    // The old road alone has an object or a module in an interface yet: the form that brings
+    // one moves its text to [`ORDERS`].
+    by_the_old_road(
+        &library,
+        true,
+        &[
+            "let v: {\"z\": int, \"b\": string, \"a\": [#z | #b | #a]}\ntype t = {\"z\": int, \"b\": int}",
+            "module type S = {\n  let v: [#z | #b | #a]\n}\nmodule M: S\nmodule F: (X: S) => {\n  let w: [#x | #y | #w]\n}",
+            "module M: {\n  type t = [#z | #b | #a]\n  let v: t\n  let w: [#x | #w]\n}\nmodule A = M\nlet w: [A.t | #y]",
+        ],
+    );
+}
+
+fn by_the_old_road(library: &Library, interface: bool, texts: &[&str]) {
+    for text in texts {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        match both(&library.registry, options, interface, text) {
+            Ok(same) => assert_eq!(same.road, Road::Old, "{text}"),
+            Err(difference) => panic!("{difference}"),
+        }
+    }
+}
+
+/// An implementation is: the values of the unit and of its modules, and no declaration
+/// (compiler/ml/typemod.ml:1732).
+#[test]
+fn an_implementation_has_the_tags_of_its_values_by_name() {
+    let library = Library::new(&[]);
+    let texts = [
+        "let v: [#Linear | #Exponential | #z] = #z\nlet f = (x: [#x | #y | #z | #w]) => x",
+        "module M = {\n  type t = [#z | #b | #a]\n  let v: [#z | #b | #a] = #b\n  let w = (x: [t | #y | #q]) => x\n  module N = {\n    let v: array<[#x | #w]> = [#x]\n  }\n}\nmodule A = M\nlet v = (M.v, A.N.v)",
+        "type r = {a: [#z | #b | #a]}\ntype c = A([#q | #c])\nexception E([#x | #y | #w])\nlet f = r => r.a\nlet g = x => switch x { | A(y) => y }\nlet h = E(#w)",
+        "@val external v: [#Linear | #Exponential | #z] => int = \"v\"\nlet g = v",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+    // `normalize_modtype` leaves a module type, the parameter of a functor and the fields of an
+    // object in a declaration as they are. The new road has none of these in an
+    // implementation yet: the form that brings one moves its text to `texts`.
+    by_the_old_road(
+        &library,
+        false,
+        &[
+            "module type S = {\n  let v: [#z | #b | #a]\n}\nlet v: [#z | #b | #a] = #b",
+            "module F = (X: {let v: [#z | #b | #a]}) => {\n  let w: [#z | #b | #a] = X.v\n}",
+            "type t = {\"z\": int, \"b\": int, \"a\": int}\nlet f = (x: {\"z\": int, \"b\": int, \"a\": int}) => x",
+        ],
+    );
+}
+
+/// Warning 8 names the missing tags in the order the other unit publishes them.
+#[test]
+fn a_reader_is_warned_of_the_tags_in_the_order_of_the_interface() {
+    for row in ["#Linear | #Exponential | #z", "#x | #y | #z | #w"] {
+        warned_as_todays(row);
+    }
+}
+
+fn warned_as_todays(row: &str) {
+    let first = row.split(" | ").next().expect("a tag");
+    let row = format!("[{row}]");
+    let reader = format!(
+        "let f = () => switch Shown.v {{ | {first} => 1 }}\nlet g = () => switch Shown.r.a {{ | {first} => 1 }}"
+    );
+    for (interface, text) in [
+        (
+            true,
+            format!("type r = {{a: {row}}}\nlet v: {row}\nlet r: r"),
+        ),
+        (
+            false,
+            format!("type r = {{a: {row}}}\nlet v: {row} = {first}\nlet r: r = {{a: {first}}}"),
+        ),
+    ] {
+        let mut said = Vec::new();
+        for checker in [CheckerChoice::Old, CheckerChoice::New] {
+            let on = options(checker, &[], "+8");
+            let mut library = Library::new(&[]);
+            if interface {
+                library.add_interface("Shown", &text, &on).expect(&text);
+            } else {
+                library.add("Shown", &text, &on).expect(&text);
+            }
+            assert_eq!(compiled(), checker == CheckerChoice::New, "{text}");
+            let (read, _) = outcome(&library.registry, &on, false, &reader).expect(&reader);
+            assert!(read.warnings.contains("| #z"), "{}", read.warnings);
+            said.push(read.warnings);
+        }
+        assert_eq!(said[0], said[1], "{text}");
+    }
 }
 
 /// A build follows the modules the opens resolved to, in an interface as well: `K` is
@@ -3555,7 +4101,7 @@ fn linear() {
         .expect("a library");
     let registry = library.registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 30] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 32] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -3658,6 +4204,13 @@ fn linear() {
             0 => "let d = dict{\"a\": 0".to_string(),
             _ => format!(", \"a{at}\": {at}"),
         }),
+        ("tags", &|at| format!("let x{at} = #a{at}({at}, #b)\n")),
+        // One row. Two shapes are not linear on any road:
+        // `private_rows_and_tags_of_an_array_cost_no_more_than_today`.
+        ("tags of a type", &|at| match at {
+            0 => "type t = [\n".to_string(),
+            _ => format!("| #a{at}(int)\n"),
+        }),
     ];
     for (shape, line) in shapes {
         let [small, large] = [1_000, 10_000].map(|n| {
@@ -3670,7 +4223,7 @@ fn linear() {
                 "entries" | "list of spreads" => text.push('}'),
                 "array of spreads" | "array after a spread" => text.push(']'),
                 "template" => text.push('`'),
-                "elements" => text.push(']'),
+                "elements" | "tags of a type" => text.push(']'),
                 "statements" | "awaits" | "values of a module" => text.push_str("}\n"),
                 _ => {}
             }
@@ -3713,6 +4266,11 @@ pub(super) fn declarations_with(
     text: &str,
 ) -> String {
     use crate::gentype::main::type_declarations_of_module;
+    // What GenType keeps is the process's, by the name of the unit, and two tests ask.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     compile_for_gentype(registry, GENTYPED, options, text);
     let kept = type_declarations_of_module(GENTYPED);
     assert_eq!(kept.len(), 1, "{text}");
@@ -3788,6 +4346,29 @@ fn gentype_reads_the_declarations_as_they_are_written() {
         ),
         ("type t = | A | C(int, Far.mine)", "mine"),
         ("type t", "TypeDeclaration"),
+        // Tags in their order, with the attributes that name them; what they carry; types
+        // taken in.
+        ("type t = [#b | #a | #\"c-d\" | #1]", "c-d"),
+        ("@string type t = [@as(\"other\") #a | #b]", "other"),
+        ("type t = @string [@as(\"other\") #a | #b]", "other"),
+        ("type t = @int [#a | @as(7) #b | #c]", "7"),
+        (
+            "type t = [#a(Far.mine) | #b(int, Far.mine) | #c((int, string))]",
+            "mine",
+        ),
+        ("type t = [#z | #a(array<[#y(Far.mine)]>)]", "mine"),
+        ("type r = [#a | #b]\ntype t<'q> = [r | #c('q) | r]", "\"q\""),
+        (
+            "type t = [#a(int => [#b])]\ntype c = A([#x | #y(Far.mine)])",
+            "mine",
+        ),
+        ("type t = private [> #a]", "#row"),
+        (
+            "type rec t<'g> = private [> #a(u<'g>)] and u<'h> = private [< #b | #c('h)]",
+            "u#row",
+        ),
+        // Only an argument nobody reads has the tag.
+        ("type ph<'a> = int\ntype a = ph<[#a]>", "ph"),
     ];
     for (text, holds) in texts {
         // Without the open and with it, where a type has the name of one of `Far`.
@@ -3823,7 +4404,10 @@ fn gentype_reads_the_declarations_as_they_are_written() {
     // A form without a tree that only an argument nobody reads has: `rows::missing` finds
     // its descriptor in the graph.
     for (text, why) in [
-        ("type ph<'a> = int\ntype a = ph<[#a]>", Missing::PolyVariant),
+        (
+            "type ph<'a> = int\ntype a = ph<[#a({\"x\": int})]>",
+            Missing::Object,
+        ),
         (
             "type ph<'a> = int\ntype a = ph<{\"x\": int}>",
             Missing::Object,

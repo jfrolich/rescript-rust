@@ -129,6 +129,12 @@ fn signature_text(segment: &Segment, names: Names) -> String {
     let printed = printed::Printed::new(&mut graph).run(unit.signature);
     out.push_str(&printed);
     out.push_str("\n== items\n");
+    // The printer has normalized the types it printed, as today's does. What is published is
+    // read as it is: an interface keeps the order of its tags and fields, which another unit's
+    // warning 8 follows (compiler/ml/typemod.ml:1865 normalizes an implementation only).
+    if names == Names::Exact {
+        graph = view::Graph::new(view::View::new(segment));
+    }
     items::Items::new(&mut graph, out, names).run(unit.signature)
 }
 

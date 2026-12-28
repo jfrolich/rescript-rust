@@ -2283,6 +2283,33 @@ impl Library {
             compile_source_in_process(text, &file, name, options, registry, false, None)
                 .map_err(|error| error.to_string())?;
         let unit = compiled.pers_struct.expect("a published unit");
+        self.publish(name, file, unit);
+        Ok(())
+    }
+
+    /// [`Library::add`] of the interface `text`.
+    pub fn add_interface(
+        &mut self,
+        name: &str,
+        text: &str,
+        options: &CompilerOptions,
+    ) -> Result<(), String> {
+        let file = format!("{name}.resi");
+        let registry = &self.registry;
+        let done = crate::driver::typecheck_interface_source_in_process(
+            text, &file, name, options, registry,
+        )
+        .map_err(|error| error.to_string())?;
+        self.publish(name, file, done.pers_struct.expect("a published unit"));
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        name: &str,
+        file: String,
+        unit: Arc<crate::cmi::portable_types::PortablePersStruct>,
+    ) {
         self.segments.retain(|(other, _)| other != name);
         self.segments.push((name.to_string(), segment_of(name, &unit)));
         self.registry.register_module_arc(
@@ -2290,7 +2317,6 @@ impl Library {
             unit,
             in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
         );
-        Ok(())
     }
 
     /// A worker of the new checker whose units can name these.

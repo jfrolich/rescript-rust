@@ -235,15 +235,19 @@ impl Output {
 /// Panics on a segment `from_old` could not have made: a link node, a
 /// reference outside its pool or template, or a row of the wrong shape.
 pub fn to_old(segment: &Segment) -> Output {
-    run(segment, false).0
+    run(segment, None).0
 }
 
 /// The signature of the unit being compiled, for the rest of its own compile:
 /// [`to_old`] with the unit's identifiers in the range they have there
 /// ([`crate::ident::UNIT_STAMP_OFFSET`]) and nodes of its own in `ctx`. Cost: that
 /// of `to_old` and `import_private_publication`.
-pub(crate) fn own_signature(segment: &Segment, ctx: &crate::types::TypeContext) -> Signature {
-    let output = run(segment, true).0;
+pub(crate) fn own_signature(
+    segment: &Segment,
+    row_types: &[(u32, u32)],
+    ctx: &crate::types::TypeContext,
+) -> Signature {
+    let output = run(segment, Some(row_types)).0;
     crate::cmi::portable_types::import_private_publication(&output.published, ctx)
 }
 
@@ -259,8 +263,9 @@ struct Visits {
 /// metadata is rebuilt iteratively. Space is O(segment pools + old output);
 /// cell identities use one bulk atomic reservation, labels reuse cached names.
 /// Returns the test-only number of old nodes made alongside the publication.
-/// `own`: the identifiers the unit binds are those of the unit being compiled.
-fn run(segment: &Segment, own: bool) -> (Output, Visits) {
+/// `own`: the identifiers the unit binds are those of the unit being compiled, whose
+/// `Publisher::row_types` it is.
+fn run(segment: &Segment, own: Option<&[(u32, u32)]>) -> (Output, Visits) {
     let unit = segment
         .signature
         .unit
@@ -352,7 +357,7 @@ enum SigTask {
 
 struct Rebuild<'s> {
     seg: &'s Segment,
-    own: bool,
+    own: Option<&'s [(u32, u32)]>,
     pools: &'s SignaturePools,
     /// Every segment string, validated once.
     strs: Vec<&'s str>,
@@ -392,7 +397,7 @@ struct Rebuild<'s> {
 impl<'s> Rebuild<'s> {
     /// O(strings + bytes + unresolved components log unresolved components):
     /// validate strings once and reserve missing-name diagnostic indices.
-    fn new(seg: &'s Segment, own: bool) -> Self {
+    fn new(seg: &'s Segment, own: Option<&'s [(u32, u32)]>) -> Self {
         let pools = &seg.signature;
         let strs: Vec<&'s str> = pools
             .strings
@@ -492,7 +497,7 @@ impl<'s> Rebuild<'s> {
     fn ident(&mut self, row: u32) -> Ident {
         let row = self.pools.identifiers[row as usize];
         let flags = u8::try_from(row.flags).expect("identifier flags fit a byte");
-        let stamp = match self.own && row.stamp >= crate::tc::publication::FIRST_STAMP {
+        let stamp = match self.own.is_some() && row.stamp >= crate::tc::publication::FIRST_STAMP {
             true => crate::ident::unit_stamp(row.stamp),
             false => row.stamp,
         };
@@ -559,8 +564,12 @@ impl<'s> Rebuild<'s> {
 
     /// O(path rows), one step per row, in row order: `from_old` writes a
     /// path's parent rows before it, so every parent is already built.
+    ///
+    /// The path of the unit's own `t#row` leads through the unit or its module. In the
+    /// compile of the unit it is the identifier, as the items name it.
     fn paths(&mut self) {
         let pools = self.pools;
+        let mut own_rows = self.own.unwrap_or_default().iter().peekable();
         for (index, row) in pools.paths.iter().enumerate() {
             #[cfg(test)]
             crate::tc::steps::tick();
@@ -575,8 +584,12 @@ impl<'s> Rebuild<'s> {
                     name,
                     position,
                 } => {
-                    let parent = self.paths[earlier(parent)];
-                    Path::pdot_pos(parent, self.name(name), position)
+                    if let Some(&(_, ident)) = own_rows.next_if(|row| row.0 as usize == index) {
+                        Path::pident(self.ident(ident))
+                    } else {
+                        let parent = self.paths[earlier(parent)];
+                        Path::pdot_pos(parent, self.name(name), position)
+                    }
                 }
                 PathRow::Apply { functor, argument } => {
                     Path::papply(self.paths[earlier(functor)], self.paths[earlier(argument)])
@@ -813,7 +826,7 @@ impl<'s> Rebuild<'s> {
             crate::tc::steps::tick();
             self.visits += 1;
         }
-        let level = match self.own {
+        let level = match self.own.is_some() {
             true => i32::try_from(node.level).expect("a published level fits the old level"),
             false => GENERIC_LEVEL,
         };
@@ -2148,7 +2161,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<SigTask>(), 8);
         assert_eq!(std::mem::size_of::<Output>(), 104);
         assert_eq!(std::mem::size_of::<Visits>(), 8);
-        assert_eq!(std::mem::size_of::<Rebuild<'static>>(), 584);
+        assert_eq!(std::mem::size_of::<Rebuild<'static>>(), 600);
     }
 
     #[test]
@@ -2218,7 +2231,7 @@ mod tests {
             f,
             unit,
         );
-        let (output, visits) = run(&segment, false);
+        let (output, visits) = run(&segment, None);
         // One shared node, three nodes of x's template, and t's parameter and
         // manifest: the synthetic tuple has no old node.
         assert_eq!(visits.count, 6);
@@ -2277,7 +2290,7 @@ mod tests {
                 assert_eq!(segment.template_nodes.len(), N as usize);
                 assert_eq!(segment.nodes.len(), N as usize);
                 let mut result = None;
-                let count = steps::scope(|| result = Some(run(&segment, false)));
+                let count = steps::scope(|| result = Some(run(&segment, None)));
                 let (output, visits) = result.unwrap();
                 assert_eq!(visits.count, 2 * u64::from(N));
                 // 2N nodes, 2(N - 1) list slots, two items, three paths and two
@@ -2337,7 +2350,7 @@ mod tests {
                 }
                 let segment = f.into_segment(unit);
                 let mut result = None;
-                let count = steps::scope(|| result = Some(run(&segment, false)));
+                let count = steps::scope(|| result = Some(run(&segment, None)));
                 // Per level one path, one location, one item and one module type.
                 assert_eq!(count, 4 * u64::from(N) + 1);
                 let (output, visits) = result.unwrap();
@@ -2395,7 +2408,7 @@ mod tests {
                 }
                 f.close(0, 0);
                 let segment = f.into_segment(unit);
-                let mut rebuild = Rebuild::new(&segment, false);
+                let mut rebuild = Rebuild::new(&segment, None);
                 assert_eq!(steps::scope(|| rebuild.paths()), u64::from(N) + 1);
                 let mut path = rebuild.paths[N as usize];
                 for i in (0..N).rev() {
@@ -3094,7 +3107,7 @@ mod tests {
         .map(|row| add(&mut f.record_representations, row));
         f.close(0, 0);
         let segment = f.into_segment(unit);
-        let mut rebuild = Rebuild::new(&segment, false);
+        let mut rebuild = Rebuild::new(&segment, None);
         rebuild.locations();
         rebuild.paths();
         rebuild.layouts();
@@ -3772,7 +3785,7 @@ mod tests {
             &[weak],
         ];
         let segment = finish(graph, &schemes, f, unit);
-        let (output, visits) = run(&segment, false);
+        let (output, visits) = run(&segment, None);
         assert_eq!(visits.count, 1, "only the shared node; no synthetic tuple");
         assert_eq!(output.unit(), "Test");
         assert_eq!(output.deprecated(), None);
@@ -3995,7 +4008,7 @@ mod tests {
                 f.close(0, 0);
                 let segment = finish(graph, &[&[root]], f, unit);
                 let mut result = None;
-                let steps = steps::scope(|| result = Some(run(&segment, false)));
+                let steps = steps::scope(|| result = Some(run(&segment, None)));
                 let (output, visits) = result.unwrap();
                 assert_eq!(visits.count, u64::from(N) + 3);
                 assert!(steps <= 4 * u64::from(N) + 20, "{steps}");
@@ -4034,7 +4047,7 @@ mod tests {
         add(&mut f.longidents, LongidentRow::Unresolved(0));
         let known = add(&mut f.longidents, LongidentRow::Ident(name));
         let segment = f.into_segment(unit);
-        let mut rebuild = Rebuild::new(&segment, false);
+        let mut rebuild = Rebuild::new(&segment, None);
         assert_eq!(rebuild.longident(0), Longident::Lident(StrIdx::from_raw(0)));
         assert_eq!(
             rebuild.longident(known),
