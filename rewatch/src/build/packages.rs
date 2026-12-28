@@ -282,6 +282,49 @@ fn read_folders_and_dirs(
     Ok((map, dirs, outputs))
 }
 
+/// Whether a scan of `folder`, relative to the package, would find other source
+/// files than the last scan did: another set of paths, or another modification
+/// time. A folder that is gone has none. A watcher asks this about the folders
+/// it got an event for: most are output folders or empty, and need no build.
+///
+/// `recurse` says whether the scan enters subfolders. Cost: O(entries below
+/// `folder` + source files of the package).
+pub fn sources_differ_from_scan(
+    package: &Package,
+    filter: &Option<regex::Regex>,
+    folder: &Path,
+    recurse: bool,
+) -> bool {
+    let Some(scanned) = &package.source_files else {
+        return true;
+    };
+    let folder: PathBuf = folder
+        .components()
+        .filter(|component| *component != std::path::Component::CurDir)
+        .collect();
+    let recorded = scanned
+        .keys()
+        .filter(|path| {
+            if recurse {
+                path.starts_with(&folder)
+            } else {
+                path.parent() == Some(&folder)
+            }
+        })
+        .count();
+    match read_folders_and_dirs(filter, &package.path, &folder, recurse, false, false) {
+        Ok((found, _, _)) => {
+            found.len() != recorded
+                || found.iter().any(|(path, file)| {
+                    scanned
+                        .get(path)
+                        .is_none_or(|scanned| scanned.modified != file.modified)
+                })
+        }
+        Err(_) => recorded > 0,
+    }
+}
+
 /// Given a projects' root folder and a `config::Source`, this recursively creates all the
 /// sources in a flat list. In the process, it removes the children, as they are being resolved
 /// because of the recursiveness. So you get a flat list of files back, retaining the type_ and
