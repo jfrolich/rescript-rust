@@ -6,7 +6,7 @@ use super::ctype::{expand_head, lookup_type_decl_for_path};
 use super::decl::{ConstructorArguments, LabelDeclaration, TypeKind};
 use super::env::Env;
 use super::tast_iterator::{self as ti, TastIterator};
-use super::type_expr::{TypeDesc, TypeExprRef};
+use super::type_expr::{RowField, TypeDesc, TypeExprRef};
 use super::typedtree::{
     EnvRef, Expression, ExpressionDesc, ModuleExprDesc, Pattern, Structure, StructureItem,
     StructureItemDesc, TypedArena, TypedCoreType, TypedSignature, TypedTypeDeclaration,
@@ -41,7 +41,7 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     /// [`line`] of a node in `env`.
-    fn node(&self, desc: &impl std::fmt::Debug, ty: TypeExprRef, env: EnvRef) -> String {
+    fn node(&self, desc: &impl std::fmt::Debug, ty: TypeExprRef, env: EnvRef, raw: bool) -> String {
         let env = match self.declared {
             true => self.ctx.get_typed_env(env),
             false => None,
@@ -51,6 +51,7 @@ impl Reader<'_> {
             desc,
             ty,
             env.as_deref().map(|env| (env, self.arena)),
+            raw,
         )
     }
 }
@@ -68,7 +69,7 @@ impl<'a> TastIterator<'a> for Reader<'a> {
             let env = self.ctx.get_typed_env(e.exp_env).expect("its environment");
             ty = expand_head(self.ctx, &env, ty);
         }
-        let said = self.node(&e.exp_desc, ty, e.exp_env);
+        let said = self.node(&e.exp_desc, ty, e.exp_env, false);
         self.out.other.push(said);
         let ExpressionDesc::Texp_apply { funct, args, .. } = &e.exp_desc else {
             return ti::walk_expr(self, e);
@@ -87,8 +88,16 @@ impl<'a> TastIterator<'a> for Reader<'a> {
     }
 
     fn pat(&mut self, p: &Pattern) {
-        let said = self.node(&p.pat_desc, p.pat_type, p.pat_env);
-        self.out.other.push(said);
+        let said = self.node(&p.pat_desc, p.pat_type, p.pat_env, false);
+        let place = match p.pat_loc.is_none() {
+            true => "nowhere".to_string(),
+            false => {
+                let loc = self.arena.to_location(p.pat_loc);
+                let (start, end) = (loc.loc_start.cnum, loc.loc_end.cnum);
+                format!("{start}-{end}{}", if loc.loc_ghost { " ghost" } else { "" })
+            }
+        };
+        self.out.other.push(format!("{said} at {place}"));
         ti::walk_pat(self, p);
     }
 
@@ -105,7 +114,7 @@ impl<'a> TastIterator<'a> for Written<'_, 'a> {
     }
 
     fn typ(&mut self, t: &TypedCoreType) {
-        let said = line(self.0.ctx, &t.ctyp_desc, t.ctyp_type, None);
+        let said = line(self.0.ctx, &t.ctyp_desc, t.ctyp_type, None, true);
         self.0.out.read.push(said);
         ti::walk_typ(self, t);
     }
@@ -135,7 +144,11 @@ impl<'a> TastIterator<'a> for Written<'_, 'a> {
             }
         }
         let ctx = self.0.ctx;
-        (self.0.out.read).extend(types.into_iter().map(|ty| line(ctx, &"part", ty, None)));
+        (self.0.out.read).extend(
+            types
+                .into_iter()
+                .map(|ty| line(ctx, &"part", ty, None, true)),
+        );
     }
 }
 
@@ -171,8 +184,10 @@ pub(crate) fn of_structure(
                 for binding in ta.value_bindings(*bindings) {
                     let pattern = ta.pattern(binding.vb_pat);
                     let said = match written {
-                        true => line(ctx, &pattern.pat_desc, pattern.pat_type, None),
-                        false => reader.node(&pattern.pat_desc, pattern.pat_type, pattern.pat_env),
+                        true => line(ctx, &pattern.pat_desc, pattern.pat_type, None, true),
+                        false => {
+                            reader.node(&pattern.pat_desc, pattern.pat_type, pattern.pat_env, true)
+                        }
                     };
                     reader.out.read.push(said);
                 }
@@ -238,12 +253,14 @@ fn line(
     desc: &impl std::fmt::Debug,
     ty: TypeExprRef,
     env: Option<(&Env, &ParseArena)>,
+    raw: bool,
 ) -> String {
     let desc = format!("{desc:?}");
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let kind = desc.split(|c| !word(c)).find(|kind| !kind.is_empty());
     let out = format!("{}: ", kind.expect("a kind"));
     let mut text = Text {
+        raw,
         ctx,
         env,
         variables: Vec::new(),
@@ -257,6 +274,8 @@ fn line(
 /// A type with its paths and labels, by its structure. Variables are numbered by their
 /// first place in it, and a type in itself is named by its depth.
 struct Text<'a> {
+    /// Whether rows are shown as GenType reads them.
+    raw: bool,
     ctx: &'a TypeContext,
     env: Option<(&'a Env, &'a ParseArena)>,
     variables: Vec<TypeExprRef>,
@@ -335,12 +354,65 @@ impl Text<'_> {
                 self.out.push('.');
                 self.ty(*body);
             }
+            TypeDesc::Tvariant(row) if self.raw => {
+                // As GenType reads it (`process_variant`): no link is followed.
+                self.out.push('[');
+                for (label, field) in &ctx.row_desc(row).row_fields {
+                    write!(self.out, "#{label}").expect("a string");
+                    match field {
+                        RowField::Rpresent(ty) => self.list(ty.iter().copied().collect()),
+                        RowField::Reither { constant: true, .. } => self.list(Vec::new()),
+                        _ => self.out.push_str(" unknown"),
+                    }
+                    self.out.push('|');
+                }
+                self.out.push(']');
+            }
+            TypeDesc::Tvariant(row) => {
+                // As every reader sees it, the links followed. Left out is what
+                // nobody reads of a node: the order of the tags, an absent one, the name of
+                // the row, `matched`, and that two types of one possible tag are equal.
+                let row = super::btype::row_repr(ctx, &ctx.row_desc(row));
+                let mut fields: Vec<_> = row.row_fields.iter().collect();
+                fields.sort_by_key(|(label, _)| label.to_string());
+                self.out.push('[');
+                for (label, field) in fields {
+                    let from = self.out.len();
+                    write!(self.out, "#{label}").expect("a string");
+                    match super::btype::row_field_repr(ctx, field) {
+                        RowField::Rpresent(ty) => self.list(ty.into_iter().collect()),
+                        RowField::Rabsent => {
+                            self.out.truncate(from);
+                            continue;
+                        }
+                        RowField::Reither {
+                            constant, types, ..
+                        } => {
+                            write!(self.out, " either {constant} ").expect("a string");
+                            let mut known = Vec::new();
+                            for ty in types {
+                                let from = self.out.len();
+                                self.ty(ty);
+                                let text = self.out.split_off(from);
+                                if !known.contains(&text) {
+                                    self.out.push_str(&text);
+                                    known.push(text);
+                                }
+                            }
+                        }
+                    }
+                    self.out.push('|');
+                }
+                let ends = (row.row_closed, row.row_fixed);
+                write!(self.out, "{ends:?}").expect("a string");
+                self.ty(row.row_more);
+                self.out.push(']');
+            }
             TypeDesc::Tlink(_)
             | TypeDesc::Tsubst(_)
             | TypeDesc::Tobject { .. }
             | TypeDesc::Tfield { .. }
             | TypeDesc::Tnil
-            | TypeDesc::Tvariant(_)
             | TypeDesc::Tpackage { .. } => {
                 let kind = format!("{:?}", *desc);
                 self.out

@@ -85,14 +85,13 @@ fn a_value_that_a_later_one_hides_compiles_as_todays() {
 }
 
 /// What of a module with a hidden value has no tree yet: a written signature around it, so
-/// that an explicit constraint is around the implicit one, and a private row in its type.
+/// that an explicit constraint is around the implicit one.
 #[test]
 fn a_hidden_value_beside_a_missing_form_takes_the_old_road() {
     let _alone = alone();
     let texts = [
         "module M: {\n  @genType let y: int\n  let x: string\n} = {\n  let x = 1\n  let y = x\n  let x = \"a\"\n}\n@genType let z = (M.x, M.y)",
         "module type S = {\n  let x: string\n}\nmodule M: S = {\n  let x = 1\n  let y = x\n  let x = \"a\"\n}\nlet z = M.x",
-        "module M = {\n  type t = private [> #a]\n  let x = (y: t) => y\n  let x = [x]\n  let z = 1\n}\nlet z = (M.x, M.z)",
     ];
     annotated(&library(), &gentyped(&[]), &texts, Road::Old);
 }

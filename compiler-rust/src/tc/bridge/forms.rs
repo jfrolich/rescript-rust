@@ -5,7 +5,7 @@
 //! the types has to say here whether it has a tree, and one said to have a tree does not
 //! compile until the builders make it. A form without one sends the unit by the old road.
 
-use super::super::pattern::{EXTENSION, IMPLICIT_OPTION, Pat, PatKind, REST};
+use super::super::pattern::{EXTENSION, IMPLICIT_OPTION, Pat, PatKind, REST, TAGGED, TYPE_SPREAD};
 use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
 use super::super::walk::raw::{RawCode, raw_code};
@@ -15,10 +15,10 @@ use crate::parse_arena::{
     PatIdx, SpreadElementList, StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, CoreTypeDesc, DictEntry, DirectionFlag, ExpressionDesc as Parsed,
-    ExtensionConstructor, OpenDescription, OverrideFlag, PexpApply, PexpBraces, PexpFun,
-    PexpTaggedTemplate, PexpTemplate, RecFlag, SpreadKind, StringLoc, TypeArg, TypeDeclaration,
-    ValueBinding, ValueDescription,
+    Attributes, ClosedFlag, Constant, CoreTypeDesc, DictEntry, DirectionFlag,
+    ExpressionDesc as Parsed, ExtensionConstructor, Label, OpenDescription, OverrideFlag,
+    PexpApply, PexpBraces, PexpFun, PexpTaggedTemplate, PexpTemplate, RecFlag, RowField,
+    SpreadKind, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -27,16 +27,11 @@ use crate::parser::ast::{
 pub(crate) enum Missing {
     /// A warning, or a report that is refused.
     Warning,
-    /// `#a`, as an expression, a pattern or a part of a type.
-    PolyVariant,
     /// An object, its members, or its type.
     Object,
-    /// The end of a closed row, of an object as of a polymorphic variant: the reason only
-    /// when neither is there.
-    RowEnd,
     /// `(e :> t)`.
     Coercion,
-    /// A pattern `...t` or `#...t`.
+    /// A pattern `...t`.
     PatternSpread,
     /// A mark on a pattern that [`pattern`] does not know.
     PatternMark,
@@ -92,6 +87,8 @@ pub(in crate::tc) enum Form<'a> {
     Tuple(ExprList),
     Array(ExprList),
     Sequence(ExprIdx, ExprIdx),
+    /// The tag and its arguments as written.
+    Variant(&'a str, Located<ExprList>),
     Open(OverrideFlag, Located<LidentIdx>, ExprIdx),
     Dict(&'a [DictEntry]),
     Loop(Loop),
@@ -196,7 +193,7 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_assert(condition) => return Ok(Form::Assert(*condition)),
         Parsed::Pexp_template(template) => return Ok(Form::Template(template)),
         Parsed::Pexp_tagged_template(template) => return Ok(Form::Tagged(template)),
-        Parsed::Pexp_variant(_) => Missing::PolyVariant,
+        Parsed::Pexp_variant(parts) => return Ok(Form::Variant(&parts.0, parts.1)),
         Parsed::Pexp_object_get(_)
         | Parsed::Pexp_object_set(_)
         | Parsed::Pexp_object_literal(_) => Missing::Object,
@@ -232,26 +229,31 @@ pub(in crate::tc) enum PatForm {
     Array,
     Dict,
     Or,
+    /// Its one child is its argument.
+    Variant,
 }
 
 /// The marks of a pattern (`Pat::flags`) the tree has no node for, and why.
-const MARKS: [(u8, Missing); 3] = {
-    use super::super::pattern::{FROM_SPREAD, TAGGED, TYPE_SPREAD};
+const MARKS: [(u8, Missing); 2] = {
+    use super::super::pattern::FROM_SPREAD;
     [
         (FROM_SPREAD, Missing::PatternSpread),
         (TYPE_SPREAD, Missing::PatternSpread),
-        (TAGGED, Missing::PolyVariant),
     ]
 };
 
-/// O(1). Of the marks three have a tree: the implicit `Some`, whose row is the constructor's,
-/// the `...rest` of a record, which the record's node has, and that of an exception.
+/// O(1). Of the marks five have a tree: the implicit `Some`, whose row is the constructor's,
+/// the `...rest` of a record, which the record's node has, that of an exception, that of a
+/// tag, whose row has its name, and that of `#...t`, which is written out.
 /// Any other bit, one this file does not know as well, has none.
 pub(in crate::tc) fn pattern(pat: Pat) -> Result<PatForm, Missing> {
     let with_tree = IMPLICIT_OPTION
         | match pat.kind {
             PatKind::Record => REST,
             PatKind::Construct => EXTENSION,
+            PatKind::Variant => TAGGED,
+            // `#...t`: the or-pattern of its tags is what the tree has.
+            PatKind::Or => TYPE_SPREAD,
             _ => 0,
         };
     let marks = pat.flags & !with_tree;
@@ -271,7 +273,7 @@ pub(in crate::tc) fn pattern(pat: Pat) -> Result<PatForm, Missing> {
         PatKind::Array => PatForm::Array,
         PatKind::Dict => PatForm::Dict,
         PatKind::Or => PatForm::Or,
-        PatKind::Variant => return Err(Missing::PolyVariant),
+        PatKind::Variant => PatForm::Variant,
     })
 }
 
@@ -279,6 +281,10 @@ pub(in crate::tc) fn pattern(pat: Pat) -> Result<PatForm, Missing> {
 pub(super) enum Extra {
     Poly,
     Univar(u32),
+    /// Its row in `Extras::variants`.
+    Variant(u32),
+    /// The end of a closed row.
+    Nil,
 }
 
 /// O(1).
@@ -287,8 +293,8 @@ pub(super) fn descriptor(extra: ExtraDescriptor) -> Result<Extra, Missing> {
         ExtraDescriptor::Poly => return Ok(Extra::Poly),
         ExtraDescriptor::Univar(name) => return Ok(Extra::Univar(name)),
         ExtraDescriptor::Object | ExtraDescriptor::Field { .. } => Missing::Object,
-        ExtraDescriptor::Nil => Missing::RowEnd,
-        ExtraDescriptor::Variant(_) => Missing::PolyVariant,
+        ExtraDescriptor::Nil => return Ok(Extra::Nil),
+        ExtraDescriptor::Variant(row) => return Ok(Extra::Variant(row)),
         ExtraDescriptor::Package(_) => Missing::Package,
         ExtraDescriptor::Substitution => Missing::Substitution,
     })
@@ -303,6 +309,7 @@ pub(super) enum Written<'a> {
     Constructor(Located<LidentIdx>, TypeList),
     Alias(CoreTypeIdx, &'a str),
     Poly(&'a [StringLoc], CoreTypeIdx),
+    Variant(&'a [RowField], ClosedFlag, Option<&'a [Label]>),
 }
 
 /// O(1). `rows::missing` does not ask it: a type without a form here has a descriptor
@@ -316,8 +323,10 @@ pub(super) fn written(desc: &CoreTypeDesc) -> Result<Written<'_>, Missing> {
         CoreTypeDesc::Ptyp_constr((lid, parts)) => return Ok(Written::Constructor(*lid, *parts)),
         CoreTypeDesc::Ptyp_alias(alias) => return Ok(Written::Alias(alias.0, &alias.1)),
         CoreTypeDesc::Ptyp_poly(poly) => return Ok(Written::Poly(&poly.0, poly.1)),
+        CoreTypeDesc::Ptyp_variant(row) => {
+            return Ok(Written::Variant(&row.0, row.1, row.2.as_deref()));
+        }
         CoreTypeDesc::Ptyp_object(_) => Missing::Object,
-        CoreTypeDesc::Ptyp_variant(_) => Missing::PolyVariant,
         CoreTypeDesc::Ptyp_package(_) => Missing::Package,
         CoreTypeDesc::Ptyp_extension(_) => Missing::Extension,
     })

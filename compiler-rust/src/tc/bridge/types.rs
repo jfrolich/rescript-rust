@@ -6,24 +6,27 @@
 use super::super::decl::Decls;
 use super::super::expand::TypeTable;
 use super::super::foreign::{ForeignException, ForeignTypes, ForeignValue};
-use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
+use super::super::graph::{ARROW, CONSTR, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Named, PathRows, Publisher, stamp_of};
-use super::super::rows::Extras;
+use super::super::rows::{Extras, field_repr, field_types};
 use super::super::scope::{Binder, Key, Scopes};
-use super::super::segment::EXTENDED;
+use super::super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind, RowFieldRow};
 use super::super::unit::{Group, Worker};
 use super::super::walk::WalkState;
 use super::super::walk::typetexp::CoreTypeRow;
 use super::forms::{Extra, asked, descriptor};
 use crate::ident::{Ident, IdentFlags, unit_stamp};
 use crate::name::Name;
+use crate::types::asttypes::Label;
 use crate::types::context::TypeContext;
 use crate::types::decl_loc::DeclLoc;
 use crate::types::path::{NOPOS, Path};
 use crate::types::predef;
-use crate::types::type_expr::{TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
+use crate::types::type_expr::{
+    RowDesc, RowDescRef, RowField, TypeArg, TypeArgLabel, TypeDesc, TypeExprRef,
+};
 
 /// No node: the null reference of `TypeExprRef` is that of a real one.
 const UNMADE: TypeExprRef = TypeExprRef(NONE);
@@ -51,6 +54,8 @@ pub(crate) struct Types<'a> {
     /// Scratch of a node: its children, its parameters.
     children: Vec<TypeExprRef>,
     args: Vec<TypeArg>,
+    /// Scratch of a tag: its types.
+    tag_types: Vec<Ty>,
     /// `WalkState::groups`.
     groups: &'a [Group],
     /// For a unit whose types GenType reads.
@@ -188,6 +193,7 @@ impl<'a> Types<'a> {
             args: Vec::new(),
             groups: &w.groups,
             placed: None,
+            tag_types: Vec::new(),
         };
         (types, held)
     }
@@ -325,19 +331,22 @@ impl<'a> Types<'a> {
                     abbrev: self.ctx.alloc_abbrev_nil(),
                 }
             }
-            TUPLE => {
+            TUPLE if node.head & EXTENDED == 0 => {
                 self.children::<PLACED>(node.b, arity);
-                match node.head & EXTENDED {
-                    0 => TypeDesc::Ttuple(self.ctx.new_type_list(&self.children)),
-                    _ => match asked(descriptor(self.extras.descriptors[node.a as usize])) {
-                        Extra::Poly => TypeDesc::Tpoly {
-                            body: self.children[0],
-                            vars: self.ctx.new_type_list(&self.children[1..]),
-                        },
-                        Extra::Univar(name) => TypeDesc::Tunivar(self.opt_name(name)),
-                    },
-                }
+                TypeDesc::Ttuple(self.ctx.new_type_list(&self.children))
             }
+            TUPLE => match asked(descriptor(self.extras.descriptors[node.a as usize])) {
+                Extra::Poly => {
+                    self.children::<PLACED>(node.b, arity);
+                    TypeDesc::Tpoly {
+                        body: self.children[0],
+                        vars: self.ctx.new_type_list(&self.children[1..]),
+                    }
+                }
+                Extra::Univar(name) => TypeDesc::Tunivar(self.opt_name(name)),
+                Extra::Nil => TypeDesc::Tnil,
+                Extra::Variant(row) => TypeDesc::Tvariant(self.variant::<PLACED>(node, row)),
+            },
             ARROW => {
                 self.args.clear();
                 for at in node.b..node.b + arity {
@@ -355,6 +364,77 @@ impl<'a> Types<'a> {
             tag => unreachable!("a representative node of tag {tag}"),
         };
         self.ctx.set_desc(self.made::<PLACED>(ty), desc);
+    }
+
+    /// The row of the variant `node`, `row` of the worker, as `normalize_type`
+    /// (compiler/ml/ctype.ml:4333-4365) leaves it in today's tree: a chain of variants is one
+    /// row, its tags are in the order of their names and none is absent. GenType reads the
+    /// fields as they are here. A tag has the kind and the types it has now, and no reference
+    /// two rows share: nothing is unified any more. 1 step a tag, a type and an argument of
+    /// the name, the chains of the references, and a sort of the tags.
+    fn variant<const PLACED: bool>(&mut self, mut node: Node, mut row: u32) -> RowDescRef {
+        let mut row_fields = Vec::new();
+        let (row, more) = loop {
+            let last = self.extras.variants[row as usize];
+            let fields =
+                &self.extras.row_fields[last.fields.start as usize..][..last.fields.len as usize];
+            row_fields.reserve(fields.len());
+            for &field in fields {
+                #[cfg(test)]
+                crate::tc::steps::tick();
+                if let Some(converted) = self.tag::<PLACED>(node, field) {
+                    let name = self.scopes.names.text(name_table::Name(field.name));
+                    row_fields.push((Label::new(name), converted));
+                }
+            }
+            let more = self.g.repr(self.g.lists[(node.b + last.more) as usize]);
+            let next = self.g.nodes[more.0 as usize];
+            match (next.head & EXTENDED != 0).then(|| self.extras.descriptors[next.a as usize]) {
+                Some(ExtraDescriptor::Variant(inner)) => (node, row) = (next, inner),
+                _ => break (last, more),
+            }
+        };
+        row_fields.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let row_more = self.node::<PLACED>(more);
+        let row_name = (row.name != NONE).then(|| {
+            let path = match PLACED {
+                true => self.path_placed(row.name),
+                false => self.path(row.name),
+            };
+            self.children::<PLACED>(node.b + row.name_arguments.start, row.name_arguments.len);
+            (path, self.children.clone())
+        });
+        self.ctx.new_row_desc(RowDesc {
+            row_fields: row_fields.into(),
+            row_more,
+            row_closed: row.closed,
+            row_fixed: row.fixed,
+            row_name,
+        })
+    }
+
+    /// The tag `field` of the variant `node` as it is now, `None` when it is absent. 1 step a
+    /// type, and the chain of its reference.
+    fn tag<const PLACED: bool>(&mut self, node: Node, field: RowFieldRow) -> Option<RowField> {
+        let now = field_repr(self.g, node.b, node.arity(), field);
+        Some(match now.kind {
+            RowFieldKind::Absent => return None,
+            RowFieldKind::Present => {
+                RowField::Rpresent((now.first.0 != NONE).then(|| self.node::<PLACED>(now.first)))
+            }
+            RowFieldKind::Either { constant, matched } => {
+                let mut types = std::mem::take(&mut self.tag_types);
+                field_types(self.g, node.b, node.arity(), field, &mut types);
+                let converted = types.drain(..).map(|ty| self.node::<PLACED>(ty)).collect();
+                self.tag_types = types;
+                RowField::Reither {
+                    constant,
+                    types: converted,
+                    matched,
+                    link: self.ctx.alloc_row_field(None),
+                }
+            }
+        })
     }
 
     /// `len` list slots from `first` on, into `children`. 1 step each.

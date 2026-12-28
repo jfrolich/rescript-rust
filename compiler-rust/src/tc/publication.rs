@@ -272,6 +272,9 @@ pub struct Publisher {
     spelled: Vec<u32>,
     /// By type index: the path row that is the identifier of a type of the unit.
     idents: Vec<u32>,
+    /// The path row of each `t#row` of the unit, which leads through the unit or its
+    /// module, and the identifier it is bound to. The path rows rise.
+    row_types: Vec<(u32, u32)>,
     signed: Vec<Signed>,
     /// Scratch of [`Publisher::arrange`]: those whose place is not known yet.
     unplaced: Vec<Signed>,
@@ -306,10 +309,16 @@ pub struct Publisher {
 }
 
 impl Publisher {
+    /// The path row and the identifier of each `t#row` of the unit published last.
+    pub(crate) fn row_types(&self) -> &[(u32, u32)] {
+        &self.row_types
+    }
+
     /// Ready for a unit of `nodes` nodes, `types` type indices and
     /// `modules` modules named through an alias. One fill of each table.
     fn start(&mut self, nodes: usize, types: usize, modules: usize) {
         self.queue.clear();
+        self.row_types.clear();
         self.weak = false;
         self.forward.clear();
         self.forward.resize(nodes, Ty(NONE));
@@ -1719,6 +1728,9 @@ fn write_signature(
                 PathRow::Ident(ident)
             };
             let path = push(&mut out.w.rows.paths, path);
+            if at < row_types {
+                publisher.row_types.push((path, ident));
+            }
             publisher.idents[type_index as usize] = path;
         }
         for at in 0..row_types as usize + declarations.len() {
@@ -1731,8 +1743,13 @@ fn write_signature(
             // (compiler/ml/typedecl.ml:1490-1500).
             let owner = if row_type { decl.members } else { type_index };
             let tree = &declarations[(owner - group.first) as usize];
-            let path = publisher.idents[type_index as usize];
             let ident = first_ident + at as u32;
+            // A declaration is under its own identifier: only the types that name `t#row`
+            // lead through the unit.
+            let path = match row_type {
+                true => push(&mut out.w.rows.paths, PathRow::Ident(ident)),
+                false => publisher.idents[type_index as usize],
+            };
             let order = first_item + at as u32;
             let roots = out.w.root_count();
             let mut root = |g: &mut Graph, out: &mut Out<'_>, ty: Ty| {
