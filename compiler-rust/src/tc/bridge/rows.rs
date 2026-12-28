@@ -34,7 +34,7 @@ use super::to_old::own_signature;
 use super::types::Types;
 use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::ident::Ident;
-use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION_BASE};
+use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION_BASE};
 use crate::parser::ast::{self, RecFlag};
 use crate::types::Variance;
 use crate::types::asttypes;
@@ -445,15 +445,8 @@ pub(crate) fn tree<T: Tree>(
                     };
                     let variances = declared.type_variance.iter().copied();
                     let head = (params.into_iter().zip(variances).collect(), manifest);
-                    let spreads = builder.spread_records(tree);
-                    let typed = declaration(
-                        builder.typed,
-                        unit.arena,
-                        tree,
-                        (*ident, declared),
-                        head,
-                        &spreads,
-                    );
+                    let typed =
+                        declaration(builder.typed, unit.arena, tree, (*ident, declared), head);
                     declarations.push(typed);
                     place.signature.push(item);
                 }
@@ -815,16 +808,15 @@ fn core_types(arena: &mut TypedArena, types: &[TypeExprRef]) -> Vec<TCoreTypeIdx
 }
 
 /// A declaration with the types of its members; its parameters and its manifest are the
-/// caller's, and so are the paths of the types it spreads. 1 step a member and a type.
+/// caller's. 1 step a member and a type.
 fn declaration(
     arena: &mut TypedArena,
     parsed: &ParseArena,
     tree: &ast::TypeDeclaration,
     (ident, declared): (crate::ident::Ident, &TypeDeclaration),
     (params, manifest): (Vec<(TCoreTypeIdx, Variance)>, Option<TCoreTypeIdx>),
-    spreads: &[(Path, Located<LidentIdx>)],
 ) -> TypedTypeDeclaration {
-    let mut kind = match &declared.type_kind {
+    let kind = match &declared.type_kind {
         TypeKind::TypeAbstract => TypedTypeKind::Ttype_abstract,
         TypeKind::TypeOpen => TypedTypeKind::Ttype_open,
         TypeKind::TypeRecord(labels, _) => TypedTypeKind::Ttype_record(typed_labels(arena, labels)),
@@ -855,17 +847,6 @@ fn declaration(
             TypedTypeKind::Ttype_variant(typed)
         }
     };
-    if let TypedTypeKind::Ttype_record(labels) = &mut kind {
-        // Each spread gives a label at least, but for one of a label another gave.
-        for (label, (path, lid)) in labels.iter_mut().zip(spreads) {
-            let none = arena.push_core_type_list(&[]);
-            let written = TypedCoreType {
-                ctyp_desc: TypedCoreTypeDesc::Ttyp_constr(*path, *lid, none),
-                ..arena.core_type(label.ld_type).clone()
-            };
-            label.ld_type = arena.push_core_type(written);
-        }
-    }
     TypedTypeDeclaration {
         typ_id: ident,
         typ_name: text(parsed, tree.ptype_name),

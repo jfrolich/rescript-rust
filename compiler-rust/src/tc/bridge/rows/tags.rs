@@ -43,7 +43,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         let variances = declared.type_variance.iter().copied();
         let head = (params.into_iter().zip(variances).collect(), None);
         let row = (*ident, &**declared);
-        let typed = declaration(self.typed, self.parsed, tree, row, head, &[]);
+        let typed = declaration(self.typed, self.parsed, tree, row, head);
         TypedTypeDeclaration {
             typ_name: Located {
                 txt: ident.name().to_string(),

@@ -1520,8 +1520,8 @@ pub struct TypeCheckContext<'a> {
     /// [`super::unit_reads`].
     pub command_line_opens: Vec<Path>,
     /// The types of other units the source names, as the new checker resolved them
-    /// (`tc::bridge::rows::tree`), read by [`super::unit_reads`]. Empty for a unit of this
-    /// checker, whose tree has every type as written.
+    /// (`tc::bridge::rows::tree`), read by [`super::unit_reads`]. For a unit of this checker
+    /// the variants it spreads: every other type it names is in its tree.
     pub named_types: Vec<Path>,
     /// Whether the module being typed is in the body of an applicative
     /// functor, which may make no types of its own: `funct_body` of

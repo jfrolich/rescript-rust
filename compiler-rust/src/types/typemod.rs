@@ -3491,6 +3491,8 @@ fn resolve_variant_spread_sources(
                             });
                         }
                         is_pdot = matches!(path.view(), PathView::Pdot(..));
+                        // The typed tree has the constructors and not the spread.
+                        tctx.named_types.push(path);
                         found = Some(handle_source_decl(
                             &source_decl,
                             tctx.longident_to_string(&spread_lid),
