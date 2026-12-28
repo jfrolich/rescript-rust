@@ -1053,7 +1053,11 @@ impl<'a> Walker<'a> {
         super::steps::tick();
         let arena = self.annot.arena;
         let expression = arena.get_expanded_expr(node);
-        if !expression.pexp_attributes.is_empty() {
+        // The attributes of an `await` are nobody's: a call stands in its place
+        // (compiler/frontend/bs_builtin_ppx.ml:450, compiler/ml/ast_await.ml:1-9).
+        if !expression.pexp_attributes.is_empty()
+            && !matches!(expression.pexp_desc, ExpressionDesc::Pexp_await(_))
+        {
             let more = match &expression.pexp_desc {
                 ExpressionDesc::Pexp_let((recursive, bindings, _)) => {
                     single_record_binding(arena, *recursive, *bindings)

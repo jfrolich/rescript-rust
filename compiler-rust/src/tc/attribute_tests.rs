@@ -1,8 +1,9 @@
 //! `@warning`, `@warnerror` and `@ppwarning` (R5b-5, CHECKER_REWRITE.md 10.22,
 //! decisions 240 to 246), against what OCaml printed.
 
-use super::decl_oracle::{NewSide, Published, parsed, parsed_for_a_build, unit_of};
+use super::decl_oracle::{Library, NewSide, Published, parsed, parsed_for_a_build, unit_of};
 use super::graph::NONE;
+use super::member_oracle::PROMISES;
 use super::report_tests::{place, reports_of};
 use super::steps;
 use super::unit::{Unit, Worker};
@@ -238,6 +239,14 @@ const PROGRAMS: &[Program] = &[
     ("@@warning(\"-3+\")\nlet a = dep", &[("", "47@6:1-9 3@7:9-11")]),
     ("@warnerror(\"+3+\") let a = dep", &[("", "47@6:1-10 47@6:1-10 47@6:1-10 47@6:1-10 3@6:27-29 47@6:1-10")]),
     ("let a = @warning(\"-3+\") dep", &[("", "47@6:9-16 3@6:25-27")]),
+    // The attributes of an `await` are lost (compiler/frontend/bs_builtin_ppx.ml:450).
+    ("let f = async (p: promise<int>) => §@(await {ignore(dep)\np})\nlet g = dep", &[("", "3@6:51-53 3@8:9-11"), ("warning(\"-3\")", "3@6:65-67 3@8:9-11"), ("warnerror(\"+3\")", "3@6:67-69 3@8:9-11"), ("ppwarning(\"p\")", "3@6:66-68 3@8:9-11"), ("warning(3)", "3@6:62-64 3@8:9-11")]),
+    ("@@warning(\"-3\")\nlet f = async (p: promise<int>) => §@(await {ignore(dep)\np})", &[("", ""), ("warning(\"+3\")", "")]),
+    ("let f = async (p: promise<promise<int>>) => (await §@(await {ignore(dep)\np})) + dep", &[("warning(\"-3\")", "3@6:81-83 3@7:8-10")]),
+    ("let f = async (p: promise<int>) => §@{await {ignore(dep)\np}}", &[("warning(\"-3\")", "")]),
+    ("let f = async (p: promise<int>) => await §@{ignore(dep)\np}", &[("warning(\"-3\")", "")]),
+    ("§@let f = async (x: old) => dep + x\nlet g = dep", &[("", "3@6:19-21 3@6:27-29 3@7:9-11"), ("warning(\"-3\")", "3@7:9-11")]),
+    ("let f = async (x: old) => §@(dep + x)", &[("warning(\"-3\")", "3@6:19-21")]),
 ];
 
 #[test]
@@ -245,7 +254,8 @@ fn a_scope_holds_where_ocaml_has_it() {
     // What `-w +a-102` leaves: 5, 101 and 109 are errors.
     let mut warnings = WarningConfig::new();
     warnings.parse("+a-102").expect("a list");
-    let mut side = NewSide::new();
+    let library = Library::new(&[("Primitive_promise", PROMISES)]);
+    let mut side = library.worker();
     let (mut wrong, mut count) = (Vec::new(), 0);
     for &(program, attributes) in PROGRAMS {
         for &(attribute, expected) in attributes {
