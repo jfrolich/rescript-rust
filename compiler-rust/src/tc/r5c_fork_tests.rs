@@ -703,6 +703,13 @@ fn behind_a_module_type() -> Library {
             "Mid",
             "module type S = {module I = Low.M\nmodule J: {type t = C}}\nmodule W: S = {module I = Low.M\nmodule J = {type t = C}}\nmodule K = W.I\nmodule L = {module K = W.J}",
         ),
+        (
+            "Aside",
+            "module Top = {type o = O\nmodule In = {type t = T(o)\nlet v = T(O)}}\n\
+             module type S = {module I = Top.In\nmodule M: {type o = O\nmodule In: {type t = T(o)\nlet v: t}}\nmodule N = M\nmodule J = N.In}\n\
+             module W: S = {module I = Top.In\nmodule M = {type o = O\nmodule In = {type t = T(o)\nlet v = T(O)}}\nmodule N = M\nmodule J = N.In}\n\
+             module K = W.I\nmodule J = W.J\nmodule N = W.N.In",
+        ),
     ])
 }
 
@@ -731,6 +738,10 @@ fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
         "module X = Mid.W.I\nlet a = X.A",
         "module X = Mid.W.I.N\nlet a = X.Up(1)",
         "let f = () => {module X = Mid.W.I\nX.one}",
+        // An alias in `S` of a module of `S`, and an alias of it outside.
+        "let a = Mid.L.K.C",
+        "let a = Aside.J.v",
+        "let a = Aside.N.v",
     ] {
         let options = options(CheckerChoice::Old, &[], "-a");
         let same = both(&library.registry, options, false, text);
@@ -743,22 +754,17 @@ fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
     none_differs(&wrong);
 }
 
-/// An alias of such a module has a path of its own.
+/// An alias in the module type that leads out of it is a module with a path of its own.
 #[test]
 fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
     let texts = [
         "let a = Mid.K.A",
         "let a = (Mid.K.N.Up(1), {Mid.K.x: 1}, Mid.K.v)",
         "let f = x => switch x { | Mid.K.A => 1 | Mid.K.B(n) => n }",
+        "let a = (Aside.K.v, Aside.K.T(Aside.Top.O))",
     ];
     let library = behind_a_module_type();
     compile_as_todays(&library, &[&[]], &texts);
-    // `J` is declared in `S` itself, and what an alias spells is entered as declared too.
-    let options = options(CheckerChoice::Old, &[], "-a");
-    let _ = kept();
-    let road = compared(&library.registry, options, false, "let a = Mid.L.K.C", None);
-    assert!(matches!(road, Ok(Road::Old)));
-    assert_eq!(kept(), Some(Missing::Unnamed));
 }
 
 /// What the typed tree has no form for yet, in an expression, a pattern, a declaration, or
