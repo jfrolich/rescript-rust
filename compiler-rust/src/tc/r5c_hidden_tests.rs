@@ -7,6 +7,7 @@ use super::r5c_gentype_tests::{alone, annotated, gentyped, library};
 use super::steps;
 use crate::driver::checker_probe::compiled;
 use crate::driver::{CheckerChoice, CompilerOptions, compile_source_in_process};
+use std::rc::Rc;
 
 /// Each with an annotation, so that GenType reads the tree too. The JavaScript compared has
 /// its source map in it.
@@ -203,6 +204,35 @@ fn another_unit_reads_the_members_that_are_shown() {
     none_differs(&wrong);
 }
 
+/// Finding 75: `open` of an alias of an alias of another unit. OCaml and the new road name a
+/// type found through it by the module opened, today's checker by the one that the last
+/// alias stands for. When that is repaired this test fails: then `Shown.B` goes to the
+/// readers of [`another_unit_reads_the_members_that_are_shown`].
+#[test]
+fn an_open_of_an_alias_of_an_alias_names_a_type_as_ocaml_on_the_new_road_alone() {
+    let _alone = alone();
+    let mut library = library();
+    let shown = "module M = {\n  let v = 1\n  type t<'x> = {x: 'x}\n  let v = {x: 1}\n}\n\
+        module A = M\nmodule B = A";
+    library
+        .add("Shown", shown, &gentyped(&[]))
+        .expect("a library");
+    let reader = "open Shown.B\nlet w = v";
+    let answers = [
+        (CheckerChoice::New, "let w: Shown.B.t<int>"),
+        (CheckerChoice::Old, "let w: Shown.M.t<int>"),
+    ];
+    for (checker, expected) in answers {
+        let on = CompilerOptions {
+            checker,
+            ..gentyped(&[])
+        };
+        let (read, _) = outcome(&library.registry, &on, false, reader).expect(reader);
+        assert_eq!(compiled(), checker == CheckerChoice::New);
+        assert!(read.signature.contains(expected), "{}", read.signature);
+    }
+}
+
 /// 1 step or a binary search a value, however many have its name, and nothing more
 /// by the members of a module of another unit that is only read.
 #[test]
@@ -264,7 +294,7 @@ fn linear() {
         // Two binary searches in ten times as many have 4 steps more each.
         assert!(large <= 10 * small + 80_000, "{small} {large}");
     }
-    // The first use of a unit costs a step a member of it. What a hidden value adds to
+    // What a hidden value adds to
     // that is the same for a module of any size.
     let read = |count: usize| {
         let with = |name: &str| {
@@ -272,6 +302,8 @@ fn linear() {
                 "module M = {{\nlet {name} = 1\nlet x = Wide{count}.M.v0\n}}\nlet y = M.x"
             ))
         };
+        // The first unit of a thread to name it pays that step.
+        with("z");
         with("x").abs_diff(with("z"))
     };
     let (small, large) = (read(1_000), read(10_000));
@@ -281,7 +313,35 @@ fn linear() {
 
 /// A value, or a module with what a path through it finds.
 #[derive(Clone)]
-struct Entry(String, Option<Vec<Entry>>);
+struct Entry {
+    name: String,
+    inside: Option<Rc<Vec<Entry>>>,
+    /// Another value of its module has its name.
+    twice: bool,
+    /// Of the other unit.
+    far: bool,
+    /// How many aliases one after another it is.
+    aliases: u32,
+}
+
+impl Entry {
+    fn value(name: String) -> Entry {
+        Entry {
+            name,
+            inside: None,
+            twice: false,
+            far: false,
+            aliases: 0,
+        }
+    }
+
+    fn made_far(&mut self) {
+        self.far = true;
+        if let Some(inside) = &mut self.inside {
+            Rc::make_mut(inside).iter_mut().for_each(Entry::made_far);
+        }
+    }
+}
 
 /// Structures whose values have one of three names.
 struct Program {
@@ -289,19 +349,55 @@ struct Program {
     text: String,
     scope: Vec<Entry>,
     next: u32,
+    /// Values of a module, those of `%%private(..)` too, that a later one of it hides.
+    hidden: u32,
+    /// Uses of a value of the other unit that hides one there.
+    far_reads: u32,
+    /// Opens left out: of an alias of an alias of the other unit (finding 75).
+    left_out: u32,
+}
+
+/// Mark those of `names`, of one module, whose name another has; how many are hidden.
+fn hides(names: &mut [Entry]) -> u32 {
+    let mut hidden = 0;
+    for at in 0..names.len() {
+        for later in at + 1..names.len() {
+            if names[at].name == names[later].name {
+                hidden += u32::from(!names[at].twice);
+                (names[at].twice, names[later].twice) = (true, true);
+            }
+        }
+    }
+    hidden
 }
 
 impl Program {
-    fn new(seed: u64) -> Program {
+    /// A unit that can read what `scope` has.
+    fn new(seed: u64, scope: Vec<Entry>) -> Program {
         let mut program = Program {
             rng: Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x68696464),
             text: String::new(),
-            scope: Vec::new(),
+            scope,
             next: 0,
+            hidden: 0,
+            far_reads: 0,
+            left_out: 0,
         };
         let count = 4 + program.rng.below(6);
         program.items(count, 0);
         program
+    }
+
+    /// A unit, and one that reads it as `Shown`.
+    fn pair(seed: u64) -> [Program; 2] {
+        let shown = Program::new(seed, Vec::new());
+        let unit = Entry {
+            inside: Some(Rc::new(shown.scope.clone())),
+            ..Entry::value("Shown".into())
+        };
+        let mut scope = vec![unit];
+        scope[0].made_far();
+        [shown, Program::new(seed + 1_000_000, scope)]
     }
 
     fn fresh(&mut self) -> u32 {
@@ -314,11 +410,11 @@ impl Program {
         let mut found = Vec::new();
         let mut open: Vec<_> = self.scope.iter().map(|it| (String::new(), it)).collect();
         while let Some((before, entry)) = open.pop() {
-            let path = format!("{before}{}", entry.0);
-            if let Some(inside) = &entry.1 {
+            let path = format!("{before}{}", entry.name);
+            if let Some(inside) = &entry.inside {
                 open.extend(inside.iter().map(|it| (format!("{path}."), it)));
             }
-            if entry.1.is_some() == module {
+            if entry.inside.is_some() == module {
                 found.push((path, entry));
             }
         }
@@ -331,17 +427,21 @@ impl Program {
 
     fn value(&mut self) -> String {
         match self.path(false) {
-            Some((path, _)) if self.rng.below(5) > 0 => path,
+            Some((path, entry)) if self.rng.below(5) > 0 => {
+                self.far_reads += u32::from(entry.far && entry.twice);
+                path
+            }
             _ => self.fresh().to_string(),
         }
     }
 
-    /// A `let` or an external, with the names it binds.
-    fn binding(&mut self) -> Vec<Entry> {
+    /// A `let`, an external or an exception, with the names it binds. A type is in it when
+    /// `types`: `%%private(..)` has none.
+    fn binding(&mut self, types: bool) -> Vec<Entry> {
         let name = ["a", "b", "c"][self.rng.below(3) as usize];
         let said = ["@genType ", "", ""][self.rng.below(3) as usize];
         let (one, two) = (self.value(), self.value());
-        let (at, form) = (self.fresh(), self.rng.below(12));
+        let (at, form) = (self.fresh(), self.rng.below(14));
         let mut names = vec![name.to_string()];
         self.text.push_str(&match form {
             0 => format!("{said}let rec {name} = n => {name}(n)\n"),
@@ -360,22 +460,27 @@ impl Program {
             7 => format!("{said}let {name} = () => {one}\n"),
             8 => format!("{said}let {name} = ({one}, {at})\n"),
             9 => format!("{said}let {name} = [{one}]\n"),
+            10 | 11 if types => format!(
+                "{said}type t{at}<'a> = {{f{at}: 'a}}\n{said}let {name} = {{f{at}: {one}}}\n"
+            ),
             _ => format!("{said}let {name} = {one}\n"),
         });
-        names.into_iter().map(|name| Entry(name, None)).collect()
+        names.into_iter().map(Entry::value).collect()
     }
 
     fn items(&mut self, count: u64, depth: u32) {
         let first = self.scope.len();
         let mut own: Vec<Entry> = Vec::new();
         for _ in 0..count {
-            let entries = match self.rng.below(12) {
+            let entries = match self.rng.below(14) {
                 0 => {
                     self.text.push_str("%%private(\n");
+                    let before = self.scope.len();
                     for _ in 0..1 + self.rng.below(4) {
-                        let bound = self.binding();
+                        let bound = self.binding(false);
                         self.scope.extend(bound);
                     }
+                    self.hidden += hides(&mut self.scope[before..]);
                     self.text.push_str(")\n");
                     continue;
                 }
@@ -386,18 +491,37 @@ impl Program {
                     let count = self.rng.below(8);
                     self.items(count, depth + 1);
                     self.text.push_str("}\n");
-                    let inside = self.scope.split_off(before);
-                    vec![Entry(name, Some(inside))]
+                    let mut inside = self.scope.split_off(before);
+                    self.hidden += hides(&mut inside);
+                    vec![Entry {
+                        inside: Some(Rc::new(inside)),
+                        ..Entry::value(name)
+                    }]
                 }
-                3 => {
-                    let Some((path, Entry(_, inside))) = self.path(true) else {
+                form @ (3 | 4) => {
+                    let Some((path, target)) = self.path(true) else {
                         continue;
                     };
+                    if form == 4 {
+                        if target.far && target.aliases > 1 {
+                            self.left_out += 1;
+                            continue;
+                        }
+                        self.text.push_str(&format!("open {path}\n"));
+                        let inside = target.inside.expect("a module");
+                        self.scope.extend(inside.iter().cloned());
+                        continue;
+                    }
                     let name = format!("M{}", self.fresh());
                     self.text.push_str(&format!("module {name} = {path}\n"));
-                    vec![Entry(name, inside)]
+                    let aliases = target.aliases + 1;
+                    vec![Entry {
+                        name,
+                        aliases,
+                        ..target
+                    }]
                 }
-                _ => self.binding(),
+                _ => self.binding(true),
             };
             self.scope.extend(entries.iter().cloned());
             own.extend(entries);
@@ -407,26 +531,52 @@ impl Program {
     }
 }
 
+/// Units that are read by a second one, each by both roads; the reader of one that is
+/// refused is left out.
 #[test]
 fn generated_hidden_values_compile_as_todays() {
     let _alone = alone();
-    let library = library();
-    let (mut taken, mut wrong, mut ended) = (Vec::new(), Vec::new(), Ended::default());
+    let mut library = library();
+    let (mut wrong, mut ended) = (Vec::new(), [Ended::default(), Ended::default()]);
+    let (mut hiding, mut reading, mut left_out) = (0, 0, 0);
     for seed in 0..3_000 {
-        let text = Program::new(seed).text;
-        match both_or_refused(&library.registry, gentyped(&[]), false, &text) {
-            Ok(same) => {
-                ended.count(&same);
-                match &same.error {
-                    None if same.road == Road::New => taken.push(text),
-                    None => println!("{text}\n--- old road: {:?}", same.answer),
-                    Some(error) => println!("{text}\n--- refused: {error}"),
+        for (at, program) in Program::pair(seed).into_iter().enumerate() {
+            let text = &program.text;
+            match both_or_refused(&library.registry, gentyped(&[]), false, text) {
+                Ok(same) => {
+                    ended[at].count(&same);
+                    if let Some(error) = &same.error {
+                        println!("{text}\n--- refused: {error}");
+                        break;
+                    }
+                    if same.road == Road::Old {
+                        println!("{text}\n--- old road: {:?}", same.answer);
+                    }
+                }
+                Err(difference) => {
+                    wrong.push(difference);
+                    break;
                 }
             }
-            Err(difference) => wrong.push(difference),
+            left_out += program.left_out;
+            hiding += u32::from(at == 0 && program.hidden > 0);
+            reading += u32::from(at == 1 && program.far_reads > 0);
+            if at == 0 {
+                let on = CompilerOptions {
+                    checker: [CheckerChoice::Old, CheckerChoice::New][seed as usize % 2],
+                    ..gentyped(&[])
+                };
+                library.add("Shown", text, &on).expect("it compiled");
+                let _ = compiled();
+            }
         }
     }
-    println!("{ended:?}");
+    println!(
+        "{ended:?}\n{hiding} hide a value of a module, {reading} readers use one that hides \
+         another, {left_out} opens left out"
+    );
     none_differs(&wrong);
-    assert!(taken.len() >= 2_700, "{ended:?}");
+    assert!(ended[0].new >= 2_700 && ended[1].new >= 2_400, "{ended:?}");
+    assert!(ended[0].old + ended[1].old == 0, "{ended:?}");
+    assert!(hiding >= 1_000 && reading >= 500, "{hiding} {reading}");
 }
