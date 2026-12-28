@@ -616,7 +616,7 @@ impl Decls {
             // `Decls::lift` writes the types.
             self.members.push(MemberRow {
                 name: names.intern(segment.text(name)),
-                flags: mutable | optional | 1 << MEMBER_ARGS_SHIFT,
+                flags,
                 ..UNFILLED
             });
         }
@@ -1271,15 +1271,18 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Whether a type of the unit repeats `owner`. O(1) while none repeats any, else
+    /// Whether a member of `owner` can be in scope as that of another type: `owner`
+    /// repeats one (`Result.t`, whose `Ok` is that of `result`), or a type of the unit
+    /// repeats `owner`. O(1) for a type without a manifest while none repeats any, else
     /// 1 step a manifest of the chain. (R6f)
     fn is_repeated(&mut self, owner: u32) -> bool {
-        if self.decls.uses.repeated.is_empty() {
+        let c = &mut *self.annot.c;
+        let info = c.types.info(owner);
+        if info.manifest == NONE && info.flags & ALIAS == 0 && self.decls.uses.repeated.is_empty() {
             return false;
         }
-        let c = &mut *self.annot.c;
         let end = c.types.end_of(&mut c.g, owner);
-        self.decls.uses.repeated.get(end as usize) == Some(&true)
+        end != owner || self.decls.uses.repeated.get(end as usize) == Some(&true)
     }
 
     /// `disambiguate_by_type` (compiler/ml/typecore.ml:1011-1016): the innermost
@@ -1361,7 +1364,8 @@ impl<'a> Walker<'a> {
                 return Err(self.refuse(ErrorKind::WrongName, loc, key.0));
             };
             // A re-export in scope is answered for the type it repeats: it can be
-            // private where that one is not, or say something else of a member.
+            // private where that one is not, or say something else of a member. And the
+            // type repeated for a re-export: `Error(_) as e` gives `e` its name.
             let found = match self.is_repeated(owner) {
                 true => self.innermost(key, None, owner, loc)?,
                 false => self.opened(key, owner, loc)?,
