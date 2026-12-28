@@ -5,7 +5,7 @@ use super::super::Stop;
 use super::super::decl::{EXN, predefined_index};
 use super::super::exhaust::{self, Case, DelayedMatch, Partial};
 use super::super::graph::{GENERIC, NONE, Ty};
-use super::super::pattern::{constructor, is_var};
+use super::super::pattern::is_var;
 use super::super::scope::{BinderKind, USED, environment_of};
 use super::super::tag_pattern::Taken;
 use super::super::unify::Checker;
@@ -211,9 +211,7 @@ impl<'a> Walker<'a> {
     /// and 2912), so that each use of a variable bound to all of it has a type of its
     /// own. One node.
     fn exn(&mut self) -> Ty {
-        let ty = self.nullary(EXN);
-        self.annot.c.g.nodes[ty.0 as usize].level = GENERIC;
-        ty
+        self.predef(EXN)
     }
 
     /// The `finally` of the innermost frame, a `try`, or its answer: outside of
@@ -492,7 +490,7 @@ impl<'a> Walker<'a> {
         let Some(guard) = cases[at].pc_guard else {
             return self.body(cases, at);
         };
-        let bool = constructor(&mut self.annot.c.g, BOOL, &[]);
+        let bool = self.predef(BOOL);
         self.child(guard, frame.walk.expect(bool))
     }
 

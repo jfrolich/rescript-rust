@@ -163,7 +163,7 @@ impl<'a> Walker<'a> {
         };
         self.push_frame(node, FrameKind::Template, walk);
         self.annot.c.g.begin_def();
-        let string = self.nullary(STRING);
+        let string = self.predef(STRING);
         Ok(self.child(first, walk.expect(string)))
     }
 
@@ -177,7 +177,7 @@ impl<'a> Walker<'a> {
             unreachable!("the frame of a template");
         };
         if let Some(&next) = template.values.get(open.state as usize) {
-            let string = self.nullary(STRING);
+            let string = self.predef(STRING);
             return Ok(self.child(next, open.walk.expect(string)));
         }
         self.annot.c.g.end_def();
@@ -240,7 +240,7 @@ impl<'a> Walker<'a> {
     /// `Pexp_assert` (3774-3792). One node.
     pub(super) fn enter_assert(&mut self, node: ExprIdx, condition: ExprIdx, walk: Walk) -> Flow {
         self.push_frame(node, FrameKind::Assert, walk);
-        let bool = self.nullary(BOOL);
+        let bool = self.predef(BOOL);
         self.child(condition, walk.expect(bool))
     }
 
