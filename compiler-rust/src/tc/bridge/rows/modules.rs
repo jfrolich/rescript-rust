@@ -164,7 +164,7 @@ pub(super) fn bindings(
         let syntax = match module.syntax {
             Syntax::Bound(syntax) => syntax,
             Syntax::Declared(syntax) => {
-                let made = declared(check, arena, syntax, module, &mut bindings, stored);
+                let made = declared(check, arena, syntax, module, &mut bindings);
                 bindings.push(Some(Module::Declared(made)));
                 continue;
             }
@@ -233,15 +233,13 @@ pub(super) fn bindings(
     bindings
 }
 
-/// `module M: {..}` or `module M = N` of an interface, whose environment `stored` is. As
-/// [`bindings`] of one.
+/// `module M: {..}` or `module M = N` of an interface. As [`bindings`] of one.
 fn declared(
     check: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
     syntax: &ast::ModuleDeclaration,
     module: Nested<'_>,
     bindings: &mut [Option<Module>],
-    stored: EnvRef,
 ) -> TypedModuleDeclaration {
     let written = arena.get_mod_type(syntax.pmd_type);
     let mty_desc = match (module.body, &written.pmty_desc) {
@@ -256,8 +254,9 @@ fn declared(
     let made = typedtree::ModuleType {
         mty_desc,
         mty_type: module.module_type,
-        mty_env: stored,
+        mty_env: EnvRef::NONE,
         mty_loc: written.pmty_loc,
+        // For the dump of the tree and the `.cmti` file: no part of the compiler reads them.
         mty_attributes: written.pmty_attributes.clone(),
     };
     TypedModuleDeclaration {

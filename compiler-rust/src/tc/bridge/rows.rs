@@ -512,14 +512,7 @@ pub(crate) fn tree<T: Tree>(
                     unreachable!("the items of a publication are in their order")
                 };
                 if arity.is_some() {
-                    let val_loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
-                    builder.declare(
-                        binder,
-                        &ValueDescription {
-                            val_loc,
-                            ..value.clone()
-                        },
-                    );
+                    builder.declare(binder, value);
                     externals.push((binder, tree.pval_loc));
                 }
                 match arity {

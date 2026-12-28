@@ -4199,6 +4199,97 @@ fn an_interface_with_modules_compiles_as_todays() {
     none_differs(&wrong);
 }
 
+/// The steps of an implementation and its interface are linear in the modules, side by side
+/// and in one another, in the externals of another unit that are shown as values, and in the
+/// aliases beside a hidden module.
+#[test]
+fn a_module_of_an_interface_is_linear() {
+    let thread = std::thread::Builder::new().stack_size(1 << 30);
+    let run = thread.spawn(coercion_steps).expect("a thread");
+    run.join().expect("linear");
+}
+
+fn coercion_steps() {
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    let steps_of = |low: &str, interface: &str, implementation: &str| {
+        let library = Library::new(&[("Low", low)]);
+        let texts = [interface, implementation, "let y = 1"];
+        let roads = [CheckerChoice::New; 2];
+        let base = |checker| options(checker, &[], "-a");
+        let mut library = Some(library);
+        steps::scope(|| {
+            let library = library.take().expect("one run");
+            let (pair, new) = interfaced_with(library, base, roads, ModuleFormat::EsModule, texts);
+            assert!(new && pair.is_ok(), "{interface}");
+        })
+    };
+    let sizes = |n: usize| {
+        let deep = n / 10;
+        [
+            steps_of(
+                "let x = 1",
+                &lines(n, &|at| {
+                    format!("module M{at}: {{let y: int\nlet x: int}}\n")
+                }),
+                &lines(n, &|at| {
+                    format!("module M{at} = {{let x = 1\nlet y = 2}}\n")
+                }),
+            ),
+            steps_of(
+                "let x = 1",
+                &(lines(deep, &|at| format!("module M{at}: {{"))
+                    + "let x: int"
+                    + &"}".repeat(deep)),
+                &(lines(deep, &|at| format!("module M{at} = {{let y{at} = 1\n"))
+                    + "let x = 1"
+                    + &"}".repeat(deep)),
+            ),
+            steps_of(
+                &lines(n, &|at| format!("external e{at}: int => int = \"e{at}\"\n")),
+                &format!(
+                    "module N: {{{}}}",
+                    lines(n, &|at| format!("let e{at}: int => int\n"))
+                ),
+                "module N = Low",
+            ),
+            steps_of(
+                "let y = 1\nlet x = 1",
+                &lines(n, &|at| format!("module B{at}: {{let x: int}}\n")),
+                &("@internal.local module H = {let h = 1}\n".to_string()
+                    + &lines(n, &|at| format!("module B{at} = Low\n"))),
+            ),
+        ]
+    };
+    for (at, (small, large)) in sizes(100).into_iter().zip(sizes(1_000)).enumerate() {
+        println!("{at}: {small:?} {large:?}");
+        assert!(large <= 14 * small, "{at}: {small:?} {large:?}");
+    }
+}
+
+/// Of two externals of one name in an interface the later is the one another unit has.
+#[test]
+fn the_later_external_of_a_name_is_coerced_as_todays() {
+    use CheckerChoice::{New, Old};
+    let compile = |roads| {
+        let plain = options(Old, &[], "-a");
+        let twice = "external f: int => int = \"one\"\nexternal f: int => int = \"two\"";
+        let mut library = Library::new(&[]);
+        library.add_interface("Low", twice, &plain).expect(twice);
+        let texts = [
+            "module N: {let f: int => int}",
+            "module N = Low",
+            "let y = Case.N.f(1)",
+        ];
+        let base = |checker| options(checker, &[], "-a");
+        interfaced_with(library, base, roads, ModuleFormat::EsModule, texts)
+    };
+    let (old, _) = compile([Old, Old]);
+    let (new, by_new) = compile([New, New]);
+    assert!(by_new);
+    assert_eq!(new, old);
+    assert!(new.unwrap().javascript.contains("two("));
+}
+
 /// The programs of `INTERFACED`, a file of lists `[library, interface, implementation,
 /// reader, the unit OCaml refuses or "", number]`: both roads publish, read and write the same.
 #[test]

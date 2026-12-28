@@ -11,12 +11,14 @@ use super::super::super::graph::NONE;
 use super::super::super::include::{How, Included, Includes};
 use super::super::super::scope::{Binder, BinderKind, Key, Resolved, ResolvedKind};
 use super::builder::Builder;
+use crate::fast_hash::AHashMap;
 use crate::parse_arena::LocIdx;
 use crate::types::ctype::normalize_path_full;
 use crate::types::decl::{ModuleType, SignatureItem, ValueDescription, ValueKind};
 use crate::types::path::{Path, PathView};
 use crate::types::typecore::lookup_module_in_resolved_path;
 use crate::types::typedtree::{ModuleCoercion, PrimitiveCoercion};
+use std::sync::Arc;
 
 /// `externals`: where each external of the unit and of its modules is in the source, by
 /// binder. 1 step a runtime item of the interface and of a module in it that changes; for a
@@ -33,8 +35,9 @@ pub(super) fn coercion<'a>(
         let run = includes.modules[at];
         &includes.inner[run.start as usize..][..run.len as usize]
     };
-    // A module comes after those in it: first the path of each, from the last on, then what
-    // becomes of it, from the first on. A module that only a module type has is in no row.
+    // A module comes after those in it: first which are in a row, from the last on, with the
+    // path of an alias and of what is in another unit; then what becomes of each, from the
+    // first on. A module that only a module type has is in no row.
     let mut modules: Vec<Module> = Vec::new();
     modules.resize_with(includes.modules.len(), Module::default);
     let name = |rows: &[Included], around: Option<Path>, modules: &mut Vec<Module>, b: &_| {
@@ -42,19 +45,26 @@ pub(super) fn coercion<'a>(
             if let How::Module(at) | How::Alias(at) = row.how
                 && at != NONE
             {
-                modules[at as usize].path = Some(path(b, row.have, around));
+                let module = &mut modules[at as usize];
+                module.is_wanted = true;
+                module.path = match (row.how, row.have.kind()) {
+                    (How::Module(_), ResolvedKind::Binder(_)) => None,
+                    _ => Some(path(b, row.have, around)),
+                };
             }
         }
     };
     name(&includes.rows, None, &mut modules, builder);
     for at in (0..modules.len()).rev() {
-        if let Some(around) = modules[at].path {
-            name(inside(at), Some(around), &mut modules, builder);
+        if modules[at].is_wanted {
+            let around = modules[at].path;
+            name(inside(at), around, &mut modules, builder);
         }
     }
     for at in 0..modules.len() {
-        if let Some(around) = modules[at].path {
-            let made = structure(builder, inside(at), externals, &mut modules, Some(around));
+        if modules[at].is_wanted {
+            let around = modules[at].path;
+            let made = structure(builder, inside(at), externals, &mut modules, around);
             modules[at].coercion = Some(made);
         }
     }
@@ -64,6 +74,8 @@ pub(super) fn coercion<'a>(
 /// A module of which not every item stays in its place.
 #[derive(Default)]
 struct Module {
+    is_wanted: bool,
+    /// Where it is, but for a structure of the unit: nothing asks that.
     path: Option<Path>,
     coercion: Option<ModuleCoercion>,
 }
@@ -78,6 +90,8 @@ fn structure<'a>(
 ) -> ModuleCoercion {
     let mut fields = Vec::with_capacity(rows.len());
     let mut names = Vec::with_capacity(rows.len());
+    // Of `around`, when it is a module of another unit and an external of it is a value.
+    let mut foreign = None;
     for row in rows {
         #[cfg(test)]
         crate::tc::steps::tick();
@@ -115,9 +129,11 @@ fn structure<'a>(
                     _ => {
                         let around = around.expect("an item of a module");
                         let name = names.last().expect("it was pushed");
-                        let declared = foreign_value(builder, around, name);
+                        let of_module =
+                            foreign.get_or_insert_with(|| foreign_externals(builder, around));
+                        let declared = of_module[name].clone();
                         let loc = declared.val_loc;
-                        (std::sync::Arc::new(declared), loc)
+                        (declared, loc)
                     }
                 };
                 let ValueKind::ValPrim(primitive) = &declared.val_kind else {
@@ -181,28 +197,38 @@ fn path(builder: &Builder<'_, '_>, have: Resolved, around: Option<Path>) -> Path
     builder.own_path(binder)
 }
 
-/// Value `name` of `module`, one of another unit, as today's checker has it: the place of an
-/// external there is in a table that the bridge does not have. O(its module).
-fn foreign_value(builder: &Builder<'_, '_>, module: Path, name: &str) -> ValueDescription {
+/// The externals of `module`, one of another unit, by name, as today's checker has them: the
+/// place of one there is in a table that the bridge does not have. A unit publishes one value of
+/// a name (compiler/ml/typemod.ml:684). 1 step an item, and today's lookup of the module.
+fn foreign_externals(
+    builder: &Builder<'_, '_>,
+    module: Path,
+) -> AHashMap<String, Arc<ValueDescription>> {
     let mut units = builder.ctx.persistent_env_clone();
-    let find = |items: &[SignatureItem]| {
-        let found = items.iter().rev().find_map(|item| match item {
-            SignatureItem::SigValue(ident, value) if ident.name() == name => Some(value.clone()),
-            _ => None,
-        });
-        found.expect("the inclusion found it")
+    let externals = |items: &[SignatureItem]| {
+        let mut found = AHashMap::default();
+        for item in items {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            if let SignatureItem::SigValue(ident, value) = item
+                && let ValueKind::ValPrim(_) = value.val_kind
+            {
+                found.insert(ident.name().to_string(), Arc::new(value.clone()));
+            }
+        }
+        found
     };
     match module.view() {
         PathView::Pident(unit) => {
             let units = units.as_mut().expect("another unit was read");
             let unit = units.find_pers_struct(unit.name(), builder.ctx);
-            find(&unit.expect("it was read").ps_sig)
+            externals(&unit.expect("it was read").ps_sig)
         }
         PathView::Pdot(around, inner, _) => {
             let (env, ctx) = (builder.initial, builder.ctx);
             let found = lookup_module_in_resolved_path(around, inner, env, &mut units, ctx);
             match found.expect("the inclusion found it").2.md_type {
-                ModuleType::MtySignature(items) => find(&items),
+                ModuleType::MtySignature(items) => externals(&items),
                 other => unreachable!("{other:?} of a structure"),
             }
         }

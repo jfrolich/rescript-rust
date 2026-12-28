@@ -2618,6 +2618,11 @@ fn an_alias_of_a_hidden_module_is_not_included() {
     for (interface, implementation, expected) in [
         (
             "module B: {let x: int}",
+            "@internal.local module A = {let a = 0\n@internal.local module I = {let i = 1}\nmodule C = {let x = 1}}\nmodule B = A.C",
+            Refused,
+        ),
+        (
+            "module B: {let x: int}",
             "@internal.local module A = {let x = 1}\nmodule B = A",
             Refused,
         ),
