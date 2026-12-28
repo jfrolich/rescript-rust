@@ -95,8 +95,26 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
         .packages
         .par_iter()
         .for_each(|(package_name, package)| {
-            let mut record =
-                build::incremental::current_record(build_state, &compiles, package_name, &digests);
+            let read;
+            let stored = match build_state
+                .previous_in_process
+                .as_ref()
+                .and_then(|previous| previous.packages.get(package_name))
+            {
+                Some(previous) => &previous.state,
+                // The package was cleaned, or this is the retry with locations.
+                None => {
+                    read = build::state_db::read(package).unwrap_or_default();
+                    &read
+                }
+            };
+            let mut record = build::incremental::current_record(
+                build_state,
+                &compiles,
+                package_name,
+                &digests,
+                stored,
+            );
             if let Some(entries) =
                 build::compiler_info::recorded_entries(build_state, package, &source_map_args)
             {
@@ -104,21 +122,8 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
                     record.meta.insert(key.to_string(), value);
                 }
             }
-            let previous = build_state
-                .previous_in_process
-                .as_ref()
-                .and_then(|previous| previous.packages.get(package_name))
-                .map(|record| &record.state);
-            let stored;
-            let roots = match previous {
-                Some(previous) => &previous.roots,
-                None => {
-                    stored = build::state_db::read_roots(package);
-                    &stored
-                }
-            };
-            remove_obsolete_outputs(package, roots, &record.roots);
-            build::state_db::write_record(package, previous, &record);
+            remove_obsolete_outputs(package, &stored.roots, &record.roots);
+            build::state_db::write_record(package, Some(stored), &record);
             drop_in_background(record);
         });
 }

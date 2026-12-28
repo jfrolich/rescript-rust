@@ -197,12 +197,14 @@ impl UnitDigests {
     }
 }
 
-/// The build record to save for `package` after this build.
+/// The build record to save for `package` after this build. `stored` is the
+/// record it replaces, also when this build did not go on from it.
 pub fn current_record(
     build_state: &BuildCommandState,
     compiles: &CompileRecords,
     package_name: &str,
     digests: &UnitDigests,
+    stored: &PackageState,
 ) -> PackageState {
     let mut record = PackageState::default();
     let previous = build_state
@@ -238,11 +240,6 @@ pub fn current_record(
     // The interfaces of the modules this build compiled, where they differ
     // from the stored ones (by content: the interface digest leaves out
     // locations, which the stored interface keeps).
-    let stored = build_state
-        .previous_in_process
-        .as_ref()
-        .and_then(|previous| previous.packages.get(package_name))
-        .map(|record| &record.state.stored_interfaces);
     record.interface_updates = build_state
         .compiled_modules
         .par_iter()
@@ -266,7 +263,7 @@ pub fn current_record(
                     state_db::StoredInterface::new(extras, core)
                 }
             };
-            if stored.and_then(|stored| stored.get(module_name)) == Some(&interface.hash) {
+            if stored.stored_interfaces.get(module_name) == Some(&interface.hash) {
                 return None;
             }
             Some((module_name.clone(), interface))
@@ -295,7 +292,6 @@ pub fn current_record(
         ),
         None => Box::new(build_state.modules.iter()),
     };
-    let pointed_files = build_state.pointed_files.lock().unwrap();
     for (module_name, module) in modules {
         if module.package_name != package_name {
             continue;
@@ -361,7 +357,7 @@ pub fn current_record(
                 .interface
                 .as_ref()
                 .and_then(|interface| interface.compile_warnings.clone()),
-            pointed_files: pointed_files.get(module_name).map(|files| {
+            pointed_files: compiles.pointed_files.get(module_name).map(|files| {
                 let line = |file: &PointedFile| {
                     let time = file
                         .recorded
@@ -465,28 +461,19 @@ pub fn current_record(
         .map(|(key, (_, text))| (key.clone(), text.clone()))
         .collect::<BTreeMap<_, _>>();
     if let Some(package) = build_state.get_package(package_name) {
-        let stored;
-        let state = match previous {
-            Some(previous) => &previous.state,
-            // The package was cleaned, or this is the retry with locations.
-            None => {
-                stored = state_db::read(package).unwrap_or_default();
-                &stored
-            }
-        };
         let root = build_state.get_root_config();
         let sources = if record.partial {
-            &state.sources
+            &stored.sources
         } else {
             &record.sources
         };
         let sources = roots::implementations(sources.keys());
-        record.roots = state.roots.after_build(package, root, &sources);
+        record.roots = stored.roots.after_build(package, root, &sources);
         // A build that compiled nothing leaves the record to the root whose
         // compiles it holds.
         let compiled = changed.is_none_or(|changed| !changed.is_empty());
-        if compiled || !state.roots.configured_as(package, root) {
-            record.roots.taken_over(package, root, state);
+        if compiled || !stored.roots.configured_as(package, root) {
+            record.roots.taken_over(package, root, stored);
         }
     }
     record
@@ -1806,12 +1793,18 @@ fn dependency_closure(
 /// What this build's compiles left in the build state for its record, locked
 /// once while the build is recorded: the compiles are done by then, and
 /// taking these locks for each module serialized the parallel recording.
-/// Nothing that runs while this is held may take one of these locks.
+///
+/// Nothing that runs while this is held may take one of these locks, and no
+/// lock may be taken for longer than one statement: the packages are recorded
+/// in parallel, and a thread that waits inside a parallel call, as that of
+/// [`state_db::read`], records another package meanwhile. It would then ask
+/// for a lock that it holds itself, further up its stack.
 pub struct CompileRecords<'a> {
     loaded_units: MutexGuard<'a, AHashMap<String, AHashSet<Name>>>,
     unit_reads: MutexGuard<'a, AHashMap<String, PendingReads>>,
     verified_imports: MutexGuard<'a, AHashMap<String, AHashMap<String, u64>>>,
     in_memory_deps: MutexGuard<'a, AHashMap<String, Dependencies>>,
+    pointed_files: MutexGuard<'a, AHashMap<String, Vec<PointedFile>>>,
 }
 
 impl<'a> CompileRecords<'a> {
@@ -1821,6 +1814,7 @@ impl<'a> CompileRecords<'a> {
             unit_reads: build_state.unit_reads.lock().unwrap(),
             verified_imports: build_state.verified_imports.lock().unwrap(),
             in_memory_deps: build_state.in_memory_deps.lock().unwrap(),
+            pointed_files: build_state.pointed_files.lock().unwrap(),
         }
     }
 }

@@ -112,6 +112,7 @@ fi
 ./compile/35-npm-alias.sh &&
 ./compile/38-save-during-build.sh &&
 ./compile/39-package-of-two-roots.sh &&
+./compile/40-record-many-packages.sh &&
 
 # GenType tests
 ./gentype/01-gentype-project-root.sh &&
