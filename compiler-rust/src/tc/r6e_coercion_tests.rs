@@ -419,9 +419,12 @@ const COERCIONS: &[(&str, Ocaml)] = &[
     ),
     (
         "@unboxed type t = S(string)\nlet f = (x: [#1]) => (x :> t)",
-        Coerces,
+        Refuses(None),
     ),
-    ("type t = A(int)\nlet f = (x: [#A]) => (x :> t)", Coerces),
+    (
+        "type t = A(int)\nlet f = (x: [#A]) => (x :> t)",
+        Refuses(None),
+    ),
     (
         "type rec a = {x: int, n: a => int}\ntype rec b = {x: float, n: b => int}\nlet f = (x: a) => (x :> b)",
         Refuses(None),
@@ -606,6 +609,115 @@ fn answers(registry: &ModuleRegistry, programs: &[(&str, Ocaml)]) {
     }
 }
 
+/// A type `t`, tags, and whether `[tags] :> t`. OCaml takes a tag whose text is that of a
+/// constructor; here the tag has to be a case of `t` at run time too (CHECKER_DEPARTURES.md,
+/// Y-1).
+const TAGS: &[(&str, &str, bool)] = &[
+    (
+        "type t = | @as(\"01\") A | @as(\"02\") B",
+        "#\"01\" | #\"02\"",
+        true,
+    ),
+    ("@unboxed type t = S(string) | N(int)", "#1 | #a", true),
+    ("@unboxed type t = S(string) | N(float)", "#1 | #a", true),
+    (
+        "@unboxed type t = | @as(1) A | S(string)",
+        "#1 | #\"1.5\"",
+        true,
+    ),
+    ("@unboxed type t = | @as(1.0) A | S(string)", "#1", true),
+    (
+        "@unboxed type t = S(string) | @as(\"1\") A | N(int)",
+        "#1 | #2",
+        true,
+    ),
+    ("@unboxed type t = O({y: int}) | S(string)", "#O", true),
+    ("@unboxed type t = | @as(\"1\") A | N(unknown)", "#1", true),
+    (
+        "type s = string\n@unboxed type t = | @as(\"A\") S(s)",
+        "#A",
+        true,
+    ),
+    (
+        "type a = unknown\n@unboxed type t = | @as(\"1\") A | @as(\"A\") N(a)",
+        "#1 | #A",
+        true,
+    ),
+    ("type t = A | B(int)", "#A", true),
+    ("type t = | @as(\"1\") A | @as(\"2\") B", "#1 | #2", false),
+    ("@unboxed type t = S(string)", "#a | #1", false),
+    ("@unboxed type t = | @as(1) A | S(string)", "#1 | #2", false),
+    ("@unboxed type t = | @as(1.5) A | S(string)", "#1", false),
+    ("@unboxed type t = | @as(-1) A | S(string)", "#1", false),
+    ("type t = | @as(\"1\") A | N(int)", "#1", false),
+    ("type t = P(int) | Q(string)", "#P", false),
+    ("type t = | A | @as(\"P\") O({\"y\": int})", "#P", false),
+    ("@unboxed type t = O({y: int})", "#O", false),
+    ("@unboxed type t = | @as(\"F\") F(int => int)", "#F", false),
+    ("type t = A | B(int)", "#A | #B", false),
+    (
+        "type s = private string\n@unboxed type t = | @as(\"A\") S(s)",
+        "#A",
+        false,
+    ),
+    (
+        "type s\n@unboxed type t = | @as(\"1\") A | S(s)",
+        "#1",
+        false,
+    ),
+    ("@unboxed type t = N(int) | B(bool)", "#1 | #2", false),
+    ("type t = | @as(1) A | @as(2) B", "#1 | #2", false),
+    ("@unboxed type t = N(int)", "#1", false),
+    ("type t = A(int)", "#A(int)", false),
+];
+
+#[test]
+fn a_tag_coerces_to_a_case_only() {
+    let answer = |coerces| if coerces { Coerces } else { Refuses(None) };
+    for &(ty, tags, coerces) in TAGS {
+        let text = format!("{ty}\nlet f = (x: [{tags}]) => (x :> t)");
+        answers(&ModuleRegistry::new(), &[(&text, answer(coerces))]);
+        // The variant of another unit.
+        let text = format!("let f = (x: [{tags}]) => (x :> Dep.t)");
+        answers(&registry_of(ty), &[(&text, answer(coerces))]);
+    }
+}
+
+/// A tag that a constraint makes required coerces from another file, and not in its own
+/// (CHECKER_DEPARTURES.md, Y-2).
+#[test]
+fn a_required_tag_coerces_from_another_unit() {
+    let held = "type both<'x> constraint 'x = [> #A | #B]
+type one<'x> constraint 'x = [> #A]
+type held<'b> = {of_: option<both<'b>>, value: 'b} constraint 'b = [< #A | #B]
+type wrapped<'b> = W(option<both<'b>>, 'b) constraint 'b = [< #A | #B]
+type maybe<'b> = {of_: option<one<'b>>, value: 'b} constraint 'b = [< #A | #B]";
+    answers(
+        &registry_of(held),
+        &[
+            ("let f = (x: Dep.held<_>) => (x.value :> string)", Coerces),
+            (
+                "let f = x => switch x { | Dep.W(_, value) => (value :> string) }",
+                Coerces,
+            ),
+            (
+                "type t = | @as(\"B\") Second | @as(\"A\") First\nlet f = (x: Dep.held<[#A | #B]>) => (x.value :> t)",
+                Coerces,
+            ),
+            (
+                "type t = A(int) | B(string)\nlet f = (x: Dep.held<_>) => (x.value :> t)",
+                Refuses(None),
+            ),
+            (
+                "let f = (x: Dep.maybe<_>) => (x.value :> string)",
+                Refuses(None),
+            ),
+        ],
+    );
+    let here = format!("{held}\nlet f = (x: held<_>) => (x.value :> string)");
+    answers(&ModuleRegistry::new(), &[(&here, Refuses(None))]);
+}
+
 #[test]
 fn coercions_have_ocamls_answers() {
     answers(&ModuleRegistry::new(), COERCIONS);
@@ -693,7 +805,7 @@ fn coercions_of_types_of_another_unit() {
             ("let f = (x: Dep.n) => (x :> int)", Coerces),
             ("let f = (x: Dep.n) => (x :> string)", Refuses(None)),
             ("let f = (x: [#A]) => (x :> Dep.v)", Coerces),
-            ("let f = (x: [#A | #b]) => (x :> Dep.v)", Coerces),
+            ("let f = (x: [#A | #b]) => (x :> Dep.v)", Refuses(None)),
             ("let f = (x: [#B]) => (x :> Dep.v)", Refuses(None)),
             ("let f = (x: [#Z]) => (x :> Dep.u)", Coerces),
             (

@@ -17,6 +17,7 @@ use super::segment::{
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::{Stop, same_declaration};
+use crate::ocaml_float::float_of_string;
 use crate::parse_arena::ParseArena;
 use crate::types::typecore::is_valid_hash_number;
 use crate::types::variant_runtime::{
@@ -27,6 +28,7 @@ const STRING: u32 = predefined_index("string");
 const INT: u32 = predefined_index("int");
 const FLOAT: u32 = predefined_index("float");
 const BIGINT: u32 = predefined_index("bigint");
+const UNKNOWN: u32 = predefined_index("unknown");
 
 /// Why two declarations refuse a coercion (`subtype_context`, compiler/ml/ctype.ml):
 /// what the message says is read of the two types again.
@@ -298,7 +300,10 @@ impl Known<'_> {
                     .then(|| segment.text(layout.tag_name).to_owned()),
             };
         }
-        match self.decls.representation(self.st.foreign.own.declared(owner)) {
+        match self
+            .decls
+            .representation(self.st.foreign.own.declared(owner))
+        {
             Some(row) => {
                 let layout = row.layout.as_ref();
                 Configuration {
@@ -308,7 +313,7 @@ impl Known<'_> {
             }
             None => Configuration {
                 // The one predefined type that is (compiler/ml/predef.ml:365).
-                unboxed: owner == predefined_index("unknown"),
+                unboxed: owner == UNKNOWN,
                 tag_name: None,
             },
         }
@@ -666,28 +671,113 @@ impl Known<'_> {
         })
     }
 
-    /// `can_coerce_polyvariant_to_variant`: whether each tag is a constructor of `to` at
-    /// run time, or `to` is unboxed and has a case for every string.
+    /// `can_coerce_polyvariant_to_variant`: whether each tag is a constructor of `to` as
+    /// OCaml compares them, by their texts, and also one of its cases at run time, which
+    /// OCaml does not ask (CHECKER_DEPARTURES.md, Y-1).
+    ///
+    /// Cost: O(constructors and tags), and in an unboxed variant one expansion a payload.
     fn has_tags(&mut self, c: &mut Checker, tags: &[Name], to: u32) -> Result<bool, Stop> {
         let unboxed = self.is_unboxed(c, to);
+        let mut cases = Cases::default();
+        // Whether a case holds a `string`, which any text is to OCaml.
+        let mut any = false;
         let mut names = Vec::new();
         for position in 0..self.run(c, to).len {
             let (at, member) = self.member(c, to, position)?;
-            match self.stated_tag(c, at) {
-                Some(LiteralTag::String(text)) => names.push(self.scopes.names.intern(&text)),
+            let tag = self.stated_tag(c, at);
+            match &tag {
+                Some(LiteralTag::String(text)) => names.push(self.scopes.names.intern(text)),
                 Some(_) => {}
                 None => match self.payload(c, member) {
-                    Some(STRING) if unboxed => return Ok(true),
+                    Some(STRING) if unboxed => any = true,
                     // Any other type constructor is no string, whatever its name.
                     Some(_) if unboxed && self.is_constr(c, member) => {}
                     _ => names.push(member.name),
                 },
             }
+            if member.types().is_empty() {
+                cases.constant(self.scopes, tag, member.name);
+            } else if unboxed && self.payload(c, member).is_some() {
+                cases.payload(c, self.decls.types[member.types().start]);
+            }
         }
+        Ok((any || self.holds(&names, tags, |_| false))
+            && self.holds(&cases.names, tags, |number| match number {
+                true => cases.numbers,
+                false => cases.texts,
+            }))
+    }
+
+    /// Whether each of `tags` is one of `names`, or `other` says so of a number or of a
+    /// text. O(both).
+    fn holds(&mut self, names: &[Name], tags: &[Name], other: impl Fn(bool) -> bool) -> bool {
         self.places.start(self.scopes.names.len());
-        for name in names {
+        for &name in names {
             self.places.set(name, 0);
         }
-        Ok(tags.iter().all(|&tag| self.places.get(tag).is_some()))
+        let is_number = |tag| is_valid_hash_number(self.scopes.names.text(tag));
+        tags.iter()
+            .all(|&tag| self.places.get(tag).is_some() || other(is_number(tag)))
+    }
+}
+
+/// The values of a variant that a tag without a payload can be. A tag with the name of a
+/// number is that number, and any other is its name.
+#[derive(Default)]
+struct Cases {
+    /// The tags that a constructor without a payload is.
+    names: Vec<Name>,
+    /// A payload holds every text, or every number.
+    texts: bool,
+    numbers: bool,
+}
+
+impl Cases {
+    /// A constructor without a payload. O(its text).
+    fn constant(&mut self, scopes: &mut Scopes, tag: Option<LiteralTag>, name: Name) {
+        // Two literals are one number as `LiteralTag::value_key` says.
+        let number = match tag {
+            None => {
+                if !is_valid_hash_number(scopes.names.text(name)) {
+                    self.names.push(name);
+                }
+                return;
+            }
+            Some(LiteralTag::Int(value)) => Some(f64::from(value as i32)),
+            Some(LiteralTag::Float(text)) => float_of_string(&text),
+            Some(LiteralTag::String(text)) => {
+                if !is_valid_hash_number(&text) {
+                    self.names.push(scopes.names.intern(&text));
+                }
+                return;
+            }
+            Some(
+                LiteralTag::BigInt(_)
+                | LiteralTag::Bool(_)
+                | LiteralTag::Null
+                | LiteralTag::Undefined,
+            ) => return,
+        };
+        if let Some(number) = number
+            && number.fract() == 0.
+            && (0. ..=f64::from(i32::MAX)).contains(&number)
+        {
+            let text = (number as i32).to_string();
+            self.names.push(scopes.names.intern(&text));
+        }
+    }
+
+    /// The one argument of a constructor of an unboxed variant. Its type is expanded as far
+    /// as it is public: any other type does not say that the value is one of its own. One
+    /// `Checker::expand_head`.
+    fn payload(&mut self, c: &mut Checker, ty: Ty) {
+        let head = c.expand_head(ty, ExpandMode::Safe).unwrap_or(ty);
+        let head = c.g.repr(head);
+        let head = c.g.nodes[head.0 as usize];
+        if head.tag() != CONSTR {
+            return;
+        }
+        self.texts |= head.a == STRING || head.a == UNKNOWN;
+        self.numbers |= [INT, FLOAT, UNKNOWN].contains(&head.a);
     }
 }
