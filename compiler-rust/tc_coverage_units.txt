@@ -190,7 +190,7 @@ tests/tests Compiled tests/tests/src/ModuleWithAlias.res
 tests/tests Compiled tests/tests/src/NondetPatterMatch.res
 tests/tests Compiled tests/tests/src/PartialApplicationNoRuntimeCurry.res
 tests/tests Module tests/tests/src/RecordCoercion.res
-tests/tests Checked tests/tests/src/RecordOrObject.res
+tests/tests Compiled tests/tests/src/RecordOrObject.res
 tests/tests Compiled tests/tests/src/SafePromises.res
 tests/tests Compiled tests/tests/src/ThisPpxBridge.res
 tests/tests Compiled tests/tests/src/UncurriedAlways.res
@@ -807,7 +807,7 @@ tests/tests Compiled tests/tests/src/obj_type_test.res
 tests/tests Module tests/tests/src/object_mutability_pin.res
 tests/tests Checked tests/tests/src/object_poly_field.res
 tests/tests Compiled tests/tests/src/object_poly_field.resi
-tests/tests Checked tests/tests/src/object_type_spreads.res
+tests/tests Compiled tests/tests/src/object_type_spreads.res
 tests/tests Include tests/tests/src/offset.res
 tests/tests Compiled tests/tests/src/omit_trailing_undefined_in_external_calls.res
 tests/tests Module tests/tests/src/open_alias_source.res
@@ -911,9 +911,10 @@ tests/tests Compiled tests/tests/src/record_regression.res
 tests/tests Compiled tests/tests/src/record_rest_abbreviation_test.res
 tests/tests Newtype tests/tests/src/record_rest_gadt_test.res
 tests/tests WarningAttribute tests/tests/src/record_rest_test.res
-tests/tests Checked tests/tests/src/record_spread_cmi_labels_test.res
-tests/tests Checked tests/tests/src/record_spread_cmi_labels_test.resi
+tests/tests Compiled tests/tests/src/record_spread_cmi_labels_test.res
+tests/tests Compiled tests/tests/src/record_spread_cmi_labels_test.resi
 tests/tests Compiled tests/tests/src/record_type_spread.res
+tests/tests Compiled tests/tests/src/record_type_spread_names.res
 tests/tests Compiled tests/tests/src/record_with_test.res
 tests/tests RecursiveModule tests/tests/src/recursive_module2_test.res
 tests/tests RecursiveModule tests/tests/src/recursive_module_own_name.res
@@ -1115,7 +1116,7 @@ tests/tests Newtype tests/tests/src/typeof_test.res
 tests/tests Compiled tests/tests/src/unboxed_attribute.res
 tests/tests Compiled tests/tests/src/unboxed_attribute_test.res
 tests/tests Compiled tests/tests/src/unboxed_crash.res
-tests/tests Checked tests/tests/src/unboxed_inline_record_test.res
+tests/tests Compiled tests/tests/src/unboxed_inline_record_test.res
 tests/tests Compiled tests/tests/src/unboxed_inline_record_test.resi
 tests/tests ModuleType tests/tests/src/unboxed_inline_record_use.res
 tests/tests GadtMatch tests/tests/src/unboxed_use_case.res
@@ -1163,7 +1164,7 @@ tests/tests Checked tests/tests/src/untagged_runtime_annotations_shadow_test.res
 tests/tests Module tests/tests/src/untagged_runtime_annotations_test.res
 tests/tests Compiled tests/tests/src/untagged_template_annotations.res
 tests/tests Compiled tests/tests/src/untagged_variants_heuristic.res
-tests/tests Checked tests/tests/src/untagged_variants_spec_test.res
+tests/tests Compiled tests/tests/src/untagged_variants_spec_test.res
 tests/tests Compiled tests/tests/src/update_record_test.res
 tests/tests Newtype tests/tests/src/value_binding_constraint.res
 tests/tests Compiled tests/tests/src/variance_constrained_parameter.res
