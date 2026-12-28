@@ -683,7 +683,7 @@ fn a_tag_coerces_to_a_case_only() {
     }
 }
 
-/// A tag that a constraint makes required coerces from another file, and not in its own
+/// A tag that a constraint makes required coerces from another file
 /// (CHECKER_DEPARTURES.md, Y-2).
 #[test]
 fn a_required_tag_coerces_from_another_unit() {
@@ -715,7 +715,12 @@ type maybe<'b> = {of_: option<one<'b>>, value: 'b} constraint 'b = [< #A | #B]";
         ],
     );
     let here = format!("{held}\nlet f = (x: held<_>) => (x.value :> string)");
-    answers(&ModuleRegistry::new(), &[(&here, Refuses(None))]);
+    // OCaml refuses it. A variant below a constraint of the unit itself declines. (R6b)
+    let says = compiled(&ModuleRegistry::new(), &here);
+    assert!(
+        matches!(says, Says::Declined(Declined::PolyVariantType)),
+        "{says:?}"
+    );
 }
 
 #[test]

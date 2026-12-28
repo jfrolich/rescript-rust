@@ -2027,6 +2027,10 @@ const MEMBERS: &[&str] = &[
     "type a = | @as(1) A | @as(\"z\") B({x: int, @as(\"q\") y: string}) | C(int, string)\ntype b = | ...a | D\ntype c = | E | ...b\nlet v: array<c> = [A, B({x: 1, y: \"\"}), C(1, \"a\"), D, E]\nlet f = (v: c) => switch v { | A => 1 | B({x}) => x | C(x, _) => x | D | E => 2 }",
     "@unboxed type a = A(int) | S(string)\n@unboxed type b = | ...a | F(bool)\nlet v: b = A(1)\nlet f = (v: b) => switch v { | A(_) => 1 | S(_) => 2 | F(_) => 3 }",
     "type b = | ...Low.t2 | D\nlet v: array<b> = [P, Q({z: 1}), D]\nlet f = (v: b) => switch v { | P | D => 0 | Q({z}) => z }",
+    // Of a unit that is read for something else too.
+    "type b = | ...Low.t2 | D\nlet v: b = P\nlet one = Low.one",
+    // `Error(_) as e` is of the type whose constructor is in scope.
+    "let f = (v: Low.res<int, string>) => switch v { | Error(_) as e => e | Ok(n) => Ok([n]) }\nlet g = (v: Low.res<int, string>) => switch v { | Low.Error(_) as e => e | Ok(n) => Ok([n]) }",
 ];
 
 const SPREAD_RECORDS: &[&str] = &[
@@ -2038,7 +2042,7 @@ const SPREAD_RECORDS: &[&str] = &[
 fn members_compile_as_todays() {
     let library = Library::new(&[(
         "Low",
-        "type t<'a> = A({x: 'a, y: array<string>, @as(\"k\") z?: int}) | B('a)\ntype r<'a> = {@as(\"q\") a: 'a}\ntype t2 = | @as(3) P | Q({mutable z: int})",
+        "type t<'a> = A({x: 'a, y: array<string>, @as(\"k\") z?: int}) | B('a)\ntype r<'a> = {@as(\"q\") a: 'a}\ntype t2 = | @as(3) P | Q({mutable z: int})\nlet one = 1\ntype res<'a, 'b> = result<'a, 'b> = Ok('a) | Error('b)",
     )]);
     compile_as_todays(&library, &[&[]], MEMBERS);
     // The new road has nodes of its own for each declaration; on today's a label that a
@@ -2499,13 +2503,18 @@ const HELD: &[(&str, &str, bool)] = &[
         "((%v: %p<int>).%a, (%v: %s))",
         true,
     ),
-    // Without a form.
-    ("type x = ..\ntype x += X(int)", "%X(1)", false),
     (
         "type i = I({g: int})",
         "switch %I({g: 1}) { | %I({g}) => g }",
-        false,
+        true,
     ),
+    (
+        "exception I({g: int})",
+        "switch %I({g: 1}) { | %I({g}) => g | _ => 0 }",
+        true,
+    ),
+    // Without a form.
+    ("type x = ..\ntype x += X(int)", "%X(1)", false),
 ];
 
 /// Everything a module can hold, read through every kind of path and from every place: in

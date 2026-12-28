@@ -639,7 +639,7 @@ fn an_annotated_unit_with_a_missing_form_takes_the_old_road() {
     let texts = [
         "@genType let x = 1\nlet y = {\"a\": x}",
         // The checker declines it.
-        "@genType type t = C({x: int})",
+        "@genType type t = ..",
         "@genType.import(\"./m\") external f: {\"x\": int} => int = \"f\"",
         "@genType.import(\"./m\") external f: Far.phantom<[#a], {\"x\": int}, int> => int = \"f\"",
     ];
