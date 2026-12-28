@@ -420,15 +420,13 @@ fn equal_names_are_shared_otherwise() {
     }
 }
 
-/// Which names are one node after a function that has a scope of its own: an instance
-/// links to the node the expansion memo holds (compiler/ml/ctype.ml:779), and OCaml
-/// forgets that at the next expansion in another environment (1163), also where there is
-/// nothing to expand. Whether the two `t` are one is read from OCaml's `.cmi`.
-///
-/// Wrong bodies: `Walker::leave_statement`, `Walker::construct_types` and, for `{}`,
-/// `Walker::enter_record` without `Checker::check_env`.
-#[test]
-fn a_scope_that_is_left_shares_no_name() {
+/// `f` with a parameter and a result that are one node, and with two equal ones.
+const ONE_NODE: &str = "value f: &0((&1(Json.t)) => @1)\n";
+const TWO_NODES: &str = "value f: &0((&1(Json.t)) => &2(Json.t))\n";
+
+/// A library whose `Enc.string` answers a name without arguments that is an abbreviation,
+/// and functions that take a function before such an answer.
+fn encoders(options: &CompilerOptions) -> Library {
     let mut library = Library::new(&[
         ("Real", "type t = Null | Text(string)"),
         ("Json", "type t = Real.t"),
@@ -443,9 +441,25 @@ external with: (string => unit, 'b, 'a) => 'a = \"b\"
 external option: (string => unit, option<int>, 'a) => 'a = \"c\"
 external list: (string => unit, list<int>, 'a) => 'a = \"d\"
 external record: (string => unit, opt, 'a) => 'a = \"e\"
-external constant: (string => unit, v, 'a) => 'a = \"f\"";
+external constant: (string => unit, v, 'a) => 'a = \"f\"
+external after: ('b, 'a) => 'a = \"g\"
+external o: option<int> = \"h\"";
+    library.add("Enc", enc, options).expect("a library");
+    library
+}
+
+/// Which names are one node after a function that has a scope of its own: an instance
+/// links to the node the expansion memo holds (compiler/ml/ctype.ml:779), and OCaml
+/// forgets that at the next expansion in another environment (1163), also where there is
+/// nothing to expand. Whether the two `t` are one is read from OCaml's `.cmi`.
+///
+/// Wrong bodies: `Walker::leave_statement`, `Walker::construct_types` and, for `{}`,
+/// `Walker::enter_record` without `Checker::check_env`, and `Walker::raw` without
+/// `Checker::forget_simple_memo`.
+#[test]
+fn a_scope_that_is_left_shares_no_name() {
     let options = options(CheckerChoice::Old, &[], "-a");
-    library.add("Enc", enc, &options).expect("a library");
+    let library = encoders(&options);
     let same = "e => Enc.same(a, Enc.string(e))";
     let end = "Enc.string(\"\")";
     for (body, shared) in [
@@ -472,6 +486,7 @@ external constant: (string => unit, v, 'a) => 'a = \"f\"";
         (format!("Enc.option({same}, Some(1), {end})"), false),
         (format!("Enc.list({same}, list{{}}, {end})"), false),
         (format!("Enc.record({same}, {{}}, {end})"), false),
+        (format!("Enc.with({same}, %raw(\"1\"), {end})"), false),
     ] {
         let text = format!("let f = a => {body}");
         let same = both(&library.registry, options.clone(), false, &text);
@@ -480,10 +495,7 @@ external constant: (string => unit, v, 'a) => 'a = \"f\"";
         let unit = outcome(&library.registry, &options, false, &text)
             .expect("compiled")
             .0;
-        let ocaml = match shared {
-            true => "value f: &0((&1(Json.t)) => @1)\n",
-            false => "value f: &0((&1(Json.t)) => &2(Json.t))\n",
-        };
+        let ocaml = if shared { ONE_NODE } else { TWO_NODES };
         assert!(unit.signature.contains(ocaml), "{text}\n{}", unit.signature);
     }
 }
