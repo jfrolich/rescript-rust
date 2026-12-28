@@ -44,6 +44,7 @@ pub(crate) enum Missing {
     Package,
     /// `Tsubst`, which no type of a checked unit has.
     Substitution,
+    /// `async` or `await` without the externals of the runtime they are calls of.
     Async,
     LocallyAbstractType,
     Jsx,
@@ -77,7 +78,9 @@ pub(in crate::tc) enum Form<'a> {
     Ident(Located<LidentIdx>),
     Constant(Constant),
     Let(RecFlag, VbList, ExprIdx),
+    /// `async` too.
     Function(&'a PexpFun),
+    Await(ExprIdx),
     Apply(&'a PexpApply),
     If(ExprIdx, ExprIdx, Option<ExprIdx>),
     Match(ExprIdx, CaseList),
@@ -150,11 +153,9 @@ pub(in crate::tc) fn expression<'a>(
                 lhs: _,
                 rhs: _,
                 arity: _,
-                is_async,
+                is_async: _,
             } = &**fun;
-            if *is_async {
-                Missing::Async
-            } else if !arena.nary_fun_newtypes(fun).is_empty() {
+            if !arena.nary_fun_newtypes(fun).is_empty() {
                 Missing::LocallyAbstractType
             } else {
                 return Ok(Form::Function(fun));
@@ -201,7 +202,7 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_coerce(_) => Missing::Coercion,
         Parsed::Pexp_sequence(first, rest) => return Ok(Form::Sequence(*first, *rest)),
         Parsed::Pexp_jsx_element(_) => Missing::Jsx,
-        Parsed::Pexp_await(_) => Missing::Async,
+        Parsed::Pexp_await(operand) => return Ok(Form::Await(*operand)),
         Parsed::Pexp_raw(_) => Missing::Raw,
         Parsed::Pexp_regexp(_) => Missing::Regexp,
         Parsed::Pexp_todo(_) => Missing::Todo,
