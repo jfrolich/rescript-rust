@@ -583,8 +583,9 @@ impl Walk<'_> {
             Err(Stop::General) => unreachable!("no derived item"),
             Err(Stop::Error) => {
                 // A name something passed over brings, below a module.
-                let passed = self.side.st.unbound.is_some_and(|unbound| {
-                    let at = unbound.error.component as usize;
+                let refused = self.side.decls.refused;
+                let unbound = refused.and_then(|error| error.component());
+                let passed = unbound.is_some_and(|at| {
                     self.unknown
                         || paths
                             .iter()
@@ -593,9 +594,8 @@ impl Walk<'_> {
                 if passed {
                     return stop(Err(Passed::Context));
                 }
-                let unbound = self.side.st.unbound;
                 return Err(Ended::Refused(format!(
-                    "{}{own:?}: {unbound:?}",
+                    "{}{own:?}: {refused:?}",
                     self.prefix
                 )));
             }

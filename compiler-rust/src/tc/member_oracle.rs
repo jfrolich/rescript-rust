@@ -1966,10 +1966,24 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 49] = [
-    // The walk writes no error for a declaration (`Stop::Error` of
-    // walk/typetexp.rs): only that one is refused is compared.
-    ("This type constructor,", "declaration"),
+pub(crate) const KINDS: [(&str, &str); 64] = [
+    // Of an annotation, also in a declaration (compiler/ml/typetexp.ml:800-1020).
+    ("This type constructor,", "unbound type"),
+    ("should be an instance of type", "type mismatch"),
+    ("is used as an instance of type", "alias"),
+    ("is not generic so expects no arguments", "type arity"),
+    ("type argument", "type arity"),
+    ("has a conjunctive type", "conjunction"),
+    ("The present constructor", "no type"),
+    ("This variant type contains a constructor", "tag clash"),
+    ("does not expand to a polymorphic variant type", "no row"),
+    ("is not yet completely defined", "name of variable"),
+    ("is not allowed; type variable names", "variable name"),
+    ("The universal type variable", "quantify"),
+    ("Unbound type parameter", "unbound variable"),
+    ("which should be", "field clash"),
+    ("Illegal open object type", "opened"),
+    ("is not an object type", "no object"),
     ("must have the form: ...Type.t", "rest form"),
     ("requires a type annotation. Use", "rest without type"),
     ("cannot be used as a record rest", "rest no record"),

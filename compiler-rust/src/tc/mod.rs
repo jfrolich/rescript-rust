@@ -110,6 +110,13 @@ pub enum Stop {
     General,
 }
 
+/// An error has no such way: who answers `Stop::Error` has written it down.
+impl From<Declined> for Stop {
+    fn from(declined: Declined) -> Stop {
+        Stop::Declined(declined)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +259,9 @@ mod walk_tests;
 // Loops, statements, templates and the other small constructs. (R5b-6)
 #[cfg(test)]
 mod small_tests;
+// Annotations that are refused. (R6b)
+#[cfg(test)]
+mod refused_tests;
 // The same for constructors, records, patterns and `switch`. (R5b-2)
 #[cfg(test)]
 mod member_oracle;

@@ -439,7 +439,8 @@ impl<'a> Walker<'a> {
                 var,
             } => {
                 let path = arena.get_longident(name);
-                let (_, ty) = self.annot.find_type(path, name_loc.0)?;
+                let found = self.annot.find_type(path, name_loc.0);
+                let (_, ty) = self.annotated(found)?;
                 debug_assert_eq!(arity, 0, "a plan names no type with parameters");
                 if self.annot.c.types.info(ty).arity != arity {
                     return Err(Stop::General);

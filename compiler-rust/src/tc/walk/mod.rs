@@ -18,7 +18,6 @@ use super::exhaust::{Case, DelayedMatch};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Ty};
 use super::module::JsNames;
 use super::name_table::Name;
-use super::names::PathErrorKind;
 use super::pattern::{Pats, is_var};
 use super::possible::Possible;
 use super::relate::Coercion;
@@ -38,7 +37,7 @@ use attributes::marked_expansive;
 use record::{FirstAttempt, Repeats};
 use rows::{ExprRow, Rows};
 use structure::OpenStructure;
-use typetexp::Annot;
+use typetexp::{Annot, Refusal};
 
 mod apply;
 mod asynchronous;
@@ -382,6 +381,19 @@ pub enum ErrorKind {
     /// A second exception of one name among the items of a unit; `a`: the `Name`.
     RepeatedExtension,
     // Polymorphic variants and objects. (R6b)
+    /// An annotation (compiler/ml/typetexp.ml), as the next eight. `a`: the `Name` of the
+    /// tag or the field, where there is one.
+    PresentHasConjunction,
+    PresentHasNoType,
+    ConstructorMismatch,
+    MethodMismatch,
+    NotAVariant,
+    NotAnObject,
+    OpenedObject,
+    /// `Unbound_type_constructor_2`: what is inherited is the name of a variable.
+    NameOfVariable,
+    /// `Repeated_parameter`.
+    RepeatedParameter,
     PolyvarLiteralOverflow,
     /// `a`: the `Name`, as of the next.
     UndefinedMethod,
@@ -415,6 +427,15 @@ pub struct Error {
     pub loc: u32,
     /// By [`ErrorKind`], else [`NONE`].
     pub a: u32,
+}
+
+impl Error {
+    /// Which component of the path of a type or a module names nothing. O(1).
+    #[cfg(test)]
+    pub fn component(self) -> Option<usize> {
+        matches!(self.kind, ErrorKind::UnboundType | ErrorKind::UnboundModule)
+            .then_some((self.a >> 8) as usize)
+    }
 }
 
 /// An argument of `ignore` whose type was a variable: 8 bytes, a row of
@@ -1367,25 +1388,17 @@ impl<'a> Walker<'a> {
 
     /// The answer of an annotation, whose error becomes the unit's. One test.
     #[inline]
-    pub fn annotated<T>(&mut self, answer: Result<T, Stop>) -> Result<T, Stop> {
-        match answer {
-            Err(Stop::Error) => Err(self.annotation_error()),
-            answer => answer,
-        }
+    pub fn annotated<T>(&mut self, answer: Result<T, Refusal>) -> Result<T, Stop> {
+        answer.map_err(|refusal| self.annotation_refused(refusal))
     }
 
-    /// The error [`Annot`] kept for its `Stop::Error`. O(1).
+    /// O(1).
     #[cold]
-    fn annotation_error(&mut self) -> Stop {
-        if let Some(unbound) = self.annot.st.unbound {
-            let kind = match unbound.error.kind {
-                PathErrorKind::Unbound => ErrorKind::UnboundType,
-                _ => ErrorKind::UnboundModule,
-            };
-            return self.refuse(kind, unbound.loc, unbound.error.word());
+    fn annotation_refused(&mut self, refusal: Refusal) -> Stop {
+        match refusal {
+            Refusal::Declined(declined) => Stop::Declined(declined),
+            Refusal::Error(error) => self.refuse(error.kind, error.loc, error.a),
         }
-        let error = self.annot.st.failed.expect("written with the error");
-        self.refuse(error.kind, error.loc, error.a)
     }
 
     /// `instance env ty`: the type itself when its root is not generic, one

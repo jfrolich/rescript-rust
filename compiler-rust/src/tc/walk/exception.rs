@@ -78,14 +78,18 @@ impl<'a> Walker<'a> {
                 for &argument in arguments {
                     #[cfg(test)]
                     super::super::steps::tick();
-                    let ty = self.annot.transl_simple_type(argument, true)?;
+                    let ty = self.annot.transl_simple_type(argument, true);
+                    let ty = self.annotated(ty)?;
                     self.decls.types.push(ty);
                 }
                 self.annot.c.g.end_def();
                 for &ty in &self.decls.types[types..] {
                     self.annot.c.generalize(ty);
                 }
-                if !self.decls.no_variable(self.annot.c, types)? {
+                if !self
+                    .decls
+                    .no_variable(self.annot.c, &self.annot.st.foreign, types)?
+                {
                     let kind = ErrorKind::UnboundVariableInExtension;
                     return Err(self.refuse(kind, declared.pext_loc.0, NONE));
                 }
