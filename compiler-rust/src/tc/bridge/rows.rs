@@ -11,6 +11,7 @@ mod expressions;
 mod loops;
 mod modules;
 mod patterns;
+mod promises;
 mod raw;
 mod spreads;
 mod templates;
@@ -25,7 +26,7 @@ use super::super::names::READ;
 use super::super::scope::{Binder, BinderKind, Scopes, TableId};
 use super::super::segment::Segment;
 use super::super::unit::{Checked, Items, Unit, exported};
-use super::forms::{self, ItemForm, Missing, asked};
+use super::forms::{self, Form, ItemForm, Missing, asked};
 use super::members::external;
 use super::to_old::own_signature;
 use super::types::Types;
@@ -240,6 +241,7 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
     let rows = &checked.w.rows;
     let own = rows.exprs.iter().zip(0..);
     let shared = rows.shared.iter().zip(SHARED_EXPRESSION_BASE..);
+    let mut promises = false;
     for (row, node) in own.chain(shared) {
         tick();
         // Not left: the syntax of a rewrite, which has nodes of its own.
@@ -247,9 +249,15 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
             continue;
         }
         let expression = unit.arena.get_expanded_expr(ExprIdx(node));
-        if let Err(missing) = forms::expression(unit.arena, &expression.pexp_desc) {
-            return Some(missing);
+        match forms::expression(unit.arena, &expression.pexp_desc) {
+            Ok(Form::Await(_)) => promises = true,
+            Ok(Form::Function(fun)) => promises |= fun.is_async,
+            Ok(_) => {}
+            Err(missing) => return Some(missing),
         }
+    }
+    if promises && !promises::known(&checked.scopes) {
+        return Some(Missing::Async);
     }
     for &pat in &checked.w.pats.rows {
         tick();

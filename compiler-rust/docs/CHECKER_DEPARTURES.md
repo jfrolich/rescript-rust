@@ -30810,6 +30810,23 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   for a type that is `unit`. The repair follows. Until then the count of the generated test cannot
   tell this from Z-1.
 
+- **Z-3, open.** The type of a node inside the tree can have another name: an abbreviation where
+  today's checker has what it stands for, or the reverse. The two are equal types. Not the
+  sharing of Z-1 and Z-2. Of 6,000 generated programs of one `let` with functions as arguments,
+  380 differ so, in four shapes (`num` and `fn` are abbreviations of another unit `Op`):
+
+  | Shape | Program |
+  |---|---|
+  | a parameter with a type of its own below an abbreviation | `let v: fl = (~a: Op.num=1, b) => ..` |
+  | a function whose arrow a later element or branch links | `[x => ap(h, x), mk(1)]`: today the function keeps its own arrow, here it is `Op.fn` |
+  | a constructor given a tuple as it is written | `T((x => x, 1))` |
+  | the `Some` made for an optional field | `{f: mk(1)}` with `f?: ..` |
+
+  In all 380 the JavaScript, its map, the messages, the published types and the fingerprint are
+  equal. *Not shown:* that no message of a program that is refused prints the other name.
+  To be settled, by a repair or a reason, before a reader of the types of nodes takes the tree
+  of the new checker.
+
 ## AA — what an alias in a unit says
 
 Both are faults of today's checker. The new one answers as OCaml does, and

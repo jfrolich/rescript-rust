@@ -262,11 +262,16 @@ impl<'a> Walker<'a> {
         g.push(Node { head, level, a: NONE, b })
     }
 
-    /// A part is typed. O(1).
+    /// A part is typed. O(1), and for an argument of a constructor
+    /// [`Walker::leave_argument`].
     pub(super) fn resume_parts(&mut self, frame: usize, part: Typed) -> Result<Flow, Stop> {
         let open = self.w.frames[frame];
         let base = open.base as usize;
         self.w.values[base] &= part.flags;
+        if self.w.values[base + 1] != NONE {
+            let expected = Ty(self.w.values[base + PARTS + open.state as usize]);
+            self.leave_argument(open.node, part.ty, expected)?;
+        }
         self.w.values[base + PARTS + open.state as usize] = part.ty.0;
         self.w.frames[frame].state += 1;
         self.next_expression()
