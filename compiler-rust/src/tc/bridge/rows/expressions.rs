@@ -321,6 +321,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Tagged(template) => self.tagged_template(template, made),
             Form::Raw(module, code) => self.raw(module, code, ty),
         };
+        self.types.levelled(ty);
         let typed = Expression::new(desc, expression.pexp_loc, ty, self.env);
         let typed = self.typed.with_exp_attributes(typed, attributes);
         self.typed.push_expr(typed)
@@ -328,6 +329,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
 
     /// A node without attributes. O(1).
     pub(super) fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
+        self.types.levelled(ty);
         let typed = Expression::new(desc, loc, ty, self.env);
         self.typed.push_expr(typed)
     }
@@ -666,6 +668,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     }
 
     fn push_pattern(&mut self, desc: PatternDesc, loc: LocIdx, ty: TypeExprRef) -> TPatIdx {
+        self.types.levelled(ty);
         self.typed
             .push_pattern(Pattern::new(desc, loc, ty, self.env))
     }

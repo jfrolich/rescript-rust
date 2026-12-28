@@ -310,6 +310,8 @@ pub(crate) fn tree<T: Tree>(
     written: bool,
 ) -> (T, Option<ModuleCoercion>) {
     let ctx = check.type_ctx;
+    // A type the bridge makes itself has the level of one it converts (`types::level`).
+    ctx.init_def(ctx.current_stamp());
     load_units(&checked.scopes, check);
     check.command_line_opens = command_line_opens(&checked.scopes, unit);
     let published = own_signature(segment, checked.publisher.row_types(), ctx);

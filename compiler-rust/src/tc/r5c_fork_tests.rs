@@ -1579,6 +1579,138 @@ fn a_function_behind_a_name_with_arguments_compiles_as_todays() {
     compile_as_todays(&library, &[&[]], &texts);
 }
 
+/// Function literals given to what takes a function by a name with arguments: a function, an
+/// external or a constructor, of the unit or of another, one name deep or two. The body of a
+/// literal is again one of these, so they stand below each other's functions.
+struct Named {
+    rng: decl_oracle::Rng,
+}
+
+/// The names of a function and what takes one, in `Low` and in each unit. `u` is `unit`.
+const FUNCTION_NAMES: &str = "type u = unit
+type back<'a, 'b> = 'a => 'b
+type back2<'a, 'b> = back<'a, 'b>
+type later<'a, 'b> = 'a => promise<'b>
+type later2<'a, 'b> = later<'a, 'b>
+type maybe<'a, 'b> = (~o: 'a=?, unit) => 'b
+type maybe2<'a, 'b> = maybe<'a, 'b>
+";
+
+impl Named {
+    fn pick(&mut self, texts: &[&'static str]) -> &'static str {
+        texts[self.rng.below(texts.len() as u64) as usize]
+    }
+
+    /// [`FUNCTION_NAMES`], and for each name `f_`, `e_` and the constructor `C_` with it.
+    fn declarations() -> String {
+        let mut out = FUNCTION_NAMES.to_string();
+        for name in ["back", "back2", "later", "later2", "maybe", "maybe2"] {
+            out.push_str(&format!(
+                "let f_{name} = (f: {name}<'a, 'b>) => f\n\
+                 @module(\"m\") external e_{name}: {name}<'a, 'b> => {name}<'a, 'b> = \"e_{name}\"\n\
+                 type t_{name}<'a, 'b> = C_{name}({name}<'a, 'b>)\n"
+            ));
+        }
+        out
+    }
+
+    /// An `int`.
+    fn int(&mut self, depth: u32) -> String {
+        if depth == 0 {
+            return self.rng.below(9).to_string();
+        }
+        let (name, given) = self.literal(depth - 1);
+        let unit = self.pick(&["", "Low."]);
+        let made = match self.rng.below(4) {
+            0 => format!("switch {unit}C_{name}({given}) {{ | {unit}C_{name}(f) => f }}"),
+            1 => format!("{unit}f_{name}({given})"),
+            2 => format!("{unit}e_{name}({given})"),
+            _ => {
+                let other = self.pick(&["f_", "Low.f_", "e_", "Low.e_"]);
+                format!("{other}{name}({unit}e_{name}({given}))")
+            }
+        };
+        match name.starts_with("later") {
+            true => format!("{{ let g = {made}\nlet _ = g()\n{} }}", self.rng.below(9)),
+            false => format!("{{ let g = {made}\ng() }}"),
+        }
+    }
+
+    /// One of the names, and a literal of its type.
+    fn literal(&mut self, depth: u32) -> (&'static str, String) {
+        let body = self.int(depth);
+        let name = self.pick(&["back", "back2", "later", "later2", "maybe", "maybe2"]);
+        let head = match name {
+            "maybe" | "maybe2" => self.pick(&[
+                "(~o=1, ())",
+                "(~o: option<int>=?, ())",
+                "(~o: option<int>=?, _: u)",
+                "(~o=2, _: Low.u)",
+            ]),
+            _ => self.pick(&["()", "()", "(_: unit)", "(_: u)", "(_: Low.u)", "(x: unit)"]),
+        };
+        let kind = if name.starts_with("later") {
+            "async "
+        } else {
+            ""
+        };
+        (name, format!("{kind}{head} => {{ {body} }}"))
+    }
+
+    fn program(seed: u64) -> String {
+        let mut of = Named {
+            rng: decl_oracle::Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+        };
+        let mut out = Named::declarations();
+        for at in 0..2 {
+            let depth = of.rng.below(4) as u32;
+            let (name, given) = of.literal(depth);
+            let to = of.pick(&["f_", "e_", "C_", "Low.f_", "Low.e_", "Low.C_"]);
+            out.push_str(&format!("let v{at} = {to}{name}({given})\n"));
+            let body = of.int(depth);
+            out.push_str(&format!("let h{at} = () => () => {{ {body} }}\n"));
+        }
+        out
+    }
+}
+
+/// Of a build without [`super::bridge::types`]' base of the levels the literals have a
+/// parameter `param`.
+#[test]
+fn generated_functions_behind_names_compile_as_todays() {
+    let low = Named::declarations();
+    let units = runtime();
+    let mut texts = units
+        .each_ref()
+        .map(|(name, text)| (*name, text.as_str()))
+        .to_vec();
+    texts.push(("Low", &low));
+    let library = Library::new(&texts);
+    let (mut taken, mut wrong) = (Vec::new(), Vec::new());
+    for seed in 0..2_000 {
+        let text = Named::program(seed);
+        let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+        match both(&library.registry, options, false, &text) {
+            Ok(same) if same.road == Road::New => taken.push(text),
+            Ok(same) => wrong.push(format!("{text}\n--- old road: {:?}", same.answer)),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+    let declared = Named::declarations().len();
+    for kind in ["f_", "e_", "C_", "Low.f_", "Low.e_", "Low.C_"] {
+        for name in ["back(", "back2(", "later(", "later2(", "maybe(", "maybe2("] {
+            let form = format!("{kind}{name}");
+            let with = taken
+                .iter()
+                .filter(|text| text[declared..].contains(&form))
+                .count();
+            println!("{form}: {with}");
+            assert!(with >= 100, "{form}: {with}");
+        }
+    }
+}
+
 /// A build follows the modules the opens resolved to, in an interface as well: `K` is
 /// `Mid.K`, found through the open before it, and the unit's own name is passed over.
 #[test]

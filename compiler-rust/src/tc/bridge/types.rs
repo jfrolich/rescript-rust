@@ -58,8 +58,8 @@ pub(crate) struct Types<'a> {
     tag_types: Vec<Ty>,
     /// `WalkState::groups`.
     groups: &'a [Group],
-    /// The time after every identifier of the unit, on which its levels stand
-    /// ([`level`]).
+    /// [`next_stamp`]: after every type a path of the tree names, so that the levels of its
+    /// nodes stand on it ([`level`]). [`Types::bound`] checks it.
     time: i32,
     /// For a unit whose types GenType reads.
     placed: Option<Placed<'a>>,
@@ -170,6 +170,7 @@ impl<'a> Types<'a> {
     /// The queue, and what of the unit held is read beside it. One fill of a table by
     /// node and of one by type index; no step.
     pub(crate) fn split(worker: &'a mut Worker, ctx: &'a TypeContext) -> (Types<'a>, Held<'a>) {
+        let time = next_stamp(worker);
         let Worker {
             c,
             scopes,
@@ -206,7 +207,7 @@ impl<'a> Types<'a> {
             children: Vec::new(),
             args: Vec::new(),
             groups: &w.groups,
-            time: ctx.current_stamp(),
+            time,
             placed: None,
             tag_types: Vec::new(),
         };
@@ -338,6 +339,7 @@ impl<'a> Types<'a> {
                     true => self.path_placed(node.a),
                     false => self.path(node.a),
                 };
+                self.bound(path);
                 // Slot 0 is the worker's memo.
                 self.children::<PLACED>(node.b + 1, arity);
                 TypeDesc::Tconstr {
@@ -416,6 +418,7 @@ impl<'a> Types<'a> {
                 true => self.path_placed(row.name),
                 false => self.path(row.name),
             };
+            self.bound(path);
             self.children::<PLACED>(node.b + row.name_arguments.start, row.name_arguments.len);
             (path, self.children.clone())
         });
@@ -507,6 +510,29 @@ impl<'a> Types<'a> {
         };
         self.paths[type_index as usize] = Some(path);
         path
+    }
+
+    /// The type of `path` is bound before the levels of the tree start. What another part of
+    /// the bridge binds later is a value. O(1) and its components, in a debug build.
+    fn bound(&self, path: Path) {
+        debug_assert!(
+            path.binding_time() < self.time,
+            "{} is bound at {}, the levels start at {}",
+            path.name(),
+            path.binding_time(),
+            self.time
+        );
+    }
+
+    /// The type of a node of the tree has a level [`level`] gives, or is generic. O(1), in a
+    /// debug build.
+    pub(crate) fn levelled(&self, ty: TypeExprRef) {
+        debug_assert!(
+            self.ctx.get_level(self.ctx.repr(ty)) >= self.time,
+            "a type at level {}, where they start at {}",
+            self.ctx.get_level(self.ctx.repr(ty)),
+            self.time
+        );
     }
 
     /// The path of each type of another unit the source names, in the order written.
