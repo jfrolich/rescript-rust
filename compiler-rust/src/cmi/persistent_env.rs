@@ -8035,93 +8035,13 @@ pub fn rewrite_sig_by_path_prefix(
     let mut visited = visit_set();
 
     for item in sig_items {
-        match item {
-            SignatureItem::SigValue(_id, desc) => {
-                rewrite_type_expr_by_path_prefix_in(
-                    desc.val_type,
-                    old_prefix,
-                    new_prefix,
-                    ctx,
-                    &mut visited,
-                );
-            }
-            SignatureItem::SigType(_id, decl, _) => {
-                for &param in &decl.type_params {
-                    rewrite_type_expr_by_path_prefix_in(
-                        param,
-                        old_prefix,
-                        new_prefix,
-                        ctx,
-                        &mut visited,
-                    );
-                }
-                if let Some(manifest) = decl.type_manifest {
-                    rewrite_type_expr_by_path_prefix_in(
-                        manifest,
-                        old_prefix,
-                        new_prefix,
-                        ctx,
-                        &mut visited,
-                    );
-                }
-                match &decl.type_kind {
-                    TypeKind::TypeVariant(constrs, _) => {
-                        for cd in constrs {
-                            match &cd.cd_args {
-                                crate::types::decl::ConstructorArguments::CstrTuple(args) => {
-                                    for &arg in args {
-                                        rewrite_type_expr_by_path_prefix_in(
-                                            arg,
-                                            old_prefix,
-                                            new_prefix,
-                                            ctx,
-                                            &mut visited,
-                                        );
-                                    }
-                                }
-                                crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
-                                    for lbl in labels {
-                                        rewrite_type_expr_by_path_prefix_in(
-                                            lbl.ld_type,
-                                            old_prefix,
-                                            new_prefix,
-                                            ctx,
-                                            &mut visited,
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some(res) = cd.cd_res {
-                                rewrite_type_expr_by_path_prefix_in(
-                                    res,
-                                    old_prefix,
-                                    new_prefix,
-                                    ctx,
-                                    &mut visited,
-                                );
-                            }
-                        }
-                    }
-                    TypeKind::TypeRecord(labels, _) => {
-                        for lbl in labels {
-                            rewrite_type_expr_by_path_prefix_in(
-                                lbl.ld_type,
-                                old_prefix,
-                                new_prefix,
-                                ctx,
-                                &mut visited,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            SignatureItem::SigModule(_id, md, _) => {
-                if let ModuleType::MtySignature(sub_sig) = &md.md_type {
-                    rewrite_sig_by_path_prefix(sub_sig, old_prefix, new_prefix, ctx);
-                }
-            }
-            _ => {}
+        for_each_item_type(item, &mut |ty| {
+            rewrite_type_expr_by_path_prefix_in(ty, old_prefix, new_prefix, ctx, &mut visited);
+        });
+        if let SignatureItem::SigModule(_, md, _) = item
+            && let ModuleType::MtySignature(sub_sig) = &md.md_type
+        {
+            rewrite_sig_by_path_prefix(sub_sig, old_prefix, new_prefix, ctx);
         }
     }
 }
@@ -8148,71 +8068,13 @@ fn rewrite_sig_by_path_prefix_index(
     let mut visited = visit_set();
 
     for item in sig_items {
-        match item {
-            SignatureItem::SigValue(_id, desc) => {
-                rewrite_type_expr_by_path_prefixes(desc.val_type, prefixes, ctx, &mut visited);
-            }
-            SignatureItem::SigType(_id, decl, _) => {
-                for &param in &decl.type_params {
-                    rewrite_type_expr_by_path_prefixes(param, prefixes, ctx, &mut visited);
-                }
-                if let Some(manifest) = decl.type_manifest {
-                    rewrite_type_expr_by_path_prefixes(manifest, prefixes, ctx, &mut visited);
-                }
-                match &decl.type_kind {
-                    TypeKind::TypeVariant(constrs, _) => {
-                        for cd in constrs {
-                            match &cd.cd_args {
-                                crate::types::decl::ConstructorArguments::CstrTuple(args) => {
-                                    for &arg in args {
-                                        rewrite_type_expr_by_path_prefixes(
-                                            arg,
-                                            prefixes,
-                                            ctx,
-                                            &mut visited,
-                                        );
-                                    }
-                                }
-                                crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
-                                    for lbl in labels {
-                                        rewrite_type_expr_by_path_prefixes(
-                                            lbl.ld_type,
-                                            prefixes,
-                                            ctx,
-                                            &mut visited,
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some(res) = cd.cd_res {
-                                rewrite_type_expr_by_path_prefixes(
-                                    res,
-                                    prefixes,
-                                    ctx,
-                                    &mut visited,
-                                );
-                            }
-                        }
-                    }
-                    TypeKind::TypeRecord(labels, _) => {
-                        for lbl in labels {
-                            rewrite_type_expr_by_path_prefixes(
-                                lbl.ld_type,
-                                prefixes,
-                                ctx,
-                                &mut visited,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            SignatureItem::SigModule(_id, md, _) => {
-                if let ModuleType::MtySignature(sub_sig) = &md.md_type {
-                    rewrite_sig_by_path_prefix_index(sub_sig, prefixes, ctx);
-                }
-            }
-            _ => {}
+        for_each_item_type(item, &mut |ty| {
+            rewrite_type_expr_by_path_prefixes(ty, prefixes, ctx, &mut visited);
+        });
+        if let SignatureItem::SigModule(_, md, _) = item
+            && let ModuleType::MtySignature(sub_sig) = &md.md_type
+        {
+            rewrite_sig_by_path_prefix_index(sub_sig, prefixes, ctx);
         }
     }
 }
