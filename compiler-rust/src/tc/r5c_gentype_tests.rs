@@ -414,6 +414,55 @@ fn a_unit_behind_an_interface_is_written_as_todays() {
     }
 }
 
+/// The same with modules in the interface, whose names are in another order there.
+#[test]
+fn a_module_behind_an_interface_is_written_as_todays() {
+    let _alone = alone();
+    let mut library = library();
+    let mut written = 0;
+    for unit in [
+        [
+            "module Zed: {@genType type tt = {z: int, a: string}\n@genType let q: tt\n@genType let f: tt => int}\n@genType let x: Zed.tt",
+            "module Zed = {type tt = {z: int, a: string}\nlet hidden = 1\nlet f = x => x.z\nlet q = {z: hidden, a: \"a\"}}\nlet x = Zed.q",
+        ],
+        [
+            "@genType module Zed: {let k: int\nlet b: string}\n@genType module Bob: {let x: int}",
+            "module Bob = {let y = 2\nlet x = y}\nmodule Zed = {let b = \"b\"\nlet a = 1\nlet k = a}",
+        ],
+        [
+            "module M: {module Q: {@genType type u = Tb | Ta(int)\n@genType let v: u}\n@genType let w: Q.u}",
+            "module M = {let c = 1\nmodule Q = {type u = Tb | Ta(int)\nlet d = 2\nlet v = Ta(d)}\nlet w = Q.v}",
+        ],
+        [
+            "module B: {@genType let x: int}",
+            "module A = {let y = 2\nlet x = 1}\nmodule B = A",
+        ],
+        [
+            "module N = Far\n@genType let x: N.mine",
+            "module N = Far\nlet x: N.mine = 1",
+        ],
+        [
+            "@genType module N: {type t = int}\n@genType let x: N.t",
+            "module N = {type t = int\nlet h = 2}\nlet x = 1",
+        ],
+        [
+            "@@genType.ignoreInterface\nmodule M: {let x: int}",
+            "module M = {@genType type zz = {b: int, a: int}\n@genType let y = {b: 1, a: 2}\n@genType let x = y.b}\n@genType let z = M.y",
+        ],
+        [
+            "module M: {let x: int}",
+            "module M = {@genType let y = 1\n@genType let x = y}",
+        ],
+    ] {
+        let old = interfaced(&mut library, CheckerChoice::Old, unit);
+        let new = interfaced(&mut library, CheckerChoice::New, unit);
+        assert_eq!(new.2, [true; 2], "{unit:?}");
+        assert_eq!((&old.0, &old.1), (&new.0, &new.1), "{unit:?}");
+        written += usize::from(format!("{:?}{:?}", new.0, new.1).contains("export "));
+    }
+    assert!(written >= 6, "{written}");
+}
+
 /// `text` with an annotation before each of its items, and before some none.
 fn with_annotations(rng: &mut Rng, text: &str) -> String {
     let mut out = String::new();

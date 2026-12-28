@@ -826,7 +826,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Coercion, LocalModule, Module, PatternSpread};
+    use Missing::{Coercion, HiddenModule, LocalModule, Module, PatternSpread};
     let library = Library::new(&[
         (
             "Far",
@@ -883,11 +883,18 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         // An alias publishes nothing, a local one neither.
         ("let f = () => {module M = Far\n1}", LocalModule),
         ("module type S = {let x: int}\nlet y = 1", Module),
+        ("@internal.local module A = Far", HiddenModule),
+        (
+            "@internal.local module A = {type t = B}\nlet y = 1",
+            HiddenModule,
+        ),
+        (
+            "module M = {@internal.local module A = {module B = {let x = 1}}\nlet y = A.B.x}",
+            HiddenModule,
+        ),
         ("module M = {module type S = {}}\nlet y = 1", Module),
     ];
     let interfaces = [
-        ("module M: {let x: int}", Module),
-        ("module M = Far", Module),
         ("module type S = {let x: int}", Module),
         ("module type S", Module),
     ];
@@ -3955,6 +3962,17 @@ fn a_module_of_an_interface_is_coerced_as_todays() {
     let low = "type f = F(int)\nlet far = F(1)\nmodule I = {let j = 1\nlet k = 2\nexternal h: int => int = \"h\"}\nmodule L = I\nexternal g: int => int = \"g\"\nlet last = 3";
     let mut wrong = Vec::new();
     for (interface, implementation, reader) in [
+        // The path of an alias from the unit: names of it are bound again where they may be.
+        (
+            "module M: {module B: {let x: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A}\nexception M(int)",
+            "let y = (Case.M.B.x)",
+        ),
+        (
+            "module M: {module K: {module B: {let x: int}}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule K = {module M = {module A = {let x = num(\"9\")}}\nmodule B = A}}",
+            "let y = (Case.M.K.B.x)",
+        ),
         (
             "module M: {let w: int\nmodule B: {let x: int}\nlet z: int}",
             "external num: string => int = \"Number\"\nmodule M = {let z = num(\"0\")\nmodule A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A\nlet w = num(\"5\")}",
@@ -4110,6 +4128,86 @@ fn a_module_of_an_interface_is_coerced_as_todays() {
         }
     }
     none_differs(&wrong);
+}
+
+/// An interface with modules: structures at any depth and aliases. What it publishes, its
+/// fingerprint and its reads.
+#[test]
+fn an_interface_with_modules_compiles_as_todays() {
+    let low = "type f = F(int)\nmodule I = {type j = J}";
+    let library = Library::new(&[("Low", low)]);
+    let mut wrong = Vec::new();
+    for text in [
+        "module Zed: {let zz: int\nlet a: string}\nmodule Bob: {let k: int}",
+        "module M: {type t = A | B(int)\ntype r = {z: t, a?: int}\nlet x: r\nexception E(t)}\nlet y: M.t\ntype u = M.r",
+        "module M: {module N: {module O: {type t<'a> = {b: 'a, a: int}\nlet f: t<'x> => 'x}\nlet g: O.t<int> => int}\nlet h: N.O.t<string>}",
+        "module N = Low\nmodule I = Low.I\nlet x: N.f\nlet y: I.j",
+        "module A: {type t}\nmodule B = A\nlet x: B.t\nmodule C: {module D = B\nlet y: D.t}",
+        "module M: {type t = private int\ntype p = private A | B\ntype row = private [> #b | #a]\nlet x: row}",
+        "module M: {external f: int => int = \"f\"\n@deprecated(\"no\") let x: int}\n@deprecated(\"old\") module Q: {let y: int}",
+        "module M: {open Low\nlet x: f\nmodule K: {open I\nlet y: j}}",
+        "open Low\nmodule M: {let x: f}\nmodule K = I",
+        "module M: {type rec t = A(u) and u = B(t) | C\nlet x: [#z(t) | #a(u)]\nlet o: {\"z\": t, \"a\": u}}",
+        "/** Doc */\nmodule M: {/** in */ let x: int}\nmodule Empty: {}",
+        "type t = int\nmodule M: {type t = string\nlet x: t}\nlet y: t\nlet z: M.t",
+        "module M: @warning(\"-3\") {let x: int}",
+        "module M: {@@warning(\"-3\")\nlet x: int}",
+    ] {
+        for keep_locs in [false, true] {
+            let options = CompilerOptions {
+                keep_locs,
+                ..options(CheckerChoice::Old, &[], "-a")
+            };
+            match compared(&library.registry, options, true, text, None) {
+                Ok(Road::Old) => wrong.push(format!("{text}\n--- by the old road: {:?}", kept())),
+                Ok(_) => {}
+                Err(difference) => wrong.push(difference),
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// The programs of `INTERFACED`, a file of lists `[library, interface, implementation,
+/// reader, the unit OCaml refuses or "", number]`: both roads publish, read and write the same.
+#[test]
+#[ignore = "for programs from outside, which OCaml has compiled"]
+fn interfaced_programs_of_a_file_compile_as_todays() {
+    use CheckerChoice::{New, Old};
+    let file = std::env::var("INTERFACED").expect("a file");
+    let file = std::fs::read_to_string(file).expect("a file");
+    let programs: Vec<[String; 6]> = serde_json::from_str(&file).expect("lists");
+    let (mut wrong, mut roads) = (Vec::new(), [0; 3]);
+    for [low, interface, implementation, reader, refused, number] in &programs {
+        if !refused.is_empty() {
+            continue;
+        }
+        let compile = |roads| {
+            let mut library = Library::new(&[(
+                "Eff",
+                "@module(\"./native.mjs\") external num: int => int = \"num\"\n@module(\"./native.mjs\") external show: 'a => unit = \"show\"",
+            )]);
+            let plain = options(Old, &[], "-a");
+            let name = format!("L{number}");
+            library.add(&name, low, &plain).expect(low);
+            let case = format!("C{number}.");
+            let texts = [interface, implementation, &reader.replace(&case, "Case.")];
+            let texts = texts.map(String::as_str);
+            let base = |checker| options(checker, &[], "-a");
+            interfaced_with(library, base, roads, ModuleFormat::EsModule, texts)
+        };
+        let (old, _) = compile([Old, Old]);
+        let _ = kept();
+        let (new, by_new) = compile([New, New]);
+        roads[usize::from(by_new)] += 1;
+        roads[2] += usize::from(!by_new && kept() != Some(Missing::HiddenModule));
+        if old != new {
+            wrong.push(format!("{number}\n--- old\n{old:#?}\n--- new\n{new:#?}"));
+        }
+    }
+    println!("old, new, old for another reason: {roads:?}");
+    none_differs(&wrong);
+    assert_eq!(roads[2], 0);
 }
 
 /// A warning of the lowering, at the external that the interface shows as a value: the unit

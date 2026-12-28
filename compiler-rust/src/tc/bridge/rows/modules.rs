@@ -4,17 +4,18 @@
 use super::super::super::scope::{Binder, TableId};
 use super::super::super::unit::Items;
 use super::super::super::walk::Bound;
-use super::{ItemDesc, TypedItem, item_loc, structure, text};
+use super::{ItemDesc, TypedItem, item_loc, signature, structure, text};
 use crate::ident::Ident;
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::{self, ModuleExprDesc as Parsed, StructureItemDesc};
+use crate::parser::ast::{self, ModuleExprDesc as Parsed, SignatureItemDesc, StructureItemDesc};
 use crate::types::decl::{ModuleType, Signature, SignatureItem};
 use crate::types::env::Env;
 use crate::types::includemod::shown_items_coercion;
 use crate::types::path::Path;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
-    EnvRef, ModuleBinding, ModuleExpr, ModuleExprDesc, ModuleTypeConstraint,
+    self, EnvRef, ModuleBinding, ModuleExpr, ModuleExprDesc, ModuleTypeConstraint, ModuleTypeDesc,
+    TypedModuleDeclaration,
 };
 use std::sync::Arc;
 
@@ -98,24 +99,43 @@ impl<'a> Place<'a> {
 
     /// The syntax of the module of the item before `at`, which is made; `nested` are before
     /// it. O(1).
-    pub(super) fn end_module(&mut self, nested: usize) -> &'a ast::ModuleBinding {
+    pub(super) fn end_module(&mut self, nested: usize) -> Syntax<'a> {
         self.made.push(TypedItem {
             desc: ItemDesc::Module(nested as u32),
             loc: item_loc(self.items, self.at - 1),
         });
-        let Items::Implementation(items) = self.items else {
-            unreachable!("a module of an interface is declined")
-        };
-        let StructureItemDesc::Pstr_module(syntax) = &items[self.at - 1].pstr_desc else {
-            unreachable!("the item is a module")
-        };
-        syntax
+        match self.items {
+            Items::Implementation(items) => {
+                if let StructureItemDesc::Pstr_module(syntax) = &items[self.at - 1].pstr_desc {
+                    return Syntax::Bound(syntax);
+                }
+            }
+            Items::Interface(items) => {
+                if let SignatureItemDesc::Psig_module(syntax) = &items[self.at - 1].psig_desc {
+                    return Syntax::Declared(syntax);
+                }
+            }
+        }
+        unreachable!("the item is a module")
     }
+}
+
+/// The module of an item of an implementation, or of an interface.
+#[derive(Clone, Copy)]
+pub(super) enum Syntax<'a> {
+    Bound(&'a ast::ModuleBinding),
+    Declared(&'a ast::ModuleDeclaration),
+}
+
+/// The same in the tree.
+pub(crate) enum Module {
+    Bound(ModuleBinding),
+    Declared(TypedModuleDeclaration),
 }
 
 /// A module of the unit that has ended.
 pub(super) struct Nested<'a> {
-    pub(super) syntax: &'a ast::ModuleBinding,
+    pub(super) syntax: Syntax<'a>,
     pub(super) ident: Ident,
     /// Without the values that a later one of their name hides.
     pub(super) module_type: ModuleType,
@@ -136,12 +156,20 @@ pub(super) fn bindings(
     arena: &ParseArena,
     nested: Vec<Nested<'_>>,
     (env, stored): (&Env, EnvRef),
-) -> Vec<Option<ModuleBinding>> {
+) -> Vec<Option<Module>> {
     let mut bindings = Vec::with_capacity(nested.len());
     for module in nested {
         #[cfg(test)]
         crate::tc::steps::tick();
-        let expression = arena.get_mod_expr(module.syntax.pmb_expr);
+        let syntax = match module.syntax {
+            Syntax::Bound(syntax) => syntax,
+            Syntax::Declared(syntax) => {
+                let made = declared(check, arena, syntax, module, &mut bindings, stored);
+                bindings.push(Some(Module::Declared(made)));
+                continue;
+            }
+        };
+        let expression = arena.get_mod_expr(syntax.pmb_expr);
         // GenType follows an alias in it (compiler/gentype/TranslateStructure.ml:174-183).
         // Today's is the one before the binding (compiler/ml/typemod.ml:1271), this one has all
         // of the unit: an identifier is found by its stamp, so a later module of the name of the
@@ -194,15 +222,51 @@ pub(super) fn bindings(
                 mod_attributes: ast::Attributes::EMPTY,
             };
         }
-        bindings.push(Some(ModuleBinding {
+        bindings.push(Some(Module::Bound(ModuleBinding {
             mb_id: module.ident,
-            mb_name: text(arena, module.syntax.pmb_name),
+            mb_name: text(arena, syntax.pmb_name),
             mb_expr: check.typed.push_module_expr(made),
-            mb_attributes: module.syntax.pmb_attributes.clone(),
-            mb_loc: module.syntax.pmb_loc,
-        }));
+            mb_attributes: syntax.pmb_attributes.clone(),
+            mb_loc: syntax.pmb_loc,
+        })));
     }
     bindings
+}
+
+/// `module M: {..}` or `module M = N` of an interface, whose environment `stored` is. As
+/// [`bindings`] of one.
+fn declared(
+    check: &mut TypeCheckContext<'_>,
+    arena: &ParseArena,
+    syntax: &ast::ModuleDeclaration,
+    module: Nested<'_>,
+    bindings: &mut [Option<Module>],
+    stored: EnvRef,
+) -> TypedModuleDeclaration {
+    let written = arena.get_mod_type(syntax.pmd_type);
+    let mty_desc = match (module.body, &written.pmty_desc) {
+        (Body::Structure(items, _), ast::ModuleTypeDesc::Pmty_signature(_)) => {
+            ModuleTypeDesc::Tmty_signature(signature(&mut check.typed, items, bindings))
+        }
+        (Body::Alias(path), ast::ModuleTypeDesc::Pmty_alias(lid)) => {
+            ModuleTypeDesc::Tmty_alias(path, *lid)
+        }
+        _ => unreachable!("the publication says what the syntax does"),
+    };
+    let made = typedtree::ModuleType {
+        mty_desc,
+        mty_type: module.module_type,
+        mty_env: stored,
+        mty_loc: written.pmty_loc,
+        mty_attributes: written.pmty_attributes.clone(),
+    };
+    TypedModuleDeclaration {
+        md_id: module.ident,
+        md_name: text(arena, syntax.pmd_name),
+        md_type: check.typed.push_module_type(made),
+        md_attributes: syntax.pmd_attributes.clone(),
+        md_loc: syntax.pmd_loc,
+    }
 }
 
 /// The types and the modules of the unit, those in its modules too, by their identifiers: a

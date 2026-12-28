@@ -2717,6 +2717,76 @@ fn an_alias_of_a_hidden_module_is_not_included() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A structure has one module of a name, hidden or included ones too, and no exception of it:
+/// a path from the unit leads to one module (`rows::coercion`).
+#[test]
+fn a_module_that_an_alias_leads_to_is_not_bound_again() {
+    let mut wrong = Vec::new();
+    for (interface, implementation) in [
+        (
+            "module M: {module B: {let x: int}}",
+            "module M = {module A = {let y = 2\nlet x = 1}\nmodule B = A\nmodule A = {let x = 9}}",
+        ),
+        (
+            "module M: {module B: {let x: int}\nmodule A: {let x: int}}",
+            "module M = {module A = {let y = 2\nlet x = 1}\nmodule B = A\nmodule A = {let x = 9}}",
+        ),
+        (
+            "module N: {module B: {let x: int}}",
+            "module M = {module A = {let y = 2\nlet x = 1}\nmodule B = A}\nmodule N = M\nmodule M = {module A = {let x = 9}}",
+        ),
+        (
+            "module B: {let x: int}",
+            "module A = {let y = 2\nlet x = 1}\nmodule B = A\nmodule A = {let x = 9}",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "module I = {module A = {let x = 9}}\nmodule M = {module A = {let y = 2\nlet x = 1}\nmodule B = A\ninclude I}",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "module M = {@internal.local module A = {let x = 9}\nmodule A = {let y = 2\nlet x = 1}\nmodule B = A}",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "module M = {module A = {let y = 2\nlet x = 1}\nmodule B = A\n@internal.local module A = {let x = 9}}",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "@internal.local module M = {module A = {let x = 9}}\nmodule M = {module A = {let y = 2\nlet x = 1}\nmodule B = A}",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "module M = {module A = {let y = 2\nlet x = 1}\nmodule B = A}\n@internal.local module M = {module A = {let x = 9}}",
+        ),
+        (
+            "module N: {module B: {let x: int}}",
+            "module M = {module A = {let y = 2\nlet x = 1}\nmodule B = A}\nmodule N = M\n@internal.local module M = {module A = {let x = 9}}",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "module M = {module A = {let y = 2\nlet x = 1}\nexception A(int)\nmodule B = A}",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "module M = {exception A(int)\nmodule A = {let y = 2\nlet x = 1}\nmodule B = A}",
+        ),
+    ] {
+        let (verdict, answer) = verdict(interface, implementation);
+        // An `include` is declined yet.
+        let known = match implementation.contains("include") {
+            true => matches!(answer, Some(Ok(Err(Stop::Declined(Declined::Include))))),
+            false => matches!(answer, Some(Ok(Err(Stop::Error)))),
+        };
+        if verdict != Refused || !known {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {verdict:?} {answer:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Which module an alias leads to, through a module type of another unit: an alias in it
 /// that starts at a unit leads to one module; a module whose type is found through such an
 /// alias is still one for each module of the module type, and declines.

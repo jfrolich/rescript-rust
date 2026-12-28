@@ -21,7 +21,7 @@ mod templates;
 mod written;
 
 use self::builder::Builder;
-use self::modules::{Body, Nested, Place};
+use self::modules::{Body, Module, Nested, Place};
 use super::super::decl::is_fixed;
 use super::super::graph::NONE;
 use super::super::names::READ;
@@ -49,11 +49,11 @@ use crate::types::path::{NOPOS, Path};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
-    EnvRef, ModuleBinding, ModuleCoercion, OpenDeclaration, Structure, StructureItem,
-    StructureItemDesc, TCoreTypeIdx, TExprIdx, TExtIdx, TVbList, TypedArena,
-    TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc,
-    TypedLabelDeclaration, TypedSignature, TypedSignatureItem, TypedSignatureItemDesc,
-    TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
+    EnvRef, ModuleCoercion, OpenDeclaration, Structure, StructureItem, StructureItemDesc,
+    TCoreTypeIdx, TExprIdx, TExtIdx, TVbList, TypedArena, TypedConstructorArguments,
+    TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc, TypedLabelDeclaration,
+    TypedSignature, TypedSignatureItem, TypedSignatureItemDesc, TypedTypeDeclaration,
+    TypedTypeKind, TypedValueDescription,
 };
 use crate::types::typemod::{include_external_as_value, primitive_description_from_value_decl};
 use std::sync::Arc;
@@ -66,7 +66,7 @@ pub(crate) trait Tree: Sized {
     fn new(
         check: &mut TypeCheckContext<'_>,
         items: Vec<TypedItem>,
-        modules: &mut [Option<ModuleBinding>],
+        modules: &mut [Option<Module>],
         signature: Signature,
         env: Env,
     ) -> Self;
@@ -98,7 +98,7 @@ impl Tree for (Structure, Env) {
     fn new(
         check: &mut TypeCheckContext<'_>,
         items: Vec<TypedItem>,
-        modules: &mut [Option<ModuleBinding>],
+        modules: &mut [Option<Module>],
         signature: Signature,
         env: Env,
     ) -> Self {
@@ -110,7 +110,7 @@ impl Tree for (Structure, Env) {
 fn structure(
     check: &mut TypeCheckContext<'_>,
     items: Vec<TypedItem>,
-    modules: &mut [Option<ModuleBinding>],
+    modules: &mut [Option<Module>],
     signature: Signature,
     env: &Env,
 ) -> Structure {
@@ -145,9 +145,10 @@ fn structure(
                 }
                 ItemDesc::Open(open) => StructureItemDesc::Tstr_open(open),
                 ItemDesc::Exception(declared) => StructureItemDesc::Tstr_exception(declared),
-                ItemDesc::Module(at) => StructureItemDesc::Tstr_module(
-                    modules[at as usize].take().expect("a module is one item"),
-                ),
+                ItemDesc::Module(at) => match modules[at as usize].take() {
+                    Some(Module::Bound(module)) => StructureItemDesc::Tstr_module(module),
+                    _ => unreachable!("a module of a structure is one item"),
+                },
                 ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
             },
             str_loc: item.loc,
@@ -165,48 +166,50 @@ impl Tree for TypedSignature {
     fn new(
         check: &mut TypeCheckContext<'_>,
         items: Vec<TypedItem>,
-        _: &mut [Option<ModuleBinding>],
+        modules: &mut [Option<Module>],
         _: Signature,
         _: Env,
     ) -> Self {
-        let arena = &mut check.typed;
-        let mut typed = Vec::with_capacity(items.len());
-        for item in items {
-            typed.push(TypedSignatureItem {
-                sig_desc: match item.desc {
-                    ItemDesc::Types(recursive, mut types) => {
-                        // Today's checker writes the path of a type an interface declares,
-                        // and none for one of an implementation; it is in the fingerprint.
-                        for declared in &mut types {
-                            declared.typ_type.type_path = Some(Path::pident(declared.typ_id));
-                        }
-                        TypedSignatureItemDesc::Tsig_type(recursive, types)
-                    }
-                    ItemDesc::Value(value) => {
-                        TypedSignatureItemDesc::Tsig_value(arena.push_value_description(value))
-                    }
-                    ItemDesc::Open(open) => TypedSignatureItemDesc::Tsig_open(open),
-                    ItemDesc::Exception(declared) => {
-                        TypedSignatureItemDesc::Tsig_exception(declared)
-                    }
-                    ItemDesc::Attribute(attribute) => {
-                        TypedSignatureItemDesc::Tsig_attribute(attribute)
-                    }
-                    ItemDesc::Let(..)
-                    | ItemDesc::Derived(_)
-                    | ItemDesc::Evaluated(..)
-                    | ItemDesc::Module(_)
-                    | ItemDesc::Included(..) => {
-                        unreachable!("an interface with one of these is declined")
-                    }
+        signature(&mut check.typed, items, modules)
+    }
+}
+
+/// A signature of its items, as [`structure`].
+fn signature(
+    arena: &mut TypedArena,
+    items: Vec<TypedItem>,
+    modules: &mut [Option<Module>],
+) -> TypedSignature {
+    let mut typed = Vec::with_capacity(items.len());
+    for item in items {
+        typed.push(TypedSignatureItem {
+            sig_desc: match item.desc {
+                ItemDesc::Types(recursive, types) => {
+                    TypedSignatureItemDesc::Tsig_type(recursive, types)
+                }
+                ItemDesc::Value(value) => {
+                    TypedSignatureItemDesc::Tsig_value(arena.push_value_description(value))
+                }
+                ItemDesc::Open(open) => TypedSignatureItemDesc::Tsig_open(open),
+                ItemDesc::Exception(declared) => TypedSignatureItemDesc::Tsig_exception(declared),
+                ItemDesc::Module(at) => match modules[at as usize].take() {
+                    Some(Module::Declared(module)) => TypedSignatureItemDesc::Tsig_module(module),
+                    _ => unreachable!("a module of a signature is one item"),
                 },
-                sig_env: EnvRef::NONE,
-                sig_loc: item.loc,
-            });
-        }
-        TypedSignature {
-            sig_items: arena.push_signature_items(typed),
-        }
+                ItemDesc::Attribute(attribute) => TypedSignatureItemDesc::Tsig_attribute(attribute),
+                ItemDesc::Let(..)
+                | ItemDesc::Derived(_)
+                | ItemDesc::Evaluated(..)
+                | ItemDesc::Included(..) => {
+                    unreachable!("an interface with one of these is declined")
+                }
+            },
+            sig_env: EnvRef::NONE,
+            sig_loc: item.loc,
+        });
+    }
+    TypedSignature {
+        sig_items: arena.push_signature_items(typed),
     }
 }
 
@@ -232,6 +235,25 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
             tick();
             if let Err(missing) = forms::item(unit.arena, items.item(unit.arena, at)) {
                 return Some(missing);
+            }
+        }
+    }
+    // As [`Includes::leads_through_hidden`] finds what is in one.
+    let binders = &checked.scopes.binders;
+    for module in checked.w.modules.iter().chain(&checked.w.ended.modules) {
+        tick();
+        let at = module.0 as usize;
+        if binders.used[at] & HIDDEN == 0 {
+            continue;
+        }
+        if binders.kind[at] != BinderKind::Module {
+            return Some(Missing::HiddenModule);
+        }
+        let row = ended.partition_point(|row| row.table.0 < binders.payload[at]);
+        for kind in &binders.kind[ended[row].first_binder as usize..at] {
+            tick();
+            if let BinderKind::Type | BinderKind::Module | BinderKind::ModuleAlias = kind {
+                return Some(Missing::HiddenModule);
             }
         }
     }
@@ -314,7 +336,10 @@ pub(crate) fn tree<T: Tree>(
     ctx.init_def(ctx.current_stamp());
     load_units(&checked.scopes, check);
     check.command_line_opens = command_line_opens(&checked.scopes, unit);
-    let published = own_signature(segment, checked.publisher.row_types(), ctx);
+    let mut published = own_signature(segment, checked.publisher.row_types(), ctx);
+    if let Items::Interface(_) = unit.items {
+        name_types(&mut published);
+    }
     modules::declare(&published, &mut env);
     let mut split = Types::split(checked.worker(), ctx);
     if written {
@@ -618,6 +643,29 @@ pub(crate) fn tree<T: Tree>(
     let mut bindings = modules::bindings(check, unit.arena, nested, (&env, stored));
     let tree = T::new(check, made, &mut bindings, signature, env);
     (tree, coercion)
+}
+
+/// Today's checker writes the path of a type an interface declares, also in a module of it, and
+/// none for one of an implementation; it is in the fingerprint. 1 step an item; a loop.
+fn name_types(items: &mut Signature) {
+    let mut inside = vec![items];
+    while let Some(items) = inside.pop() {
+        for item in items {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            match item {
+                SignatureItem::SigType(ident, declared, _) => {
+                    Arc::make_mut(declared).type_path = Some(Path::pident(*ident));
+                }
+                SignatureItem::SigModule(_, declared, _) => {
+                    if let ModuleType::MtySignature(items) = &mut declared.md_type {
+                        inside.push(Arc::make_mut(items));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Load the units whose interface the unit read, as the lookups of today's checker
