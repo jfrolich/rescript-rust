@@ -12,7 +12,7 @@ use super::decl_oracle::{
 };
 use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
-use super::shared_nodes::{merged_fingerprint, without_closed_nodes};
+use super::shared_nodes::{merged_fingerprint, without_shared_names};
 use super::steps;
 use super::{Declined, Stop};
 use crate::cmi::item_deps::ItemKey;
@@ -236,7 +236,7 @@ pub(super) struct Same {
     pub answer: Option<Answer>,
     /// The text of its error, `None` when it compiled.
     pub error: Option<String>,
-    /// Whether the roads differ in which closed nodes are one node. Only
+    /// Whether the roads differ in which nodes of a listed name are one node. Only
     /// [`both_but_for_sharing`] lets that through.
     pub sharing: bool,
 }
@@ -289,15 +289,12 @@ pub(super) fn both_or_refused(
     interface: bool,
     text: &str,
 ) -> Result<Same, String> {
-    let same = both_but_for_sharing(registry, options, interface, text)?;
-    match same.sharing {
-        false => Ok(same),
-        true => Err(format!("{text}\n--- other closed nodes are shared")),
-    }
+    both_but_for_sharing(registry, options, interface, text, &[])
 }
 
-/// [`both_or_refused`], and when the two differ, once more without the sharing of closed
-/// nodes in what is published (CHECKER_DEPARTURES.md, Z-1). The caller counts those, as
+/// [`both_or_refused`], and when the two differ, once more without the sharing of the nodes
+/// of `names`, which are abbreviations without arguments (CHECKER_DEPARTURES.md, Z-1 and
+/// Z-2). With no names it is exact. The caller counts those, as
 /// this does not say why two nodes are one: the operand of an operator and a step of
 /// today's checker are known.
 pub(super) fn both_but_for_sharing(
@@ -305,6 +302,7 @@ pub(super) fn both_but_for_sharing(
     mut options: CompilerOptions,
     interface: bool,
     text: &str,
+    names: &[&str],
 ) -> Result<Same, String> {
     options.source_map = SourceMapMode::Inline;
     options.checker = CheckerChoice::Old;
@@ -326,11 +324,12 @@ pub(super) fn both_but_for_sharing(
     let mut sharing = false;
     if let (Ok((old, was)), Ok((new, now))) = (&mut old, &mut new)
         && old != new
+        && !names.is_empty()
     {
         let exact = [&*old, &*new].map(|of| (of.signature.clone(), of.fingerprint));
         for (of, published) in [(&mut *old, was), (&mut *new, now)] {
-            of.signature = without_closed_nodes(&of.signature);
-            of.fingerprint = merged_fingerprint(published.signature.clone());
+            of.signature = without_shared_names(&of.signature, names);
+            of.fingerprint = merged_fingerprint(published.signature.clone(), names);
         }
         sharing = old == new;
         if !sharing {
@@ -433,7 +432,7 @@ fn equal_names_are_shared_otherwise() {
             let expected = if checker == departs { shared } else { apart };
             assert!(unit.signature.contains(expected), "{}", unit.signature);
         }
-        let same = both_but_for_sharing(registry, options.clone(), false, text);
+        let same = both_but_for_sharing(registry, options.clone(), false, text, &["Op.In.num"]);
         let same = same.unwrap_or_else(|difference| panic!("{difference}"));
         assert_eq!(
             (same.road, same.sharing, same.error),
@@ -516,7 +515,7 @@ fn a_match_and_an_optional_parameter_keep_a_name() {
             let nodes = if two { TWO_NODES } else { ONE_NODE };
             assert!(unit.signature.contains(nodes), "{text}\n{}", unit.signature);
         }
-        let same = both_but_for_sharing(registry, options.clone(), false, &text);
+        let same = both_but_for_sharing(registry, options.clone(), false, &text, &["Json.t"]);
         let same = same.unwrap_or_else(|difference| panic!("{difference}"));
         assert_eq!(
             (same.road, same.sharing, same.error),

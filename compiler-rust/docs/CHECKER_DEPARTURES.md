@@ -30784,9 +30784,13 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
 
   Two of 10,000 generated programs differed so, and none of 13,000 since the generator writes
   literals too. `generated_forms_that_meet_compile_as_todays`
-  compares exactly first, then without the sharing of closed nodes: functions, tuples and
-  constructors with nothing else below them. It prints and counts those, at most 1 of 3,000. Every
-  other test, and `RESCRIPT_CHECKER=both`, is exact. Held by `equal_names_are_shared_otherwise`.
+  compares exactly first, then without the sharing of the four abbreviations its programs can
+  name. It prints and counts those, at most 1 of 3,000. Every other node is exact there, an `int`
+  or a tuple too: a dependent publishes `(myint, myint)` or `(myint, int)` by whether two places of
+  a type have one `int`. `names_in_and_after_scopes_compile_as_todays` writes programs of callbacks,
+  scopes and two types of one name, without an operator and without the two forms of Z-2, and is
+  exact: 0 of 3,000 differ. Every other test, and `RESCRIPT_CHECKER=both`, is exact too.
+  Held by `equal_names_are_shared_otherwise`.
 
 - **Z-2, kept.** The new checker also keeps one node in two places where a step of OCaml's own
   forgets the expansions. With `external string: string => Json.t`, `Json.t` an abbreviation,

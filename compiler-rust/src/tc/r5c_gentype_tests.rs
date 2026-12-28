@@ -267,20 +267,22 @@ fn generated_forms_that_meet_compile_as_todays() {
     for (name, text) in [("Op", op), ("Same", "include Op")] {
         library.add(name, text, &options).expect(name);
     }
+    let names = ["Op.num", "Op.In.num", "Same.num", "Same.In.num"];
     let (mut taken, mut wrong) = (Vec::new(), Vec::new());
     let mut ended = Ended::default();
     for seed in 0..3_000 {
         let text = Control::program(seed, true);
-        let same = match both_but_for_sharing(&library.registry, options.clone(), false, &text) {
-            Ok(same) => same,
-            Err(difference) => {
-                wrong.push(difference);
-                continue;
-            }
-        };
+        let same =
+            match both_but_for_sharing(&library.registry, options.clone(), false, &text, &names) {
+                Ok(same) => same,
+                Err(difference) => {
+                    wrong.push(difference);
+                    continue;
+                }
+            };
         ended.count(&same);
         if same.sharing {
-            println!("{text}\n--- other closed nodes are shared");
+            println!("{text}\n--- other names are shared");
         }
         match same.error {
             None if same.road == Road::New => taken.push(text),

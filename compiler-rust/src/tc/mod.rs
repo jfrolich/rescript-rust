@@ -269,6 +269,8 @@ mod r5c_tests;
 #[cfg(test)]
 mod r5c_fork_tests;
 #[cfg(test)]
+mod memo_tests;
+#[cfg(test)]
 mod shared_nodes;
 #[cfg(test)]
 mod r5c_gentype_tests;
