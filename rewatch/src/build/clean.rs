@@ -209,6 +209,7 @@ pub fn read_previous_in_process_build(
             .get(package_name)
             .map(|entries| entries.iter().map(|(_, path)| path).collect())
             .unwrap_or_default();
+        let removed_before = removed;
         for (path, module_name) in &state.sources {
             if current_paths.contains(path) {
                 continue;
@@ -229,9 +230,11 @@ pub fn read_previous_in_process_build(
                     std::fs::remove_file(package.get_build_path().join(format!("{basename}.{extension}")));
             }
         }
-        if outputs == PreviousOutputs::Remove {
-            let mut sources = roots::implementations(current_paths.iter().copied());
-            sources.sort();
+        // The sources only other roots have are looked at when the build is
+        // recorded.
+        if outputs == PreviousOutputs::Remove && removed > removed_before {
+            let sources = state.sources.keys().filter(|path| current_paths.contains(path));
+            let sources = roots::implementations(sources);
             let kept = state
                 .roots
                 .without_gone_sources(package, root_config, &sources);
