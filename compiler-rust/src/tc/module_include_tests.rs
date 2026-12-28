@@ -2,7 +2,9 @@
 //! step 2): a real interface, and its implementation. Every verdict and warning is
 //! OCaml's.
 
+use super::decl::own_type;
 use super::decl_oracle::{Library, old_options, parsed, unit_of};
+use super::expand::{ABBREV, ExpandMode};
 use super::graph::NONE;
 use super::report_tests::{reports_of, todays_reports_of};
 use super::scope::{Key, Resolved, ResolvedKind, UNIT_MASK, WarningKind};
@@ -1171,6 +1173,48 @@ fn what_is_in_module_types_is_compared_both_ways() {
 fn names_in_module_types_are_compared_by_where_they_lead() {
     let mut wrong = Vec::new();
     for (interface, implementation, expected) in [
+        // Types that contain each other: a comparison ends because the rows of a turned one
+        // are marked again (INHERITS).
+        (
+            "module type S = {type rec t<'a> = [#n(t<'a>) | #v('a)]\ntype u<'a> = t<'a>}",
+            "module type S = {type rec u<'a> = [#n(u<'a>) | #v('a)]\ntype t<'a> = u<'a>}",
+            Accepted,
+        ),
+        (
+            "module type S = {type rec u<'a> = [#n(u<'a>) | #v('a)]\ntype t<'a> = u<'a>}",
+            "module type S = {type rec t<'a> = [#n(t<'a>) | #v('a)]\ntype u<'a> = t<'a>}",
+            Accepted,
+        ),
+        (
+            "module type S = {type rec t<'a> = [#n(t<'a>) | #v('a)]\ntype u<'a> = [#n(t<'a>) | #v('a)]\nlet x: u<int>}",
+            "module type S = {type rec u<'a> = [#n(u<'a>) | #v('a)]\ntype t<'a> = [#n(u<'a>) | #v('a)]\nlet x: t<int>}",
+            Accepted,
+        ),
+        (
+            "module type S = {type rec u<'a> = [#n(u<'a>) | #v('a)]\ntype t<'a> = [#n(u<'a>) | #v('a)]\nlet x: t<int>}",
+            "module type S = {type rec t<'a> = [#n(t<'a>) | #v('a)]\ntype u<'a> = [#n(t<'a>) | #v('a)]\nlet x: u<int>}",
+            Accepted,
+        ),
+        (
+            "module type S = {type rec t<'a> = {\"n\": t<'a>}\ntype rec u<'a> = {\"n\": u<'a>}\nlet x: t<int>}",
+            "module type S = {type rec t<'a> = {\"n\": u<'a>} and u<'a> = {\"n\": t<'a>}\nlet x: u<int>}",
+            Accepted,
+        ),
+        (
+            "module type S = {type rec t<'a> = {\"n\": u<'a>} and u<'a> = {\"n\": t<'a>}\nlet x: u<int>}",
+            "module type S = {type rec t<'a> = {\"n\": t<'a>}\ntype rec u<'a> = {\"n\": u<'a>}\nlet x: t<int>}",
+            Accepted,
+        ),
+        (
+            "module type S = {type rec t<'a> = array<[#n(t<'a>)]>\ntype rec u<'a> = array<[#n(u<'a>)]>\nlet x: t<int>}",
+            "module type S = {type rec t<'a> = array<[#n(u<'a>)]> and u<'a> = array<[#n(t<'a>)]>\nlet x: u<int>}",
+            Accepted,
+        ),
+        (
+            "module type S = {type rec t<'a> = array<[#n(u<'a>)]> and u<'a> = array<[#n(t<'a>)]>\nlet x: u<int>}",
+            "module type S = {type rec t<'a> = array<[#n(t<'a>)]>\ntype rec u<'a> = array<[#n(u<'a>)]>\nlet x: t<int>}",
+            Accepted,
+        ),
         (
             "module type S = {type x\ntype t = private x}",
             "module type S = {type x\n@instanceOf(\"Date\") type t = private x}",
@@ -1799,6 +1843,10 @@ fn names_in_module_types_are_compared_by_where_they_lead() {
 fn the_types_of_a_unit_are_as_before_after_an_inclusion() {
     for (interface, implementation) in [
         (
+            "module type S = {type t = private [> #a]\ntype u = t\nlet x: t}",
+            "module type S = {type t = private [> #a]\ntype u = t\nlet x: u}",
+        ),
+        (
             "module type S = {type t<'a> = 'a constraint 'a = array<int>\ntype u<'a> = t<'a> constraint 'a = array<int>}",
             "module type S = {type u<'a> = 'a constraint 'a = array<int>\ntype t<'a> = u<'a> constraint 'a = array<int>}",
         ),
@@ -1825,6 +1873,26 @@ fn the_types_of_a_unit_are_as_before_after_an_inclusion() {
             side.worker
                 .walk(&unit, &mut side.units)
                 .expect(implementation);
+            // What was expanded while the rows said what the interface does is forgotten.
+            let c = &mut side.worker.c;
+            let ends = [(); 2].map(|()| {
+                let abbreviations = (0..c.types.rows.len() as u32).filter(|&at| {
+                    let row = c.types.rows[at as usize];
+                    let params = side.worker.st.declared.of.get(at as usize);
+                    row.flags & ABBREV != 0 && params.is_none_or(|&of| of == NONE)
+                });
+                let ends = abbreviations.collect::<Vec<_>>().into_iter().map(|at| {
+                    let ty = own_type(&mut c.g, at, &[]);
+                    let end = c.expand_head(ty, ExpandMode::Safe);
+                    let end = end.unwrap_or_else(|_| panic!("{implementation}"));
+                    let end = c.row_rest(end).unwrap_or(end);
+                    (at, c.g.nodes[end.0 as usize].a)
+                });
+                let ends = ends.collect::<Vec<_>>();
+                c.cleanup_abbrev();
+                ends
+            });
+            assert_eq!(ends[0], ends[1], "{implementation}");
             let (types, st) = (&side.worker.c.types, &side.worker.st);
             let rows = (0..types.rows.len()).map(|at| {
                 let bits = types.constrained_bits.get(at).copied().unwrap_or(0);

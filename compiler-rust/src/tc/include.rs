@@ -844,7 +844,7 @@ impl Includes {
                                     self.unit,
                                     declaration,
                                 );
-                                rows.push((own, declaration, end));
+                                rows.push((declaration, end));
                             }
                             None => types.push((own, declaration)),
                         }
@@ -861,7 +861,9 @@ impl Includes {
         }
         self.turned_names[first..].sort_unstable();
         let foreign = &mut tables.st.foreign;
-        for &(_, declaration, end) in &rows {
+        // Nothing but the declaration of its type names a `t#row`, and that is compared with
+        // whatever it ends in: they are not put back.
+        for &(declaration, end) in &rows {
             foreign.stand_in(self.unit, declaration, end);
         }
         if !rows.is_empty() {
@@ -879,14 +881,6 @@ impl Includes {
                     own,
                 )
                 .map_err(Stop::Declined)?;
-        }
-        // Only the declarations above end in the new ones: what is translated later names the
-        // unit's, also when this module type is compared again.
-        for &(own, declaration, _) in &rows {
-            foreign.stand_in(self.unit, declaration, own);
-        }
-        if !rows.is_empty() {
-            foreign.forget_paths();
         }
         let c = &mut *tables.c;
         for &(own, _) in &self.turned[start..] {
