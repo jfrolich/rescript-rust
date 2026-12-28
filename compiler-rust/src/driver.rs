@@ -613,7 +613,7 @@ fn offer_unit_to_checker<'a, S, T: crate::tc::bridge::rows::Tree>(
 where
     crate::tc::unit::Items<'a>: From<&'a S>,
 {
-    use crate::tc::bridge::{rows, types};
+    use crate::tc::bridge::{forms, rows, types};
     use crate::tc::Stop;
     use crate::tc::unit::{Items, Opens, Unit};
     let CheckUnit { filename, registry, module_name, file_config, .. } = *unit;
@@ -626,6 +626,7 @@ where
         has_interface: matches!(items, Items::Implementation(_))
             && unit.has_interface.unwrap_or_else(|| source_has_interface(unit.options, filename)),
         keep_locations: options.keep_locs,
+        transparent_modules: options.transparent_modules,
         warnings: &unit_warning_config(unit, &options),
         opens: Opens {
             nopervasives: file_config.nopervasives(unit.options),
@@ -659,7 +660,12 @@ where
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {reader:?}");
                 return Accepted { answered: None, typed: None };
             }
-            if let Some(missing) = rows::missing(checked, &checked_unit) {
+            let missing = match written && rows::has_module(&checked.w) {
+                // The modules GenType reads are not looked at yet.
+                true => Some(forms::Missing::Module),
+                false => rows::missing(checked, &checked_unit),
+            };
+            if let Some(missing) = missing {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {missing:?}");
                 #[cfg(test)]
                 checker_probe::set_kept(missing);
@@ -10838,6 +10844,10 @@ where
 
 /// Who reads every type of a typed tree, or how a type is written. Only today's checker
 /// gives that, but for [`TreeReader::GenType`]; the name is the reason logged as `tc-kept`.
+///
+/// Before a dump or a tool may read a tree of the new checker, tests have to look at what
+/// only they read: the types of the nodes, and of an `open`, an item or local, its
+/// attributes and whether it is `open!`. No test notices today when those are wrong.
 #[derive(Clone, Copy, Debug)]
 enum TreeReader {
     /// GenType, for a unit with an annotation or one that such a unit reaches: how its type
@@ -11519,7 +11529,7 @@ fn compile_until_js(
     #[cfg(test)]
     checker_probe::set_types(|| crate::types::node_types::of_structure(
         type_ctx,
-        &tctx.typed,
+        (&tctx.typed, arena),
         &typed_structure,
         options.gentype_config.is_some(),
     ));
@@ -12451,7 +12461,7 @@ pub fn typecheck_preprocessed_signature_in_process(
     #[cfg(test)]
     checker_probe::set_types(|| crate::types::node_types::of_signature(
         type_ctx,
-        &tctx.typed,
+        (&tctx.typed, arena),
         &typed_signature,
         options.gentype_config.is_some(),
     ));

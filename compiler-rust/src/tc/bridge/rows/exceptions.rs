@@ -1,8 +1,11 @@
 //! The exceptions a unit declares and names as today's lowering reads them
 //! (CHECKER_REWRITE.md 10.24, decision 166).
 
+use super::super::super::decl::Decls;
+use super::super::super::foreign::ForeignTypes;
 use super::super::super::graph::NONE;
-use super::super::super::scope::{Binder, BinderKind};
+use super::super::super::scope::{Binder, BinderKind, Scopes};
+use super::super::forms::Missing;
 use super::builder::Builder;
 use super::{core_type, text};
 use crate::ident::Ident;
@@ -20,38 +23,107 @@ use crate::types::typedtree::{
 };
 use std::sync::Arc;
 
+/// By member: the binder of an exception of the unit, also of a row it has under an alias, or
+/// of a predefined one; [`NONE`] for every other row. A fill of the table, 1 step a binder
+/// and 1 a row under an alias.
+fn binders(scopes: &Scopes, decls: &Decls) -> Vec<u32> {
+    #[cfg(test)]
+    let tick = crate::tc::steps::tick;
+    #[cfg(not(test))]
+    let tick = || ();
+    let binders = &scopes.binders;
+    let mut found = vec![NONE; decls.members.len()];
+    for (binder, kind) in binders.kind.iter().enumerate() {
+        tick();
+        if *kind == BinderKind::Extension {
+            found[binders.payload[binder] as usize] = binder as u32;
+        }
+    }
+    for &[row, declared, _] in &decls.aliased_exceptions {
+        tick();
+        found[row as usize] = found[declared as usize];
+    }
+    found
+}
+
+/// [`Missing::UnknownException`] when a row of an exception leads neither to a binder nor to
+/// another unit: [`Builder::exception`] could not name it. 1 step a member of the unit, and
+/// for a unit with an exception [`binders`] and a binary search each.
+pub(in crate::tc) fn missing(
+    scopes: &Scopes,
+    decls: &Decls,
+    foreign: &ForeignTypes,
+) -> Option<Missing> {
+    let mut known = Vec::new();
+    for member in decls.kept.members..decls.members.len() as u32 {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        if !decls.is_extension(member) {
+            continue;
+        }
+        if known.is_empty() {
+            known = binders(scopes, decls);
+        }
+        if known[member as usize] == NONE && foreign.exception_of(member).is_none() {
+            return Some(Missing::UnknownException);
+        }
+    }
+    None
+}
+
 impl<'b, 'a: 'b> Builder<'b, 'a> {
-    /// The binder of the exception `member`, or `None` for one of another unit. O(1); the
-    /// first time a fill of a table by member and 1 step a binder.
+    /// The binder of the exception `member`, also of a row it has under an alias, or `None`
+    /// for one of another unit. O(1); the first time [`binders`].
     fn exception_binder(&mut self, member: u32) -> Option<Binder> {
         if self.exceptions.is_empty() {
-            let binders = &self.held.scopes.binders;
-            self.exceptions = vec![(NONE, None); self.held.decls.members.len()];
-            for (binder, kind) in binders.kind.iter().enumerate() {
-                #[cfg(test)]
-                crate::tc::steps::tick();
-                if *kind == BinderKind::Extension {
-                    self.exceptions[binders.payload[binder] as usize].0 = binder as u32;
-                }
-            }
+            let binders = binders(self.held.scopes, self.held.decls);
+            self.exceptions = binders.into_iter().map(|at| (at, 0, None)).collect();
         }
         let binder = self.exceptions[member as usize].0;
         (binder != NONE).then_some(Binder(binder))
     }
 
-    /// [`Builder::exception_binder`] and `Types::exception_path`.
+    /// The path an exception is written by, with the aliases in it: a match compares the
+    /// paths (`Path.same`, compiler/ml/types.ml:301), so `E` and `A.E` are two cases of it
+    /// though they are one exception. [`Builder::exception_binder`], then
+    /// [`Builder::through_alias`] for one found through an alias of the unit, else for one of
+    /// the unit [`Builder::own_path`] and `Types::exception_path` for one that is not. A
+    /// binary search.
     fn exception_path(&mut self, member: u32) -> Path {
         let binder = self.exception_binder(member);
+        let foreign = self.held.foreign;
+        if let Some(binder) = binder
+            && binder.0 >= self.held.scopes.frozen.binders
+        {
+            let aliased = &self.held.decls.aliased_exceptions;
+            let Ok(at) = aliased.binary_search_by_key(&member, |row| row[0]) else {
+                return self.own_path(binder);
+            };
+            let module = self.through_alias(aliased[at][2]);
+            let module = module.expect("an exception of the unit is behind an alias of it");
+            let position = self.position(binder);
+            return Path::pdot_pos(module, self.types.ident(binder).name(), position);
+        }
+        if binder.is_none()
+            && let Some(row) = foreign.exception_of(member)
+            && let Some(module) = self.through_alias(row.instance)
+        {
+            let position = self.types.exception_position(row);
+            let name = self.held.decls.members[member as usize].name;
+            return Path::pdot_pos(module, self.held.scopes.names.text(name), position);
+        }
         let name = self.held.decls.members[member as usize].name;
         self.types.exception_path(binder, member, name)
     }
 
     /// `Datarepr.extension_descr` (compiler/ml/datarepr.ml:190-214) of the exception
     /// `member`. Its location and its attributes nobody reads after the checker.
-    /// O(1); the first time [`Builder::exception_path`], 1 step an argument and
-    /// `Types::convert`.
+    /// O(1); the first time, and for one of the unit the first time after a module has
+    /// ended, [`Builder::exception_path`], 1 step an argument and `Types::convert`.
     pub(super) fn exception(&mut self, member: u32) -> Arc<ConstructorDescription> {
-        if let Some((_, Some(known))) = self.exceptions.get(member as usize) {
+        if let Some((binder, ended, Some(known))) = self.exceptions.get(member as usize)
+            && (*binder == NONE || *ended == self.ended)
+        {
             return known.clone();
         }
         let args = self.exception_arguments(member);
@@ -69,7 +141,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             cstr_attributes: Vec::new(),
             cstr_inlined: None,
         });
-        self.exceptions[member as usize].1 = Some(description.clone());
+        let row = &mut self.exceptions[member as usize];
+        (row.1, row.2) = (self.ended, Some(description.clone()));
         description
     }
 

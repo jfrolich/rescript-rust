@@ -242,6 +242,8 @@ struct OwnModule {
     ident: u32,
     /// Its path row in the signature being written, when that is not `ident`.
     here: u32,
+    /// The path row of its place in the unit, `M.N`, once its item is written.
+    place: u32,
 }
 
 /// A path that is right in one signature only: `t` in the module that declares it, `M.t`
@@ -363,6 +365,7 @@ impl Publisher {
                     inside: at,
                     ident: NONE,
                     here: NONE,
+                    place: NONE,
                 });
                 let binders = &scopes.binders;
                 if binders.kind[binder as usize] != BinderKind::Module {
@@ -1045,8 +1048,28 @@ impl Publisher {
     ///
     /// [`Instances::modules`]: super::instance::Instances::modules
     pub(super) fn names_all(&mut self, scopes: &Scopes, foreign: &ForeignTypes) -> bool {
+        // An alias of this unit is written as what it stands for (`module_components`).
+        for name in &foreign.instances.modules {
+            #[cfg(test)]
+            super::steps::tick();
+            if name.unit != NONE
+                || scopes.binders.kind[name.item as usize] != BinderKind::ModuleAlias
+            {
+                continue;
+            }
+            let target = Resolved(scopes.binders.payload[name.item as usize]);
+            if let Some(step) = scopes.module_step(target)
+                && step.unit != NONE
+            {
+                let places = self.places(step.unit, &scopes.units[step.unit as usize]);
+                let signature = places.modules[step.item as usize].signature;
+                if !places.has_path(signature) {
+                    return false;
+                }
+            }
+        }
         // The type itself, and the first module of each spelling; what comes after that is
-        // found in it. An alias of this unit has a path.
+        // found in it.
         let types = foreign.rows.iter().filter(|row| {
             #[cfg(test)]
             super::steps::tick();
@@ -1071,13 +1094,13 @@ impl Publisher {
     }
 
     /// The names in the path [`Publisher::foreign_path`] writes, the last one
-    /// first and the unit at the end. Not through a module of this unit: `rows::missing`
-    /// has no tree for a unit with one. One binary search of the
-    /// types entered, then 1 step a name.
+    /// first and the unit at the end. `aliases` are `WalkState::alias_names`. One binary
+    /// search of the types entered, then `Publisher::module_components`.
     pub(super) fn components<'s>(
         &mut self,
         scopes: &'s Scopes,
         foreign: &'s ForeignTypes,
+        aliases: &[(u32, u32)],
         type_index: u32,
         names: &mut Vec<Component<'s>>,
     ) {
@@ -1088,7 +1111,8 @@ impl Publisher {
         let declaration = &slot.segment.type_declarations[row.declaration as usize];
         names.push((declared_name(&slot.segment, declaration.path), NOPOS));
         let signature = self.places(row.unit, slot).types[row.declaration as usize];
-        self.module_components(scopes, foreign, (row.unit, signature), row.instance, names);
+        let place = (row.unit, signature);
+        self.module_components(scopes, foreign, aliases, place, row.instance, names);
     }
 
     /// The same of the path that `row` of `ForeignTypes::values` is found by, with the
@@ -1097,6 +1121,7 @@ impl Publisher {
         &mut self,
         scopes: &'s Scopes,
         foreign: &'s ForeignTypes,
+        aliases: &[(u32, u32)],
         row: ForeignValue,
         names: &mut Vec<Component<'s>>,
     ) {
@@ -1108,13 +1133,15 @@ impl Publisher {
         self.module_components(
             scopes,
             foreign,
+            aliases,
             (unit, place.signature),
             row.instance,
             names,
         );
     }
 
-    /// The same of an exception, whose name is `name`. O(1), then 1 step a module.
+    /// The same of an exception, whose name is `name`, that is not found through an alias of
+    /// this unit (`Builder::exception_path`). O(1), then 1 step a module.
     pub(super) fn exception_components<'s>(
         &mut self,
         scopes: &'s Scopes,
@@ -1127,16 +1154,25 @@ impl Publisher {
         let place = self.places(row.unit, slot).extensions[row.extension as usize];
         names.push((name, place.position));
         let module = (row.unit, place.signature);
-        self.module_components(scopes, foreign, module, row.instance, names);
+        self.module_components(scopes, foreign, &[], module, row.instance, names);
+    }
+
+    /// The place an exception of another unit has in its module. O(1).
+    pub(super) fn exception_position(&mut self, scopes: &Scopes, row: ForeignException) -> i32 {
+        let slot = &scopes.units[row.unit as usize];
+        self.places(row.unit, slot).extensions[row.extension as usize].position
     }
 
     /// Those of the module that `signature` of `unit` is the structure of, as `instance`
     /// has it. A module found behind an alias has no known place: its path is another's
-    /// once the alias is followed. The alias itself has its own. 1 step a module.
+    /// once the alias is followed. The alias itself has its own. In place of an alias of
+    /// this unit stands what it is an alias of, to which the lowering would follow it. 1
+    /// step a module and an alias, and one binary search an alias of this unit.
     fn module_components<'s>(
         &mut self,
         scopes: &'s Scopes,
         foreign: &'s ForeignTypes,
+        aliases: &[(u32, u32)],
         (unit, signature): (u32, u32),
         instance: u32,
         names: &mut Vec<Component<'s>>,
@@ -1152,15 +1188,28 @@ impl Publisher {
             let instances = &foreign.instances;
             let module = instances.instances[instance as usize].module;
             let mut name = instances.modules[module as usize];
-            while name.parent != NONE {
+            loop {
                 #[cfg(test)]
                 super::steps::tick();
-                assert!(name.unit != NONE, "an alias declared in this unit");
-                names.push((module_name(name.unit, name.item), NOPOS));
-                name = instances.modules[name.parent as usize];
+                if name.unit != NONE {
+                    if name.parent == NONE {
+                        break (name.unit, name.item);
+                    }
+                    names.push((module_name(name.unit, name.item), NOPOS));
+                    name = instances.modules[name.parent as usize];
+                } else if let Ok(at) = aliases.binary_search_by_key(&name.item, |row| row.0) {
+                    let target = instances.instances[aliases[at].1 as usize].module;
+                    name = instances.modules[target as usize];
+                } else {
+                    let target = Resolved(scopes.binders.payload[name.item as usize]);
+                    if let ResolvedKind::Unit(unit) = target.kind() {
+                        break (unit, NONE);
+                    }
+                    let step = scopes.module_step(target).expect("a module of a unit");
+                    assert!(step.unit != NONE, "no module of this unit has it");
+                    break (step.unit, step.item);
+                }
             }
-            assert!(name.unit != NONE, "an alias declared in this unit");
-            (name.unit, name.item)
         };
         let slot = &scopes.units[unit as usize];
         let places = self.places(unit, slot);
@@ -1180,7 +1229,7 @@ impl Publisher {
 pub(super) type Component<'s> = (&'s str, i32);
 
 /// The last component of a declaration's own path. O(1).
-fn declared_name(segment: &Segment, path: u32) -> &str {
+pub(super) fn declared_name(segment: &Segment, path: u32) -> &str {
     let pools = &segment.signature;
     segment.text(match pools.paths[path as usize] {
         PathRow::Ident(ident) => pools.identifiers[ident as usize].name,
@@ -1480,11 +1529,18 @@ fn write_signature(
                         present: false,
                     },
                 };
+                // Its place, as today's checker writes it in the module around it
+                // (`md_path`): the fingerprint has it.
+                let place = match signed.module {
+                    NONE => path,
+                    around => out.dot(publisher.modules[publisher.own_module(around)].place, name),
+                };
+                publisher.modules[own].place = place;
                 let row = ModuleRow {
                     module_type: push(&mut out.w.rows.module_types, module_type),
                     attributes: out.attributes(&binding.pmb_attributes),
                     loc: out.loc(binding.pmb_loc.0),
-                    path,
+                    path: place,
                 };
                 let declaration = push(&mut out.w.rows.modules, row);
                 out.w.rows.ordered_items.push(SignatureItemRow {
@@ -1710,7 +1766,7 @@ fn write_signature(
 
 /// Of the values of one name in a structure the last is a member; `table` is `None` for the
 /// unit, whose scope is open. 1 step, or one binary search.
-fn is_member(scopes: &Scopes, table: Option<TableId>, binder: Binder) -> bool {
+pub(super) fn is_member(scopes: &Scopes, table: Option<TableId>, binder: Binder) -> bool {
     let Some(table) = table else {
         return exported(scopes, binder).is_some();
     };

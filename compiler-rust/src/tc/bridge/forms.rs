@@ -53,10 +53,19 @@ pub(crate) enum Missing {
     Todo,
     LocalModule,
     Extension,
-    /// A module of the unit, an alias too.
+    /// A module of a unit whose declarations GenType reads.
     Module,
+    /// A module of `%%private(..)`, which no signature has.
+    HiddenModule,
+    /// A value of a module that a later one of its name hides: today's checker puts a
+    /// coercion around such a module (`simplify_signature`,
+    /// compiler/ml/typemod.ml:1263-1282).
+    HiddenMember,
     /// What no function here sees, `Rows::unbridged`.
     Unbridged,
+    /// An exception whose declaration the bridge does not find. No program is known to have
+    /// one; it is a reason, and no panic, because a program that has one is right.
+    UnknownException,
     /// The walk declined the item.
     Item,
     /// A type of another unit that is declared in a module type there, so that no path
@@ -329,6 +338,8 @@ pub(in crate::tc) enum ItemForm<'a> {
     Evaluated(ExprIdx, &'a Attributes),
     Declared(&'a ValueDescription),
     Open(&'a OpenDescription),
+    /// A structure or an alias.
+    Module,
     Exception(&'a ExtensionConstructor),
     /// The codecs of a type (decision 231): `rows::derived` makes their table.
     Derived(DerivedIdx),
@@ -348,10 +359,10 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
         Item::Open(open) => return Ok(ItemForm::Open(open)),
+        Item::Module(_) => return Ok(ItemForm::Module),
         Item::Exception(declared) => return Ok(ItemForm::Exception(declared)),
         Item::Derived(item) => return Ok(ItemForm::Derived(item)),
         Item::Nothing => return Ok(ItemForm::Nothing),
-        Item::Module(_) => Missing::Module,
         Item::Declined(_) => Missing::Item,
     })
 }

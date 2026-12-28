@@ -6,9 +6,10 @@ mod builder;
 mod cases;
 mod derived;
 mod dict;
-mod exceptions;
+pub(in crate::tc) mod exceptions;
 mod expressions;
 mod loops;
+mod modules;
 mod patterns;
 mod promises;
 mod raw;
@@ -17,10 +18,12 @@ mod templates;
 mod written;
 
 use self::builder::Builder;
+pub(crate) use self::modules::has_module;
+use self::modules::{Body, Nested, Place};
 use super::super::graph::NONE;
 use super::super::include::{How, Includes};
 use super::super::names::READ;
-use super::super::scope::{Binder, BinderKind, Scopes};
+use super::super::scope::{Binder, BinderKind, Scopes, TableId};
 use super::super::segment::Segment;
 use super::super::unit::{Checked, Items, Unit, exported};
 use super::forms::{self, Form, ItemForm, Missing, asked};
@@ -35,16 +38,16 @@ use crate::types::Variance;
 use crate::types::asttypes;
 use crate::types::context::TypeContext;
 use crate::types::decl::{
-    ConstructorArguments, Signature, SignatureItem, TypeDeclaration, TypeKind, ValueDescription,
-    ValueKind,
+    ConstructorArguments, ModuleType, Signature, SignatureItem, TypeDeclaration, TypeKind,
+    ValueDescription, ValueKind,
 };
 use crate::types::env::Env;
 use crate::types::path::{NOPOS, Path};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
-    EnvRef, ModuleCoercion, OpenDeclaration, PrimitiveCoercion, Structure, StructureItem,
-    StructureItemDesc, TCoreTypeIdx, TExprIdx, TExtIdx, TVbList, TypedArena,
+    EnvRef, ModuleBinding, ModuleCoercion, OpenDeclaration, PrimitiveCoercion, Structure,
+    StructureItem, StructureItemDesc, TCoreTypeIdx, TExprIdx, TExtIdx, TVbList, TypedArena,
     TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc,
     TypedLabelDeclaration, TypedSignature, TypedSignatureItem, TypedSignatureItemDesc,
     TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
@@ -54,10 +57,12 @@ use crate::types::typemod::{include_external_as_value, primitive_description_fro
 /// What today's checker gives for a unit.
 pub(crate) trait Tree: Sized {
     /// `items` are those of the unit, `signature` what they declare in their order,
-    /// one that a later one hides too; `env` is the environment after them.
+    /// one that a later one hides too; `env` is the environment after them. `modules` are
+    /// the bindings `ItemDesc::Module` names, each taken once.
     fn new(
         check: &mut TypeCheckContext<'_>,
         items: Vec<TypedItem>,
+        modules: &mut [Option<ModuleBinding>],
         signature: Signature,
         env: Env,
     ) -> Self;
@@ -79,6 +84,8 @@ enum ItemDesc {
     Derived(DerivedIdx),
     Evaluated(TExprIdx, ast::Attributes),
     Open(OpenDeclaration),
+    /// The next of the bindings `modules::bindings` made.
+    Module(u32),
     Exception(TExtIdx),
     Attribute(ast::Attribute),
 }
@@ -87,60 +94,77 @@ impl Tree for (Structure, Env) {
     fn new(
         check: &mut TypeCheckContext<'_>,
         items: Vec<TypedItem>,
+        modules: &mut [Option<ModuleBinding>],
         signature: Signature,
         env: Env,
     ) -> Self {
-        let mut typed = Vec::with_capacity(items.len());
-        // The lowering reads it of `exception F = E`.
-        let environment = check.type_ctx.store_typed_env(&env);
-        for item in items {
-            typed.push(StructureItem {
-                str_desc: match item.desc {
-                    ItemDesc::Types(recursive, types) => {
-                        StructureItemDesc::Tstr_type(recursive, types)
-                    }
-                    ItemDesc::Value(value) => {
-                        StructureItemDesc::Tstr_primitive(check.typed.push_value_description(value))
-                    }
-                    ItemDesc::Included(external, declared, value) => {
-                        let inner = SignatureItem::SigValue(external.val_id, declared);
-                        let external = check.typed.push_value_description(external);
-                        let item = StructureItem {
-                            str_desc: StructureItemDesc::Tstr_primitive(external),
-                            str_loc: item.loc,
-                            str_env: EnvRef::NONE,
-                        };
-                        let include =
-                            include_external_as_value(check, &env, item, vec![inner], value);
-                        typed.push(include.expect("a value has its own type"));
-                        continue;
-                    }
-                    ItemDesc::Let(recursive, bindings) => {
-                        StructureItemDesc::Tstr_value(recursive, bindings)
-                    }
-                    ItemDesc::Derived(idx) => StructureItemDesc::Tstr_derived(idx),
-                    ItemDesc::Evaluated(expression, attributes) => {
-                        StructureItemDesc::Tstr_eval(expression, attributes)
-                    }
-                    ItemDesc::Open(open) => StructureItemDesc::Tstr_open(open),
-                    ItemDesc::Exception(declared) => StructureItemDesc::Tstr_exception(declared),
-                    ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
-                },
-                str_loc: item.loc,
-                str_env: environment,
-            });
-        }
-        let structure = Structure {
-            str_items: check.typed.push_structure_items(typed),
-            str_type: signature,
-            str_final_env: EnvRef::NONE,
-        };
-        (structure, env)
+        (structure(check, items, modules, signature, &env), env)
+    }
+}
+
+/// A structure of its items. 1 step an item was counted when it was made.
+fn structure(
+    check: &mut TypeCheckContext<'_>,
+    items: Vec<TypedItem>,
+    modules: &mut [Option<ModuleBinding>],
+    signature: Signature,
+    env: &Env,
+) -> Structure {
+    let mut typed = Vec::with_capacity(items.len());
+    // The lowering reads it of `exception F = E`.
+    let environment = check.type_ctx.store_typed_env(env);
+    for item in items {
+        typed.push(StructureItem {
+            str_desc: match item.desc {
+                ItemDesc::Types(recursive, types) => StructureItemDesc::Tstr_type(recursive, types),
+                ItemDesc::Value(value) => {
+                    StructureItemDesc::Tstr_primitive(check.typed.push_value_description(value))
+                }
+                ItemDesc::Included(external, declared, value) => {
+                    let inner = SignatureItem::SigValue(external.val_id, declared);
+                    let external = check.typed.push_value_description(external);
+                    let item = StructureItem {
+                        str_desc: StructureItemDesc::Tstr_primitive(external),
+                        str_loc: item.loc,
+                        str_env: EnvRef::NONE,
+                    };
+                    let include = include_external_as_value(check, env, item, vec![inner], value);
+                    typed.push(include.expect("a value has its own type"));
+                    continue;
+                }
+                ItemDesc::Let(recursive, bindings) => {
+                    StructureItemDesc::Tstr_value(recursive, bindings)
+                }
+                ItemDesc::Derived(idx) => StructureItemDesc::Tstr_derived(idx),
+                ItemDesc::Evaluated(expression, attributes) => {
+                    StructureItemDesc::Tstr_eval(expression, attributes)
+                }
+                ItemDesc::Open(open) => StructureItemDesc::Tstr_open(open),
+                ItemDesc::Exception(declared) => StructureItemDesc::Tstr_exception(declared),
+                ItemDesc::Module(at) => StructureItemDesc::Tstr_module(
+                    modules[at as usize].take().expect("a module is one item"),
+                ),
+                ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
+            },
+            str_loc: item.loc,
+            str_env: environment,
+        });
+    }
+    Structure {
+        str_items: check.typed.push_structure_items(typed),
+        str_type: signature,
+        str_final_env: EnvRef::NONE,
     }
 }
 
 impl Tree for TypedSignature {
-    fn new(check: &mut TypeCheckContext<'_>, items: Vec<TypedItem>, _: Signature, _: Env) -> Self {
+    fn new(
+        check: &mut TypeCheckContext<'_>,
+        items: Vec<TypedItem>,
+        _: &mut [Option<ModuleBinding>],
+        _: Signature,
+        _: Env,
+    ) -> Self {
         let arena = &mut check.typed;
         let mut typed = Vec::with_capacity(items.len());
         for item in items {
@@ -167,8 +191,9 @@ impl Tree for TypedSignature {
                     ItemDesc::Let(..)
                     | ItemDesc::Derived(_)
                     | ItemDesc::Evaluated(..)
+                    | ItemDesc::Module(_)
                     | ItemDesc::Included(..) => {
-                        unreachable!("an interface has no expression and no `include`")
+                        unreachable!("an interface with one of these is declined")
                     }
                 },
                 sig_env: EnvRef::NONE,
@@ -182,7 +207,8 @@ impl Tree for TypedSignature {
 }
 
 /// Why the unit is not compiled from its rows, or `None` when it is; asked before anything
-/// of it is made, since [`tree`] cannot decline (decision 162). Every item, every node
+/// of it is made, since [`tree`] cannot decline (decision 162). Every item, those of the
+/// modules too, every node
 /// the walk left, every pattern and every descriptor of its types is put to [`forms`], whose
 /// answers [`tree`] is built from. 1 step each, one load of the syntax for an expression,
 /// `Publisher::names_all` and `Checked::report`.
@@ -193,13 +219,24 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
     let tick = || ();
     // `Checked::publish` refuses it, and [`tree`] needs the segment.
     if checked.w.unpublished {
-        return Some(Missing::Module);
+        return Some(Missing::LocalModule);
     }
-    for at in 0..unit.items.len() {
-        tick();
-        if let Err(missing) = forms::item(unit.arena, unit.items.item(unit.arena, at)) {
-            return Some(missing);
+    let ended = &checked.w.ended.structures;
+    for node in std::iter::once(NONE).chain(ended.iter().map(|row| row.node)) {
+        let items = unit.items.inside(unit.arena, node);
+        for at in 0..items.len() {
+            tick();
+            if let Err(missing) = forms::item(unit.arena, items.item(unit.arena, at)) {
+                return Some(missing);
+            }
         }
+    }
+    if let Some(missing) = modules::missing(&checked.scopes, &checked.w) {
+        return Some(missing);
+    }
+    if let Some(missing) = exceptions::missing(&checked.scopes, &checked.decls, &checked.st.foreign)
+    {
+        return Some(missing);
     }
     let rows = &checked.w.rows;
     let own = rows.exprs.iter().zip(0..);
@@ -281,34 +318,86 @@ pub(crate) fn tree<T: Tree>(
     load_units(&checked.scopes, check);
     check.command_line_opens = command_line_opens(&checked.scopes, unit);
     let published = own_signature(segment, ctx);
-    for item in &published {
-        if let SignatureItem::SigType(ident, declared, _) = item {
-            env.add_type(*ident, declared.clone());
-        }
-    }
-    let mut published = published.into_iter();
-    let mut signature = Vec::with_capacity(published.len());
-    let mut items = Vec::with_capacity(unit.items.len());
+    modules::declare(&published, &mut env);
     let split = Types::split(checked.worker(), ctx);
     let held = split.1;
     let mut builder = Builder::new(split, ctx, &mut check.typed, unit.arena, &env);
-    let (mut ends, mut arities) = (held.w.item_ends.iter(), held.w.arities.iter());
+    let mut place = Place::new(unit.items, held.w.bound(NONE), published);
+    // Those around it, and those that have ended, a module after the ones in it.
+    let mut around: Vec<Place<'_>> = Vec::new();
+    let mut nested: Vec<Nested<'_>> = Vec::new();
+    // The values and the modules of `place` and of those around it, for
+    // `Builder::end_member`.
+    let mut members: Vec<(Binder, i32)> = Vec::new();
     // In the order of the walk, those of expressions too.
     let mut opens = held.scopes.opens.iter();
-    let mut exceptions = held.w.extensions.iter();
-    // The values of the items before, in `WalkState::exports`.
-    let mut bound = 0;
-    // The externals, by binder, with their place in `signature` and in the source.
+    // The externals of the unit itself, by binder, with their place in its signature and in
+    // the source.
     let mut externals = Vec::new();
-    for at in 0..unit.items.len() {
+    loop {
         #[cfg(test)]
         crate::tc::steps::tick();
-        let loc = item_loc(unit.items, at);
-        let desc = match asked(forms::item(unit.arena, unit.items.item(unit.arena, at))) {
+        if place.at == place.items.len() {
+            assert!(
+                place.published.next().is_none(),
+                "every published item has its own"
+            );
+            let Some(mut outer) = around.pop() else { break };
+            let module = *outer.modules.next().expect("a binder a module");
+            for (binder, position) in members.drain(place.members..) {
+                #[cfg(test)]
+                crate::tc::steps::tick();
+                builder.end_member(binder, module, position);
+            }
+            let ended = std::mem::replace(&mut place, outer);
+            let body = Body::Structure(ended.made, ended.signature);
+            nested.push(place.end_module(module, body, (unit.arena, nested.len()), &mut members));
+            continue;
+        }
+        let at = place.at;
+        place.at += 1;
+        let (items, is_unit) = (place.items, around.is_empty());
+        let loc = item_loc(items, at);
+        let desc = match asked(forms::item(unit.arena, items.item(unit.arena, at))) {
+            ItemForm::Module => {
+                let &binder = place.modules.as_slice().first().expect("a binder a module");
+                let item = place.published.next().expect("a module is published");
+                let SignatureItem::SigModule(_, declared, _) = &item else {
+                    unreachable!("the items of a publication are in their order")
+                };
+                match &declared.md_type {
+                    ModuleType::MtySignature(inside) => {
+                        let table = TableId(held.scopes.binders.payload[binder.0 as usize]);
+                        let ended = held
+                            .w
+                            .ended
+                            .structures
+                            .partition_point(|row| row.table.0 < table.0);
+                        let node = held.w.ended.structures[ended].node;
+                        let mut inner = Place::new(
+                            unit.items.inside(unit.arena, node),
+                            held.w.bound(ended as u32),
+                            Signature::clone(inside),
+                        );
+                        inner.members = members.len();
+                        place.signature.push(item);
+                        around.push(std::mem::replace(&mut place, inner));
+                    }
+                    ModuleType::MtyAlias(_, target) => {
+                        let body = Body::Alias(**target);
+                        place.modules.next();
+                        place.signature.push(item);
+                        let at = (unit.arena, nested.len());
+                        nested.push(place.end_module(binder, body, at, &mut members));
+                    }
+                    other => unreachable!("{other:?} of a structure or an alias"),
+                }
+                continue;
+            }
             ItemForm::Types(recursive, trees) => {
                 let mut declarations = Vec::with_capacity(trees.len());
                 for tree in trees {
-                    let item = published.next().expect("a type is published");
+                    let item = place.published.next().expect("a type is published");
                     let SignatureItem::SigType(ident, declared, _) = &item else {
                         unreachable!("the items of a publication are in their order")
                     };
@@ -325,7 +414,7 @@ pub(crate) fn tree<T: Tree>(
                     let typed =
                         declaration(builder.typed, unit.arena, tree, (*ident, declared), head);
                     declarations.push(typed);
-                    signature.push(item);
+                    place.signature.push(item);
                 }
                 let recursive = match recursive {
                     true => RecFlag::Recursive,
@@ -334,17 +423,17 @@ pub(crate) fn tree<T: Tree>(
                 ItemDesc::Types(recursive, declarations)
             }
             ItemForm::Declared(tree) => {
-                let end = *ends.next().expect("a row an item") as usize;
-                bound = end;
-                let binder = held.w.exports[end - 1];
+                let end = *place.ends.next().expect("a row an item") as usize;
+                place.bound = end;
+                let binder = place.exports[end - 1];
                 let binders = &held.scopes.binders;
                 let at = binder.0 as usize;
                 let arity = (binders.kind[at] == BinderKind::External)
-                    .then(|| *arities.next().expect("a row an external"));
-                let item = match exported(held.scopes, binder) {
-                    Some(_) => published.next().expect("a value is published"),
+                    .then(|| *place.arities.next().expect("a row an external"));
+                let item = match !is_unit || exported(held.scopes, binder).is_some() {
+                    true => place.published.next().expect("a value is published"),
                     // Decision 169.
-                    None => {
+                    false => {
                         let ty = held.w.schemes[binders.payload[at] as usize].ty;
                         let loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
                         let value = match arity {
@@ -367,10 +456,12 @@ pub(crate) fn tree<T: Tree>(
                 if arity.is_some() {
                     builder.declare(binder, value);
                 }
-                if arity.is_some() {
-                    externals.push((binder, signature.len(), loc));
+                match arity {
+                    Some(_) if is_unit => externals.push((binder, place.signature.len(), loc)),
+                    Some(_) => members.push((binder, NOPOS)),
+                    None => place.member(binder, &mut members),
                 }
-                let included = matches!(unit.items, Items::Implementation(_))
+                let included = matches!(items, Items::Implementation(_))
                     && binders.kind[at] == BinderKind::RelativeExternal;
                 // Today's checker makes the external first and the value second; nothing
                 // but the lowering of the item sees the external.
@@ -412,7 +503,7 @@ pub(crate) fn tree<T: Tree>(
                     Some((_, declared)) => ItemDesc::Included(typed, declared, item.clone()),
                     None => ItemDesc::Value(typed),
                 };
-                signature.push(item);
+                place.signature.push(item);
                 desc
             }
             ItemForm::Open(open) => {
@@ -422,31 +513,34 @@ pub(crate) fn tree<T: Tree>(
                     row.loc == open.popen_loc.0
                 });
                 ItemDesc::Open(OpenDeclaration {
-                    open_path: open_path(held.scopes, row.expect("the walk opened it").path),
+                    open_path: builder.open_path(row.expect("the walk opened it").path),
                     open_txt: open.popen_lid,
                     open_override: open.popen_override,
                     open_attributes: open.popen_attributes.clone(),
                 })
             }
             ItemForm::Exception(tree) => {
-                let &binder = exceptions.next().expect("a binder an exception");
-                let item = published.next().expect("an exception is published");
+                let &binder = place.extensions.next().expect("a binder an exception");
+                let item = place.published.next().expect("an exception is published");
                 let SignatureItem::SigTypext(ident, declared, _) = &item else {
                     unreachable!("the items of a publication are in their order")
                 };
                 debug_assert_eq!(*ident, builder.types.ident(binder));
                 let member = held.scopes.binders.payload[binder.0 as usize];
                 let desc = builder.extension(tree, *ident, member, declared.clone());
-                signature.push(item);
+                place.member(binder, &mut members);
+                place.signature.push(item);
                 ItemDesc::Exception(desc)
             }
-            ItemForm::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
+            ItemForm::Nothing => ItemDesc::Attribute(attribute(items, at).clone()),
             item @ (ItemForm::Values(..) | ItemForm::Derived(_)) => {
-                let end = *ends.next().expect("a row an item") as usize;
-                for &binder in &held.w.exports[bound..end] {
-                    signature.push(match exported(held.scopes, binder) {
-                        Some(_) => published.next().expect("a value is published"),
-                        None => {
+                let end = *place.ends.next().expect("a row an item") as usize;
+                for &binder in &place.exports[place.bound..end] {
+                    place.member(binder, &mut members);
+                    let shown = !is_unit || exported(held.scopes, binder).is_some();
+                    place.signature.push(match shown {
+                        true => place.published.next().expect("a value is published"),
+                        false => {
                             let scheme = held.scopes.binders.payload[binder.0 as usize];
                             let ty = held.w.schemes[scheme as usize].ty;
                             let value = regular(builder.types.convert(ty));
@@ -454,7 +548,7 @@ pub(crate) fn tree<T: Tree>(
                         }
                     });
                 }
-                bound = end;
+                place.bound = end;
                 match item {
                     ItemForm::Values(recursive, bindings) => {
                         ItemDesc::Let(recursive, builder.items(bindings))
@@ -470,19 +564,15 @@ pub(crate) fn tree<T: Tree>(
                 ItemDesc::Evaluated(builder.expression(expression), attributes.clone())
             }
         };
-        items.push(TypedItem { desc, loc });
+        place.made.push(TypedItem { desc, loc });
     }
-    assert!(
-        published.next().is_none(),
-        "every published item has its own"
-    );
     let coercion = unit.has_interface.then(|| {
         coercion(
             ctx,
             unit.arena,
             &mut builder.types,
             held.includes,
-            &signature,
+            &place.signature,
             &externals,
             &env,
         )
@@ -490,15 +580,21 @@ pub(crate) fn tree<T: Tree>(
     let named = builder.types.named();
     drop(builder);
     check.named_types = named;
-    (T::new(check, items, signature, env), coercion)
+    let Place {
+        made, signature, ..
+    } = place;
+    let mut bindings = modules::bindings(check, unit.arena, nested, &env);
+    let tree = T::new(check, made, &mut bindings, signature, env);
+    (tree, coercion)
 }
 
 /// The coercion of the unit to its interface from what the inclusion found (decision
 /// 264), as `compunit` of today's checker gives it. `signature` is the unit's own, and
 /// `externals` its externals by binder with their place in it and in the source, which
-/// the publication may have left out. The unit has no module of
-/// its own ([`missing`]), so no name of one is given its place. 1 step a runtime item of
-/// the interface, and the type of an external it shows as a value.
+/// the publication may have left out. Its list of modules (`id_pos_list`) is empty: the
+/// lowering takes out of it what is a field of the structure (compiler/ml/translmod.ml:340),
+/// and each module of the unit is one. 1 step a runtime item of the interface, and the type
+/// of an external it shows as a value.
 fn coercion(
     ctx: &TypeContext,
     arena: &ParseArena,
@@ -577,24 +673,31 @@ fn command_line_opens(scopes: &Scopes, unit: &Unit<'_>) -> Vec<Path> {
     let opened = scopes.opens[initial - named..initial].iter().map(|open| {
         #[cfg(test)]
         crate::tc::steps::tick();
-        open_path(scopes, open.path)
+        open_path(scopes, open.path, |_| {
+            unreachable!("no module of the unit yet")
+        })
     });
     opened.collect()
 }
 
-/// The path of an open of another unit's module, row `at` of `Scopes::paths`: as the
-/// checker resolved it, through the open it was found by. 1 step a component.
-fn open_path(scopes: &Scopes, mut at: u32) -> Path {
-    let mut names = Vec::new();
+/// The path of an opened module, row `at` of `Scopes::paths`: as the
+/// checker resolved it, through the open it was found by; `own` is the identifier of a
+/// module of this unit. 1 step a component, and one binary search.
+fn open_path(scopes: &Scopes, mut at: u32, own: impl Fn(Binder) -> Ident) -> Path {
+    let (mut names, mut first) = (Vec::new(), NONE);
     while at != NONE {
         #[cfg(test)]
         crate::tc::steps::tick();
         let step = scopes.paths[at as usize];
         names.push(scopes.names.text(step.name));
-        at = step.parent;
+        (first, at) = (at, step.parent);
     }
     let root = names.pop().expect("an open has a path");
-    let mut path = Path::pident(Ident::create_persistent(root));
+    let root = match scopes.own_roots.binary_search_by_key(&first, |row| row.0) {
+        Ok(at) => own(scopes.own_roots[at].1),
+        Err(_) => Ident::create_persistent(root),
+    };
+    let mut path = Path::pident(root);
     while let Some(name) = names.pop() {
         path = Path::pdot_pos(path, name, NOPOS);
     }

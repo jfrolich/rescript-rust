@@ -5,7 +5,7 @@
 
 use super::super::decl::Decls;
 use super::super::expand::TypeTable;
-use super::super::foreign::{ForeignTypes, ForeignValue};
+use super::super::foreign::{ForeignException, ForeignTypes, ForeignValue};
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::super::include::Includes;
 use super::super::name_table;
@@ -36,6 +36,8 @@ pub(crate) struct Types<'a> {
     extras: &'a Extras,
     scopes: &'a Scopes,
     foreign: &'a ForeignTypes,
+    /// `WalkState::alias_names`.
+    aliases: &'a [(u32, u32)],
     publisher: &'a mut Publisher,
     /// By node of the worker: its node in `ctx`, or [`UNMADE`].
     forward: Vec<TypeExprRef>,
@@ -65,6 +67,7 @@ pub(crate) struct Held<'a> {
     pub(crate) annotations: &'a [CoreTypeRow],
     /// `ForeignTypes::values`.
     pub(crate) values: &'a [ForeignValue],
+    pub(crate) foreign: &'a ForeignTypes,
 }
 
 /// O(1): the first stamp no binder of the unit held has.
@@ -101,6 +104,7 @@ impl<'a> Types<'a> {
             types: &c.types,
             annotations: &st.rows,
             values: &st.foreign.values,
+            foreign: &st.foreign,
         };
         let types = Types {
             ctx,
@@ -112,6 +116,7 @@ impl<'a> Types<'a> {
             extras: &c.extras,
             scopes,
             foreign: &st.foreign,
+            aliases: &w.alias_names,
             publisher,
             components: Vec::new(),
             children: Vec::new(),
@@ -245,31 +250,32 @@ impl<'a> Types<'a> {
         Name::new(self.scopes.names.text(name))
     }
 
-    /// The path of a type: an identifier for one of the unit and a predefined one,
-    /// for one of another unit the path it has there or the alias it is spelled
-    /// through. O(1) once known, before that its components.
+    /// The path of a type: an identifier for one of the unit, in a module or named
+    /// through an alias too, and a predefined one, for one of another unit the path it has
+    /// there or the alias it is spelled through. O(1) once known, before that its components.
     pub(crate) fn path(&mut self, type_index: u32) -> Path {
-        let at = type_index as usize;
-        if let Some(path) = self.paths[at] {
+        if let Some(path) = self.paths[type_index as usize] {
             return path;
         }
+        let at = self.foreign.own.declared(type_index) as usize;
         let path = match (
             super::super::decl::PREDEFINED.get(at),
             self.own.get(at).map_or(NONE, |own| own[0]),
         ) {
             (Some(declared), _) => {
-                let stamp = type_index as i32 + 1;
+                let stamp = at as i32 + 1;
                 Path::pident(Ident::new(declared.name, stamp, IdentFlags::NONE))
             }
             (None, NONE) => {
                 self.components.clear();
                 let (scopes, foreign) = (self.scopes, self.foreign);
-                (self.publisher).components(scopes, foreign, type_index, &mut self.components);
+                let (aliases, names) = (self.aliases, &mut self.components);
+                (self.publisher).components(scopes, foreign, aliases, type_index, names);
                 self.joined()
             }
             (None, binder) => Path::pident(self.ident(Binder(binder))),
         };
-        self.paths[at] = Some(path);
+        self.paths[type_index as usize] = Some(path);
         path
     }
 
@@ -290,12 +296,13 @@ impl<'a> Types<'a> {
     pub(crate) fn value_path(&mut self, row: ForeignValue) -> Path {
         self.components.clear();
         let (scopes, foreign) = (self.scopes, self.foreign);
-        (self.publisher).value_components(scopes, foreign, row, &mut self.components);
+        let (aliases, names) = (self.aliases, &mut self.components);
+        (self.publisher).value_components(scopes, foreign, aliases, row, names);
         self.joined()
     }
 
-    /// The path of an exception: of the unit or a predefined one by its `binder`, else
-    /// that of `member`, as [`Types::value_path`] gives a value's. `name` is its own.
+    /// The path of an exception that is not the unit's: a predefined one by its `binder`,
+    /// else that of `member`, as [`Types::value_path`] gives a value's. `name` is its own.
     pub(crate) fn exception_path(
         &mut self,
         binder: Option<Binder>,
@@ -303,25 +310,22 @@ impl<'a> Types<'a> {
         name: name_table::Name,
     ) -> Path {
         match binder {
-            Some(binder) if binder.0 >= self.scopes.frozen.binders => {
-                Path::pident(self.ident(binder))
-            }
             Some(_) => Path::pident(predef::exception(self.scopes.names.text(name))),
             None => {
                 self.components.clear();
                 let (scopes, foreign) = (self.scopes, self.foreign);
                 let row = foreign.exception_of(member).expect("of another unit");
                 let name = scopes.names.text(name);
-                (self.publisher).exception_components(
-                    scopes,
-                    foreign,
-                    row,
-                    name,
-                    &mut self.components,
-                );
+                let names = &mut self.components;
+                (self.publisher).exception_components(scopes, foreign, row, name, names);
                 self.joined()
             }
         }
+    }
+
+    /// `Publisher::exception_position`.
+    pub(crate) fn exception_position(&mut self, row: ForeignException) -> i32 {
+        (self.publisher).exception_position(self.scopes, row)
     }
 
     /// The path of `components`, which it empties.

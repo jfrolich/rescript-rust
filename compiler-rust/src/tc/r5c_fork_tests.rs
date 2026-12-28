@@ -15,6 +15,7 @@ use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::shared_nodes::{merged_fingerprint, without_closed_nodes};
 use super::steps;
 use super::{Declined, Stop};
+use crate::cmi::item_deps::ItemKey;
 use crate::cmi::persistent_env::{
     CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
 };
@@ -55,6 +56,9 @@ pub(super) struct Outcome {
     /// A road may load a unit the other does not when both read an item of it.
     whole: Vec<String>,
     reads: BTreeSet<String>,
+    /// What the build stores of them: of a unit read whole nothing else (`written_interface`,
+    /// rewatch/src/build/incremental.rs).
+    stored: BTreeSet<String>,
     /// What GenType makes of the unit and says of it, when `CompilerOptions` asks.
     gentype: String,
     /// The types of the nodes of the typed tree, those GenType reads apart.
@@ -181,6 +185,15 @@ pub(super) fn outcome(
             .filter(|unit| !read.contains_key(&crate::name::Name::new(unit)))
             .collect(),
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
+        stored: (read.iter())
+            .flat_map(|(unit, keys)| {
+                let whole = keys.contains(&ItemKey::Whole);
+                let keys = keys
+                    .iter()
+                    .filter(move |key| !whole || **key == ItemKey::Whole);
+                keys.map(move |key| format!("{unit} {}", key.to_key_string()))
+            })
+            .collect(),
         gentype,
         types: node_types().expect("the types of an accepted unit"),
     };
@@ -335,6 +348,19 @@ pub(super) fn both_but_for_sharing(
     {
         *old = without_styles(old);
         *new = without_styles(new);
+    }
+    // In place of an alias of the unit the new road has what it stands for
+    // (`Publisher::module_components`), so it reads by name what today's reads with the
+    // whole target. No read may be missing, and what is stored is compared as it is.
+    if let (Ok(old), Ok(new)) = (&old, &mut new)
+        && old.reads.is_subset(&new.reads)
+        && old.stored == new.stored
+    {
+        println!(
+            "reads by name of the new road alone: {}",
+            new.reads.len() - old.reads.len()
+        );
+        new.reads.clone_from(&old.reads);
     }
     if old != new {
         return Err(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}"));
@@ -672,7 +698,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Coercion, LocalModule, Module, Object};
+    use Missing::{Coercion, HiddenMember, HiddenModule, LocalModule, Object};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
@@ -715,9 +741,22 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let g = Far.tag", PolyVariant),
         ("let y = Far.o", Object),
         ("let f = (x: Far.t) => x", PolyVariant),
-        ("module M = {let x = 1}\nlet y = M.x", Module),
-        ("module M = Far\nlet x = 1", Module),
-        ("%%private(let x = 1)\nlet y = x", Module),
+        ("%%private(let x = 1)\nlet y = x", HiddenModule),
+        ("module N = {%%private(let x = 1)\nlet y = x}", HiddenModule),
+        ("module M = {let x = 1\nlet x = 2}", HiddenMember),
+        (
+            "module M = {module N = {let x = 1\nexternal x: int = \"x\"}}",
+            HiddenMember,
+        ),
+        // In a module, at any depth.
+        (
+            "module M = {module N = {let x = #a}\nlet y = 1}",
+            PolyVariant,
+        ),
+        (
+            "module M = {type t = int}\nmodule N = {let f = async (x: M.t) => (x :> int)}",
+            Coercion,
+        ),
         // Below an open, of either kind.
         ("open Far\nlet x = o", Object),
         ("let f = () => {open Far\ntag}", PolyVariant),
@@ -732,7 +771,7 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let f = x => assert((x :> bool))", Coercion),
         ("let f = async p => assert((await p :> bool))", Coercion),
         // An alias publishes nothing, a local one neither.
-        ("let f = () => {module M = Far\n1}", Module),
+        ("let f = () => {module M = Far\n1}", LocalModule),
     ];
     for (text, missing) in texts {
         let _ = kept();
@@ -1442,6 +1481,10 @@ const ASYNC: &[&str] = &[
     "let f = async (p, g) => { let h = %raw(`(x) => x`); g(h(await p)); %raw(`1`) + await p }",
     "let f: promise<string> => promise<string> = async p => `${await p}`\nlet g = async (~a=[...[1]], ~b=`${\"x\"}`, ()) => (a, b)",
     "let f = async (g, h, xs) => { for await x of xs { if await g(x) { break }; for await _ of await h(x) { continue } } }",
+    // In a module, through it and through an alias of it.
+    "module M = {let f = async x => x\nlet g = async p => await f(await p)}\nlet h = async p => await M.g(p)",
+    "module M = {module N = {let f = async (x, y) => (await x, y)}\nlet g = N.f}\nmodule A = M\nlet h = async p => await A.N.f(p, await A.g(p, 1))",
+    "module M = {exception E(int)\nlet x = 1\nlet f = async p => switch await p { | exception E(n) => n | y => y + x }}\nmodule A = M\nlet g = async p => try await M.f(p) catch { | A.E(n) => n }",
 ];
 
 /// The runtime's operators, references, promises, exceptions and spreads.
@@ -1637,6 +1680,417 @@ const OPENS: &[&str] = &[
     "let rec g = n => {open Low\nif n > a { g(a) } else { n }}",
 ];
 
+/// Modules of the unit, on the units of [`opened_units`].
+const MODULES: &[&str] = &[
+    "module M = {let x = 1}",
+    "module M = {let x = 1}\nlet y = M.x",
+    "module M = {}\nlet y = 1",
+    // The places of what is in one: types and externals have none.
+    "module M = {type t = A | B(int)\nlet a = B(1)\nexternal id: 'a => 'a = \"%identity\"\nmodule N = {let b = id(2)\nlet c = (a, b)}\nlet d = N.c\nlet e = N.b}\nlet y = (M.N.c, M.e, M.id(M.d), M.a)",
+    // From inside, from beside and from below.
+    "let x = 1\nmodule M = {let y = x\nlet x = y\nmodule N = {let z = (x, y)}\nlet f = () => N.z}\nlet z = (x, M.x, M.N.z, M.f())",
+    "module M = {module N = {module O = {let x = 1\nlet f = y => (x, y)}\nlet g = O.f}\nlet h = N.O.f(2)}\nlet i = M.N.O.x",
+    // Two of one name, and a value of the name of one in another.
+    "module M = {let x = 1}\nlet a = M.x\nmodule N = {module M = {let x = 2}\nlet b = M.x}\nlet c = (M.x, N.M.x)",
+    "module A = {let x = 1}\nmodule B = {let x = A.x\nlet y = x}\nlet x = (A.x, B.x, B.y)",
+    // Types, their members and patterns.
+    "module M = {type r = {mutable p: int, q?: string}\ntype t = A(r) | C\nlet mk = p => A({p: p})}\nlet f = (x: M.t) => switch x { | A({p}) => p | C => 0 }\nlet g = (r: M.r) => {...r, p: 2}\nlet h = (r: M.r) => { r.p = 3\nr.q }\nlet i = f(M.mk(1))",
+    "module T = {type t = int\ntype u<'a> = {v: 'a, w: t}\nmodule S = {type t = u<string>\nlet s: t = {v: \"\", w: 1}}}\nlet y: T.S.t = {...T.S.s, w: 2}\ntype z = T.u<T.t>",
+    "module M = {@unboxed type t = I(int) | S(string)\n@as(\"x\") type u = @as(1) X | @as(\"y\") Y\nlet a = (I(1), X)}\nlet f = x => switch x { | M.I(n) => n | S(_) => 0 }",
+    // Externals, `@inline`, functions.
+    "module M = {@module(\"./m\") external f: (~a: int=?, int) => int = \"f\"\n@val external v: int = \"v\"\n@inline let c = 7\n@inline let i = x => (x, x)\nlet g = f(~a=1, v)}\nlet y = M.f(2)\nlet z = (M.v, M.c, M.i(3), M.f)",
+    "external ignore: 'a => unit = \"%ignore\"\nmodule M = {let rec f = x => g(x)\nand g = x => f(x)\nlet (a, b) = (1, 2)\nlet _ = f\nlet () = ignore(a)\nignore(b)}\nlet h = (M.f, M.g, M.a, M.b)",
+    "module M = {let f = (~a, ~b=1, ()) => (a, b)}\nlet g = M.f(~a=2, ())\nlet h = M.f(~b=2, ...)",
+    // What is never read, and what has effects.
+    "type r = {mutable v: int}\nmodule M = {let x = {v: 1}\nx.v = 2}\nmodule N = {let f = () => M.x.v}",
+    "@a module M = @b {@@c\n@d let x = 1}\n@@e",
+    // Opened.
+    "module M = {type t = A | B\nlet a = 1\nmodule N = {let deep = A}}\nopen M\nlet x = (a, A)\nopen N\nlet y = deep\nlet f = () => {open M.N\ndeep}",
+    "module M = {module N = {let a = 1}\nopen N\nlet b = a\nlet f = () => {open N\na}}\nlet c = {open M\n(b, f())}",
+    "open Low\nmodule M = {open In\nlet x = (a, deep)\ntype v = t}\nlet y: M.v = A",
+    // Aliases: of a unit, of a module of one, and of one's own; types through each.
+    "module L = Low",
+    "module L = Low\nlet x = L.a\nlet y = L.In.deep\nlet f = (r: L.r) => r.p\nlet z: L.t = B(1)",
+    "module I = Low.In\nlet x = (I.deep, I.D(1))\nlet f = x => switch x { | I.D(n) => n | E => 0 }",
+    "module H = High\nlet x = (H.Same.a, H.Inner.deep)\nmodule S = H.Same\nlet y: S.t = S.A",
+    "module M = {module L = Low\nmodule I = L.In\nlet x = I.deep}\nlet y = (M.L.a, M.I.deep, M.x)\nmodule N = M.L\nlet z = N.make().p",
+    "module M = {type t = A\nlet x = A\nmodule K = {let k = 1}}\nmodule N = M\nlet y: N.t = N.x\nmodule O = N.K\nlet z = (O.k, N.K.k)",
+    "module L = Low\nopen L\nlet x = a\nlet f = () => {open L.In\ndeep}",
+    // Written paths, for what the unit reads: in a declaration, an external, around an
+    // expression and a pattern, at a parameter and a result, through each kind of alias.
+    "module L = Low\ntype a = L.r\ntype b = {c: L.t, d: L.In.u}\nexternal g: L.In.u => L.t = \"g\"\nlet f = (x: L.t): L.In.u => switch x { | A => D(1) | B(_) => E }",
+    "module H = High\ntype a = H.Same.t\nlet x: H.Inner.u = E\nlet f = x => switch x { | (y: H.Same.r) => y.p }",
+    "module M = {module I = High.Inner\ntype t = I.u\nmodule N = {type v = array<I.u>\nlet x: v = []}}\ntype w = M.I.u\nlet y: M.N.v = [M.I.E]\nlet z = (M.I.D(1): M.t)",
+    "module M = {module S = High.Same}\nmodule N = M.S\nlet x: N.t = N.A\nlet f = (r: N.r) => r.p\nlet g = () => {let y: M.S.t = A\ny}",
+    "module M = {type t = Low.t\ntype r = High.Same.r}\nlet x: M.t = Low.A\nlet f = (r: M.r) => {...r, p: 1}",
+    "module M = {open Low\ntype v = In.u\nlet x: t = A}\nlet y: M.v = Low.In.E",
+    // No value is read through it: whether the unit is imported.
+    "module L = Low\ntype t = L.t",
+    // Two written types around one expression, the inner one lost with its node.
+    "module L = Low\nmodule M = {type t = L.t}\nlet x = ({(A: L.t)}: M.t)\nmodule I = L.In\nlet y = ({(E: I.u)}: Low.In.u)",
+    // A template, and raw code, which the parser makes a module of its own.
+    "module M = {let x = \"a\"\nlet t = `b${x}`\nlet r: int = %raw(\"1\")\nmodule N = {let f = () => (t, r)}}\nlet y = (M.t, M.r, M.N.f())",
+    // Exceptions: the place of what is after one, one from inside, beside, below and through
+    // an alias, before and after its module has ended, and one of its name in another.
+    "module M = {exception E(int)\nlet a = 1\nexception F = E\nlet b = E(2)\nlet f = x => switch x { | E(n) => n | F(_) => a | _ => 0 }}\nlet y = (M.a, M.b, M.E(3), M.F(4))\nlet g = x => switch x { | M.E(n) => n | _ => M.f(x) }\nmodule N = M\nlet z = N.E(5)\nexception G = N.F",
+    "module M = {module N = {exception E\nexception D(string)}\nlet x = N.E\nexception E = N.E\nmodule O = {exception E\nlet y = E}}\nlet z = [M.x, M.E, M.N.E, M.O.E, M.O.y, M.N.D(\"\")]\nopen M.N\nlet w = (E, D(\"a\"))",
+    // One that is named before the module around its own has ended, and after.
+    "module M = {module N = {exception E(int)\nexception D}\nmodule A = N\nlet x = (N.E(1), A.E(2), A.D)\nlet f = e => switch e { | A.E(n) => n | N.D => 1 | _ => 0 }}\nlet y = (M.N.E(3), M.A.E(4), M.A.D, M.N.D)\nexception F = M.A.E\nmodule B = M.A\nlet g = e => switch e { | B.E(n) => n | M.N.E(n) => n + 1 | F(n) => n | _ => 0 }",
+    "module M = {type t = A(int)\nmodule N = {exception E(t)\nlet x = E(A(1))}\nmodule K = N\nlet x = switch K.E(A(2)) { | N.E(A(n)) => n | _ => 0 }}\nlet y = switch M.K.E(M.A(3)) { | M.N.E(M.A(n)) => n | _ => 0 }",
+    // One exception by two paths is two cases of a match, with an argument and without.
+    "module M = {exception E(int)\nexception D}\nmodule A = M\nmodule B = A\nlet f = e => switch e { | M.E(n) => n | A.E(n) => n + 1 | B.E(n) => n + 2 | M.D => 3 | A.D => 4 | B.D => 5 | A.D => 6 | _ => 0 }\nopen B\nlet g = e => switch e { | E(n) => n | B.E(n) => n + 1 | M.E(n) => n + 2 | D => 3 | A.D => 4 | _ => 0 }",
+    "module M = {module N = {exception E(int)\nexception D}\nmodule K = N\nlet f = e => switch e { | N.E(n) => n | K.E(n) => n + 1 | N.D => 2 | K.D => 3 | _ => 0 }}\nmodule A = M\nmodule C = A.K\nlet g = e => switch e { | M.N.E(n) => n | M.K.E(n) => n + 1 | A.N.E(n) => n + 2 | A.K.E(n) => n + 3 | C.E(n) => n + 4 | _ => 0 }",
+    "exception E\nmodule M = {let a = E\nexception E(int)\nlet b = E(1)\nlet f = () => {exception E(string)\nE(\"\")}}\nlet c = (E, M.E(1))",
+    // A function of a module that has ended, called with labels left out: what the call
+    // makes of it is named by the path.
+    "module M = {let f = (~a, ~b=1, c) => a + b + c}\nlet g = M.f(~a=1, ...)\nlet x = (g(3), M.f(~b=5, ~a=1, 0))",
+    "module M = {module N = {let f = (~a, ~b=1, c) => a + b + c}\nlet g = N.f(~a=1, ...)}\nmodule A = M\nlet x = (M.N.f(~b=2, ~a=1, 3), A.N.f(~a=1, ...), M.g(1))",
+];
+
+/// What a module can hold, and an expression that reads it, where `%` is the path to the
+/// module with a dot, or nothing; whether the new road has a form for it.
+const HELD: &[(&str, &str, bool)] = &[
+    ("exception D", "%D", true),
+    (
+        "exception E(int)",
+        "switch %E(1) { | %E(n) => n | _ => 0 }",
+        true,
+    ),
+    (
+        "type q = Q(int)\nexception G(q)",
+        "switch %G(%Q(1)) { | %G(%Q(n)) => n | _ => 0 }",
+        true,
+    ),
+    ("exception E(int)\nexception F = E", "(%F(1), %E(2))", true),
+    (
+        "type t = A | B(int)",
+        "switch %B(1) { | %B(n) => n | %A => 0 }",
+        true,
+    ),
+    (
+        "type r = {mutable f: int, g?: string}",
+        "({%f: 1}: %r).%f",
+        true,
+    ),
+    (
+        "type p<'a> = {a: 'a}\nlet v = {a: 1}",
+        "{...%v, %a: \"\"}",
+        true,
+    ),
+    ("@val external x: int => int = \"x\"", "(%x(1), %x)", true),
+    (
+        "@module(\"./m\") external y: int => int = \"y\"",
+        "(%y(1), %y)",
+        true,
+    ),
+    (
+        "module In = {type u = U\nlet v = U\nexception I(u)}",
+        "(%In.v, (%In.U: %In.u), %In.I(%In.U))",
+        true,
+    ),
+    (
+        "module In = {let v = 1}\nmodule K = In",
+        "(%K.v, %In.v)",
+        true,
+    ),
+    ("type t = A\nlet v = A\nlet f = (x: t) => x", "%f(%v)", true),
+    (
+        "@inline let c = 7\n@inline let d = x => (x, x)",
+        "(%c, %d(1))",
+        true,
+    ),
+    // Types with two names, of a base type, of a closed one and of one with parameters.
+    (
+        "type n = int\ntype m = n\nlet v: m = 1",
+        "((%v: %n), (1: %m))",
+        true,
+    ),
+    (
+        "type c = array<int>\nlet v: c = [1]\nexternal w: c => c = \"%identity\"",
+        "(%w(%v): %c)",
+        true,
+    ),
+    (
+        "type t = A(int)\ntype s = t = A(int)\nlet v: s = A(1)",
+        "switch %v { | %A(n) => (n, (%v: %t)) }",
+        true,
+    ),
+    (
+        "type p<'a> = {a: 'a}\ntype s = p<int>\nlet v: s = {a: 1}",
+        "((%v: %p<int>).%a, (%v: %s))",
+        true,
+    ),
+    // Without a form.
+    ("type x = ..\ntype x += X(int)", "%X(1)", false),
+    (
+        "type i = I({g: int})",
+        "switch %I({g: 1}) { | %I({g}) => g }",
+        false,
+    ),
+];
+
+/// Everything a module can hold, read through every kind of path and from every place: in
+/// the module itself, after it but in the module around it, and after that one. What is made
+/// of an item must not outlive the path it has in one of these.
+#[test]
+fn whatever_a_module_holds_is_read_through_every_path() {
+    let library = opened_units();
+    let mut wrong = Vec::new();
+    let mut read = 0;
+    for &(held, read_as, form) in HELD {
+        let read_by = |path: &str| read_as.replace('%', path);
+        let opened = |path: &str| format!("{{open {path}\n{}}}", read_as.replace('%', ""));
+        // What stands beside the module, what is read there and what is read after the
+        // module around it.
+        let ways = [
+            (
+                "",
+                read_by("M."),
+                format!(
+                    "module T = O.M\nlet a = {}\nlet b = {}",
+                    read_by("O.M."),
+                    read_by("T.")
+                ),
+            ),
+            (
+                "module A = M",
+                read_by("A."),
+                format!(
+                    "module T = O.A\nlet a = {}\nlet b = {}",
+                    read_by("O.A."),
+                    read_by("T.")
+                ),
+            ),
+            (
+                "module A = M\nmodule B = A",
+                read_by("B."),
+                format!(
+                    "module T = O.B\nmodule U = T\nlet a = {}\nlet b = {}",
+                    read_by("O.B."),
+                    read_by("U.")
+                ),
+            ),
+            (
+                "",
+                opened("M"),
+                format!(
+                    "let a = {}\nopen O.M\nlet b = {}",
+                    opened("O.M"),
+                    read_by("")
+                ),
+            ),
+            (
+                "module A = M",
+                opened("A"),
+                format!(
+                    "let a = {}\nopen O.A\nlet b = {}",
+                    opened("O.A"),
+                    read_by("")
+                ),
+            ),
+            (
+                "module I = {include M}",
+                read_by("I."),
+                format!("let a = {}", read_by("O.I.")),
+            ),
+        ];
+        for (at, (beside, inner, after)) in ways.iter().enumerate() {
+            for places in 1..8 {
+                let of = |place: u32, text: String| {
+                    if places & place != 0 {
+                        text
+                    } else {
+                        String::new()
+                    }
+                };
+                let text = format!(
+                    "module O = {{module M = {{{held}\n{}}}\n{beside}\n{}}}\n{}",
+                    of(1, format!("let i = {}", read_by(""))),
+                    of(2, format!("let j = {inner}")),
+                    of(4, after.clone()),
+                );
+                let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+                let road = match form && at < 5 {
+                    true => Road::New,
+                    false => Road::Old,
+                };
+                read += 1;
+                match compared(&library.registry, options, false, &text, None) {
+                    Ok(taken) if taken == road => {}
+                    Ok(_) => wrong.push(format!("{text}\n--- by the other road, {:?}", kept())),
+                    Err(difference) => wrong.push(difference),
+                }
+            }
+        }
+    }
+    println!("{read} programs");
+    none_differs(&wrong);
+}
+
+/// Below `-no-alias-deps`, as the runtime is built, a unit that is only given a name is not
+/// loaded (compiler/ml/env.ml:1136); one of which a member is read is. Without the flag, then
+/// with it. What a build records of a unit that is not of the runtime does not depend on it:
+/// the name takes the whole unit (`unit_reads`), so no change is missed. Of the runtime only
+/// the loaded units are recorded.
+#[test]
+fn a_name_for_a_unit_reads_it_when_a_member_is_read() {
+    let mut library = opened_units();
+    let old = "@@deprecated(\"gone\")\nlet v = 1";
+    let plain = options(CheckerChoice::Old, &["Pervasives"], "-a");
+    library.add("Gone", old, &plain).expect("a library");
+    let mut wrong = Vec::new();
+    for (text, without, units) in [
+        ("module A = Low", &["Low"][..], &[][..]),
+        (
+            "module A = Low\nmodule B = A\nmodule M = {module C = B}",
+            &["Low"][..],
+            &[][..],
+        ),
+        (
+            "module A = Low\nmodule B = High",
+            &["High", "Low"][..],
+            &[][..],
+        ),
+        ("module A = Low.In", &["Low"][..], &["Low"]),
+        ("module A = Low\nmodule B = A.In", &["Low"][..], &["Low"]),
+        ("module A = Low\nlet x = A.a", &["Low"][..], &["Low"]),
+        ("module A = Low\nlet x: A.t = B(1)", &["Low"][..], &["Low"]),
+        (
+            "module A = Low\nopen A\nlet x = make()",
+            &["Low"][..],
+            &["Low"],
+        ),
+        (
+            "module A = High\nlet x = A.Same.a",
+            &["High", "Low"][..],
+            &["High", "Low"],
+        ),
+        (
+            "module A = High\nmodule B = A.Same",
+            &["High"][..],
+            &["High"],
+        ),
+        (
+            "module Low = {let a = 2}\nmodule A = Low\nlet x = A.a",
+            &[][..],
+            &[],
+        ),
+        ("let y = Low.a\nmodule A = Low", &["Low"][..], &["Low"]),
+        ("module A = Gone", &["Gone"][..], &[][..]),
+    ] {
+        for transparent in [false, true] {
+            for warnings in ["-a", "+a-32-60"] {
+                let mut options = options(CheckerChoice::Old, &["Pervasives"], warnings);
+                options.transparent_modules = transparent;
+                let same = compared(&library.registry, options.clone(), false, text, None);
+                match same {
+                    Ok(Road::New) => {}
+                    Ok(_) if warnings != "-a" => {}
+                    Ok(_) => wrong.push(format!("{text}\n--- by the old road, {:?}", kept())),
+                    Err(difference) => wrong.push(difference),
+                }
+                if warnings != "-a" {
+                    continue;
+                }
+                let expected: BTreeSet<&str> = match transparent {
+                    true => units.iter().copied().collect(),
+                    false => without.iter().copied().collect(),
+                };
+                for checker in [CheckerChoice::Old, CheckerChoice::New] {
+                    options.checker = checker;
+                    let done = compile_source_in_process(
+                        text,
+                        "Case.res",
+                        "Case",
+                        &options,
+                        &library.registry,
+                        false,
+                        None,
+                    );
+                    done.expect("it compiles");
+                    let loaded = read().0;
+                    let mut loaded: BTreeSet<_> = loaded.iter().map(String::as_str).collect();
+                    loaded.remove("Pervasives");
+                    if loaded != expected {
+                        wrong.push(format!(
+                            "{text}\n--- {checker:?}, transparent: {transparent}, loads {loaded:?}, not {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// A fault of today's checker (CHECKER_DEPARTURES, AA-1): below an alias of an alias in a
+/// module of the unit it names a type by what the alias stands for. The new checker names it
+/// as OCaml does. When today's is repaired this test fails: then it is to be a program of
+/// [`MODULES`].
+#[test]
+fn a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault() {
+    let library = Library::new(&[(
+        "Low",
+        "module M2 = {type q = int\nlet z: q = 7}\nmodule A1 = M2\nmodule M0 = {module A0 = A1}\nmodule A2 = M0.A0",
+    )]);
+    let text = "module M1 = {module A1 = Low.A2\nmodule A4 = A1}\nlet x = try {let a: M1.A4.q = 7\n(a: int)} catch { | _ => M1.A4.z }";
+    let of = |checker| {
+        let options = options(checker, &[], "-a");
+        let (outcome, _) = outcome(&library.registry, &options, false, text).expect("it compiles");
+        outcome
+    };
+    let old = of(CheckerChoice::Old);
+    let _ = compiled();
+    let new = of(CheckerChoice::New);
+    assert!(compiled(), "by the new road");
+    assert_eq!(old.javascript, new.javascript);
+    let lines = old.signature.lines().zip(new.signature.lines());
+    let differ: Vec<_> = lines.filter(|(old, new)| old != new).collect();
+    assert_eq!(
+        differ,
+        [
+            ("  let x: Low.M2.q", "  let x: M1.A4.q"),
+            ("value x: &0(Low.M2.q)", "value x: &0(^M1.A4.q)"),
+        ]
+    );
+}
+
+/// A fault of today's checker (CHECKER_DEPARTURES, AA-2): below `-no-alias-deps` it says of a
+/// unit that is deprecated, and has only been given a name, that it is, once a member is read
+/// through the name. OCaml and the new checker say nothing (compiler/ml/env.ml:1136-1140).
+/// When today's is repaired this test fails: then the program belongs in
+/// [`a_name_for_a_unit_reads_it_when_a_member_is_read`].
+#[test]
+fn a_member_of_a_deprecated_unit_behind_its_name_has_todays_fault() {
+    let mut library = opened_units();
+    let plain = options(CheckerChoice::Old, &["Pervasives"], "-a");
+    let gone = "@@deprecated(\"gone\")\nlet v = 1";
+    library.add("Gone", gone, &plain).expect("a library");
+    let of = |checker| {
+        let mut options = options(checker, &["Pervasives"], "+a-32-60");
+        options.transparent_modules = true;
+        let text = "module A = Gone\nlet x = A.v";
+        let (outcome, _) = outcome(&library.registry, &options, false, text).expect("it compiles");
+        outcome
+    };
+    let old = of(CheckerChoice::Old);
+    let _ = compiled();
+    let new = of(CheckerChoice::New);
+    assert!(compiled(), "by the new road");
+    assert!(old.warnings.contains("deprecated: module Gone"), "{old:?}");
+    assert_eq!(new.warnings, "");
+    assert_eq!(old.signature, new.signature);
+    assert_eq!(old.javascript, new.javascript);
+    assert_eq!(old.stored, new.stored);
+}
+
+/// Structures and aliases, in both kinds of module and below an open of the command line.
+#[test]
+fn a_module_of_the_unit_compiles_as_todays() {
+    let opens: [&[&str]; 2] = [&["Pervasives"], &["Pervasives", "Low"]];
+    compile_as_todays(&opened_units(), &opens, MODULES);
+}
+
 fn opened_units() -> Library {
     Library::new(&[
         ("Pervasives", OPERATORS),
@@ -1781,6 +2235,11 @@ const EXCEPTIONS: &[&str] = &[
     "let x = Far.E\nlet f = g => try g() catch { | Far.E => 1 | Far.M.P(n, _) => n | Near.F(_) => 2 }",
     "exception F = Far.E\nexception G = Near.P\nlet x = [F, G(1, Far.t), Near.P(2, Far.t), Far.M.P(3, Far.t)]\nlet f = e => switch e { | F => 1 | G(n, _) => n | _ => 0 }",
     "let f = g => switch g() { | exception Far.M.F(s) => s | exception (Near.F(s) | Failure(s)) => s | s => s }",
+    // One of another unit through an alias of this one is another case than by its own path.
+    "module L = Far\nmodule K = L.M\nlet f = e => switch e { | K.F(s) => (s, 1) | L.M.F(s) => (s, 2) | Far.M.F(s) => (s, 3) | L.E => (\"\", 4) | Far.E => (\"\", 5) | _ => (\"\", 6) }\nlet x = [K.F(\"\"), L.E, Far.M.F(\"\")]",
+    "module P = {let z = 1\nmodule L = Far\nmodule K = L.M}\nmodule O = P.L\nexception G = P.K.P\nlet f = e => switch e { | P.K.P(n, _) => n | O.M.P(n, _) => n + 1 | Far.M.P(n, _) => n + 2 | O.E => 3 | P.L.E => 4 | _ => 0 }",
+    // One that is made before its module has ended and named after.
+    "module M = {let z = 1\nexception E(int)\nlet a = E(1)\nlet f = e => switch e { | E(n) => n | _ => 0 }}\nlet b = M.E(2)\nlet f = e => switch e { | M.E(n) => n + M.f(e) | _ => 0 }",
 ];
 
 #[test]
@@ -2680,6 +3139,19 @@ fn an_implementation_and_its_interface_compile_as_todays() {
             "let y = Case.one",
             None,
         ),
+        // Modules that are not shown, before and after what is.
+        (
+            "let y: int\nlet z: int",
+            "module M = {let x = 1}\nlet y = M.x\nmodule N = {module O = M\nlet w = O.x}\nlet z = N.w",
+            "let y = Case.y",
+            None,
+        ),
+        (
+            "type t\nlet a: t",
+            "module M = {type t = A\nlet a = A}\ntype t = M.t\nlet a = M.a",
+            "let y = Case.a",
+            None,
+        ),
         // A name JavaScript does not have.
         ("let \\\"a-b\": int", "let \\\"a-b\" = 1", "let y = 1", None),
         (
@@ -2844,7 +3316,7 @@ fn a_unit_that_is_not_accepted_takes_the_old_road() {
             "type t = int\ntype t = int",
             Some("Multiple definition of the type name t"),
         ),
-        ("module M = {type t = int}", None),
+        ("module M: {type t} = {type t = int}", None),
         (
             "external f: No.t = \"%a\"",
             Some("The module or file No can't be found."),
@@ -2887,7 +3359,7 @@ fn linear() {
         .expect("a library");
     let registry = library.registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 26] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 30] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -2923,6 +3395,23 @@ fn linear() {
         }),
         ("opens", &|at| {
             format!("open Low\nlet x{at} = {{open Low\na}}\n")
+        }),
+        ("modules", &|at| {
+            format!(
+                "module M{at} = {{type t = A\nmodule N = {{let a = A}}\nmodule L = Low}}\nlet x{at} = (M{at}.N.a, M{at}.L.a)\n"
+            )
+        }),
+        ("exceptions of modules", &|at| {
+            format!("module M{at} = {{exception E\nlet a = E}}\nlet x{at} = (M{at}.E, M{at}.a)\n")
+        }),
+        ("exceptions under an alias", &|at| {
+            format!(
+                "module M{at} = {{exception E(int)}}\nmodule A{at} = M{at}\nlet x{at} = (A{at}.E(1), M{at}.E(2))\n"
+            )
+        }),
+        ("values of a module", &|at| match at {
+            0 => "module M = {\nlet v0 = 1\n".to_string(),
+            _ => format!("let v{at} = v0\n"),
         }),
         ("async functions", &|at| {
             format!("let f{at} = async p => await p\n")
@@ -2986,7 +3475,7 @@ fn linear() {
                 "array of spreads" | "array after a spread" => text.push(']'),
                 "template" => text.push('`'),
                 "elements" => text.push(']'),
-                "statements" | "awaits" => text.push_str("}\n"),
+                "statements" | "awaits" | "values of a module" => text.push_str("}\n"),
                 _ => {}
             }
             println!("{shape} {n}");
@@ -2997,8 +3486,16 @@ fn linear() {
             })
         });
         println!("{shape}: {small} {large}");
+        // Whether a value of a module is hidden is asked by `rows::missing` and by the
+        // publication: a binary search of the module's members each, which has at most this
+        // many steps. All other steps of the shape are linear, as every other shape is whole.
+        let searches = |values: u64| match shape {
+            "values of a module" => 2 * values * u64::from(values.ilog2() + 1),
+            _ => 0,
+        };
         // What a unit costs whatever its size is no part of a line.
-        assert!(large <= 10 * small + 1_000, "{shape}: {small} {large}");
+        let bound = 10 * (small - searches(1_000)) + searches(10_000) + 1_000;
+        assert!(large <= bound, "{shape}: {small} {large}");
     }
 }
 

@@ -30833,3 +30833,53 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   equal. *Not shown:* that no message of a program that is refused prints the other name.
   To be settled, by a repair or a reason, before a reader of the types of nodes takes the tree
   of the new checker.
+
+## AA — what an alias in a unit says
+
+Both are faults of today's checker. The new one answers as OCaml does, and
+`RESCRIPT_CHECKER=both` reports a unit that has one of them.
+
+- **AA-1, today's fault, repaired by the work on aliases of units.** Below an alias of an alias
+  in a module of the unit, today's checker publishes a type by what the alias stands for:
+
+  ```rescript
+  // Low.res
+  module M2 = {type q = int
+  let z: q = 7}
+  module A1 = M2
+  module M0 = {module A0 = A1}
+  module A2 = M0.A0
+  // Case.res
+  module M1 = {module A1 = Low.A2
+  module A4 = A1}
+  let x = try {let a: M1.A4.q = 7
+  (a: int)} catch { | _ => M1.A4.z }
+  ```
+
+  | | The type of `x` |
+  |---|---|
+  | OCaml | `Case.M1.A4.q` |
+  | New checker | `Case.M1.A4.q` |
+  | Today's checker | `Low.M2.q` |
+
+  With one alias, or with both outside a module, the three agree. The JavaScript is equal. Two of
+  4,248 generated programs of several units differed so. Who can see it: the name of the type in
+  an error or in the editor, and the fingerprint of the unit. Held by
+  `a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault`.
+
+- **AA-2, today's fault, to be repaired.** Below `-no-alias-deps` a unit that is only given a name
+  is not read, and nothing is said of its deprecation (compiler/ml/env.ml:1136-1140):
+
+  ```rescript
+  // Gone.res
+  @@deprecated("gone")
+  let v = 1
+  // Case.res
+  module A = Gone
+  let x = A.v
+  ```
+
+  Without the flag all three say at `Gone` in `module A = Gone` that the module is deprecated.
+  With it OCaml and the new checker say nothing. Today's checker says nothing without the second
+  line, and warns with it. Held by
+  `a_member_of_a_deprecated_unit_behind_its_name_has_todays_fault`.

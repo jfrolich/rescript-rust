@@ -17035,8 +17035,11 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     the walk asks only for the unit of the two (134), so their externals are looked up there once a unit, and a unit
     whose `Primitive_promise` has other values by these names takes the old road (`Missing::Async`).
     `dict{..}` (`Form::Dict`), loops with `break` and `continue` (`Form::Loop`), `try` (`Form::Try`) and
-    exceptions (`Form::LetException`, `ItemForm::Exception`, the constructor and the cases of one). An exception of
-    the unit has the path of its binder, one of another unit that of its declaration. `exception F = E` has types of
+    exceptions (`Form::LetException`, `ItemForm::Exception`, the constructor and the cases of one). An exception
+    has the path it is written by, with the aliases in it: `M.E` and `A.E` after `module A = M` are two cases of a
+    match, which compares paths (`Path.same`, compiler/ml/types.ml:301). So each has a row
+    (`Decls::aliased_exceptions`), and a match on one reads it through what the alias stands for.
+    `exception F = E` has types of
     its own (compiler/ml/typedecl.ml:1704); which `E` it is `Rows::rebinds` says.
     *Templates* (`Form::Template`, `Form::Tagged`, `rows/templates.rs`): the values are the children, the tag
     before them. The text comes from the parse tree: of a template decoded, which the walk checked, of a

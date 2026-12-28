@@ -3,6 +3,7 @@
 
 use super::super::super::foreign::ForeignValue;
 use super::super::super::graph::NONE;
+use super::super::super::publication::declared_name;
 use super::super::super::scope::{Binder, BinderKind, Resolved, ResolvedKind};
 use super::super::super::walk::rows::{CallRow, PromiseRow};
 use super::super::members::Descriptions;
@@ -14,7 +15,7 @@ use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, PatIdx};
 use crate::types::context::TypeContext;
 use crate::types::decl::{ConstructorDescription, LabelDescription, ValueDescription, ValueKind};
 use crate::types::env::Env;
-use crate::types::path::Path;
+use crate::types::path::{NOPOS, Path};
 use crate::types::typedtree::{EnvRef, TExprIdx, TPatIdx, TypedArena};
 use std::sync::Arc;
 
@@ -36,10 +37,18 @@ pub(super) struct Builder<'b, 'a> {
     /// The externals that `async` and `await` call, by `promises::Primitive`.
     pub(super) promises: [Option<Arc<ValueDescription>>; 2],
     /// By member, once an exception is asked for: the binder of one of the unit or a
-    /// predefined one, else [`NONE`], and the description once it is made.
-    pub(super) exceptions: Vec<(u32, Option<Arc<ConstructorDescription>>)>,
+    /// predefined one, else [`NONE`], and the description once it is made, with what
+    /// `ended` was then.
+    pub(super) exceptions: Vec<(u32, u32, Option<Arc<ConstructorDescription>>)>,
+    /// How many members of modules that have ended there are. The path of an exception is
+    /// another once a module around it has ended. No program is known whose output depends on
+    /// it: it keeps the tree from naming an identifier outside the module that binds it.
+    pub(super) ended: u32,
     /// Of every identifier that is no external: nobody reads more of it.
     regular: Arc<ValueDescription>,
+    /// By binder, for a value or a module of a module that has ended: that module and the
+    /// place it has there at run time. Empty for a unit without a module.
+    members: Vec<(u32, i32)>,
     /// `Rows::calls` by node; of a node typed twice the last row is last.
     calls: Vec<CallRow>,
     /// `Rows::promises` by node; of a node typed twice the last row is last.
@@ -73,12 +82,17 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         #[cfg(test)]
         calls.iter().for_each(|_| crate::tc::steps::tick());
         calls.sort_by_key(|call| call.node.0);
+        let members = match held.w.ended.structures.is_empty() {
+            true => 0,
+            false => held.scopes.binders.kind.len(),
+        };
         let mut promise_rows = held.w.rows.promises.clone();
         #[cfg(test)]
         promise_rows.iter().for_each(|_| crate::tc::steps::tick());
         promise_rows.sort_by_key(|row| row.node.0);
         Builder {
             ctx,
+            members: vec![(NONE, NOPOS); members],
             descriptions: Descriptions::new(ctx, initial, types.type_count()),
             types,
             held,
@@ -88,6 +102,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             initial,
             externals: Vec::new(),
             exceptions: Vec::new(),
+            ended: 0,
             imports: vec![None; held.values.len()],
             promises: [None, None],
             regular: Arc::new(super::regular(ctx.predef_unit())),
@@ -103,6 +118,77 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     /// The external that `binder` is, for the identifiers after it. O(1).
     pub(super) fn declare(&mut self, binder: Binder, value: &ValueDescription) {
         self.externals.push((binder, Arc::new(value.clone())));
+    }
+
+    /// `binder` is in `module`, which has ended: from here on it is named through it, also
+    /// in the description of an exception. O(1).
+    pub(super) fn end_member(&mut self, binder: Binder, module: Binder, position: i32) {
+        self.members[binder.0 as usize] = (module.0, position);
+        self.ended += 1;
+    }
+
+    /// The path of a value, an exception or a module of the unit from where the tree is now:
+    /// through the modules around it that have ended. 1 step a module.
+    pub(super) fn own_path(&self, binder: Binder) -> Path {
+        let (mut at, mut names) = (binder, Vec::new());
+        while let Some(&(module, position)) = self.members.get(at.0 as usize)
+            && module != NONE
+        {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            names.push((self.types.ident(at), position));
+            at = Binder(module);
+        }
+        let root = Path::pident(self.types.ident(at));
+        let names = names.into_iter().rev();
+        names.fold(root, |path, (name, position)| {
+            Path::pdot_pos(path, name.name(), position)
+        })
+    }
+
+    /// The place `binder` has in its module, which has ended. O(1).
+    pub(super) fn position(&self, binder: Binder) -> i32 {
+        self.members[binder.0 as usize].1
+    }
+
+    /// The path of the module `instance` as it is written, when that starts at an alias of
+    /// the unit. [`Builder::own_path`] of the alias and 1 step a module behind it, of which
+    /// one of another unit has no known place (`Publisher::module_components`).
+    pub(super) fn through_alias(&self, instance: u32) -> Option<Path> {
+        if instance == NONE {
+            return None;
+        }
+        let instances = &self.held.foreign.instances;
+        let mut names = Vec::new();
+        let mut row = instances.modules[instances.instances[instance as usize].module as usize];
+        while row.parent != NONE {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            names.push(row);
+            row = instances.modules[row.parent as usize];
+        }
+        if row.unit != NONE {
+            return None;
+        }
+        let root = self.own_path(Binder(row.item));
+        let names = names.into_iter().rev();
+        Some(names.fold(root, |path, row| match row.unit {
+            NONE => {
+                let binder = Binder(row.item);
+                Path::pdot_pos(path, self.types.ident(binder).name(), self.position(binder))
+            }
+            unit => {
+                let segment = &*self.held.scopes.units[unit as usize].segment;
+                let own = segment.signature.modules[row.item as usize].path;
+                Path::pdot_pos(path, declared_name(segment, own), NOPOS)
+            }
+        }))
+    }
+
+    /// The path of an `open`, row `at` of `Scopes::paths`: as the checker resolved it,
+    /// through the open it was found by. 1 step a component, and one binary search.
+    pub(super) fn open_path(&self, at: u32) -> Path {
+        super::open_path(self.held.scopes, at, |binder| self.types.ident(binder))
     }
 
     /// The type index a member belongs to and its place there. O(1).
@@ -136,12 +222,13 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     }
 
     /// The value an identifier stands for. No name is looked up: the checker has resolved
-    /// it (decision 179). O(1); an external of the unit one binary search, a value of
+    /// it (decision 179). O(1); a value of the unit `Builder::own_path`, an external of it
+    /// one binary search, a value of
     /// another unit [`Builder::import`] once.
     pub(super) fn value(&mut self, resolved: Resolved) -> (Path, Arc<ValueDescription>) {
         match resolved.kind() {
             ResolvedKind::Binder(binder) => {
-                let path = Path::pident(self.types.ident(binder));
+                let path = self.own_path(binder);
                 let kind = self.held.scopes.binders.kind[binder.0 as usize];
                 match kind {
                     BinderKind::External => {}
