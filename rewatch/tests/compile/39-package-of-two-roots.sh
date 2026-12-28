@@ -149,3 +149,15 @@ done
 build second
 grep -q 'Compiled 0 modules' "$root/out" || { cat "$root/out"; error 'Two builds of the same text undo each other'; exit 1; }
 success "Each project compiles an edit of the package"
+
+# A project that is built through a link is the same project.
+ln -s first "$root/link"
+build first
+(cd "$root" && "$REWATCH_EXECUTABLE" build link > "$root/out" 2>&1) || { cat "$root/out"; exit 1; }
+grep -q 'Compiled 0 modules' "$root/out" || { cat "$root/out"; error 'A build through a link compiles again'; exit 1; }
+sed 's/"\.js"/".mjs"/' "$root/first/rescript.json" > "$root/first/new.json"
+mv "$root/first/new.json" "$root/first/rescript.json"
+build first
+[[ -f "$root/shared/src/Shared.mjs" ]] || { error 'The new suffix was not used'; exit 1; }
+[[ ! -e "$root/shared/src/Shared.js" ]] || { error 'The output with the old suffix is kept for the link'; exit 1; }
+success "A project behind a link is the project itself"

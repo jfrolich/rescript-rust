@@ -70,7 +70,8 @@ that compiles nothing writes none.
 A package can be built from several roots, each with its own suffix and output
 folders. The table `roots` has a row for each of them, by the path of the root's
 configuration relative to the package, so that a project that is moved or
-copied as a whole keeps its rows. A row holds the hash of the configuration's
+copied as a whole keeps its rows. The path is the real one of its folder, so
+that a project built through a link has one row. A row holds the hash of the configuration's
 text, the output layouts (folder and suffix) and the sources of the package
 that the root compiled. Together they give the outputs of that root.
 
