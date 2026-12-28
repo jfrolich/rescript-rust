@@ -1991,6 +1991,95 @@ fn expand_spread_labels(
     resolved.then_some(expanded)
 }
 
+/// The labels between the braces of a constructor, of a structure or of a signature
+/// (`transl_constructor_arguments`, compiler/ml/typedecl.ml:239-283): those written, with
+/// the labels of its spreads. One spread alone that is of no record is an object, the one
+/// argument. `closed`: the constructor states no result.
+///
+/// Cost: that of the annotations and of [`expand_spread_labels`].
+fn transl_inline_record(
+    tctx: &mut TypeCheckContext<'_>,
+    arena: &ParseArena,
+    env: &Env,
+    labels: &[crate::parser::ast::LabelDeclaration],
+    closed: bool,
+) -> TypeModResult<(
+    crate::types::ConstructorArguments,
+    TypedConstructorArguments,
+)> {
+    let ctx = tctx.type_ctx;
+    check_duplicate_label_declarations(arena, labels, None)?;
+    let mut internal = Vec::with_capacity(labels.len());
+    let mut typed = Vec::with_capacity(labels.len());
+    for label in labels {
+        check_extra_as_attribute(arena, label)?;
+        let (core_type, ty) = transl_label_type(tctx, env, arena, label, closed)?;
+        let (core_type, ty) = force_poly_typed_core_type(&mut tctx.typed, ctx, core_type, ty);
+        // `lbls'` of `transl_labels`: without the empty `Tpoly`.
+        let plain = match &*ctx.get_desc(ty) {
+            crate::types::type_expr::TypeDesc::Tpoly { body, vars } if vars.is_empty() => *body,
+            _ => ty,
+        };
+        let ld_id = ctx.create_ast_ident(arena, label.pld_name.txt);
+        let runtime_name = crate::types::record_runtime::parsetree_runtime_name(label, arena);
+        internal.push(crate::types::LabelDeclaration {
+            ld_id,
+            ld_runtime_name: runtime_name.clone(),
+            ld_mutable: match label.pld_mutable {
+                crate::parser::ast::MutableFlag::Immutable => crate::types::MutableFlag::Immutable,
+                crate::parser::ast::MutableFlag::Mutable => crate::types::MutableFlag::Mutable,
+            },
+            ld_optional: label.pld_optional,
+            ld_type: plain,
+            ld_loc: tctx.intern_ast_loc(arena, label.pld_loc),
+            ld_attributes: parser_attrs_to_decl_attrs(arena, ctx, &label.pld_attributes),
+        });
+        typed.push(TypedLabelDeclaration {
+            ld_id,
+            ld_name: Located {
+                txt: arena.get_string(label.pld_name.txt).to_string(),
+                loc: label.pld_name.loc,
+            },
+            ld_runtime_name: runtime_name,
+            ld_mutable: label.pld_mutable,
+            ld_optional: label.pld_optional,
+            ld_type: tctx.typed.push_core_type(core_type),
+            ld_loc: label.pld_loc,
+            ld_attributes: label.pld_attributes.clone(),
+            ld_types_attributes: None,
+        });
+    }
+    if internal.iter().any(|label| label.ld_id.name() == "...") {
+        match expand_spread_labels(&mut tctx.typed, arena, ctx, env, &internal, &typed) {
+            Some(expanded) => (internal, typed) = expanded,
+            None => {
+                if let [spread] = labels {
+                    let object = crate::parser::ast::CoreType {
+                        ptyp_desc: crate::parser::ast::CoreTypeDesc::Ptyp_object(Box::new((
+                            vec![crate::parser::ast::ObjectField::Oinherit(spread.pld_type)],
+                            crate::parser::ast::ClosedFlag::Closed,
+                        ))),
+                        ptyp_loc: arena.get_core_type(spread.pld_type).ptyp_loc,
+                        ptyp_attributes: Attributes::new(),
+                    };
+                    let (core_type, ty) = transl_type(tctx, env, &object)?;
+                    return Ok((
+                        crate::types::ConstructorArguments::CstrTuple(vec![ty]),
+                        TypedConstructorArguments::Cstr_tuple(
+                            tctx.typed.push_core_types(vec![core_type]),
+                        ),
+                    ));
+                }
+                reject_object_spread_with_record_field(arena, labels)?;
+            }
+        }
+    }
+    Ok((
+        crate::types::ConstructorArguments::CstrRecord(internal),
+        TypedConstructorArguments::Cstr_record(typed),
+    ))
+}
+
 // ============================================================================
 // Module Type Checking Results
 // ============================================================================
@@ -14356,151 +14445,20 @@ fn type_structure_item<'a>(
                                     )
                                 }
                                 crate::parser::ast::ConstructorArguments::Pcstr_record(labels) => {
-                                    check_duplicate_label_declarations(arena, labels, None)?;
-                                    let mut typed_labels: Vec<TypedLabelDeclaration> = Vec::new();
-                                    let mut internal_labels: Vec<crate::types::LabelDeclaration> =
-                                        Vec::new();
-                                    for lbl in labels {
-                                        check_extra_as_attribute(arena, lbl)?;
-                                        let (typed_core_type, type_ref) = transl_label_type(
-                                            tctx,
-                                            &temp_env,
-                                            arena,
-                                            lbl,
-                                            cstr.pcd_res.is_none(),
-                                        )?;
-                                        let mutable_flag = match lbl.pld_mutable {
-                                            crate::parser::ast::MutableFlag::Immutable => {
-                                                crate::types::MutableFlag::Immutable
-                                            }
-                                            crate::parser::ast::MutableFlag::Mutable => {
-                                                crate::types::MutableFlag::Mutable
-                                            }
-                                        };
-                                        // OCaml wraps label types in Tpoly via force_poly + transl_simple_type.
-                                        // If the source type was already Ptyp_poly, transl_type already
-                                        // produced Ttyp_poly/Tpoly — don't double-wrap.
-                                        let (poly_typed_core_type, poly_type_ref) =
-                                            force_poly_typed_core_type(
-                                                &mut tctx.typed,
-                                                ctx,
-                                                typed_core_type,
-                                                type_ref,
-                                            );
-                                        let lbl_name_str = arena.get_string(lbl.pld_name.txt);
-                                        // For internal labels, strip Tpoly(t, []) like OCaml transl_labels lbls'
-                                        let internal_type_ref = match &*ctx.get_desc(poly_type_ref)
-                                        {
-                                            crate::types::type_expr::TypeDesc::Tpoly {
-                                                body,
-                                                vars,
-                                            } if vars.is_empty() => *body,
-                                            _ => poly_type_ref,
-                                        };
-                                        let label_id = ctx.create_ast_ident(arena, lbl.pld_name.txt);
-                                        internal_labels.push(crate::types::LabelDeclaration {
-                                            ld_id: label_id,
-                                            ld_runtime_name: crate::types::record_runtime::parsetree_runtime_name(lbl, arena),
-                                            ld_mutable: mutable_flag,
-                                            ld_optional: lbl.pld_optional,
-                                            ld_type: internal_type_ref,
-                                            ld_loc: tctx.intern_ast_loc(arena, lbl.pld_loc),
-                                            ld_attributes: parser_attrs_to_decl_attrs(
-                                                arena, tctx.type_ctx,
-                                                &lbl.pld_attributes,
-                                            ),
-                                        });
-                                        typed_labels.push(TypedLabelDeclaration {
-                                            ld_id: label_id,
-                                            ld_name: crate::parse_arena::Located {
-                                                txt: lbl_name_str.to_string(),
-                                                loc: lbl.pld_name.loc,
-                                            },
-                                            ld_runtime_name: crate::types::record_runtime::parsetree_runtime_name(lbl, arena),
-                                            ld_mutable: lbl.pld_mutable,
-                                            ld_optional: lbl.pld_optional,
-                                            ld_type: tctx.typed.push_core_type(poly_typed_core_type),
-                                            ld_loc: lbl.pld_loc,
-                                            ld_attributes: lbl.pld_attributes.clone(),
-                                            ld_types_attributes: None,
-                                        });
-                                    }
-                                    let has_spread = internal_labels
-                                        .iter()
-                                        .any(|label| label.ld_id.name() == "...");
-                                    if has_spread {
-                                        let expanded = expand_spread_labels(
-                                            &mut tctx.typed,
-                                            arena,
-                                            ctx,
-                                            &temp_env,
-                                            &internal_labels,
-                                            &typed_labels,
-                                        );
-                                        if let Some((expanded_internal, expanded_typed)) = expanded
-                                        {
-                                            (
-                                                vec![],
-                                                crate::types::ConstructorArguments::CstrRecord(
-                                                    expanded_internal,
-                                                ),
-                                                TypedConstructorArguments::Cstr_record(
-                                                    expanded_typed,
-                                                ),
-                                            )
-                                        } else if labels.len() == 1
-                                            && arena.get_string(labels[0].pld_name.txt) == "..."
-                                        {
-                                            let spread_type_idx = labels[0].pld_type;
-                                            let spread_type = arena.get_core_type(spread_type_idx);
-                                            let object_spread_type = crate::parser::ast::CoreType {
-                                                ptyp_desc:
-                                                    crate::parser::ast::CoreTypeDesc::Ptyp_object(
-                                                        Box::new((
-                                                            vec![
-                                                                crate::parser::ast::ObjectField::Oinherit(
-                                                                    spread_type_idx,
-                                                                ),
-                                                            ],
-                                                            crate::parser::ast::ClosedFlag::Closed,
-                                                        )),
-                                                    ),
-                                                ptyp_loc: spread_type.ptyp_loc,
-                                                ptyp_attributes: Attributes::new(),
-                                            };
-                                            let (typed_core_type, type_ref) =
-                                                transl_type(tctx, &temp_env, &object_spread_type)?;
-                                            (
-                                                vec![type_ref],
-                                                crate::types::ConstructorArguments::CstrTuple(
-                                                    vec![type_ref],
-                                                ),
-                                                TypedConstructorArguments::Cstr_tuple(
-                                                    tctx.typed
-                                                        .push_core_types(vec![typed_core_type]),
-                                                ),
-                                            )
-                                        } else {
-                                            reject_object_spread_with_record_field(arena, labels)?;
-                                            (
-                                                vec![],
-                                                crate::types::ConstructorArguments::CstrRecord(
-                                                    internal_labels,
-                                                ),
-                                                TypedConstructorArguments::Cstr_record(
-                                                    typed_labels,
-                                                ),
-                                            )
+                                    let (internal, typed) = transl_inline_record(
+                                        tctx,
+                                        arena,
+                                        &temp_env,
+                                        labels,
+                                        cstr.pcd_res.is_none(),
+                                    )?;
+                                    let arguments = match &internal {
+                                        crate::types::ConstructorArguments::CstrTuple(types) => {
+                                            types.clone()
                                         }
-                                    } else {
-                                        (
-                                            vec![],
-                                            crate::types::ConstructorArguments::CstrRecord(
-                                                internal_labels,
-                                            ),
-                                            TypedConstructorArguments::Cstr_record(typed_labels),
-                                        )
-                                    }
+                                        crate::types::ConstructorArguments::CstrRecord(_) => vec![],
+                                    };
+                                    (arguments, internal, typed)
                                 }
                             };
 
@@ -16640,83 +16598,13 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                                 )
                             }
                             crate::parser::ast::ConstructorArguments::Pcstr_record(labels) => {
-                                check_duplicate_label_declarations(arena, labels, None)?;
-                                let mut internal_record_labels = Vec::with_capacity(labels.len());
-                                let mut typed_record_labels = Vec::with_capacity(labels.len());
-                                for label in labels {
-                                    check_extra_as_attribute(arena, label)?;
-                                    let lbl_name = arena.get_string(label.pld_name.txt);
-                                    let (typed_label_ty, lbl_type) = transl_label_type(
-                                        tctx,
-                                        &temp_env,
-                                        arena,
-                                        label,
-                                        cstr.pcd_res.is_none(),
-                                    )?;
-                                    let (poly_typed_core_type, poly_lbl_type) =
-                                        force_poly_typed_core_type(
-                                            &mut tctx.typed,
-                                            tctx.type_ctx,
-                                            typed_label_ty,
-                                            lbl_type,
-                                        );
-                                    let internal_lbl_type =
-                                        match &*tctx.type_ctx.get_desc(poly_lbl_type) {
-                                            crate::types::type_expr::TypeDesc::Tpoly {
-                                                body,
-                                                vars,
-                                            } if vars.is_empty() => *body,
-                                            _ => poly_lbl_type,
-                                        };
-                                    let mutable_flag = match label.pld_mutable {
-                                        crate::parser::ast::MutableFlag::Immutable => {
-                                            crate::types::MutableFlag::Immutable
-                                        }
-                                        crate::parser::ast::MutableFlag::Mutable => {
-                                            crate::types::MutableFlag::Mutable
-                                        }
-                                    };
-                                    let label_id = ctx.create_ast_ident(arena, label.pld_name.txt);
-                                    internal_record_labels.push(crate::types::LabelDeclaration {
-                                        ld_id: label_id,
-                                        ld_runtime_name:
-                                            crate::types::record_runtime::parsetree_runtime_name(
-                                                label, arena,
-                                            ),
-                                        ld_mutable: mutable_flag,
-                                        ld_optional: label.pld_optional,
-                                        ld_type: internal_lbl_type,
-                                        ld_loc: tctx.intern_ast_loc(arena, label.pld_loc),
-                                        ld_attributes: parser_attrs_to_decl_attrs(
-                                            arena,
-                                            tctx.type_ctx,
-                                            &label.pld_attributes,
-                                        ),
-                                    });
-                                    typed_record_labels.push(TypedLabelDeclaration {
-                                        ld_id: label_id,
-                                        ld_name: Located {
-                                            txt: lbl_name.to_string(),
-                                            loc: label.pld_name.loc,
-                                        },
-                                        ld_runtime_name:
-                                            crate::types::record_runtime::parsetree_runtime_name(
-                                                label, arena,
-                                            ),
-                                        ld_mutable: label.pld_mutable,
-                                        ld_optional: label.pld_optional,
-                                        ld_type: tctx.typed.push_core_type(poly_typed_core_type),
-                                        ld_loc: label.pld_loc,
-                                        ld_attributes: label.pld_attributes.clone(),
-                                        ld_types_attributes: None,
-                                    });
-                                }
-                                (
-                                    crate::types::ConstructorArguments::CstrRecord(
-                                        internal_record_labels,
-                                    ),
-                                    TypedConstructorArguments::Cstr_record(typed_record_labels),
-                                )
+                                transl_inline_record(
+                                    tctx,
+                                    arena,
+                                    &temp_env,
+                                    labels,
+                                    cstr.pcd_res.is_none(),
+                                )?
                             }
                         };
 
