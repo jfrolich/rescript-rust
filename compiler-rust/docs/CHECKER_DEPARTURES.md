@@ -30829,36 +30829,8 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
 
 ## AA — what an alias in a unit says
 
-Both are faults of today's checker. The new one answers as OCaml does, and
-`RESCRIPT_CHECKER=both` reports a unit that has one of them.
-
-- **AA-1, today's fault, repaired by the work on aliases of units.** Below an alias of an alias
-  in a module of the unit, today's checker publishes a type by what the alias stands for:
-
-  ```rescript
-  // Low.res
-  module M2 = {type q = int
-  let z: q = 7}
-  module A1 = M2
-  module M0 = {module A0 = A1}
-  module A2 = M0.A0
-  // Case.res
-  module M1 = {module A1 = Low.A2
-  module A4 = A1}
-  let x = try {let a: M1.A4.q = 7
-  (a: int)} catch { | _ => M1.A4.z }
-  ```
-
-  | | The type of `x` |
-  |---|---|
-  | OCaml | `Case.M1.A4.q` |
-  | New checker | `Case.M1.A4.q` |
-  | Today's checker | `Low.M2.q` |
-
-  With one alias, or with both outside a module, the three agree. The JavaScript is equal. Two of
-  4,248 generated programs of several units differed so. Who can see it: the name of the type in
-  an error or in the editor, and the fingerprint of the unit. Held by
-  `a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault`.
+A fault of today's checker. The new one answers as OCaml does, and `RESCRIPT_CHECKER=both`
+reports a unit that has it.
 
 - **AA-2, today's fault, to be repaired.** Below `-no-alias-deps` a unit that is only given a name
   is not read, and nothing is said of its deprecation (compiler/ml/env.ml:1136-1140):

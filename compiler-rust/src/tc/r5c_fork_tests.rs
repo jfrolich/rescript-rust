@@ -1891,12 +1891,11 @@ fn a_name_for_a_unit_reads_it_when_a_member_is_read() {
     none_differs(&wrong);
 }
 
-/// A fault of today's checker (CHECKER_DEPARTURES, AA-1): below an alias of an alias in a
-/// module of the unit it names a type by what the alias stands for. The new checker names it
-/// as OCaml does. When today's is repaired this test fails: then it is to be a program of
-/// [`MODULES`].
+/// A type below an alias of an alias in a module of the unit is named by the path it is read
+/// at, as in OCaml (`prefix_idents`, compiler/ml/env.ml:1506-1555), and not by what the alias
+/// stands for (`Low.M2.q`).
 #[test]
-fn a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault() {
+fn a_type_below_an_alias_of_an_alias_in_a_module_is_named_as_it_is_read() {
     let library = Library::new(&[(
         "Low",
         "module M2 = {type q = int\nlet z: q = 7}\nmodule A1 = M2\nmodule M0 = {module A0 = A1}\nmodule A2 = M0.A0",
@@ -1912,15 +1911,9 @@ fn a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault() {
     let new = of(CheckerChoice::New);
     assert!(compiled(), "by the new road");
     assert_eq!(old.javascript, new.javascript);
-    let lines = old.signature.lines().zip(new.signature.lines());
-    let differ: Vec<_> = lines.filter(|(old, new)| old != new).collect();
-    assert_eq!(
-        differ,
-        [
-            ("  let x: Low.M2.q", "  let x: M1.A4.q"),
-            ("value x: &0(Low.M2.q)", "value x: &0(^M1.A4.q)"),
-        ]
-    );
+    assert_eq!(old.signature, new.signature);
+    let named = new.signature.lines().any(|line| line == "  let x: M1.A4.q");
+    assert!(named, "{}", new.signature);
 }
 
 /// A fault of today's checker (CHECKER_DEPARTURES, AA-2): below `-no-alias-deps` it says of a
