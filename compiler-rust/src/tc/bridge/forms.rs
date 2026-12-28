@@ -53,8 +53,6 @@ pub(crate) enum Missing {
     Todo,
     LocalModule,
     Extension,
-    /// A module of a unit whose declarations GenType reads.
-    Module,
     /// A module of `%%private(..)`, which no signature has.
     HiddenModule,
     /// A value of a module that a later one of its name hides: today's checker puts a

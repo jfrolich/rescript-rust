@@ -65,6 +65,33 @@ pub(super) struct Outcome {
     types: NodeTypes,
 }
 
+impl Outcome {
+    /// Without the generated file and the types of the nodes, which it is made from.
+    pub(super) fn but_for_gentype(self) -> Outcome {
+        Outcome {
+            gentype: String::new(),
+            types: NodeTypes::default(),
+            ..self
+        }
+    }
+
+    /// The JavaScript, the warnings, the reads, and the signature without its attributes.
+    pub(super) fn but_for_attributes(&self) -> impl PartialEq + use<> {
+        let lines = self.signature.lines();
+        let kept = lines.filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("attribute ") && !line.starts_with("@genType")
+        });
+        (
+            kept.map(str::to_string).collect::<Vec<_>>(),
+            self.javascript.clone(),
+            self.warnings.clone(),
+            self.reads.clone(),
+            self.stored.clone(),
+        )
+    }
+}
+
 /// Every reference of a published graph, by index of its node.
 fn references(desc: &mut PortableTypeDesc) -> Vec<&mut usize> {
     match desc {
@@ -522,6 +549,48 @@ fn a_match_and_an_optional_parameter_keep_a_name() {
             (Road::New, departs, None),
             "{text}"
         );
+    }
+}
+
+/// The other way round: OCaml makes an external of a relative path as another external and a
+/// value of its name that is that one. To bind the value expands the type it is of, and the
+/// name found is one node in the instance after it. Here it is one value
+/// (CHECKER_DEPARTURES.md, Z-2).
+#[test]
+fn an_external_of_a_relative_path_keeps_no_name() {
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let mut library = Library::new(&[]);
+    let far =
+        "type mine = int\ntype u<'x, 'y> = {x: 'x, y: 'y}\nlet same: u<mine, mine> = {x: 1, y: 2}";
+    library.add("Far", far, &options).expect("a library");
+    for (path, departs) in [("./m", true), ("m", false)] {
+        let text = format!(
+            "type u<'a> = Far.mine\n@module(\"{path}\") external e: u<int> => int = \"e\"\n\
+             let x = Far.same"
+        );
+        for (checker, shares) in [(CheckerChoice::Old, departs), (CheckerChoice::New, false)] {
+            let on = CompilerOptions {
+                checker,
+                ..options.clone()
+            };
+            let unit = outcome(&library.registry, &on, false, &text)
+                .expect(&text)
+                .0;
+            let nodes = match shares {
+                true => "value x: &0(Far.u<&1(Far.mine), @1>)",
+                false => "value x: &0(Far.u<&1(Far.mine), &2(Far.mine)>)",
+            };
+            assert!(unit.signature.contains(nodes), "{text}\n{}", unit.signature);
+        }
+        let same = both_but_for_sharing(
+            &library.registry,
+            options.clone(),
+            false,
+            &text,
+            &["Far.mine"],
+        );
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!((same.road, same.sharing), (Road::New, departs), "{text}");
     }
 }
 

@@ -30821,6 +30821,14 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   and no published type differs by Z-1 or Z-2. Held by
   `a_match_and_an_optional_parameter_keep_a_name`.
 
+  The reverse, OCaml with one node and the new checker with two, after an external of a relative
+  path (`@module("./m")` or `@genType.import`) whose type is an abbreviation with arguments: with
+  `type u<'a> = Far.mine`, `external e: u<int> => int` and `Far.same: Far.u<Far.mine, Far.mine>`,
+  in `let x = Far.same` after `e`. *Traced* by writing the item out: OCaml makes an absolute
+  external and `let e = e`, and binding that value expands `u<int>` and remembers `Far.mine`. Our
+  external is one value. Seen in 1 of 3,000 generated units with modules. Held by
+  `an_external_of_a_relative_path_keeps_no_name`.
+
 - **Z-3, open.** The type of a node inside the tree can have another name: an abbreviation where
   today's checker has what it stands for, or the reverse. The two are equal types. Not the
   sharing of Z-1 and Z-2. Of 6,000 generated programs of one `let` with functions as arguments,

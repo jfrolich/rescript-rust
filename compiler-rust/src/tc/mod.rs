@@ -273,6 +273,8 @@ mod memo_tests;
 #[cfg(test)]
 mod shared_nodes;
 #[cfg(test)]
+mod r5c_gentype_module_tests;
+#[cfg(test)]
 mod r5c_gentype_tests;
 #[cfg(test)]
 mod partial_tests;

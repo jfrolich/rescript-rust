@@ -18,7 +18,6 @@ mod templates;
 mod written;
 
 use self::builder::Builder;
-pub(crate) use self::modules::has_module;
 use self::modules::{Body, Nested, Place};
 use super::super::graph::NONE;
 use super::super::include::{How, Includes};
@@ -319,10 +318,13 @@ pub(crate) fn tree<T: Tree>(
     check.command_line_opens = command_line_opens(&checked.scopes, unit);
     let published = own_signature(segment, ctx);
     modules::declare(&published, &mut env);
-    let split = Types::split(checked.worker(), ctx);
+    let mut split = Types::split(checked.worker(), ctx);
+    if written {
+        split.0.place();
+    }
     let held = split.1;
     let mut builder = Builder::new(split, ctx, &mut check.typed, unit.arena, &env);
-    let mut place = Place::new(unit.items, held.w.bound(NONE), published);
+    let mut place = Place::new(NONE, unit.items, held.w.bound(NONE), published);
     // Those around it, and those that have ended, a module after the ones in it.
     let mut around: Vec<Place<'_>> = Vec::new();
     let mut nested: Vec<Nested<'_>> = Vec::new();
@@ -350,6 +352,7 @@ pub(crate) fn tree<T: Tree>(
                 builder.end_member(binder, module, position);
             }
             let ended = std::mem::replace(&mut place, outer);
+            builder.types.enter(place.node);
             let body = Body::Structure(ended.made, ended.signature);
             nested.push(place.end_module(module, body, (unit.arena, nested.len()), &mut members));
             continue;
@@ -375,11 +378,13 @@ pub(crate) fn tree<T: Tree>(
                             .partition_point(|row| row.table.0 < table.0);
                         let node = held.w.ended.structures[ended].node;
                         let mut inner = Place::new(
+                            node,
                             unit.items.inside(unit.arena, node),
                             held.w.bound(ended as u32),
                             Signature::clone(inside),
                         );
                         inner.members = members.len();
+                        builder.types.enter(node);
                         place.signature.push(item);
                         around.push(std::mem::replace(&mut place, inner));
                     }
@@ -551,7 +556,7 @@ pub(crate) fn tree<T: Tree>(
                 place.bound = end;
                 match item {
                     ItemForm::Values(recursive, bindings) => {
-                        ItemDesc::Let(recursive, builder.items(bindings))
+                        ItemDesc::Let(recursive, builder.items(bindings, written))
                     }
                     ItemForm::Derived(idx) => {
                         builder.derived(idx);
@@ -578,12 +583,13 @@ pub(crate) fn tree<T: Tree>(
         )
     });
     let named = builder.types.named();
+    let stored = builder.env;
     drop(builder);
     check.named_types = named;
     let Place {
         made, signature, ..
     } = place;
-    let mut bindings = modules::bindings(check, unit.arena, nested, &env);
+    let mut bindings = modules::bindings(check, unit.arena, nested, (&env, stored));
     let tree = T::new(check, made, &mut bindings, signature, env);
     (tree, coercion)
 }

@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 /// Where the tree is in one structure of the unit, or in the unit itself.
 pub(super) struct Place<'a> {
+    /// Its syntax (`Ended::structures`), `NONE` for the unit.
+    pub(super) node: u32,
     pub(super) items: Items<'a>,
     /// The item that is next.
     pub(super) at: usize,
@@ -40,8 +42,14 @@ pub(super) struct Place<'a> {
 }
 
 impl<'a> Place<'a> {
-    pub(super) fn new(items: Items<'a>, rows: Bound<'a>, published: Signature) -> Place<'a> {
+    pub(super) fn new(
+        node: u32,
+        items: Items<'a>,
+        rows: Bound<'a>,
+        published: Signature,
+    ) -> Place<'a> {
         Place {
+            node,
             items,
             at: 0,
             made: Vec::with_capacity(items.len()),
@@ -111,18 +119,27 @@ pub(super) enum Body {
 }
 
 /// The modules of the unit as today's checker binds them, by their place in `nested`,
-/// where those in a module come before it. [`structure`] of each.
+/// where those in a module come before it. `env` is the environment of the tree, and `stored` its
+/// place in the context. [`structure`] of each.
 pub(super) fn bindings(
     check: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
     nested: Vec<Nested<'_>>,
-    env: &Env,
+    (env, stored): (&Env, EnvRef),
 ) -> Vec<Option<ModuleBinding>> {
     let mut bindings = Vec::with_capacity(nested.len());
     for module in nested {
         #[cfg(test)]
         crate::tc::steps::tick();
         let expression = arena.get_mod_expr(module.syntax.pmb_expr);
+        // GenType follows an alias in it (compiler/gentype/TranslateStructure.ml:174-183).
+        // Today's is the one before the binding (compiler/ml/typemod.ml:1271), this one has all
+        // of the unit: an identifier is found by its stamp, so a later module of the name of the
+        // one the alias stands for is another.
+        let mod_env = match module.body {
+            Body::Alias(_) => stored,
+            Body::Structure(..) => EnvRef::NONE,
+        };
         let mod_desc = match (module.body, &expression.pmod_desc) {
             (Body::Structure(items, signature), Parsed::Pmod_structure(_)) => {
                 let made = structure(check, items, &mut bindings, signature, env);
@@ -135,8 +152,7 @@ pub(super) fn bindings(
             mod_desc,
             mod_loc: expression.pmod_loc,
             mod_type: module.module_type,
-            // Asked for a recursive module and a path the lowering follows itself.
-            mod_env: EnvRef::NONE,
+            mod_env,
             mod_attributes: expression.pmod_attributes.clone(),
         };
         bindings.push(Some(ModuleBinding {
@@ -148,11 +164,6 @@ pub(super) fn bindings(
         }));
     }
     bindings
-}
-
-/// Whether the unit has a module, whose rows are kept. O(1).
-pub(crate) fn has_module(w: &WalkState) -> bool {
-    !w.modules.is_empty()
 }
 
 /// Why the modules of a unit have no tree, beside their items. 1 step a module and a value

@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// GenType keeps the declarations of a unit by its name for the whole process, and the
 /// tests here compile units of one name.
-fn alone() -> MutexGuard<'static, ()> {
+pub(super) fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -47,7 +47,7 @@ pub(super) fn gentyped(opens: &[&str]) -> CompilerOptions {
 }
 
 /// `Far`, whose declarations GenType knows, and a library of components.
-fn library() -> Library {
+pub(super) fn library() -> Library {
     let mut library = Library::new(&[]);
     for (name, text) in [
         (
@@ -76,7 +76,7 @@ fn library() -> Library {
 }
 
 /// What GenType wrote of both roads, for each of `texts`, all by `road`.
-fn annotated(library: &Library, options: &CompilerOptions, texts: &[&str], road: Road) {
+pub(super) fn annotated(library: &Library, options: &CompilerOptions, texts: &[&str], road: Road) {
     let mut wrong = Vec::new();
     for text in texts {
         for interface in [false, true] {
