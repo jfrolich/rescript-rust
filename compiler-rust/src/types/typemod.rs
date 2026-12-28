@@ -1748,9 +1748,7 @@ fn expand_record_spread_label(
                 return position.map_or(ty, |at| args[at]);
             }
             // `'z. 'z => 'z` binds its own `'z`, whatever the record's parameter is called.
-            TypeDesc::Tvar(None) | TypeDesc::Tunivar(_) | TypeDesc::Tnil => {
-                ctx.new_type(TypeDesc::clone(&desc))
-            }
+            TypeDesc::Tvar(None) | TypeDesc::Tunivar(_) | TypeDesc::Tnil => ctx.new_type(*desc),
             TypeDesc::Tpoly { body, vars } if vars.is_empty() => return within(*body),
             TypeDesc::Tlink(target) => ctx.new_type(TypeDesc::Tlink(within(*target))),
             TypeDesc::Tsubst(target) => ctx.new_type(TypeDesc::Tsubst(within(*target))),
