@@ -1,0 +1,1 @@
+- Fix `rescript watch` ignoring a source folder that is not directly in its package, such as `a/b/src`, after it was moved away and back or deleted and written again.
