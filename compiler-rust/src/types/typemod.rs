@@ -8773,6 +8773,9 @@ pub(crate) fn resolve_module_path_module_type(
 /// Mirror OCaml `Env.scrape_alias` enough for functor-application typing:
 /// follow `Mty_alias`/`Mty_ident` module-type paths until reaching a
 /// concrete module type (for example `Mty_functor`).
+///
+/// Cost for an alias: the lookups of its path and of `end_of_aliases`
+/// (`crate::types::env_lazy`), and one copy of the signature.
 pub(crate) fn scrape_alias_module_type(
     mty: &crate::types::decl::ModuleType,
     env: &Env,
@@ -8786,6 +8789,17 @@ pub(crate) fn scrape_alias_module_type(
             let mut visiting = HashSet::new();
             let (declared_at, resolved) =
                 scrape_resolve_module_path(path, env, pers_env, ctx, &mut visiting, true)?;
+            // A module below an alias is one itself (mtype.ml:96-100):
+            // `Lib.Top.J` is `Lib.M.J` after `module Top = M`, and
+            // env.ml:1488-1499 strengthens with that last path. The lookup
+            // above has refused a circular alias.
+            let end = crate::types::env_lazy::end_of_aliases(&declared_at, env, pers_env, ctx);
+            let (declared_at, resolved) = if end.same(&declared_at) {
+                (declared_at, resolved)
+            } else {
+                visiting.clear();
+                scrape_resolve_module_path(&end, env, pers_env, ctx, &mut visiting, true)?
+            };
             let path = &declared_at;
             // `find_module path env` (env.ml:865-882) is the declaration's own
             // module type, whose items refer to each other locally.
