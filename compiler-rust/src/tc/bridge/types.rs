@@ -6,7 +6,7 @@
 use super::super::decl::Decls;
 use super::super::expand::TypeTable;
 use super::super::foreign::{ForeignException, ForeignTypes, ForeignValue};
-use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
+use super::super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Publisher, stamp_of};
@@ -23,7 +23,7 @@ use crate::types::context::TypeContext;
 use crate::types::decl_loc::DeclLoc;
 use crate::types::path::Path;
 use crate::types::predef;
-use crate::types::type_expr::{TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
+use crate::types::type_expr::{GENERIC_LEVEL, TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
 
 /// No node: the null reference of `TypeExprRef` is that of a real one.
 const UNMADE: TypeExprRef = TypeExprRef(NONE);
@@ -53,6 +53,9 @@ pub(crate) struct Types<'a> {
     /// Scratch of a node: its children, its parameters.
     children: Vec<TypeExprRef>,
     args: Vec<TypeArg>,
+    /// The time after every identifier of the unit, on which its levels stand
+    /// ([`level`]).
+    time: i32,
 }
 
 /// What of the worker is only read while its types are converted.
@@ -74,6 +77,17 @@ pub(crate) struct Held<'a> {
 pub(crate) fn next_stamp(worker: &Worker) -> i32 {
     let scopes = &worker.scopes;
     unit_stamp(FIRST_STAMP + scopes.binders.kind.len() as i32 - scopes.frozen.binders as i32)
+}
+
+/// The level in the tree of a node of the worker. The worker counts from 0 and has a scope for
+/// each type, where the lowering compares a level with the time a type was bound
+/// (compiler/ml/ctype.ml:591): levels start at `time`, after all of them, as with
+/// `Ctype.init_def (Ident.current_time ())` (compiler/ml/typemod.ml:1696). O(1).
+fn level(node: Node, time: i32) -> i32 {
+    match node.level {
+        GENERIC => GENERIC_LEVEL,
+        level => time + i32::try_from(level).expect("a level fits"),
+    }
 }
 
 impl<'a> Types<'a> {
@@ -121,6 +135,7 @@ impl<'a> Types<'a> {
             components: Vec::new(),
             children: Vec::new(),
             args: Vec::new(),
+            time: ctx.current_stamp(),
         };
         (types, held)
     }
@@ -164,7 +179,7 @@ impl<'a> Types<'a> {
         if self.forward[at] == UNMADE {
             #[cfg(test)]
             crate::tc::steps::tick();
-            let level = i32::try_from(self.g.nodes[at].level).expect("a level fits");
+            let level = level(self.g.nodes[at], self.time);
             self.forward[at] = self.ctx.alloc_type_at_level(TypeDesc::Tnil, level);
             self.queue.push(ty);
         }

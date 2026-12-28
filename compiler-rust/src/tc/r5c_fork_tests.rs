@@ -1245,6 +1245,25 @@ fn an_external_of_another_unit_compiles_as_todays() {
     }
 }
 
+/// The lowering expands the type of a function again, for a parameter that is `unit` is not
+/// written (compiler/ml/translcore.ml:1015). The arguments of the name are generic where the
+/// function is not, so the expansion lowers them: `unit` has to be bound before that level.
+#[test]
+fn a_function_behind_a_name_with_arguments_compiles_as_todays() {
+    let library = Library::new(&[(
+        "Low",
+        "type back<'a, 'b> = 'a => 'b\ntype same<'f> = 'f\n@module(\"m\") external keep: back<'a, 'b> => back<'a, 'b> = \"keep\"\n@module(\"m\") external once: back<'a, 'b> => int = \"once\"\n@module(\"m\") external all: same<'f> => same<'f> = \"all\"\nlet own = (f: back<'a, 'b>) => f",
+    )]);
+    let texts = [
+        "let a = Low.keep(() => 1)\nlet b = Low.own(() => ())\nlet c = Low.once(() => 1)",
+        "let a = Low.all(() => \"a\")\nlet b = Low.all(x => (x: int))\nlet c = Low.all((~a=1, ()) => a)",
+        "let f = () => {\n  let g = Low.keep(() => {\n    let h = Low.own(() => [1])\n    h()\n  })\n  g()\n}",
+        "type t = A(int)\ntype back<'a> = unit => 'a\nlet keep = (f: back<'a>) => f\nlet a = keep(() => A(1))\nlet b = Low.keep((x: t) => x)\nlet c = Low.keep(() => A(1))",
+        "module M = {\n  type u = unit\n  let a = Low.keep((_: u) => 1)\n  let b = Low.keep(() => (() => 1))\n}\nlet a = Low.keep(() => M.a())",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
+}
+
 /// A build follows the modules the opens resolved to, in an interface as well: `K` is
 /// `Mid.K`, found through the open before it, and the unit's own name is passed over.
 #[test]
