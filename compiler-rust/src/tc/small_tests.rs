@@ -2394,3 +2394,22 @@ fn exceptions_that_name_types_are_linear() {
     );
     linear_among(&units, "one type for all", of(|_| "Aa.t0<int>".into()), 60);
 }
+
+/// The group of types before an exception is closed: what one of them drops of its
+/// arguments is not part of the exception.
+#[test]
+fn an_exception_names_types_of_the_group_before_it() {
+    let mut both = Both::over(&[]);
+    for text in [
+        "type d<'a> = int\nexception E(d<'a> as 'a)",
+        "type rec d<'a> = int and k<'a> = array<d<'a>>\nexception E(k<'a> as 'a)",
+        "type d<'a> = int\nlet f = () => { exception E(d<'a> as 'a); 1 }",
+        "module M = { type d<'a> = int\nexception E(d<'a> as 'a) }",
+    ] {
+        let today = both.today(text, &[]);
+        assert!(matches!(today, Answer::Values(_)), "{text}");
+        for ways in WAYS {
+            assert_eq!(both.new_answer(text, &[], ways), today, "{text}");
+        }
+    }
+}
