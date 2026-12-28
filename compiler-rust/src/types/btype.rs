@@ -156,7 +156,7 @@ pub fn row_more(ctx: &TypeContext, row: &RowDesc) -> TypeExprRef {
 
 /// Get the row representative.
 ///
-/// Flattens nested variant rows by combining their fields.
+/// Flattens nested variant rows by combining their fields. 1 step a nested row.
 pub fn row_repr(ctx: &TypeContext, row: &RowDesc) -> RowDesc {
     // OCaml btype.ml `row_repr_aux`: follow `row_more` through nested
     // `Tvariant`s, prepending each non-empty field list to `ll`, then return
@@ -173,6 +173,8 @@ pub fn row_repr(ctx: &TypeContext, row: &RowDesc) -> RowDesc {
         };
         match inner {
             Some(inner_row) => {
+                #[cfg(test)]
+                crate::tc::steps::tick();
                 if !current.row_fields.is_empty() {
                     outer.push(current.row_fields.clone());
                 }

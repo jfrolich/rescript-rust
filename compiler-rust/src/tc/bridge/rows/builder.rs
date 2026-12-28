@@ -58,6 +58,8 @@ pub(super) struct Builder<'b, 'a> {
     pub(super) exprs: Vec<TExprIdx>,
     pub(super) pat_tasks: Vec<PatTask>,
     pub(super) pats: Vec<TPatIdx>,
+    /// The place of the `#...t` entered last, as a ghost.
+    pub(super) type_pattern: LocIdx,
 }
 
 /// `mknoloc`.
@@ -112,6 +114,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             exprs: Vec::new(),
             pat_tasks: Vec::new(),
             pats: Vec::new(),
+            type_pattern: LocIdx(0),
         }
     }
 

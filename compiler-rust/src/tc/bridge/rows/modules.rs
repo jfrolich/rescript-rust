@@ -175,6 +175,9 @@ pub(super) fn bindings(
         };
         // `wrap_constraint` (compiler/ml/typemod.ml:1244, 1311-1315): there whenever a value
         // is hidden, also when the coercion is none because all of those are externals.
+        // The type of the expression inside has the hidden values too. No reader looks at
+        // it: GenType, Lambda and the analysis go into the structure or take the type of the
+        // constraint. It is in the `.cmt` file, which other tools read.
         if let Some((coercion, whole)) = hiding {
             let shown = made.mod_type.clone();
             made.mod_type = ModuleType::MtySignature(Arc::new(whole));
