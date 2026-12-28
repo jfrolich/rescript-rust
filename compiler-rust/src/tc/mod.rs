@@ -281,6 +281,8 @@ mod r5c_hidden_tests;
 #[cfg(test)]
 mod r5c_joined_tests;
 #[cfg(test)]
+mod r5c_object_tests;
+#[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
 mod r3_tests;

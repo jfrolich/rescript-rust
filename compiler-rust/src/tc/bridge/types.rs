@@ -10,7 +10,7 @@ use super::super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPL
 use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Named, PathRows, Publisher, stamp_of};
-use super::super::rows::{Extras, field_repr, field_types};
+use super::super::rows::{Extras, cell_mutable, cell_repr, field_repr, field_types};
 use super::super::scope::{Binder, Key, Scopes};
 use super::super::segment::{EXTENDED, ExtraDescriptor, NORMALIZED, RowFieldKind, RowFieldRow};
 use super::super::unit::{Group, Worker};
@@ -19,13 +19,14 @@ use super::super::walk::typetexp::CoreTypeRow;
 use super::forms::{Extra, asked, descriptor};
 use crate::ident::{Ident, IdentFlags, unit_stamp};
 use crate::name::Name;
-use crate::types::asttypes::Label;
+use crate::types::asttypes::{Label, MutableFlag};
 use crate::types::context::TypeContext;
 use crate::types::decl_loc::DeclLoc;
 use crate::types::path::{NOPOS, Path};
 use crate::types::predef;
 use crate::types::type_expr::{
-    GENERIC_LEVEL, RowDesc, RowDescRef, RowField, TypeArg, TypeArgLabel, TypeDesc, TypeExprRef,
+    GENERIC_LEVEL, MutabilityRef, RowDesc, RowDescRef, RowField, TypeArg, TypeArgLabel, TypeDesc,
+    TypeExprRef,
 };
 
 /// No node: the null reference of `TypeExprRef` is that of a real one.
@@ -56,6 +57,8 @@ pub(crate) struct Types<'a> {
     args: Vec<TypeArg>,
     /// Scratch of a tag: its types.
     tag_types: Vec<Ty>,
+    /// Scratch of an object: the name, the type and the cell of each field.
+    fields: Vec<(u32, Ty, Ty)>,
     /// `WalkState::groups`.
     groups: &'a [Group],
     /// [`next_stamp`]: after every type a path of the tree names, so that the levels of its
@@ -210,6 +213,7 @@ impl<'a> Types<'a> {
             time,
             placed: None,
             tag_types: Vec::new(),
+            fields: Vec::new(),
         };
         (types, held)
     }
@@ -363,6 +367,15 @@ impl<'a> Types<'a> {
                 Extra::Univar(name) => TypeDesc::Tunivar(self.opt_name(name)),
                 Extra::Nil => TypeDesc::Tnil,
                 Extra::Variant(row) => TypeDesc::Tvariant(self.variant::<PLACED>(node, row)),
+                Extra::Object => TypeDesc::Tobject {
+                    fields: self.object::<PLACED>(node),
+                },
+                Extra::Field(name, cell) => TypeDesc::Tfield {
+                    name: Name::new(self.scopes.names.text(name_table::Name(name))),
+                    mutability: self.mutability(cell),
+                    typ: self.node::<PLACED>(self.g.lists[node.b as usize]),
+                    rest: self.node::<PLACED>(self.g.lists[node.b as usize + 1]),
+                },
             },
             ARROW => {
                 self.args.clear();
@@ -381,6 +394,60 @@ impl<'a> Types<'a> {
             tag => unreachable!("a representative node of tag {tag}"),
         };
         self.ctx.set_desc(self.made::<PLACED>(ty), desc);
+    }
+
+    /// The first field of the object `node`, or what it ends in. One in the type of a value
+    /// that is shown is normalized ([`NORMALIZED`]): its fields are new nodes, by name
+    /// (`build_fields`, compiler/ml/ctype.ml:4366-4374). The fields of any other are nodes of
+    /// the worker, in the order it has them. 1 step a field and a sort for a normalized one,
+    /// else O(1).
+    fn object<const PLACED: bool>(&mut self, node: Node) -> TypeExprRef {
+        let first = self.g.repr(self.g.lists[node.b as usize]);
+        if node.head & NORMALIZED == 0 {
+            return self.node::<PLACED>(first);
+        }
+        let mut fields = std::mem::take(&mut self.fields);
+        let mut rest = first;
+        loop {
+            let node = self.g.nodes[rest.0 as usize];
+            if node.head & EXTENDED == 0 {
+                break;
+            }
+            let extra = self.extras.descriptors[node.a as usize];
+            let ExtraDescriptor::Field { name, mutability } = extra else {
+                break;
+            };
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            let ty = self.g.lists[node.b as usize];
+            fields.push((name, ty, Ty(mutability)));
+            rest = self.g.repr(self.g.lists[node.b as usize + 1]);
+        }
+        let names = &self.scopes.names;
+        let text = |name| names.text(name_table::Name(name));
+        fields.sort_by(|left, right| text(left.0).cmp(text(right.0)));
+        let level = level(self.g.nodes[first.0 as usize], self.time);
+        let mut list = self.node::<PLACED>(rest);
+        for (name, ty, cell) in fields.drain(..).rev() {
+            let field = TypeDesc::Tfield {
+                name: Name::new(names.text(name_table::Name(name))),
+                mutability: self.mutability(cell),
+                typ: self.node::<PLACED>(ty),
+                rest: list,
+            };
+            list = self.ctx.alloc_type_at_level(field, level);
+        }
+        self.fields = fields;
+        list
+    }
+
+    /// A cell with what `cell` of the graph holds now. No two fields share one: nothing is
+    /// made settable any more. The chain of the cell, and O(1).
+    fn mutability(&self, cell: Ty) -> MutabilityRef {
+        MutabilityRef::new_persistent(match cell_mutable(self.g, cell_repr(self.g, cell)) {
+            true => MutableFlag::Mutable,
+            false => MutableFlag::Immutable,
+        })
     }
 
     /// The row of the variant `node`, `row` of the worker, as `normalize_type`

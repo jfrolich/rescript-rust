@@ -10,6 +10,7 @@ pub(in crate::tc) mod exceptions;
 mod expressions;
 mod loops;
 mod modules;
+mod objects;
 mod patterns;
 mod promises;
 mod raw;

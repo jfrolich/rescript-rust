@@ -8,6 +8,7 @@ use super::super::super::scope::Resolved;
 use super::super::super::walk::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
 use super::super::forms::{self, Form, asked};
 use super::builder::{Builder, noloc};
+use super::objects::name;
 use crate::parse_arena::{ExprIdx, LocIdx, Located};
 use crate::parser::ast::{self, ExpressionDesc as Parsed, FunParam, PexpFun, RecFlag};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
@@ -142,6 +143,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
             }
+            Form::Object(fields) => self.children(fields.iter().map(|field| field.1)),
+            Form::ObjectGet(object, _) => self.child(object),
+            Form::ObjectSet(object, _, value) => self.children([object, value]),
             Form::Dict(entries) => self.open_dict(entries),
             Form::Loop(form) => self.open_loop(form),
             Form::LetException(_, below) => self.child(below),
@@ -296,6 +300,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             }
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
+            Form::Object(fields) => self.object(fields, made),
+            Form::ObjectGet(_, label) => ExpressionDesc::Texp_object_get(made[0], name(label)),
+            Form::ObjectSet(_, label, _) => {
+                ExpressionDesc::Texp_object_set(made[0], name(label), made[1])
+            }
             Form::Dict(entries) => self.dict(entries, made),
             Form::Loop(form) => self.a_loop(form, made),
             Form::LetException(tree, _) => {
