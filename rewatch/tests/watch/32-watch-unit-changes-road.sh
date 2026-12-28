@@ -54,8 +54,9 @@ state() {
   wait_for_pattern_count "$log" 'Finished .*compilation' "$builds" 60
   compiled=$(grep '^Compiled' "$log" | tail -n 1)
   echo "$file: $(road "$file"), $compiled"
-  [[ $(road "$file") == "$expected_road" ]]
-  [[ -z $expected || $compiled == "Compiled $expected" ]]
+  # The shell of macOS does not stop at a `[[ .. ]]` that is false.
+  [[ $(road "$file") == "$expected_road" ]] || return 1
+  [[ -z $expected || $compiled == "Compiled $expected" ]] || return 1
   for checker in new old; do
     clean="$work/clean-$builds-$checker"
     mkdir -p "$clean/src"
@@ -83,10 +84,10 @@ state Base.resi tc-compiled '1 module'
 # What Reader reads is the same, but the other checker stores it differently: Reader is
 # compiled once more, and Second, which reads Reader, is not.
 edit src/Base.resi "$interface$extensible"
-state Base.resi tc-checked '2 modules'
+state Base.resi tc-declined '2 modules'
 edit src/Base.resi "$interface$extensible
 // the same"
-state Base.resi tc-checked '1 module'
+state Base.resi tc-declined '1 module'
 edit src/Base.resi "$interface"
 state Base.resi tc-compiled '2 modules'
 edit src/Base.resi "$interface
