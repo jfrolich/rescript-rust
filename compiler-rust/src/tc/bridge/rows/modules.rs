@@ -73,10 +73,9 @@ impl<'a> Place<'a> {
         }
     }
 
-    /// The value or the exception `binder` is a member of its module, or the module is of the
-    /// one around it: `Mtype` counts the ones a path can lead to, so none that a later one of its name
-    /// hides and no module of `%%private(..)`, or those after it would be named by the place
-    /// of another. O(1).
+    /// `binder`, a value, an exception or a module, is a member of this structure. A path has
+    /// the place of a member among those it can lead to, so the caller leaves out a value that
+    /// a later one of its name hides and a module of `%%private(..)`. O(1).
     pub(super) fn member(&mut self, binder: Binder, members: &mut Vec<(Binder, i32)>) {
         members.push((binder, self.runtime));
         self.runtime += 1;
