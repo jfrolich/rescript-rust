@@ -8,7 +8,7 @@ use super::super::super::scope::Resolved;
 use super::super::super::walk::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
 use super::super::forms::{self, Form, asked};
 use super::builder::{Builder, noloc};
-use crate::parse_arena::{ExprIdx, LocIdx};
+use crate::parse_arena::{ExprIdx, LocIdx, Located};
 use crate::parser::ast::{self, ExpressionDesc as Parsed, FunParam, PexpFun, RecFlag};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 use crate::types::asttypes::ArgLabel;
@@ -137,7 +137,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Field(record, _) => self.child(record),
             Form::SetField(record, _, value) => self.children([record, value]),
             Form::Sequence(first, rest) => self.children([first, rest]),
-            Form::Tuple(parts) | Form::Array(parts) => {
+            Form::Variant(_, Located { txt: parts, .. })
+            | Form::Tuple(parts)
+            | Form::Array(parts) => {
                 self.children(parsed.expr_list(parts).iter().copied());
             }
             Form::Dict(entries) => self.open_dict(entries),
@@ -260,11 +262,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             Form::Construct(lid, parts) => {
                 let (_, tuple) = self.arguments(node, parsed.expr_list(parts.txt));
                 let args = if tuple {
-                    let types = made.iter().map(|&part| self.typed.expr(part).exp_type);
-                    let ty = self.ctx.new_tuple(types.collect());
-                    let list = self.typed.push_expr_list(made);
-                    let tuple = ExpressionDesc::Texp_tuple(list);
-                    let tuple = self.node(tuple, parts.loc, ty);
+                    let tuple = self.tuple(made, parts.loc);
                     self.typed.push_expr_list(&[tuple])
                 } else {
                     self.typed.push_expr_list(made)
@@ -288,6 +286,14 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 ExpressionDesc::Texp_setfield(made[0], lid, label, made[1])
             }
             Form::Sequence(..) => ExpressionDesc::Texp_sequence(made[0], made[1]),
+            Form::Variant(tag, parts) => {
+                let argument = match made {
+                    [] => None,
+                    &[one] => Some(one),
+                    several => Some(self.tuple(several, parts.loc)),
+                };
+                ExpressionDesc::Texp_variant(tag.to_string(), argument)
+            }
             Form::Tuple(_) => ExpressionDesc::Texp_tuple(self.typed.push_expr_list(made)),
             Form::Array(_) => ExpressionDesc::Texp_array(self.typed.push_expr_list(made)),
             Form::Dict(entries) => self.dict(entries, made),
@@ -324,6 +330,18 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     pub(super) fn node(&mut self, desc: ExpressionDesc, loc: LocIdx, ty: TypeExprRef) -> TExprIdx {
         let typed = Expression::new(desc, loc, ty, self.env);
         self.typed.push_expr(typed)
+    }
+
+    /// Several arguments as the one tuple nobody wrote, at the parentheses. 1 step each.
+    fn tuple(&mut self, parts: &[TExprIdx], loc: LocIdx) -> TExprIdx {
+        let types = parts.iter().map(|&part| {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            self.typed.expr(part).exp_type
+        });
+        let ty = self.ctx.new_tuple(types.collect());
+        let list = self.typed.push_expr_list(parts);
+        self.node(ExpressionDesc::Texp_tuple(list), loc, ty)
     }
 
     /// The bindings of an item, bodies included.

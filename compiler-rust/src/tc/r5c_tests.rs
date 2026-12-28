@@ -606,7 +606,7 @@ fn with_environment<T>(
     let ctx = context();
     let mut check = TypeCheckContext::new(&ctx, unit.arena);
     check.set_persistent_env(PersistentEnv::from_registry(registry));
-    let signature = own_signature(&segment, &ctx);
+    let signature = own_signature(&segment, side.worker.publisher.row_types(), &ctx);
     let mut env = initial_env(&ctx);
     for item in signature.iter() {
         if let SignatureItem::SigType(ident, declaration, _) = item {

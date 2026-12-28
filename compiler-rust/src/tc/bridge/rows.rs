@@ -265,17 +265,11 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
             return Some(missing);
         }
     }
-    let mut end = None;
     for &extra in &checked.c.extras.descriptors {
         tick();
-        match forms::descriptor(extra) {
-            Ok(_) => {}
-            Err(Missing::RowEnd) => end = Some(Missing::RowEnd),
-            Err(missing) => return Some(missing),
+        if let Err(missing) = forms::descriptor(extra) {
+            return Some(missing);
         }
-    }
-    if end.is_some() {
-        return end;
     }
     // What the syntax and the patterns do not tell.
     if rows.unbridged {
@@ -317,7 +311,7 @@ pub(crate) fn tree<T: Tree>(
     let ctx = check.type_ctx;
     load_units(&checked.scopes, check);
     check.command_line_opens = command_line_opens(&checked.scopes, unit);
-    let published = own_signature(segment, ctx);
+    let published = own_signature(segment, checked.publisher.row_types(), ctx);
     modules::declare(&published, &mut env);
     let split = Types::split(checked.worker(), ctx);
     let held = split.1;
@@ -396,17 +390,46 @@ pub(crate) fn tree<T: Tree>(
             }
             ItemForm::Types(recursive, trees) => {
                 let mut declarations = Vec::with_capacity(trees.len());
+                // The `t#row` of the private rows of the group come before it, in its order
+                // (compiler/ml/typedecl.ml:1447-1484).
+                let mut owners = trees.iter();
+                while let Some(SignatureItem::SigType(ident, declared, _)) =
+                    place.published.as_slice().first()
+                    && let Some(owner) = ident.name().strip_suffix("#row")
+                {
+                    let tree = owners.find(|tree| {
+                        #[cfg(test)]
+                        crate::tc::steps::tick();
+                        unit.arena.get_string(tree.ptype_name.txt) == owner
+                    });
+                    let tree = tree.expect("a row is that of a type of the group");
+                    let params = match written {
+                        true => builder.written_params(tree),
+                        false => core_types(builder.typed, &declared.type_params),
+                    };
+                    let variances = declared.type_variance.iter().copied();
+                    let head = (params.into_iter().zip(variances).collect(), None);
+                    let row = (*ident, &**declared);
+                    let typed = declaration(builder.typed, unit.arena, tree, row, head);
+                    declarations.push(TypedTypeDeclaration {
+                        typ_name: Located {
+                            txt: ident.name().to_string(),
+                            loc: tree.ptype_name.loc,
+                        },
+                        ..typed
+                    });
+                    place.signature.extend(place.published.next());
+                }
                 for tree in trees {
                     let item = place.published.next().expect("a type is published");
                     let SignatureItem::SigType(ident, declared, _) = &item else {
                         unreachable!("the items of a publication are in their order")
                     };
                     let (params, manifest) = if written {
-                        builder.written_types(tree)
+                        (builder.written_params(tree), builder.written_manifest(tree))
                     } else {
                         let made = &mut *builder.typed;
-                        let params = declared.type_params.iter();
-                        let params = params.map(|&ty| core_type(made, ty)).collect();
+                        let params = core_types(made, &declared.type_params);
                         (params, declared.type_manifest.map(|ty| core_type(made, ty)))
                     };
                     let variances = declared.type_variance.iter().copied();
@@ -745,7 +768,8 @@ fn regular(ty: TypeExprRef) -> ValueDescription {
 
 /// A written type as the rest of the compile reads it: its type, of which the item reads
 /// are made. How it is written is read by the printers of the typed tree, whose units take
-/// the old road, and by GenType, for which [`Builder::written_types`] makes the two parts of a
+/// the old road, and by GenType, for which [`Builder::written_params`] and
+/// [`Builder::written_manifest`] make the two parts of a
 /// declaration it reads.
 fn core_type(arena: &mut TypedArena, ty: TypeExprRef) -> TCoreTypeIdx {
     #[cfg(test)]
@@ -757,6 +781,11 @@ fn core_type(arena: &mut TypedArena, ty: TypeExprRef) -> TCoreTypeIdx {
         ctyp_loc: LocIdx(0),
         ctyp_attributes: ast::Attributes::EMPTY,
     })
+}
+
+/// [`core_type`] of each.
+fn core_types(arena: &mut TypedArena, types: &[TypeExprRef]) -> Vec<TCoreTypeIdx> {
+    types.iter().map(|&ty| core_type(arena, ty)).collect()
 }
 
 /// A declaration with the types of its members; its parameters and its manifest are the

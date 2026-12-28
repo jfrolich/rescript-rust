@@ -6,7 +6,7 @@ use super::ctype::{expand_head, lookup_type_decl_for_path};
 use super::decl::{ConstructorArguments, LabelDeclaration, TypeKind};
 use super::env::Env;
 use super::tast_iterator::{self as ti, TastIterator};
-use super::type_expr::{TypeDesc, TypeExprRef};
+use super::type_expr::{RowField, TypeDesc, TypeExprRef};
 use super::typedtree::{
     EnvRef, Expression, ExpressionDesc, Pattern, Structure, StructureItem, StructureItemDesc,
     TypedArena, TypedCoreType, TypedSignature, TypedTypeDeclaration,
@@ -318,12 +318,47 @@ impl Text<'_> {
                 self.out.push('.');
                 self.ty(*body);
             }
+            TypeDesc::Tvariant(row) => {
+                // As every reader sees it, the links followed. Three things nobody reads
+                // of a node are left out: the order of the tags, the name of the row, and
+                // that two types of one possible tag are equal.
+                let row = super::btype::row_repr(ctx, &ctx.row_desc(row));
+                let mut fields: Vec<_> = row.row_fields.iter().collect();
+                fields.sort_by_key(|(label, _)| label.to_string());
+                self.out.push('[');
+                for (label, field) in fields {
+                    write!(self.out, "#{label}").expect("a string");
+                    match super::btype::row_field_repr(ctx, field) {
+                        RowField::Rpresent(ty) => self.list(ty.into_iter().collect()),
+                        RowField::Rabsent => self.out.push_str(" absent"),
+                        RowField::Reither {
+                            constant, types, ..
+                        } => {
+                            write!(self.out, " either {constant} ").expect("a string");
+                            let mut known = Vec::new();
+                            for ty in types {
+                                let from = self.out.len();
+                                self.ty(ty);
+                                let text = self.out.split_off(from);
+                                if !known.contains(&text) {
+                                    self.out.push_str(&text);
+                                    known.push(text);
+                                }
+                            }
+                        }
+                    }
+                    self.out.push('|');
+                }
+                let ends = (row.row_closed, row.row_fixed);
+                write!(self.out, "{ends:?}").expect("a string");
+                self.ty(row.row_more);
+                self.out.push(']');
+            }
             TypeDesc::Tlink(_)
             | TypeDesc::Tsubst(_)
             | TypeDesc::Tobject { .. }
             | TypeDesc::Tfield { .. }
             | TypeDesc::Tnil
-            | TypeDesc::Tvariant(_)
             | TypeDesc::Tpackage { .. } => {
                 let kind = format!("{:?}", *desc);
                 self.out

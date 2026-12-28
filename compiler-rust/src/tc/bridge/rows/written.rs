@@ -7,10 +7,12 @@ use super::super::super::graph::NONE;
 use super::super::super::walk::typetexp::arrow_params;
 use super::super::forms::{Written, asked, written};
 use super::builder::Builder;
-use crate::parse_arena::{CoreTypeIdx, StrIdx};
-use crate::parser::ast;
+use crate::parse_arena::{CoreTypeIdx, Located, StrIdx};
+use crate::parser::ast::{self, RowField};
 use crate::types::typecore::convert_arg_label_for_ctx;
-use crate::types::typedtree::{ArrowArg, EnvRef, TCoreTypeIdx, TypedCoreType, TypedCoreTypeDesc};
+use crate::types::typedtree::{
+    ArrowArg, EnvRef, RowFieldDesc, RowFieldType, TCoreTypeIdx, TypedCoreType, TypedCoreTypeDesc,
+};
 
 /// A step of the loop.
 #[derive(Clone, Copy)]
@@ -21,17 +23,15 @@ enum Task {
 }
 
 impl Builder<'_, '_> {
-    /// The parameters of a declaration and its manifest. The variances are the caller's.
-    pub(super) fn written_types(
-        &mut self,
-        tree: &ast::TypeDeclaration,
-    ) -> (Vec<TCoreTypeIdx>, Option<TCoreTypeIdx>) {
+    /// The parameters of a declaration. The variances are the caller's.
+    pub(super) fn written_params(&mut self, tree: &ast::TypeDeclaration) -> Vec<TCoreTypeIdx> {
         let params = tree.ptype_params.iter();
-        let params = params.map(|&(param, _)| self.written_type(param)).collect();
-        (
-            params,
-            tree.ptype_manifest.map(|root| self.written_type(root)),
-        )
+        params.map(|&(param, _)| self.written_type(param)).collect()
+    }
+
+    /// The manifest of a declaration.
+    pub(super) fn written_manifest(&mut self, tree: &ast::TypeDeclaration) -> Option<TCoreTypeIdx> {
+        tree.ptype_manifest.map(|root| self.written_type(root))
     }
 
     /// The type written at `root`, as `transl_type_aux` (typetexp.ml:281-588) gives it.
@@ -61,6 +61,17 @@ impl Builder<'_, '_> {
                         }
                         Written::Alias(body, _) | Written::Poly(_, body) => {
                             tasks.push(Task::Open(body));
+                        }
+                        Written::Variant(fields, ..) => {
+                            for field in fields {
+                                match field {
+                                    RowField::Rtag(_, _, _, groups) => {
+                                        let types = groups.iter().flat_map(|group| &group.txt);
+                                        tasks.extend(types.map(|&part| Task::Open(part)));
+                                    }
+                                    RowField::Rinherit(part) => tasks.push(Task::Open(*part)),
+                                }
+                            }
                         }
                     }
                     tasks[first..].reverse();
@@ -140,6 +151,77 @@ impl Builder<'_, '_> {
                 let names = names.iter().map(|name| text(name.txt)).collect();
                 TypedCoreTypeDesc::Ttyp_poly(names, made.pop().expect("the body"))
             }
+            Written::Variant(fields, closed, labels) => {
+                let children = fields.iter().map(|field| match field {
+                    RowField::Rtag(_, _, _, groups) => {
+                        groups.iter().map(|group| group.txt.len()).sum()
+                    }
+                    RowField::Rinherit(_) => 1,
+                });
+                let first = made.len() - children.sum::<usize>();
+                let mut types = made.drain(first..);
+                let fields = fields
+                    .iter()
+                    .map(|field| self.written_tag(field, &mut types));
+                let fields = fields.collect();
+                let labels = labels.map(|labels| labels.iter().map(|it| it.to_string()).collect());
+                TypedCoreTypeDesc::Ttyp_variant(fields, closed, labels)
+            }
+        }
+    }
+
+    /// An item of a variant (typetexp.ml:459-501), whose types are the next of `types`. 1
+    /// step a type.
+    fn written_tag(
+        &mut self,
+        field: &RowField,
+        types: &mut impl Iterator<Item = TCoreTypeIdx>,
+    ) -> RowFieldType {
+        let (label, attributes, constant, groups) = match field {
+            RowField::Rtag(label, attributes, constant, groups) => {
+                (label, attributes, *constant, groups)
+            }
+            RowField::Rinherit(node) => {
+                return RowFieldType {
+                    rf_desc: RowFieldDesc::Rinherit(types.next().expect("the inherited type")),
+                    rf_loc: self.parsed.get_core_type(*node).ptyp_loc,
+                    rf_attributes: ast::Attributes::EMPTY,
+                };
+            }
+        };
+        let mut arguments = Vec::with_capacity(groups.len());
+        for group in groups {
+            #[cfg(test)]
+            group.txt.iter().for_each(|_| crate::tc::steps::tick());
+            let parts: Vec<_> = types.by_ref().take(group.txt.len()).collect();
+            arguments.push(match parts[..] {
+                [one] => one,
+                _ => {
+                    // Several are one tuple nobody wrote, at the parentheses.
+                    let of = parts
+                        .iter()
+                        .map(|&part| self.typed.core_type(part).ctyp_type);
+                    let ty = self.ctx.new_tuple(of.collect());
+                    let parts = self.typed.push_core_type_list(&parts);
+                    self.typed.push_core_type(TypedCoreType {
+                        ctyp_desc: TypedCoreTypeDesc::Ttyp_tuple(parts),
+                        ctyp_type: ty,
+                        ctyp_env: EnvRef::NONE,
+                        ctyp_loc: group.loc,
+                        ctyp_attributes: ast::Attributes::EMPTY,
+                    })
+                }
+            });
+        }
+        let name = Located {
+            txt: label.txt.to_string(),
+            loc: label.loc,
+        };
+        let arguments = self.typed.push_core_type_list(&arguments);
+        RowFieldType {
+            rf_desc: RowFieldDesc::Rtag(name, constant, arguments),
+            rf_loc: label.loc,
+            rf_attributes: attributes.clone(),
         }
     }
 }

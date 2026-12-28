@@ -17050,6 +17050,15 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     *`assert`* (`Form::Assert`): the condition is the child. *`%raw`* (`Form::Raw`, `rows/raw.rs`): the walk types
     the local module and the call that the front end writes for it as one node (`walk::raw::raw_code`), and the
     tree has both again, with the external made from the text.
+    *Tags* (`Form::Variant`, `PatForm::Variant`): the one child is the argument; several arguments are a tuple nobody
+    wrote. A row is converted as it is, tag by tag, when a type without a name asks for it: a type that has a name
+    is converted as its path (`Types::variant`). The `t#row` of a private row is found by its declaration
+    (`Publisher::row_types`), never by its text.
+    `#...t` is the or-pattern of the tags of `t` that the walk made, with the places of `build_or_pat`
+    (compiler/ml/typecore.ml:667-745): the whole has the place written, all in it the same as a ghost, an argument
+    none. A pattern `...t` still takes the old road (`Missing::PatternSpread`), and so does a coercion of a row
+    (`Missing::Coercion`).
+    Two shapes are not linear, on today's road and in OCaml either: `n` private rows, and `n` tags of one array.
 
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the

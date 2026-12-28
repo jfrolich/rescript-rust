@@ -629,13 +629,11 @@ fn an_annotated_unit_with_a_missing_form_takes_the_old_road() {
     let _alone = alone();
     let library = library();
     let texts = [
-        "@genType let x = 1\nlet y = #a",
+        "@genType let x = 1\nlet y = {\"a\": x}",
         // The checker declines it.
         "@genType type t = C({x: int})",
-        "@genType.import(\"./m\") external f: [#a | #b] => int = \"f\"",
         "@genType.import(\"./m\") external f: {\"x\": int} => int = \"f\"",
         "@genType.import(\"./m\") external f: Far.phantom<[#a], {\"x\": int}, int> => int = \"f\"",
-        "@genType type t = [#a | #b(int)]",
         "module M = {\n  @genType let x = 1\n}\n@genType let y = M.x",
         // An alias is followed through the environment of its module.
         "@genType module M = Far\n@genType let y = M.one",

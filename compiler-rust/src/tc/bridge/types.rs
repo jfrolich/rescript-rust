@@ -6,24 +6,27 @@
 use super::super::decl::Decls;
 use super::super::expand::TypeTable;
 use super::super::foreign::{ForeignException, ForeignTypes, ForeignValue};
-use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
+use super::super::graph::{ARROW, CONSTR, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Publisher, stamp_of};
-use super::super::rows::Extras;
+use super::super::rows::{Extras, field_repr, field_types};
 use super::super::scope::{Binder, Key, Scopes};
-use super::super::segment::EXTENDED;
+use super::super::segment::{EXTENDED, RowFieldKind};
 use super::super::unit::Worker;
 use super::super::walk::WalkState;
 use super::super::walk::typetexp::CoreTypeRow;
 use super::forms::{Extra, asked, descriptor};
 use crate::ident::{Ident, IdentFlags, unit_stamp};
 use crate::name::Name;
+use crate::types::asttypes::Label;
 use crate::types::context::TypeContext;
 use crate::types::decl_loc::DeclLoc;
 use crate::types::path::Path;
 use crate::types::predef;
-use crate::types::type_expr::{TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
+use crate::types::type_expr::{
+    RowDesc, RowDescRef, RowField, TypeArg, TypeArgLabel, TypeDesc, TypeExprRef,
+};
 
 /// No node: the null reference of `TypeExprRef` is that of a real one.
 const UNMADE: TypeExprRef = TypeExprRef(NONE);
@@ -53,6 +56,8 @@ pub(crate) struct Types<'a> {
     /// Scratch of a node: its children, its parameters.
     children: Vec<TypeExprRef>,
     args: Vec<TypeArg>,
+    /// Scratch of a tag: its types.
+    tag_types: Vec<Ty>,
 }
 
 /// What of the worker is only read while its types are converted.
@@ -121,6 +126,7 @@ impl<'a> Types<'a> {
             components: Vec::new(),
             children: Vec::new(),
             args: Vec::new(),
+            tag_types: Vec::new(),
         };
         (types, held)
     }
@@ -187,19 +193,22 @@ impl<'a> Types<'a> {
                     abbrev: self.ctx.alloc_abbrev_nil(),
                 }
             }
-            TUPLE => {
+            TUPLE if node.head & EXTENDED == 0 => {
                 self.children(node.b, arity);
-                match node.head & EXTENDED {
-                    0 => TypeDesc::Ttuple(self.ctx.new_type_list(&self.children)),
-                    _ => match asked(descriptor(self.extras.descriptors[node.a as usize])) {
-                        Extra::Poly => TypeDesc::Tpoly {
-                            body: self.children[0],
-                            vars: self.ctx.new_type_list(&self.children[1..]),
-                        },
-                        Extra::Univar(name) => TypeDesc::Tunivar(self.opt_name(name)),
-                    },
-                }
+                TypeDesc::Ttuple(self.ctx.new_type_list(&self.children))
             }
+            TUPLE => match asked(descriptor(self.extras.descriptors[node.a as usize])) {
+                Extra::Poly => {
+                    self.children(node.b, arity);
+                    TypeDesc::Tpoly {
+                        body: self.children[0],
+                        vars: self.ctx.new_type_list(&self.children[1..]),
+                    }
+                }
+                Extra::Univar(name) => TypeDesc::Tunivar(self.opt_name(name)),
+                Extra::Nil => TypeDesc::Tnil,
+                Extra::Variant(row) => TypeDesc::Tvariant(self.variant(node, row)),
+            },
             ARROW => {
                 self.args.clear();
                 for at in node.b..node.b + arity {
@@ -217,6 +226,55 @@ impl<'a> Types<'a> {
             tag => unreachable!("a representative node of tag {tag}"),
         };
         self.ctx.set_desc(self.forward[ty.0 as usize], desc);
+    }
+
+    /// The row of the variant `node`. What it ends in can be a variant of its own, as in
+    /// the worker: every reader follows it (`btype::row_repr`). A tag has the kind and the
+    /// types it has now, and no reference two rows share: nothing is unified any more. 1
+    /// step a tag, a type and an argument of the name, and the chains of the references.
+    fn variant(&mut self, node: Node, row: u32) -> RowDescRef {
+        let row = self.extras.variants[row as usize];
+        let fields =
+            &self.extras.row_fields[row.fields.start as usize..][..row.fields.len as usize];
+        let mut row_fields = Vec::with_capacity(fields.len());
+        for &field in fields {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            let now = field_repr(self.g, node.b, node.arity(), field);
+            let converted = match now.kind {
+                RowFieldKind::Absent => RowField::Rabsent,
+                RowFieldKind::Present => {
+                    RowField::Rpresent((now.first.0 != NONE).then(|| self.node(now.first)))
+                }
+                RowFieldKind::Either { constant, matched } => {
+                    let mut types = std::mem::take(&mut self.tag_types);
+                    field_types(self.g, node.b, node.arity(), field, &mut types);
+                    let converted = types.drain(..).map(|ty| self.node(ty)).collect();
+                    self.tag_types = types;
+                    RowField::Reither {
+                        constant,
+                        types: converted,
+                        matched,
+                        link: self.ctx.alloc_row_field(None),
+                    }
+                }
+            };
+            let name = self.scopes.names.text(name_table::Name(field.name));
+            row_fields.push((Label::new(name), converted));
+        }
+        let row_more = self.node(self.g.lists[(node.b + row.more) as usize]);
+        let row_name = (row.name != NONE).then(|| {
+            let path = self.path(row.name);
+            self.children(node.b + row.name_arguments.start, row.name_arguments.len);
+            (path, self.children.clone())
+        });
+        self.ctx.new_row_desc(RowDesc {
+            row_fields: row_fields.into(),
+            row_more,
+            row_closed: row.closed,
+            row_fixed: row.fixed,
+            row_name,
+        })
     }
 
     /// `len` list slots from `first` on, into `children`. 1 step each.
