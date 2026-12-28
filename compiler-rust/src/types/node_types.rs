@@ -383,6 +383,32 @@ impl Text<'_> {
                 }
                 self.out.push(']');
             }
+            TypeDesc::Tobject { fields } => {
+                // The links followed, as every reader does. The order is GenType's alone.
+                let mut found = Vec::new();
+                let mut rest = ctx.repr(*fields);
+                while let TypeDesc::Tfield {
+                    name,
+                    mutability,
+                    typ,
+                    rest: next,
+                } = *ctx.get_desc(rest)
+                {
+                    found.push((name.to_string(), ctx.mutability_repr(mutability), typ));
+                    rest = ctx.repr(next);
+                }
+                if !self.raw {
+                    found.sort_by(|left, right| left.0.cmp(&right.0));
+                }
+                self.out.push('{');
+                for (name, mutability, typ) in found {
+                    write!(self.out, "{name} {mutability:?} ").expect("a string");
+                    self.ty(typ);
+                    self.out.push(';');
+                }
+                self.ty(rest);
+                self.out.push('}');
+            }
             TypeDesc::Tvariant(row) => {
                 // As every reader sees it, the links followed. Left out is what
                 // nobody reads of a node: the order of the tags, an absent one, the name of
@@ -425,7 +451,6 @@ impl Text<'_> {
             }
             TypeDesc::Tlink(_)
             | TypeDesc::Tsubst(_)
-            | TypeDesc::Tobject { .. }
             | TypeDesc::Tfield { .. }
             | TypeDesc::Tnil
             | TypeDesc::Tpackage { .. } => {

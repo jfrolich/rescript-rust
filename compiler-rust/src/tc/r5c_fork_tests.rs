@@ -118,9 +118,8 @@ fn references(desc: &mut PortableTypeDesc) -> Vec<&mut usize> {
             let name = row.row_name.iter_mut().flat_map(|name| &mut name.1);
             fields.chain([&mut row.row_more]).chain(name).collect()
         }
-        PortableTypeDesc::Tobject { .. } | PortableTypeDesc::Tfield { .. } => {
-            unreachable!("an object has no tree")
-        }
+        PortableTypeDesc::Tobject { fields } => vec![fields],
+        PortableTypeDesc::Tfield { typ, rest, .. } => vec![typ, rest],
     }
 }
 
@@ -820,7 +819,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Coercion, LocalModule, Object, PatternSpread};
+    use Missing::{Coercion, LocalModule, PatternSpread};
     let library = Library::new(&[
         (
             "Far",
@@ -835,16 +834,10 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("Primitive_array", "let spread = (a: array<'a>) => a"),
     ]);
     let texts = [
-        // A tag has a tree: the unit has another form without one.
-        ("let x = #a\nlet y = #b({\"x\": x})", Object),
         (
             "let f = x => switch x { | #a(1) => 1 | _ => 2 }\nlet g = x => (x :> int)",
             Coercion,
         ),
-        ("let o = {\"x\": 1}\nlet y = o[\"x\"]", Object),
-        ("let f = (o: {@set \"x\": int}) => o[\"x\"] = 1", Object),
-        ("type t = [#a | #b({\"x\": int})]", Object),
-        ("type t = {\"x\": int}\nexternal x: t = \"x\"", Object),
         ("type t = int\nlet f = (x: t) => (x :> int)", Coercion),
         (
             "type s = A | B\nlet f = (x: s) => switch x { | ...s => 1 }",
@@ -858,7 +851,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
             "type s = A\nlet f = (x: s) => switch x { | ...s => 1 }",
             PatternSpread,
         ),
-        ("let y = Far.o", Object),
         // In a module, at any depth.
         (
             "module M = {module N = {let f = (x: [#a]) => (x :> [#a | #b])}\nlet y = 1}",
@@ -869,8 +861,8 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
             Coercion,
         ),
         // Below an open, of either kind.
-        ("open Far\nlet x = o", Object),
-        ("let f = () => {open Far\no}", Object),
+        ("open Far\nlet x = (o :> {\"x\": int})", Coercion),
+        ("let f = () => {open Far\n(o :> {\"x\": int})}", Coercion),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
         // These have a tree, what is in them has none.
         (
@@ -1763,6 +1755,8 @@ const ORDERS: &[&str] = &[
     "type t = [#z | #b | #a]\nlet v: [t | #y | #q]\nlet w: t",
     "type r = {a: [#z | #b | #a]}\ntype c = A([#q | #c])\nexception E([#x | #y | #w])\nlet v: (r, c, [#x | #w])",
     "@val external v: [#Linear | #Exponential | #z] => int = \"v\"",
+    "let v: {\"z\": int, \"b\": string, \"a\": [#z | #b | #a]}\ntype t = {\"z\": int, \"b\": int}",
+    "let f: ({..@set \"z\": int, \"b\": string, \"a\": int} as 'a) => 'a",
 ];
 
 /// An interface is not normalized (compiler/ml/typemod.ml:1865), its values neither: the
@@ -1786,7 +1780,6 @@ fn an_interface_keeps_the_order_of_its_tags() {
         &library,
         true,
         &[
-            "let v: {\"z\": int, \"b\": string, \"a\": [#z | #b | #a]}\ntype t = {\"z\": int, \"b\": int}",
             "module type S = {\n  let v: [#z | #b | #a]\n}\nmodule M: S\nmodule F: (X: S) => {\n  let w: [#x | #y | #w]\n}",
             "module M: {\n  type t = [#z | #b | #a]\n  let v: t\n  let w: [#x | #w]\n}\nmodule A = M\nlet w: [A.t | #y]",
         ],
@@ -1813,18 +1806,18 @@ fn an_implementation_has_the_tags_of_its_values_by_name() {
         "module M = {\n  type t = [#z | #b | #a]\n  let v: [#z | #b | #a] = #b\n  let w = (x: [t | #y | #q]) => x\n  module N = {\n    let v: array<[#x | #w]> = [#x]\n  }\n}\nmodule A = M\nlet v = (M.v, A.N.v)",
         "type r = {a: [#z | #b | #a]}\ntype c = A([#q | #c])\nexception E([#x | #y | #w])\nlet f = r => r.a\nlet g = x => switch x { | A(y) => y }\nlet h = E(#w)",
         "@val external v: [#Linear | #Exponential | #z] => int = \"v\"\nlet g = v",
+        "type t = {\"z\": int, \"b\": int, \"a\": int}\nlet f = (x: {\"z\": int, \"b\": int, \"a\": int}) => x",
     ];
     compile_as_todays(&library, &[&[]], &texts);
-    // `normalize_modtype` leaves a module type, the parameter of a functor and the fields of an
-    // object in a declaration as they are. The new road has none of these in an
-    // implementation yet: the form that brings one moves its text to `texts`.
+    // `normalize_modtype` leaves a module type and the parameter of a functor as they are. The
+    // new road has neither in an implementation yet: the form that brings one moves its text
+    // to `texts`.
     by_the_old_road(
         &library,
         false,
         &[
             "module type S = {\n  let v: [#z | #b | #a]\n}\nlet v: [#z | #b | #a] = #b",
             "module F = (X: {let v: [#z | #b | #a]}) => {\n  let w: [#z | #b | #a] = X.v\n}",
-            "type t = {\"z\": int, \"b\": int, \"a\": int}\nlet f = (x: {\"z\": int, \"b\": int, \"a\": int}) => x",
         ],
     );
 }
@@ -4501,23 +4494,15 @@ fn gentype_reads_the_declarations_as_they_are_written() {
         let new = declarations(&library.registry, CheckerChoice::New, &[], text);
         assert_eq!(old, new, "{text}");
     }
-    // A form without a tree that only an argument nobody reads has: `rows::missing` finds
-    // its descriptor in the graph.
-    for (text, why) in [
-        (
-            "type ph<'a> = int\ntype a = ph<[#a({\"x\": int})]>",
-            Missing::Object,
-        ),
-        (
-            "type ph<'a> = int\ntype a = ph<{\"x\": int}>",
-            Missing::Object,
-        ),
+    // In an argument nobody reads.
+    for text in [
+        "type ph<'a> = int\ntype a = ph<[#a({\"x\": int})]>",
+        "type ph<'a> = int\ntype a = ph<{\"x\": int}>",
     ] {
         let old = declarations(&library.registry, CheckerChoice::Old, &[], text);
-        let _ = (compiled(), kept());
+        let _ = compiled();
         let new = declarations(&library.registry, CheckerChoice::New, &[], text);
-        assert!(!compiled(), "{text}");
-        assert_eq!(kept(), Some(why), "{text}");
+        assert!(compiled(), "{text}");
         assert_eq!(old, new, "{text}");
     }
 }

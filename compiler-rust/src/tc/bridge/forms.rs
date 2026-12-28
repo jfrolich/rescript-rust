@@ -5,6 +5,7 @@
 //! the types has to say here whether it has a tree, and one said to have a tree does not
 //! compile until the builders make it. A form without one sends the unit by the old road.
 
+use super::super::graph::Ty;
 use super::super::pattern::{EXTENSION, IMPLICIT_OPTION, Pat, PatKind, REST, TAGGED, TYPE_SPREAD};
 use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
@@ -16,9 +17,9 @@ use crate::parse_arena::{
 };
 use crate::parser::ast::{
     Attributes, ClosedFlag, Constant, CoreTypeDesc, DictEntry, DirectionFlag,
-    ExpressionDesc as Parsed, ExtensionConstructor, Label, OpenDescription, OverrideFlag,
-    PexpApply, PexpBraces, PexpFun, PexpTaggedTemplate, PexpTemplate, RecFlag, RowField,
-    SpreadKind, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
+    ExpressionDesc as Parsed, ExtensionConstructor, Label, Loc, ObjectField, OpenDescription,
+    OverrideFlag, PexpApply, PexpBraces, PexpFun, PexpTaggedTemplate, PexpTemplate, RecFlag,
+    RowField, SpreadKind, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -27,8 +28,6 @@ use crate::parser::ast::{
 pub(crate) enum Missing {
     /// A warning, or a report that is refused.
     Warning,
-    /// An object, its members, or its type.
-    Object,
     /// `(e :> t)`.
     Coercion,
     /// A pattern `...t`.
@@ -89,6 +88,9 @@ pub(in crate::tc) enum Form<'a> {
     Sequence(ExprIdx, ExprIdx),
     /// The tag and its arguments as written.
     Variant(&'a str, Located<ExprList>),
+    Object(&'a [(Loc<Label>, ExprIdx)]),
+    ObjectGet(ExprIdx, &'a Loc<Label>),
+    ObjectSet(ExprIdx, &'a Loc<Label>, ExprIdx),
     Open(OverrideFlag, Located<LidentIdx>, ExprIdx),
     Dict(&'a [DictEntry]),
     Loop(Loop),
@@ -194,9 +196,11 @@ pub(in crate::tc) fn expression<'a>(
         Parsed::Pexp_template(template) => return Ok(Form::Template(template)),
         Parsed::Pexp_tagged_template(template) => return Ok(Form::Tagged(template)),
         Parsed::Pexp_variant(parts) => return Ok(Form::Variant(&parts.0, parts.1)),
-        Parsed::Pexp_object_get(_)
-        | Parsed::Pexp_object_set(_)
-        | Parsed::Pexp_object_literal(_) => Missing::Object,
+        Parsed::Pexp_object_get(parts) => return Ok(Form::ObjectGet(parts.0, &parts.1)),
+        Parsed::Pexp_object_set(parts) => {
+            return Ok(Form::ObjectSet(parts.0, &parts.1, parts.2));
+        }
+        Parsed::Pexp_object_literal(fields) => return Ok(Form::Object(fields)),
         Parsed::Pexp_coerce(_) => Missing::Coercion,
         Parsed::Pexp_sequence(first, rest) => return Ok(Form::Sequence(*first, *rest)),
         Parsed::Pexp_jsx_element(_) => Missing::Jsx,
@@ -283,7 +287,10 @@ pub(super) enum Extra {
     Univar(u32),
     /// Its row in `Extras::variants`.
     Variant(u32),
-    /// The end of a closed row.
+    Object,
+    /// A field of an object: its name, and its cell in the graph (`rows::cell_node`).
+    Field(u32, Ty),
+    /// The end of a closed row or object.
     Nil,
 }
 
@@ -292,7 +299,10 @@ pub(super) fn descriptor(extra: ExtraDescriptor) -> Result<Extra, Missing> {
     Err(match extra {
         ExtraDescriptor::Poly => return Ok(Extra::Poly),
         ExtraDescriptor::Univar(name) => return Ok(Extra::Univar(name)),
-        ExtraDescriptor::Object | ExtraDescriptor::Field { .. } => Missing::Object,
+        ExtraDescriptor::Object => return Ok(Extra::Object),
+        ExtraDescriptor::Field { name, mutability } => {
+            return Ok(Extra::Field(name, Ty(mutability)));
+        }
         ExtraDescriptor::Nil => return Ok(Extra::Nil),
         ExtraDescriptor::Variant(row) => return Ok(Extra::Variant(row)),
         ExtraDescriptor::Package(_) => Missing::Package,
@@ -310,6 +320,7 @@ pub(super) enum Written<'a> {
     Alias(CoreTypeIdx, &'a str),
     Poly(&'a [StringLoc], CoreTypeIdx),
     Variant(&'a [RowField], ClosedFlag, Option<&'a [Label]>),
+    Object(&'a [ObjectField], ClosedFlag),
 }
 
 /// O(1). `rows::missing` does not ask it: a type without a form here has a descriptor
@@ -326,7 +337,7 @@ pub(super) fn written(desc: &CoreTypeDesc) -> Result<Written<'_>, Missing> {
         CoreTypeDesc::Ptyp_variant(row) => {
             return Ok(Written::Variant(&row.0, row.1, row.2.as_deref()));
         }
-        CoreTypeDesc::Ptyp_object(_) => Missing::Object,
+        CoreTypeDesc::Ptyp_object(object) => return Ok(Written::Object(&object.0, object.1)),
         CoreTypeDesc::Ptyp_package(_) => Missing::Package,
         CoreTypeDesc::Ptyp_extension(_) => Missing::Extension,
     })

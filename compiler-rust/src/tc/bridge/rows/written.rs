@@ -8,7 +8,7 @@ use super::super::super::walk::typetexp::arrow_params;
 use super::super::forms::{Written, asked, written};
 use super::builder::Builder;
 use crate::parse_arena::{CoreTypeIdx, StrIdx};
-use crate::parser::ast::{self, RowField};
+use crate::parser::ast::{self, ObjectField, RowField};
 use crate::types::typecore::convert_arg_label_for_ctx;
 use crate::types::typedtree::{ArrowArg, EnvRef, TCoreTypeIdx, TypedCoreType, TypedCoreTypeDesc};
 
@@ -70,6 +70,13 @@ impl Builder<'_, '_> {
                                     RowField::Rinherit(part) => tasks.push(Task::Open(*part)),
                                 }
                             }
+                        }
+                        Written::Object(fields, _) => {
+                            tasks.extend(fields.iter().map(|field| match field {
+                                ObjectField::Otag(.., part) | ObjectField::Oinherit(part) => {
+                                    Task::Open(*part)
+                                }
+                            }));
                         }
                     }
                     tasks[first..].reverse();
@@ -164,6 +171,14 @@ impl Builder<'_, '_> {
                 let fields = fields.collect();
                 let labels = labels.map(|labels| labels.iter().map(|it| it.to_string()).collect());
                 TypedCoreTypeDesc::Ttyp_variant(fields, closed, labels)
+            }
+            Written::Object(fields, closed) => {
+                let types = made.drain(made.len() - fields.len()..);
+                let fields = fields
+                    .iter()
+                    .zip(types)
+                    .map(|(field, made)| self.written_field(field, made));
+                TypedCoreTypeDesc::Ttyp_object(fields.collect(), closed)
             }
         }
     }
