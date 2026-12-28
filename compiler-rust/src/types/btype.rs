@@ -58,7 +58,6 @@ pub fn is_tconstr(ctx: &TypeContext, t: TypeExprRef) -> bool {
 ///   compiler/ml/btype.ml:378), for the readers below;
 /// - a coercion to a variant, `string` or `int` (compiler/ml/variant_coercion.ml:239,
 ///   compiler/core/matching_polyfill.ml:29-49);
-/// - a record spread, whose copy keeps the link (compiler/ml/record_type_spread.ml:56);
 /// - GenType (compiler/gentype/TranslateTypeExprFromTypes.ml:445-466).
 ///
 /// The rows of a frozen graph have no links.

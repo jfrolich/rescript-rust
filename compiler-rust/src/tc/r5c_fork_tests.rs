@@ -2052,6 +2052,10 @@ const SPREAD_RECORDS: &[&str] = &[
     "type s = {x: {\"a\": option<'a>} as 'a}\ntype t = {...s, z: int}\nlet f = (v: t) => v.x[\"a\"]",
     "type s<'b> = {x: {\"a\": option<'a>, \"b\": 'b} as 'a, y: 'b}\ntype t<'b> = {...s<array<'b>>, z: int}\nlet f = (v: t<int>): array<int> => v.x[\"b\"]\nlet g = (v: t<string>): array<string> => v.x[\"b\"]",
     "type s<'b> = {x: {\"m\": {\"n\": option<'i>, \"o\": array<'a>, \"p\": 'b} as 'i} as 'a}\ntype u<'b> = {...s<('b, int)>, k: 'b}\nmodule M = {\ntype v<'b> = One({...u<'b>}) | Two({...s<int>, z: 'b})\nexception E({...u<string>})\n}\nlet f = (v: M.v<int>) => switch v { | One({x}) => Some(x[\"m\"][\"p\"]) | Two(_) => None }",
+    // The row of a binder that its second use narrows: `#B` is gone behind a link, or has
+    // two types.
+    "type s<'a> = {f: 'z. (([< #A | #B('a)] as 'z), ([< #A] as 'z)) => 'a}\ntype t<'a> = {...s<array<'a>>, z: int}\nlet h = (v: t<int>) => v.f\nlet g = (v: t<int>) => v.f(#A, #A)",
+    "type s<'a> = {f: 'z. (([< #A | #B(array<int>)] as 'z), ([< #A | #B('a)] as 'z)) => int}\ntype t<'a> = {...s<array<'a>>, z: int}\nlet h = (v: t<string>) => v.f\nlet g = (v: t<int>) => v.f(#B([1]), #A)",
 ];
 
 #[test]

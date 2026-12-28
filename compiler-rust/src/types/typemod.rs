@@ -1820,6 +1820,13 @@ impl SpreadCopy<'_> {
             TypeDesc::Tvariant(row) => {
                 let mut row = ctx.row_desc(row);
                 for (_, field) in row.row_fields.iter_mut() {
+                    // A constraint on the row of a binder (`'z. ([< #A | #B('a)] as 'z,
+                    // k<'z>) => int`) can have narrowed the field: what it leads to is copied.
+                    if let std::borrow::Cow::Owned(led_to) =
+                        crate::types::btype::row_field_repr_ref(ctx, field)
+                    {
+                        *field = led_to;
+                    }
                     match field {
                         RowField::Rpresent(Some(ty)) => *ty = self.node(*ty),
                         RowField::Reither { types, .. } => {
