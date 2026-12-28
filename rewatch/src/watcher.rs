@@ -8,7 +8,7 @@ use crate::helpers::StrippedVerbatimPath;
 use crate::lock::LockKind;
 use anyhow::{Context, Result};
 use console::Term;
-use notify::event::ModifyKind;
+use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -113,12 +113,242 @@ fn is_in_build_path(path_buf: &Path) -> bool {
     false
 }
 
-fn matches_filter(path_buf: &Path, filter: &Option<regex::Regex>) -> bool {
-    let name = path_buf
-        .file_name()
-        .map(|x| x.to_string_lossy())
-        .unwrap_or_default();
-    filter.as_ref().map(|re| !re.is_match(&name)).unwrap_or(true)
+/// What the kind of an event says about its path being a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderEvent {
+    /// It is not about a folder that was made, removed or renamed.
+    No,
+    Yes,
+    /// Only the path can tell: a rename says "folder" on no platform, and
+    /// Windows says it for no event at all.
+    AskPath,
+}
+
+/// Cost: O(1). An event of written or created contents ends here.
+fn folder_event(kind: EventKind) -> FolderEvent {
+    match kind {
+        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => {
+            FolderEvent::Yes
+        }
+        EventKind::Create(CreateKind::Any | CreateKind::Other)
+        | EventKind::Remove(RemoveKind::Any | RemoveKind::Other)
+        | EventKind::Modify(ModifyKind::Name(_)) => FolderEvent::AskPath,
+        // inotify also reports the removal of a watched folder as that of a
+        // file, besides the event from the folder it is in, which is watched
+        // (see `folders_above`).
+        _ => FolderEvent::No,
+    }
+}
+
+/// A source folder of a watched package.
+struct WatchedSourceFolder {
+    package: String,
+    /// The folder relative to the package.
+    dir: PathBuf,
+    recursive: bool,
+    /// The paths events can name it by: as it is watched, and without
+    /// symlinks, as FSEvents reports it.
+    spellings: Vec<PathBuf>,
+}
+
+/// A folder to compare with the last scan, ordered so that a folder comes
+/// before those inside it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FolderToCheck {
+    package: String,
+    /// Relative to the package.
+    dir: PathBuf,
+    recursive: bool,
+}
+
+/// The source folders of the watched packages, as the last scan had them.
+struct SourceFolders {
+    folders: Vec<WatchedSourceFolder>,
+    /// The folders that are watched only for the folders in them (see
+    /// [`folders_above`]): a file in one of them is no source.
+    above: ahash::AHashSet<PathBuf>,
+}
+
+impl SourceFolders {
+    /// Cost: O(source folders and folders above them), one `realpath` each.
+    /// Built for the first event of a folder or a source after a full build.
+    fn of(build_state: &BuildCommandState, prod: bool) -> Self {
+        let mut folders = Vec::new();
+        for (name, package) in build_state.build_state.packages.iter() {
+            if !is_watched(package) {
+                continue;
+            }
+            let dev_sources = package.is_local_dep && !prod;
+            for source in &package.source_folders {
+                if source.is_type_dev() && !dev_sources {
+                    continue;
+                }
+                let watched = package.path.join(&source.dir);
+                let real = real_location(&watched);
+                let mut spellings = vec![watched];
+                if real != spellings[0] {
+                    spellings.push(real);
+                }
+                folders.push(WatchedSourceFolder {
+                    package: name.clone(),
+                    // As the scan spells it: without `.`.
+                    dir: Path::new(&source.dir)
+                        .components()
+                        .filter(|part| *part != std::path::Component::CurDir)
+                        .collect(),
+                    recursive: watch_mode(source) == RecursiveMode::Recursive,
+                    spellings,
+                });
+            }
+        }
+        let mut above = ahash::AHashSet::new();
+        for folder in watched_folders_above(build_state) {
+            above.insert(real_location(&folder));
+            above.insert(folder);
+        }
+        above.retain(|above| {
+            !folders.iter().any(|folder| {
+                folder
+                    .spellings
+                    .iter()
+                    .any(|source| above == source || folder.recursive && above.starts_with(source))
+            })
+        });
+        SourceFolders { folders, above }
+    }
+
+    /// Whether `file` is in a folder that is watched only for the folders in
+    /// it. Cost: O(1), and nothing when there is no such folder, as when every
+    /// source folder is directly in its package.
+    fn is_above_sources(&self, file: &Path) -> bool {
+        !self.above.is_empty()
+            && file
+                .parent()
+                .is_some_and(|folder| self.above.contains(folder))
+    }
+
+    /// The folders whose sources an event for the folder `path` can have
+    /// changed: `path` itself below a recursive source folder, and every
+    /// source folder that is `path` or in it. A folder in a source folder that
+    /// is not recursive holds no sources. Cost: O(source folders).
+    fn affected_by(&self, path: &Path) -> Vec<FolderToCheck> {
+        let mut affected = Vec::new();
+        for folder in &self.folders {
+            let dir = folder.spellings.iter().find_map(|source| {
+                if source.starts_with(path) {
+                    return Some(folder.dir.clone());
+                }
+                let below = path.strip_prefix(source).ok()?;
+                let installed = below
+                    .components()
+                    .any(|part| part.as_os_str() == "node_modules");
+                (folder.recursive && !installed).then(|| folder.dir.join(below))
+            });
+            if let Some(dir) = dir {
+                affected.push(FolderToCheck {
+                    package: folder.package.clone(),
+                    dir,
+                    recursive: folder.recursive,
+                });
+            }
+        }
+        affected
+    }
+
+    /// The folders to compare with the last scan after an event of `path`,
+    /// none when `path` is not a folder. Cost: one lookup of the path on disk,
+    /// and one pass over the folders with sources when it is gone.
+    fn to_check(
+        &self,
+        build_state: &BuildCommandState,
+        kind: FolderEvent,
+        path: &Path,
+    ) -> Vec<FolderToCheck> {
+        if kind == FolderEvent::No || is_in_build_path(path) {
+            return Vec::new();
+        }
+        // Two packages can name one folder differently, and an event has only
+        // one of the names. The one without `..` is known for each.
+        let real;
+        let path = if path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            real = real_location(path);
+            &real
+        } else {
+            path
+        };
+        let mut affected = self.affected_by(path);
+        if kind == FolderEvent::AskPath && !path.is_dir() {
+            // A path that is gone was a folder when it, or a folder in it, had
+            // sources or is a source folder. Any other needs no build.
+            affected.retain(|folder| {
+                self.folders
+                    .iter()
+                    .any(|source| source.package == folder.package && source.dir == folder.dir)
+                    || build_state
+                        .get_package(&folder.package)
+                        .and_then(|package| package.dirs.as_ref())
+                        .is_some_and(|dirs| dirs.iter().any(|dir| dir.starts_with(&folder.dir)))
+            });
+        }
+        affected
+    }
+}
+
+/// `path` with the symlinks of what exists of it resolved.
+fn real_location(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|existing| {
+            let real =
+                StrippedVerbatimPath::to_stripped_verbatim_path(existing.canonicalize().ok()?);
+            Some(match path.strip_prefix(existing) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            })
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Whether the last scan no longer describes the sources in `folders`.
+/// Cost: one walk of each folder that is in none of the others.
+fn sources_changed(
+    build_state: &BuildCommandState,
+    filter: &Option<regex::Regex>,
+    mut folders: Vec<FolderToCheck>,
+) -> bool {
+    folders.sort_unstable();
+    let mut walked: Option<FolderToCheck> = None;
+    for folder in folders {
+        if walked.as_ref().is_some_and(|walked| {
+            walked.package == folder.package
+                && (walked.dir == folder.dir && (walked.recursive || !folder.recursive)
+                    || walked.recursive && folder.dir.starts_with(&walked.dir))
+        }) {
+            continue;
+        }
+        let changed = build_state
+            .get_package(&folder.package)
+            .is_none_or(|package| {
+                build::packages::sources_differ_from_scan(
+                    package,
+                    filter,
+                    &folder.dir,
+                    folder.recursive,
+                )
+            });
+        if changed {
+            log::debug!(
+                "the sources in {:?} of {} changed",
+                folder.dir,
+                folder.package
+            );
+            return true;
+        }
+        walked = Some(folder);
+    }
+    false
 }
 
 fn finish_successful_watch_compile(
@@ -152,7 +382,86 @@ fn finish_successful_watch_compile(
     }
 }
 
-/// Computes the list of paths to watch based on the build state.
+/// Whether the watcher watches the package: installed packages are left out.
+fn is_watched(package: &build::packages::Package) -> bool {
+    package.is_local_dep || package.name == "@rescript/belt"
+}
+
+fn watch_mode(source: &config::PackageSource) -> RecursiveMode {
+    match &source.subdirs {
+        Some(config::Subdirs::Recurse(true)) => RecursiveMode::Recursive,
+        _ => RecursiveMode::NonRecursive,
+    }
+}
+
+/// The folders between a package and one of its source folders: `a` and `a/b`
+/// for `a/b/src`. Each is watched as long as it is there, not recursively, for
+/// nothing else reports that the source folder, or a folder on the way to it,
+/// is moved away, or comes back after the source folder's own watch went with
+/// it. When several are gone they come back one by one: the event of the first
+/// has the next one watched (see [`watch_before_scan`]).
+///
+/// The package itself is watched for its configuration. Folders of installed
+/// packages are left out. Cost: O(depth of the source folder).
+fn folders_above(
+    package: &build::packages::Package,
+    source: &config::PackageSource,
+) -> Vec<PathBuf> {
+    let dir: PathBuf = Path::new(&source.dir)
+        .components()
+        .filter(|part| *part != std::path::Component::CurDir)
+        .collect();
+    dir.ancestors()
+        .skip(1)
+        .filter(|above| {
+            !above.as_os_str().is_empty()
+                && above
+                    .components()
+                    .all(|part| part.as_os_str() != "node_modules")
+        })
+        .map(|above| package.path.join(above))
+        .collect()
+}
+
+/// The [`folders_above`] of every watched package. Some come more than once.
+fn watched_folders_above(build_state: &BuildCommandState) -> impl Iterator<Item = PathBuf> + '_ {
+    build_state
+        .build_state
+        .packages
+        .values()
+        .filter(|package| is_watched(package))
+        .flat_map(|package| {
+            package
+                .source_folders
+                .iter()
+                .flat_map(move |source| folders_above(package, source))
+        })
+}
+
+/// Warn about each source folder of a watched package that is not there.
+fn warn_missing_source_folders(build_state: &BuildCommandState) {
+    // In the order of the names.
+    let mut packages: Vec<_> = build_state.build_state.packages.iter().collect();
+    packages.sort_unstable_by_key(|(name, _)| *name);
+    for (_, package) in packages {
+        if !is_watched(package) {
+            continue;
+        }
+        for source in &package.source_folders {
+            if !package.path.join(&source.dir).exists() {
+                eprintln!(
+                    "warning: source folder {:?} of package {} ({}) does not exist or is not a folder",
+                    source.dir,
+                    package.name,
+                    package.path.display()
+                );
+            }
+        }
+    }
+}
+
+/// Computes the list of paths to watch based on the build state, leaving out
+/// source folders that are not there.
 /// Returns tuples of (path, recursive_mode) for each watch target.
 fn compute_watch_paths(build_state: &BuildCommandState, root: &Path) -> Vec<(PathBuf, RecursiveMode)> {
     // Use a HashMap to deduplicate paths, giving precedence to Recursive mode
@@ -172,11 +481,8 @@ fn compute_watch_paths(build_state: &BuildCommandState, root: &Path) -> Vec<(Pat
             .or_insert(mode);
     };
 
-    // In the order of the names, for the warnings.
-    let mut packages: Vec<_> = build_state.build_state.packages.iter().collect();
-    packages.sort_unstable_by_key(|(name, _)| *name);
-    for (_, package) in packages {
-        if !package.is_local_dep && package.name != "@rescript/belt" {
+    for package in build_state.build_state.packages.values() {
+        if !is_watched(package) {
             continue;
         }
 
@@ -189,20 +495,9 @@ fn compute_watch_paths(build_state: &BuildCommandState, root: &Path) -> Vec<(Pat
         // Watch each source folder
         for source in &package.source_folders {
             let dir = package.path.join(&source.dir);
-            if !dir.exists() {
-                eprintln!(
-                    "warning: source folder {:?} of package {} ({}) does not exist or is not a folder",
-                    source.dir,
-                    package.name,
-                    package.path.display()
-                );
-                continue;
+            if dir.exists() {
+                insert(dir, watch_mode(source));
             }
-            let mode = match &source.subdirs {
-                Some(config::Subdirs::Recurse(true)) => RecursiveMode::Recursive,
-                _ => RecursiveMode::NonRecursive,
-            };
-            insert(dir, mode);
         }
     }
 
@@ -215,7 +510,46 @@ fn compute_watch_paths(build_state: &BuildCommandState, root: &Path) -> Vec<(Pat
         insert(lock_dir, RecursiveMode::NonRecursive);
     }
 
-    watch_paths.into_iter().collect()
+    let mut watch_paths: WatchPaths = watch_paths.into_iter().collect();
+    watch_folders_above(build_state, &mut watch_paths);
+    watch_paths
+}
+
+/// Add the [`folders_above`] that are there and not watched yet.
+///
+/// One that is must not be registered again. inotify has one watch for a
+/// folder, and the last registration decides whether it is recursive and by
+/// which spelling its events name it (notify 5.2.0, inotify.rs:470-516). So a
+/// folder in a recursive source folder would lose the watches of its new
+/// folders, and the root, when it is `..` of a package, the events of its
+/// configuration.
+///
+/// Cost: nothing when every source folder is directly in its package, else one
+/// `realpath` per watch and folder above, and a pass over the watches for each.
+fn watch_folders_above(build_state: &BuildCommandState, watch_paths: &mut WatchPaths) {
+    let mut above: Vec<PathBuf> = watched_folders_above(build_state)
+        .filter(|above| above.is_dir())
+        .collect();
+    if above.is_empty() {
+        return;
+    }
+    above.sort_unstable();
+    let mut watched: Vec<(PathBuf, RecursiveMode)> = watch_paths
+        .iter()
+        .flat_map(|(path, mode)| [(path.clone(), *mode), (real_location(path), *mode)])
+        .collect();
+    for folder in above {
+        let real = real_location(&folder);
+        let is_watched = watched.iter().any(|(path, mode)| {
+            *path == real
+                || *mode == RecursiveMode::Recursive
+                    && (real.starts_with(path) || folder.starts_with(path))
+        });
+        if !is_watched {
+            watched.push((real, RecursiveMode::NonRecursive));
+            watch_paths.push((folder, RecursiveMode::NonRecursive));
+        }
+    }
 }
 
 /// Identity of a watched directory, used to notice when it was replaced at the same path.
@@ -345,6 +679,55 @@ fn update_watches(
         .collect();
     kept.extend(register_watches(watcher, &added));
     kept
+}
+
+/// Watch every folder that is there now, before the scan a folder event asks
+/// for. Returns whether other watches were needed than there were.
+///
+/// The order matters. notify's inotify backend reports a new folder first and
+/// watches it after (notify 5.2.0, inotify.rs:297-330 and 446-448), and never
+/// reports what was in it by then. So a file written at once is reported by
+/// nobody, and only a scan finds it, which must not run before the watch is
+/// there, or a file written between the two is lost. So: the event of the
+/// folder, the watch of the folder, the scan, and later files have events.
+///
+/// `Watcher::watch` is answered by the thread that sent the event, after the
+/// watches it still had to add, so its answer is what the scan waits for. For
+/// a source folder that was replaced, the call itself makes the watch.
+///
+/// A folder can be made after this looked for it and before the folder it is
+/// in was watched, as when several levels of folders are made at once. So after
+/// new watches it looks again, until it finds the folders it registered.
+///
+/// Cost: that of a full rebuild's [`update_watches`], once more for each time
+/// folders came or went meanwhile.
+fn watch_before_scan(
+    watcher: &mut RecommendedWatcher,
+    current: &mut Vec<RegisteredWatch>,
+    build_state: &BuildCommandState,
+    root: &Path,
+) -> bool {
+    let mut watched: Option<WatchPaths> = None;
+    let mut others_needed = false;
+    loop {
+        let mut next = compute_watch_paths(build_state, root);
+        next.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        if watched.as_ref() == Some(&next) {
+            return others_needed;
+        }
+        let as_they_were = next.len() == current.len()
+            && next.iter().all(|(path, mode)| {
+                current
+                    .iter()
+                    .any(|watch| watch.is_still_valid_for(path, *mode))
+            });
+        *current = update_watches(watcher, std::mem::take(current), &next);
+        if as_they_were {
+            return others_needed;
+        }
+        others_needed = true;
+        watched = Some(next);
+    }
 }
 
 fn watch_paths_after_initialization_error(current: &[RegisteredWatch], error: &anyhow::Error) -> WatchPaths {
@@ -631,6 +1014,8 @@ fn watch_loop(
     // Built on the first content edit, dropped when a full build replaces
     // the build state.
     let mut source_index: Option<SourceIndex> = None;
+    // The same for the first event that may be about a folder.
+    let mut source_folders: Option<SourceFolders> = None;
     loop {
         for request in tooling_requests.drain(..) {
             serve_tooling_request(&mut build_state, &mut registry, request);
@@ -647,6 +1032,7 @@ fn watch_loop(
             }
         }
 
+        let mut folders_to_check: Vec<FolderToCheck> = Vec::new();
         for event in events {
             // If watch.lock is removed, we can quit the watcher.
             if event
@@ -680,13 +1066,34 @@ fn watch_loop(
                 continue;
             }
 
+            let folder_event = folder_event(event.kind);
+            if folder_event != FolderEvent::No {
+                let source_folders =
+                    source_folders.get_or_insert_with(|| SourceFolders::of(&build_state, prod));
+                for path in event.paths.iter().filter(|path| !is_rescript_file(path)) {
+                    let to_check = source_folders.to_check(&build_state, folder_event, path);
+                    // The tests wait for this line before their next step.
+                    log::debug!(
+                        "folder event {path:?}, source folders to check: {}",
+                        to_check.len()
+                    );
+                    folders_to_check.extend(to_check);
+                }
+            }
+
             let paths = event
                 .paths
                 .iter()
                 .filter(|path| is_rescript_file(path))
                 .filter(|path| !is_in_build_path(path))
-                .filter(|path| matches_filter(path, filter));
+                .filter(|path| build::packages::matches_filter(filter, path));
             for path in paths {
+                if source_folders
+                    .get_or_insert_with(|| SourceFolders::of(&build_state, prod))
+                    .is_above_sources(path)
+                {
+                    continue;
+                }
                 if !matches!(event.kind, notify::EventKind::Access(_))
                     && snapshot_sources.changed(path, &mut build_state)
                 {
@@ -767,6 +1174,22 @@ fn watch_loop(
                     // if we already need a full compile, we don't need to check for other events
                     (CompileType::Full, _) => (),
                 }
+            }
+        }
+
+        if !folders_to_check.is_empty() {
+            // First the watches, then the scan, also when a full build scans
+            // everything (see `watch_before_scan`). Other watches than before
+            // can have cost events (see `update_watches`), and after a failed
+            // initialization there is no scan to compare with.
+            let rewatched = watch_before_scan(watcher, &mut current_watches, &build_state, path);
+            if needs_compile_type != CompileType::Full
+                && (rewatched
+                    || initialization_failed
+                    || sources_changed(&build_state, filter, folders_to_check))
+            {
+                log::debug!("source folders changed -> full compile");
+                needs_compile_type = CompileType::Full;
             }
         }
 
@@ -856,6 +1279,7 @@ fn watch_loop(
                         build_state = next_build_state;
 
                         // Re-register watches based on the new build state
+                        warn_missing_source_folders(&build_state);
                         let next_watch_paths = compute_watch_paths(&build_state, path);
                         current_watches =
                             update_watches(watcher, std::mem::take(&mut current_watches), &next_watch_paths);
@@ -912,6 +1336,7 @@ fn watch_loop(
                 }
                 needs_compile_type = CompileType::None;
                 source_index = None;
+                source_folders = None;
 
                 // The removal event of watch.lock can be lost while watches are re-registered
                 // (some backends restart their event stream), so check the file itself.
@@ -1019,6 +1444,7 @@ pub fn start(
                 build_state.compiler_info.runtime_path.canonicalize()?;
 
             // Compute and register targeted watches based on source folders.
+            warn_missing_source_folders(&build_state);
             let current_watches = register_watches(&mut watcher, &compute_watch_paths(&build_state, path));
 
             let timing_total = Instant::now();
@@ -1131,6 +1557,216 @@ mod tests {
             gentype_outputs: None,
             is_local_dep: true,
             is_root: true,
+        }
+    }
+
+    /// The package at `root`, scanned as a build scans it.
+    fn scanned_build_state(root: &Path) -> BuildCommandState {
+        let context = ProjectContext::new(root).unwrap();
+        let packages = build::packages::make(&None, &context, false, false, None).unwrap();
+        let compiler = CompilerInfo {
+            bsc_path: root.join("bsc"),
+            bsc_hash: blake3::hash(b"test-bsc"),
+            runtime_path: root.to_path_buf(),
+        };
+        BuildCommandState::new(
+            root.to_path_buf(),
+            context,
+            packages,
+            compiler,
+            None,
+            None,
+            SourceMapCommand::Watch,
+        )
+    }
+
+    #[test]
+    fn only_folder_events_that_change_the_sources_ask_for_a_scan() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for folder in ["src/used/deep", "src/listed", "flat", "elsewhere"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in [
+            "src/used/deep/A.res",
+            "src/listed/B.res",
+            "flat/C.res",
+            "elsewhere/D.res",
+        ] {
+            std::fs::write(root.join(file), "let x = 1\n").unwrap();
+        }
+        // `src/listed` is inside `src`, and `flat` is not recursive.
+        std::fs::write(
+            root.join("rescript.json"),
+            r#"{"name":"folders","sources":[{"dir":"./src","subdirs":true},"src/listed","flat"]}"#,
+        )
+        .unwrap();
+        let state = scanned_build_state(&root);
+        let folders = SourceFolders::of(&state, false);
+        let changed = |kind, path: &str| {
+            let checks = folders.to_check(&state, folder_event(kind), &root.join(path));
+            sources_changed(&state, &None, checks)
+        };
+        let made = EventKind::Create(CreateKind::Folder);
+        let removed = EventKind::Remove(RemoveKind::Folder);
+        let renamed = EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any));
+
+        // Everything is as it was scanned: an event that arrives late.
+        for path in ["src", "src/used", "src/used/deep", "src/listed", "flat"] {
+            assert!(!changed(made, path) && !changed(renamed, path), "{path}");
+        }
+
+        // Without sources: an empty folder, and one of generated files.
+        std::fs::create_dir_all(root.join("src/out/js")).unwrap();
+        std::fs::write(root.join("src/out/js/A.mjs"), "").unwrap();
+        assert!(!changed(made, "src/out"));
+        // Nothing below a source folder that is not recursive is a source,
+        // nor is a folder of installed packages or outside every source folder.
+        for folder in ["flat/below", "src/node_modules/x"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("E.res"), "let x = 1\n").unwrap();
+            assert!(
+                !changed(made, folder) && !changed(renamed, folder),
+                "{folder}"
+            );
+        }
+        assert!(!changed(made, "src/node_modules"));
+        assert!(!changed(renamed, "elsewhere"));
+        std::fs::remove_file(root.join("src/node_modules/x/E.res")).unwrap();
+
+        // Filled before anyone watched it.
+        std::fs::create_dir_all(root.join("src/new/deep")).unwrap();
+        std::fs::write(root.join("src/new/deep/N.res"), "let x = 1\n").unwrap();
+        assert!(changed(made, "src/new") && changed(made, "src/new/deep"));
+        std::fs::remove_file(root.join("src/new/deep/N.res")).unwrap();
+
+        // Of several folders each is compared, and the filter is that of the scan.
+        std::fs::create_dir_all(root.join("src/a-empty")).unwrap();
+        std::fs::create_dir_all(root.join("src/b-filled")).unwrap();
+        std::fs::write(root.join("src/b-filled/F.res"), "let x = 1\n").unwrap();
+        let both = || {
+            ["src/a-empty", "src/b-filled"]
+                .iter()
+                .flat_map(|path| folders.to_check(&state, folder_event(made), &root.join(path)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(both().len(), 2);
+        assert!(sources_changed(&state, &None, both()));
+        let only_a = Some(regex::Regex::new("^A").unwrap());
+        assert!(!sources_changed(&state, &only_a, both()));
+        std::fs::remove_file(root.join("src/b-filled/F.res")).unwrap();
+
+        // Another folder at the same path, with files of the same names.
+        let used = root.join("src/used/deep/A.res");
+        let scanned = used.metadata().unwrap().modified().unwrap();
+        let set_modified = |time| {
+            let file = std::fs::File::options().write(true).open(&used).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        set_modified(scanned + std::time::Duration::from_secs(1));
+        assert!(changed(renamed, "src/used"));
+        set_modified(scanned);
+        assert!(!changed(renamed, "src/used"));
+
+        // Moved away: the path cannot say that it was a folder.
+        std::fs::rename(root.join("src/used"), root.join("elsewhere/used")).unwrap();
+        assert!(changed(renamed, "src/used") && changed(removed, "src/used"));
+        assert!(!changed(renamed, "src/never-there"));
+        std::fs::rename(root.join("src/listed"), root.join("elsewhere/listed")).unwrap();
+        assert!(changed(removed, "src/listed"));
+
+        std::fs::rename(root.join("flat"), root.join("elsewhere/flat")).unwrap();
+        assert!(changed(removed, "flat") && changed(renamed, "flat"));
+    }
+
+    /// The outputs of our own builds, and dev sources with `--prod`, are no
+    /// sources of a watched build.
+    #[test]
+    fn folders_that_are_not_scanned_ask_for_no_build() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for folder in ["lib/bs/old", "own/dev"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("A.res"), "let x = 1\n").unwrap();
+        }
+        let made = folder_event(EventKind::Create(CreateKind::Folder));
+        let checks = |config: &str, prod, path: &str| {
+            std::fs::write(root.join("rescript.json"), config).unwrap();
+            let state = scanned_build_state(&root);
+            SourceFolders::of(&state, prod)
+                .to_check(&state, made, &root.join(path))
+                .len()
+        };
+        let whole = r#"{"name":"p","sources":{"dir":".","subdirs":true}}"#;
+        assert_eq!(checks(whole, false, "lib/bs"), 0);
+        assert_eq!(checks(whole, false, "own"), 1);
+        let dev = r#"{"name":"p","sources":{"dir":"own","subdirs":true,"type":"dev"}}"#;
+        assert_eq!(checks(dev, true, "own/dev"), 0);
+        assert_eq!(checks(dev, false, "own/dev"), 1);
+    }
+
+    /// The folders on the way to a source folder are watched, not recursively,
+    /// as far as they are there, and a file in one of them is no source.
+    #[test]
+    fn folders_above_a_source_folder_are_watched_for_their_folders() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/b/src/deep")).unwrap();
+        std::fs::create_dir_all(root.join("lib2/x/src")).unwrap();
+        std::fs::write(
+            root.join("rescript.json"),
+            r#"{"name":"above","sources":["./a/b/src",{"dir":"lib2","subdirs":true},"lib2/x/src"]}"#,
+        )
+        .unwrap();
+        let state = scanned_build_state(&root);
+        let mode_of = |path: &str| {
+            compute_watch_paths(&state, &root)
+                .into_iter()
+                .find(|(watched, _)| *watched == root.join(path))
+                .map(|(_, mode)| mode)
+        };
+        for flat in ["a", "a/b", "a/b/src"] {
+            assert_eq!(mode_of(flat), Some(RecursiveMode::NonRecursive), "{flat}");
+        }
+        // A second registration would take the recursion of `lib2` from `lib2/x`.
+        assert_eq!(mode_of("lib2"), Some(RecursiveMode::Recursive));
+        assert_eq!(mode_of("lib2/x"), None);
+
+        let folders = SourceFolders::of(&state, false);
+        assert!(folders.is_above_sources(&root.join("a/A.res")));
+        assert!(folders.is_above_sources(&root.join("a/b/A.res")));
+        assert!(!folders.is_above_sources(&root.join("a/b/src/A.res")));
+        // Also a source folder itself.
+        assert!(!folders.is_above_sources(&root.join("lib2/A.res")));
+        assert!(!folders.is_above_sources(&root.join("lib2/x/A.res")));
+
+        // Each folder on the way, gone or back, is about the source folder.
+        let renamed = EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any));
+        std::fs::rename(root.join("a/b"), root.join("b")).unwrap();
+        for path in ["a", "a/b", "a/b/src"] {
+            let checks = folders.to_check(&state, folder_event(renamed), &root.join(path));
+            assert_eq!(checks.len(), 1, "{path}");
+        }
+        assert_eq!(mode_of("a"), Some(RecursiveMode::NonRecursive));
+        assert_eq!((mode_of("a/b"), mode_of("a/b/src")), (None, None));
+        assert!(
+            folders
+                .to_check(&state, folder_event(renamed), &root.join("a/other"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn events_of_file_contents_are_not_about_folders() {
+        use notify::event::{AccessKind, DataChange, MetadataKind};
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            EventKind::Access(AccessKind::Any),
+        ] {
+            assert_eq!(folder_event(kind), FolderEvent::No, "{kind:?}");
         }
     }
 

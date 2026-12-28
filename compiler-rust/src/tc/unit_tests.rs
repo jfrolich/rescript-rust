@@ -60,6 +60,13 @@ const BOTH: &[(&str, Says)] = &[
     ("@deprecated exception ENN", Nothing),
     ("exception ENN = Some", Walk(Stop::Error)),
     ("module type SNN = {}", Scan(Declined::ModuleType)),
+    // `module type of` copies a signature with its identifiers. Who takes one of these rows
+    // away gives the types of the copy their own binder (`publication::assert_one_binder`) and
+    // adds the units that read them to `a_copied_signature_has_types_of_its_own`.
+    (
+        "module type SNN = module type of W",
+        Scan(Declined::ModuleType),
+    ),
     ("open MNN", Walk(Stop::Error)),
     ("%%ext", Scan(Declined::ExtensionItem)),
     ("/** doc */\ntype tNN = int", Checked),
@@ -127,6 +134,9 @@ const IMPLEMENTATION: &[(&str, Says)] = &[
     ("module MNN = F(X)", Scan(Declined::Module)),
     ("module rec MNN: S = {}", Scan(Declined::RecursiveModule)),
     ("include MNN", Scan(Declined::Include)),
+    // As above.
+    ("module MNN: module type of W = W", Scan(Declined::Module)),
+    ("include (W: module type of W)", Scan(Declined::Include)),
     ("%%raw(\"x\")", Scan(Declined::ExtensionItem)),
 ];
 
@@ -137,6 +147,9 @@ const INTERFACE: &[(&str, Says)] = &[
     ("module MNN = N", Scan(Declined::Module)),
     ("module rec MNN: S", Scan(Declined::RecursiveModule)),
     ("include S", Scan(Declined::Include)),
+    // As above.
+    ("module MNN: module type of W", Scan(Declined::Module)),
+    ("include module type of W", Scan(Declined::Include)),
 ];
 
 /// A file of a test, parsed.

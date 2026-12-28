@@ -10618,130 +10618,6 @@ pub(crate) fn decl_module_type_from_typed(
     Some(mty.mty_type.clone())
 }
 
-fn localize_alias_child_module_sig_paths_in_structure_sig(
-    ta: &TypedArena,
-    sig: &mut [crate::types::decl::SignatureItem],
-    structure: &Structure,
-    module_path: &Path,
-    type_ctx: &crate::types::context::TypeContext,
-) {
-    use crate::types::decl::{ModuleType as DeclMty, SignatureItem};
-
-    fn localize_alias_child_module_sig(
-        ta: &TypedArena,
-        sub_sig: &mut [crate::types::decl::SignatureItem],
-        child_path: &Path,
-        mod_expr: &ModuleExpr,
-        type_ctx: &crate::types::context::TypeContext,
-    ) {
-        if matches!(
-            mod_expr.mod_desc,
-            ModuleExprDesc::Tmod_ident(path, _) if matches!(path.view(), PathView::Pdot(..))
-        ) {
-            crate::types::typecore::rebind_direct_sig_type_family_to_access_path(
-                type_ctx, child_path, sub_sig,
-            );
-            crate::cmi::persistent_env::substitute_type_paths_in_sig(sub_sig, child_path, type_ctx);
-            crate::cmi::persistent_env::substitute_sig_decl_paths_in_place(
-                sub_sig, child_path, type_ctx,
-            );
-        }
-
-        if let ModuleExprDesc::Tmod_structure(sub_structure) = &mod_expr.mod_desc {
-            localize_alias_child_module_sig_paths_in_structure_sig(
-                ta,
-                sub_sig,
-                sub_structure,
-                child_path,
-                type_ctx,
-            );
-        }
-    }
-
-    let mut sig_cursor = 0usize;
-    for item in ta.structure_items(structure.str_items) {
-        match &item.str_desc {
-            StructureItemDesc::Tstr_module(mb) => {
-                while sig_cursor < sig.len() {
-                    let current_index = sig_cursor;
-                    sig_cursor += 1;
-                    let SignatureItem::SigModule(id, md, _) = &mut sig[current_index] else {
-                        continue;
-                    };
-                    if id.name() != mb.mb_id.name() {
-                        continue;
-                    }
-                    if let DeclMty::MtySignature(sub_sig) = &mut md.md_type {
-                        let child_path = Path::pdot(*module_path, id.name());
-                        localize_alias_child_module_sig(
-                            ta,
-                            crate::types::decl::signature_mut(sub_sig),
-                            &child_path,
-                            ta.module_expr(mb.mb_expr),
-                            type_ctx,
-                        );
-                    }
-                    break;
-                }
-            }
-            StructureItemDesc::Tstr_recmodule(mbs) => {
-                for mb in mbs {
-                    while sig_cursor < sig.len() {
-                        let current_index = sig_cursor;
-                        sig_cursor += 1;
-                        let SignatureItem::SigModule(id, md, _) = &mut sig[current_index] else {
-                            continue;
-                        };
-                        if id.name() != mb.mb_id.name() {
-                            continue;
-                        }
-                        if let DeclMty::MtySignature(sub_sig) = &mut md.md_type {
-                            let child_path = Path::pdot(*module_path, id.name());
-                            localize_alias_child_module_sig(
-                                ta,
-                                crate::types::decl::signature_mut(sub_sig),
-                                &child_path,
-                                ta.module_expr(mb.mb_expr),
-                                type_ctx,
-                            );
-                        }
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn module_expr_has_dotted_alias_child_modules(ta: &TypedArena, mod_expr: &ModuleExpr) -> bool {
-    match &mod_expr.mod_desc {
-        ModuleExprDesc::Tmod_ident(path, _) if matches!(path.view(), PathView::Pdot(..)) => true,
-        ModuleExprDesc::Tmod_structure(structure) => {
-            structure_has_dotted_alias_child_modules(ta, structure)
-        }
-        ModuleExprDesc::Tmod_ident(_, _)
-        | ModuleExprDesc::Tmod_apply(_, _, _)
-        | ModuleExprDesc::Tmod_functor(_, _, _, _)
-        | ModuleExprDesc::Tmod_constraint(_, _, _, _)
-        | ModuleExprDesc::Tmod_unpack(_, _) => false,
-    }
-}
-
-fn structure_has_dotted_alias_child_modules(ta: &TypedArena, structure: &Structure) -> bool {
-    ta.structure_items(structure.str_items)
-        .iter()
-        .any(|item| match &item.str_desc {
-            StructureItemDesc::Tstr_module(mb) => {
-                module_expr_has_dotted_alias_child_modules(ta, ta.module_expr(mb.mb_expr))
-            }
-            StructureItemDesc::Tstr_recmodule(mbs) => mbs.iter().any(|mb| {
-                module_expr_has_dotted_alias_child_modules(ta, ta.module_expr(mb.mb_expr))
-            }),
-            _ => false,
-        })
-}
-
 // ============================================================================
 // Module Expression Type Checking
 // ============================================================================
@@ -15853,32 +15729,7 @@ fn type_structure_item<'a>(
                 mod_id.binding_time() - 1,
                 &decl_mod_type,
             );
-            let localized_decl_mod_type = match &decl_mod_type {
-                crate::types::decl::ModuleType::MtySignature(sig) => {
-                    if let ModuleExprDesc::Tmod_structure(structure) = &typed_mod.mod_desc {
-                        if !structure_has_dotted_alias_child_modules(&tctx.typed, structure) {
-                            decl_mod_type.clone()
-                        } else {
-                            let mut sig = crate::types::typecore::copy_lookup_signature_for_subst(
-                                sig,
-                                tctx.type_ctx,
-                            );
-                            localize_alias_child_module_sig_paths_in_structure_sig(
-                                &tctx.typed,
-                                &mut sig,
-                                structure,
-                                &Path::pident(mod_id),
-                                tctx.type_ctx,
-                            );
-                            crate::types::decl::ModuleType::MtySignature(std::sync::Arc::new(sig))
-                        }
-                    } else {
-                        decl_mod_type.clone()
-                    }
-                }
-                _ => decl_mod_type.clone(),
-            };
-            let item_sig_mod_type = localized_decl_mod_type.clone();
+            let item_sig_mod_type = decl_mod_type.clone();
             let module_attributes =
                 parser_attrs_to_decl_attrs(arena, tctx.type_ctx, &mb.pmb_attributes);
             // typemod.ml:1517: `Env.enter_module_declaration id md env`.
@@ -15886,7 +15737,7 @@ fn type_structure_item<'a>(
             new_env.add_module(
                 mod_id,
                 crate::types::decl::ModuleDeclaration {
-                    md_type: localized_decl_mod_type,
+                    md_type: decl_mod_type,
                     md_attributes: module_attributes.clone(),
                     md_loc: tctx.intern_ast_loc(arena, mb.pmb_loc),
                     md_path: None,
