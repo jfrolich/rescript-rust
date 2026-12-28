@@ -23,63 +23,71 @@ use crate::types::typedtree::{
 };
 use std::sync::Arc;
 
-/// By member: the binder of an exception of the unit, also of a row it has under an alias, or
-/// of a predefined one; [`NONE`] for every other row. A fill of the table, 1 step a binder
-/// and 1 a row under an alias.
+/// By row of `Decls::extensions`: the binder of an exception of the unit, also of a row it
+/// has under an alias, or of a predefined one; [`NONE`] for one of another unit. 1 step a
+/// binder, and a binary search an exception and a row under an alias. Nothing by the members
+/// of the unit: one that reads a record of another unit has a row for each of its labels.
 fn binders(scopes: &Scopes, decls: &Decls) -> Vec<u32> {
     #[cfg(test)]
     let tick = crate::tc::steps::tick;
     #[cfg(not(test))]
     let tick = || ();
     let binders = &scopes.binders;
-    let mut found = vec![NONE; decls.members.len()];
+    let mut found = vec![NONE; decls.extensions.len()];
     for (binder, kind) in binders.kind.iter().enumerate() {
         tick();
         if *kind == BinderKind::Extension {
-            found[binders.payload[binder] as usize] = binder as u32;
+            found[decls.extension(binders.payload[binder])] = binder as u32;
         }
     }
     for &[row, declared, _] in &decls.aliased_exceptions {
         tick();
-        found[row as usize] = found[declared as usize];
+        found[decls.extension(row)] = found[decls.extension(declared)];
     }
     found
 }
 
 /// [`Missing::UnknownException`] when a row of an exception leads neither to a binder nor to
-/// another unit: [`Builder::exception`] could not name it. 1 step a member of the unit, and
-/// for a unit with an exception [`binders`] and a binary search each.
+/// another unit: [`Builder::exception`] could not name it. O(1) for a unit that names none
+/// but predefined ones; else [`binders`], and 1 step and a binary search an exception.
 pub(in crate::tc) fn missing(
     scopes: &Scopes,
     decls: &Decls,
     foreign: &ForeignTypes,
 ) -> Option<Missing> {
-    let mut known = Vec::new();
-    for member in decls.kept.members..decls.members.len() as u32 {
-        #[cfg(test)]
-        crate::tc::steps::tick();
-        if !decls.is_extension(member) {
-            continue;
-        }
-        if known.is_empty() {
-            known = binders(scopes, decls);
-        }
-        if known[member as usize] == NONE && foreign.exception_of(member).is_none() {
-            return Some(Missing::UnknownException);
-        }
+    debug_assert!(
+        (0..decls.members.len() as u32)
+            .filter(|&member| decls.is_extension(member))
+            .eq(decls.extensions.iter().copied()),
+        "a row of an exception is not in `Decls::extensions`"
+    );
+    let kept = decls.kept.extensions as usize;
+    if decls.extensions.len() == kept {
+        return None;
     }
-    None
+    let known = binders(scopes, decls);
+    let unknown = decls
+        .extensions
+        .iter()
+        .zip(known)
+        .skip(kept)
+        .any(|(&member, binder)| {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            binder == NONE && foreign.exception_of(member).is_none()
+        });
+    unknown.then_some(Missing::UnknownException)
 }
 
 impl<'b, 'a: 'b> Builder<'b, 'a> {
     /// The binder of the exception `member`, also of a row it has under an alias, or `None`
-    /// for one of another unit. O(1); the first time [`binders`].
+    /// for one of another unit. A binary search; the first time [`binders`].
     fn exception_binder(&mut self, member: u32) -> Option<Binder> {
         if self.exceptions.is_empty() {
             let binders = binders(self.held.scopes, self.held.decls);
             self.exceptions = binders.into_iter().map(|at| (at, 0, None)).collect();
         }
-        let binder = self.exceptions[member as usize].0;
+        let binder = self.exceptions[self.held.decls.extension(member)].0;
         (binder != NONE).then_some(Binder(binder))
     }
 
@@ -118,10 +126,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
 
     /// `Datarepr.extension_descr` (compiler/ml/datarepr.ml:190-214) of the exception
     /// `member`. Its location and its attributes nobody reads after the checker.
-    /// O(1); the first time, and for one of the unit the first time after a module has
+    /// A binary search; the first time, and for one of the unit the first time after a module has
     /// ended, [`Builder::exception_path`], 1 step an argument and `Types::convert`.
     pub(super) fn exception(&mut self, member: u32) -> Arc<ConstructorDescription> {
-        if let Some((binder, ended, Some(known))) = self.exceptions.get(member as usize)
+        let at = self.held.decls.extension(member);
+        if let Some((binder, ended, Some(known))) = self.exceptions.get(at)
             && (*binder == NONE || *ended == self.ended)
         {
             return known.clone();
@@ -141,7 +150,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             cstr_attributes: Vec::new(),
             cstr_inlined: None,
         });
-        let row = &mut self.exceptions[member as usize];
+        let row = &mut self.exceptions[at];
         (row.1, row.2) = (self.ended, Some(description.clone()));
         description
     }

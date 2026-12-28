@@ -1043,6 +1043,27 @@ fn nested(n: usize, before: &str, inside: &str, after: &str) -> String {
 /// A program by its size, its name, and the most steps one of its size costs.
 type Shape = (&'static str, u64, fn(usize) -> String);
 
+/// Whether every form has a tree is asked of what the unit is made of: the labels of a record
+/// of another unit it does not use cost nothing, with an exception in the unit and without.
+#[test]
+fn labels_that_are_not_used_cost_no_step() {
+    for exception in ["", "exception E(int)\n"] {
+        let text = format!("{exception}let f = (r: Wide.t) => (r.a0, r.a1)");
+        let [small, large] = [1_000, 10_000].map(|labels| {
+            let fields: String = (0..labels).map(|at| format!("a{at}?: int, ")).collect();
+            let library = Library::new(&[("Wide", &format!("type t = {{{fields}}}"))]);
+            let mut side = library.worker();
+            let (arena, structure) = parsed(&text);
+            let unit = unit_of(&arena, &structure);
+            let NewSide { worker, units, .. } = &mut side;
+            let mut checked = worker.check_unit(&unit, units).expect(&text);
+            assert!(checked.decls.members.len() > labels, "the labels have rows");
+            super::steps::scope(|| assert_eq!(missing(&mut checked, &unit), None, "{text}"))
+        });
+        assert_eq!(small, large, "{text}");
+    }
+}
+
 /// At 1,000 and 10,000: the steps are linear and the stack is not used.
 #[test]
 fn structures_cost_what_they_have() {
