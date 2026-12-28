@@ -156,7 +156,7 @@ runtime Include packages/@rescript/runtime/Stdlib_Uint8Array.res
 runtime Include packages/@rescript/runtime/Stdlib_Uint8ClampedArray.res
 runtime Compiled packages/@rescript/runtime/Stdlib_WeakMap.res
 runtime Compiled packages/@rescript/runtime/Stdlib_WeakSet.res
-tests/tests Checked tests/dependencies/rescript-react/src/React.res
+tests/tests Compiled tests/dependencies/rescript-react/src/React.res
 tests/tests Checked tests/dependencies/rescript-react/src/ReactDOM.res
 tests/tests Checked tests/dependencies/rescript-react/src/ReactDOMStyle.res
 tests/tests Module tests/dependencies/rescript-react/src/ReactEvent.res
@@ -171,7 +171,7 @@ tests/tests Include tests/tests/src/DerivingAccessorsCurried.res
 tests/tests Compiled tests/tests/src/DictInference.res
 tests/tests Compiled tests/tests/src/DictInternalRepresentation.res
 tests/tests Compiled tests/tests/src/DictPatternMatchingOptimization.res
-tests/tests Checked tests/tests/src/DictScopedRecordLiteral.res
+tests/tests Compiled tests/tests/src/DictScopedRecordLiteral.res
 tests/tests Compiled tests/tests/src/DisambiguateOptionalFields.res
 tests/tests RecordSpread tests/tests/src/DotDotDot.res
 tests/tests ModuleType tests/tests/src/DynamicImportModuleWithAlias.res
