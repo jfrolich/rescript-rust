@@ -332,18 +332,6 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.typed.push_expr(typed)
     }
 
-    /// Several arguments as the one tuple nobody wrote, at the parentheses. 1 step each.
-    fn tuple(&mut self, parts: &[TExprIdx], loc: LocIdx) -> TExprIdx {
-        let types = parts.iter().map(|&part| {
-            #[cfg(test)]
-            crate::tc::steps::tick();
-            self.typed.expr(part).exp_type
-        });
-        let ty = self.ctx.new_tuple(types.collect());
-        let list = self.typed.push_expr_list(parts);
-        self.node(ExpressionDesc::Texp_tuple(list), loc, ty)
-    }
-
     /// The bindings of an item, bodies included.
     pub(super) fn items(&mut self, written: &'b [ast::ValueBinding]) -> TVbList {
         let bodies: Vec<_> = written

@@ -14,12 +14,14 @@ mod patterns;
 mod promises;
 mod raw;
 mod spreads;
+mod tags;
 mod templates;
 mod written;
 
 use self::builder::Builder;
 pub(crate) use self::modules::has_module;
 use self::modules::{Body, Nested, Place};
+use super::super::decl::is_fixed;
 use super::super::graph::NONE;
 use super::super::include::{How, Includes};
 use super::super::names::READ;
@@ -392,33 +394,10 @@ pub(crate) fn tree<T: Tree>(
                 let mut declarations = Vec::with_capacity(trees.len());
                 // The `t#row` of the private rows of the group come before it, in its order
                 // (compiler/ml/typedecl.ml:1447-1484).
-                let mut owners = trees.iter();
-                while let Some(SignatureItem::SigType(ident, declared, _)) =
-                    place.published.as_slice().first()
-                    && let Some(owner) = ident.name().strip_suffix("#row")
-                {
-                    let tree = owners.find(|tree| {
-                        #[cfg(test)]
-                        crate::tc::steps::tick();
-                        unit.arena.get_string(tree.ptype_name.txt) == owner
-                    });
-                    let tree = tree.expect("a row is that of a type of the group");
-                    let params = match written {
-                        true => builder.written_params(tree),
-                        false => core_types(builder.typed, &declared.type_params),
-                    };
-                    let variances = declared.type_variance.iter().copied();
-                    let head = (params.into_iter().zip(variances).collect(), None);
-                    let row = (*ident, &**declared);
-                    let typed = declaration(builder.typed, unit.arena, tree, row, head);
-                    declarations.push(TypedTypeDeclaration {
-                        typ_name: Located {
-                            txt: ident.name().to_string(),
-                            loc: tree.ptype_name.loc,
-                        },
-                        ..typed
-                    });
-                    place.signature.extend(place.published.next());
+                for tree in trees.iter().filter(|tree| is_fixed(unit.arena, tree)) {
+                    let item = place.published.next().expect("a `t#row` is published");
+                    declarations.push(builder.row_type(tree, &item, written));
+                    place.signature.push(item);
                 }
                 for tree in trees {
                     let item = place.published.next().expect("a type is published");
