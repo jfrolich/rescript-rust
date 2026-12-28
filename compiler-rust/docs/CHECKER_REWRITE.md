@@ -16942,7 +16942,7 @@ offer_unit_to_checker
     or a declaration with a new representation is not seen either: for that the JavaScript is
     compared with the OCaml compiler's (`scripts/tc_coverage.py`).
 
-    Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
+    Without a tree now, of what is checked: coercions and patterns `...t`
     (R6b). `t#row` needs a path through the unit, as in the publication.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
     is given, through today's constructor of `PortablePersStruct`; so the
@@ -17072,6 +17072,13 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     none. A pattern `...t` still takes the old road (`Missing::PatternSpread`), and so does a coercion of a row
     (`Missing::Coercion`).
     Two shapes are not linear, on today's road and in OCaml either: `n` private rows, and `n` tags of one array.
+    *Objects* (`Form::Object`, `ObjectGet`, `ObjectSet`, `rows/objects.rs`): the values of a literal are the
+    children, those of one name too. A field of the type gets a cell of its own with what the worker's cell holds
+    when the tree is made, after the last write, so each reader sees a field that is set later as settable.
+    *The order of tags and fields* is seen in the files of GenType and in warning 8 of a reader. The publication
+    puts them in the order of their names in the types of the values that an implementation without an interface
+    shows (`normalize_signature`, compiler/ml/typemod.ml:1722-1737 and 1865), and marks the nodes (`NORMALIZED`);
+    `Types::variant` and `Types::object` do the same with those nodes and leave any other as it was typed.
 
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
