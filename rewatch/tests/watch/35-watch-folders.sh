@@ -43,6 +43,16 @@ fail() {
 }
 output() { wait_for_file "$out/$1" 30 || fail "$2: $1 was not compiled"; }
 gone() { wait_for_file_gone "$out/$1" 30 || fail "$2: $1 is still there"; }
+# after_event FOLDER COMMAND...: run the command and wait until the watcher
+# has taken the event of the folder. An edit made at once could be built
+# together with it, which would hide a build of the event itself.
+after_event() {
+  local event="folder event .*/$1\"" before
+  shift
+  before=$(grep -c "$event" "$log" || true)
+  "$@"
+  wait_for_pattern_count "$log" "$event" "$((before + 1))" 30 || fail "No event after: $*"
+}
 main=0
 # An edit of a file, built after everything before it. `$1` is how many builds
 # there may be since the last call, that of this edit included.
@@ -57,7 +67,7 @@ settled() {
   counted=$now
 }
 
-"$REWATCH_EXECUTABLE" watch > "$log" 2>&1 &
+"$REWATCH_EXECUTABLE" -vv watch > "$log" 2>&1 &
 pid=$!
 wait_for_pattern "$log" 'Finished .*compilation' 60 || fail 'No first build'
 wait_for_file generated/lib/es6/code/Generated.mjs 30
@@ -95,15 +105,16 @@ success "A folder made and filled at once is built, also two levels deep"
 counted=$(builds)
 settled 4 'Made and filled'
 
-mkdir src/empty src/empty/deep
+after_event src/empty mkdir src/empty src/empty/deep
 settled 1 'An empty folder'
-rmdir src/empty/deep src/empty
+after_event src/empty rmdir src/empty/deep src/empty
 settled 1 'An empty folder removed'
 success "An empty folder causes no build"
 
-mv "$work/outside/flat" flat/below
+after_event flat/below mv "$work/outside/flat" flat/below
 settled 1 'Below a folder that is not recursive'
 printf 'let value = 2\n' > flat/below/Below.res
+after_event flat/after mkdir flat/after
 settled 1 'Below a folder that is not recursive'
 [[ ! -e "$out/flat/below/Below.mjs" ]] || fail 'A folder below one that is not recursive was built'
 success "A source folder that is not recursive watches no folders in it"
@@ -133,6 +144,27 @@ wait_for_pattern_count "$log" 'Finished .*compilation' "$((finished + 1))" 30 ||
 printf 'let value = 7\n' > flat/Flat.res
 wait_for_pattern "$out/flat/Flat.mjs" 'value = 7;' 30 || fail 'The source folder that is back is not watched'
 success "A source folder that is moved away and back is watched again"
+
+# A source folder that the configuration names later, and one without files.
+mkdir later none
+printf 'let value = 1\n' > later/Later.res
+finished=$(builds)
+sed 's/"flat"/"flat","none",{"dir":"later","subdirs":true}/' rescript.json > "$work/rescript.json"
+mv "$work/rescript.json" rescript.json
+output later/Later.mjs 'Another source folder'
+wait_for_pattern_count "$log" 'Finished .*compilation' "$((finished + 1))" 30 || fail 'Another source folder: no build finished'
+mkdir "$work/outside/more"
+printf 'let value = 1\n' > "$work/outside/more/More.res"
+mv "$work/outside/more" later/more
+output later/more/More.mjs 'Moved into another source folder'
+success "A folder moved into a source folder that was added later is built"
+
+rmdir none
+wait_for_pattern "$log" 'Could not read source folder "none"' 30 || fail 'An empty source folder that is gone was accepted'
+mkdir none
+printf 'let value = 1\n' > none/None.res
+output none/None.mjs 'The empty source folder is back'
+success "An empty source folder that is deleted is an error until it is back"
 
 exit_watcher
 wait "$pid"

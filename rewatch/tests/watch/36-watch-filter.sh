@@ -24,6 +24,17 @@ fail() {
   exit 1
 }
 
+# after_event FOLDER COMMAND...: run the command and wait until the watcher
+# has taken the event of the folder. An edit made at once could be built
+# together with it, which would hide a build of the event itself.
+after_event() {
+  local event="folder event .*/$1\"" before
+  shift
+  before=$(grep -c "$event" "$log" || true)
+  "$@"
+  wait_for_pattern_count "$log" "$event" "$((before + 1))" 30 || fail "No event after: $*"
+}
+
 # start FILTER: watch a project of files whose names and folders differ in what
 # the filters below ask for.
 start() {
@@ -33,7 +44,7 @@ start() {
   cd "$project"
   printf '{"name":"filter","sources":{"dir":"src","subdirs":true},"package-specs":{"module":"esmodule","in-source":true},"suffix":".mjs"}\n' > rescript.json
   for file in Kept deep/KeptToo Other deep/Other2 Deep; do printf 'let value = 0\n' > "src/$file.res"; done
-  "$REWATCH_EXECUTABLE" watch --filter "$filter" > "$log" 2>&1 &
+  "$REWATCH_EXECUTABLE" -vv watch --filter "$filter" > "$log" 2>&1 &
   pid=$!
   wait_for_pattern "$log" 'Finished .*compilation' 60 || fail "$filter: no first build"
 }
@@ -72,7 +83,7 @@ kept deep/KeptToo
 mkdir "$work/moved" "$work/moved2"
 printf 'let value = 1\n' > "$work/moved/Other3.res"
 counted=$(builds)
-mv "$work/moved" src/moved
+after_event src/moved mv "$work/moved" src/moved
 kept Kept
 printf 'let value = 1\n' > "$work/moved2/Kept3.res"
 mv "$work/moved2" src/moved2
