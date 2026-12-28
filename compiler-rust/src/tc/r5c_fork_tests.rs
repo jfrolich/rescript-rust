@@ -448,6 +448,54 @@ external o: option<int> = \"h\"";
     library
 }
 
+/// Where OCaml's own steps expand equal types and so forget a name that the new checker
+/// keeps (CHECKER_DEPARTURES.md, Z-2): the check of a match, in the scope of its patterns
+/// (compiler/ml/parmatch.ml:198), and the `option` that a function makes a second time
+/// (typecore.ml:4000-4003). OCaml's nodes are read from its `.cmi`.
+#[test]
+fn a_match_and_an_optional_parameter_keep_a_name() {
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let library = encoders(&options);
+    let registry = &library.registry;
+    let body = "Enc.same(a, Enc.string(\"\"))";
+    for (first, departs) in [
+        (
+            format!("switch Enc.o {{ | Some(x) => {body} | None => () }}"),
+            true,
+        ),
+        (
+            format!("switch Enc.o {{ | Some(_) => {body} | None => () }}"),
+            false,
+        ),
+        (
+            format!("switch Enc.o {{ | Some(x) => {body} | _ => () }}"),
+            false,
+        ),
+        (format!("(~k=1) => {body}"), true),
+        (format!("(~k=?) => {body}"), true),
+        (format!("(~k) => {body}"), false),
+    ] {
+        let text = format!("let f = a => Enc.after({first}, Enc.string(\"\"))");
+        for checker in [CheckerChoice::Old, CheckerChoice::New] {
+            let on = CompilerOptions {
+                checker,
+                ..options.clone()
+            };
+            let unit = outcome(registry, &on, false, &text).expect(&text).0;
+            let two = departs && checker == CheckerChoice::Old;
+            let nodes = if two { TWO_NODES } else { ONE_NODE };
+            assert!(unit.signature.contains(nodes), "{text}\n{}", unit.signature);
+        }
+        let same = both_but_for_sharing(registry, options.clone(), false, &text);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!(
+            (same.road, same.sharing, same.error),
+            (Road::New, departs, None),
+            "{text}"
+        );
+    }
+}
+
 /// Which names are one node after a function that has a scope of its own: an instance
 /// links to the node the expansion memo holds (compiler/ml/ctype.ml:779), and OCaml
 /// forgets that at the next expansion in another environment (1163), also where there is

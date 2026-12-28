@@ -30788,6 +30788,33 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   constructors with nothing else below them. It prints and counts those, at most 1 of 3,000. Every
   other test, and `RESCRIPT_CHECKER=both`, is exact. Held by `equal_names_are_shared_otherwise`.
 
+- **Z-2, kept.** The new checker also keeps one node in two places where a step of OCaml's own
+  forgets the expansions. With `external string: string => Json.t`, `Json.t` an abbreviation,
+  `external after: ('b, 'a) => 'a`, `external o: option<int>` and `let same = (a: 'a, b: 'a) => ()`
+  in `Enc`, and `X` for `Enc.same(a, Enc.string(""))`:
+
+  | First argument of `let f = a => Enc.after(.., Enc.string(""))` | OCaml, today's checker | New checker |
+  |---|---|---|
+  | `switch Enc.o {\| Some(x) => X \| None => ()}` | two | one |
+  | the same with `Some(_)`, or with `_` for `None` | one | one |
+  | `(~k=1) => X`, `(~k=?) => X` | two | one |
+  | `(~k) => X` | one | one |
+
+  *Traced*, with an OCaml compiler that prints who forgets. In a match with two constructors or more
+  in a column the check for missing cases expands the type of each in the scope of the pattern
+  (compiler/ml/parmatch.ml:198), which has no names of the case. A function with an optional
+  parameter makes the `option` of its type twice (compiler/ml/typecore.ml:4000-4003), so the
+  function as an argument is unified with the type expected of it part by part, in the scope around
+  it. Our check of a match is another algorithm and expands nothing, and our function has the
+  `option` once. To expand there would serve the sharing alone.
+
+  The nodes kept are of the same type: of 26 programs in which one name means another type in and
+  after such a function, OCaml accepts 13 and refuses 13, and so does the new checker. None of the
+  26 has a constraint of a GADT, a local module or `type a.`, which today's checker compiles.
+  Seen by those Z-1 names. In an application of 3,735 modules both checkers checked 3,263 files,
+  and no published type differs by Z-1 or Z-2. Held by
+  `a_match_and_an_optional_parameter_keep_a_name`.
+
 - **Z-3, open.** The type of a node inside the tree can have another name: an abbreviation where
   today's checker has what it stands for, or the reverse. The two are equal types. Not the
   sharing of Z-1 and Z-2. Of 6,000 generated programs of one `let` with functions as arguments,
