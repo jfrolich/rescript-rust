@@ -11,7 +11,7 @@ tests/tests FunctorApplication 1
 tests/tests GadtMatch 1
 tests/tests Include 42
 tests/tests InlineRecord 37
-tests/tests Module 102
+tests/tests Module 103
 tests/tests ModuleType 102
 tests/tests NamedVariant 1
 tests/tests Newtype 14

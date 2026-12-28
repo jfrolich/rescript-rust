@@ -8,8 +8,8 @@ use super::env::Env;
 use super::tast_iterator::{self as ti, TastIterator};
 use super::type_expr::{TypeDesc, TypeExprRef};
 use super::typedtree::{
-    EnvRef, Expression, ExpressionDesc, Pattern, Structure, StructureItem, StructureItemDesc,
-    TypedArena, TypedCoreType, TypedSignature, TypedTypeDeclaration,
+    EnvRef, Expression, ExpressionDesc, ModuleExprDesc, Pattern, Structure, StructureItem,
+    StructureItemDesc, TypedArena, TypedCoreType, TypedSignature, TypedTypeDeclaration,
 };
 use crate::parse_arena::{LocIdx, ParseArena};
 use std::fmt::Write;
@@ -139,9 +139,9 @@ impl<'a> TastIterator<'a> for Written<'_, 'a> {
     }
 }
 
-/// The types of an implementation. In a unit with a module and without a reader of what is
-/// written a type is named by its declaration: today's tree has the path from where the node
-/// is (`M.t`), the new one the identifier or, for an alias, what it stands for.
+/// The types of an implementation. In a unit with a module a type is named by its
+/// declaration: today's tree has the path from where the node is (`M.t`), the new one the
+/// identifier or, for an alias, what it stands for. What GenType reads is as it is there.
 pub(crate) fn of_structure(
     ctx: &TypeContext,
     (ta, arena): (&TypedArena, &ParseArena),
@@ -150,7 +150,7 @@ pub(crate) fn of_structure(
 ) -> NodeTypes {
     let out = NodeTypes::default();
     let modules = |item: &StructureItem| matches!(item.str_desc, StructureItemDesc::Tstr_module(_));
-    let declared = !written && ta.structure_items(structure.str_items).iter().any(modules);
+    let declared = ta.structure_items(structure.str_items).iter().any(modules);
     let mut reader = Reader {
         ctx,
         ta,
@@ -159,12 +159,21 @@ pub(crate) fn of_structure(
         declared,
         out,
     };
-    for item in ta.structure_items(structure.str_items) {
+    // The structures that are open, those that are modules last.
+    let mut open = vec![ta.structure_items(structure.str_items).iter()];
+    while let Some(items) = open.last_mut() {
+        let Some(item) = items.next() else {
+            open.pop();
+            continue;
+        };
         match &item.str_desc {
             StructureItemDesc::Tstr_value(_, bindings) => {
                 for binding in ta.value_bindings(*bindings) {
                     let pattern = ta.pattern(binding.vb_pat);
-                    let said = reader.node(&pattern.pat_desc, pattern.pat_type, pattern.pat_env);
+                    let said = match written {
+                        true => line(ctx, &pattern.pat_desc, pattern.pat_type, None),
+                        false => reader.node(&pattern.pat_desc, pattern.pat_type, pattern.pat_env),
+                    };
                     reader.out.read.push(said);
                 }
             }
@@ -173,8 +182,16 @@ pub(crate) fn of_structure(
             {
                 Written(&mut reader).structure_item(item);
             }
+            StructureItemDesc::Tstr_module(module) => {
+                let expression = &ta.module_expr(module.mb_expr).mod_desc;
+                if let ModuleExprDesc::Tmod_structure(inside) = expression {
+                    open.push(ta.structure_items(inside.str_items).iter());
+                }
+            }
             _ => {}
         }
+    }
+    for item in ta.structure_items(structure.str_items) {
         reader.structure_item(item);
     }
     reader.out
