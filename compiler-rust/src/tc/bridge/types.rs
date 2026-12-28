@@ -6,7 +6,7 @@
 use super::super::decl::Decls;
 use super::super::expand::TypeTable;
 use super::super::foreign::{ForeignException, ForeignTypes, ForeignValue};
-use super::super::graph::{ARROW, CONSTR, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
+use super::super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::include::Includes;
 use super::super::name_table;
 use super::super::publication::{Component, FIRST_STAMP, Named, PathRows, Publisher, stamp_of};
@@ -25,7 +25,7 @@ use crate::types::decl_loc::DeclLoc;
 use crate::types::path::{NOPOS, Path};
 use crate::types::predef;
 use crate::types::type_expr::{
-    RowDesc, RowDescRef, RowField, TypeArg, TypeArgLabel, TypeDesc, TypeExprRef,
+    GENERIC_LEVEL, RowDesc, RowDescRef, RowField, TypeArg, TypeArgLabel, TypeDesc, TypeExprRef,
 };
 
 /// No node: the null reference of `TypeExprRef` is that of a real one.
@@ -58,6 +58,9 @@ pub(crate) struct Types<'a> {
     tag_types: Vec<Ty>,
     /// `WalkState::groups`.
     groups: &'a [Group],
+    /// The time after every identifier of the unit, on which its levels stand
+    /// ([`level`]).
+    time: i32,
     /// For a unit whose types GenType reads.
     placed: Option<Placed<'a>>,
 }
@@ -146,6 +149,17 @@ pub(crate) fn next_stamp(worker: &Worker) -> i32 {
     unit_stamp(FIRST_STAMP + scopes.binders.kind.len() as i32 - scopes.frozen.binders as i32)
 }
 
+/// The level in the tree of a node of the worker. The worker counts from 0 and has a scope for
+/// each type, where the lowering compares a level with the time a type was bound
+/// (compiler/ml/ctype.ml:591): levels start at `time`, after all of them, as with
+/// `Ctype.init_def (Ident.current_time ())` (compiler/ml/typemod.ml:1696). O(1).
+fn level(node: Node, time: i32) -> i32 {
+    match node.level {
+        GENERIC => GENERIC_LEVEL,
+        level => time + i32::try_from(level).expect("a level fits"),
+    }
+}
+
 impl<'a> Types<'a> {
     /// [`Types::split`] for one that asks for types only.
     #[cfg(test)]
@@ -192,6 +206,7 @@ impl<'a> Types<'a> {
             children: Vec::new(),
             args: Vec::new(),
             groups: &w.groups,
+            time: ctx.current_stamp(),
             placed: None,
             tag_types: Vec::new(),
         };
@@ -293,7 +308,7 @@ impl<'a> Types<'a> {
             if known.0 == UNMADE || known.1 != placed.visit {
                 #[cfg(test)]
                 crate::tc::steps::tick();
-                let level = i32::try_from(self.g.nodes[at].level).expect("a level fits");
+                let level = level(self.g.nodes[at], self.time);
                 *known = (
                     self.ctx.alloc_type_at_level(TypeDesc::Tnil, level),
                     placed.visit,
@@ -305,7 +320,7 @@ impl<'a> Types<'a> {
         if self.forward[at] == UNMADE {
             #[cfg(test)]
             crate::tc::steps::tick();
-            let level = i32::try_from(self.g.nodes[at].level).expect("a level fits");
+            let level = level(self.g.nodes[at], self.time);
             self.forward[at] = self.ctx.alloc_type_at_level(TypeDesc::Tnil, level);
             self.queue.push(ty);
         }
