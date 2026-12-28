@@ -326,13 +326,27 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         self.typed.push_expr(typed)
     }
 
-    /// The bindings of an item, bodies included.
-    pub(super) fn items(&mut self, written: &'b [ast::ValueBinding]) -> TVbList {
-        let bodies: Vec<_> = written
+    /// The bindings of an item, bodies included. `read`: GenType reads the type of each pattern
+    /// (`Types::convert_placed`).
+    pub(super) fn items(&mut self, bindings: &'b [ast::ValueBinding], read: bool) -> TVbList {
+        let bodies: Vec<_> = bindings
             .iter()
             .map(|binding| self.expression(binding.pvb_expr))
             .collect();
-        self.bindings(written, &bodies)
+        let made = self.bindings(bindings, &bodies);
+        if read {
+            for (at, binding) in bindings.iter().enumerate() {
+                #[cfg(test)]
+                crate::tc::steps::tick();
+                let root = self.root(binding.pvb_pat);
+                let ty = self
+                    .types
+                    .convert_placed(self.held.w.pats.rows[root as usize].ty);
+                let pattern = self.typed.value_bindings(made)[at].vb_pat;
+                self.typed.pattern_mut(pattern).pat_type = ty;
+            }
+        }
+        made
     }
 
     /// The bindings of a `let` and their bodies. 1 step each and [`Builder::pattern`].

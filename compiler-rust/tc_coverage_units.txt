@@ -255,7 +255,7 @@ tests/tests Checked tests/tests/src/async_directive_wrapper_test.res
 tests/tests ModuleType tests/tests/src/async_in_functor_test.res
 tests/tests Module tests/tests/src/async_inline.res
 tests/tests Compiled tests/tests/src/async_inside_loop.res
-tests/tests Checked tests/tests/src/async_jsx.res
+tests/tests Compiled tests/tests/src/async_jsx.res
 tests/tests Compiled tests/tests/src/async_returned_function_test.res
 tests/tests ObjectType tests/tests/src/attr_test.res
 tests/tests Compiled tests/tests/src/b.res
@@ -685,9 +685,9 @@ tests/tests Compiled tests/tests/src/jsoo_400_test.res
 tests/tests Compiled tests/tests/src/jsoo_485_test.res
 tests/tests Compiled tests/tests/src/jsx_children_order_test.res
 tests/tests Checked tests/tests/src/jsx_dom_events_test.res
-tests/tests Checked tests/tests/src/jsx_optional_props_test.res
+tests/tests Compiled tests/tests/src/jsx_optional_props_test.res
 tests/tests Checked tests/tests/src/jsx_preserve_cases.res
-tests/tests Checked tests/tests/src/jsx_preserve_custom_runtime.res
+tests/tests Compiled tests/tests/src/jsx_preserve_custom_runtime.res
 tests/tests Checked tests/tests/src/jsx_preserve_test.res
 tests/tests ModuleType tests/tests/src/jsxv4_newtype.res
 tests/tests Compiled tests/tests/src/keep_uncurry_attribute.res
@@ -755,6 +755,7 @@ tests/tests Compiled tests/tests/src/module_type_of_alias.res
 tests/tests ModuleType tests/tests/src/module_type_of_alias_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_constrained.res
 tests/tests Compiled tests/tests/src/module_type_of_constrained_test.res
+tests/tests Module tests/tests/src/module_type_of_named_as_its_file_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_nested_test.res
 tests/tests Compiled tests/tests/src/module_type_of_nested_types.res
 tests/tests Compiled tests/tests/src/module_type_of_numbering.res
@@ -916,7 +917,7 @@ tests/tests RecursiveModule tests/tests/src/recursive_module2_test.res
 tests/tests RecursiveModule tests/tests/src/recursive_module_own_name.res
 tests/tests Module tests/tests/src/recursive_module_own_name_test.res
 tests/tests RecursiveModule tests/tests/src/recursive_module_test.res
-tests/tests Checked tests/tests/src/recursive_react_component.res
+tests/tests Compiled tests/tests/src/recursive_react_component.res
 tests/tests InlineRecord tests/tests/src/recursive_records_test.res
 tests/tests ModuleType tests/tests/src/recursive_unbound_module_test.res
 tests/tests Compiled tests/tests/src/recursive_unboxed_constructor_test.res
@@ -950,7 +951,7 @@ tests/tests Checked tests/tests/src/semantic_string_constant_test.res
 tests/tests Checked tests/tests/src/set_annotation.res
 tests/tests ModuleType tests/tests/src/set_gen.res
 tests/tests Checked tests/tests/src/shadow_dollar_test.res
-tests/tests Checked tests/tests/src/shake_liveness_test.res
+tests/tests Compiled tests/tests/src/shake_liveness_test.res
 tests/tests Compiled tests/tests/src/side_effect.res
 tests/tests Compiled tests/tests/src/side_effect2.res
 tests/tests Compiled tests/tests/src/side_effect_free.res

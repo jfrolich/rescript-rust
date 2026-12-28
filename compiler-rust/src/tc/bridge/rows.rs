@@ -18,14 +18,14 @@ mod templates;
 mod written;
 
 use self::builder::Builder;
-pub(crate) use self::modules::has_module;
 use self::modules::{Body, Nested, Place};
 use super::super::graph::NONE;
 use super::super::include::{How, Includes};
 use super::super::names::READ;
-use super::super::scope::{Binder, BinderKind, Scopes, TableId};
+use super::super::publication::is_member;
+use super::super::scope::{Binder, BinderKind, HIDDEN, Scopes, TableId};
 use super::super::segment::Segment;
-use super::super::unit::{Checked, Items, Unit, exported};
+use super::super::unit::{Checked, Items, Unit};
 use super::forms::{self, Form, ItemForm, Missing, asked};
 use super::members::external;
 use super::to_old::own_signature;
@@ -42,6 +42,7 @@ use crate::types::decl::{
     ValueDescription, ValueKind,
 };
 use crate::types::env::Env;
+use crate::types::includemod::simplify_signature;
 use crate::types::path::{NOPOS, Path};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
@@ -53,6 +54,7 @@ use crate::types::typedtree::{
     TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
 };
 use crate::types::typemod::{include_external_as_value, primitive_description_from_value_decl};
+use std::sync::Arc;
 
 /// What today's checker gives for a unit.
 pub(crate) trait Tree: Sized {
@@ -231,9 +233,6 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
             }
         }
     }
-    if let Some(missing) = modules::missing(&checked.scopes, &checked.w) {
-        return Some(missing);
-    }
     if let Some(missing) = exceptions::missing(&checked.scopes, &checked.decls, &checked.st.foreign)
     {
         return Some(missing);
@@ -319,10 +318,13 @@ pub(crate) fn tree<T: Tree>(
     check.command_line_opens = command_line_opens(&checked.scopes, unit);
     let published = own_signature(segment, ctx);
     modules::declare(&published, &mut env);
-    let split = Types::split(checked.worker(), ctx);
+    let mut split = Types::split(checked.worker(), ctx);
+    if written {
+        split.0.place();
+    }
     let held = split.1;
     let mut builder = Builder::new(split, ctx, &mut check.typed, unit.arena, &env);
-    let mut place = Place::new(unit.items, held.w.bound(NONE), published);
+    let mut place = Place::new((NONE, None), unit.items, held.w.bound(NONE), published);
     // Those around it, and those that have ended, a module after the ones in it.
     let mut around: Vec<Place<'_>> = Vec::new();
     let mut nested: Vec<Nested<'_>> = Vec::new();
@@ -350,8 +352,22 @@ pub(crate) fn tree<T: Tree>(
                 builder.end_member(binder, module, position);
             }
             let ended = std::mem::replace(&mut place, outer);
-            let body = Body::Structure(ended.made, ended.signature);
-            nested.push(place.end_module(module, body, (unit.arena, nested.len()), &mut members));
+            builder.types.enter(place.node);
+            let module_type = match ended.private {
+                // What the publication gives the others (compiler/ml/typemod.ml:1309).
+                true => ModuleType::MtySignature(Arc::new(simplify_signature(&ended.signature))),
+                false => place.module_type().clone(),
+            };
+            let made = Nested {
+                syntax: place.end_module(nested.len()),
+                ident: builder.types.ident(module),
+                module_type,
+                body: Body::Structure(ended.made, ended.signature),
+            };
+            nested.push(made);
+            if !ended.private {
+                place.member(module, &mut members);
+            }
             continue;
         }
         let at = place.at;
@@ -361,12 +377,19 @@ pub(crate) fn tree<T: Tree>(
         let desc = match asked(forms::item(unit.arena, items.item(unit.arena, at))) {
             ItemForm::Module => {
                 let &binder = place.modules.as_slice().first().expect("a binder a module");
-                let item = place.published.next().expect("a module is published");
-                let SignatureItem::SigModule(_, declared, _) = &item else {
-                    unreachable!("the items of a publication are in their order")
-                };
-                match &declared.md_type {
-                    ModuleType::MtySignature(inside) => {
+                let private = held.scopes.binders.used[binder.0 as usize] & HIDDEN != 0;
+                if !private {
+                    let item = place.published.next().expect("a module is published");
+                    place.signature.push(item);
+                }
+                match (!private).then(|| place.module_type()) {
+                    // A module of `%%private(..)` is an item of the tree and of no signature
+                    // (`rescript_hide`, compiler/ml/typemod.ml:1706).
+                    inside @ (None | Some(ModuleType::MtySignature(_))) => {
+                        let inside = match inside {
+                            Some(ModuleType::MtySignature(inside)) => Signature::clone(inside),
+                            _ => Signature::new(),
+                        };
                         let table = TableId(held.scopes.binders.payload[binder.0 as usize]);
                         let ended = held
                             .w
@@ -375,22 +398,28 @@ pub(crate) fn tree<T: Tree>(
                             .partition_point(|row| row.table.0 < table.0);
                         let node = held.w.ended.structures[ended].node;
                         let mut inner = Place::new(
+                            (node, Some(table)),
                             unit.items.inside(unit.arena, node),
                             held.w.bound(ended as u32),
-                            Signature::clone(inside),
+                            inside,
                         );
                         inner.members = members.len();
-                        place.signature.push(item);
+                        inner.private = private;
+                        builder.types.enter(node);
                         around.push(std::mem::replace(&mut place, inner));
                     }
-                    ModuleType::MtyAlias(_, target) => {
-                        let body = Body::Alias(**target);
+                    Some(alias @ ModuleType::MtyAlias(_, target)) => {
+                        let (module_type, body) = (alias.clone(), Body::Alias(**target));
                         place.modules.next();
-                        place.signature.push(item);
-                        let at = (unit.arena, nested.len());
-                        nested.push(place.end_module(binder, body, at, &mut members));
+                        nested.push(Nested {
+                            syntax: place.end_module(nested.len()),
+                            ident: builder.types.ident(binder),
+                            module_type,
+                            body,
+                        });
+                        place.member(binder, &mut members);
                     }
-                    other => unreachable!("{other:?} of a structure or an alias"),
+                    Some(other) => unreachable!("{other:?} of a structure or an alias"),
                 }
                 continue;
             }
@@ -430,10 +459,11 @@ pub(crate) fn tree<T: Tree>(
                 let at = binder.0 as usize;
                 let arity = (binders.kind[at] == BinderKind::External)
                     .then(|| *place.arities.next().expect("a row an external"));
-                let item = match !is_unit || exported(held.scopes, binder).is_some() {
-                    true => place.published.next().expect("a value is published"),
+                let shown = is_member(held.scopes, place.table, binder);
+                let item = match place.publishes(shown) {
+                    Some(item) => item,
                     // Decision 169.
-                    false => {
+                    None => {
                         let ty = held.w.schemes[binders.payload[at] as usize].ty;
                         let loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
                         let value = match arity {
@@ -459,7 +489,8 @@ pub(crate) fn tree<T: Tree>(
                 match arity {
                     Some(_) if is_unit => externals.push((binder, place.signature.len(), loc)),
                     Some(_) => members.push((binder, NOPOS)),
-                    None => place.member(binder, &mut members),
+                    None if shown => place.member(binder, &mut members),
+                    None => {}
                 }
                 let included = matches!(items, Items::Implementation(_))
                     && binders.kind[at] == BinderKind::RelativeExternal;
@@ -521,13 +552,15 @@ pub(crate) fn tree<T: Tree>(
             }
             ItemForm::Exception(tree) => {
                 let &binder = place.extensions.next().expect("a binder an exception");
-                let item = place.published.next().expect("an exception is published");
+                let member = held.scopes.binders.payload[binder.0 as usize];
+                // One of a module of `%%private(..)` is not published.
+                let item = (place.publishes(true))
+                    .unwrap_or_else(|| builder.unpublished_exception(binder, member));
                 let SignatureItem::SigTypext(ident, declared, _) = &item else {
                     unreachable!("the items of a publication are in their order")
                 };
-                debug_assert_eq!(*ident, builder.types.ident(binder));
-                let member = held.scopes.binders.payload[binder.0 as usize];
                 let desc = builder.extension(tree, *ident, member, declared.clone());
+                debug_assert_eq!(*ident, builder.types.ident(binder));
                 place.member(binder, &mut members);
                 place.signature.push(item);
                 ItemDesc::Exception(desc)
@@ -536,22 +569,25 @@ pub(crate) fn tree<T: Tree>(
             item @ (ItemForm::Values(..) | ItemForm::Derived(_)) => {
                 let end = *place.ends.next().expect("a row an item") as usize;
                 for &binder in &place.exports[place.bound..end] {
-                    place.member(binder, &mut members);
-                    let shown = !is_unit || exported(held.scopes, binder).is_some();
-                    place.signature.push(match shown {
-                        true => place.published.next().expect("a value is published"),
-                        false => {
+                    let shown = is_member(held.scopes, place.table, binder);
+                    if shown {
+                        place.member(binder, &mut members);
+                    }
+                    let item = match place.publishes(shown) {
+                        Some(item) => item,
+                        None => {
                             let scheme = held.scopes.binders.payload[binder.0 as usize];
                             let ty = held.w.schemes[scheme as usize].ty;
                             let value = regular(builder.types.convert(ty));
                             SignatureItem::SigValue(builder.types.ident(binder), value)
                         }
-                    });
+                    };
+                    place.signature.push(item);
                 }
                 place.bound = end;
                 match item {
                     ItemForm::Values(recursive, bindings) => {
-                        ItemDesc::Let(recursive, builder.items(bindings))
+                        ItemDesc::Let(recursive, builder.items(bindings, written))
                     }
                     ItemForm::Derived(idx) => {
                         builder.derived(idx);
@@ -578,12 +614,13 @@ pub(crate) fn tree<T: Tree>(
         )
     });
     let named = builder.types.named();
+    let stored = builder.env;
     drop(builder);
     check.named_types = named;
     let Place {
         made, signature, ..
     } = place;
-    let mut bindings = modules::bindings(check, unit.arena, nested, &env);
+    let mut bindings = modules::bindings(check, unit.arena, nested, (&env, stored));
     let tree = T::new(check, made, &mut bindings, signature, env);
     (tree, coercion)
 }

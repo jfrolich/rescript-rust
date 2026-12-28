@@ -69,7 +69,7 @@ impl Builder<'_, '_> {
                     let core = parsed.get_core_type(node);
                     let desc = self.written_desc(node, &core.ptyp_desc, &mut made);
                     let ty = self.held.annotations[node.0 as usize].ty;
-                    let ty = self.types.convert(ty);
+                    let ty = self.types.convert_placed(ty);
                     made.push(self.typed.push_core_type(TypedCoreType {
                         ctyp_desc: desc,
                         ctyp_type: ty,
@@ -129,7 +129,7 @@ impl Builder<'_, '_> {
                 }
                 let types = self.typed.push_core_type_list(&made[first..]);
                 made.truncate(first);
-                let path = self.types.path(type_index);
+                let path = self.types.path_placed(type_index);
                 TypedCoreTypeDesc::Ttyp_constr(path, lid, types)
             }
             Written::Alias(_, name) => {

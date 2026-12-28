@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// GenType keeps the declarations of a unit by its name for the whole process, and the
 /// tests here compile units of one name.
-fn alone() -> MutexGuard<'static, ()> {
+pub(super) fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -47,7 +47,7 @@ pub(super) fn gentyped(opens: &[&str]) -> CompilerOptions {
 }
 
 /// `Far`, whose declarations GenType knows, and a library of components.
-fn library() -> Library {
+pub(super) fn library() -> Library {
     let mut library = Library::new(&[]);
     for (name, text) in [
         (
@@ -76,7 +76,7 @@ fn library() -> Library {
 }
 
 /// What GenType wrote of both roads, for each of `texts`, all by `road`.
-fn annotated(library: &Library, options: &CompilerOptions, texts: &[&str], road: Road) {
+pub(super) fn annotated(library: &Library, options: &CompilerOptions, texts: &[&str], road: Road) {
     let mut wrong = Vec::new();
     for text in texts {
         for interface in [false, true] {
@@ -267,20 +267,22 @@ fn generated_forms_that_meet_compile_as_todays() {
     for (name, text) in [("Op", op), ("Same", "include Op")] {
         library.add(name, text, &options).expect(name);
     }
+    let names = ["Op.num", "Op.In.num", "Same.num", "Same.In.num"];
     let (mut taken, mut wrong) = (Vec::new(), Vec::new());
     let mut ended = Ended::default();
     for seed in 0..3_000 {
         let text = Control::program(seed, true);
-        let same = match both_but_for_sharing(&library.registry, options.clone(), false, &text) {
-            Ok(same) => same,
-            Err(difference) => {
-                wrong.push(difference);
-                continue;
-            }
-        };
+        let same =
+            match both_but_for_sharing(&library.registry, options.clone(), false, &text, &names) {
+                Ok(same) => same,
+                Err(difference) => {
+                    wrong.push(difference);
+                    continue;
+                }
+            };
         ended.count(&same);
         if same.sharing {
-            println!("{text}\n--- other closed nodes are shared");
+            println!("{text}\n--- other names are shared");
         }
         match same.error {
             None if same.road == Road::New => taken.push(text),
@@ -636,9 +638,6 @@ fn an_annotated_unit_with_a_missing_form_takes_the_old_road() {
         "@genType.import(\"./m\") external f: {\"x\": int} => int = \"f\"",
         "@genType.import(\"./m\") external f: Far.phantom<[#a], {\"x\": int}, int> => int = \"f\"",
         "@genType type t = [#a | #b(int)]",
-        "module M = {\n  @genType let x = 1\n}\n@genType let y = M.x",
-        // An alias is followed through the environment of its module.
-        "@genType module M = Far\n@genType let y = M.one",
     ];
     annotated(&library, &gentyped(&[]), &texts, Road::Old);
 }

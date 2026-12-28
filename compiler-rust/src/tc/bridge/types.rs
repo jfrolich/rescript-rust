@@ -6,14 +6,14 @@
 use super::super::decl::Decls;
 use super::super::expand::TypeTable;
 use super::super::foreign::{ForeignException, ForeignTypes, ForeignValue};
-use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
+use super::super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::include::Includes;
 use super::super::name_table;
-use super::super::publication::{Component, FIRST_STAMP, Publisher, stamp_of};
+use super::super::publication::{Component, FIRST_STAMP, Named, PathRows, Publisher, stamp_of};
 use super::super::rows::Extras;
 use super::super::scope::{Binder, Key, Scopes};
 use super::super::segment::EXTENDED;
-use super::super::unit::Worker;
+use super::super::unit::{Group, Worker};
 use super::super::walk::WalkState;
 use super::super::walk::typetexp::CoreTypeRow;
 use super::forms::{Extra, asked, descriptor};
@@ -21,9 +21,9 @@ use crate::ident::{Ident, IdentFlags, unit_stamp};
 use crate::name::Name;
 use crate::types::context::TypeContext;
 use crate::types::decl_loc::DeclLoc;
-use crate::types::path::Path;
+use crate::types::path::{NOPOS, Path};
 use crate::types::predef;
-use crate::types::type_expr::{TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
+use crate::types::type_expr::{GENERIC_LEVEL, TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
 
 /// No node: the null reference of `TypeExprRef` is that of a real one.
 const UNMADE: TypeExprRef = TypeExprRef(NONE);
@@ -43,9 +43,7 @@ pub(crate) struct Types<'a> {
     forward: Vec<TypeExprRef>,
     /// The nodes that have one and no descriptor yet.
     queue: Vec<Ty>,
-    /// By type index: the binder of a type of the unit and of its first member
-    /// (`Members::binders`).
-    own: &'a [[u32; 2]],
+    decls: &'a Decls,
     /// By type index: the path, once a type named it.
     paths: Vec<Option<Path>>,
     /// Scratch of a path: its components, the last one first.
@@ -53,6 +51,76 @@ pub(crate) struct Types<'a> {
     /// Scratch of a node: its children, its parameters.
     children: Vec<TypeExprRef>,
     args: Vec<TypeArg>,
+    /// `WalkState::groups`.
+    groups: &'a [Group],
+    /// The time after every identifier of the unit, on which its levels stand
+    /// ([`level`]).
+    time: i32,
+    /// For a unit whose types GenType reads.
+    placed: Option<Placed<'a>>,
+}
+
+/// The types of the unit once more, named as its source names them from the structure the
+/// tree is in: `M.t` outside of `M`, `t` in it, and `A.t` through an alias. GenType writes a
+/// file of these names (compiler/gentype/TranslateTypeExprFromTypes.ml:27).
+struct Placed<'a> {
+    /// By node of the worker: its node in the context, and the `visit` it was made in.
+    forward: Vec<(TypeExprRef, u32)>,
+    /// How often the tree went to another structure. A node of an earlier visit is made again,
+    /// for its names are those of another place. An item has nodes of its own, so what is made
+    /// twice is no more than an item names: only a variable that is not generic was seen in two.
+    visit: u32,
+    paths: TreePaths<'a>,
+}
+
+/// The paths of the typed tree, by number.
+struct TreePaths<'a> {
+    scopes: &'a Scopes,
+    rows: Vec<Path>,
+}
+
+impl TreePaths<'_> {
+    fn push(&mut self, path: Path) -> u32 {
+        self.rows.push(path);
+        self.rows.len() as u32 - 1
+    }
+}
+
+/// Each O(1) and its name.
+impl PathRows for TreePaths<'_> {
+    fn dot(&mut self, parent: u32, name: &str) -> u32 {
+        self.push(Path::pdot_pos(self.rows[parent as usize], name, NOPOS))
+    }
+
+    fn unit(&mut self, name: &str) -> u32 {
+        self.push(Path::pident(Ident::create_persistent(name)))
+    }
+
+    fn predefined(&mut self, type_index: u32) -> u32 {
+        self.push(predefined(type_index))
+    }
+
+    fn own_module(&mut self, _: &str, binder: u32) -> u32 {
+        self.push(Path::pident(own_ident(self.scopes, Binder(binder))))
+    }
+
+    fn own_type(&mut self, _: &str, binder: u32) -> u32 {
+        self.push(Path::pident(own_ident(self.scopes, Binder(binder))))
+    }
+}
+
+/// The path of a predefined type.
+fn predefined(type_index: u32) -> Path {
+    let declared = &super::super::decl::PREDEFINED[type_index as usize];
+    let stamp = type_index as i32 + 1;
+    Path::pident(Ident::new(declared.name, stamp, IdentFlags::NONE))
+}
+
+/// [`Types::ident`].
+fn own_ident(scopes: &Scopes, binder: Binder) -> Ident {
+    let name = Key(scopes.binders.key[binder.0 as usize]).name();
+    let stamp = unit_stamp(stamp_of(scopes, binder.0));
+    Ident::new(Name::new(scopes.names.text(name)), stamp, IdentFlags::NONE)
 }
 
 /// What of the worker is only read while its types are converted.
@@ -74,6 +142,17 @@ pub(crate) struct Held<'a> {
 pub(crate) fn next_stamp(worker: &Worker) -> i32 {
     let scopes = &worker.scopes;
     unit_stamp(FIRST_STAMP + scopes.binders.kind.len() as i32 - scopes.frozen.binders as i32)
+}
+
+/// The level in the tree of a node of the worker. The worker counts from 0 and has a scope for
+/// each type, where the lowering compares a level with the time a type was bound
+/// (compiler/ml/ctype.ml:591): levels start at `time`, after all of them, as with
+/// `Ctype.init_def (Ident.current_time ())` (compiler/ml/typemod.ml:1696). O(1).
+fn level(node: Node, time: i32) -> i32 {
+    match node.level {
+        GENERIC => GENERIC_LEVEL,
+        level => time + i32::try_from(level).expect("a level fits"),
+    }
 }
 
 impl<'a> Types<'a> {
@@ -111,7 +190,7 @@ impl<'a> Types<'a> {
             forward: vec![UNMADE; c.g.nodes.len()],
             queue: Vec::new(),
             paths: vec![None; c.types.rows.len()],
-            own: &decls.uses.binders,
+            decls,
             g: &mut c.g,
             extras: &c.extras,
             scopes,
@@ -121,6 +200,9 @@ impl<'a> Types<'a> {
             components: Vec::new(),
             children: Vec::new(),
             args: Vec::new(),
+            groups: &w.groups,
+            time: ctx.current_stamp(),
+            placed: None,
         };
         (types, held)
     }
@@ -130,9 +212,7 @@ impl<'a> Types<'a> {
     /// the unit being compiled. Whoever makes more identifiers in the context
     /// starts at [`next_stamp`]. O(1) and one lookup of the name.
     pub(crate) fn ident(&self, binder: Binder) -> Ident {
-        let name = Key(self.scopes.binders.key[binder.0 as usize]).name();
-        let stamp = unit_stamp(stamp_of(self.scopes, binder.0));
-        Ident::new(self.name(name), stamp, IdentFlags::NONE)
+        own_ident(self.scopes, binder)
     }
 
     /// How many type indices there are. O(1).
@@ -150,21 +230,91 @@ impl<'a> Types<'a> {
     /// 1 step a node met first and 1 a child of it; the first use of a type of
     /// another unit costs the components of its path.
     pub(crate) fn convert(&mut self, ty: Ty) -> TypeExprRef {
-        let converted = self.node(ty);
+        self.converted::<false>(ty)
+    }
+
+    /// Prepare [`Types::convert_placed`]: the unit published last is the one held. One fill
+    /// of a table by node, and `Publisher::start_tree`.
+    pub(crate) fn place(&mut self) {
+        (self.publisher).start_tree(self.foreign, self.paths.len());
+        self.placed = Some(Placed {
+            forward: vec![(UNMADE, 0); self.g.nodes.len()],
+            visit: 0,
+            paths: TreePaths {
+                scopes: self.scopes,
+                rows: Vec::new(),
+            },
+        });
+    }
+
+    /// The tree is in the structure `node` of the unit from here on, [`NONE`] for the unit
+    /// itself. `Publisher::enter_structure`; nothing for a unit GenType does not read.
+    pub(crate) fn enter(&mut self, node: u32) {
+        if let Some(placed) = &mut self.placed {
+            placed.visit += 1;
+            self.publisher.enter_structure(node);
+        }
+    }
+
+    /// [`Types::convert`] with the names of [`Placed`]: a node of its own for each structure
+    /// that reads it.
+    pub(crate) fn convert_placed(&mut self, ty: Ty) -> TypeExprRef {
+        self.converted::<true>(ty)
+    }
+
+    /// [`Types::path`] with the names of [`Placed`]. O(1) once the structure named it, before
+    /// that `Publisher::path`.
+    pub(crate) fn path_placed(&mut self, type_index: u32) -> Path {
+        let names = Named {
+            scopes: self.scopes,
+            foreign: self.foreign,
+            decls: self.decls,
+            groups: self.groups,
+        };
+        let paths = &mut self.placed.as_mut().expect("GenType reads it").paths;
+        let row = self.publisher.path(names, paths, type_index);
+        paths.rows[row as usize]
+    }
+
+    fn converted<const PLACED: bool>(&mut self, ty: Ty) -> TypeExprRef {
+        let converted = self.node::<PLACED>(ty);
         while let Some(ty) = self.queue.pop() {
-            self.fill(ty);
+            self.fill::<PLACED>(ty);
         }
         converted
     }
 
+    /// The node [`Types::node`] made for `ty`. O(1).
+    fn made<const PLACED: bool>(&self, ty: Ty) -> TypeExprRef {
+        match &self.placed {
+            Some(placed) if PLACED => placed.forward[ty.0 as usize].0,
+            _ => self.forward[ty.0 as usize],
+        }
+    }
+
     /// O(1): the node made for `ty`, whose descriptor [`Types::fill`] writes.
-    fn node(&mut self, ty: Ty) -> TypeExprRef {
+    fn node<const PLACED: bool>(&mut self, ty: Ty) -> TypeExprRef {
         let ty = self.g.repr(ty);
         let at = ty.0 as usize;
+        if PLACED {
+            let placed = self.placed.as_mut().expect("GenType reads it");
+            let known = &mut placed.forward[at];
+            if known.0 == UNMADE || known.1 != placed.visit {
+                #[cfg(test)]
+                crate::tc::steps::tick();
+                let level = level(self.g.nodes[at], self.time);
+                *known = (
+                    self.ctx.alloc_type_at_level(TypeDesc::Tnil, level),
+                    placed.visit,
+                );
+                self.queue.push(ty);
+            }
+            return known.0;
+        }
         if self.forward[at] == UNMADE {
             #[cfg(test)]
             crate::tc::steps::tick();
-            let level = i32::try_from(self.g.nodes[at].level).expect("a level fits");
+            let level = level(self.g.nodes[at], self.time);
             self.forward[at] = self.ctx.alloc_type_at_level(TypeDesc::Tnil, level);
             self.queue.push(ty);
         }
@@ -172,15 +322,18 @@ impl<'a> Types<'a> {
     }
 
     /// The descriptor of a node. 1 step a child.
-    fn fill(&mut self, ty: Ty) {
+    fn fill<const PLACED: bool>(&mut self, ty: Ty) {
         let node = self.g.nodes[ty.0 as usize];
         let arity = node.arity();
         let desc = match node.tag() {
             VAR => TypeDesc::Tvar(self.opt_name(node.a)),
             CONSTR => {
-                let path = self.path(node.a);
+                let path = match PLACED {
+                    true => self.path_placed(node.a),
+                    false => self.path(node.a),
+                };
                 // Slot 0 is the worker's memo.
-                self.children(node.b + 1, arity);
+                self.children::<PLACED>(node.b + 1, arity);
                 TypeDesc::Tconstr {
                     path,
                     args: self.ctx.new_type_list(&self.children),
@@ -188,7 +341,7 @@ impl<'a> Types<'a> {
                 }
             }
             TUPLE => {
-                self.children(node.b, arity);
+                self.children::<PLACED>(node.b, arity);
                 match node.head & EXTENDED {
                     0 => TypeDesc::Ttuple(self.ctx.new_type_list(&self.children)),
                     _ => match asked(descriptor(self.extras.descriptors[node.a as usize])) {
@@ -206,33 +359,33 @@ impl<'a> Types<'a> {
                     #[cfg(test)]
                     crate::tc::steps::tick();
                     let param = self.g.params[at as usize];
-                    let arg = self.arg(param);
+                    let arg = self.arg::<PLACED>(param);
                     self.args.push(arg);
                 }
                 TypeDesc::Tarrow {
                     args: self.ctx.new_type_args(&self.args),
-                    ret: self.node(Ty(node.a)),
+                    ret: self.node::<PLACED>(Ty(node.a)),
                 }
             }
             tag => unreachable!("a representative node of tag {tag}"),
         };
-        self.ctx.set_desc(self.forward[ty.0 as usize], desc);
+        self.ctx.set_desc(self.made::<PLACED>(ty), desc);
     }
 
     /// `len` list slots from `first` on, into `children`. 1 step each.
-    fn children(&mut self, first: u32, len: u32) {
+    fn children<const PLACED: bool>(&mut self, first: u32, len: u32) {
         self.children.clear();
         for at in first..first + len {
             #[cfg(test)]
             crate::tc::steps::tick();
-            let child = self.node(self.g.lists[at as usize]);
+            let child = self.node::<PLACED>(self.g.lists[at as usize]);
             self.children.push(child);
         }
     }
 
     /// A parameter. Its label has no location, as in a publication (109a).
-    fn arg(&mut self, param: Param) -> TypeArg {
-        let ty = self.node(param.ty);
+    fn arg<const PLACED: bool>(&mut self, param: Param) -> TypeArg {
+        let ty = self.node::<PLACED>(param.ty);
         if param.label == NONE {
             return TypeArg::unlabeled(ty);
         }
@@ -260,12 +413,9 @@ impl<'a> Types<'a> {
         let at = self.foreign.own.declared(type_index) as usize;
         let path = match (
             super::super::decl::PREDEFINED.get(at),
-            self.own.get(at).map_or(NONE, |own| own[0]),
+            self.decls.uses.binders.get(at).map_or(NONE, |own| own[0]),
         ) {
-            (Some(declared), _) => {
-                let stamp = at as i32 + 1;
-                Path::pident(Ident::new(declared.name, stamp, IdentFlags::NONE))
-            }
+            (Some(_), _) => predefined(at as u32),
             (None, NONE) => {
                 self.components.clear();
                 let (scopes, foreign) = (self.scopes, self.foreign);

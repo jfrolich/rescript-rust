@@ -12,7 +12,8 @@ use crate::ident::Ident;
 use crate::parser::ast::{self, ExtensionConstructorKind};
 use crate::types::asttypes::PrivateFlag;
 use crate::types::decl::{
-    ConstructorArguments, ConstructorDescription, ConstructorKind, ExtensionConstructor,
+    ConstructorArguments, ConstructorDescription, ConstructorKind, ExtStatus, ExtensionConstructor,
+    SignatureItem,
 };
 use crate::types::decl_loc::DeclLoc;
 use crate::types::path::Path;
@@ -167,6 +168,14 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         args
     }
 
+    /// The exception `binder` of the unit, the row `member`, that nothing publishes. 1 step an
+    /// argument and `Types::convert`.
+    pub(super) fn unpublished_exception(&mut self, binder: Binder, member: u32) -> SignatureItem {
+        let ident = self.types.ident(binder);
+        let declared = self.unpublished(member);
+        SignatureItem::SigTypext(ident, declared, ExtStatus::TextException)
+    }
+
     /// The exception `member` of a `let exception`, which nothing publishes.
     /// [`Builder::extension`].
     pub(super) fn local_exception(
@@ -176,8 +185,13 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     ) -> TExtIdx {
         let binder = self.exception_binder(member).expect("of the unit");
         let ident = self.types.ident(binder);
+        let declared = self.unpublished(member);
+        self.extension(tree, ident, member, declared)
+    }
+
+    fn unpublished(&mut self, member: u32) -> ExtensionConstructor {
         let args = self.exception_arguments(member);
-        let declared = ExtensionConstructor {
+        ExtensionConstructor {
             ext_type_path: predef::path_exn(),
             ext_type_params: Vec::new(),
             ext_args: ConstructorArguments::CstrTuple(args),
@@ -186,8 +200,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             ext_loc: DeclLoc::none(),
             ext_attributes: Vec::new(),
             ext_is_exception: true,
-        };
-        self.extension(tree, ident, member, declared)
+        }
     }
 
     /// The declaration `tree` of the exception `member`, `ident`, whose types are those of

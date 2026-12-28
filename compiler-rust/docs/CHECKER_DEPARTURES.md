@@ -30784,9 +30784,13 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
 
   Two of 10,000 generated programs differed so, and none of 13,000 since the generator writes
   literals too. `generated_forms_that_meet_compile_as_todays`
-  compares exactly first, then without the sharing of closed nodes: functions, tuples and
-  constructors with nothing else below them. It prints and counts those, at most 1 of 3,000. Every
-  other test, and `RESCRIPT_CHECKER=both`, is exact. Held by `equal_names_are_shared_otherwise`.
+  compares exactly first, then without the sharing of the four abbreviations its programs can
+  name. It prints and counts those, at most 1 of 3,000. Every other node is exact there, an `int`
+  or a tuple too: a dependent publishes `(myint, myint)` or `(myint, int)` by whether two places of
+  a type have one `int`. `names_in_and_after_scopes_compile_as_todays` writes programs of callbacks,
+  scopes and two types of one name, without an operator and without the two forms of Z-2, and is
+  exact: 0 of 3,000 differ. Every other test, and `RESCRIPT_CHECKER=both`, is exact too.
+  Held by `equal_names_are_shared_otherwise`.
 
 - **Z-2, kept.** The new checker also keeps one node in two places where a step of OCaml's own
   forgets the expansions. With `external string: string => Json.t`, `Json.t` an abbreviation,
@@ -30816,6 +30820,14 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   Seen by those Z-1 names. In an application of 3,735 modules both checkers checked 3,263 files,
   and no published type differs by Z-1 or Z-2. Held by
   `a_match_and_an_optional_parameter_keep_a_name`.
+
+  The reverse, OCaml with one node and the new checker with two, after an external of a relative
+  path (`@module("./m")` or `@genType.import`) whose type is an abbreviation with arguments: with
+  `type u<'a> = Far.mine`, `external e: u<int> => int` and `Far.same: Far.u<Far.mine, Far.mine>`,
+  in `let x = Far.same` after `e`. *Traced* by writing the item out: OCaml makes an absolute
+  external and `let e = e`, and binding that value expands `u<int>` and remembers `Far.mine`. Our
+  external is one value. Seen in 1 of 3,000 generated units with modules. Held by
+  `an_external_of_a_relative_path_keeps_no_name`.
 
 - **Z-3, open.** The type of a node inside the tree can have another name: an abbreviation where
   today's checker has what it stands for, or the reverse. The two are equal types. Not the

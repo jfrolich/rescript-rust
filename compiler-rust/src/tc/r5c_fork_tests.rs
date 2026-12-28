@@ -12,7 +12,7 @@ use super::decl_oracle::{
 };
 use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
-use super::shared_nodes::{merged_fingerprint, without_closed_nodes};
+use super::shared_nodes::{merged_fingerprint, without_shared_names};
 use super::steps;
 use super::{Declined, Stop};
 use crate::cmi::item_deps::ItemKey;
@@ -44,7 +44,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// What a build reads of a compiled unit.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Outcome {
     /// `exact_signature` of what the unit publishes.
     pub signature: String,
@@ -63,6 +63,33 @@ pub(super) struct Outcome {
     gentype: String,
     /// The types of the nodes of the typed tree, those GenType reads apart.
     types: NodeTypes,
+}
+
+impl Outcome {
+    /// Without the generated file and the types of the nodes, which it is made from.
+    pub(super) fn but_for_gentype(self) -> Outcome {
+        Outcome {
+            gentype: String::new(),
+            types: NodeTypes::default(),
+            ..self
+        }
+    }
+
+    /// The JavaScript, the warnings, the reads, and the signature without its attributes.
+    pub(super) fn but_for_attributes(&self) -> impl PartialEq + use<> {
+        let lines = self.signature.lines();
+        let kept = lines.filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("attribute ") && !line.starts_with("@genType")
+        });
+        (
+            kept.map(str::to_string).collect::<Vec<_>>(),
+            self.javascript.clone(),
+            self.warnings.clone(),
+            self.reads.clone(),
+            self.stored.clone(),
+        )
+    }
 }
 
 /// Every reference of a published graph, by index of its node.
@@ -236,7 +263,7 @@ pub(super) struct Same {
     pub answer: Option<Answer>,
     /// The text of its error, `None` when it compiled.
     pub error: Option<String>,
-    /// Whether the roads differ in which closed nodes are one node. Only
+    /// Whether the roads differ in which nodes of a listed name are one node. Only
     /// [`both_but_for_sharing`] lets that through.
     pub sharing: bool,
 }
@@ -289,15 +316,12 @@ pub(super) fn both_or_refused(
     interface: bool,
     text: &str,
 ) -> Result<Same, String> {
-    let same = both_but_for_sharing(registry, options, interface, text)?;
-    match same.sharing {
-        false => Ok(same),
-        true => Err(format!("{text}\n--- other closed nodes are shared")),
-    }
+    both_but_for_sharing(registry, options, interface, text, &[])
 }
 
-/// [`both_or_refused`], and when the two differ, once more without the sharing of closed
-/// nodes in what is published (CHECKER_DEPARTURES.md, Z-1). The caller counts those, as
+/// [`both_or_refused`], and when the two differ, once more without the sharing of the nodes
+/// of `names`, which are abbreviations without arguments (CHECKER_DEPARTURES.md, Z-1 and
+/// Z-2). With no names it is exact. The caller counts those, as
 /// this does not say why two nodes are one: the operand of an operator and a step of
 /// today's checker are known.
 pub(super) fn both_but_for_sharing(
@@ -305,6 +329,7 @@ pub(super) fn both_but_for_sharing(
     mut options: CompilerOptions,
     interface: bool,
     text: &str,
+    names: &[&str],
 ) -> Result<Same, String> {
     options.source_map = SourceMapMode::Inline;
     options.checker = CheckerChoice::Old;
@@ -326,11 +351,12 @@ pub(super) fn both_but_for_sharing(
     let mut sharing = false;
     if let (Ok((old, was)), Ok((new, now))) = (&mut old, &mut new)
         && old != new
+        && !names.is_empty()
     {
         let exact = [&*old, &*new].map(|of| (of.signature.clone(), of.fingerprint));
         for (of, published) in [(&mut *old, was), (&mut *new, now)] {
-            of.signature = without_closed_nodes(&of.signature);
-            of.fingerprint = merged_fingerprint(published.signature.clone());
+            of.signature = without_shared_names(&of.signature, names);
+            of.fingerprint = merged_fingerprint(published.signature.clone(), names);
         }
         sharing = old == new;
         if !sharing {
@@ -433,7 +459,7 @@ fn equal_names_are_shared_otherwise() {
             let expected = if checker == departs { shared } else { apart };
             assert!(unit.signature.contains(expected), "{}", unit.signature);
         }
-        let same = both_but_for_sharing(registry, options.clone(), false, text);
+        let same = both_but_for_sharing(registry, options.clone(), false, text, &["Op.In.num"]);
         let same = same.unwrap_or_else(|difference| panic!("{difference}"));
         assert_eq!(
             (same.road, same.sharing, same.error),
@@ -516,13 +542,55 @@ fn a_match_and_an_optional_parameter_keep_a_name() {
             let nodes = if two { TWO_NODES } else { ONE_NODE };
             assert!(unit.signature.contains(nodes), "{text}\n{}", unit.signature);
         }
-        let same = both_but_for_sharing(registry, options.clone(), false, &text);
+        let same = both_but_for_sharing(registry, options.clone(), false, &text, &["Json.t"]);
         let same = same.unwrap_or_else(|difference| panic!("{difference}"));
         assert_eq!(
             (same.road, same.sharing, same.error),
             (Road::New, departs, None),
             "{text}"
         );
+    }
+}
+
+/// The other way round: OCaml makes an external of a relative path as another external and a
+/// value of its name that is that one. To bind the value expands the type it is of, and the
+/// name found is one node in the instance after it. Here it is one value
+/// (CHECKER_DEPARTURES.md, Z-2).
+#[test]
+fn an_external_of_a_relative_path_keeps_no_name() {
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let mut library = Library::new(&[]);
+    let far =
+        "type mine = int\ntype u<'x, 'y> = {x: 'x, y: 'y}\nlet same: u<mine, mine> = {x: 1, y: 2}";
+    library.add("Far", far, &options).expect("a library");
+    for (path, departs) in [("./m", true), ("m", false)] {
+        let text = format!(
+            "type u<'a> = Far.mine\n@module(\"{path}\") external e: u<int> => int = \"e\"\n\
+             let x = Far.same"
+        );
+        for (checker, shares) in [(CheckerChoice::Old, departs), (CheckerChoice::New, false)] {
+            let on = CompilerOptions {
+                checker,
+                ..options.clone()
+            };
+            let unit = outcome(&library.registry, &on, false, &text)
+                .expect(&text)
+                .0;
+            let nodes = match shares {
+                true => "value x: &0(Far.u<&1(Far.mine), @1>)",
+                false => "value x: &0(Far.u<&1(Far.mine), &2(Far.mine)>)",
+            };
+            assert!(unit.signature.contains(nodes), "{text}\n{}", unit.signature);
+        }
+        let same = both_but_for_sharing(
+            &library.registry,
+            options.clone(),
+            false,
+            &text,
+            &["Far.mine"],
+        );
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!((same.road, same.sharing), (Road::New, departs), "{text}");
     }
 }
 
@@ -698,7 +766,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Coercion, HiddenMember, HiddenModule, LocalModule, Object};
+    use Missing::{Coercion, LocalModule, Object};
     use Missing::{PatternSpread, PolyVariant};
     let library = Library::new(&[
         (
@@ -741,13 +809,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("let g = Far.tag", PolyVariant),
         ("let y = Far.o", Object),
         ("let f = (x: Far.t) => x", PolyVariant),
-        ("%%private(let x = 1)\nlet y = x", HiddenModule),
-        ("module N = {%%private(let x = 1)\nlet y = x}", HiddenModule),
-        ("module M = {let x = 1\nlet x = 2}", HiddenMember),
-        (
-            "module M = {module N = {let x = 1\nexternal x: int = \"x\"}}",
-            HiddenMember,
-        ),
         // In a module, at any depth.
         (
             "module M = {module N = {let x = #a}\nlet y = 1}",
@@ -1243,6 +1304,25 @@ fn an_external_of_another_unit_compiles_as_todays() {
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         compile_as_todays(&library, &[opens], &texts);
     }
+}
+
+/// The lowering expands the type of a function again, for a parameter that is `unit` is not
+/// written (compiler/ml/translcore.ml:1015). The arguments of the name are generic where the
+/// function is not, so the expansion lowers them: `unit` has to be bound before that level.
+#[test]
+fn a_function_behind_a_name_with_arguments_compiles_as_todays() {
+    let library = Library::new(&[(
+        "Low",
+        "type back<'a, 'b> = 'a => 'b\ntype same<'f> = 'f\n@module(\"m\") external keep: back<'a, 'b> => back<'a, 'b> = \"keep\"\n@module(\"m\") external once: back<'a, 'b> => int = \"once\"\n@module(\"m\") external all: same<'f> => same<'f> = \"all\"\nlet own = (f: back<'a, 'b>) => f",
+    )]);
+    let texts = [
+        "let a = Low.keep(() => 1)\nlet b = Low.own(() => ())\nlet c = Low.once(() => 1)",
+        "let a = Low.all(() => \"a\")\nlet b = Low.all(x => (x: int))\nlet c = Low.all((~a=1, ()) => a)",
+        "let f = () => {\n  let g = Low.keep(() => {\n    let h = Low.own(() => [1])\n    h()\n  })\n  g()\n}",
+        "type t = A(int)\ntype back<'a> = unit => 'a\nlet keep = (f: back<'a>) => f\nlet a = keep(() => A(1))\nlet b = Low.keep((x: t) => x)\nlet c = Low.keep(() => A(1))",
+        "module M = {\n  type u = unit\n  let a = Low.keep((_: u) => 1)\n  let b = Low.keep(() => (() => 1))\n}\nlet a = Low.keep(() => M.a())",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
 }
 
 /// A build follows the modules the opens resolved to, in an interface as well: `K` is
