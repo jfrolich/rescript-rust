@@ -25,8 +25,8 @@ const EXPRESSIONS: &[&str] = &[
     "let g = o => `a${o[\"b\"]}`\nlet h = o => { for i in o[\"from\"] to o[\"to\"] { o[\"at\"] = i } }\nlet k = o => { let (x, _) = o[\"r\"]; x }\ntype r<'a> = {contents: 'a}\nlet l = (o, (x: r<int>)) => { let {contents: x} = x; (x, o[\"r\"]) }",
 ];
 
-/// In a unit without annotations and in one GenType reads. Its answers of all but the last
-/// two were read from OCaml's files too.
+/// In a unit without annotations and in one GenType reads. Its files are
+/// OCaml's too.
 const ANNOTATED: &[&str] = &[
     // A field that is set after its type was read: every reader has what it is in the end.
     "@genType let f = x => { let y = x[\"b\"]; x[\"b\"] = 1; y }",
@@ -50,6 +50,10 @@ const ANNOTATED: &[&str] = &[
     "@genType let v = {\"z\": 1, \"b\": 2, \"z\": 3}\n@genType let w: {\"z\": int, \"b\": int} = {\"z\": 1, \"b\": 2, \"z\": 3}",
     "module M = {\n  type t = A\n  @genType let f = (x: {\"z\": t, \"b\": {\"y\": int, \"c\": t}}) => x\n  @genType let g: {\"z\": t, \"b\": int} => int = _ => 1\n}\n@genType let h = M.f\n@genType let x: {\"z\": M.t, \"b\": int} = {\"z\": M.A, \"b\": 1}",
     "%%private(let x = {\"z\": 1, \"b\": 2})\nlet y = {\"z\": 1, \"b\": 2}\n@genType let y = () => (x, y, [#z({\"z\": 1, \"b\": #q})])",
+    // Beside an annotated item, and in an argument nobody reads.
+    "@genType let x = 1\nlet y = {\"a\": x}",
+    "@genType.import(\"./m\") external f: {\"x\": int} => int = \"f\"",
+    "@genType.import(\"./m\") external f: Far.phantom<[#a], {\"x\": int}, int> => int = \"f\"",
     // A record in an object, a variant in it and it in a variant.
     "@genType type r = {o: {\"z\": [#z | #b], \"b\": option<int>}, p?: {\"q\": int}}\n@genType type v = A({\"z\": int, \"b\": int}) | B\n@genType let f = r => (r.o, A({\"z\": 1, \"b\": 2}))",
 ];
@@ -417,7 +421,7 @@ impl Program {
                     )),
                 }
             }
-            5 | 6 | 7 => self.uses(),
+            5..=7 => self.uses(),
             8 => {
                 let (name, a, b) = (self.fresh("e"), self.object(0), self.kind(0));
                 let texts = [a, b].map(|of| Program::written_kind(&of.in_external()));
