@@ -208,3 +208,82 @@ fn an_earlier_refusal_leaves_nothing() {
         }
     }
 }
+
+/// The field `x?: t` has the type `option<t>` of the `option` in scope, where one `_`
+/// stands for every argument (compiler/ml/typetexp.ml:360-371).
+#[test]
+fn an_optional_field_takes_the_option_in_scope() {
+    let mut both = Both::over(&[]);
+    for (text, kind, place) in [
+        (
+            "type option<'a, 'b> = int\ntype r = {x?: _}",
+            UnboundTypeVariable,
+            "2:15",
+        ),
+        (
+            "type option<'a, 'b> = int\ntype r = {x?: int}",
+            TypeArityMismatch,
+            "2:15-17",
+        ),
+        (
+            "type option = int\ntype r = {x?: _}",
+            TypeArityMismatch,
+            "2:15",
+        ),
+        ("type r = {x?: _}", UnboundTypeVariable, "1:15"),
+    ] {
+        let expected = refused(kind, place.to_string());
+        assert_eq!(both.today(text, &[]), expected, "{text}");
+        for ways in WAYS {
+            assert_eq!(both.new_answer(text, &[], ways), expected, "{text}");
+        }
+    }
+}
+
+/// The scope of a warning attribute is open around what is refused.
+#[test]
+fn a_refusal_below_a_warning_attribute_has_ocamls_error() {
+    let mut both = Both::over(&[]);
+    for (text, kind, place) in [
+        (
+            r#"let f = (x: {@warning("-8") "a": zz}) => x"#,
+            UnboundType,
+            "1:34-35",
+        ),
+        (
+            r#"let f = (x: {@warning("-8") "a": int, "a": string}) => x"#,
+            MethodMismatch,
+            "1:44-49",
+        ),
+        (
+            r#"let f = (x: [@warning("-8") #a(zz)]) => x"#,
+            UnboundType,
+            "1:32-33",
+        ),
+        (
+            r#"let f = (x: [#a(int) | @warning("-8") #a(string)]) => x"#,
+            ConstructorMismatch,
+            "1:13-48",
+        ),
+        (r#"type r = {@warning("-8") x: zz}"#, UnboundType, "1:29-30"),
+        (
+            r#"type r = {@warning("-8") x?: zz}"#,
+            UnboundType,
+            "1:30-31",
+        ),
+        (r#"type v = @warning("-8") A(zz)"#, UnboundType, "1:27-28"),
+        (r#"@warning("-8") exception E(zz)"#, UnboundType, "1:28-29"),
+        (r#"@warning("-8") type t = zz"#, UnboundType, "1:25-26"),
+        (
+            r#"let f = (x: @warning("-8") zz) => x"#,
+            UnboundType,
+            "1:28-29",
+        ),
+    ] {
+        let expected = refused(kind, place.to_string());
+        assert_eq!(both.today(text, &[]), expected, "{text}");
+        for ways in WAYS {
+            assert_eq!(both.new_answer(text, &[], ways), expected, "{text}");
+        }
+    }
+}

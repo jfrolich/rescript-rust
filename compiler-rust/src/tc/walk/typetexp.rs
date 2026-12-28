@@ -1079,8 +1079,14 @@ impl Annot<'_> {
         let (_, type_index) = self.use_type(found, last, loc)?;
         // One argument is given. For a type of two parameters or more an `_`
         // would stand for all, and a declaration refuses it (typetexp.ml:300).
-        if self.c.types.info(type_index).arity != 1 {
-            return Err(refused(ErrorKind::TypeArityMismatch, loc));
+        let arity = self.c.types.info(type_index).arity;
+        if arity != 1 {
+            let any = arity > 1 && matches!(written.ptyp_desc, CoreTypeDesc::Ptyp_any);
+            let kind = match any {
+                true => ErrorKind::UnboundTypeVariable,
+                false => ErrorKind::TypeArityMismatch,
+            };
+            return Err(refused(kind, loc));
         }
         let before = self.sizes();
         let ty = self.transl_type(root, Policy::Fixed)?;
