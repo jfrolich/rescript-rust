@@ -11,6 +11,7 @@ use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind,
 use super::super::unit::{Item, Items};
 use super::super::{Declined, Stop};
 use super::raw::raw_code;
+use super::typetexp::Refusal;
 use super::typetexp::arrow_params;
 use super::{COPIED, ErrorKind, UNUSED, Walker, rules};
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, ModExprIdx, ParseArena, PatIdx};
@@ -399,11 +400,8 @@ impl<'a> Walker<'a> {
         warnings.truncate(kept);
         match found {
             Ok((_, type_index)) => Ok(Some(type_index)),
-            Err(Stop::Error) => {
-                self.annot.st.unbound = None;
-                Ok(None)
-            }
-            Err(declined) => Err(declined),
+            Err(Refusal::Error(_)) => Ok(None),
+            Err(Refusal::Declined(declined)) => Err(Stop::Declined(declined)),
         }
     }
 

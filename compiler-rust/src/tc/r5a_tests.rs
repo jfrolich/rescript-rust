@@ -20,7 +20,7 @@ use super::r4_tests::{Program, old_checker};
 use super::scope::{BinderKind, Key, Namespace, ResolvedKind, Scopes};
 use super::steps;
 use super::unify::Checker;
-use super::walk::typetexp::{Annot, AnnotState, Policy};
+use super::walk::typetexp::{Annot, AnnotState, Policy, Refusal};
 use super::{Declined, Stop};
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{CoreTypeDesc, StructureItemDesc};
@@ -207,6 +207,7 @@ fn translate(w: &mut World, arena: &ParseArena, root: CoreTypeIdx, policy: Polic
         units: &mut w.units,
     }
     .transl_type(root, policy)
+    .map_err(Refusal::stop)
 }
 
 /// The canonical form of a node of the new graph, in the syntax of

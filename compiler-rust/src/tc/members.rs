@@ -1005,7 +1005,9 @@ impl<'a> Walker<'a> {
         if layer == NONE && self.annot.st.modules.is_empty() {
             return Ok(owner);
         }
-        self.annot.named_through(layer, owner)
+        self.annot
+            .named_through(layer, owner)
+            .map_err(Stop::Declined)
     }
 
     /// The row in `Decls::members` of the exception `binder` of this unit, whose own is

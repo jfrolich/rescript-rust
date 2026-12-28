@@ -14293,8 +14293,9 @@ was written with.
 | not there | "The module or file M.P can't be found" | `UnboundModule` |
 | the type not there | "This type constructor, `Dep.zz`, can't be found" | `Unbound` |
 
-Each is `Stop::Error`, with the kind, the component and `lid.loc` in
-`AnnotState::unbound` for the slice that writes the text.
+Each is a `Refusal::Error` with the kind, the component and `lid.loc` in it.
+Every refusal of an annotation is one: the error is part of the answer, so none
+can be given without its kind and its place (`walk/typetexp.rs`).
 
 A MANIFEST that names something missing is accepted by OCaml. With `type t =
 int` in `Gone`, `type viaGone = Gone.t` in `Dep`, both compiled and the

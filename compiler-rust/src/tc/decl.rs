@@ -33,7 +33,8 @@ use super::scope::{Binder, BinderKind, Key, Namespace, Scopes, WarningKind};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind};
 use super::template::Template;
 use super::unify::{Checker, Prefix};
-use super::walk::typetexp::{Annot, AnnotState};
+use super::walk::Error;
+use super::walk::typetexp::{Annot, AnnotState, Refusal};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
@@ -500,6 +501,8 @@ pub struct Decls {
     /// Written with the `Stop::Error` of [`DeclErrorKind::Annotation`]: the
     /// error of an attribute that says what values are. (R6e)
     pub annotation_error: Option<Box<TypeModError>>,
+    /// The error of the annotation that refused the group: [`Decls::annotated`].
+    pub refused: Option<Error>,
 }
 
 /// Which error of a group [`DeclError`] is.
@@ -825,6 +828,7 @@ impl Decls {
             defined,
             renamed,
             annotation_error,
+            refused,
             #[cfg(test)]
                 decides_constrained_recursion: _,
         } = self;
@@ -854,6 +858,19 @@ impl Decls {
         defined.clear();
         renamed.clear();
         *annotation_error = None;
+        *refused = None;
+    }
+
+    /// The answer of an annotation of a declaration, whose error becomes the group's.
+    /// One test.
+    fn annotated<T>(&mut self, answer: Result<T, Refusal>) -> Result<T, Stop> {
+        answer.map_err(|refusal| match refusal {
+            Refusal::Declined(declined) => Stop::Declined(declined),
+            Refusal::Error(error) => {
+                self.refused = Some(error);
+                Stop::Error
+            }
+        })
     }
 
     /// `Stop::Error` with its [`DeclError`] written. O(1). (R5a-8)
@@ -1350,7 +1367,7 @@ impl Decls {
         annot.c.g.begin_def();
         self.rows[type_index as usize].params = self.params.len() as u32;
         for &(param, _) in &declaration.ptype_params {
-            let param = annot.transl_type_param(param)?;
+            let param = self.annotated(annot.transl_type_param(param))?;
             self.params.push(param);
         }
         // Both sides of every constraint now, unified after the manifest
@@ -1359,8 +1376,8 @@ impl Decls {
         for &(left, right, loc) in &declaration.ptype_cstrs {
             #[cfg(test)]
             super::steps::tick();
-            let left = annot.transl_simple_type(left, false)?;
-            let right = annot.transl_simple_type(right, false)?;
+            let left = self.annotated(annot.transl_simple_type(left, false))?;
+            let right = self.annotated(annot.transl_simple_type(right, false))?;
             self.written.push((left, right, loc.0));
         }
         let unboxed = self.says_unboxed(annot.arena, declaration)?;
@@ -1388,7 +1405,8 @@ impl Decls {
         if let Some(root) = declaration.ptype_manifest {
             // `no_row` (732-738): a fixed type may leave its row open.
             let fixed = self.rows[type_index as usize].flags & FIXED != 0;
-            self.rows[type_index as usize].manifest = annot.transl_simple_type(root, !fixed)?;
+            self.rows[type_index as usize].manifest =
+                self.annotated(annot.transl_simple_type(root, !fixed))?;
         }
         for at in 0..self.written.len() {
             #[cfg(test)]
@@ -1492,9 +1510,9 @@ impl Decls {
                 return Err(Stop::Error);
             }
             let ty = if label.pld_optional {
-                annot.transl_optional(label.pld_type)?
+                self.annotated(annot.transl_optional(label.pld_type))?
             } else {
-                annot.transl_simple_type(label.pld_type, true)?
+                self.annotated(annot.transl_simple_type(label.pld_type, true))?
             };
             let ty = without_empty_binder(annot.c, ty);
             self.types.push(ty);
@@ -1570,7 +1588,7 @@ impl Decls {
             for &argument in tuple_arguments(constructor)? {
                 #[cfg(test)]
                 super::steps::tick();
-                let ty = annot.transl_simple_type(argument, true)?;
+                let ty = self.annotated(annot.transl_simple_type(argument, true))?;
                 self.types.push(ty);
             }
         }
@@ -1598,10 +1616,10 @@ impl Decls {
         for &argument in tuple_arguments(constructor)? {
             #[cfg(test)]
             super::steps::tick();
-            let ty = annot.transl_simple_type(argument, false)?;
+            let ty = self.annotated(annot.transl_simple_type(argument, false))?;
             self.types.push(ty);
         }
-        let ty = annot.transl_simple_type(result, false)?;
+        let ty = self.annotated(annot.transl_simple_type(result, false))?;
         let head = annot.c.g.repr(ty);
         let node = annot.c.g.nodes[head.0 as usize];
         if node.tag() != CONSTR || node.a != type_index {

@@ -67,7 +67,8 @@ impl<'a> Walker<'a> {
                 for &argument in arguments {
                     #[cfg(test)]
                     super::super::steps::tick();
-                    let ty = self.annot.transl_simple_type(argument, true)?;
+                    let ty = self.annot.transl_simple_type(argument, true);
+                    let ty = self.annotated(ty)?;
                     self.decls.types.push(ty);
                 }
                 self.annot.c.g.end_def();

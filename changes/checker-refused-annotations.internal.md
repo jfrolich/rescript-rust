@@ -1,0 +1,1 @@
+- The checker being rewritten answers a refused annotation with its error instead of a panic, and prepares the types of other units that an exception names.

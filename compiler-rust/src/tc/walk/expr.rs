@@ -6,14 +6,13 @@ use super::super::expand::ExpandMode;
 use super::super::foreign::Origin;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
 use super::super::name_table::Name;
-use super::super::names::PathErrorKind;
 use super::super::pattern::{constructor, is_var, literal};
 use super::super::scope::{Binder, BinderKind, Key, Namespace, RECURSIVE, Resolved, ResolvedKind};
 use super::super::{Declined, Stop};
-use super::typetexp::AnnotState;
+use super::typetexp::{AnnotState, Refusal};
 use super::{
-    ErrorKind, Flow, FrameKind, JSX_COMPONENT, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker,
-    rules,
+    Error, ErrorKind, Flow, FrameKind, JSX_COMPONENT, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk,
+    Walker, rules,
 };
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx, PatIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, FunParam, Loc, PexpFun};
@@ -74,8 +73,7 @@ impl<'a> Walker<'a> {
         } else {
             match self.annot.find_path(Namespace::Value, path, loc) {
                 Ok(found) => found,
-                Err(Stop::Error) => return Err(self.unbound_path(loc, key, flags)),
-                Err(declined) => return Err(declined),
+                Err(refusal) => return Err(self.unbound_path(refusal, key, flags)),
             }
         };
         self.annot
@@ -112,17 +110,18 @@ impl<'a> Walker<'a> {
     /// module has no `make` is an error of its own for the component of a JSX
     /// element (compiler/ml/typecore.ml:2636-2642). O(1).
     #[cold]
-    fn unbound_path(&mut self, loc: u32, key: Key, flags: u32) -> Stop {
-        let unbound = self.annot.st.unbound.expect("written with the error");
-        match unbound.error.kind {
-            PathErrorKind::Unbound
-                if flags & JSX_COMPONENT != 0
-                    && self.annot.scopes.names.text(key.name()) == "make" =>
+    fn unbound_path(&mut self, refusal: Refusal, key: Key, flags: u32) -> Stop {
+        match refusal {
+            Refusal::Error(Error {
+                kind: ErrorKind::UnboundValue,
+                loc,
+                ..
+            }) if flags & JSX_COMPONENT != 0
+                && self.annot.scopes.names.text(key.name()) == "make" =>
             {
                 self.refuse(ErrorKind::JsxWithoutMake, loc, NONE)
             }
-            PathErrorKind::Unbound => self.refuse(ErrorKind::UnboundValue, loc, key.name().0),
-            _ => self.refuse(ErrorKind::UnboundModule, loc, unbound.error.word()),
+            refusal => self.annotation_refused(refusal),
         }
     }
 

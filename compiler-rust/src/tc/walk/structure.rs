@@ -549,7 +549,7 @@ impl<'a> Walker<'a> {
     /// The components of the path of a module into `AnnotState::path`. 1 step each.
     fn spell_module(&mut self, lid: &Loc<LidentIdx>) -> Result<(), Stop> {
         let path = self.annot.arena.get_longident(lid.txt);
-        self.annot.spell(path)
+        self.annot.spell(path).map_err(Stop::Declined)
     }
 
     /// The error of the path of a module.
