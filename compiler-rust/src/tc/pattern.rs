@@ -995,6 +995,11 @@ impl<'a> Walker<'a> {
             && expected.0 != NONE
             && self.is_constructor(own, expected)
         {
+            if self.node_of(expected).arity() != 0 {
+                // `unify` expands both, but links two names without arguments
+                // (compiler/ml/ctype.ml:2249-2257, 2279).
+                self.annot.c.check_env();
+            }
             return Ok(expected);
         }
         let mut copies = std::mem::take(&mut self.decls.uses.copies);
@@ -1135,9 +1140,7 @@ impl<'a> Walker<'a> {
         loc: u32,
         binds: BinderKind,
     ) -> Result<PatFlow, Stop> {
-        if !fields.is_empty() {
-            self.no_record_on_dict(expected, loc)?;
-        }
+        self.no_record_on_dict(expected, fields.is_empty(), loc)?;
         let known = match self.concrete(expected) {
             Some(known) if self.members_of(known.declaration).kind == RECORD => Some(known),
             Some(_) | None => None,
@@ -1194,10 +1197,11 @@ impl<'a> Walker<'a> {
         self.node_of(head.unwrap_or(ty))
     }
 
-    /// `check_no_record_syntax_on_dict` (1064-1070). One head expansion.
-    pub fn no_record_on_dict(&mut self, ty: Ty, loc: u32) -> Result<(), Stop> {
+    /// `check_no_record_syntax_on_dict` (1064-1070), which allows a record that is
+    /// `empty`. One head expansion.
+    pub fn no_record_on_dict(&mut self, ty: Ty, empty: bool, loc: u32) -> Result<(), Stop> {
         let node = self.head_of(ty);
-        if node.tag() == CONSTR && node.a == DICT {
+        if !empty && node.tag() == CONSTR && node.a == DICT {
             return Err(self.refuse(ErrorKind::RecordSyntaxOnDict, loc, NONE));
         }
         Ok(())

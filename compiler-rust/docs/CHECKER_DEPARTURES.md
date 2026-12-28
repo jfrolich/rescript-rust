@@ -30788,27 +30788,34 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   constructors with nothing else below them. It prints and counts those, at most 1 of 3,000. Every
   other test, and `RESCRIPT_CHECKER=both`, is exact. Held by `equal_names_are_shared_otherwise`.
 
-- **Z-2, to be repaired.** The new checker also shares where OCaml and today's checker do not, without an
-  operator:
+- **Z-2, kept.** The new checker also keeps one node in two places where a step of OCaml's own
+  forgets the expansions. With `external string: string => Json.t`, `Json.t` an abbreviation,
+  `external after: ('b, 'a) => 'a`, `external o: option<int>` and `let same = (a: 'a, b: 'a) => ()`
+  in `Enc`, and `X` for `Enc.same(a, Enc.string(""))`:
 
-  ```rescript
-  // Enc.res
-  external string: string => JSON.t = "%identity"
-  external run: (string => unit) => unit = "r"
-  let same = (a: 'a, b: 'a) => ()
-  // Case.res
-  let f = status => {
-    Enc.run(e => Enc.same(status, Enc.string(e)))
-    Enc.string("")
-  }
-  ```
+  | First argument of `let f = a => Enc.after(.., Enc.string(""))` | OCaml, today's checker | New checker |
+  |---|---|---|
+  | `switch Enc.o {\| Some(x) => X \| None => ()}` | two | one |
+  | the same with `Some(_)` and `{let w = 1; X}`, or another scope around `X` | two | one |
+  | the same with `Some(_)` and `X` alone, or any of these with `_` for `None` | one | one |
+  | `(~k=1) => X`, `(~k=?) => X` | two | one |
+  | `(~k) => X` | one | one |
 
-  The parameter and the result are one node in the new checker and two in the others. Cause known:
-  `type_statement` expands the head of each statement (compiler/ml/typecore.ml:4784), which goes
-  through `check_abbrev_env` (compiler/ml/ctype.ml:1163) also for a `unit`, and so forgets the
-  expansions of the function around the first call. `Walker::leave_statement` returns before that
-  for a type that is `unit`. The repair follows. Until then the count of the generated test cannot
-  tell this from Z-1.
+  *Traced*, with an OCaml compiler that prints who forgets. In a match with two constructors or more
+  in a column the check for missing cases expands the type of each in the scope of the pattern
+  (compiler/ml/parmatch.ml:198), so a name made in any scope inside the case is forgotten: that of
+  the names it binds, of a `let`, an `open` or a function. A function with an optional
+  parameter makes the `option` of its type twice (compiler/ml/typecore.ml:4000-4003), so the
+  function as an argument is unified with the type expected of it part by part, in the scope around
+  it. Our check of a match is another algorithm and expands nothing, and our function has the
+  `option` once. To expand there would serve the sharing alone.
+
+  The nodes kept are of the same type: of 26 programs in which one name means another type in and
+  after such a function, OCaml accepts 13 and refuses 13, and so does the new checker. None of the
+  26 has a constraint of a GADT, a local module or `type a.`, which today's checker compiles.
+  Seen by those Z-1 names. In an application of 3,735 modules both checkers checked 3,263 files,
+  and no published type differs by Z-1 or Z-2. Held by
+  `a_match_and_an_optional_parameter_keep_a_name`.
 
 - **Z-3, open.** The type of a node inside the tree can have another name: an abbreviation where
   today's checker has what it stands for, or the reverse. The two are equal types. Not the
