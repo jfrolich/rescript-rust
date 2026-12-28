@@ -157,10 +157,15 @@ impl PartialEq for Package {
 }
 impl Eq for Package {}
 
-fn matches_filter(filter: &Option<regex::Regex>, path: &str) -> bool {
-    match filter {
-        Some(filter) => filter.is_match(path),
-        None => true,
+/// Whether `--filter` keeps the source file at `path`: the expression is
+/// matched with the name of the file, not with the folders it is in
+/// (`rewatch-ocaml/source_filter.ml:59`). The scan and the watcher both ask
+/// this, so that the watcher builds for the files the build has.
+pub fn matches_filter(filter: &Option<regex::Regex>, path: &Path) -> bool {
+    match (filter, path.file_name()) {
+        (Some(filter), Some(name)) => filter.is_match(&name.to_string_lossy()),
+        (Some(_), None) => false,
+        (None, _) => true,
     }
 }
 
@@ -238,7 +243,10 @@ fn read_folders_and_dirs(
         }
 
         match path_ext {
-            Some(extension) if helpers::is_source_file(extension) && matches_filter(filter, &name) => {
+            Some(extension)
+                if helpers::is_source_file(extension)
+                    && matches_filter(filter, &entry_path_buf) =>
+            {
                 let modified = match &followed {
                     Some(metadata) => metadata.modified()?,
                     None => fs::metadata(&entry_path_buf)?.modified()?,

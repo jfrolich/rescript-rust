@@ -140,6 +140,7 @@ fi
 ./watch/33-watch-gentype-road.sh &&
 ./watch/34-watch-gentype-dependency.sh &&
 ./watch/35-watch-folders.sh &&
+./watch/36-watch-filter.sh &&
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&

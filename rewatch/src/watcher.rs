@@ -324,14 +324,6 @@ fn sources_changed(
     false
 }
 
-fn matches_filter(path_buf: &Path, filter: &Option<regex::Regex>) -> bool {
-    let name = path_buf
-        .file_name()
-        .map(|x| x.to_string_lossy())
-        .unwrap_or_default();
-    filter.as_ref().map(|re| !re.is_match(&name)).unwrap_or(true)
-}
-
 fn finish_successful_watch_compile(
     after_build: Option<String>,
     timing_total: Instant,
@@ -972,7 +964,7 @@ fn watch_loop(
                 .iter()
                 .filter(|path| is_rescript_file(path))
                 .filter(|path| !is_in_build_path(path))
-                .filter(|path| matches_filter(path, filter));
+                .filter(|path| build::packages::matches_filter(filter, path));
             for path in paths {
                 if !matches!(event.kind, notify::EventKind::Access(_))
                     && snapshot_sources.changed(path, &mut build_state)
