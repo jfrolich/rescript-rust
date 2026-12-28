@@ -8951,7 +8951,7 @@ fn type_expect_with_recarg_unscoped<'a>(
             // While loop
             // OCaml passes Predef.type_bool/unit to type_expect; rue instances each.
             // Use separate unit types for body and result (matching OCaml's rue pattern).
-            let bool_ty = env.type_bool(ctx);
+            let bool_ty = ctx.predef_bool();
 
             let cond = tctx.arena.get_expanded_expr(*cond_idx);
             let typed_cond = type_expect(
@@ -8986,7 +8986,7 @@ fn type_expect_with_recarg_unscoped<'a>(
 
         ED::Pexp_assert(e_idx) => {
             // Assert expression
-            let bool_ty = env.type_bool(ctx);
+            let bool_ty = ctx.predef_bool();
 
             let e = tctx.arena.get_expanded_expr(*e_idx);
             let typed_e = type_expect(
@@ -9164,7 +9164,7 @@ fn type_expect_with_recarg_unscoped<'a>(
             }
             let mut values = Vec::with_capacity(template.values.len());
             for value in &template.values {
-                let string_ty = env.type_string(ctx);
+                let string_ty = ctx.predef_string();
                 values.push(type_expect(
                     tctx,
                     env,
@@ -12101,7 +12101,7 @@ fn type_conditional(
     let loc = expr.pexp_loc;
     let (cond_idx, then_idx, else_idx) = (&cond_idx, &then_idx, &else_idx);
     // If expression
-    let bool_ty = env.type_bool(ctx);
+    let bool_ty = ctx.predef_bool();
 
     // Condition should be bool
     let cond = tctx.arena.get_expanded_expr(*cond_idx);
@@ -13028,7 +13028,7 @@ fn type_pending_case_body(
     // after every pattern in `pat_env_list` has been built.
     // Type check the guard if present.
     let typed_guard = if let Some(guard) = &pending.parsed_case.pc_guard {
-        let bool_ty = env.type_bool(tctx.type_ctx);
+        let bool_ty = tctx.type_ctx.predef_bool();
         let guard_expr = tctx.arena.get_expanded_expr(*guard);
         Some(type_expect_with_module_unpacks(
             tctx,
@@ -14016,25 +14016,22 @@ fn type_for(
     let end_expr = arena.get_expanded_expr(end_expr);
     let body = arena.get_expanded_expr(body);
     let ctx = tctx.type_ctx;
-    // OCaml passes Predef.type_int (generic singleton) to type_expect for each bound.
-    // Inside type_expect, `rue` calls instance(ty_expected) — creating a FRESH copy
-    // for each expression. Match this by creating separate int types per bound.
-    let start_int_ty = env.type_int(ctx);
-    let end_int_ty = env.type_int(ctx);
+    // OCaml passes the generic `Predef.type_int ()` for each bound (typecore.ml:3406-3410),
+    // so that every expression in a bound that is given it has a node of its own.
+    let bound_ty = ctx.predef_int();
 
-    // Type check bounds with separate expected types
     let typed_start = type_expect(
         tctx,
         env,
         start_expr,
-        start_int_ty,
+        bound_ty,
         Some(ClashSite::ForLoopCondition),
     )?;
     let typed_end = type_expect(
         tctx,
         env,
         end_expr,
-        end_int_ty,
+        bound_ty,
         Some(ClashSite::ForLoopCondition),
     )?;
 
