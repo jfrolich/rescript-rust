@@ -484,6 +484,48 @@ fn equal_names_are_shared_otherwise() {
     }
 }
 
+/// The type of `r` has no instances here: one node for all who read it. OCaml copies it with
+/// the signature of the module (compiler/ml/subst.ml:127-160) and has two nodes in the first
+/// two, read from its `.cmi`, and one in the third (CHECKER_DEPARTURES.md, Z-1). A type that
+/// still has a variable is refused.
+#[test]
+fn a_type_that_is_not_generalized_is_one_node_through_a_module() {
+    let library = Library::new(&[]);
+    let one = "value v: &0(tuple(&1(array<&2(int)>), &3(array<@2>)))\n";
+    let two = "value v: &0(tuple(&1(array<&2(int)>), &3(array<&4(int)>)))\n";
+    for (inside, v, after, today) in [
+        ("put(r, 1)", "(M.r, M.K.p)", "", two),
+        ("put(r, 1)", "(M.r, M.r)", "", one),
+        ("", "(M.r, M.K.p)", "put(M.r, 1)", one),
+    ] {
+        let text = format!(
+            "@val external make: unit => array<'a> = \"make\"\n@val external put: (array<'a>, 'a) => unit = \"put\"\nmodule M = {{\n  let r = make()\n  {inside}\n  module K = {{\n    let p = r\n  }}\n}}\nlet v = {v}\n{after}"
+        );
+        for (checker, nodes) in [(CheckerChoice::Old, today), (CheckerChoice::New, one)] {
+            let on = options(checker, &[], "-a");
+            let unit = outcome(&library.registry, &on, false, &text)
+                .expect(&text)
+                .0;
+            assert_eq!(compiled(), checker == CheckerChoice::New, "{text}");
+            assert!(unit.signature.contains(nodes), "{text}\n{}", unit.signature);
+        }
+        let plain = options(CheckerChoice::Old, &[], "-a");
+        let same = both_but_for_sharing(&library.registry, plain, false, &text, &["int"]);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!((same.sharing, same.error), (today == two, None), "{text}");
+    }
+    for left in ["make()", "id([#a])", "id((x: [< #a | #b]) => x)"] {
+        let text = format!(
+            "@val external make: unit => array<'a> = \"make\"\n@val external id: 'a => 'a = \"id\"\nmodule M = {{\n  let r = {left}\n}}\nlet v = (M.r, M.r)"
+        );
+        let plain = options(CheckerChoice::Old, &[], "-a");
+        let refused = both_or_refused(&library.registry, plain, false, &text);
+        let refused = refused.unwrap_or_else(|difference| panic!("{difference}"));
+        let error = refused.error.expect(&text);
+        assert!(error.contains("generalized"), "{error}");
+    }
+}
+
 /// `f` with a parameter and a result that are one node, and with two equal ones.
 const ONE_NODE: &str = "value f: &0((&1(Json.t)) => @1)\n";
 const TWO_NODES: &str = "value f: &0((&1(Json.t)) => &2(Json.t))\n";

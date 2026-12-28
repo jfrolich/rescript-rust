@@ -30792,6 +30792,35 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   exact: 0 of 3,000 differ. Every other test, and `RESCRIPT_CHECKER=both`, is exact too.
   Held by `equal_names_are_shared_otherwise`.
 
+  *A second cause: a type that is not generalized, read through a module.* With
+  `external make: unit => array<'a>` and `external put: (array<'a>, 'a) => unit`:
+
+  ```rescript
+  module M = {
+    let r = make()
+    put(r, 1)
+    module K = {let p = r}
+  }
+  ```
+
+  | The two parts of `v` | OCaml | Today's checker | New checker |
+  |---|---|---|---|
+  | `let v = (M.r, M.K.p)` | two | two | one |
+  | `let v = (M.r, M.r)` | two | one | one |
+  | `let v = (M.r, M.K.p)`, with `put(M.r, 1)` after it and not in `M` | one | one | one |
+
+  *Seen:* OCaml's answers are from its `.cmi`; the nodes counted are those of `int`. A type of the
+  module, a closed variant (`[#a | #b]`) and `(M.r, A.r)` with `module A = M` answer as the first
+  line, `{open M; (r, p)}` with `p = r` in `M` as the second.
+  *By reading:* OCaml copies the signature of a module when it is looked up, and the copy is
+  generic (`Subst.typexp_rec`, compiler/ml/subst.ml:127-160), so each use of `M.r` is an instance
+  of its own. A variable is not copied (subst.ml:131-140), so the third line has one node. The new
+  checker has no copy: what is not generalized is one node for all who read it.
+  No published node with a variable, an open row or a bounded one is concerned: OCaml and both
+  checkers refuse a unit that would publish one (compiler/ml/typemod.ml:1864); tried with a
+  variable, `[> #a]` and `[< #a | #b]`.
+  Held by `a_type_that_is_not_generalized_is_one_node_through_a_module`.
+
 - **Z-2, kept.** The new checker also keeps one node in two places where a step of OCaml's own
   forgets the expansions. With `external string: string => Json.t`, `Json.t` an abbreviation,
   `external after: ('b, 'a) => 'a`, `external o: option<int>` and `let same = (a: 'a, b: 'a) => ()`
