@@ -82,16 +82,17 @@ builds=1
 state Base.resi tc-compiled '5 modules'
 state Plain.res tc-compiled '5 modules'
 
-# The interface gets a module, which only the old checker has, and loses it again.
+# The interface gets a module, for which the new checker has no typed tree, so the old one
+# compiles it, and loses it again.
 edit src/Base.res "$implementation$body"
 state Base.resi tc-compiled '1 module'
 # What Reader reads is the same, but the other checker stores it differently: Reader is
 # compiled once more, and Second, which reads Reader, is not.
 edit src/Base.resi "$interface$module"
-state Base.resi tc-declined '2 modules'
+state Base.resi tc-checked '2 modules'
 edit src/Base.resi "$interface$module
 // the same"
-state Base.resi tc-declined '1 module'
+state Base.resi tc-checked '1 module'
 edit src/Base.resi "$interface"
 state Base.resi tc-compiled '2 modules'
 edit src/Base.resi "$interface
