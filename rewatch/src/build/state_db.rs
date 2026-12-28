@@ -7,7 +7,7 @@
 //!   (see [`super::compiler_info`]): a mismatch cleans the package;
 //! - the in-process build record read by [`super::incremental`]: when the
 //!   last build started and whether it succeeded, every module's source
-//!   paths, when each module's JavaScript was last confirmed up to date, and
+//!   paths and the modification time each had when it was read, and
 //!   the warnings to report again for modules that are not recompiled;
 //! - in the root package's database, the runtime's interfaces as the last
 //!   build compiled them (see [`read_runtime_interfaces`]).
@@ -46,14 +46,15 @@ pub const DB_FILE: &str = "rescript.sqlite";
 // 27: the other files that a module's warnings give places in.
 // 28: and those that its source map gives positions in.
 // 29: a stored interface says whether the facts of the JS backend are known.
-const SCHEMA_VERSION: i64 = 29;
+// 30: no time at which a module's JavaScript was confirmed, and the time each
+// file had that a module's warnings and source map give places in.
+const SCHEMA_VERSION: i64 = 30;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE sources (path TEXT PRIMARY KEY, module TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE modules (
     module TEXT PRIMARY KEY,
-    js_confirmed_at INTEGER,
     implementation_warnings TEXT,
     interface_warnings TEXT,
     pointed_files TEXT,
@@ -73,15 +74,15 @@ pub fn path(package: &Package) -> PathBuf {
     package.get_build_path().join(DB_FILE)
 }
 
-/// A module's row: when its JavaScript was last confirmed up to date, its
-/// compile warnings, and what that compile read and published.
+/// A module's row: its compile warnings, and what that compile read and published.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ModuleRow {
-    pub js_confirmed_at: Option<SystemTime>,
     pub implementation_warnings: Option<String>,
     pub interface_warnings: Option<String>,
     /// The other files that these warnings and the module's source maps give places
-    /// in, one a line. `None` for nearly every module of a project without maps.
+    /// in, one a line after its modification time (see
+    /// `build_types::PointedFile`). `None` for nearly every module of a project
+    /// without maps.
     pub pointed_files: Option<String>,
     /// The digest of what other modules can read of this one (see
     /// `ModuleRegistry::interface_digest`).
@@ -374,6 +375,9 @@ pub struct SourceDeps {
 
 pub const META_BUILD_STARTED_AT: &str = "build_started_at";
 pub const META_BUILD_OK: &str = "build_ok";
+/// The configuration files the package's outputs are of, its own and those of
+/// the root packages that built it, one a line after its modification time.
+pub const META_CONFIGS_MODIFIED_AT: &str = "configs_modified_at";
 /// The files the package's sources compile to under the configuration of
 /// the build that recorded it, relative to the package, one per line (see
 /// `incremental::expected_outputs`).
@@ -509,19 +513,18 @@ fn read_sources(conn: &Connection) -> rusqlite::Result<BTreeMap<PathBuf, String>
 fn read_modules(conn: &Connection) -> rusqlite::Result<BTreeMap<String, ModuleRow>> {
     let mut modules = BTreeMap::new();
     let mut stmt = conn.prepare(
-        "SELECT module, js_confirmed_at, implementation_warnings, interface_warnings,
+        "SELECT module, implementation_warnings, interface_warnings,
                 interface_digest, imports, pointed_files FROM modules",
     )?;
     for row in stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             ModuleRow {
-                js_confirmed_at: row.get::<_, Option<i64>>(1)?.and_then(time_from_nanos),
-                implementation_warnings: row.get(2)?,
-                interface_warnings: row.get(3)?,
-                interface_digest: row.get::<_, Option<i64>>(4)?.map(|digest| digest as u64),
-                imports: row.get::<_, Option<String>>(5)?.map(Imports::from_text),
-                pointed_files: row.get(6)?,
+                implementation_warnings: row.get(1)?,
+                interface_warnings: row.get(2)?,
+                interface_digest: row.get::<_, Option<i64>>(3)?.map(|digest| digest as u64),
+                imports: row.get::<_, Option<String>>(4)?.map(Imports::from_text),
+                pointed_files: row.get(5)?,
             },
         ))
     })? {
@@ -673,8 +676,7 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
         previous.sources == new.sources && previous.modules == new.modules && previous.deps == new.deps
     };
     // A partial record of a build that changed nothing keeps the recorded
-    // build start: it still precedes every input (see
-    // `incremental::everything_up_to_date`), so a no-op build writes nothing.
+    // build start, so a no-op build writes nothing.
     if rows_unchanged
         && previous.parse_warnings == new.parse_warnings
         && new.reads_updates.is_empty()
@@ -754,9 +756,9 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
             let mut delete_module = tx.prepare("DELETE FROM modules WHERE module = ?1")?;
             let mut set_module = tx.prepare(
                 "INSERT OR REPLACE INTO modules
-                 (module, js_confirmed_at, implementation_warnings, interface_warnings,
+                 (module, implementation_warnings, interface_warnings,
                   interface_digest, imports, pointed_files)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             sync_encoded_rows(
                 &previous.modules,
@@ -774,7 +776,6 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
                     set_module
                         .execute(params![
                             module,
-                            row.js_confirmed_at.map(nanos_from_time),
                             row.implementation_warnings,
                             row.interface_warnings,
                             row.interface_digest.map(|digest| digest as i64),
@@ -949,10 +950,9 @@ mod tests {
         state.modules.insert(
             "A".to_string(),
             ModuleRow {
-                js_confirmed_at: Some(UNIX_EPOCH + Duration::from_nanos(js)),
                 implementation_warnings: warning.map(str::to_string),
                 interface_warnings: None,
-                pointed_files: warning.map(|_| "/src/B.res\n/src/C.res".to_string()),
+                pointed_files: warning.map(|_| "1 /src/B.res\n2 /src/C.res".to_string()),
                 interface_digest: Some(u64::MAX - js),
                 imports: Some(Imports::new(vec![
                     ("B".to_string(), js),

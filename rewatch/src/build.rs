@@ -623,8 +623,7 @@ pub fn release_compile_state(build_state: &mut BuildCommandState) {
     build_state.loaded_modules.clear();
     build_state.written_modules.clear();
     build_state.incremental_plan = false;
-    build_state.js_confirmed_at.clear();
-    build_state.module_times = None;
+    build_state.module_inputs = None;
 }
 
 /// Fill the registry a watcher left empty after its build (see
@@ -783,6 +782,7 @@ pub fn incremental_build_without_lock(
     }
 
     snapshot::suppress_prebuilt_parses(build_state);
+    incremental::await_source_clocks(build_state);
     let num_dirty_modules = build_state.modules.values().filter(|m| is_dirty(m)).count() as u64;
     let pb = if !plain_output && show_progress {
         ProgressBar::new(num_dirty_modules)

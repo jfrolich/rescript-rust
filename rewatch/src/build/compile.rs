@@ -1510,9 +1510,6 @@ pub fn compile(
                 module.compile_dirty = false;
                 if is_compiled && !registry_only.contains(&module_name) {
                     build_state.written_modules.insert(module_name.clone());
-                    if let Some(started) = build_state.build_run.started_at() {
-                        build_state.js_confirmed_at.insert(module_name.clone(), started);
-                    }
                 }
             }
 
@@ -1580,7 +1577,6 @@ pub fn compile(
     // A module whose JS output could not be written must be recompiled next
     // time, exactly as when the write still happened on the worker.
     for (module_name, err) in js_write_failures {
-        build_state.js_confirmed_at.remove(&module_name);
         build_state.written_modules.remove(&module_name);
         if let Some(module) = build_state.build_state.modules.get_mut(&module_name) {
             module.compile_dirty = true;
@@ -4320,7 +4316,7 @@ fn compile_module_in_process_to_js_boundary(
             }
             build_command_state.record_loaded_units(module_name, loaded_units, reads);
             if !result.warned_files.is_empty() {
-                let files = result.warned_files.drain(..).map(PathBuf::from);
+                let files = result.warned_files.drain(..).map(PointedFile::read_now);
                 build_command_state.add_pointed_files(module_name, files);
             }
             result.warnings.insert_str(0, &interface_warnings);
@@ -4624,7 +4620,10 @@ fn finish_in_process_js_inner(
             registry_updates,
         });
     }
-    let mapped_files = compile_result.mapped_files.drain(..).map(PathBuf::from);
+    let mapped_files = compile_result
+        .mapped_files
+        .drain(..)
+        .map(PointedFile::read_now);
     build_command_state.add_pointed_files(&module_name, mapped_files);
 
     // A configured JS suffix can share the genType path. That write can

@@ -1,0 +1,1 @@
+- Fix incremental builds missing changes: a file that was saved while a build compiled it, or replaced by an older one, kept its old JavaScript until its next edit, also after a new `rescript build`.
