@@ -291,8 +291,10 @@ fn linear() {
     let (small, large) = (costs(1_000), costs(10_000));
     println!("hidden values: {small:?} {large:?}");
     for (small, large) in small.into_iter().zip(large) {
-        // Two binary searches in ten times as many have 4 steps more each.
-        assert!(large <= 10 * small + 80_000, "{small} {large}");
+        // Each value is looked for among the members twice, by the publication and by the
+        // tree: a binary search takes log2(10) steps more in ten times as many.
+        let searches = (2.0 * 10_000.0 * 10f64.log2()).ceil() as u64;
+        assert!(large <= 10 * small + searches, "{small} {large}");
     }
     // What a hidden value adds to
     // that is the same for a module of any size.

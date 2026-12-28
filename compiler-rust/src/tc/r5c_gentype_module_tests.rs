@@ -169,12 +169,35 @@ fn a_type_of_a_copied_signature_waits_for_its_binder() {
     }
 }
 
+/// Finding 76: a module of this unit whose alias goes through one of another unit. OCaml's
+/// GenType writes the annotated types behind it, ours on both roads none, so this is no
+/// matter of the new checker. When that is repaired this test fails: then `through` too must
+/// have the line of `direct`.
+#[test]
+fn the_types_behind_an_alias_through_one_of_a_unit_are_not_generated() {
+    let _alone = alone();
+    let mut library = Library::new(&[]);
+    let shown = "module A = {\n  @genType type t<'a> = {f: 'a}\n  let v = {f: 2}\n}\nmodule B = A";
+    let added = library.add("Shown", shown, &gentyped(&[]));
+    added.expect("a library");
+    let [through, direct] =
+        ["B", "A"].map(|name| format!("module M = Shown.{name}\n@genType let b = 4"));
+    annotated(&library, &gentyped(&[]), &[&through, &direct], Road::New);
+    // OCaml has it in the file of both.
+    let line = "export type M_t<a> = { readonly f: a };";
+    assert!(written(&library, &direct).contains(line));
+    let file = written(&library, &through);
+    assert!(file.contains("export const b: number"), "{file}");
+    assert!(!file.contains("M_t"), "{file}");
+}
+
 /// What a name stands for.
 #[derive(Clone)]
 enum Entry {
     /// How many parameters it has.
     Type(String, usize),
-    Module(String, Rc<Vec<Entry>>),
+    /// What is in it, and for an alias the names of the modules it goes through.
+    Module(String, Rc<Vec<Entry>>, Rc<Vec<String>>),
     Value(String),
 }
 
@@ -182,7 +205,7 @@ impl Entry {
     fn is(&self, other: &Entry) -> bool {
         match (self, other) {
             (Entry::Type(name, _), Entry::Type(other, _))
-            | (Entry::Module(name, _), Entry::Module(other, _))
+            | (Entry::Module(name, ..), Entry::Module(other, ..))
             | (Entry::Value(name), Entry::Value(other)) => name == other,
             _ => false,
         }
@@ -195,12 +218,38 @@ fn paths(scope: &[Entry], before: &str, out: &mut Vec<(String, Entry)>) {
         if scope[at + 1..].iter().any(|later| entry.is(later)) {
             continue;
         }
-        let (Entry::Type(name, _) | Entry::Module(name, _) | Entry::Value(name)) = entry;
+        let (Entry::Type(name, _) | Entry::Module(name, ..) | Entry::Value(name)) = entry;
         out.push((format!("{before}{name}"), entry.clone()));
-        if let Entry::Module(name, inside) = entry {
+        if let Entry::Module(name, inside, _) = entry {
             paths(inside, &format!("{before}{name}."), out);
         }
     }
+}
+
+/// The names a lookup of the module at `path` goes through, those of the aliases on it too.
+fn passes(scope: &[Entry], path: &str) -> Vec<String> {
+    let (mut scope, mut through) = (scope, Vec::new());
+    for part in path.split('.') {
+        let named = scope.iter().rev().find_map(|entry| match entry {
+            Entry::Module(name, inside, by) if name == part => Some((inside, by)),
+            _ => None,
+        });
+        let (inside, by) = named.expect("a path of `paths`");
+        through.push(part.to_string());
+        through.extend(by.iter().cloned());
+        scope = inside;
+    }
+    through
+}
+
+/// An alias in `inside`, at any depth, goes through a module `name`.
+fn leads_to(inside: &[Entry], name: &str) -> bool {
+    inside.iter().any(|entry| match entry {
+        Entry::Module(_, inside, by) => {
+            by.iter().any(|part| part == name) || leads_to(inside, name)
+        }
+        _ => false,
+    })
 }
 
 /// A program of modules in modules, aliases, opens and annotations, whose types have few
@@ -211,11 +260,10 @@ struct Program {
     text: String,
     scope: Vec<Entry>,
     next: u32,
-    /// Whether an alias goes through a `Far`.
-    far: bool,
-    /// Modules left out, on which GenType never ends, OCaml's neither: it finds what an alias
-    /// stands for by its name. An alias in a module of one that has its name or that of a
-    /// module around it, and a module with the name of the unit another is an alias of.
+    /// Aliases left out, on which GenType never ends, OCaml's neither (finding 63): it looks
+    /// up what an alias stands for by its name, and finds a module around the alias, or that
+    /// alias again. So one that goes, itself or by an alias in its target, through a name of a
+    /// module around it, and one with the name that an alias in its target goes through.
     left_out: u32,
 }
 
@@ -228,16 +276,15 @@ impl Program {
             named("mine", 0),
             named("again", 1),
             named("phantom", 3),
-            Entry::Module("N".into(), Rc::new(vec![named("d", 1)])),
+            Entry::Module("N".into(), Rc::new(vec![named("d", 1)]), Rc::default()),
             Entry::Value("one".into()),
             Entry::Value("same".into()),
         ];
         let mut program = Program {
             rng: Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x6E7470),
             text: String::new(),
-            scope: vec![Entry::Module("Far".into(), Rc::new(far))],
+            scope: vec![Entry::Module("Far".into(), Rc::new(far), Rc::default())],
             next: 0,
-            far: false,
             left_out: 0,
         };
         let count = 4 + program.rng.below(6);
@@ -327,30 +374,27 @@ impl Program {
                 }
                 module @ 3..6 => {
                     let name = ["M", "N", "T", "Far"][self.rng.below(4) as usize];
-                    let entry = Entry::Module(name.into(), Rc::default());
+                    let entry = Entry::Module(name.into(), Rc::default(), Rc::default());
                     if own.iter().any(|other| other.is(&entry)) {
                         continue;
                     }
                     if module == 3 || around.len() > 2 {
                         let target = self.one_of(|entry| matches!(entry, Entry::Module(..)));
                         let (path, target) = target.expect("the scope has a unit");
-                        let around_it = |part: &str| around.iter().any(|name| name == part);
-                        if !around.is_empty()
-                            && path.split('.').any(|part| part == name || around_it(part))
-                        {
+                        let Entry::Module(_, inside, _) = target else {
+                            unreachable!("it was asked for")
+                        };
+                        let through = passes(&self.scope, &path);
+                        let ends_in = |name: &str| {
+                            through.iter().any(|part| part == name) || leads_to(&inside, name)
+                        };
+                        if around.iter().any(|name| ends_in(name)) || leads_to(&inside, name) {
                             self.left_out += 1;
                             continue;
                         }
-                        self.far |= path.split('.').any(|part| part == "Far");
                         self.text
                             .push_str(&format!("{said}module {name} = {path}\n"));
-                        let Entry::Module(_, inside) = target else {
-                            unreachable!("it was asked for")
-                        };
-                        Entry::Module(name.into(), inside)
-                    } else if name == "Far" && self.far {
-                        self.left_out += 1;
-                        continue;
+                        Entry::Module(name.into(), inside, Rc::new(through))
                     } else {
                         self.text.push_str(&format!("{said}module {name} = {{\n"));
                         let before = self.scope.len();
@@ -361,12 +405,12 @@ impl Program {
                         self.text.push_str("}\n");
                         // Also what an `open` in it brought: not its own.
                         let inside = self.scope.split_off(before);
-                        Entry::Module(name.into(), Rc::new(inside))
+                        Entry::Module(name.into(), Rc::new(inside), Rc::default())
                     }
                 }
                 6 => {
                     let opened = self.one_of(|entry| matches!(entry, Entry::Module(..)));
-                    let (path, Entry::Module(_, inside)) = opened.expect("the scope has a unit")
+                    let (path, Entry::Module(_, inside, _)) = opened.expect("the scope has a unit")
                     else {
                         unreachable!("it was asked for")
                     };
