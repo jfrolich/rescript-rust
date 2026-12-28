@@ -1967,6 +1967,122 @@ fn opened_units() -> Library {
     ])
 }
 
+/// Records of other units: found directly, through one alias and two, behind an include, with
+/// parameters at two types in one unit, private, with a name at run time, and in a module.
+const FOREIGN_RECORDS: &[&str] = &[
+    "let x: Own.r = {a: 1, c: true}\nlet y = {...x, b: \"b\"}\nlet f = (r: Own.r) => (r.a, r.b)",
+    "let f = (r: One.O.r) => {...r, a: r.a}\nlet x: One.O.r = {a: 1, c: true}",
+    "let f = (r: Two.P.O.r) => {...r, a: r.a}\nlet x: Two.P.O.r = {a: 1, c: true}\nlet g = ({a, ?b}: Two.P.O.r) => (a, b)",
+    "module A = Own\nmodule B = A\nlet x: B.r = {a: 1, c: true}\nlet y: Own.r = {...x, a: 2}\nlet z = (x.a, y.a, x)",
+    "module A = Two.P\nlet f = (r: A.O.r, s: Own.r) => (r.a, s.a, {...s, c: r.c})",
+    "let x: Again.r = {a: 1, c: true}\nlet y: Own.r = x\nlet z = (x.a, y.b)",
+    "let x: Again.p<int> = {v: 1, w: [2]}\nlet y = {...x, w: []}",
+    "let x: Own.p<int> = {v: 1, w: [2]}\nlet y: Own.p<string> = {v: \"a\", w: []}\nlet f = (p: Own.p<'a>) => (p.v, p.w)\nlet z = (x.v, y.v, f(x), f(y))",
+    "let f = (r: Own.hidden) => (r.h, r)\nlet g = ({h}: Own.hidden) => h",
+    "let x: Own.named = {n: 1, m: 2}\nlet f = (r: Own.named) => {\n  r.m = r.n\n  switch r { | {n: 1, m} => m | {n} => n }\n}",
+    "let x: Own.In.r = {a: \"deep\"}\nlet y: Own.r = {a: 1, c: false}\nlet z = (x.a, y.a)",
+    "type r = {a: int}\nlet x: r = {a: 1}\nlet y: Own.In.r = {a: \"deep\"}\nlet z = (x.a, y.a)",
+    // In a module closed by a signature, and in the result of a functor.
+    "let x: Made.C.r = {c: 1, d: 2}\nlet y: Made.K.r = {f: 1}\nlet z = ({...x, d: 3}, {...y, g: 2}, x.c, y.f)",
+];
+
+#[test]
+fn a_record_of_another_unit_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Own",
+            "type r = {a: int, b?: string, c: bool}\ntype p<'a> = {v: 'a, w: array<'a>}\ntype hidden = private {h: int}\ntype named = {@as(\"N\") n: int, mutable m: int}\nmodule In = {type r = {a: string}}",
+        ),
+        ("One", "module O = Own"),
+        ("Two", "module P = One"),
+        ("Again", "include Own"),
+        (
+            "Made",
+            "module F = (X: {type t}) => {type r = {f: X.t, g?: int}}\nmodule K = F({type t = int})\nmodule C: {type r = {c: int, d: int}} = {type r = {c: int, d: int}\nlet hidden = 1}",
+        ),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], FOREIGN_RECORDS);
+}
+
+/// A record in a module of the unit itself, also behind an alias of the unit, has an
+/// identifier for its path (`Types::path`) and its labels described by the unit: beside a
+/// record of its name at the top and in another unit. The text, and the road it takes. With
+/// an interface: `an_implementation_and_its_interface_compile_as_todays`.
+#[test]
+fn a_record_in_a_module_of_the_unit_compiles_as_todays() {
+    let library = opened_units();
+    let mut wrong = Vec::new();
+    for (text, road) in [
+        (
+            "module M = {type r = {a: int, b?: string}\nlet x = {a: 1}}\nlet y: M.r = {a: 1, b: \"b\"}\nlet f = (r: M.r) => {...r, a: M.x.a}",
+            Road::New,
+        ),
+        (
+            "module M = {module N = {type r = {mutable a: int}}\nlet f = (r: N.r) => r.a}\nlet x: M.N.r = {a: 1}\nlet y = {\n  x.a = 2\n  M.f(x)\n}",
+            Road::New,
+        ),
+        (
+            "module M = {type r = {a: int}\nmodule N = {type r = {n: int}}}\nmodule A = M\nmodule B = A.N\nlet x: A.r = {a: 1}\nlet y: B.r = {n: 1}\nlet z = (x.a, y.n)",
+            Road::New,
+        ),
+        (
+            "type r = {t: int}\nmodule M = {type r = {p: string}\nmodule L = Low}\nlet x: r = {t: 1}\nlet y: M.r = {p: \"a\"}\nlet z: Low.r = {p: 1}\nlet w: M.L.r = {...z, p: 2}\nlet v = (x.t, y.p, z.p, w.p)",
+            Road::New,
+        ),
+        // Without a form or declined.
+        (
+            "module M: {type r = {a: int}} = {type r = {a: int}\nlet hidden = 1}\nlet x: M.r = {a: 1}",
+            Road::Old,
+        ),
+        (
+            "module F = (X: {type t}) => {type r = {f: X.t}}\nmodule K = F({type t = int})\nlet x: K.r = {f: 1}\nlet y = x.f",
+            Road::Old,
+        ),
+    ] {
+        let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+        match compared(&library.registry, options, false, text, None) {
+            Ok(taken) if taken == road => {}
+            Ok(_) => wrong.push(format!("{text}\n--- by the other road")),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+    // An interface that shows a module is declined.
+    let texts = [
+        "module M: {type r = {a: int, b?: int}\nlet x: r}\nlet y: M.r",
+        "module M = {type r = {a: int, b?: int}\nlet x = {a: 1}}\nlet y = {...M.x, b: 2}",
+        "let z = {...Case.y, a: Case.M.x.a}",
+    ];
+    let [old, new] = [CheckerChoice::Old, CheckerChoice::New]
+        .map(|checker| interfaced([checker; 2], ModuleFormat::EsModule, "-a", texts));
+    assert!(old.0.is_ok() && old == new, "{old:#?}\n{new:#?}");
+}
+
+/// The labels of a record of another unit are described once for all units: one that is not
+/// used costs a unit nothing but the depth of a search.
+#[test]
+fn the_labels_of_another_unit_are_not_described_again() {
+    let new = options(CheckerChoice::New, &[], "-a");
+    let [small, large] = [1_000, 10_000].map(|labels| {
+        let fields: String = (0..labels).map(|at| format!("a{at}?: int, ")).collect();
+        let library = Library::new(&[("Wide", &format!("type t = {{{fields}}}"))]);
+        let text = "let f = (r: Wide.t) => r.a7\nlet x: Wide.t = {a1: 2}";
+        [(); 2].map(|()| {
+            steps::scope(|| {
+                let registry = &library.registry;
+                compile_source_in_process(text, "Case.res", "Case", &new, registry, false, None)
+                    .unwrap();
+                assert!(compiled());
+            })
+        })
+    });
+    println!("{small:?} {large:?}");
+    // The first unit of a worker reads the other one. After it a name is searched for in the
+    // labels, in at most 4 steps more a time.
+    assert!(large[1] <= small[1] + 8 * 4, "{small:?} {large:?}");
+}
+
 /// The JavaScript with its map, what the unit reads, and what it publishes, also when the
 /// unit starts with an open of the command line.
 #[test]
@@ -3011,6 +3127,13 @@ fn an_implementation_and_its_interface_compile_as_todays() {
             "type t\nlet a: t",
             "module M = {type t = A\nlet a = A}\ntype t = M.t\nlet a = M.a",
             "let y = Case.a",
+            None,
+        ),
+        // A record in a module that the interface hides.
+        (
+            "let z: int",
+            "module M = {type r = {a: int}\nlet x = {a: 1}}\nmodule A = M\nlet y: A.r = {a: 2}\nlet z = switch y { | {a: 2} => M.x.a | {a} => a }",
+            "let y = Case.z",
             None,
         ),
         // A name JavaScript does not have.

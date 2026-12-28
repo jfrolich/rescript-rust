@@ -24603,17 +24603,7 @@ fn find_type_label_family(
             }
             let family = match path.view() {
                 PathView::Pident(id) => env.type_label_family(id),
-                PathView::Pdot(parent, type_name, _) => {
-                    with_resolved_module_components_for_path_with_cache_mode(
-                        parent,
-                        env,
-                        pers_env,
-                        ctx,
-                        ComponentLookupApi::FindType,
-                        |components| components.type_label_family(type_name, ctx),
-                    )
-                    .flatten()
-                }
+                PathView::Pdot(..) => module_type_label_family(path, env, pers_env, ctx),
                 PathView::Papply(..) => None,
             };
             Some(family.unwrap_or_else(|| {
@@ -24630,6 +24620,31 @@ fn find_type_label_family(
                 .map(|label| label.lbl_all)
         }
     }
+}
+
+/// The labels of the record type `path` of a module, in the array the module's components
+/// keep of them (compiler/ml/env.ml:1470-1485). The reference names the
+/// pool it is in: that of the build's world for a module as a unit declares it, made once a
+/// build; the worker's or this compilation's for any other module. One lookup
+/// of the module and of the name. `None` when `path` is no such type.
+pub(crate) fn module_type_label_family(
+    path: &Path,
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    ctx: &crate::types::context::TypeContext,
+) -> Option<crate::types::LabelArrayRef> {
+    let PathView::Pdot(parent, type_name, _) = path.view() else {
+        return None;
+    };
+    with_resolved_module_components_for_path_with_cache_mode(
+        parent,
+        env,
+        pers_env,
+        ctx,
+        ComponentLookupApi::FindType,
+        |components| components.type_label_family(type_name, ctx),
+    )
+    .flatten()
 }
 
 fn build_record_label_descriptions(

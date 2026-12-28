@@ -398,6 +398,7 @@ impl Decls {
     /// of a deprecated one is said of it. One binary search when it is.
     fn same_exception(&mut self, member: u32, new: u32, instance: u32) {
         self.aliased_exceptions.push([new, member, instance]);
+        self.extensions.push(new);
         if self.members[member as usize].flags & MEMBER_WARNS == 0 {
             return;
         }
@@ -967,6 +968,7 @@ impl<'a> Walker<'a> {
                             flags: name,
                             ..UNFILLED
                         });
+                        self.decls.extensions.push(row);
                     }
                     return Ok((EXN, row));
                 }
