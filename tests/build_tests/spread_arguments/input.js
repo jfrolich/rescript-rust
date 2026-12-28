@@ -45,6 +45,21 @@ try {
       name,
     );
   }
+  // The arguments of a row's name are the spread's too.
+  await fs.writeFile(
+    file,
+    `type w<'a> = [#A('a) | #B]
+type s<'a> = {f: 'z. ([< w<'a>] as 'z) => 'a}
+type t<'b> = {...s<array<'b>>}
+let h = (v: t<int>) => v.f
+let bad: int = h
+`,
+  );
+  const { stdout, stderr } = await execBuild();
+  assert.match(
+    stripVTControlCharacters(stdout + stderr),
+    /This has type:\s+t<int> => \[< w<array<int>>\] => array<int>/,
+  );
 } finally {
   await fs.rm(file, { force: true });
 }

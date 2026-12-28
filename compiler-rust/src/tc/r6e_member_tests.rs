@@ -1659,6 +1659,81 @@ fn an_inline_record_has_the_parameters_and_the_privacy_of_its_type() {
     }
 }
 
+/// A tag that is only possible keeps its row open, so the type of an exception has a
+/// variable; and a spread through an abbreviation with another number of parameters gives
+/// none of its arguments.
+#[test]
+fn an_inline_record_and_a_spread_leave_a_variable_unbound() {
+    answers(
+        &ModuleRegistry::new(),
+        &[
+            ("exception E({a: [< #X]})", Refuses),
+            ("exception E({a: [#X]})", Accepts),
+            ("let f = () => {exception E({a: [< #X]}); 1}", Refuses),
+            (
+                "type p<'a, 'b> = {x: 'a, y: int}\ntype q<'a> = p<int, 'a>\ntype t = {...q<string>}",
+                Refuses,
+            ),
+            (
+                "type p<'a, 'b> = {x: 'a, y: int}\ntype q<'a> = p<int, 'a>\ntype t = A({...q<string>})",
+                Refuses,
+            ),
+        ],
+    );
+}
+
+/// Object types alone between the braces of a constructor are one object. OCaml stops with
+/// an assertion here (compiler/ml/typedecl.ml:872); of an exception it says the same.
+#[test]
+fn object_spreads_in_a_constructor_are_one_object() {
+    const TYPES: &str = "type o = {\"a\": int}\ntype p = {\"b\": int}\n";
+    let one = format!(
+        "{TYPES}type t = A | B({{...o, ...p}})\nlet f = v => switch v {{ | A => 0 | B(o) => o[\"b\"] }}\nlet v = B({{\"a\": 1, \"b\": 2}})"
+    );
+    let exception = one
+        .replace("type t = A | B", "exception B")
+        .replace("| A => 0", "| Not_found => 0");
+    let less = format!("{TYPES}type t = A | B({{...o, ...p}})\nlet v = B({{\"a\": 1}})");
+    answers(
+        &ModuleRegistry::new(),
+        &[(&one, Accepts), (&exception, Accepts), (&less, Refuses)],
+    );
+}
+
+/// The inline record read through an alias of a module is private as the declared one is.
+#[test]
+fn a_private_inline_record_is_private_through_an_alias() {
+    const TYPES: &str = "module M = {type t = private A({mutable x: int})}\nmodule N = M\n";
+    let mutates = format!("{TYPES}let f = (v: N.t) => switch v {{ | N.A(r) => r.x = 2 }}");
+    let found = new_reports(&mut NewSide::new(), &[], &mutates);
+    assert!(
+        matches!(&found[..], [only] if only.contains("Mutation of private record field")),
+        "{found:?}"
+    );
+    let makes = format!("{TYPES}let f = (v: N.t) => switch v {{ | N.A(r) => N.A({{...r, x: 2}}) }}");
+    answers(&ModuleRegistry::new(), &[(&makes, Refuses)]);
+}
+
+/// Of two labels of one name the first is meant, also among more than are looked at one by
+/// one: each of twelve is an `int` in the first record and a `string` in the second.
+#[test]
+fn the_first_of_two_labels_of_one_name_is_meant() {
+    let all = |each: &dyn Fn(usize) -> String| (0..12).map(each).collect::<Vec<_>>().join(", ");
+    let types = format!(
+        "type r = {{{}}}\ntype s = {{{}}}\ntype v = X({{...r, ...s}})\n",
+        all(&|at| format!("f{at}: int")),
+        all(&|at| format!("f{at}: string")),
+    );
+    let names = all(&|at| format!("f{at}"));
+    let pattern = format!("{types}let f = (v: v): (int, array<int>) => switch v {{ | X({{{names}}}) => (f0, [{names}]) }}");
+    let fields = all(&|at| format!("r.f{at}"));
+    let read = format!("{types}let f = (v: v): array<int> => switch v {{ | X(r) => [{fields}] }}");
+    answers(
+        &ModuleRegistry::new(),
+        &[(&pattern, Accepts), (&read, Accepts)],
+    );
+}
+
 #[test]
 fn inline_records_are_linear() {
     let lines = |n: usize, line: &dyn Fn(usize) -> String, by: &str| -> String {
