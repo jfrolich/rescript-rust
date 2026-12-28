@@ -196,22 +196,32 @@ pub struct PackageState {
 }
 
 impl PackageState {
-    /// Which text the recorded compile of `module` was of: a digest of the
-    /// times of its sources, and of whether it compiled. What it imported is
-    /// not in it, because the digest of an interface differs between roots
-    /// with other module systems (see `incremental::compute_module_inputs`).
-    pub fn digest_of_text(&self, module: &str) -> String {
-        let mut hasher = blake3::Hasher::new();
-        for kind in ["impl", "intf"] {
-            let source = self.deps.get(&format!("{module}:{kind}"));
-            hasher.update(&source.map_or(-1, |source| source.mtime).to_le_bytes());
+    /// Which text the recorded compile of each module was of: the module after
+    /// a digest of the paths and times of its sources and of whether it
+    /// compiled. A module that moved keeps its time, and those that import it
+    /// name its new path. What it imported is not in the digest, because that
+    /// of an interface differs between roots with other module systems (see
+    /// `incremental::compiled_elsewhere`).
+    /// Cost: O(modules and sources of the package).
+    pub fn texts(&self) -> impl Iterator<Item = (&String, String)> {
+        let mut paths: AHashMap<&String, Vec<&Path>> = AHashMap::new();
+        for (path, module) in &self.sources {
+            paths.entry(module).or_default().push(path);
         }
-        let compiled = self
-            .modules
-            .get(module)
-            .is_some_and(|row| row.interface_digest.is_some());
-        hasher.update(&[u8::from(compiled)]);
-        hasher.finalize().to_hex()[..16].to_string()
+        self.modules.iter().map(move |(module, row)| {
+            let mut hasher = blake3::Hasher::new();
+            for kind in ["impl", "intf"] {
+                let source = self.deps.get(&format!("{module}:{kind}"));
+                hasher.update(&source.map_or(-1, |source| source.mtime).to_le_bytes());
+            }
+            for path in paths.get(module).into_iter().flatten() {
+                hasher.update(path.to_string_lossy().as_bytes());
+                hasher.update(b"\n");
+            }
+            hasher.update(&[u8::from(row.interface_digest.is_some())]);
+            let digest = hasher.finalize().to_hex();
+            (module, format!("{} {module}", &digest[..16]))
+        })
     }
 
     /// Whether this is what a clean leaves (see
