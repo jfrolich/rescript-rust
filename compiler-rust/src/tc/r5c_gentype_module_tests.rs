@@ -320,6 +320,10 @@ impl Program {
                 let parts = [0; 2].map(|_| self.ty(variables, depth + 1));
                 format!("({})", parts.join(", "))
             }
+            5 => {
+                let parts = [0; 2].map(|_| self.ty(variables, depth + 1));
+                format!("[#a({}) | #b | #c({}, int)]", parts[0], parts[1])
+            }
             _ => match self.one_of(|entry| matches!(entry, Entry::Type(..))) {
                 Some((path, Entry::Type(_, arity))) if arity > 0 => {
                     let args: Vec<_> = (0..arity).map(|_| self.ty(variables, depth + 1)).collect();
@@ -363,7 +367,9 @@ impl Program {
                     let body = match self.rng.below(32) {
                         0..14 => a,
                         14..22 => format!("{{a{at}: {a}, b{at}?: {b}}}"),
-                        22..31 => format!("A{at} | B{at}({a}, {b}) | C{at}({b})"),
+                        22..29 => format!("A{at} | B{at}({a}, {b}) | C{at}({b})"),
+                        29 => format!("private [> #a({a}) | #d({b})]"),
+                        30 => format!("private [< #a({a}) | #d]"),
                         // No form of the new checker yet.
                         _ => format!("A{at} | C{at}({{c{at}: {a}, d{at}: {b}}})"),
                     };
@@ -488,6 +494,9 @@ fn generated_modules_compile_as_todays() {
         "= M.",
         "external",
         "@@genType",
+        "[#a(",
+        "private [> #a(",
+        "private [< #a(",
     ] {
         let with = taken.iter().filter(|text| text.contains(form)).count();
         println!("{form:?}: {with}");
