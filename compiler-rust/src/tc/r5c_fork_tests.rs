@@ -3860,6 +3860,11 @@ pub(super) fn declarations_with(
     text: &str,
 ) -> String {
     use crate::gentype::main::type_declarations_of_module;
+    // What GenType keeps is the process's, by the name of the unit, and two tests ask.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     compile_for_gentype(registry, GENTYPED, options, text);
     let kept = type_declarations_of_module(GENTYPED);
     assert_eq!(kept.len(), 1, "{text}");
