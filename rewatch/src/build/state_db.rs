@@ -375,9 +375,6 @@ pub struct SourceDeps {
 
 pub const META_BUILD_STARTED_AT: &str = "build_started_at";
 pub const META_BUILD_OK: &str = "build_ok";
-/// The configuration files the package's outputs are of, its own and those of
-/// the root packages that built it, one a line after its modification time.
-pub const META_CONFIGS_MODIFIED_AT: &str = "configs_modified_at";
 /// The files the package's sources compile to under the configuration of
 /// the build that recorded it, relative to the package, one per line (see
 /// `incremental::expected_outputs`).

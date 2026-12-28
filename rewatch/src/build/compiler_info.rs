@@ -1,4 +1,4 @@
-use crate::helpers;
+use crate::config::{Config, SourceMapCommand};
 
 use super::build_types::{BuildCommandState, CompilerInfo};
 use super::packages;
@@ -12,7 +12,7 @@ const VERSION: &str = "compiler.version";
 const BSC_PATH: &str = "compiler.bsc_path";
 const BSC_HASH: &str = "compiler.bsc_hash";
 const RESCRIPT_CONFIG_HASH: &str = "compiler.rescript_config_hash";
-const SOURCE_MAP_ARGS: &str = "compiler.source_map_args";
+const ROOT_ARGS: &str = "compiler.root_args";
 const RUNTIME_PATH: &str = "compiler.runtime_path";
 
 pub enum CompilerCheckResult {
@@ -20,25 +20,25 @@ pub enum CompilerCheckResult {
     CleanedPackagesDueToCompiler,
 }
 
-fn get_rescript_config_hash(package: &packages::Package) -> Option<String> {
-    helpers::compute_file_hash(&package.config.path).map(|hash| hash.to_hex().to_string())
-}
-
 /// The compiler identity of a build, as recorded for `package`. `None` when
-/// the configuration cannot be hashed.
+/// the configuration was not read from a file. The configuration is the text
+/// that was read: a file saved since, while the build ran, is another one.
 fn current_entries(
     package: &packages::Package,
     compiler: &CompilerInfo,
-    source_map_args: &[String],
+    root_args: &[String],
 ) -> Option<Vec<(&'static str, String)>> {
     Some(vec![
         (BSC_PATH, compiler.bsc_path.to_string_lossy().to_string()),
         (BSC_HASH, compiler.bsc_hash.to_hex().to_string()),
         (RUNTIME_PATH, compiler.runtime_path.to_string_lossy().to_string()),
-        (RESCRIPT_CONFIG_HASH, get_rescript_config_hash(package)?),
         (
-            SOURCE_MAP_ARGS,
-            serde_json::to_string(source_map_args).unwrap_or_default(),
+            RESCRIPT_CONFIG_HASH,
+            package.config.content_hash?.to_hex().to_string(),
+        ),
+        (
+            ROOT_ARGS,
+            serde_json::to_string(root_args).unwrap_or_default(),
         ),
     ])
 }
@@ -46,9 +46,9 @@ fn current_entries(
 pub fn verify_compiler_info(
     packages: &AHashMap<String, packages::Package>,
     compiler: &CompilerInfo,
-    source_map_args: &[String],
+    root_args: &[String],
 ) -> CompilerCheckResult {
-    verify_compiler_info_with(packages, compiler, source_map_args, &read_metas(packages))
+    verify_compiler_info_with(packages, compiler, root_args, &read_metas(packages))
 }
 
 /// Every package's recorded metadata, for the packages that have a record.
@@ -67,10 +67,10 @@ pub fn read_metas(
 pub fn verify_compiler_info_with(
     packages: &AHashMap<String, packages::Package>,
     compiler: &CompilerInfo,
-    source_map_args: &[String],
+    root_args: &[String],
     metas: &AHashMap<String, std::collections::BTreeMap<String, String>>,
 ) -> CompilerCheckResult {
-    let mismatched_packages = mismatched_packages(packages, compiler, source_map_args, metas);
+    let mismatched_packages = mismatched_packages(packages, compiler, root_args, metas);
 
     let cleaned_count = mismatched_packages.len();
     mismatched_packages.par_iter().for_each(|package| {
@@ -90,7 +90,7 @@ pub fn verify_compiler_info_with(
 pub fn mismatched_packages<'a>(
     packages: &'a AHashMap<String, packages::Package>,
     compiler: &CompilerInfo,
-    source_map_args: &[String],
+    root_args: &[String],
     metas: &AHashMap<String, std::collections::BTreeMap<String, String>>,
 ) -> Vec<&'a packages::Package> {
     packages
@@ -116,7 +116,7 @@ pub fn mismatched_packages<'a>(
             else {
                 return false;
             };
-            let Some(current) = current_entries(package, compiler, source_map_args) else {
+            let Some(current) = current_entries(package, compiler, root_args) else {
                 return true;
             };
             current.iter().any(|(key, value)| {
@@ -135,12 +135,33 @@ pub fn mismatched_packages<'a>(
         .collect()
 }
 
-/// The compiler identity to record for each package of the build (see
-/// [`recorded_entries`]).
-pub fn source_map_args(build_state: &BuildCommandState) -> Vec<String> {
-    build_state
-        .get_root_config()
-        .get_source_map_args(build_state.source_map_command)
+/// The arguments every package of a build is compiled with because its root
+/// configuration says so. They are part of the compiler identity: another
+/// project, with another root configuration, may build the same package.
+/// Cost: O(package specs).
+pub fn root_args(root_config: &Config, command: SourceMapCommand) -> Vec<String> {
+    let outputs = root_config
+        .get_package_specs()
+        .into_iter()
+        .flat_map(|spec| {
+            let dir = if spec.in_source {
+                ".".to_string()
+            } else {
+                spec.get_out_of_source_dir()
+            };
+            let suffix = root_config.get_suffix(&spec);
+            [
+                "-bs-package-output".to_string(),
+                format!("{}:{dir}:{suffix}", spec.module.as_str()),
+            ]
+        });
+    outputs
+        .chain(root_config.get_jsx_args())
+        .chain(root_config.get_jsx_module_args())
+        .chain(root_config.get_jsx_preserve_args())
+        .chain(root_config.get_experimental_features_args())
+        .chain(root_config.get_source_map_args(command))
+        .collect()
 }
 
 /// The compiler identity of this build as recorded for `package`, `None`
@@ -148,9 +169,9 @@ pub fn source_map_args(build_state: &BuildCommandState) -> Vec<String> {
 pub fn recorded_entries(
     build_state: &BuildCommandState,
     package: &packages::Package,
-    source_map_args: &[String],
+    root_args: &[String],
 ) -> Option<Vec<(&'static str, String)>> {
-    let mut entries = current_entries(package, &build_state.compiler_info, source_map_args)?;
+    let mut entries = current_entries(package, &build_state.compiler_info, root_args)?;
     entries.push((VERSION, env!("CARGO_PKG_VERSION").to_string()));
     Some(entries)
 }
@@ -184,13 +205,7 @@ mod tests {
             check_only: false,
             import_name: name.to_string(),
             name: name.to_string(),
-            config: config::tests::create_config(config::tests::CreateConfigArgs {
-                name: name.to_string(),
-                bs_deps: vec![],
-                build_dev_deps: vec![],
-                allowed_dependents: None,
-                path: config_path,
-            }),
+            config: config::Config::new(&config_path).expect("rescript.json should be read"),
             source_folders: AHashSet::new(),
             source_files: None,
             namespace: Namespace::NoNamespace,
@@ -204,10 +219,10 @@ mod tests {
         }
     }
 
-    fn write_test_compiler_info(package: &Package, compiler: &CompilerInfo, source_map_args: Vec<&str>) {
+    fn write_test_compiler_info(package: &Package, compiler: &CompilerInfo, root_args: Vec<&str>) {
         fs::create_dir_all(package.get_build_path()).expect("artifact directory should be created");
-        let source_map_args: Vec<String> = source_map_args.into_iter().map(str::to_string).collect();
-        let entries = current_entries(package, compiler, &source_map_args)
+        let root_args: Vec<String> = root_args.into_iter().map(str::to_string).collect();
+        let entries = current_entries(package, compiler, &root_args)
             .expect("rescript config hash should be available");
         state_db::write_meta(package, &entries);
     }
@@ -219,15 +234,15 @@ mod tests {
     }
 
     #[test]
-    fn verify_compiler_info_keeps_package_when_source_map_args_match() {
+    fn verify_compiler_info_keeps_package_when_root_args_match() {
         let temp_dir = TempDir::new().expect("temp dir should be created");
         let compiler = test_compiler(temp_dir.path());
         let package = test_package(temp_dir.path(), "dep");
         let build_path = package.get_build_path();
-        let source_map_args = vec!["-bs-source-map".to_string(), "linked".to_string()];
+        let root_args = vec!["-bs-source-map".to_string(), "linked".to_string()];
         write_test_compiler_info(&package, &compiler, vec!["-bs-source-map", "linked"]);
 
-        let result = verify_compiler_info(&packages_map(package), &compiler, &source_map_args);
+        let result = verify_compiler_info(&packages_map(package), &compiler, &root_args);
 
         assert!(matches!(result, CompilerCheckResult::SameCompilerAsLastRun));
         assert!(build_path.exists());
@@ -317,15 +332,15 @@ mod tests {
     }
 
     #[test]
-    fn verify_compiler_info_cleans_package_when_source_map_args_change() {
+    fn verify_compiler_info_cleans_package_when_root_args_change() {
         let temp_dir = TempDir::new().expect("temp dir should be created");
         let compiler = test_compiler(temp_dir.path());
         let package = test_package(temp_dir.path(), "dep");
         let db = state_db::path(&package);
-        let source_map_args = vec!["-bs-source-map".to_string(), "linked".to_string()];
+        let root_args = vec!["-bs-source-map".to_string(), "linked".to_string()];
         write_test_compiler_info(&package, &compiler, vec!["-bs-source-map", "false"]);
 
-        let result = verify_compiler_info(&packages_map(package), &compiler, &source_map_args);
+        let result = verify_compiler_info(&packages_map(package), &compiler, &root_args);
 
         assert!(matches!(
             result,

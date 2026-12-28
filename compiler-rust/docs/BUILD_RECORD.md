@@ -37,6 +37,31 @@ PRAGMA page_size;
 PRAGMA freelist_count;
 ```
 
+## What makes a module up to date
+
+A record is that of a compiler and a configuration (`compiler_info`): the hash
+of the text of the package's `rescript.json` that was read, and the arguments
+that the root's configuration gives every package. Another one starts over.
+
+Within a record a module is up to date when every file its last compile read
+has the modification time it had before it was read: its sources, and the files
+its warnings and source map point at. The times are compared for equality. An
+output that is newer than a source proves nothing, because a source can be
+saved while it is compiled, and a file can be replaced by an older one.
+
+Two writes can give a file one time while the clock of the file system stands
+still. A build waits, at most 16 ms in all, before it reads a source saved in
+that span. Where times are whole seconds it records no time for a file saved in
+the last two, and the next build compiles that file once more.
+
+Not seen:
+
+- a file replaced by another one with exactly the same time, as when files are
+  unpacked with fixed dates over an installed package whose `lib/rescript`
+  stays;
+- an output that something else changed or replaced; one that is missing is
+  written again.
+
 ## Readers and derivability (schema 22)
 
 All SQL readers below are in `rewatch/src/build/state_db.rs`. The next one-shot

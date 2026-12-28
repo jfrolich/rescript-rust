@@ -1,1 +1,2 @@
-- Fix incremental builds missing changes: a file that was saved while a build compiled it, or replaced by an older one, kept its old JavaScript until its next edit, also after a new `rescript build`.
+- Fix incremental builds missing changes: a source or a `rescript.json` that was saved while a build used it, or a source that an older file replaced, kept its old JavaScript until its next edit, also after a new `rescript build`.
+- A `rescript.json` that is written again with the same text no longer has everything compiled again.

@@ -8,7 +8,6 @@ use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(untagged)]
@@ -603,10 +602,9 @@ pub struct Config {
     #[serde(default = "default_path")]
     pub path: PathBuf,
 
-    /// The modification time of the file before it was read (see
-    /// [`crate::helpers::time_before_read`]).
+    /// The hash of the text this was read from.
     #[serde(skip)]
-    pub modified: Option<SystemTime>,
+    pub content_hash: Option<blake3::Hash>,
 }
 
 fn default_path() -> PathBuf {
@@ -648,17 +646,11 @@ fn is_module_name(name: &str) -> bool {
 impl Config {
     /// Try to convert a config from a certain path to a config struct
     pub fn new(path: &Path) -> Result<Self> {
-        // Before the text: a file saved between the two is then taken as
-        // changed, not as read.
-        let modified = fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(crate::helpers::time_before_read);
         let read =
             fs::read_to_string(path).map_err(|e| anyhow!("Could not read '{}': {}", path.display(), e))?;
         let mut config = Config::new_from_json_string(&read)?;
         config.set_path(path.to_path_buf())?;
-        config.modified = modified;
+        config.content_hash = Some(blake3::hash(read.as_bytes()));
         config.validate_namespace()?;
         config.validate_ppx_flags()?;
         Ok(config)
@@ -1457,7 +1449,7 @@ pub mod tests {
             allowed_dependents: args.allowed_dependents,
             unknown_fields: vec![],
             path: args.path,
-            modified: None,
+            content_hash: None,
         }
     }
 

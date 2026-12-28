@@ -14,10 +14,11 @@
 //!   from the typed tree, closed over the declarations they reach and over
 //!   module aliases; `open`, `include` and whole-module uses read all items.
 //!
-//! A module is stale when its own sources or configuration are not the ones its
-//! recorded JavaScript was compiled from (see [`ModuleInputs`]), when a module it references is new, or when an
-//! item it read of another unit now has a different digest. A build then
-//! compiles in rounds:
+//! A package built with another configuration has no record (see
+//! [`super::compiler_info`]). A module is stale when its own sources are not
+//! the ones its recorded JavaScript was compiled from (see [`ModuleInputs`]),
+//! when a module it references is new, or when an item it read of another unit
+//! now has a different digest. A build then compiles in rounds:
 //!
 //! - the modules to write compile and write their JavaScript;
 //! - support modules, their unchanged dependencies, compile without rendering
@@ -251,22 +252,13 @@ pub fn current_record(
     let changed =
         previous.and_then(|previous| changed_modules(build_state, compiles, package_name, previous));
     record.partial = changed.is_some();
-    let outputs = match previous
-        .filter(|previous| record.partial && outputs_as_recorded(build_state, package_name, previous))
-    {
-        Some(previous) => previous
-            .state
-            .meta
-            .get(state_db::META_OUTPUTS)
-            .cloned()
-            .unwrap_or_default(),
-        None => expected_outputs(build_state, package_name).join("\n"),
-    };
+    // The outputs follow from the sources, which a partial record keeps, and
+    // the configurations, which are those of the record (see `compiler_info`).
+    let outputs = previous
+        .filter(|previous| record.partial && previous.clean)
+        .and_then(|previous| previous.state.meta.get(state_db::META_OUTPUTS).cloned())
+        .unwrap_or_else(|| expected_outputs(build_state, package_name).join("\n"));
     record.meta.insert(state_db::META_OUTPUTS.to_string(), outputs);
-    record.meta.insert(
-        state_db::META_CONFIGS_MODIFIED_AT.to_string(),
-        configs_to_record(build_state, package_name, previous),
-    );
     if build_state
         .get_package(package_name)
         .is_some_and(|package| package.is_root)
@@ -520,99 +512,6 @@ pub fn current_record(
         .map(|(key, (_, text))| (key.clone(), text.clone()))
         .collect::<BTreeMap<_, _>>();
     record
-}
-
-/// Whether `package_name`'s outputs are those `previous` recorded, for a
-/// partial record (the same sources): the outputs follow from the sources
-/// and the package's and root configuration, so they are the same when
-/// both configurations are the recorded ones.
-fn outputs_as_recorded(
-    build_state: &BuildCommandState,
-    package_name: &str,
-    previous: &PackageRecord,
-) -> bool {
-    let Some(package) = build_state.get_package(package_name) else {
-        return false;
-    };
-    previous.clean
-        && [build_state.get_root_config(), &package.config]
-            .into_iter()
-            .all(|config| recorded_config_time(previous, &config.path) == Some(config_time(config)))
-        && previous.state.meta.contains_key(state_db::META_OUTPUTS)
-}
-
-/// The time to record of a configuration file this process read: 0, which no
-/// file has, when none can be (see [`crate::helpers::time_before_read`]).
-fn config_time(config: &Config) -> i64 {
-    config.modified.map_or(0, state_db::nanos_from_time)
-}
-
-/// The recorded files of [`state_db::META_CONFIGS_MODIFIED_AT`].
-fn recorded_configs(record: &PackageRecord) -> impl Iterator<Item = PointedFile> + '_ {
-    let row = record.state.meta.get(state_db::META_CONFIGS_MODIFIED_AT);
-    PointedFile::recorded(row.map(String::as_str))
-}
-
-fn recorded_config_time(record: &PackageRecord, path: &Path) -> Option<i64> {
-    recorded_configs(record)
-        .find(|config| config.path == path)?
-        .recorded
-}
-
-/// Whether the outputs of `package` that `record` describes are of the
-/// configuration this process read: the package's own and the root's.
-///
-/// A package can be built from its own folder and from that of a root package.
-/// Building it from another root is no change by itself, as long as that
-/// root's configuration is older than the recorded build. From then on it is
-/// recorded beside the others.
-fn configuration_as_read(
-    build_state: &BuildCommandState,
-    package: &Package,
-    record: &PackageRecord,
-) -> bool {
-    let started = state_db::meta_time(&record.state.meta, state_db::META_BUILD_STARTED_AT);
-    [build_state.get_root_config(), &package.config]
-        .into_iter()
-        .all(|config| match recorded_config_time(record, &config.path) {
-            Some(recorded) => recorded == config_time(config),
-            None => config
-                .modified
-                .zip(started)
-                .is_some_and(|(modified, started)| {
-                    crate::helpers::written_before(modified, started)
-                }),
-        })
-}
-
-/// The value of [`state_db::META_CONFIGS_MODIFIED_AT`] after this build. A
-/// configuration that was not as recorded has every module compiled again, or
-/// left without a digest, so what is recorded holds for all of them. Those of
-/// other roots stay as they are: a change to one is seen when it builds.
-fn configs_to_record(
-    build_state: &BuildCommandState,
-    package_name: &str,
-    previous: Option<&PackageRecord>,
-) -> String {
-    let mut configs: BTreeMap<PathBuf, i64> = previous
-        .into_iter()
-        .flat_map(recorded_configs)
-        .filter_map(|config| Some((config.path, config.recorded?)))
-        .collect();
-    let package = build_state
-        .get_package(package_name)
-        .map(|package| &package.config);
-    for config in [Some(build_state.get_root_config()), package]
-        .into_iter()
-        .flatten()
-    {
-        configs.insert(config.path.clone(), config_time(config));
-    }
-    let lines: Vec<String> = configs
-        .iter()
-        .map(|(path, time)| format!("{time} {}", path.to_string_lossy()))
-        .collect();
-    lines.join("\n")
 }
 
 /// The time to record of a file this build read places of: for a source of
@@ -1454,8 +1353,8 @@ pub enum ModuleInputs {
     /// The previous build did not record the module as it is now: it is
     /// stale whatever its files say, and so is everything that depends on it.
     Unrecorded,
-    /// A source, the configuration or a file its warnings or source map point
-    /// at is not the one that was read, or an output is missing.
+    /// A source or a file its warnings or source map point at is not the one
+    /// that was read, or an output is missing.
     Changed,
     AsRead,
 }
@@ -1474,33 +1373,21 @@ fn module_inputs(build_state: &mut BuildCommandState) -> AHashMap<String, Module
 fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, ModuleInputs> {
     let previous = build_state.previous_in_process.as_ref();
     let root_config = build_state.get_root_config();
-    // Each package's record, and whether its configuration is as recorded.
-    let records: AHashMap<&String, (&PackageRecord, bool)> = build_state
-        .packages
-        .iter()
-        .filter_map(|(name, package)| {
-            let record = previous?.packages.get(name)?;
-            Some((
-                name,
-                (record, configuration_as_read(build_state, package, record)),
-            ))
-        })
-        .collect();
     build_state
         .modules
         .par_iter()
         .filter(|(_, module)| !module.is_mlmap())
         .map(|(module_name, module)| {
             let package = build_state.get_package(&module.package_name).expect("package");
-            let recorded = records
-                .get(&module.package_name)
-                .filter(|(record, _)| recorded_as_is(module_name, module, Some(record)));
+            let recorded = previous
+                .and_then(|previous| previous.packages.get(&module.package_name))
+                .filter(|record| recorded_as_is(module_name, module, Some(record)));
             let inputs = match recorded {
                 None => ModuleInputs::Unrecorded,
                 // Its sources were compared by content and its JavaScript was
                 // written before this (see `snapshot::prepare_belt`).
                 Some(_) if package.prebuilt => ModuleInputs::AsRead,
-                Some((record, true))
+                Some(record)
                     if files_as_read(build_state, module_name, module, record)
                         && outputs_exist(module, package, root_config) =>
                 {
