@@ -1,0 +1,3 @@
+- Fix incremental builds missing changes: a source or a `rescript.json` that was saved while a build used it, or a source that an older file replaced, kept its old JavaScript until its next edit, also after a new `rescript build`.
+- A `rescript.json` that is written again with the same text no longer has everything compiled again.
+- Fix a package that several projects use, each with its own `package-specs` or `suffix`: a build of one project no longer removes the JavaScript of another, an edit is compiled for each of them, and the output of a deleted source goes for all of them.

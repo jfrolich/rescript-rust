@@ -12,6 +12,7 @@ pub mod parse;
 pub mod plan;
 pub mod pools;
 pub mod qos;
+pub mod roots;
 pub mod state_db;
 pub mod tooling;
 
@@ -425,23 +426,23 @@ fn initialize_build_with_mode(
     let source_map_args = project_context
         .get_root_config()
         .get_source_map_args(source_map_command);
-    // Read before `verify_compiler_info` may clean a package's build state.
     let metas = compiler_info::read_metas(&packages);
-    let recorded_outputs = if check_only {
-        Default::default()
-    } else {
-        clean::recorded_outputs(&metas)
-    };
     // A build cleans the packages another compiler or configuration built.
     // A check writes nothing, so it leaves them and reads no record of theirs.
     let (compiler_check, unreadable_records) = if check_only {
-        let mismatched = compiler_info::mismatched_packages(&packages, &compiler, &source_map_args, &metas)
-            .into_iter()
-            .map(|package| package.name.clone())
-            .collect();
+        let mismatched =
+            compiler_info::mismatched_packages(&packages, &compiler, &source_map_args, &metas)
+                .into_iter()
+                .map(|package| package.name.clone())
+                .collect();
         (None, mismatched)
     } else {
-        let check = compiler_info::verify_compiler_info_with(&packages, &compiler, &source_map_args, &metas);
+        let check = compiler_info::verify_compiler_info_with(
+            &packages,
+            &compiler,
+            &source_map_args,
+            &metas,
+        );
         (Some(check), ahash::AHashSet::new())
     };
 
@@ -460,7 +461,6 @@ fn initialize_build_with_mode(
     );
     phase_mark("init:validate");
     build_state.check_only = check_only;
-    build_state.recorded_outputs = recorded_outputs;
     packages::parse_packages(&mut build_state)?;
     phase_mark("init:parse-packages");
 
@@ -623,8 +623,7 @@ pub fn release_compile_state(build_state: &mut BuildCommandState) {
     build_state.loaded_modules.clear();
     build_state.written_modules.clear();
     build_state.incremental_plan = false;
-    build_state.js_confirmed_at.clear();
-    build_state.module_times = None;
+    build_state.module_inputs = None;
 }
 
 /// Fill the registry a watcher left empty after its build (see
@@ -783,6 +782,7 @@ pub fn incremental_build_without_lock(
     }
 
     snapshot::suppress_prebuilt_parses(build_state);
+    incremental::await_source_clocks(build_state);
     let num_dirty_modules = build_state.modules.values().filter(|m| is_dirty(m)).count() as u64;
     let pb = if !plain_output && show_progress {
         ProgressBar::new(num_dirty_modules)

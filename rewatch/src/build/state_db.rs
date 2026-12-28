@@ -7,7 +7,7 @@
 //!   (see [`super::compiler_info`]): a mismatch cleans the package;
 //! - the in-process build record read by [`super::incremental`]: when the
 //!   last build started and whether it succeeded, every module's source
-//!   paths, when each module's JavaScript was last confirmed up to date, and
+//!   paths and the modification time each had when it was read, and
 //!   the warnings to report again for modules that are not recompiled;
 //! - in the root package's database, the runtime's interfaces as the last
 //!   build compiled them (see [`read_runtime_interfaces`]).
@@ -18,6 +18,7 @@
 //! not synced to disk for the same reason.
 
 use super::packages::Package;
+use super::roots::{Root, Roots};
 use ahash::AHashMap;
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags, params};
@@ -46,14 +47,16 @@ pub const DB_FILE: &str = "rescript.sqlite";
 // 27: the other files that a module's warnings give places in.
 // 28: and those that its source map gives positions in.
 // 29: a stored interface says whether the facts of the JS backend are known.
-const SCHEMA_VERSION: i64 = 29;
+// 30: no time at which a module's JavaScript was confirmed, and the time each
+// file had that a module's warnings and source map give places in.
+const SCHEMA_VERSION: i64 = 30;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE roots (config TEXT PRIMARY KEY, hash TEXT NOT NULL, layouts TEXT NOT NULL, sources TEXT NOT NULL, texts TEXT);
 CREATE TABLE sources (path TEXT PRIMARY KEY, module TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE modules (
     module TEXT PRIMARY KEY,
-    js_confirmed_at INTEGER,
     implementation_warnings TEXT,
     interface_warnings TEXT,
     pointed_files TEXT,
@@ -73,15 +76,15 @@ pub fn path(package: &Package) -> PathBuf {
     package.get_build_path().join(DB_FILE)
 }
 
-/// A module's row: when its JavaScript was last confirmed up to date, its
-/// compile warnings, and what that compile read and published.
+/// A module's row: its compile warnings, and what that compile read and published.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ModuleRow {
-    pub js_confirmed_at: Option<SystemTime>,
     pub implementation_warnings: Option<String>,
     pub interface_warnings: Option<String>,
     /// The other files that these warnings and the module's source maps give places
-    /// in, one a line. `None` for nearly every module of a project without maps.
+    /// in, one a line after its modification time (see
+    /// `build_types::PointedFile`). `None` for nearly every module of a project
+    /// without maps.
     pub pointed_files: Option<String>,
     /// The digest of what other modules can read of this one (see
     /// `ModuleRegistry::interface_digest`).
@@ -163,6 +166,8 @@ fn decode_imports(text: &str) -> Option<Vec<(String, u64)>> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PackageState {
     pub meta: BTreeMap<String, String>,
+    /// The roots that built the package, always all of them.
+    pub roots: Roots,
     /// Source path (relative to the package) to module name.
     pub sources: BTreeMap<PathBuf, String>,
     pub modules: BTreeMap<String, ModuleRow>,
@@ -188,6 +193,32 @@ pub struct PackageState {
     /// every recorded row missing from them is kept (see
     /// `incremental::current_record`).
     pub partial: bool,
+}
+
+impl PackageState {
+    /// Which text the recorded compile of `module` was of: a digest of the
+    /// times of its sources, and of whether it compiled. What it imported is
+    /// not in it, because the digest of an interface differs between roots
+    /// with other module systems (see `incremental::compute_module_inputs`).
+    pub fn digest_of_text(&self, module: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for kind in ["impl", "intf"] {
+            let source = self.deps.get(&format!("{module}:{kind}"));
+            hasher.update(&source.map_or(-1, |source| source.mtime).to_le_bytes());
+        }
+        let compiled = self
+            .modules
+            .get(module)
+            .is_some_and(|row| row.interface_digest.is_some());
+        hasher.update(&[u8::from(compiled)]);
+        hasher.finalize().to_hex()[..16].to_string()
+    }
+
+    /// Whether this is what a clean leaves (see
+    /// `compiler_info::verify_compiler_info_with`): the roots, and no build.
+    pub fn is_cleaned(&self) -> bool {
+        self.sources.is_empty() && self.meta.keys().all(|key| key == META_GENTYPE)
+    }
 }
 
 /// A stored interface to write: its content hash, encoded extras (`None` for
@@ -374,10 +405,9 @@ pub struct SourceDeps {
 
 pub const META_BUILD_STARTED_AT: &str = "build_started_at";
 pub const META_BUILD_OK: &str = "build_ok";
-/// The files the package's sources compile to under the configuration of
-/// the build that recorded it, relative to the package, one per line (see
-/// `incremental::expected_outputs`).
-pub const META_OUTPUTS: &str = "outputs";
+/// The extension of the files genType writes, empty without genType (see
+/// `roots::Roots::gentype`).
+const META_GENTYPE: &str = "gentype_extension";
 
 /// Run SQLite's process-wide initialization once, before any connection is
 /// opened. Opening the per-package databases from several worker threads at
@@ -448,6 +478,35 @@ fn read_meta_from(conn: &Connection) -> rusqlite::Result<BTreeMap<String, String
     rows.collect()
 }
 
+/// The recorded roots of the package, none when there is no readable database.
+pub fn read_roots(package: &Package) -> Roots {
+    open_existing(&path(package))
+        .and_then(|conn| read_roots_from(&conn, &read_meta_from(&conn).ok()?).ok())
+        .unwrap_or_default()
+}
+
+fn read_roots_from(conn: &Connection, meta: &BTreeMap<String, String>) -> rusqlite::Result<Roots> {
+    let mut stmt = conn.prepare("SELECT config, hash, layouts, sources, texts FROM roots")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get(0)?,
+            Root {
+                hash: row.get(1)?,
+                layouts: row.get(2)?,
+                sources: row.get(3)?,
+                texts: row.get(4)?,
+            },
+        ))
+    })?;
+    Ok(Roots {
+        rows: rows.collect::<rusqlite::Result<_>>()?,
+        gentype: meta
+            .get(META_GENTYPE)
+            .filter(|value| !value.is_empty())
+            .cloned(),
+    })
+}
+
 /// Everything recorded for the package, `None` when there is no readable
 /// database.
 pub fn read(package: &Package) -> Option<PackageState> {
@@ -460,8 +519,10 @@ pub fn read(package: &Package) -> Option<PackageState> {
         || {
             rayon::join(
                 move || -> rusqlite::Result<_> {
+                    let meta = read_meta_from(&conn)?;
+                    let roots = read_roots_from(&conn, &meta)?;
                     Ok((
-                        read_meta_from(&conn)?,
+                        (meta, roots),
                         read_sources(&conn)?,
                         read_parse_warnings(&conn)?,
                     ))
@@ -476,9 +537,10 @@ pub fn read(package: &Package) -> Option<PackageState> {
             )
         },
     );
-    let (meta, sources, parse_warnings) = meta_sources_warnings.ok()?;
+    let ((meta, roots), sources, parse_warnings) = meta_sources_warnings.ok()?;
     Some(PackageState {
         meta,
+        roots,
         sources,
         modules: modules.ok()?,
         parse_warnings,
@@ -509,19 +571,18 @@ fn read_sources(conn: &Connection) -> rusqlite::Result<BTreeMap<PathBuf, String>
 fn read_modules(conn: &Connection) -> rusqlite::Result<BTreeMap<String, ModuleRow>> {
     let mut modules = BTreeMap::new();
     let mut stmt = conn.prepare(
-        "SELECT module, js_confirmed_at, implementation_warnings, interface_warnings,
+        "SELECT module, implementation_warnings, interface_warnings,
                 interface_digest, imports, pointed_files FROM modules",
     )?;
     for row in stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             ModuleRow {
-                js_confirmed_at: row.get::<_, Option<i64>>(1)?.and_then(time_from_nanos),
-                implementation_warnings: row.get(2)?,
-                interface_warnings: row.get(3)?,
-                interface_digest: row.get::<_, Option<i64>>(4)?.map(|digest| digest as u64),
-                imports: row.get::<_, Option<String>>(5)?.map(Imports::from_text),
-                pointed_files: row.get(6)?,
+                implementation_warnings: row.get(1)?,
+                interface_warnings: row.get(2)?,
+                interface_digest: row.get::<_, Option<i64>>(3)?.map(|digest| digest as u64),
+                imports: row.get::<_, Option<String>>(4)?.map(Imports::from_text),
+                pointed_files: row.get(5)?,
             },
         ))
     })? {
@@ -673,9 +734,9 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
         previous.sources == new.sources && previous.modules == new.modules && previous.deps == new.deps
     };
     // A partial record of a build that changed nothing keeps the recorded
-    // build start: it still precedes every input (see
-    // `incremental::everything_up_to_date`), so a no-op build writes nothing.
+    // build start, so a no-op build writes nothing.
     if rows_unchanged
+        && previous.roots == new.roots
         && previous.parse_warnings == new.parse_warnings
         && new.reads_updates.is_empty()
         && new.items_updates.is_empty()
@@ -712,6 +773,35 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
                     set_meta.execute(params![key, value])?;
                 }
             }
+
+            if previous.roots.gentype != new.roots.gentype {
+                set_meta.execute(params![
+                    META_GENTYPE,
+                    new.roots.gentype.as_deref().unwrap_or_default()
+                ])?;
+            }
+
+            let mut delete_root = tx.prepare("DELETE FROM roots WHERE config = ?1")?;
+            let mut set_root = tx.prepare(
+                "INSERT OR REPLACE INTO roots (config, hash, layouts, sources, texts) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            sync_rows(
+                &previous.roots.rows,
+                &new.roots.rows,
+                false,
+                |config| delete_root.execute(params![config]).map(drop),
+                |config, root| {
+                    set_root
+                        .execute(params![
+                            config,
+                            root.hash,
+                            root.layouts,
+                            root.sources,
+                            root.texts
+                        ])
+                        .map(drop)
+                },
+            )?;
 
             let mut delete_source = tx.prepare("DELETE FROM sources WHERE path = ?1")?;
             let mut set_source =
@@ -754,9 +844,9 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
             let mut delete_module = tx.prepare("DELETE FROM modules WHERE module = ?1")?;
             let mut set_module = tx.prepare(
                 "INSERT OR REPLACE INTO modules
-                 (module, js_confirmed_at, implementation_warnings, interface_warnings,
+                 (module, implementation_warnings, interface_warnings,
                   interface_digest, imports, pointed_files)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             sync_encoded_rows(
                 &previous.modules,
@@ -774,7 +864,6 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
                     set_module
                         .execute(params![
                             module,
-                            row.js_confirmed_at.map(nanos_from_time),
                             row.implementation_warnings,
                             row.interface_warnings,
                             row.interface_digest.map(|digest| digest as i64),
@@ -949,10 +1038,9 @@ mod tests {
         state.modules.insert(
             "A".to_string(),
             ModuleRow {
-                js_confirmed_at: Some(UNIX_EPOCH + Duration::from_nanos(js)),
                 implementation_warnings: warning.map(str::to_string),
                 interface_warnings: None,
-                pointed_files: warning.map(|_| "/src/B.res\n/src/C.res".to_string()),
+                pointed_files: warning.map(|_| "1 /src/B.res\n2 /src/C.res".to_string()),
                 interface_digest: Some(u64::MAX - js),
                 imports: Some(Imports::new(vec![
                     ("B".to_string(), js),

@@ -51,8 +51,8 @@ function run(args, threads) {
   return result;
 }
 
-// Every table of the record, leaving out times (when the build started, when
-// each module's JavaScript was confirmed, source modification times).
+// Every table of the record, leaving out times (when the build started, the
+// modification times of sources and configurations).
 function dump() {
   const db = new DatabaseSync(path.join(root, "lib", "rescript", "rescript.sqlite"), {readOnly: true});
   try {
@@ -64,7 +64,7 @@ function dump() {
       rows[name] = select.all().map(row => {
         const copy = {};
         for (const [column, value] of Object.entries(row)) {
-          if (column === "js_confirmed_at" || column === "mtime") continue;
+          if (column === "mtime") continue;
           if (name === "meta" && column === "value" && /_at$|started/.test(row.key)) continue;
           copy[column] = value instanceof Uint8Array ? Buffer.from(value).toString("hex") : value;
         }

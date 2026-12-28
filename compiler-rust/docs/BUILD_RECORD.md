@@ -37,6 +37,87 @@ PRAGMA page_size;
 PRAGMA freelist_count;
 ```
 
+## What makes a module up to date
+
+A record is that of a compiler and of a configuration of the package
+(`compiler_info`): the hash of the text of its `rescript.json` that was read.
+Another one cleans the package and starts over.
+
+Within a record a module is up to date when every file its last compile read is
+the one that was read:
+
+- its sources, and the files its warnings and source map point at, by the
+  modification time each had before it was read. The times are compared for
+  equality. An output that is newer than a source proves nothing, because a
+  source can be saved while it is compiled, and a file can be replaced by an
+  older one;
+- the configuration of the root package, by the hash of its text. The record
+  has one for each root that built the package (`roots`). A root that is new or
+  has another text compiles the package again and cleans nothing: the outputs
+  of the other roots are in the same folders.
+
+The record of a module is that of its last compile, from whichever root. What
+one root compiled is not done for another one: when a build compiles in a
+package that another root built last, the row of that root keeps which text of
+each module it had compiled (`texts`). Its next build compiles the modules that
+were compiled from another text since, and all that import one of them. Whether
+an interface changed cannot be told there, because its digest holds the module
+system of the root. A package that one root builds has no `texts`, and a build
+that compiles nothing writes none.
+
+## Which outputs a build removes
+
+A package can be built from several roots, each with its own suffix and output
+folders. The table `roots` has a row for each of them, by the path of the root's
+configuration relative to the package, so that a project that is moved or
+copied as a whole keeps its rows. A row holds the hash of the configuration's
+text, the output layouts (folder and suffix) and the sources of the package
+that the root compiled. Together they give the outputs of that root.
+
+A build writes only the row of its own root. It removes the files that all rows
+together gave before it and no longer give after it. So:
+
+- another suffix or folder of a root removes the old files of that root, unless
+  another row gives them too;
+- a source that is gone from the disk leaves every row, and its outputs for all
+  roots go, whichever root builds next. A source that this root alone leaves
+  out (a dev source, a feature) stays in the rows of the others;
+- another configuration of the package itself, or another compiler, cleans the
+  record. The rows stay without their hash: each root compiles the package
+  again, and its files stay until then;
+- the genType extension is one for all rows. The package says it, not the root.
+
+A root is gone when there is nothing at the path of its configuration. One that
+is there and cannot be read, or that is a broken link, is not gone. The next
+build moves the row of a gone root into the rows of the former roots, one for
+each layout, with the sources of all roots that had it. There are as many as
+there were layouts, not paths. The files stay as long as their source: a folder
+that was moved away for a moment may still use them. It follows that
+
+- a former root that comes back is a new root: it compiles the package again
+  and gets its own row, and the row of the former roots stays;
+- if it comes back with another suffix, its old files stay until their source
+  goes;
+- a root that drops a layout that former roots had too leaves those files.
+
+`rescript clean` removes the record and the files of the root it runs in. Those
+of other roots stay.
+
+## When a time says nothing
+
+Two writes can give a file one time while the clock of the file system stands
+still. A build waits, at most 16 ms in all, before it reads a source saved in
+that span. Where times are whole seconds it records no time for a file saved in
+the last two, and the next build compiles that file once more.
+
+Not seen:
+
+- a file replaced by another one with exactly the same time, as when files are
+  unpacked with fixed dates over an installed package whose `lib/rescript`
+  stays;
+- an output that something else changed or replaced; one that is missing is
+  written again.
+
 ## Readers and derivability (schema 22)
 
 All SQL readers below are in `rewatch/src/build/state_db.rs`. The next one-shot
@@ -51,12 +132,12 @@ an editor SQL reader does **not** make stored signatures disposable.
 | meta.key, value | `read_meta_from`; `compiler_info` validates compiler/config identity; `PackageRecord::new`, `everything_up_to_date`, `outputs_as_recorded`, `imports_consistent` | Build start/success and previous compiler identity cannot come from current sources. Output paths can be recomputed, but the previous output set detects deletion/config changes. Runtime key validates the cache. |
 | sources.path, module | `read_sources`; `PackageRecord::new`, `recorded_as_is` | Current discovery gives current paths, not deleted/renamed paths from the previous build. Both sides are needed. |
 | modules.module | `read_modules`, keyed module lookup | Could use a shared integer module dictionary, at lookup/conversion cost; not simply delete. |
-| modules.js_confirmed_at | `read_modules`; `PackageRecord::js_confirmed_at`, `compute_module_times`, `everything_up_to_date` | Not the JS mtime: unchanged generated output may be older than its last verified source. |
+| modules.js_confirmed_at | Removed in schema 30. | A module is up to date when each of its inputs has the modification time it had when it was read, not when its output is newer: a source saved while a build compiles it is older than the output of its earlier text. |
 | modules.implementation_warnings, interface_warnings | `read_modules`; `restore_warnings` | Re-typechecking could regenerate warnings, but would compile unchanged modules and violate the no-op requirement. |
 | modules.interface_digest | `read_modules`; `recorded_digests`, `next_round` | Derivable from item digests, but eagerly reading every item's cold payload would replace a cheap header read. Not the stored-interface hash (which also includes locations). |
 | modules.imports | `read_modules`, lazy `Imports::list`; `plan`, `next_round`, `decode_recorded_imports` | Related to `reads`, but stores whole-interface digests including verified imports. The item-read aggregate digest is a different quantity. |
 | parse_warnings.source, text | `read_parse_warnings`; `restore_parse_warnings`, `restore_unparsed_parse_warnings` | Re-parsing regenerates them at the cost of parsing untouched sources. |
-| deps.source, mtime | `read_deps`; `seed_recorded_deps`, `collect_source_mtimes` | Current mtimes cannot tell whether cached references were parsed from those contents. Source keys also distinguish implementation/interface. |
+| deps.source, mtime | `read_deps`; `seed_recorded_deps`, `files_as_read` | Current mtimes cannot tell whether cached references and the JavaScript are of those contents. Source keys also distinguish implementation/interface. |
 | deps.deps | `read_deps`; `seed_recorded_deps` | Derivable by parsing, but even a one-module edit needs the dependency graph for all modules. |
 | deps.gentype_annotations, gentype_declarations | `read_deps`; `seed_recorded_deps`, `mark_missing_gentype_declarations` | Derivable by parsing/typechecking. Preserve declaration availability across restarts or imported genType declarations can be missing. |
 | reads.module, data | `read_reads` / `decode_reads`; `affected_by_changed_imports` | Needed only for candidate dependents of changed interfaces. Cannot recover historical item reads from the provider's current interface. |

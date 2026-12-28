@@ -14,10 +14,11 @@
 //!   from the typed tree, closed over the declarations they reach and over
 //!   module aliases; `open`, `include` and whole-module uses read all items.
 //!
-//! A module is stale when its own sources or configuration changed since its
-//! JavaScript was written, when a module it references is new, or when an
-//! item it read of another unit now has a different digest. A build then
-//! compiles in rounds:
+//! A package built with another configuration has no record (see
+//! [`super::compiler_info`]). A module is stale when its own sources are not
+//! the ones its recorded JavaScript was compiled from (see [`ModuleInputs`]),
+//! when a module it references is new, or when an item it read of another unit
+//! now has a different digest. A build then compiles in rounds:
 //!
 //! - the modules to write compile and write their JavaScript;
 //! - support modules, their unchanged dependencies, compile without rendering
@@ -36,8 +37,9 @@
 //! for the modules that are not recompiled, as the build does for any module
 //! it does not recompile.
 
-use super::build_types::{BuildCommandState, Module, PendingReads, SourceType};
+use super::build_types::{BuildCommandState, Module, PendingReads, PointedFile, SourceType};
 use super::packages::Package;
+use super::roots;
 use super::state_db::{self, ItemDigests, ModuleRow, PackageState, SourceDeps, UnitReads};
 use crate::config::Config;
 use ahash::{AHashMap, AHashSet};
@@ -55,18 +57,15 @@ use std::time::SystemTime;
 pub struct PackageRecord {
     /// The record as read, to write back only what changed.
     pub state: PackageState,
-    /// When the previous build started, if it finished without errors.
-    pub clean_build_started_at: Option<SystemTime>,
+    /// Whether the previous build finished without errors.
+    pub clean: bool,
     /// Each module's recorded source paths, sorted.
     pub sources: AHashMap<String, Vec<PathBuf>>,
 }
 
 impl PackageRecord {
     pub fn new(state: PackageState) -> Self {
-        let clean_build_started_at = (state.meta.get(state_db::META_BUILD_OK).map(String::as_str)
-            == Some("1"))
-        .then(|| state_db::meta_time(&state.meta, state_db::META_BUILD_STARTED_AT))
-        .flatten();
+        let clean = state.meta.get(state_db::META_BUILD_OK).map(String::as_str) == Some("1");
         let mut sources: AHashMap<String, Vec<PathBuf>> = AHashMap::new();
         for (path, module) in &state.sources {
             sources.entry(module.clone()).or_default().push(path.clone());
@@ -76,13 +75,9 @@ impl PackageRecord {
         }
         Self {
             state,
-            clean_build_started_at,
+            clean,
             sources,
         }
-    }
-
-    fn js_confirmed_at(&self, module_name: &str) -> Option<SystemTime> {
-        self.state.modules.get(module_name)?.js_confirmed_at
     }
 }
 
@@ -202,53 +197,14 @@ impl UnitDigests {
     }
 }
 
-/// The files the sources of `package_name` compile to under the current
-/// configuration, relative to the package: the JavaScript of every package
-/// spec and, with genType on, the generated TypeScript. Kept in the record so
-/// a later build can remove what a configuration change made obsolete (see
-/// `clean::remove_obsolete_outputs`).
-pub fn expected_outputs(build_state: &BuildCommandState, package_name: &str) -> Vec<String> {
-    let Some(package) = build_state.get_package(package_name) else {
-        return Vec::new();
-    };
-    let root_config = build_state.get_root_config();
-    let gentype_extension = package.config.gentype_config.as_ref().map(|gentype| {
-        gentype
-            .generated_file_extension
-            .as_deref()
-            .unwrap_or(".gen.tsx")
-            .to_string()
-    });
-    let mut outputs = Vec::new();
-    for module in build_state.modules.values() {
-        if module.package_name != package_name {
-            continue;
-        }
-        let SourceType::SourceFile(source_file) = &module.source_type else {
-            continue;
-        };
-        let source = &source_file.implementation.path;
-        for target in super::compile::js_output_targets_for_source(package, source, root_config) {
-            if let Ok(relative) = target.path.strip_prefix(&package.path) {
-                outputs.push(relative.to_string_lossy().into_owned());
-            }
-        }
-        if let (Some(extension), Some(stem)) = (&gentype_extension, source.file_stem()) {
-            let file = source.with_file_name(format!("{}{extension}", stem.to_string_lossy()));
-            outputs.push(file.to_string_lossy().into_owned());
-        }
-    }
-    outputs.sort();
-    outputs.dedup();
-    outputs
-}
-
-/// The build record to save for `package` after this build.
+/// The build record to save for `package` after this build. `stored` is the
+/// record it replaces, also when this build did not go on from it.
 pub fn current_record(
     build_state: &BuildCommandState,
     compiles: &CompileRecords,
     package_name: &str,
     digests: &UnitDigests,
+    stored: &PackageState,
 ) -> PackageState {
     let mut record = PackageState::default();
     let previous = build_state
@@ -258,18 +214,6 @@ pub fn current_record(
     let changed =
         previous.and_then(|previous| changed_modules(build_state, compiles, package_name, previous));
     record.partial = changed.is_some();
-    let outputs = match previous
-        .filter(|previous| record.partial && outputs_as_recorded(build_state, package_name, previous))
-    {
-        Some(previous) => previous
-            .state
-            .meta
-            .get(state_db::META_OUTPUTS)
-            .cloned()
-            .unwrap_or_default(),
-        None => expected_outputs(build_state, package_name).join("\n"),
-    };
-    record.meta.insert(state_db::META_OUTPUTS.to_string(), outputs);
     if build_state
         .get_package(package_name)
         .is_some_and(|package| package.is_root)
@@ -296,11 +240,6 @@ pub fn current_record(
     // The interfaces of the modules this build compiled, where they differ
     // from the stored ones (by content: the interface digest leaves out
     // locations, which the stored interface keeps).
-    let stored = build_state
-        .previous_in_process
-        .as_ref()
-        .and_then(|previous| previous.packages.get(package_name))
-        .map(|record| &record.state.stored_interfaces);
     record.interface_updates = build_state
         .compiled_modules
         .par_iter()
@@ -324,7 +263,7 @@ pub fn current_record(
                     state_db::StoredInterface::new(extras, core)
                 }
             };
-            if stored.and_then(|stored| stored.get(module_name)) == Some(&interface.hash) {
+            if stored.stored_interfaces.get(module_name) == Some(&interface.hash) {
                 return None;
             }
             Some((module_name.clone(), interface))
@@ -353,7 +292,6 @@ pub fn current_record(
         ),
         None => Box::new(build_state.modules.iter()),
     };
-    let pointed_files = build_state.pointed_files.lock().unwrap();
     for (module_name, module) in modules {
         if module.package_name != package_name {
             continue;
@@ -414,17 +352,19 @@ pub fn current_record(
             (interface_digest, imports)
         };
         let row = ModuleRow {
-            js_confirmed_at: (!invalidated)
-                .then(|| build_state.js_confirmed_at.get(module_name).copied())
-                .flatten(),
             implementation_warnings: source_file.implementation.compile_warnings.clone(),
             interface_warnings: source_file
                 .interface
                 .as_ref()
                 .and_then(|interface| interface.compile_warnings.clone()),
-            pointed_files: pointed_files.get(module_name).map(|files| {
-                let files: Vec<_> = files.iter().map(|file| file.to_string_lossy()).collect();
-                files.join("\n")
+            pointed_files: compiles.pointed_files.get(module_name).map(|files| {
+                let line = |file: &PointedFile| {
+                    let time = file
+                        .recorded
+                        .unwrap_or_else(|| pointed_file_time(build_state, &file.path));
+                    format!("{time} {}", file.path.to_string_lossy())
+                };
+                files.iter().map(line).collect::<Vec<_>>().join("\n")
             }),
             interface_digest,
             imports,
@@ -520,28 +460,50 @@ pub fn current_record(
         .filter(|(_, (package, _))| package == package_name)
         .map(|(key, (_, text))| (key.clone(), text.clone()))
         .collect::<BTreeMap<_, _>>();
+    if let Some(package) = build_state.get_package(package_name) {
+        let root = build_state.get_root_config();
+        let sources = if record.partial {
+            &stored.sources
+        } else {
+            &record.sources
+        };
+        let sources = roots::implementations(sources.keys());
+        record.roots = stored.roots.after_build(package, root, &sources);
+        // A build that compiled nothing leaves the record to the root whose
+        // compiles it holds.
+        let compiled = changed.is_none_or(|changed| !changed.is_empty());
+        if compiled || !stored.roots.configured_as(package, root) {
+            record.roots.taken_over(package, root, stored);
+        }
+    }
     record
 }
 
-/// Whether `package_name`'s outputs are those `previous` recorded, for a
-/// partial record (the same sources): the outputs follow from the sources
-/// and the package's and root configuration, so they are the same when
-/// neither configuration changed since the recorded build started.
-fn outputs_as_recorded(
-    build_state: &BuildCommandState,
-    package_name: &str,
-    previous: &PackageRecord,
-) -> bool {
-    let Some(started) = previous.clean_build_started_at else {
-        return false;
-    };
-    let Some(package) = build_state.get_package(package_name) else {
-        return false;
-    };
-    [&build_state.get_root_config().path, &package.config.path]
-        .into_iter()
-        .all(|config| mtime(config).is_some_and(|modified| modified < started))
-        && previous.state.meta.contains_key(state_db::META_OUTPUTS)
+/// The time to record of a file this build read places of: for a source of
+/// the project the one the build found before it read any (a source saved
+/// since is another one), for any other file the one it has now, unless the
+/// file can have been written while the build ran.
+/// Cost: one pass over the packages; for a file outside them one lookup on disk.
+fn pointed_file_time(build_state: &BuildCommandState, path: &Path) -> i64 {
+    let source = build_state
+        .packages
+        .values()
+        .filter_map(|package| Some((package, path.strip_prefix(&package.path).ok()?)))
+        .find_map(|(package, relative)| {
+            let module_name =
+                crate::helpers::file_path_to_module_name(relative, &package.namespace);
+            let module = build_state.get_module(&module_name)?;
+            source_keys(&module_name, module)
+                .into_iter()
+                .find(|(_, source)| module.package_name == package.name && *source == relative)
+                .and_then(|(key, _)| source_mtime(build_state, &key))
+        });
+    source.unwrap_or_else(|| {
+        mtime(path)
+            .zip(build_state.build_run.started_at())
+            .filter(|(modified, started)| crate::helpers::written_before(*modified, *started))
+            .map_or(0, |(modified, _)| state_db::nanos_from_time(modified))
+    })
 }
 
 /// For a build that kept `package_name`'s sources as `previous` recorded
@@ -549,7 +511,7 @@ fn outputs_as_recorded(
 /// from `previous`: those this build compiled, wrote, invalidated or left
 /// dirty, those whose imports it verified, and those without a recorded
 /// row. Every other module's row is the recorded one: the build restored its
-/// warnings and confirmation time and kept its digests. `None` when the
+/// warnings and kept its digests. `None` when the
 /// whole record must be rebuilt (changed sources).
 fn changed_modules<'a>(
     build_state: &'a BuildCommandState,
@@ -641,8 +603,8 @@ fn restore_warnings(build_state: &mut BuildCommandState, up_to_date: &dyn Fn(&st
         if let Some(interface) = source_file.interface.as_mut() {
             interface.compile_warnings = stored.interface_warnings.clone();
         }
-        if let Some(files) = &stored.pointed_files {
-            let files = files.lines().map(PathBuf::from).collect();
+        if stored.pointed_files.is_some() {
+            let files = PointedFile::recorded(stored.pointed_files.as_deref()).collect();
             pointed_files.insert(module_name.clone(), files);
         }
     }
@@ -1259,18 +1221,28 @@ fn mtime(path: &Path) -> Option<SystemTime> {
         .ok()
 }
 
-/// The modification times of the source files a module is compiled from, as
-/// the package scan read them (`packages::read_folders`, which follows
-/// symlinks like [`mtime`]).
-fn source_times(module: &Module) -> Option<Vec<SystemTime>> {
-    let SourceType::SourceFile(source_file) = &module.source_type else {
-        return None;
+/// Before the build reads the sources it is to parse, make sure that a save
+/// after the read gives a source another time than the one that is recorded
+/// (see [`crate::helpers::time_before_read`]).
+/// Cost: O(modules), one look at the clock for each source to parse; at most
+/// one wait, for a source saved in the last milliseconds.
+pub fn await_source_clocks(build_state: &mut BuildCommandState) {
+    let settle = |modified: &mut SystemTime| {
+        *modified = crate::helpers::time_before_read(*modified).unwrap_or(SystemTime::UNIX_EPOCH);
     };
-    let mut times = vec![source_file.implementation.last_modified];
-    if let Some(interface) = &source_file.interface {
-        times.push(interface.last_modified);
+    for module in build_state.build_state.modules.values_mut() {
+        let SourceType::SourceFile(source_file) = &mut module.source_type else {
+            continue;
+        };
+        if source_file.implementation.parse_dirty {
+            settle(&mut source_file.implementation.last_modified);
+        }
+        if let Some(interface) = source_file.interface.as_mut()
+            && interface.parse_dirty
+        {
+            settle(&mut interface.last_modified);
+        }
     }
-    Some(times)
 }
 
 /// The source files a module is compiled from, relative to its package.
@@ -1285,38 +1257,47 @@ fn source_paths(module: &Module) -> Option<Vec<&Path>> {
     Some(paths)
 }
 
-/// The newest of a module's own inputs: its sources, `config_time`, the newer
-/// of its package's and the root configuration, and the other files its recorded
-/// warnings and source maps give places in. `None` if one is unreadable.
-fn newest_own_input(
-    module: &Module,
-    config_time: Option<SystemTime>,
-    pointed_files: Option<&str>,
-) -> Option<SystemTime> {
-    let mut newest = config_time?;
-    for file in pointed_files.into_iter().flat_map(str::lines) {
-        newest = newest.max(mtime(Path::new(file))?);
-    }
-    for time in source_times(module)? {
-        newest = newest.max(time);
-    }
-    Some(newest)
+/// Whether every JavaScript file of a module is there. What it holds is not
+/// looked at: a file somebody else changed or replaced stays.
+fn outputs_exist(module: &Module, package: &Package, root_config: &Config) -> bool {
+    let SourceType::SourceFile(source_file) = &module.source_type else {
+        return false;
+    };
+    super::compile::js_output_targets_for_source(
+        package,
+        &source_file.implementation.path,
+        root_config,
+    )
+    .iter()
+    .all(|target| target.path.is_file())
 }
 
-/// The oldest modification time of a module's JavaScript outputs, `None` if
-/// one is missing.
-fn oldest_output(module: &Module, package: &Package, root_config: &Config) -> Option<SystemTime> {
-    let SourceType::SourceFile(source_file) = &module.source_type else {
-        return None;
-    };
-    let targets =
-        super::compile::js_output_targets_for_source(package, &source_file.implementation.path, root_config);
-    let mut oldest: Option<SystemTime> = None;
-    for target in targets {
-        let time = mtime(&target.path)?;
-        oldest = Some(oldest.map_or(time, |oldest| oldest.min(time)));
-    }
-    oldest
+/// Whether a module's own files are those its last compile read: the sources,
+/// by the time each had before it was read, and the files its warnings and
+/// source map give places in. By the same time, not by an older one: the output
+/// of a build is newer than a source that was saved while the build ran, and a
+/// file can be replaced by an older one.
+/// Cost: O(sources), and one lookup on disk for each file pointed at.
+fn files_as_read(
+    build_state: &BuildCommandState,
+    module_name: &str,
+    module: &Module,
+    record: &PackageRecord,
+) -> bool {
+    source_keys(module_name, module).iter().all(|(key, _)| {
+        record
+            .state
+            .deps
+            .get(key)
+            .is_some_and(|row| source_mtime(build_state, key) == Some(row.mtime))
+    }) && PointedFile::recorded(
+        record
+            .state
+            .modules
+            .get(module_name)
+            .and_then(|row| row.pointed_files.as_deref()),
+    )
+    .all(|file| mtime(&file.path).map(state_db::nanos_from_time) == file.recorded)
 }
 
 /// Whether the manifest recorded exactly this module's current sources.
@@ -1331,132 +1312,150 @@ fn recorded_as_is(module_name: &str, module: &Module, record: Option<&PackageRec
         .is_some_and(|recorded| recorded.iter().map(PathBuf::as_path).eq(paths))
 }
 
-/// Facts about one source module, gathered from the file system.
-pub enum ModuleTimes {
+/// What the record of the previous build says of a source module's own inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleInputs {
     /// The previous build did not record the module as it is now: it is
     /// stale whatever its files say, and so is everything that depends on it.
     Unrecorded,
-    Recorded(RecordedTimes),
+    /// A source, the root's configuration or a file its warnings or source map
+    /// point at is not the one that this root's last compile read, or an output
+    /// is missing.
+    Changed,
+    AsRead,
 }
 
-pub struct RecordedTimes {
-    newest_input: Option<SystemTime>,
-    /// When the JavaScript was last known to be up to date: the oldest output
-    /// file's modification time, or the recorded build start if later. `None`
-    /// when an output is missing.
-    output: Option<SystemTime>,
-    js_confirmed_at: Option<SystemTime>,
-}
-
-/// [`compute_module_times`], once per build: the no-op check and the plan
+/// [`compute_module_inputs`], once per build: the no-op check and the plan
 /// both read them, and nothing between the two changes the files they read.
-fn module_times(build_state: &mut BuildCommandState) -> AHashMap<String, ModuleTimes> {
-    match build_state.module_times.take() {
-        Some(times) => times,
-        None => compute_module_times(build_state),
+fn module_inputs(build_state: &mut BuildCommandState) -> AHashMap<String, ModuleInputs> {
+    match build_state.module_inputs.take() {
+        Some(inputs) => inputs,
+        None => compute_module_inputs(build_state),
     }
 }
 
-fn compute_module_times(build_state: &BuildCommandState) -> AHashMap<String, ModuleTimes> {
+/// Cost: one lookup on disk for each output, and for each file that a warning
+/// or a source map points at. No source is read.
+fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, ModuleInputs> {
     let previous = build_state.previous_in_process.as_ref();
     let root_config = build_state.get_root_config();
-    let root_config_time = mtime(&root_config.path);
-    let config_times: AHashMap<&String, Option<SystemTime>> = build_state
-        .packages
-        .iter()
-        .map(|(name, package)| {
-            let package_time = mtime(&package.config.path);
-            (name, root_config_time.zip(package_time).map(|(a, b)| a.max(b)))
+    // The packages this root last built with the configuration it has now.
+    let configured: AHashSet<&String> = previous
+        .into_iter()
+        .flat_map(|previous| &previous.packages)
+        .filter(|(name, record)| {
+            build_state
+                .get_package(name)
+                .is_some_and(|package| record.state.roots.configured_as(package, root_config))
         })
+        .map(|(name, _)| name)
         .collect();
+    let elsewhere = compiled_elsewhere(build_state);
     build_state
         .modules
         .par_iter()
         .filter(|(_, module)| !module.is_mlmap())
         .map(|(module_name, module)| {
             let package = build_state.get_package(&module.package_name).expect("package");
-            let record = previous.and_then(|previous| previous.packages.get(&module.package_name));
-            if !recorded_as_is(module_name, module, record) {
-                return (module_name.clone(), ModuleTimes::Unrecorded);
-            }
-            let js_confirmed_at = record.and_then(|record| record.js_confirmed_at(module_name));
-            let output = oldest_output(module, package, root_config)
-                .map(|oldest| js_confirmed_at.map_or(oldest, |confirmed| oldest.max(confirmed)));
-            let times = ModuleTimes::Recorded(RecordedTimes {
-                newest_input: newest_own_input(
-                    module,
-                    config_times[&module.package_name],
-                    record
-                        .and_then(|record| record.state.modules.get(module_name))
-                        .and_then(|row| row.pointed_files.as_deref()),
-                ),
-                output,
-                js_confirmed_at,
-            });
-            (module_name.clone(), times)
+            let recorded = previous
+                .and_then(|previous| previous.packages.get(&module.package_name))
+                .filter(|record| recorded_as_is(module_name, module, Some(record)));
+            let inputs = match recorded {
+                None => ModuleInputs::Unrecorded,
+                // Its sources were compared by content and its JavaScript was
+                // written before this (see `snapshot::prepare_belt`).
+                Some(_) if package.prebuilt => ModuleInputs::AsRead,
+                Some(record)
+                    if configured.contains(&module.package_name)
+                        && !elsewhere.contains(module_name)
+                        && files_as_read(build_state, module_name, module, record)
+                        && outputs_exist(module, package, root_config) =>
+                {
+                    ModuleInputs::AsRead
+                }
+                Some(_) => ModuleInputs::Changed,
+            };
+            (module_name.clone(), inputs)
         })
         .collect::<Vec<_>>()
         .into_iter()
         .collect()
 }
 
+/// The modules whose JavaScript for this root is of an older text than the
+/// record, because another root compiled in the package since: those compiled
+/// from another text, and those that import one of them, directly or not.
+/// Cost: nothing when this root built all packages last (one lookup for each),
+/// else O(modules + recorded imports).
+fn compiled_elsewhere(build_state: &BuildCommandState) -> AHashSet<&String> {
+    let Some(previous) = build_state.previous_in_process.as_ref() else {
+        return AHashSet::new();
+    };
+    let root = build_state.get_root_config();
+    let mut found: AHashSet<&String> = AHashSet::new();
+    for (name, record) in &previous.packages {
+        if let Some(package) = build_state.get_package(name) {
+            found.extend(
+                record
+                    .state
+                    .roots
+                    .compiled_elsewhere(package, root, &record.state),
+            );
+        }
+    }
+    if found.is_empty() {
+        return found;
+    }
+    let mut importers: AHashMap<&str, Vec<&String>> = AHashMap::new();
+    for record in previous.packages.values() {
+        for (module_name, row) in &record.state.modules {
+            for (unit, _) in row.imports.iter().flat_map(|imports| imports.list()) {
+                importers.entry(unit).or_default().push(module_name);
+            }
+        }
+    }
+    let mut pending: Vec<&String> = found.iter().copied().collect();
+    while let Some(unit) = pending.pop() {
+        for importer in importers.get(unit.as_str()).into_iter().flatten() {
+            if found.insert(importer) {
+                pending.push(importer);
+            }
+        }
+    }
+    found
+}
+
 /// Whether the previous build left every module up to date, decided before
 /// any source is parsed. This holds when the previous build finished without
-/// errors, recorded exactly the current sources, and started after every
-/// input was last modified, and every JavaScript output still exists. The
-/// saved warnings are then restored for reporting.
+/// errors, recorded exactly the current sources, every input is the one it
+/// read, and every JavaScript output still exists. The saved warnings are then
+/// restored for reporting.
 pub fn everything_up_to_date(build_state: &mut BuildCommandState) -> bool {
     if build_state.previous_in_process.is_none() || !build_state.deleted_modules.is_empty() {
         return false;
     }
-    let times = module_times(build_state);
-    let previous = build_state.previous_in_process.as_ref().expect("checked above");
-    let up_to_date = times.iter().all(|(module_name, times)| {
-        let module = &build_state.modules[module_name];
-        let Some(started) = previous
-            .packages
-            .get(&module.package_name)
-            .and_then(|record| record.clean_build_started_at)
-        else {
-            return false;
-        };
-        matches!(
-            times,
-            ModuleTimes::Recorded(RecordedTimes { newest_input: Some(newest), output: Some(_), .. })
-                if *newest < started
-        ) && !has_unreplayable_warnings(build_state, module_name)
+    let inputs = module_inputs(build_state);
+    let up_to_date = inputs.iter().all(|(module_name, inputs)| {
+        *inputs == ModuleInputs::AsRead
+            && recorded_by_clean_build(build_state, module_name)
+            && !has_unreplayable_warnings(build_state, module_name)
     });
     if up_to_date {
         restore_warnings(build_state, &|_| true);
-        carry_js_confirmed_at(build_state, &times, &|_| true);
     } else {
-        build_state.module_times = Some(times);
+        build_state.module_inputs = Some(inputs);
     }
     up_to_date
 }
 
-/// Whether a check has to take `module_name`'s inputs as changed since the
-/// recorded build, whatever its JavaScript says. A check takes no build
-/// lock, so a watcher may be building beside it. The watcher's JavaScript is
-/// then newer than the sources it compiled, while the record, which the
-/// watcher writes once that build is done, still holds their earlier
-/// interfaces. The
-/// record covers only inputs older than the start of the build it records,
-/// and only when that build finished without errors.
-fn changed_beside_record(build_state: &BuildCommandState, module_name: &str, times: &ModuleTimes) -> bool {
-    if !build_state.check_only {
-        return false;
-    }
-    let started = build_state
+/// Whether the last recorded build of the module's package finished without
+/// errors.
+fn recorded_by_clean_build(build_state: &BuildCommandState, module_name: &str) -> bool {
+    build_state
         .get_module(module_name)
         .zip(build_state.previous_in_process.as_ref())
         .and_then(|(module, previous)| previous.packages.get(&module.package_name))
-        .and_then(|record| record.clean_build_started_at);
-    !matches!(
-        (times, started),
-        (ModuleTimes::Recorded(RecordedTimes { newest_input: Some(newest), .. }), Some(started))
-            if *newest < started
-    )
+        .is_some_and(|record| record.clean)
 }
 
 /// Whether this build cannot report `module_name`'s recorded warnings as
@@ -1471,31 +1470,10 @@ fn has_unreplayable_warnings(build_state: &BuildCommandState, module_name: &str)
             .is_some_and(|row| row.implementation_warnings.is_some() || row.interface_warnings.is_some())
 }
 
-/// Keep the recorded confirmation times of modules this build does not
-/// recompile, for the next manifest.
-fn carry_js_confirmed_at(
-    build_state: &mut BuildCommandState,
-    times: &AHashMap<String, ModuleTimes>,
-    up_to_date: &dyn Fn(&str) -> bool,
-) {
-    for (module_name, times) in times {
-        if let ModuleTimes::Recorded(RecordedTimes {
-            js_confirmed_at: Some(confirmed),
-            ..
-        }) = times
-            && up_to_date(module_name)
-        {
-            build_state
-                .js_confirmed_at
-                .insert(module_name.clone(), *confirmed);
-        }
-    }
-}
-
 /// Mark the stale modules `compile_dirty` and the rest clean, and record the
 /// plan for [`super::compile::compile`]. Needs the dependency graph.
 pub fn plan(build_state: &mut BuildCommandState) {
-    let times = module_times(build_state);
+    let inputs = module_inputs(build_state);
 
     let mut stale = AHashSet::new();
     // A module is stale when its own inputs changed, when a module it
@@ -1515,19 +1493,18 @@ pub fn plan(build_state: &mut BuildCommandState) {
         AHashMap::new()
     };
     let mut import_candidates: Vec<(String, Vec<(String, u64)>)> = Vec::new();
-    for (module_name, own) in &times {
-        let own_stale = !matches!(
-            own,
-            ModuleTimes::Recorded(RecordedTimes { newest_input: Some(newest), output: Some(output), .. })
-                if newest <= output
-        ) || changed_beside_record(build_state, module_name, own);
+    for (module_name, own) in &inputs {
+        // A check takes no build lock, so a watcher may be building beside
+        // it. It trusts only the record of a build without errors.
+        let own_stale = *own != ModuleInputs::AsRead
+            || build_state.check_only && !recorded_by_clean_build(build_state, module_name);
         let row = recorded_row(build_state, module_name);
         let unknown_imports = row.is_none_or(|row| row.interface_digest.is_none() || row.imports.is_none());
         let references_new_module = build_state.get_module(module_name).is_some_and(|module| {
             module
                 .deps
                 .iter()
-                .any(|dep| matches!(times.get(dep), Some(ModuleTimes::Unrecorded)))
+                .any(|dep| inputs.get(dep) == Some(&ModuleInputs::Unrecorded))
         });
         let import_removed = check_imports
             && row.and_then(|row| row.imports.as_ref()).is_some_and(|imports| {
@@ -1608,14 +1585,13 @@ pub fn plan(build_state: &mut BuildCommandState) {
     log::debug!(
         "incremental build: {} of {} modules are stale",
         stale.len(),
-        times.len()
+        inputs.len()
     );
     for (module_name, module) in build_state.build_state.modules.iter_mut() {
         module.compile_dirty = stale.contains(module_name)
             && !build_state.build_state.packages[&module.package_name].prebuilt;
     }
     restore_warnings(build_state, &|module_name| !stale.contains(module_name));
-    carry_js_confirmed_at(build_state, &times, &|module_name| !stale.contains(module_name));
     build_state.incremental_plan = true;
 }
 
@@ -1637,8 +1613,7 @@ fn recorded_row<'a>(build_state: &'a BuildCommandState, module_name: &str) -> Op
 pub fn keep_pointed_files(build_state: &BuildCommandState, module_name: &str) {
     let recorded =
         recorded_row(build_state, module_name).and_then(|row| row.pointed_files.as_deref());
-    let files = recorded.into_iter().flat_map(str::lines).map(PathBuf::from);
-    build_state.add_pointed_files(module_name, files);
+    build_state.add_pointed_files(module_name, PointedFile::recorded(recorded));
 }
 
 /// The metadata key, in the root package's record, of [`module_set_digest`].
@@ -1667,7 +1642,7 @@ fn imports_consistent(build_state: &BuildCommandState) -> bool {
         previous
             .packages
             .get(package_name)
-            .is_some_and(|record| record.clean_build_started_at.is_some())
+            .is_some_and(|record| record.clean)
     });
     let root_meta = build_state
         .packages
@@ -1818,12 +1793,18 @@ fn dependency_closure(
 /// What this build's compiles left in the build state for its record, locked
 /// once while the build is recorded: the compiles are done by then, and
 /// taking these locks for each module serialized the parallel recording.
-/// Nothing that runs while this is held may take one of these locks.
+///
+/// Nothing that runs while this is held may take one of these locks, and no
+/// lock may be taken for longer than one statement: the packages are recorded
+/// in parallel, and a thread that waits inside a parallel call, as that of
+/// [`state_db::read`], records another package meanwhile. It would then ask
+/// for a lock that it holds itself, further up its stack.
 pub struct CompileRecords<'a> {
     loaded_units: MutexGuard<'a, AHashMap<String, AHashSet<Name>>>,
     unit_reads: MutexGuard<'a, AHashMap<String, PendingReads>>,
     verified_imports: MutexGuard<'a, AHashMap<String, AHashMap<String, u64>>>,
     in_memory_deps: MutexGuard<'a, AHashMap<String, Dependencies>>,
+    pointed_files: MutexGuard<'a, AHashMap<String, Vec<PointedFile>>>,
 }
 
 impl<'a> CompileRecords<'a> {
@@ -1833,6 +1814,7 @@ impl<'a> CompileRecords<'a> {
             unit_reads: build_state.unit_reads.lock().unwrap(),
             verified_imports: build_state.verified_imports.lock().unwrap(),
             in_memory_deps: build_state.in_memory_deps.lock().unwrap(),
+            pointed_files: build_state.pointed_files.lock().unwrap(),
         }
     }
 }
@@ -1976,7 +1958,7 @@ mod tests {
         state.sources.insert(PathBuf::from("src/A.resi"), "A".to_string());
         state.sources.insert(PathBuf::from("src/A.res"), "A".to_string());
         let record = PackageRecord::new(state.clone());
-        assert_eq!(record.clean_build_started_at, Some(started));
+        assert!(record.clean);
         assert_eq!(
             record.sources["A"],
             vec![PathBuf::from("src/A.res"), PathBuf::from("src/A.resi")]
@@ -1985,6 +1967,6 @@ mod tests {
         state
             .meta
             .insert(state_db::META_BUILD_OK.to_string(), "0".to_string());
-        assert_eq!(PackageRecord::new(state).clean_build_started_at, None);
+        assert!(!PackageRecord::new(state).clean);
     }
 }

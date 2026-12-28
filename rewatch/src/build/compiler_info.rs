@@ -1,5 +1,3 @@
-use crate::helpers;
-
 use super::build_types::{BuildCommandState, CompilerInfo};
 use super::packages;
 use super::{clean, state_db};
@@ -20,12 +18,9 @@ pub enum CompilerCheckResult {
     CleanedPackagesDueToCompiler,
 }
 
-fn get_rescript_config_hash(package: &packages::Package) -> Option<String> {
-    helpers::compute_file_hash(&package.config.path).map(|hash| hash.to_hex().to_string())
-}
-
 /// The compiler identity of a build, as recorded for `package`. `None` when
-/// the configuration cannot be hashed.
+/// the configuration was not read from a file. The configuration is the text
+/// that was read: a file saved since, while the build ran, is another one.
 fn current_entries(
     package: &packages::Package,
     compiler: &CompilerInfo,
@@ -35,7 +30,10 @@ fn current_entries(
         (BSC_PATH, compiler.bsc_path.to_string_lossy().to_string()),
         (BSC_HASH, compiler.bsc_hash.to_hex().to_string()),
         (RUNTIME_PATH, compiler.runtime_path.to_string_lossy().to_string()),
-        (RESCRIPT_CONFIG_HASH, get_rescript_config_hash(package)?),
+        (
+            RESCRIPT_CONFIG_HASH,
+            package.config.content_hash?.to_hex().to_string(),
+        ),
         (
             SOURCE_MAP_ARGS,
             serde_json::to_string(source_map_args).unwrap_or_default(),
@@ -74,8 +72,18 @@ pub fn verify_compiler_info_with(
 
     let cleaned_count = mismatched_packages.len();
     mismatched_packages.par_iter().for_each(|package| {
+        // The files of the roots that built the package stay, and so does
+        // the record of which they are.
+        let roots = state_db::read_roots(package).without_hashes();
         // suppress progress printing during init to avoid breaking step output
         clean::clean_package(false, true, package);
+        if !roots.rows.is_empty() {
+            let cleaned = state_db::PackageState {
+                roots,
+                ..Default::default()
+            };
+            state_db::write_record(package, None, &cleaned);
+        }
     });
     if cleaned_count == 0 {
         CompilerCheckResult::SameCompilerAsLastRun
@@ -184,13 +192,7 @@ mod tests {
             check_only: false,
             import_name: name.to_string(),
             name: name.to_string(),
-            config: config::tests::create_config(config::tests::CreateConfigArgs {
-                name: name.to_string(),
-                bs_deps: vec![],
-                build_dev_deps: vec![],
-                allowed_dependents: None,
-                path: config_path,
-            }),
+            config: config::Config::new(&config_path).expect("rescript.json should be read"),
             source_folders: AHashSet::new(),
             source_files: None,
             namespace: Namespace::NoNamespace,
@@ -204,9 +206,14 @@ mod tests {
         }
     }
 
-    fn write_test_compiler_info(package: &Package, compiler: &CompilerInfo, source_map_args: Vec<&str>) {
+    fn write_test_compiler_info(
+        package: &Package,
+        compiler: &CompilerInfo,
+        source_map_args: Vec<&str>,
+    ) {
         fs::create_dir_all(package.get_build_path()).expect("artifact directory should be created");
-        let source_map_args: Vec<String> = source_map_args.into_iter().map(str::to_string).collect();
+        let source_map_args: Vec<String> =
+            source_map_args.into_iter().map(str::to_string).collect();
         let entries = current_entries(package, compiler, &source_map_args)
             .expect("rescript config hash should be available");
         state_db::write_meta(package, &entries);
