@@ -727,7 +727,7 @@ pub(super) fn none_differs(wrong: &[String]) {
 
 /// Every one of `texts` with values goes by the new road, in both kinds of module, and
 /// gives what today's gives. All that differ are told.
-fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
+pub(super) fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
     let mut wrong = Vec::new();
     for text in texts {
         for opens in opens {
@@ -825,7 +825,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Coercion, LocalModule, PatternSpread};
+    use Missing::{LocalModule, PatternSpread};
     let library = Library::new(&[
         (
             "Far",
@@ -841,11 +841,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     ]);
     let texts = [
         (
-            "let f = x => switch x { | #a(1) => 1 | _ => 2 }\nlet g = x => (x :> int)",
-            Coercion,
-        ),
-        ("type t = int\nlet f = (x: t) => (x :> int)", Coercion),
-        (
             "type s = A | B\nlet f = (x: s) => switch x { | ...s => 1 }",
             PatternSpread,
         ),
@@ -859,26 +854,36 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ),
         // In a module, at any depth.
         (
-            "module M = {module N = {let f = (x: [#a]) => (x :> [#a | #b])}\nlet y = 1}",
-            Coercion,
-        ),
-        (
-            "module M = {type t = int}\nmodule N = {let f = async (x: M.t) => (x :> int)}",
-            Coercion,
+            "module M = {module N = {type s = A | B\nlet f = (x: s) => switch x { | ...s => 1 }}\nlet y = 1}",
+            PatternSpread,
         ),
         // Below an open, of either kind.
-        ("open Far\nlet x = (o :> {\"x\": int})", Coercion),
-        ("let f = () => {open Far\n(o :> {\"x\": int})}", Coercion),
+        (
+            "type s = A | B\nopen Far\nlet f = (x: s) => switch x { | ...s => o }",
+            PatternSpread,
+        ),
+        (
+            "type s = A | B\nlet f = () => {open Far\n(x: s) => switch x { | ...s => o }}",
+            PatternSpread,
+        ),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
         // These have a tree, what is in them has none.
         (
-            "let f = (g, x) => { let y = `a${(x :> string)}`; g(y); y }",
-            Coercion,
+            "type s = A | B\nlet f = (x: s) => `a${switch x { | ...s => \"b\" }}`",
+            PatternSpread,
         ),
-        ("let f = x => `a${(x :> string)}`", Coercion),
-        ("let f = x => [1, ...(x :> array<int>)]", Coercion),
-        ("let f = x => assert((x :> bool))", Coercion),
-        ("let f = async p => assert((await p :> bool))", Coercion),
+        (
+            "type s = A | B\nlet f = (x: s) => [1, ...(switch x { | ...s => [2] })]",
+            PatternSpread,
+        ),
+        (
+            "type s = A | B\nlet f = async (x: s) => assert(switch x { | ...s => true })",
+            PatternSpread,
+        ),
+        (
+            "type s = A | B\nlet f = (x: s) => (switch x { | ...s => [#a] } :> array<[#a | #b]>)",
+            PatternSpread,
+        ),
         // An alias publishes nothing, a local one neither.
         ("let f = () => {module M = Far\n1}", LocalModule),
     ];
@@ -1247,9 +1252,18 @@ const NAMED: &[(&str, Road)] = &[
         "let f = () => { exception E(Op.num, Op.In.num)\n1 }",
         Road::New,
     ),
+    ("let f = (x: Op.num) => (x :> Op.In.num)", Road::New),
+    ("let f = x => (x: Op.num :> Op.In.num)", Road::New),
+    // The written type of a coercion that no node has in the end.
+    (
+        "let f = (x: int) => ({(x :> Op.In.num)}: Op.num)",
+        Road::New,
+    ),
+    (
+        "let f = (x: string, y: Op.num) => ((x :> Op.drop<Op.In.num>), y)",
+        Road::New,
+    ),
     // These have no tree yet: today's road reads them.
-    ("let f = (x: Op.num) => (x :> Op.In.num)", Road::Old),
-    ("let f = x => (x: Op.num :> Op.In.num)", Road::Old),
     (
         "let f = () => { module M = {type t = (Op.num, Op.In.num)}\n1 }",
         Road::Old,
@@ -2224,7 +2238,7 @@ const ASYNC: &[&str] = &[
 ];
 
 /// The runtime's operators, references, promises, exceptions and spreads.
-fn runtime() -> [(&'static str, String); 5] {
+pub(super) fn runtime() -> [(&'static str, String); 5] {
     let ignore = "external ignore: 'a => unit = \"%ignore\"";
     [
         ("Pervasives", format!("{OPERATORS}\n{ignore}")),

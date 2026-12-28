@@ -54,7 +54,7 @@ fn a_row_in_a_module_compiles_as_todays() {
         ..gentyped(&[])
     };
     for (texts, options) in [
-        (&ROWS[..3], gentyped(&[])),
+        (ROWS, gentyped(&[])),
         (PRIVATE, gentyped(&[])),
         (HIDDEN, gentyped(&[])),
         (COMPONENTS, components),
@@ -64,8 +64,6 @@ fn a_row_in_a_module_compiles_as_todays() {
         let bare: Vec<&str> = bare.iter().map(String::as_str).collect();
         annotated(&library, &options, &bare, Road::New);
     }
-    // A coercion has no tree yet.
-    annotated(&library, &gentyped(&[]), &ROWS[3..], Road::Old);
 }
 
 /// A second unit reads each of them, whichever road it went.

@@ -17062,8 +17062,10 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     (`Publisher::row_types`), never by its text.
     `#...t` is the or-pattern of the tags of `t` that the walk made, with the places of `build_or_pat`
     (compiler/ml/typecore.ml:667-745): the whole has the place written, all in it the same as a ghost, an argument
-    none. A pattern `...t` still takes the old road (`Missing::PatternSpread`), and so does a coercion of a row
-    (`Missing::Coercion`).
+    none. A pattern `...t` still takes the old road (`Missing::PatternSpread`).
+    *Coercions* (`Form::Coercion`): the source with the type of the target, as with an annotation. The lowering reads
+    only the type of a node, so it sees of a coercion what it sees today. There is no `Texp_coerce`: the dump and the
+    tools that read one take today's tree, and the type as written is among the names the unit reads.
     Two shapes are not linear, on today's road and in OCaml either: `n` private rows, and `n` tags of one array.
     *Objects* (`Form::Object`, `ObjectGet`, `ObjectSet`, `rows/objects.rs`): the values of a literal are the
     children, those of one name too. A field of the type gets a cell of its own with what the worker's cell holds

@@ -84,7 +84,9 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         match asked(forms::expression(parsed, &expression.pexp_desc)) {
             Form::Ident(_) | Form::Constant(_) => {}
             Form::Braces(braces) => self.child(braces.expr),
-            Form::Constraint(inner) | Form::Await(inner) => self.child(inner),
+            Form::Constraint(inner) | Form::Coercion(inner) | Form::Await(inner) => {
+                self.child(inner)
+            }
             Form::Open(_, _, body) => self.child(body),
             Form::Let(_, bindings, below) => {
                 let bindings = parsed.vb_list(bindings);
@@ -191,7 +193,10 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 self.typed.expr_mut(made[0]).exp_type = ty;
                 return made[0];
             }
-            Form::Constraint(_) => {
+            // A coercion is its source with the type of the target (3614-3633). Its
+            // `Texp_coerce` is for the readers of today's tree (`driver::tree_reader`); the
+            // type as written is among `TypeCheckContext::named_types`.
+            Form::Constraint(_) | Form::Coercion(_) => {
                 self.typed.expr_mut(made[0]).exp_type = ty;
                 return made[0];
             }
