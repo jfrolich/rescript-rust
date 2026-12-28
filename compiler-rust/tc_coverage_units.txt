@@ -755,6 +755,7 @@ tests/tests Compiled tests/tests/src/module_type_of_alias.res
 tests/tests ModuleType tests/tests/src/module_type_of_alias_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_constrained.res
 tests/tests Compiled tests/tests/src/module_type_of_constrained_test.res
+tests/tests Module tests/tests/src/module_type_of_named_as_its_file_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_nested_test.res
 tests/tests Compiled tests/tests/src/module_type_of_nested_types.res
 tests/tests Compiled tests/tests/src/module_type_of_numbering.res
