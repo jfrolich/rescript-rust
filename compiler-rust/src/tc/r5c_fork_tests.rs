@@ -4130,6 +4130,37 @@ fn a_module_of_an_interface_is_coerced_as_todays() {
     none_differs(&wrong);
 }
 
+/// An external of a relative path is at its place in the source map, also when no places are
+/// published (`interfaced_with`).
+#[test]
+fn an_external_of_a_relative_path_has_todays_place() {
+    use CheckerChoice::{New, Old};
+    for [interface, implementation] in [
+        [
+            "@module(\"./native.mjs\") external mm: int => int = \"half\"",
+            "let a = 1\n@module(\"./native.mjs\") external mm: int => int = \"half\"\nlet b = mm(a)",
+        ],
+        [
+            "let mm: int => int",
+            "let a = 1\n@module(\"./native.mjs\") external mm: int => int = \"half\"",
+        ],
+        [
+            "let z: int",
+            "module Q = {let a = 1\n@module(\"./native.mjs\") external mm: int => int = \"half\"}\nlet z = Q.mm(2)",
+        ],
+        [
+            "module Q: {@module(\"./native.mjs\") external mm: int => int = \"half\"}",
+            "module Q = {let a = 1\n@module(\"./native.mjs\") external mm: int => int = \"half\"}",
+        ],
+    ] {
+        let texts = [interface, implementation, "let y = 1"];
+        let (old, _) = interfaced([Old, Old], ModuleFormat::EsModule, "-a", texts);
+        let (new, by_new) = interfaced([New, New], ModuleFormat::EsModule, "-a", texts);
+        assert!(by_new && old.is_ok(), "{texts:?}");
+        assert_eq!(new, old, "{texts:?}");
+    }
+}
+
 /// An interface with modules: structures at any depth and aliases. What it publishes, its
 /// fingerprint and its reads.
 #[test]

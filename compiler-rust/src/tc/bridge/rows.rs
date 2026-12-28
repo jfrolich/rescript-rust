@@ -512,7 +512,14 @@ pub(crate) fn tree<T: Tree>(
                     unreachable!("the items of a publication are in their order")
                 };
                 if arity.is_some() {
-                    builder.declare(binder, value);
+                    let val_loc = ctx.intern_ast_loc(unit.arena, tree.pval_loc);
+                    builder.declare(
+                        binder,
+                        &ValueDescription {
+                            val_loc,
+                            ..value.clone()
+                        },
+                    );
                     externals.push((binder, tree.pval_loc));
                 }
                 match arity {
@@ -538,6 +545,8 @@ pub(crate) fn tree<T: Tree>(
                     );
                     let declared = ValueDescription {
                         val_kind: ValueKind::ValPrim(std::sync::Arc::new(prim)),
+                        // The source map has it, and a publication may be without places.
+                        val_loc: ctx.intern_ast_loc(unit.arena, tree.pval_loc),
                         ..value.clone()
                     };
                     (ctx.create_ident(ident.name()), declared)
