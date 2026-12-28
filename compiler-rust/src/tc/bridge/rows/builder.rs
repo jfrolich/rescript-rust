@@ -41,7 +41,8 @@ pub(super) struct Builder<'b, 'a> {
     /// `ended` was then.
     pub(super) exceptions: Vec<(u32, u32, Option<Arc<ConstructorDescription>>)>,
     /// How many members of modules that have ended there are. The path of an exception is
-    /// another once a module around it has ended.
+    /// another once a module around it has ended. No program is known whose output depends on
+    /// it: it keeps the tree from naming an identifier outside the module that binds it.
     pub(super) ended: u32,
     /// Of every identifier that is no external: nobody reads more of it.
     regular: Arc<ValueDescription>,

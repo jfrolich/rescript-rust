@@ -1609,6 +1609,10 @@ const MODULES: &[&str] = &[
     "module M = {exception E(int)\nexception D}\nmodule A = M\nmodule B = A\nlet f = e => switch e { | M.E(n) => n | A.E(n) => n + 1 | B.E(n) => n + 2 | M.D => 3 | A.D => 4 | B.D => 5 | A.D => 6 | _ => 0 }\nopen B\nlet g = e => switch e { | E(n) => n | B.E(n) => n + 1 | M.E(n) => n + 2 | D => 3 | A.D => 4 | _ => 0 }",
     "module M = {module N = {exception E(int)\nexception D}\nmodule K = N\nlet f = e => switch e { | N.E(n) => n | K.E(n) => n + 1 | N.D => 2 | K.D => 3 | _ => 0 }}\nmodule A = M\nmodule C = A.K\nlet g = e => switch e { | M.N.E(n) => n | M.K.E(n) => n + 1 | A.N.E(n) => n + 2 | A.K.E(n) => n + 3 | C.E(n) => n + 4 | _ => 0 }",
     "exception E\nmodule M = {let a = E\nexception E(int)\nlet b = E(1)\nlet f = () => {exception E(string)\nE(\"\")}}\nlet c = (E, M.E(1))",
+    // A function of a module that has ended, called with labels left out: what the call
+    // makes of it is named by the path.
+    "module M = {let f = (~a, ~b=1, c) => a + b + c}\nlet g = M.f(~a=1, ...)\nlet x = (g(3), M.f(~b=5, ~a=1, 0))",
+    "module M = {module N = {let f = (~a, ~b=1, c) => a + b + c}\nlet g = N.f(~a=1, ...)}\nmodule A = M\nlet x = (M.N.f(~b=2, ~a=1, 3), A.N.f(~a=1, ...), M.g(1))",
 ];
 
 /// What a module can hold, and an expression that reads it, where `%` is the path to the
@@ -2099,6 +2103,11 @@ const EXCEPTIONS: &[&str] = &[
     "let x = Far.E\nlet f = g => try g() catch { | Far.E => 1 | Far.M.P(n, _) => n | Near.F(_) => 2 }",
     "exception F = Far.E\nexception G = Near.P\nlet x = [F, G(1, Far.t), Near.P(2, Far.t), Far.M.P(3, Far.t)]\nlet f = e => switch e { | F => 1 | G(n, _) => n | _ => 0 }",
     "let f = g => switch g() { | exception Far.M.F(s) => s | exception (Near.F(s) | Failure(s)) => s | s => s }",
+    // One of another unit through an alias of this one is another case than by its own path.
+    "module L = Far\nmodule K = L.M\nlet f = e => switch e { | K.F(s) => (s, 1) | L.M.F(s) => (s, 2) | Far.M.F(s) => (s, 3) | L.E => (\"\", 4) | Far.E => (\"\", 5) | _ => (\"\", 6) }\nlet x = [K.F(\"\"), L.E, Far.M.F(\"\")]",
+    "module P = {let z = 1\nmodule L = Far\nmodule K = L.M}\nmodule O = P.L\nexception G = P.K.P\nlet f = e => switch e { | P.K.P(n, _) => n | O.M.P(n, _) => n + 1 | Far.M.P(n, _) => n + 2 | O.E => 3 | P.L.E => 4 | _ => 0 }",
+    // One that is made before its module has ended and named after.
+    "module M = {let z = 1\nexception E(int)\nlet a = E(1)\nlet f = e => switch e { | E(n) => n | _ => 0 }}\nlet b = M.E(2)\nlet f = e => switch e { | M.E(n) => n + M.f(e) | _ => 0 }",
 ];
 
 #[test]
