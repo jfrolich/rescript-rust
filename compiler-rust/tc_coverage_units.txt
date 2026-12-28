@@ -283,7 +283,7 @@ tests/tests Compiled tests/tests/src/bs_string_test.res
 tests/tests Compiled tests/tests/src/bs_unwrap_test.res
 tests/tests Module tests/tests/src/builtin_type_name_test.res
 tests/tests Compiled tests/tests/src/caml_compare_bigint_test.res
-tests/tests Checked tests/tests/src/caml_compare_test.res
+tests/tests Compiled tests/tests/src/caml_compare_test.res
 tests/tests Compiled tests/tests/src/case_opt_collision_test.res
 tests/tests Compiled tests/tests/src/chain_code_test.res
 tests/tests Compiled tests/tests/src/char_comment.res
@@ -426,7 +426,7 @@ tests/tests Compiled tests/tests/src/fib.res
 tests/tests Compiled tests/tests/src/field_alias_scope_test.res
 tests/tests Compiled tests/tests/src/field_alias_scope_types.res
 tests/tests Compiled tests/tests/src/field_flattening_opt.res
-tests/tests Checked tests/tests/src/file_config_debug.res
+tests/tests Compiled tests/tests/src/file_config_debug.res
 tests/tests Compiled tests/tests/src/file_config_jsx_interface.res
 tests/tests Compiled tests/tests/src/file_config_jsx_interface.resi
 tests/tests Compiled tests/tests/src/file_config_later_ignored.res
@@ -457,7 +457,7 @@ tests/tests Compiled tests/tests/src/for_of_private_iterable_test.res
 tests/tests Compiled tests/tests/src/for_of_test.res
 tests/tests Compiled tests/tests/src/for_range_finish_name.res
 tests/tests Compiled tests/tests/src/for_side_effect_test.res
-tests/tests Checked tests/tests/src/format_regression.res
+tests/tests Compiled tests/tests/src/format_regression.res
 tests/tests Compiled tests/tests/src/forwardRef_regress.res
 tests/tests Compiled tests/tests/src/fun_pattern_match.res
 tests/tests Compiled tests/tests/src/function_directives.res
@@ -565,7 +565,7 @@ tests/tests Include tests/tests/src/gpr_3546_test.res
 tests/tests Compiled tests/tests/src/gpr_3549_test.res
 tests/tests Module tests/tests/src/gpr_3566_drive_test.res
 tests/tests Module tests/tests/src/gpr_3566_test.res
-tests/tests Checked tests/tests/src/gpr_3595_test.res
+tests/tests Compiled tests/tests/src/gpr_3595_test.res
 tests/tests Compiled tests/tests/src/gpr_3609_test.res
 tests/tests Compiled tests/tests/src/gpr_3697_test.res
 tests/tests Compiled tests/tests/src/gpr_373_test.res
@@ -673,7 +673,7 @@ tests/tests Compiled tests/tests/src/inline_unused_arg_order_test.res
 tests/tests AbstractModule tests/tests/src/inner_call.res
 tests/tests ModuleType tests/tests/src/inner_define.res
 tests/tests Module tests/tests/src/inner_define.resi
-tests/tests Checked tests/tests/src/int_overflow_test.res
+tests/tests Compiled tests/tests/src/int_overflow_test.res
 tests/tests Coercion tests/tests/src/int_poly_var_test.res
 tests/tests Compiled tests/tests/src/int_range_boundary_test.res
 tests/tests Compiled tests/tests/src/int_range_test.res
@@ -796,8 +796,8 @@ tests/tests Compiled tests/tests/src/normalize_shadowed_external_test.res
 tests/tests Compiled tests/tests/src/not_undefined_abbreviation_test.res
 tests/tests Compiled tests/tests/src/not_undefined_interface_test.res
 tests/tests Compiled tests/tests/src/not_undefined_interface_test.resi
-tests/tests Checked tests/tests/src/nullish_pair.res
-tests/tests Checked tests/tests/src/number_literal_simplify_test.res
+tests/tests Compiled tests/tests/src/nullish_pair.res
+tests/tests Compiled tests/tests/src/number_literal_simplify_test.res
 tests/tests Compiled tests/tests/src/obj_literal_ppx.res
 tests/tests Checked tests/tests/src/obj_literal_ppx_test.res
 tests/tests Compiled tests/tests/src/obj_magic_test.res
@@ -877,7 +877,7 @@ tests/tests Compiled tests/tests/src/prepend_data_ffi.res
 tests/tests Compiled tests/tests/src/print_alpha_test.res
 tests/tests Compiled tests/tests/src/privateRecordMutation.res
 tests/tests Compiled tests/tests/src/privateRecordMutation.resi
-tests/tests Checked tests/tests/src/privateRecordMutation_test.res
+tests/tests Compiled tests/tests/src/privateRecordMutation_test.res
 tests/tests Module tests/tests/src/private_row_module.res
 tests/tests Compiled tests/tests/src/private_row_module_alias.res
 tests/tests Compiled tests/tests/src/private_row_module_alias_test.res
@@ -1030,7 +1030,7 @@ tests/tests Include tests/tests/src/test_const_elim.res
 tests/tests Compiled tests/tests/src/test_const_propogate.res
 tests/tests Compiled tests/tests/src/test_cpp.res
 tests/tests Compiled tests/tests/src/test_cps.res
-tests/tests Checked tests/tests/src/test_demo.res
+tests/tests Compiled tests/tests/src/test_demo.res
 tests/tests Compiled tests/tests/src/test_dup_param.res
 tests/tests Compiled tests/tests/src/test_exception.res
 tests/tests Module tests/tests/src/test_exception_escape.res
@@ -1063,7 +1063,7 @@ tests/tests Module tests/tests/src/test_other_exn.res
 tests/tests Compiled tests/tests/src/test_per.res
 tests/tests Include tests/tests/src/test_pervasive.res
 tests/tests Include tests/tests/src/test_pervasives3.res
-tests/tests Checked tests/tests/src/test_primitive.res
+tests/tests Compiled tests/tests/src/test_primitive.res
 tests/tests Compiled tests/tests/src/test_ramification.res
 tests/tests Compiled tests/tests/src/test_react.res
 tests/tests Compiled tests/tests/src/test_react_case.res
@@ -1083,7 +1083,7 @@ tests/tests Compiled tests/tests/src/test_string.res
 tests/tests Compiled tests/tests/src/test_string_case.res
 tests/tests Compiled tests/tests/src/test_string_switch.res
 tests/tests Compiled tests/tests/src/test_switch.res
-tests/tests Checked tests/tests/src/test_trywith.res
+tests/tests Compiled tests/tests/src/test_trywith.res
 tests/tests Compiled tests/tests/src/test_tuple.res
 tests/tests Compiled tests/tests/src/test_tuple_destructring.res
 tests/tests Module tests/tests/src/test_type_based_arity.res
@@ -1143,7 +1143,7 @@ tests/tests ModuleType tests/tests/src/universal_pairing_row_binder.res
 tests/tests Module tests/tests/src/unpack_in_functor.res
 tests/tests ModuleType tests/tests/src/unpack_in_functor_modtypes.res
 tests/tests AbstractModule tests/tests/src/unpack_in_functor_test.res
-tests/tests Checked tests/tests/src/unread_block_parts.res
+tests/tests Compiled tests/tests/src/unread_block_parts.res
 tests/tests Compiled tests/tests/src/unsafe_full_apply_primitive.res
 tests/tests Checked tests/tests/src/unsafe_ppx_test.res
 tests/tests Compiled tests/tests/src/untagged_bool_literals_test.res
