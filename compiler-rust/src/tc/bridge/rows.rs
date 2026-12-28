@@ -4,6 +4,7 @@
 
 mod builder;
 mod cases;
+mod coercion;
 mod derived;
 mod dict;
 pub(in crate::tc) mod exceptions;
@@ -23,10 +24,9 @@ use self::builder::Builder;
 use self::modules::{Body, Nested, Place};
 use super::super::decl::is_fixed;
 use super::super::graph::NONE;
-use super::super::include::{How, Included, Includes};
 use super::super::names::READ;
 use super::super::publication::is_member;
-use super::super::scope::{Binder, BinderKind, HIDDEN, ResolvedKind, Scopes, TableId};
+use super::super::scope::{Binder, BinderKind, HIDDEN, Scopes, TableId};
 use super::super::segment::Segment;
 use super::super::unit::{Checked, Items, Unit};
 use super::forms::{self, Form, ItemForm, Missing, asked};
@@ -39,7 +39,6 @@ use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION
 use crate::parser::ast::{self, RecFlag};
 use crate::types::Variance;
 use crate::types::asttypes;
-use crate::types::context::TypeContext;
 use crate::types::decl::{
     ConstructorArguments, ModuleType, Signature, SignatureItem, TypeDeclaration, TypeKind,
     ValueDescription, ValueKind,
@@ -50,8 +49,8 @@ use crate::types::path::{NOPOS, Path};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
-    EnvRef, ModuleBinding, ModuleCoercion, OpenDeclaration, PrimitiveCoercion, Structure,
-    StructureItem, StructureItemDesc, TCoreTypeIdx, TExprIdx, TExtIdx, TVbList, TypedArena,
+    EnvRef, ModuleBinding, ModuleCoercion, OpenDeclaration, Structure, StructureItem,
+    StructureItemDesc, TCoreTypeIdx, TExprIdx, TExtIdx, TVbList, TypedArena,
     TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc,
     TypedLabelDeclaration, TypedSignature, TypedSignatureItem, TypedSignatureItemDesc,
     TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
@@ -236,22 +235,6 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
             }
         }
     }
-    if unit.has_interface {
-        let kinds = &checked.scopes.binders.kind;
-        let is_module = |row: &Included| {
-            tick();
-            let ResolvedKind::Binder(have) = row.have.kind() else {
-                unreachable!("an item of the unit")
-            };
-            matches!(
-                kinds[have.0 as usize],
-                BinderKind::Module | BinderKind::ModuleAlias
-            )
-        };
-        if checked.includes.rows.iter().any(is_module) {
-            return Some(Missing::Module);
-        }
-    }
     if let Some(missing) = exceptions::missing(&checked.scopes, &checked.decls, &checked.st.foreign)
     {
         return Some(missing);
@@ -304,7 +287,7 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
 }
 
 /// The tree of the unit held, for which [`missing`] said `None`, and what makes its
-/// interface of it when it has one ([`coercion`]). `segment` is its publication. `env` is
+/// interface of it when it has one ([`coercion::coercion`]). `segment` is its publication. `env` is
 /// the environment of the predefined types: nothing is looked up by name, so nothing is
 /// opened (decision 179). `check` is a context whose
 /// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
@@ -348,8 +331,7 @@ pub(crate) fn tree<T: Tree>(
     let mut members: Vec<(Binder, i32)> = Vec::new();
     // In the order of the walk, those of expressions too.
     let mut opens = held.scopes.opens.iter();
-    // The externals of the unit itself, by binder, with their place in its signature and in
-    // the source.
+    // Where the externals of the unit and its modules are in the source, by binder.
     let mut externals = Vec::new();
     loop {
         #[cfg(test)]
@@ -506,9 +488,10 @@ pub(crate) fn tree<T: Tree>(
                 };
                 if arity.is_some() {
                     builder.declare(binder, value);
+                    externals.push((binder, tree.pval_loc));
                 }
                 match arity {
-                    Some(_) if is_unit => externals.push((binder, place.signature.len(), loc)),
+                    Some(_) if is_unit => {}
                     Some(_) => members.push((binder, NOPOS)),
                     None if shown => place.member(binder, &mut members),
                     None => {}
@@ -623,17 +606,8 @@ pub(crate) fn tree<T: Tree>(
         };
         place.made.push(TypedItem { desc, loc });
     }
-    let coercion = unit.has_interface.then(|| {
-        coercion(
-            ctx,
-            unit.arena,
-            &mut builder.types,
-            held.includes,
-            &place.signature,
-            &externals,
-            &env,
-        )
-    });
+    let coercion =
+        (unit.has_interface).then(|| coercion::coercion(&mut builder, held.includes, &externals));
     let named = builder.types.named();
     let stored = builder.env;
     drop(builder);
@@ -644,62 +618,6 @@ pub(crate) fn tree<T: Tree>(
     let mut bindings = modules::bindings(check, unit.arena, nested, (&env, stored));
     let tree = T::new(check, made, &mut bindings, signature, env);
     (tree, coercion)
-}
-
-/// The coercion of the unit to its interface from what the inclusion found (decision
-/// 264), as `compunit` of today's checker gives it. `signature` is the unit's own, and
-/// `externals` its externals by binder with their place in it and in the source, which
-/// the publication may have left out. Its list of modules (`id_pos_list`) is empty: the
-/// lowering takes out of it what is a field of the structure (compiler/ml/translmod.ml:340),
-/// and each module of the unit is one. 1 step a runtime item of the interface, and the type
-/// of an external it shows as a value.
-fn coercion(
-    ctx: &TypeContext,
-    arena: &ParseArena,
-    types: &mut Types<'_>,
-    includes: &Includes,
-    signature: &[SignatureItem],
-    externals: &[(Binder, usize, LocIdx)],
-    env: &Env,
-) -> ModuleCoercion {
-    if includes.identity {
-        return ModuleCoercion::Tcoerce_none;
-    }
-    let mut fields = Vec::with_capacity(includes.rows.len());
-    let mut names = Vec::with_capacity(includes.rows.len());
-    for row in &includes.rows {
-        #[cfg(test)]
-        crate::tc::steps::tick();
-        let ResolvedKind::Binder(have) = row.have.kind() else {
-            unreachable!("an item of the unit")
-        };
-        let id = types.ident(have);
-        names.push(id.name().to_string());
-        fields.push(match row.how {
-            How::AsIs => (row.position as usize, ModuleCoercion::Tcoerce_none),
-            How::Module(_) | How::Alias(_) => unreachable!("`Missing::Module`"),
-            How::External(wanted) => {
-                let at = externals.binary_search_by_key(&have, |external| external.0);
-                let (_, at, loc) = externals[at.expect("an external of the unit")];
-                let SignatureItem::SigValue(_, declared) = &signature[at] else {
-                    unreachable!("an external is a value")
-                };
-                let ValueKind::ValPrim(primitive) = &declared.val_kind else {
-                    unreachable!("an external has its primitive")
-                };
-                // It has no place, and nothing reads one.
-                let primitive = PrimitiveCoercion {
-                    pc_desc: (**primitive).clone(),
-                    pc_type: types.convert(wanted),
-                    pc_env: ctx.store_typed_env(env),
-                    pc_loc: ctx.intern_ast_loc(arena, loc),
-                    pc_id: id,
-                };
-                (0, ModuleCoercion::Tcoerce_primitive(primitive))
-            }
-        });
-    }
-    ModuleCoercion::Tcoerce_structure(fields, Vec::new(), names)
 }
 
 /// Load the units whose interface the unit read, as the lookups of today's checker

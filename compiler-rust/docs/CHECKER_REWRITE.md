@@ -17850,6 +17850,8 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     numbers what a unit publishes by its position in it. No number is read from a segment and none is written from one. The rows of all seven routes are compared in one test: every item's identifier is the writer's own, and a name for an outer item leads to that item.
 304. **What the lowering reads**: a coercion row for each ascription, application, `include` and package (264), the functor or alias a path names, and whether an alias is of a parameter, which makes it a value (`Mta_present`). No type is asked for again.
 
+305. **The coercion of a unit whose interface shows modules** (`bridge/rows/coercion.rs`). It is applied after the last item of the unit, so the module an alias leads to is written as a path from the unit (`M.A`), or from another unit, at every depth. OCaml writes it as it is named beside the alias (`A`) and lists the modules of each structure to bind them again (`id_pos_list`, translmod.ml:120); those lists stay empty here. A coercion inside of a module (an ascription) is applied before the modules around it are bound: whoever builds it needs another start for the path, or the lists. An alias that leads through a hidden module is refused (`Includes::leads_through_hidden`).
+
 **The order that decides a message.**
 
 | Construct | Order |

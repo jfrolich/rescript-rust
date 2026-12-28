@@ -2816,7 +2816,7 @@ fn a_record_in_a_module_of_the_unit_compiles_as_todays() {
         }
     }
     none_differs(&wrong);
-    // With an interface that shows a module it goes by the old road.
+    // With an interface that shows the module, which has no form yet, the implementation has one.
     let texts = [
         "module M: {type r = {a: int, b?: int}\nlet x: r}\nlet y: M.r",
         "module M = {type r = {a: int, b?: int}\nlet x = {a: 1}}\nlet y = {...M.x, b: 2}",
@@ -2824,7 +2824,8 @@ fn a_record_in_a_module_of_the_unit_compiles_as_todays() {
     ];
     let [old, new] = [CheckerChoice::Old, CheckerChoice::New]
         .map(|checker| interfaced([checker; 2], ModuleFormat::EsModule, "-a", texts));
-    assert!(old.0.is_ok() && old == new, "{old:#?}\n{new:#?}");
+    assert!(old.0.is_ok() && old.0 == new.0, "{old:#?}\n{new:#?}");
+    assert!(new.1);
 }
 
 /// The labels of a record of another unit are described once for all units: one that is not
@@ -3937,6 +3938,172 @@ fn an_implementation_and_its_interface_compile_as_todays() {
                 if pair != old || !as_expected {
                     wrong.push(format!(
                         "{texts:?}\n--- old\n{old:#?}\n--- {roads:?}\n{pair:#?}"
+                    ));
+                }
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// An implementation whose interface shows modules: items in another order, left out, and
+/// externals that are shown as values, in structures and through aliases of the unit and of
+/// others. The interface goes by the old road.
+#[test]
+fn a_module_of_an_interface_is_coerced_as_todays() {
+    use CheckerChoice::{New, Old};
+    let low = "type f = F(int)\nlet far = F(1)\nmodule I = {let j = 1\nlet k = 2\nexternal h: int => int = \"h\"}\nmodule L = I\nexternal g: int => int = \"g\"\nlet last = 3";
+    let mut wrong = Vec::new();
+    for (interface, implementation, reader) in [
+        (
+            "module M: {let w: int\nmodule B: {let x: int}\nlet z: int}",
+            "external num: string => int = \"Number\"\nmodule M = {let z = num(\"0\")\nmodule A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A\nlet w = num(\"5\")}",
+            "let y = (Case.M.w, Case.M.B.x, Case.M.z)",
+        ),
+        (
+            "module M: {let b: int\nmodule N: {let q: int\nlet p: int}\nlet a: int}",
+            "external num: string => int = \"Number\"\nmodule M = {let a = num(\"1\")\nmodule N = {let p = num(\"3\")\nlet q = num(\"4\")}\nlet b = num(\"2\")\nlet c = num(\"9\")}",
+            "let y = (Case.M.b, Case.M.N.q, Case.M.N.p, Case.M.a)",
+        ),
+        (
+            "module M: {module K: {module B: {let x: int}}}",
+            "external num: string => int = \"Number\"\nmodule M = {module K = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A}}",
+            "let y = Case.M.K.B.x",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {module C = {let y = num(\"2\")\nlet x = num(\"1\")}}\nmodule B = A.C}",
+            "let y = Case.M.B.x",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "external num: string => int = \"Number\"\nmodule A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule M = {module B = A}",
+            "let y = Case.M.B.x",
+        ),
+        (
+            "module B: {let x: int}",
+            "external num: string => int = \"Number\"\nmodule A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A",
+            "let y = Case.B.x",
+        ),
+        (
+            "module C: {let x: int}",
+            "external num: string => int = \"Number\"\nmodule A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A\nmodule C = B",
+            "let y = Case.C.x",
+        ),
+        (
+            "module M: {module B: {let x: int}\nmodule A: {let y: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A}",
+            "let y = (Case.M.B.x, Case.M.A.y)",
+        ),
+        (
+            "module M: {module B: {let y: int\nlet x: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A}",
+            "let y = Case.M.B.x",
+        ),
+        (
+            "module N: {module B: {let x: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule K = {let k = num(\"7\")\nmodule B = A}}\nmodule N = M.K",
+            "let y = Case.N.B.x",
+        ),
+        (
+            "module T: {module N: {module B: {let x: int}}}",
+            "external num: string => int = \"Number\"\nmodule T = {module M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule K = {let k = num(\"7\")\nmodule B = A}}\nmodule N = M.K}",
+            "let y = Case.T.N.B.x",
+        ),
+        (
+            "module M: {let a: int\nlet b: int}\nlet c: int",
+            "external num: string => int = \"Number\"\nmodule M = {let a = num(\"1\")\nlet b = num(\"2\")}\nlet c = M.a",
+            "let y = (Case.M.b, Case.c)",
+        ),
+        (
+            "module N: {let far: Low.f}",
+            "module N = Low",
+            "let y = Case.N.far",
+        ),
+        (
+            "module N: {let last: int\nlet far: Low.f}",
+            "module N = Low",
+            "let y = (Case.N.last, Case.N.far)",
+        ),
+        (
+            "module M: {module N: {let k: int}}",
+            "module M = {let a = 1\nmodule N = Low.I}",
+            "let y = Case.M.N.k",
+        ),
+        (
+            "module N: {module I: {let k: int}}",
+            "module N = Low",
+            "let y = Case.N.I.k",
+        ),
+        (
+            "module N: {module L: {let k: int}}",
+            "module O = Low\nmodule N = O",
+            "let y = Case.N.L.k",
+        ),
+        (
+            "module N = Low\nmodule I = Low.I",
+            "module N = Low\nmodule I = N.I\nlet x = 1",
+            "let y = (Case.N.last, Case.I.k)",
+        ),
+        (
+            "module N: {let g: int => int\nmodule I: {let h: int => int}}",
+            "module N = Low",
+            "let y = Case.N.g(Case.N.I.h(1))",
+        ),
+        (
+            "module M: {let f: int => int\nlet x: int}",
+            "external num: string => int = \"Number\"\nmodule M = {let x = num(\"1\")\n@module(\"m\") external f: int => int = \"g\"}",
+            "let y = Case.M.f(Case.M.x)",
+        ),
+        (
+            "module M: {let add: (int, int) => int\nmodule K: {let id: int => int}}\nlet z: int",
+            "module M = {external add: (int, int) => int = \"%addint\"\nmodule K = {let hidden = 1\nexternal id: 'a => 'a = \"%identity\"}}\nlet z = M.add(1, 2)",
+            "let y = Case.M.add(Case.M.K.id(1), Case.z)",
+        ),
+        (
+            "module M: {external f: int => int = \"g\"\nlet x: int}",
+            "module M = {let h = 2\nexternal f: int => int = \"g\"\nlet x = f(h)}",
+            "let y = Case.M.f(Case.M.x)",
+        ),
+        (
+            "module M: {type t\nexception E(int)\nlet x: t}\nlet y: M.t",
+            "module M = {let h = 1\ntype t = A | B(int)\nexception E(int)\nexception Hidden\nlet x = B(h)}\nlet y = M.A",
+            "let y = switch Case.M.E(1) {| Case.M.E(n) => n | _ => 0}",
+        ),
+        (
+            "module M: {type r = {a: int, b?: int}\nlet x: r}\nlet y: M.r",
+            "module M = {type r = {a: int, b?: int}\nlet h = {a: 1}\nlet x = {...h, b: 2}}\nlet y = {...M.x, a: 3}",
+            "let y = {...Case.y, a: Case.M.x.a}",
+        ),
+        (
+            "module M: {let x: string\nlet z: int}",
+            "external num: string => int = \"Number\"\nmodule M = {let x = num(\"1\")\nlet z = x\nlet x = \"a\"}",
+            "let y = (Case.M.x, Case.M.z)",
+        ),
+        (
+            "module M: {let y: array<int>}",
+            "external num: string => int = \"Number\"\n@internal.local module P = {let p = num(\"1\")}\nmodule M = {@internal.local module Q = {let q = num(\"3\")}\nmodule H = {let x = P.p}\nlet y = [H.x, Q.q]}",
+            "let y = Case.M.y",
+        ),
+    ] {
+        let texts = [interface, implementation, reader];
+        for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
+            let compile = |roads| {
+                let library = Library::new(&[("Low", low)]);
+                interfaced_with(
+                    library,
+                    |checker| options(checker, &[], "-a"),
+                    roads,
+                    format,
+                    texts,
+                )
+            };
+            let (old, _) = compile([Old, Old]);
+            for roads in [[New, New], [Old, New]] {
+                let (pair, new) = compile(roads);
+                if !new || pair != old || pair.is_err() {
+                    wrong.push(format!(
+                        "{texts:?}\n--- by the new road: {new}, {:?}\n--- old\n{old:#?}\n--- {roads:?}\n{pair:#?}", kept()
                     ));
                 }
             }
