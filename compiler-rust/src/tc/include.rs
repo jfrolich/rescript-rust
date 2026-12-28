@@ -96,6 +96,8 @@ struct Level {
     left_over: bool,
     /// Of a module type: it was compared, and told nothing.
     equal: bool,
+    /// Of an alias: it leads through a hidden module ([`Includes::leads_through_hidden`]).
+    unbound: bool,
 }
 
 impl Level {
@@ -111,6 +113,7 @@ impl Level {
             exact: false,
             left_over: false,
             equal: false,
+            unbound: false,
         }
     }
 }
@@ -496,7 +499,8 @@ pub enum Mismatch {
     /// `Extension_constructors`: the same. Its place is the file.
     Exception { have: Resolved, item: u32 },
     /// `Module_types`: an alias is wanted, and the module is no alias or one of another
-    /// module. Its place is the file.
+    /// module; or `Unbound_module_path`, an alias that leads through a hidden module. Its
+    /// place is the file.
     Module { have: Resolved, item: u32 },
     /// `Modtype_infos`, for a reason that is no item of it, and `Modtype_permutation`. Its
     /// place is the file.
@@ -540,6 +544,9 @@ pub struct Includes {
     given_places: Vec<[u32; 3]>,
     /// The unit's first binder.
     first: u32,
+    /// The hidden modules of the unit (`rescript_hide`, compiler/ml/typemod.ml:58), each as
+    /// the binders in it with its own last, once an alias was asked for.
+    hidden: Option<Vec<[u32; 2]>>,
     /// By binder, from the unit's first on: its place among the runtime items of its
     /// structure, or [`NONE`].
     positions: Vec<u32>,
@@ -572,6 +579,7 @@ impl Includes {
             units,
             given_places,
             first,
+            hidden,
             positions,
             places,
             externals,
@@ -593,6 +601,7 @@ impl Includes {
         units.clear();
         given_places.clear();
         *first = 0;
+        *hidden = None;
         positions.clear();
         places.clear();
         externals.clear();
@@ -698,6 +707,81 @@ impl Includes {
         Ok(())
     }
 
+    /// Whether the module `have` is an alias whose path starts at a hidden module, or goes on
+    /// to one through other aliases: the signature that is compared does not have it, and
+    /// `Env.normalize_path` stops there (compiler/ml/includemod.ml:208, 226). O(1) for a unit
+    /// without a hidden module, once the modules are listed (1 step each, and a sort of those). Else 1 step an alias on the way
+    /// and a module of its path, each once, and a search in the hidden ones.
+    fn leads_through_hidden(&mut self, tables: &Tables<'_>, have: Resolved) -> bool {
+        let ResolvedKind::Binder(have) = have.kind() else {
+            return false;
+        };
+        let binders = &tables.scopes.binders;
+        let hidden = self.hidden.get_or_insert_with(|| {
+            let ended = &tables.w.ended;
+            let all = tables.w.modules.iter().chain(&ended.modules);
+            let hidden = all.filter(|module| {
+                #[cfg(test)]
+                super::steps::tick();
+                binders.used[module.0 as usize] & HIDDEN != 0
+            });
+            let runs = hidden.map(|&Binder(module)| {
+                let first = match binders.kind[module as usize] {
+                    BinderKind::Module => {
+                        let table = binders.payload[module as usize];
+                        let structures = &ended.structures;
+                        let at = structures.partition_point(|row| row.table.0 < table);
+                        structures[at].first_binder
+                    }
+                    _ => module,
+                };
+                [first, module]
+            });
+            // One inside of another is no run of its own.
+            let mut runs: Vec<[u32; 2]> = runs.collect();
+            runs.sort_unstable();
+            runs.dedup_by(|inner, outer| inner[1] <= outer[1]);
+            runs
+        });
+        if hidden.is_empty() {
+            return false;
+        }
+        // A module comes after those it leads to: the last one first, and each is taken once.
+        let instances = &tables.st.foreign.instances;
+        let names = &tables.w.alias_names;
+        let mut way = std::collections::BinaryHeap::from([have.0]);
+        while let Some(at) = way.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            while way.peek() == Some(&at) {
+                way.pop();
+            }
+            let run = hidden.partition_point(|run| run[0] <= at);
+            if run > 0 && at <= hidden[run - 1][1] {
+                return true;
+            }
+            if binders.kind[at as usize] != BinderKind::ModuleAlias {
+                continue;
+            }
+            if let ResolvedKind::Binder(target) = Resolved(binders.payload[at as usize]).kind() {
+                way.push(target.0);
+            }
+            if let Ok(name) = names.binary_search_by_key(&at, |row| row.0) {
+                let instance = instances.instances[names[name].1 as usize];
+                let mut row = instances.modules[instance.module as usize];
+                while row.parent != NONE {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    row = instances.modules[row.parent as usize];
+                }
+                if row.unit == NONE {
+                    way.push(row.item);
+                }
+            }
+        }
+        false
+    }
+
     /// Two aliases (compiler/ml/includemod.ml:204-228): whether they lead to one module. A
     /// structure of the unit itself is none, but one inside of a module is an alias of itself
     /// (`strengthen_decl`, compiler/ml/mtype.ml:93-97). `wanted` is a row of
@@ -715,7 +799,7 @@ impl Includes {
             unreachable!("`WANTED_ALIAS`")
         };
         let is_alias = self.open.len() > 1 || is_alias(tables.scopes, own);
-        let same = is_alias && {
+        let same = is_alias && !self.leads_through_hidden(tables, own) && {
             let Tables { scopes, units, .. } = tables;
             let have = scopes.module_place(own, &mut **units);
             let want = scopes.published_place(pair.unit, path, &mut **units);
@@ -974,6 +1058,11 @@ impl Includes {
         pass: Pass,
     ) -> Result<(), Stop> {
         let level = self.levels[at as usize];
+        if level.unbound {
+            let open = self.open.last().expect("an alias is in the unit");
+            let (item, have, _) = self.pairs[open.next as usize - 1];
+            return Err(self.refuse(Mismatch::Module { have, item }));
+        }
         if level.missing != 0 {
             let stop = self.refuse(Mismatch::Missing {
                 count: level.missing,
@@ -1304,9 +1393,11 @@ impl Includes {
                                 inner = ONE_ALIAS;
                             } else {
                                 inner = self.levels.len() as u32;
+                                let unbound = self.leads_through_hidden(tables, resolved);
                                 let inside = self.level(tables, resolved, signature)?;
                                 self.levels.push(Level {
                                     exact: level.exact,
+                                    unbound,
                                     ..inside
                                 });
                             }

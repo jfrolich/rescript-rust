@@ -2609,6 +2609,114 @@ fn types_inside_of_modules_of_one_module_type_are_not_one() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A module that is hidden is not in the signature that is compared: an alias whose path
+/// starts at one, or that goes on to one, leads nowhere (`Unbound_module_path`). What is in a
+/// module it leads to is asked for only when it is wanted.
+#[test]
+fn an_alias_of_a_hidden_module_is_not_included() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "module B: {let x: int}",
+            "@internal.local module A = {let x = 1}\nmodule B = A",
+            Refused,
+        ),
+        (
+            "module B: {let x: int}",
+            "@internal.local module A = {module C = {let x = 1}}\nmodule B = A.C",
+            Refused,
+        ),
+        (
+            "module B: {let x: int}",
+            "@internal.local module A = Dep\nmodule B = A",
+            Refused,
+        ),
+        (
+            "module B: {let k: int}",
+            "@internal.local module A = Dep\nmodule B = A.I",
+            Refused,
+        ),
+        (
+            "module B = Dep",
+            "@internal.local module A = Dep\nmodule B = A",
+            Refused,
+        ),
+        (
+            "module B = Dep.I",
+            "@internal.local module A = Dep\nmodule B = A.I",
+            Refused,
+        ),
+        (
+            "module B: {let k: int}",
+            "@internal.local module A = Dep\nopen A\nmodule B = I",
+            Refused,
+        ),
+        (
+            "module M: {module B: {let k: int}}",
+            "@internal.local module A = Dep\nmodule M = {module B = A.I}",
+            Refused,
+        ),
+        (
+            "module B: {let k: int}",
+            "@internal.local module A = Dep\nmodule Q = A\nmodule B = Q.I",
+            Refused,
+        ),
+        (
+            "module M: {module B: {let k: int}}",
+            "module M = {@internal.local module A = Dep\nmodule B = A.I}",
+            Refused,
+        ),
+        (
+            "let y: int",
+            "@internal.local module A = {let x = 1}\nmodule B = A\nlet y = 1",
+            Accepted,
+        ),
+        (
+            "module C: {let x: int}",
+            "@internal.local module A = {let x = 1}\nmodule B = A\nmodule C = B",
+            Refused,
+        ),
+        (
+            "module B: {let x: string}",
+            "@internal.local module A = {let x = 1}\nmodule B = A\nmodule C = B",
+            Refused,
+        ),
+        (
+            "module N: {module B: {let x: int}}",
+            "@internal.local module A = {let x = 1}\nmodule M = {module B = A}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "module B: {let x: int}",
+            "@internal.local module A = {module C = {let x = 1}\nmodule D = C}\nmodule B = A.D",
+            Refused,
+        ),
+        (
+            "module B: {let z: int}",
+            "module A = {@internal.local module C = {let x = 1}\nmodule D = C\nlet z = 1}\nmodule B = A",
+            Accepted,
+        ),
+        (
+            "module B: {module D: {let x: int}}",
+            "module A = {@internal.local module C = {let x = 1}\nmodule D = C\nlet z = 1}\nmodule B = A",
+            Refused,
+        ),
+    ] {
+        let library = Library::new(&[("Dep", "let x = 1\nmodule I = {let k = 2}")]);
+        let (verdict, answer) = verdict_in(library, interface, implementation);
+        let same = match verdict {
+            Refused => matches!(answer, Some(Ok(Err(Stop::Error)))),
+            _ => answer == Some(Ok(Ok(()))),
+        };
+        if verdict != expected || !same {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {verdict:?} {answer:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Which module an alias leads to, through a module type of another unit: an alias in it
 /// that starts at a unit leads to one module; a module whose type is found through such an
 /// alias is still one for each module of the module type, and declines.
