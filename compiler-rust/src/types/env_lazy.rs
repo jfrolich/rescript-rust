@@ -2185,16 +2185,20 @@ fn build_local_module_components(
                 _ => None,
             })?
         };
-    let raw_sig = match aliased_module_path(md, env, pers_env, ctx) {
-        Some(declared_at) if !declared_at.same(access_path) => {
+    // The module of a unit whose signature is given its own names below.
+    let last_alias =
+        aliased_module_path(md, env, pers_env, ctx).filter(|end| !end.same(access_path));
+    let raw_sig = match last_alias {
+        Some(declared_at) => {
             let declared = ModuleType::MtySignature(Arc::new(raw_sig));
             match super::typemod::own_module_signature(ctx, env, pers_env, &declared_at, declared) {
                 ModuleType::MtySignature(own) => Arc::unwrap_or_clone(own),
                 _ => unreachable!("the own signature of a signature is one"),
             }
         }
-        _ => raw_sig,
+        None => raw_sig,
     };
+    let last_alias = last_alias.map(Arc::new);
     let pident_sibling_alias_name =
         parent_substitution_context
             .as_ref()
@@ -2361,10 +2365,23 @@ fn build_local_module_components(
                     // (env.ml:1579): the items after it name it so, and a
                     // path that starts at a module still being built is not
                     // bound there.
+                    //
+                    // What `scrape_alias` reads through an alias of `M` it
+                    // strengthens with `M` (env.ml:1487-1499), which makes
+                    // each child `I` the alias `M.I` (mtype.ml:84-100). Its
+                    // components are then those of `find_module M.I`: an item
+                    // of `I` is named from the access path, and an item around
+                    // `I` from `M`, never from the alias.
                     let stored = Rc::new(StoredModuleComponents::new_with_parent_context(
                         working_env.clone(),
                         child_access_path,
-                        child_md.clone(),
+                        strengthened_child_env_decl(
+                            child_md,
+                            *id,
+                            last_alias.as_ref(),
+                            runtime_pos,
+                            ctx,
+                        ),
                         Some(enclosing.clone()),
                     ));
                     child_components.insert(id.name().to_string(), (runtime_pos, stored));
