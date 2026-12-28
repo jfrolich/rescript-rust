@@ -1411,6 +1411,77 @@ fn an_object_of_a_spread_with_an_argument_is_used() {
     );
 }
 
+/// A spread whose argument has a parameter in it is the record written out: its parameter
+/// is another type in each use, and one type in one use. OCaml confuses both
+/// (CHECKER_DEPARTURES, AC-3 and AC-4).
+#[test]
+fn a_parameter_inside_the_argument_of_a_spread_is_a_parameter() {
+    answers(
+        &ModuleRegistry::new(),
+        &[
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = {...s<('a, int)>}\nlet f = (v: t<string>) => v.b\nlet bad: array<(float, int)> = f({b: [(\"\", 1)]})",
+                Refuses,
+            ),
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = {...s<('a, int)>}\nlet f = v => v.b\nlet v: t<string> = {b: [(\"\", 1)]}\nlet bad: array<(float, int)> = f(v)",
+                Refuses,
+            ),
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = {...s<('a, int)>}\nlet g = (v: t<float>): array<(float, int)> => v.b\nlet r = g({b: [(\"\", 1)]})",
+                Refuses,
+            ),
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = {...s<('a, int)>}\nlet x: t<string> = {b: [(\"\", 1)]}\nlet y: t<float> = {b: [(1.5, 1)]}",
+                Accepts,
+            ),
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = {...s<('a, int)>}\nlet id = (v: t<'a>) => v\nlet p = id({b: [(\"\", 1)]})\nlet q = id({b: [(1.5, 1)]})",
+                Accepts,
+            ),
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = {...s<('a, int)>}\nlet mk = x => {b: [(x, 1)]}\nlet p: t<string> = mk(\"\")\nlet q: t<float> = mk(1.5)",
+                Accepts,
+            ),
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = {...s<('a, int)>}\nlet f = (v: t<string>) => v.b\nlet g = (v: t<float>): array<(float, int)> => v.b",
+                Accepts,
+            ),
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = One({...s<('a, int)>}) | Two\nlet f = (v: t<string>) => switch v { | One({b}) => b | Two => [] }\nlet g = (v: t<float>) => switch v { | One({b}) => b | Two => [] }\nlet x: t<string> = One({b: [(\"\", 1)]})",
+                Accepts,
+            ),
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = One({...s<('a, int)>}) | Two\nlet x: t<string> = One({b: [(1.5, 1)]})",
+                Refuses,
+            ),
+            (
+                "type s<'a> = {b: array<'a>}\ntype al<'a> = s<('a, int)>\ntype u<'a> = {...s<al<'a>>}\nlet f = (v: u<string>): array<al<string>> => v.b\nlet g = (v: u<float>) => v.b",
+                Accepts,
+            ),
+            // An equation has the parameters of its type, as in OCaml.
+            (
+                "type s<'a> = {b: array<'a>}\ntype t<'a> = s<('a, int)> = {...s<('a, int)>}\nlet f = (v: t<string>): s<(string, int)> => v\nlet g = (v: t<float>) => v.b",
+                Refuses,
+            ),
+        ],
+    );
+    let registry = registry_of("type s<'a> = {b: array<'a>}\ntype t<'a> = {...s<('a, int)>}");
+    answers(
+        &registry,
+        &[
+            (
+                "let f = (v: Dep.t<string>) => v.b\nlet g = (v: Dep.t<float>): array<(float, int)> => v.b",
+                Accepts,
+            ),
+            (
+                "let g = (v: Dep.t<float>): array<(string, int)> => v.b",
+                Refuses,
+            ),
+        ],
+    );
+}
+
 /// A parameter below the binder of a polymorphic field keeps its variance in a spread.
 /// OCaml accepts every one of these programs, and those refused here are unsound there
 /// (CHECKER_DEPARTURES, AC-2).

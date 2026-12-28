@@ -1718,31 +1718,16 @@ fn expand_record_spread_label(
     label: &crate::types::LabelDeclaration,
     visited: &mut HashSet<String>,
 ) -> Option<Vec<crate::types::LabelDeclaration>> {
-    fn with_original_level(
-        ctx: &crate::types::context::TypeContext,
-        original: TypeExprRef,
-        rebuilt: TypeExprRef,
-    ) -> TypeExprRef {
-        let original = ctx.repr(original);
-        let level = ctx.get_level(original);
-        if ctx.get_level(rebuilt) != level {
-            ctx.set_level(rebuilt, level);
-        }
-        if rebuilt != original {
-            // record_type_spread.ml substitutes with `{t with desc = ...}`,
-            // preserving OCaml `type_expr.id`. Rust allocates fresh refs here;
-            // record the alias so sexp dedup can use the original key.
-            ctx.set_arity_alias(rebuilt, original);
-        }
-        rebuilt
-    }
-
     /// `substitute_types` (record_type_spread.ml:3-68), but every node besides the
     /// arguments is a new one, also when there are none: no two labels then have a node in
     /// common, on this road and on the new checker's (`substitute_parameters`), and both
     /// give an item one digest. The variables of a declaration are its parameters, so
     /// those of a label are the arguments, which are not copied: the labels of a spread
     /// keep their variables in common. OCaml's other common nodes tell a reader nothing.
+    ///
+    /// The nodes have the level of the declaration that is made, not that of the record
+    /// (`{t with desc = ..}`, 11-19): it is generic, and `generalize` does not go on below
+    /// a generic node to an argument that is not yet (CHECKER_DEPARTURES.md, AC-4).
     fn substitute_type_params(
         ctx: &crate::types::context::TypeContext,
         ty: TypeExprRef,
@@ -1811,9 +1796,7 @@ fn expand_record_spread_label(
                     _ => None,
                 };
                 let typ = match empty_binder {
-                    Some(body) => {
-                        with_original_level(ctx, field, ctx.new_poly(within(body), Vec::new()))
-                    }
+                    Some(body) => ctx.new_poly(within(body), Vec::new()),
                     None => within(*typ),
                 };
                 let rest = within(*rest);
@@ -1873,7 +1856,6 @@ fn expand_record_spread_label(
                 })
             }
         };
-        let rebuilt = with_original_level(ctx, ty, rebuilt);
         cache.insert(ty, rebuilt);
         rebuilt
     }
