@@ -2609,6 +2609,42 @@ fn types_inside_of_modules_of_one_module_type_are_not_one() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Which module an alias leads to, through a module type of another unit: an alias in it
+/// that starts at a unit leads to one module; a module whose type is found through such an
+/// alias is still one for each module of the module type, and declines.
+#[test]
+fn an_inclusion_knows_the_module_an_alias_in_a_module_type_leads_to() {
+    let low = "module type T = {type t = C}\nmodule M = {type t = C}";
+    let mid = "module type S = {module I = Low.M}
+module W: S = {module I = Low.M}
+module V: S = {module I = Low.M}
+module type R = {module L = Low\nmodule K: L.T}
+module X: R = {module L = Low\nmodule K = {type t = C}}
+module Y: R = {module L = Low\nmodule K = {type t = C}}
+module Wi = W.I\nmodule Vi = V.I
+module Xk = X.K\nmodule Yk = Y.K";
+    // `None`: declined. OCaml refuses the first of these and accepts the second.
+    for (interface, implementation, expected) in [
+        (
+            "module J: {type t = C}",
+            "module J = Mid.Wi",
+            Some(Accepted),
+        ),
+        ("module J = Mid.Vi", "module J = Mid.Wi", Some(Accepted)),
+        ("module J = Mid.Yk", "module J = Mid.Xk", None),
+        ("module J = Mid.Xk", "module J = Mid.Xk", None),
+    ] {
+        let library = Library::new(&[("Low", low), ("Mid", mid)]);
+        let (verdict, answer) = verdict_in(library, interface, implementation);
+        let answer = match answer {
+            Some(Ok(Ok(()))) => Some(verdict),
+            Some(Ok(Err(Stop::Declined(Declined::AbstractModule)))) => None,
+            answer => panic!("{interface} / {implementation}: {answer:?}"),
+        };
+        assert_eq!(answer, expected, "{interface} / {implementation}");
+    }
+}
+
 /// What a module type declares has one row for each module of it, also when an alias of
 /// another unit leads there: no such type is taken for another. An alias in the module type
 /// that starts at a unit leads to one module, whose types are known. With what OCaml says
