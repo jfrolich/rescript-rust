@@ -40,6 +40,9 @@ const MODULES: &[&str] = &[
     "module A = {\n  type t = int\n}\nmodule B = A\nmodule C = {\n  module B = {\n    type t = string\n  }\n  module D = B\n  @genType let y = (x: D.t, z: B.t) => (x, z)\n}\n@genType let y = (x: B.t, z: C.B.t, w: C.D.t) => (x, z, w)",
     // Two modules that have a type of one name, and a module that has the name of a type.
     "module M = {\n  type t = {a: int}\n}\nmodule T = {\n  type t = {b: string}\n}\ntype t = M.t\n@genType let g = (x: M.t, y: T.t, z: t) => (x.a, y.b, z.a, x, y, z)",
+    // One node of a type that two structures name differently: a type that is not
+    // generalized has no instances (the `visit` of `bridge::types::Placed`).
+    "@val external make: unit => array<'a> = \"make\"\n@val external put: (array<'a>, 'a) => unit = \"put\"\nmodule M = {\n  type t = A | B(int)\n  @genType let r = make()\n  put(r, A)\n  module K = {\n    type t = int\n    @genType let p = r\n    @genType let q = (r, (1: t))\n  }\n}\n@genType let u = M.r",
     // A name that is bound again between two values.
     "module M = {\n  type t = int\n}\n@genType let x = (y: M.t) => y\nmodule N = {\n  type t = string\n  @genType let x = (y: M.t, z: t) => (y, z)\n}\n@genType let x = x(1)\n@genType let x = (N.x, x)",
     // A type of the structure around, inferred and written, and what is hidden by one.
