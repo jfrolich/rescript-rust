@@ -1710,7 +1710,8 @@ fn a_private_inline_record_is_private_through_an_alias() {
         matches!(&found[..], [only] if only.contains("Mutation of private record field")),
         "{found:?}"
     );
-    let makes = format!("{TYPES}let f = (v: N.t) => switch v {{ | N.A(r) => N.A({{...r, x: 2}}) }}");
+    let makes =
+        format!("{TYPES}let f = (v: N.t) => switch v {{ | N.A(r) => N.A({{...r, x: 2}}) }}");
     answers(&ModuleRegistry::new(), &[(&makes, Refuses)]);
 }
 
@@ -1725,7 +1726,9 @@ fn the_first_of_two_labels_of_one_name_is_meant() {
         all(&|at| format!("f{at}: string")),
     );
     let names = all(&|at| format!("f{at}"));
-    let pattern = format!("{types}let f = (v: v): (int, array<int>) => switch v {{ | X({{{names}}}) => (f0, [{names}]) }}");
+    let pattern = format!(
+        "{types}let f = (v: v): (int, array<int>) => switch v {{ | X({{{names}}}) => (f0, [{names}]) }}"
+    );
     let fields = all(&|at| format!("r.f{at}"));
     let read = format!("{types}let f = (v: v): array<int> => switch v {{ | X(r) => [{fields}] }}");
     answers(
