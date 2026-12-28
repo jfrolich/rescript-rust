@@ -1737,6 +1737,12 @@ fn expand_record_spread_label(
         rebuilt
     }
 
+    /// `substitute_types` (record_type_spread.ml:3-68), but every node besides the
+    /// arguments is a new one, also when there are none: no two labels then have a node in
+    /// common, on this road and on the new checker's (`substitute_parameters`), and both
+    /// give an item one digest. The variables of a declaration are its parameters, so
+    /// those of a label are the arguments, which are not copied: the labels of a spread
+    /// keep their variables in common. OCaml's other common nodes tell a reader nothing.
     fn substitute_type_params(
         ctx: &crate::types::context::TypeContext,
         ty: TypeExprRef,
@@ -1747,140 +1753,49 @@ fn expand_record_spread_label(
         if let Some(substituted) = cache.get(&ty) {
             return *substituted;
         }
-        let find_substitution = |name: &str| -> Option<TypeExprRef> {
-            for (idx, param) in params.iter().enumerate() {
-                let param_desc = ctx.get_desc(*param);
-                match &*param_desc {
-                    crate::types::TypeDesc::Tvar(Some(param_name)) if param_name == name => {
-                        return Some(args[idx]);
-                    }
-                    _ => {}
-                }
-            }
-            None
-        };
-
+        let mut within = |ty| substitute_type_params(ctx, ty, params, args, cache);
         let desc = ctx.get_desc(ty);
-        let substituted = match &*desc {
-            crate::types::TypeDesc::Tvar(Some(name)) => find_substitution(name).unwrap_or(ty),
+        let rebuilt = match &*desc {
+            TypeDesc::Tvar(Some(name)) => {
+                let position = params.iter().position(|param| {
+                    matches!(&*ctx.get_desc(*param), TypeDesc::Tvar(Some(param)) if param == name)
+                });
+                return position.map_or(ty, |at| args[at]);
+            }
             // `'z. 'z => 'z` binds its own `'z`, whatever the record's parameter is called.
-            crate::types::TypeDesc::Tvar(None)
-            | crate::types::TypeDesc::Tunivar(_)
-            | crate::types::TypeDesc::Tnil => ty,
-            crate::types::TypeDesc::Tlink(target) => {
-                let new_target = substitute_type_params(ctx, *target, params, args, cache);
-                if new_target == *target {
-                    ty
-                } else {
-                    with_original_level(
-                        ctx,
-                        ty,
-                        ctx.new_type(crate::types::TypeDesc::Tlink(new_target)),
-                    )
-                }
+            TypeDesc::Tvar(None) | TypeDesc::Tunivar(_) | TypeDesc::Tnil => {
+                ctx.new_type(TypeDesc::clone(&desc))
             }
-            crate::types::TypeDesc::Tsubst(target) => {
-                let new_target = substitute_type_params(ctx, *target, params, args, cache);
-                if new_target == *target {
-                    ty
-                } else {
-                    with_original_level(
-                        ctx,
-                        ty,
-                        ctx.new_type(crate::types::TypeDesc::Tsubst(new_target)),
-                    )
-                }
+            TypeDesc::Tpoly { body, vars } if vars.is_empty() => return within(*body),
+            TypeDesc::Tlink(target) => ctx.new_type(TypeDesc::Tlink(within(*target))),
+            TypeDesc::Tsubst(target) => ctx.new_type(TypeDesc::Tsubst(within(*target))),
+            TypeDesc::Tconstr { path, args, .. } => {
+                let args = ctx.type_list(args).iter().map(within).collect();
+                ctx.new_constr(*path, args)
             }
-            crate::types::TypeDesc::Tconstr {
-                path,
-                args: inner_args,
-                ..
-            } => {
-                let mut changed = false;
-                let new_args: Vec<_> = ctx
-                    .type_list(inner_args)
+            TypeDesc::Tarrow { args, ret } => {
+                let types: Vec<_> = ctx
+                    .type_args(args)
                     .iter()
-                    .map(|arg| {
-                        let new_arg = substitute_type_params(ctx, arg, params, args, cache);
-                        if new_arg != arg {
-                            changed = true;
-                        }
-                        new_arg
-                    })
+                    .map(|arg| within(arg.typ))
                     .collect();
-                if changed {
-                    with_original_level(ctx, ty, ctx.new_constr(*path, new_args))
-                } else {
-                    ty
-                }
+                let ret = within(*ret);
+                let args = ctx.new_type_args_from(
+                    ctx.type_args(*args)
+                        .iter()
+                        .zip(types)
+                        .map(|(arg, typ)| arg.with_type(typ)),
+                );
+                ctx.new_type(TypeDesc::Tarrow { args, ret })
             }
-            crate::types::TypeDesc::Tarrow {
-                args: arrow_args,
-                ret,
-            } => {
-                // Preserve substitution order; no-op arrows need no new labels.
-                let new_types = ctx
-                    .type_args(arrow_args)
-                    .iter()
-                    .map(|arg| substitute_type_params(ctx, arg.typ, params, args, cache))
-                    .collect::<Vec<_>>();
-                let new_ret = substitute_type_params(ctx, *ret, params, args, cache);
-                if new_types
-                    .iter()
-                    .zip(ctx.type_args(arrow_args).iter())
-                    .all(|(a, b)| *a == b.typ)
-                    && new_ret == *ret
-                {
-                    ty
-                } else {
-                    let new_args = ctx.new_type_args_from(
-                        ctx.type_args(*arrow_args)
-                            .iter()
-                            .zip(new_types)
-                            .map(|(arg, typ)| arg.with_type(typ)),
-                    );
-                    with_original_level(
-                        ctx,
-                        ty,
-                        ctx.new_type(TypeDesc::Tarrow {
-                            args: new_args,
-                            ret: new_ret,
-                        }),
-                    )
-                }
+            TypeDesc::Ttuple(items) => {
+                ctx.new_tuple(ctx.type_list(items).iter().map(within).collect())
             }
-            crate::types::TypeDesc::Ttuple(items) => {
-                let mut changed = false;
-                let new_items: Vec<_> = ctx
-                    .type_list(items)
-                    .iter()
-                    .map(|item| {
-                        let new_item = substitute_type_params(ctx, item, params, args, cache);
-                        if new_item != item {
-                            changed = true;
-                        }
-                        new_item
-                    })
-                    .collect();
-                if changed {
-                    with_original_level(ctx, ty, ctx.new_tuple(new_items))
-                } else {
-                    ty
-                }
+            TypeDesc::Tobject { fields } => {
+                let fields = within(*fields);
+                ctx.new_type(TypeDesc::Tobject { fields })
             }
-            crate::types::TypeDesc::Tobject { fields } => {
-                let new_fields = substitute_type_params(ctx, *fields, params, args, cache);
-                if new_fields == *fields {
-                    ty
-                } else {
-                    with_original_level(
-                        ctx,
-                        ty,
-                        ctx.new_type(crate::types::TypeDesc::Tobject { fields: new_fields }),
-                    )
-                }
-            }
-            crate::types::TypeDesc::Tfield {
+            TypeDesc::Tfield {
                 name,
                 mutability,
                 typ,
@@ -1892,174 +1807,75 @@ fn expand_record_spread_label(
                 // (compiler/ml/typecore.ml:2559).
                 let field = ctx.repr(*typ);
                 let empty_binder = match &*ctx.get_desc(field) {
-                    crate::types::TypeDesc::Tpoly { body, vars } if vars.is_empty() => Some(*body),
+                    TypeDesc::Tpoly { body, vars } if vars.is_empty() => Some(*body),
                     _ => None,
                 };
-                let new_typ = match empty_binder {
+                let typ = match empty_binder {
                     Some(body) => {
-                        let new_body = substitute_type_params(ctx, body, params, args, cache);
-                        if new_body == body {
-                            *typ
-                        } else {
-                            with_original_level(ctx, field, ctx.new_poly(new_body, Vec::new()))
-                        }
+                        with_original_level(ctx, field, ctx.new_poly(within(body), Vec::new()))
                     }
-                    None => substitute_type_params(ctx, *typ, params, args, cache),
+                    None => within(*typ),
                 };
-                let new_rest = substitute_type_params(ctx, *rest, params, args, cache);
-                if new_typ == *typ && new_rest == *rest {
-                    ty
-                } else {
-                    with_original_level(
-                        ctx,
-                        ty,
-                        ctx.new_type(crate::types::TypeDesc::Tfield {
-                            name: *name,
-                            mutability: ctx.mutability_ref_repr(*mutability),
-                            typ: new_typ,
-                            rest: new_rest,
-                        }),
-                    )
-                }
+                let rest = within(*rest);
+                ctx.new_type(TypeDesc::Tfield {
+                    name: *name,
+                    mutability: ctx.mutability_ref_repr(*mutability),
+                    typ,
+                    rest,
+                })
             }
-            crate::types::TypeDesc::Tvariant(row) => {
+            TypeDesc::Tvariant(row) => {
                 let row = &ctx.row_desc(row);
-                let mut changed = false;
-                let new_fields: Vec<_> = row
-                    .row_fields
-                    .iter()
-                    .map(|(label, field)| {
-                        let new_field = match field {
-                            crate::types::RowField::Rpresent(Some(t)) => {
-                                let new_t = substitute_type_params(ctx, *t, params, args, cache);
-                                if new_t != *t {
-                                    changed = true;
-                                }
-                                crate::types::RowField::Rpresent(Some(new_t))
-                            }
-                            crate::types::RowField::Reither {
-                                constant,
-                                types,
-                                matched,
-                                link,
-                            } => {
-                                let new_types: Vec<_> = types
-                                    .iter()
-                                    .map(|t| {
-                                        let new_t =
-                                            substitute_type_params(ctx, *t, params, args, cache);
-                                        if new_t != *t {
-                                            changed = true;
-                                        }
-                                        new_t
-                                    })
-                                    .collect();
-                                crate::types::RowField::Reither {
-                                    constant: *constant,
-                                    types: new_types,
-                                    matched: *matched,
-                                    link: *link,
-                                }
-                            }
-                            other => other.clone(),
-                        };
-                        (label.clone(), new_field)
-                    })
-                    .collect();
-                let new_more = substitute_type_params(ctx, row.row_more, params, args, cache);
-                if new_more != row.row_more {
-                    changed = true;
-                }
-                let new_name = row.row_name.as_ref().map(|(path, row_args)| {
-                    (
-                        *path,
-                        row_args
-                            .iter()
-                            .map(|arg| {
-                                let new_arg =
-                                    substitute_type_params(ctx, *arg, params, args, cache);
-                                if new_arg != *arg {
-                                    changed = true;
-                                }
-                                new_arg
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                });
-                if changed {
-                    with_original_level(
-                        ctx,
-                        ty,
-                        ctx.new_variant(crate::types::RowDesc {
-                            row_fields: new_fields.into(),
-                            row_more: new_more,
-                            row_closed: row.row_closed,
-                            row_fixed: row.row_fixed,
-                            row_name: new_name,
-                        }),
-                    )
-                } else {
-                    ty
-                }
-            }
-            crate::types::TypeDesc::Tpoly { body, vars } => {
-                if vars.is_empty() {
-                    substitute_type_params(ctx, *body, params, args, cache)
-                } else {
-                    let new_body = substitute_type_params(ctx, *body, params, args, cache);
-                    let mut changed = new_body != *body;
-                    let new_vars: Vec<_> = ctx
-                        .type_list(vars)
-                        .iter()
-                        .map(|var| {
-                            let new_var = substitute_type_params(ctx, var, params, args, cache);
-                            if new_var != var {
-                                changed = true;
-                            }
-                            new_var
-                        })
-                        .collect();
-                    if changed {
-                        with_original_level(ctx, ty, ctx.new_poly(new_body, new_vars))
-                    } else {
-                        ty
-                    }
-                }
-            }
-            crate::types::TypeDesc::Tpackage {
-                path,
-                lids,
-                args: pkg_args,
-            } => {
-                let mut changed = false;
-                let new_args: Vec<_> = ctx
-                    .type_list(pkg_args)
-                    .iter()
-                    .map(|arg| {
-                        let new_arg = substitute_type_params(ctx, arg, params, args, cache);
-                        if new_arg != arg {
-                            changed = true;
+                let mut fields = Vec::with_capacity(row.row_fields.len());
+                for (label, field) in row.row_fields.iter() {
+                    let field = match field {
+                        crate::types::RowField::Rpresent(Some(ty)) => {
+                            crate::types::RowField::Rpresent(Some(within(*ty)))
                         }
-                        new_arg
-                    })
-                    .collect();
-                if changed {
-                    with_original_level(
-                        ctx,
-                        ty,
-                        ctx.new_type(crate::types::TypeDesc::Tpackage {
-                            path: *path,
-                            lids: *lids,
-                            args: ctx.new_type_list(&new_args),
-                        }),
-                    )
-                } else {
-                    ty
+                        crate::types::RowField::Reither {
+                            constant,
+                            types,
+                            matched,
+                            link,
+                        } => crate::types::RowField::Reither {
+                            constant: *constant,
+                            types: types.iter().map(|ty| within(*ty)).collect(),
+                            matched: *matched,
+                            link: *link,
+                        },
+                        other => other.clone(),
+                    };
+                    fields.push((label.clone(), field));
                 }
+                let row_more = within(row.row_more);
+                let row_name = row.row_name.as_ref().map(|(path, args)| {
+                    let args = args.iter().map(|arg| within(*arg)).collect::<Vec<_>>();
+                    (*path, args)
+                });
+                ctx.new_variant(crate::types::RowDesc {
+                    row_fields: fields.into(),
+                    row_more,
+                    row_closed: row.row_closed,
+                    row_fixed: row.row_fixed,
+                    row_name,
+                })
+            }
+            TypeDesc::Tpoly { body, vars } => {
+                let body = within(*body);
+                ctx.new_poly(body, ctx.type_list(vars).iter().map(within).collect())
+            }
+            TypeDesc::Tpackage { path, lids, args } => {
+                let args: Vec<_> = ctx.type_list(args).iter().map(within).collect();
+                ctx.new_type(TypeDesc::Tpackage {
+                    path: *path,
+                    lids: *lids,
+                    args: ctx.new_type_list(&args),
+                })
             }
         };
-        cache.insert(ty, substituted);
-        substituted
+        let rebuilt = with_original_level(ctx, ty, rebuilt);
+        cache.insert(ty, rebuilt);
+        rebuilt
     }
 
     if label.ld_id.name() != "..." {
@@ -2085,23 +1901,17 @@ fn expand_record_spread_label(
     let source_params = source_decl.type_params.clone();
     let result = if let crate::types::TypeKind::TypeRecord(inner_fields, _) = &source_decl.type_kind
     {
+        // Another number of arguments puts nothing in (`extract_type_vars`,
+        // record_type_spread.ml:87-107).
+        let given = source_params.len() == spread_args.len();
+        let params: &[_] = if given { &source_params } else { &[] };
         let mut expanded = Vec::new();
-        // Share the substitution cache across all fields so that shared type
-        // nodes (e.g., the same type parameter used in multiple fields) get
-        // the same substituted result, matching OCaml's node sharing.
-        let mut cache = HashMap::new();
         for inner_field in inner_fields {
             let resolved_inner = expand_record_spread_label(ctx, env, inner_field, visited)?;
             for mut field in resolved_inner {
-                if source_params.len() == spread_args.len() && !source_params.is_empty() {
-                    field.ld_type = substitute_type_params(
-                        ctx,
-                        field.ld_type,
-                        &source_params,
-                        &spread_args,
-                        &mut cache,
-                    );
-                }
+                let mut copied = HashMap::new();
+                field.ld_type =
+                    substitute_type_params(ctx, field.ld_type, params, &spread_args, &mut copied);
                 expanded.push(field);
             }
         }

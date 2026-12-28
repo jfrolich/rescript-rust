@@ -2035,6 +2035,18 @@ const MEMBERS: &[&str] = &[
 const SPREAD_RECORDS: &[&str] = &[
     "type a = {x: int, @as(\"k\") y?: string}\ntype b<'a> = {...a, z: 'a}\ntype c = {...b<int>, w: b<string>}\nlet v = {x: 1, z: 2, w: {x: 1, y: \"b\", z: \"\"}}\nlet f = v => (v.w.y, v.z)",
     "type b = {...Low.r<int>, more: string}\nlet v = {a: 1, more: \"\"}\nlet f = v => v.a",
+    // A label that a spread gives has nodes of its own: in a module of the unit, in every
+    // constructor, and below a module that is copied, which keeps the variables a field
+    // binds.
+    "module M = {\ntype a = {x: int}\ntype b = {...a, y: int}\n}",
+    "type a = {x: int, f: 'z. 'z => int}\ntype v = One({...a}) | Two({...a, y: int})\nmodule M = {\nexception E({...a})\ntype b = {...a}\n}",
+    "module W = {\ntype a = {f: 'z. 'z => int}\nmodule M = {\nexception E({...a})\ntype b = {...a}\n}\n}",
+    // Two labels with one argument have its node in common, and those of their copy have not.
+    "type r<'a> = {x: 'a, y: array<'a>, z: 'a}\nmodule M = {\ntype b = {...r<array<int>>}\ntype c = {...b}\ntype v = One({...c}) | Two({...b})\n}",
+    // Also the nodes without a parameter, with arguments.
+    "type v = One({...Low.r<int>}) | Two({...Low.r<int>})",
+    "type r<'a> = {x: 'a, a: [#x | #y(int)], c: {\"m\": int, \"n\": 'a}, d: (int, string), e: int => 'a, f: 'z. 'z => 'a}\ntype v<'q> = One({...r<int>}) | Two({...r<int>}) | Three({...r<'q>})\nmodule M = {\ntype s<'a> = {...r<'a>, y: int}\ntype u = {...s<int>, z: int}\n}",
+    "type r<_> = {x: int}\ntype v = One({...r<int>}) | Two({...r<int>})",
 ];
 
 #[test]
@@ -2044,26 +2056,59 @@ fn members_compile_as_todays() {
         "type t<'a> = A({x: 'a, y: array<string>, @as(\"k\") z?: int}) | B('a)\ntype r<'a> = {@as(\"q\") a: 'a}\ntype t2 = | @as(3) P | Q({mutable z: int})\nlet one = 1\ntype res<'a, 'b> = result<'a, 'b> = Ok('a) | Error('b)",
     )]);
     compile_as_todays(&library, &[&[]], MEMBERS);
-    // The new road has nodes of its own for each declaration; on today's a label that a
-    // spread gives has the nodes of the record it is of, which the fingerprint counts.
-    let mut wrong = Vec::new();
-    for text in SPREAD_RECORDS {
-        let compile = |checker| {
-            let options = options(checker, &[], "-a");
-            let unit = outcome(&library.registry, &options, false, text);
-            let (mut unit, _) = unit.unwrap_or_else(|error| panic!("{text}\n{error}"));
-            unit.fingerprint = 0;
-            unit
-        };
-        let old = compile(CheckerChoice::Old);
-        let _ = (compiled(), last());
-        let new = compile(CheckerChoice::New);
-        assert!(compiled(), "{text}\n--- by the old road");
-        if old != new {
-            wrong.push(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}"));
-        }
+    compile_as_todays(&library, &[&[]], SPREAD_RECORDS);
+}
+
+/// A label that a spread gives is copied for itself, and its variables are the arguments,
+/// which nothing copies: what several labels say of a variable they say of one, also those
+/// of two spreads, below an object, a row or a binder, and for a reader in another unit.
+#[test]
+fn the_labels_of_a_spread_have_their_variables_in_common() {
+    let library = Library::new(&[(
+        "Shapes",
+        "type one<'a> = {a: 'a, b: array<'a>}
+type two<'a> = {o: {\"m\": 'a, \"n\": int}, r: [#One | #Two('a)], f: 'z. ('z, 'a) => 'a}
+type both<'q> = {...one<'q>, ...two<'q>}
+type v<'q> = One({...both<'q>}) | Two({...one<'q>})
+type again<'q> = {...both<'q>, last: 'q}",
+    )]);
+    let reads = |ty: &str, value: &str| {
+        format!(
+            "let f = (v: Shapes.{ty}<int>, w: Shapes.{ty}<string>) => {{
+let {{a, b, o, r, f}} = v
+let {{a: a2, b: b2, o: o2, r: r2, f: f2}} = w
+let first: (array<int>, {{\"m\": int, \"n\": int}}, [#One | #Two(int)], int) = ([a, ...b], o, r, f(\"\", a))
+let second: (array<string>, {{\"m\": string, \"n\": int}}, [#One | #Two(string)], string) = ([a2, ...b2], o2, r2, f2(1, a2))
+(first, second, {value})
+}}"
+        )
+    };
+    let accepted = [
+        reads("both", "1"),
+        reads("again", "((v.last: int), (w.last: string))"),
+    ];
+    let matched = "let f = (v: Shapes.v<int>, w: Shapes.v<string>) => switch (v, w) {
+| (One({a, b, r}), Two({a: a2, b: b2})) => Some(([a, ...b], r, [a2, ...b2]))
+| _ => None
+}
+let g = (v: Shapes.v<int>) => switch v { | One({o, f}) => [o[\"m\"], f((), 1)] | Two({a}) => [a] }";
+    let texts: Vec<_> = accepted
+        .iter()
+        .map(String::as_str)
+        .chain([matched])
+        .collect();
+    compile_as_todays(&library, &[&[]], &texts);
+    // The variable of one label is that of the others.
+    for wrong in [
+        "let v: Shapes.one<_> = {a: 1, b: [\"\"]}",
+        "let f = (v: Shapes.both<int>) => {...v, b: [\"\"]}",
+        "let f = (v: Shapes.both<int>) => v.f(1, \"\")",
+        "let f = (v: Shapes.v<int>) => switch v { | One({o}) => o[\"m\"] | _ => \"\" }",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        let same = both_or_refused(&library.registry, options, false, wrong).expect(wrong);
+        assert!(same.error.is_some(), "{wrong}");
     }
-    none_differs(&wrong);
 }
 
 /// What an `async` function and an `await` are rewritten to in OCaml has a tree when it is
