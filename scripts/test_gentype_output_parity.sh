@@ -24,7 +24,7 @@ fi
 
 if [[ $# -ne 0 ]]; then
     echo "Usage: $0 [--printer legacy|oxc] [--record]" >&2
-    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, written-types, dependency-types, module-types, and Tella." >&2
+    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, written-types, dependency-types, module-types, and the private application checkout." >&2
     exit 2
 fi
 
