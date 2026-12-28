@@ -91,6 +91,12 @@ impl fmt::Debug for ProjectContext {
 }
 fn read_local_packages(folder_path: &Path, dependencies_from_config: &[String]) -> Result<AHashSet<String>> {
     let mut local_dependencies = AHashSet::<String>::new();
+    // The paths of the dependencies are real ones, so the project's is too: it
+    // can be built through a link.
+    let folder_path = &folder_path
+        .canonicalize()
+        .map(helpers::StrippedVerbatimPath::to_stripped_verbatim_path)
+        .unwrap_or_else(|_| folder_path.to_path_buf());
 
     for dep in dependencies_from_config {
         // Monorepo packages are expected to be symlinked in node_modules.

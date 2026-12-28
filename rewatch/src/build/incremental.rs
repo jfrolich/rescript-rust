@@ -39,7 +39,7 @@
 
 use super::build_types::{BuildCommandState, Module, PendingReads, PointedFile, SourceType};
 use super::packages::Package;
-use super::roots;
+use super::roots::{self, BuildRoot};
 use super::state_db::{self, ItemDigests, ModuleRow, PackageState, SourceDeps, UnitReads};
 use crate::config::Config;
 use ahash::{AHashMap, AHashSet};
@@ -204,6 +204,7 @@ pub fn current_record(
     compiles: &CompileRecords,
     package_name: &str,
     digests: &UnitDigests,
+    root: &BuildRoot,
     stored: &PackageState,
 ) -> PackageState {
     let mut record = PackageState::default();
@@ -461,7 +462,6 @@ pub fn current_record(
         .map(|(key, (_, text))| (key.clone(), text.clone()))
         .collect::<BTreeMap<_, _>>();
     if let Some(package) = build_state.get_package(package_name) {
-        let root = build_state.get_root_config();
         let sources = if record.partial {
             &stored.sources
         } else {
@@ -1339,6 +1339,7 @@ fn module_inputs(build_state: &mut BuildCommandState) -> AHashMap<String, Module
 fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, ModuleInputs> {
     let previous = build_state.previous_in_process.as_ref();
     let root_config = build_state.get_root_config();
+    let root = BuildRoot::of(root_config);
     // The packages this root last built with the configuration it has now.
     let configured: AHashSet<&String> = previous
         .into_iter()
@@ -1346,11 +1347,11 @@ fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, Mo
         .filter(|(name, record)| {
             build_state
                 .get_package(name)
-                .is_some_and(|package| record.state.roots.configured_as(package, root_config))
+                .is_some_and(|package| record.state.roots.configured_as(package, &root))
         })
         .map(|(name, _)| name)
         .collect();
-    let elsewhere = compiled_elsewhere(build_state);
+    let elsewhere = compiled_elsewhere(build_state, &root);
     build_state
         .modules
         .par_iter()
@@ -1387,11 +1388,13 @@ fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, Mo
 /// from another text, and those that import one of them, directly or not.
 /// Cost: nothing when this root built all packages last (one lookup for each),
 /// else O(modules + recorded imports).
-fn compiled_elsewhere(build_state: &BuildCommandState) -> AHashSet<&String> {
+fn compiled_elsewhere<'a>(
+    build_state: &'a BuildCommandState,
+    root: &BuildRoot,
+) -> AHashSet<&'a String> {
     let Some(previous) = build_state.previous_in_process.as_ref() else {
         return AHashSet::new();
     };
-    let root = build_state.get_root_config();
     let mut found: AHashSet<&String> = AHashSet::new();
     for (name, record) in &previous.packages {
         if let Some(package) = build_state.get_package(name) {

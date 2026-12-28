@@ -2,7 +2,7 @@ use super::build_types::*;
 use super::packages;
 use crate::build;
 use crate::build::packages::Package;
-use crate::build::roots::{self, Roots};
+use crate::build::roots::{self, BuildRoot, Roots};
 use crate::config::Config;
 use crate::helpers;
 use crate::helpers::emojis::*;
@@ -91,6 +91,7 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
     crate::build::phase_mark("record-digests");
     let compiles = build::incremental::CompileRecords::lock(build_state);
     let source_map_args = build::compiler_info::source_map_args(build_state);
+    let root = BuildRoot::of(build_state.get_root_config());
     build_state
         .packages
         .par_iter()
@@ -113,6 +114,7 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
                 &compiles,
                 package_name,
                 &digests,
+                &root,
                 stored,
             );
             if let Some(entries) =
@@ -197,7 +199,7 @@ pub fn read_previous_in_process_build(
     outputs: PreviousOutputs,
     skip: &AHashSet<String>,
 ) -> usize {
-    let root_config = build_state.get_root_config();
+    let root = BuildRoot::of(build_state.get_root_config());
     let current = in_process_source_paths(build_state);
     let mut removed = 0;
     let mut deleted_modules = AHashSet::new();
@@ -240,9 +242,7 @@ pub fn read_previous_in_process_build(
         if outputs == PreviousOutputs::Remove && removed > removed_before {
             let sources = state.sources.keys().filter(|path| current_paths.contains(path));
             let sources = roots::implementations(sources);
-            let kept = state
-                .roots
-                .without_gone_sources(package, root_config, &sources);
+            let kept = state.roots.without_gone_sources(package, &root, &sources);
             remove_obsolete_outputs(package, &state.roots, &kept);
         }
         if state.is_cleaned() {
