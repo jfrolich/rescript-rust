@@ -373,12 +373,13 @@ pub const fn predefined_index(name: &str) -> u32 {
     }
 }
 
-/// The lengths of [`Decls::members`] and [`Decls::types`] when the
+/// The lengths of [`Decls::members`], [`Decls::types`] and [`Decls::extensions`] when the
 /// predefined types were made. One a worker. (R5a-5)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeptMembers {
     pub members: u32,
     pub types: u32,
+    pub extensions: u32,
 }
 
 /// The declarations of the unit being checked: parallel pools, cut back
@@ -443,6 +444,9 @@ pub struct Decls {
     /// of its declaration, and the module it is found in (`Instances::instances`). The first
     /// ascend.
     pub aliased_exceptions: Vec<[u32; 3]>,
+    /// The rows of `members` that are an exception ([`Decls::is_extension`]), ascending: the
+    /// predefined ones, those of the unit, of another one and under an alias.
+    pub extensions: Vec<u32>,
     /// By [`Name`]: the row of the declaration of the group that first
     /// had a constructor of that name, or `NONE`; a name beyond the end
     /// has none. Empty of entries but inside [`Decls::duplicates`].
@@ -641,6 +645,7 @@ impl Decls {
         self.kept = KeptMembers {
             members: self.members.len() as u32,
             types: self.types.len() as u32,
+            extensions: self.extensions.len() as u32,
         };
         self.reset_checker(c);
     }
@@ -682,12 +687,20 @@ impl Decls {
             types,
             flags,
         });
-        self.members.len() as u32 - 1
+        let row = self.members.len() as u32 - 1;
+        self.extensions.push(row);
+        row
     }
 
     /// Whether a member is a constructor of an extensible type. One load. (R5b-6)
     pub fn is_extension(&self, member: u32) -> bool {
         self.members[member as usize].result.0 == self.exn
+    }
+
+    /// The place of the exception `member` in [`Decls::extensions`]. A binary search.
+    pub fn extension(&self, member: u32) -> usize {
+        let found = self.extensions.binary_search(&member);
+        found.expect("every row of an exception is listed")
     }
 
     /// The row of a predefined type in [`Decls::rows`], and for a variant
@@ -793,6 +806,7 @@ impl Decls {
             warnings,
             deprecated_exceptions,
             aliased_exceptions,
+            extensions,
             first_constructor: _,
             first_label: _,
             member_marks: _,
@@ -828,6 +842,7 @@ impl Decls {
         warnings.clear();
         deprecated_exceptions.clear();
         aliased_exceptions.clear();
+        extensions.truncate(kept.extensions as usize);
         checks.reset();
         written.clear();
         constraints.reset();

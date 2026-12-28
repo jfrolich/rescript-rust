@@ -20,18 +20,10 @@ const PLANS: [u16; 4] = [
     PARTIAL | OBJECTS | VARIANTS | REFS | PATTERN | INSTANCES,
 ];
 
-/// The seed of the last plan on which today's checker departs from OCaml in
-/// a unification of the case; the copy is not involved (it differs with
-/// `Op::Copy` in its place). `n1 := .. n1 ..` below a row, and a generic `n1`
-/// lowered below its scope: the inner `n1` of the expansion is linked to the
-/// expansion its memo has (compiler/ml/ctype.ml:595-604, 1190-1205) and the
-/// lowering ends; today's checker refuses.
-const DIFFERS: [u64; 1] = [35_000_150];
-
 /// The copy, `correct_levels` and the question against today's checker,
 /// (`differential::old_partial`): equal up to renaming, with the sharing of nodes, cells and references, and levels.
 /// The seeds are fixed, so the counts are exact; each arm at least 200
-/// times. [`DIFFERS`] differs, before or after the copy.
+/// times. No case differs.
 #[test]
 fn generated_schemes_agree_with_todays_checker() {
     arms::take();
@@ -39,22 +31,14 @@ fn generated_schemes_agree_with_todays_checker() {
     for (plan, programs) in PLANS.into_iter().zip([150, 150, 150, 80]) {
         let (coverage, mismatches) = run_plan(Plan::new(Tier::Full, plan), 1, programs, 100);
         assert_eq!((coverage.cases + mismatches.len()) as u64, programs * 100);
-        differ.extend(
-            mismatches
-                .into_iter()
-                .map(|(seed, report)| (plan, seed, report)),
-        );
+        differ.extend(mismatches);
     }
     let counts = arms::take();
     println!("{counts:?}");
     assert!(counts.iter().all(|&count| count >= 200), "{counts:?}");
-    let seeds: Vec<u64> = differ.iter().map(|(_, seed, _)| *seed).collect();
-    let unknown = differ
-        .iter()
-        .filter(|(_, seed, _)| !DIFFERS.contains(seed))
-        .map(|(_, _, report)| report.as_str())
-        .collect::<Vec<_>>();
-    assert!(seeds == DIFFERS, "{seeds:?}\n{}", unknown.join("\n"));
+    let seeds: Vec<u64> = differ.iter().map(|(seed, _)| *seed).collect();
+    let first = differ.first().map_or("", |(_, report)| report.as_str());
+    assert!(seeds.is_empty(), "{seeds:?}\n{first}");
 }
 
 /// The plain copy in the operation's place is reported in every plan.

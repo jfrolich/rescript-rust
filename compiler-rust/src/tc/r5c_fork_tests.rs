@@ -299,7 +299,7 @@ pub(super) fn both_or_refused(
 /// [`both_or_refused`], and when the two differ, once more without the sharing of closed
 /// nodes in what is published (CHECKER_DEPARTURES.md, Z-1). The caller counts those, as
 /// this does not say why two nodes are one: the operand of an operator and a step of
-/// today's checker are known, and so is a statement of type `unit`, which is to be repaired (Z-2).
+/// today's checker are known.
 pub(super) fn both_but_for_sharing(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
@@ -443,6 +443,138 @@ fn equal_names_are_shared_otherwise() {
             both(registry, options.clone(), false, text).is_err(),
             "{text}"
         );
+    }
+}
+
+/// `f` with a parameter and a result that are one node, and with two equal ones.
+const ONE_NODE: &str = "value f: &0((&1(Json.t)) => @1)\n";
+const TWO_NODES: &str = "value f: &0((&1(Json.t)) => &2(Json.t))\n";
+
+/// A library whose `Enc.string` answers a name without arguments that is an abbreviation,
+/// and functions that take a function before such an answer.
+fn encoders(options: &CompilerOptions) -> Library {
+    let mut library = Library::new(&[
+        ("Real", "type t = Null | Text(string)"),
+        ("Json", "type t = Real.t"),
+    ]);
+    let enc = "external string: string => Json.t = \"%identity\"
+external run: (string => unit) => unit = \"r\"
+let same = (a: 'a, b: 'a) => ()
+type opt = {x?: int}
+type v = A | B
+external then: (string => unit, 'a) => 'a = \"a\"
+external with: (string => unit, 'b, 'a) => 'a = \"b\"
+external option: (string => unit, option<int>, 'a) => 'a = \"c\"
+external list: (string => unit, list<int>, 'a) => 'a = \"d\"
+external record: (string => unit, opt, 'a) => 'a = \"e\"
+external constant: (string => unit, v, 'a) => 'a = \"f\"
+external after: ('b, 'a) => 'a = \"g\"
+external o: option<int> = \"h\"";
+    library.add("Enc", enc, options).expect("a library");
+    library
+}
+
+/// Where OCaml's own steps expand equal types and so forget a name that the new checker
+/// keeps (CHECKER_DEPARTURES.md, Z-2): the check of a match, in the scope of its patterns
+/// (compiler/ml/parmatch.ml:198), and the `option` that a function makes a second time
+/// (typecore.ml:4000-4003). OCaml's nodes are read from its `.cmi`.
+#[test]
+fn a_match_and_an_optional_parameter_keep_a_name() {
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let library = encoders(&options);
+    let registry = &library.registry;
+    let body = "Enc.same(a, Enc.string(\"\"))";
+    for (first, departs) in [
+        (
+            format!("switch Enc.o {{ | Some(x) => {body} | None => () }}"),
+            true,
+        ),
+        (
+            format!("switch Enc.o {{ | Some(_) => {body} | None => () }}"),
+            false,
+        ),
+        (
+            format!("switch Enc.o {{ | Some(_) => {{ let w = 1; {body} }} | None => () }}"),
+            true,
+        ),
+        (
+            format!("switch Enc.o {{ | Some(x) => {body} | _ => () }}"),
+            false,
+        ),
+        (format!("(~k=1) => {body}"), true),
+        (format!("(~k=?) => {body}"), true),
+        (format!("(~k) => {body}"), false),
+    ] {
+        let text = format!("let f = a => Enc.after({first}, Enc.string(\"\"))");
+        for checker in [CheckerChoice::Old, CheckerChoice::New] {
+            let on = CompilerOptions {
+                checker,
+                ..options.clone()
+            };
+            let unit = outcome(registry, &on, false, &text).expect(&text).0;
+            let two = departs && checker == CheckerChoice::Old;
+            let nodes = if two { TWO_NODES } else { ONE_NODE };
+            assert!(unit.signature.contains(nodes), "{text}\n{}", unit.signature);
+        }
+        let same = both_but_for_sharing(registry, options.clone(), false, &text);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!(
+            (same.road, same.sharing, same.error),
+            (Road::New, departs, None),
+            "{text}"
+        );
+    }
+}
+
+/// Which names are one node after a function that has a scope of its own: an instance
+/// links to the node the expansion memo holds (compiler/ml/ctype.ml:779), and OCaml
+/// forgets that at the next expansion in another environment (1163), also where there is
+/// nothing to expand. Whether the two `t` are one is read from OCaml's `.cmi`.
+///
+/// Wrong bodies: `Walker::leave_statement`, `Walker::construct_types` and, for `{}`,
+/// `Walker::enter_record` without `Checker::check_env`, and `Walker::raw` without
+/// `Checker::forget_simple_memo`.
+#[test]
+fn a_scope_that_is_left_shares_no_name() {
+    let options = options(CheckerChoice::Old, &[], "-a");
+    let library = encoders(&options);
+    let same = "e => Enc.same(a, Enc.string(e))";
+    let end = "Enc.string(\"\")";
+    for (body, shared) in [
+        // A statement.
+        (format!("{{ Enc.run({same}); {end} }}"), false),
+        (
+            format!("{{ Enc.run({same}); Enc.run({same}); {end} }}"),
+            false,
+        ),
+        (
+            format!("{{ while false {{ Enc.run({same}) }}; {end} }}"),
+            false,
+        ),
+        (
+            format!("{{ for _ in 0 to 1 {{ Enc.run({same}) }}; {end} }}"),
+            false,
+        ),
+        (format!("{{ Enc.same(a, Enc.string(\"\")); {end} }}"), true),
+        // An argument between them.
+        (format!("Enc.then({same}, {end})"), true),
+        (format!("Enc.with({same}, 1, {end})"), true),
+        (format!("Enc.constant({same}, A, {end})"), true),
+        (format!("Enc.option({same}, None, {end})"), false),
+        (format!("Enc.option({same}, Some(1), {end})"), false),
+        (format!("Enc.list({same}, list{{}}, {end})"), false),
+        (format!("Enc.record({same}, {{}}, {end})"), false),
+        (format!("Enc.with({same}, %raw(\"1\"), {end})"), false),
+    ] {
+        let text = format!("let f = a => {body}");
+        let same = both(&library.registry, options.clone(), false, &text);
+        let same = same.unwrap_or_else(|difference| panic!("{difference}"));
+        assert_eq!(same.road, Road::New, "{text}");
+        let unit = outcome(&library.registry, &options, false, &text)
+            .expect("compiled")
+            .0;
+        let ocaml = if shared { ONE_NODE } else { TWO_NODES };
+        assert!(unit.signature.contains(ocaml), "{text}\n{}", unit.signature);
     }
 }
 
@@ -1891,12 +2023,11 @@ fn a_name_for_a_unit_reads_it_when_a_member_is_read() {
     none_differs(&wrong);
 }
 
-/// A fault of today's checker (CHECKER_DEPARTURES, AA-1): below an alias of an alias in a
-/// module of the unit it names a type by what the alias stands for. The new checker names it
-/// as OCaml does. When today's is repaired this test fails: then it is to be a program of
-/// [`MODULES`].
+/// A type below an alias of an alias in a module of the unit is named by the path it is read
+/// at, as in OCaml (`prefix_idents`, compiler/ml/env.ml:1506-1555), and not by what the alias
+/// stands for (`Low.M2.q`).
 #[test]
-fn a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault() {
+fn a_type_below_an_alias_of_an_alias_in_a_module_is_named_as_it_is_read() {
     let library = Library::new(&[(
         "Low",
         "module M2 = {type q = int\nlet z: q = 7}\nmodule A1 = M2\nmodule M0 = {module A0 = A1}\nmodule A2 = M0.A0",
@@ -1912,15 +2043,9 @@ fn a_type_below_an_alias_of_an_alias_in_a_module_has_todays_fault() {
     let new = of(CheckerChoice::New);
     assert!(compiled(), "by the new road");
     assert_eq!(old.javascript, new.javascript);
-    let lines = old.signature.lines().zip(new.signature.lines());
-    let differ: Vec<_> = lines.filter(|(old, new)| old != new).collect();
-    assert_eq!(
-        differ,
-        [
-            ("  let x: Low.M2.q", "  let x: M1.A4.q"),
-            ("value x: &0(Low.M2.q)", "value x: &0(^M1.A4.q)"),
-        ]
-    );
+    assert_eq!(old.signature, new.signature);
+    let named = new.signature.lines().any(|line| line == "  let x: M1.A4.q");
+    assert!(named, "{}", new.signature);
 }
 
 /// A fault of today's checker (CHECKER_DEPARTURES, AA-2): below `-no-alias-deps` it says of a
@@ -1972,6 +2097,122 @@ fn opened_units() -> Library {
             "let a = \"high\"\nmodule Same = Low\nmodule Inner = Low.In",
         ),
     ])
+}
+
+/// Records of other units: found directly, through one alias and two, behind an include, with
+/// parameters at two types in one unit, private, with a name at run time, and in a module.
+const FOREIGN_RECORDS: &[&str] = &[
+    "let x: Own.r = {a: 1, c: true}\nlet y = {...x, b: \"b\"}\nlet f = (r: Own.r) => (r.a, r.b)",
+    "let f = (r: One.O.r) => {...r, a: r.a}\nlet x: One.O.r = {a: 1, c: true}",
+    "let f = (r: Two.P.O.r) => {...r, a: r.a}\nlet x: Two.P.O.r = {a: 1, c: true}\nlet g = ({a, ?b}: Two.P.O.r) => (a, b)",
+    "module A = Own\nmodule B = A\nlet x: B.r = {a: 1, c: true}\nlet y: Own.r = {...x, a: 2}\nlet z = (x.a, y.a, x)",
+    "module A = Two.P\nlet f = (r: A.O.r, s: Own.r) => (r.a, s.a, {...s, c: r.c})",
+    "let x: Again.r = {a: 1, c: true}\nlet y: Own.r = x\nlet z = (x.a, y.b)",
+    "let x: Again.p<int> = {v: 1, w: [2]}\nlet y = {...x, w: []}",
+    "let x: Own.p<int> = {v: 1, w: [2]}\nlet y: Own.p<string> = {v: \"a\", w: []}\nlet f = (p: Own.p<'a>) => (p.v, p.w)\nlet z = (x.v, y.v, f(x), f(y))",
+    "let f = (r: Own.hidden) => (r.h, r)\nlet g = ({h}: Own.hidden) => h",
+    "let x: Own.named = {n: 1, m: 2}\nlet f = (r: Own.named) => {\n  r.m = r.n\n  switch r { | {n: 1, m} => m | {n} => n }\n}",
+    "let x: Own.In.r = {a: \"deep\"}\nlet y: Own.r = {a: 1, c: false}\nlet z = (x.a, y.a)",
+    "type r = {a: int}\nlet x: r = {a: 1}\nlet y: Own.In.r = {a: \"deep\"}\nlet z = (x.a, y.a)",
+    // In a module closed by a signature, and in the result of a functor.
+    "let x: Made.C.r = {c: 1, d: 2}\nlet y: Made.K.r = {f: 1}\nlet z = ({...x, d: 3}, {...y, g: 2}, x.c, y.f)",
+];
+
+#[test]
+fn a_record_of_another_unit_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Own",
+            "type r = {a: int, b?: string, c: bool}\ntype p<'a> = {v: 'a, w: array<'a>}\ntype hidden = private {h: int}\ntype named = {@as(\"N\") n: int, mutable m: int}\nmodule In = {type r = {a: string}}",
+        ),
+        ("One", "module O = Own"),
+        ("Two", "module P = One"),
+        ("Again", "include Own"),
+        (
+            "Made",
+            "module F = (X: {type t}) => {type r = {f: X.t, g?: int}}\nmodule K = F({type t = int})\nmodule C: {type r = {c: int, d: int}} = {type r = {c: int, d: int}\nlet hidden = 1}",
+        ),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], FOREIGN_RECORDS);
+}
+
+/// A record in a module of the unit itself, also behind an alias of the unit, has an
+/// identifier for its path (`Types::path`) and its labels described by the unit: beside a
+/// record of its name at the top and in another unit. The text, and the road it takes. With
+/// an interface: `an_implementation_and_its_interface_compile_as_todays`.
+#[test]
+fn a_record_in_a_module_of_the_unit_compiles_as_todays() {
+    let library = opened_units();
+    let mut wrong = Vec::new();
+    for (text, road) in [
+        (
+            "module M = {type r = {a: int, b?: string}\nlet x = {a: 1}}\nlet y: M.r = {a: 1, b: \"b\"}\nlet f = (r: M.r) => {...r, a: M.x.a}",
+            Road::New,
+        ),
+        (
+            "module M = {module N = {type r = {mutable a: int}}\nlet f = (r: N.r) => r.a}\nlet x: M.N.r = {a: 1}\nlet y = {\n  x.a = 2\n  M.f(x)\n}",
+            Road::New,
+        ),
+        (
+            "module M = {type r = {a: int}\nmodule N = {type r = {n: int}}}\nmodule A = M\nmodule B = A.N\nlet x: A.r = {a: 1}\nlet y: B.r = {n: 1}\nlet z = (x.a, y.n)",
+            Road::New,
+        ),
+        (
+            "type r = {t: int}\nmodule M = {type r = {p: string}\nmodule L = Low}\nlet x: r = {t: 1}\nlet y: M.r = {p: \"a\"}\nlet z: Low.r = {p: 1}\nlet w: M.L.r = {...z, p: 2}\nlet v = (x.t, y.p, z.p, w.p)",
+            Road::New,
+        ),
+        // Without a form or declined.
+        (
+            "module M: {type r = {a: int}} = {type r = {a: int}\nlet hidden = 1}\nlet x: M.r = {a: 1}",
+            Road::Old,
+        ),
+        (
+            "module F = (X: {type t}) => {type r = {f: X.t}}\nmodule K = F({type t = int})\nlet x: K.r = {f: 1}\nlet y = x.f",
+            Road::Old,
+        ),
+    ] {
+        let options = options(CheckerChoice::Old, &["Pervasives"], "-a");
+        match compared(&library.registry, options, false, text, None) {
+            Ok(taken) if taken == road => {}
+            Ok(_) => wrong.push(format!("{text}\n--- by the other road")),
+            Err(difference) => wrong.push(difference),
+        }
+    }
+    none_differs(&wrong);
+    // An interface that shows a module is declined.
+    let texts = [
+        "module M: {type r = {a: int, b?: int}\nlet x: r}\nlet y: M.r",
+        "module M = {type r = {a: int, b?: int}\nlet x = {a: 1}}\nlet y = {...M.x, b: 2}",
+        "let z = {...Case.y, a: Case.M.x.a}",
+    ];
+    let [old, new] = [CheckerChoice::Old, CheckerChoice::New]
+        .map(|checker| interfaced([checker; 2], ModuleFormat::EsModule, "-a", texts));
+    assert!(old.0.is_ok() && old == new, "{old:#?}\n{new:#?}");
+}
+
+/// The labels of a record of another unit are described once for all units: one that is not
+/// used costs a unit nothing but the depth of a search.
+#[test]
+fn the_labels_of_another_unit_are_not_described_again() {
+    let new = options(CheckerChoice::New, &[], "-a");
+    let [small, large] = [1_000, 10_000].map(|labels| {
+        let fields: String = (0..labels).map(|at| format!("a{at}?: int, ")).collect();
+        let library = Library::new(&[("Wide", &format!("type t = {{{fields}}}"))]);
+        let text = "let f = (r: Wide.t) => r.a7\nlet x: Wide.t = {a1: 2}";
+        [(); 2].map(|()| {
+            steps::scope(|| {
+                let registry = &library.registry;
+                compile_source_in_process(text, "Case.res", "Case", &new, registry, false, None)
+                    .unwrap();
+                assert!(compiled());
+            })
+        })
+    });
+    println!("{small:?} {large:?}");
+    // The first unit of a worker reads the other one. After it a name is searched for in the
+    // labels, in at most 4 steps more a time.
+    assert!(large[1] <= small[1] + 8 * 4, "{small:?} {large:?}");
 }
 
 /// The JavaScript with its map, what the unit reads, and what it publishes, also when the
@@ -3018,6 +3259,13 @@ fn an_implementation_and_its_interface_compile_as_todays() {
             "type t\nlet a: t",
             "module M = {type t = A\nlet a = A}\ntype t = M.t\nlet a = M.a",
             "let y = Case.a",
+            None,
+        ),
+        // A record in a module that the interface hides.
+        (
+            "let z: int",
+            "module M = {type r = {a: int}\nlet x = {a: 1}}\nmodule A = M\nlet y: A.r = {a: 2}\nlet z = switch y { | {a: 2} => M.x.a | {a} => a }",
+            "let y = Case.z",
             None,
         ),
         // A name JavaScript does not have.

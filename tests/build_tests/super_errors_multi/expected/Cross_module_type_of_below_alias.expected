@@ -1,0 +1,17 @@
+We've found a bug for you!
+  /.../fixtures/Cross_module_type_of_below_alias/Main.res:3:30-5:1
+
+  1 │ // `Lib.Top.I` is `Lib.M.I`: an alias ends where its first name does.
+  2 │ module A = Lib.Top.I
+  3 │ module B: module type of A = {
+  4 │   type t = Other
+  5 │ }
+  6 │ 
+
+  Signature mismatch:
+  
+  Actual declaration (/.../fixtures/Cross_module_type_of_below_alias/Main.res:4:3-16):
+    type t = Other
+  
+  Expected declaration (/.../fixtures/Cross_module_type_of_below_alias/Lib.res:3:5-14):
+    type t = Lib.M.I.t = T

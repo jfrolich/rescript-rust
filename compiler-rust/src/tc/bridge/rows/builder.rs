@@ -36,7 +36,7 @@ pub(super) struct Builder<'b, 'a> {
     imports: Vec<Option<(Path, Arc<ValueDescription>)>>,
     /// The externals that `async` and `await` call, by `promises::Primitive`.
     pub(super) promises: [Option<Arc<ValueDescription>>; 2],
-    /// By member, once an exception is asked for: the binder of one of the unit or a
+    /// By row of `Decls::extensions`, once an exception is asked for: the binder of one of the unit or a
     /// predefined one, else [`NONE`], and the description once it is made, with what
     /// `ended` was then.
     pub(super) exceptions: Vec<(u32, u32, Option<Arc<ConstructorDescription>>)>,
