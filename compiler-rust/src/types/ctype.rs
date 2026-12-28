@@ -4028,7 +4028,9 @@ fn resolve_type_item_through_env_uncached<'a>(
         // `Zoom.t`), while the queried access path remains `ZoomT.t`.
         let alias_target_for_strengthening = if strengthen_alias_types {
             let mut persistent_env = in_process_module_resolution_env(ctx);
-            // `None` for a module that is no alias, nor below one.
+            // `None` for a module that is no alias, nor below one. The view of
+            // a unit gives a type further below its alias (`A.D1.D2.t` after
+            // `module A = Unit`) without the manifest OCaml's has.
             Some(super::env_lazy::end_of_aliases(
                 module_path,
                 env,
@@ -4040,48 +4042,19 @@ fn resolve_type_item_through_env_uncached<'a>(
             None
         };
 
-        let queried_type_path = Path::pdot(qualified_module_path, type_name.to_string());
-        let self_manifest = resolved_decl.type_manifest.is_some_and(|manifest| {
-            let manifest = ctx.repr(manifest);
-            let manifest_desc = ctx.get_desc(manifest);
-            matches!(
-                &*manifest_desc,
-                TypeDesc::Tconstr {
-                    path: manifest_path, ..
-                } if manifest_path.same(&queried_type_path)
-            )
-        });
-        if self_manifest {
-            if let Some(target_path) = alias_target_for_strengthening.as_ref() {
-                // OCaml compiler/ml/env.ml:1438-1444 scrapes `Mty_alias`
-                // with the alias target path before compiler/ml/mtype.ml:55-70
-                // strengthens abstract type manifests; compiler/ml/env.ml:1513-1552
-                // then prefixes the visible component lookup path separately.
-                // Rust may already be holding that visible, self-manifested
-                // component decl, so rewrite this alias-scrape case to the
-                // target manifest without changing general strengthening.
-                let mut target_decl = resolved_decl.clone();
-                target_decl.type_manifest = Some(ctx.new_generic_constr(
-                    Path::pdot(*target_path, id.name()),
-                    resolved_decl.type_params.clone(),
-                ));
-                target_decl.type_path = Some(queried_type_path);
-                if matches!(
-                    resolved_decl.type_kind,
-                    crate::types::TypeKind::TypeAbstract
-                ) {
-                    target_decl.type_private = PrivateFlag::Public;
-                }
-                return Some((id, super::decl::TypeDeclarationRef::owned(target_decl)));
-            }
-            // Only strengthening makes a declaration its own manifest, with
-            // the path of the alias it goes through.
-            debug_assert!(
-                !strengthen_alias_types,
-                "{} is its own manifest and no alias",
-                queried_type_path.name()
-            );
-        }
+        // A declaration read through an alias has the module the alias ends at
+        // in its manifest, never itself.
+        debug_assert!(
+            !resolved_decl.type_manifest.is_some_and(|manifest| {
+                let own = Path::pdot(qualified_module_path, type_name.to_string());
+                matches!(
+                    &*ctx.get_desc(ctx.repr(manifest)),
+                    TypeDesc::Tconstr { path, .. } if path.same(&own)
+                )
+            }),
+            "{} is its own manifest",
+            path.name()
+        );
         if let Some(target_path) = alias_target_for_strengthening.as_ref() {
             return Some((
                 id,

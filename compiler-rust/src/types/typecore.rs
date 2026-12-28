@@ -26735,15 +26735,18 @@ fn build_functor_application_components(
         applied_path = Path::papply(applied_path, *arg_path);
     }
 
+    // The body of a functor is no alias (compiler/ml/typemod.ml:1280-1293).
+    debug_assert!(
+        !matches!(applied_mty, crate::types::decl::ModuleType::MtyAlias(..)),
+        "an alias has components of its own"
+    );
     let (raw_sig, resolved_name) = match &applied_mty {
         crate::types::decl::ModuleType::MtySignature(sig) => ((**sig).clone(), None),
         _ => env.resolve_module_type(&applied_mty, pers_env, ctx, cache_mode)?,
     };
-    let last_alias = end_of_alias_type(&applied_mty, env, pers_env, ctx);
     let sig = qualify_resolved_signature_for_local_components(
         module_path,
         &applied_mty,
-        last_alias.as_ref(),
         &raw_sig,
         resolved_name.as_deref(),
         pers_env,
@@ -27390,15 +27393,16 @@ fn rewrite_alias_pdot_target(
     rewrite_flattened_alias_head_prefixes(sig, target, access_path, pers_env.as_ref(), ctx);
 }
 
-fn qualify_resolved_signature_for_access_path_inner(
+/// `resolved_sig`, the signature `mty` resolves to, with the names its items
+/// have at `access_path`. That of an alias is not strengthened yet
+/// ([`super::env_lazy::strengthen_scraped_signature`]).
+pub(crate) fn qualify_resolved_signature_for_local_components(
     access_path: &Path,
     mty: &crate::types::decl::ModuleType,
-    last_alias: Option<&Path>,
     resolved_sig: &crate::types::decl::Signature,
     resolved_name: Option<&str>,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-    force_generalize_values: bool,
 ) -> crate::types::decl::Signature {
     let should_rebind_direct_type_family = should_rebind_direct_sig_type_family(mty, access_path);
     let access_path_has_local_root = matches!(path_root_module(access_path).view(), crate::types::path::PathView::Pident(id) if !id.is_persistent() && id.stamp() != 0);
@@ -27581,71 +27585,12 @@ fn qualify_resolved_signature_for_access_path_inner(
     }
     crate::cmi::persistent_env::substitute_type_paths_in_sig(&sig, access_path, ctx);
     crate::cmi::persistent_env::substitute_sig_decl_paths_in_place(&mut sig, access_path, ctx);
-    if let Some(last_alias) = last_alias {
-        super::env_lazy::strengthen_scraped_signature(&mut sig, access_path, last_alias, ctx);
-    }
-    if force_generalize_values {
-        crate::types::ctype::force_generalize_signature_values(ctx, &sig);
-    }
     sig
 }
 
-pub(crate) fn qualify_resolved_signature_for_access_path(
-    access_path: &Path,
-    mty: &crate::types::decl::ModuleType,
-    last_alias: Option<&Path>,
-    resolved_sig: &crate::types::decl::Signature,
-    resolved_name: Option<&str>,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> crate::types::decl::Signature {
-    qualify_resolved_signature_for_access_path_inner(
-        access_path,
-        mty,
-        last_alias,
-        resolved_sig,
-        resolved_name,
-        pers_env,
-        ctx,
-        true,
-    )
-}
-
-pub(crate) fn qualify_resolved_signature_for_local_components(
-    access_path: &Path,
-    mty: &crate::types::decl::ModuleType,
-    last_alias: Option<&Path>,
-    resolved_sig: &crate::types::decl::Signature,
-    resolved_name: Option<&str>,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> crate::types::decl::Signature {
-    qualify_resolved_signature_for_access_path_inner(
-        access_path,
-        mty,
-        last_alias,
-        resolved_sig,
-        resolved_name,
-        pers_env,
-        ctx,
-        false,
-    )
-}
-
-/// Where the alias `mty` ends ([`super::env_lazy::end_of_aliases`], with its
-/// cost); `None` for a module type that is no alias.
-pub(super) fn end_of_alias_type(
-    mty: &crate::types::decl::ModuleType,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> Option<Path> {
-    let crate::types::decl::ModuleType::MtyAlias(_, target) = mty else {
-        return None;
-    };
-    Some(super::env_lazy::end_of_aliases(target, env, pers_env, ctx))
-}
-
+/// The signature of a module of type `mty` with its items at `access_path`.
+/// `mty` is no alias: `build_local_module_components` (`env_lazy.rs`) names what
+/// is read through one. Cost: one copy of the signature.
 pub(crate) fn build_qualified_signature_for_access_path(
     env: &Env,
     access_path: &Path,
@@ -27654,17 +27599,21 @@ pub(crate) fn build_qualified_signature_for_access_path(
     ctx: &crate::types::context::TypeContext,
     cache_mode: ComponentLookupApi,
 ) -> Option<crate::types::decl::Signature> {
+    debug_assert!(
+        !matches!(mty, crate::types::decl::ModuleType::MtyAlias(..)),
+        "an alias has components of its own"
+    );
     let (sig, resolved_name) = env.resolve_module_type(mty, pers_env, ctx, cache_mode)?;
-    let last_alias = end_of_alias_type(mty, env, pers_env, ctx);
-    Some(qualify_resolved_signature_for_access_path(
+    let sig = qualify_resolved_signature_for_local_components(
         access_path,
         mty,
-        last_alias.as_ref(),
         &sig,
         resolved_name.as_deref(),
         pers_env,
         ctx,
-    ))
+    );
+    crate::types::ctype::force_generalize_signature_values(ctx, &sig);
+    Some(sig)
 }
 
 fn lookup_pident_module_for_path<'a>(
@@ -27918,6 +27867,10 @@ fn build_module_signature_for_path(
                 pers_env,
                 ctx,
             )?;
+            debug_assert!(
+                !matches!(md.md_type, crate::types::decl::ModuleType::MtyAlias(..)),
+                "an alias has components of its own"
+            );
             let (sig, resolved_name) =
                 env.resolve_module_type(&md.md_type, pers_env, ctx, cache_mode)?;
             let mut sig = copy_lookup_signature_for_subst(&sig, ctx);
@@ -27945,56 +27898,6 @@ fn build_module_signature_for_path(
                         &prefix_target,
                         ctx,
                     );
-                }
-            }
-            if let crate::types::decl::ModuleType::MtyAlias(_, ref target) = md.md_type {
-                if !target.same(&access_path) {
-                    match target.view() {
-                        PathView::Pdot(..) => {
-                            let rewrite_target = std::sync::Arc::new(access_path);
-                            crate::cmi::persistent_env::rewrite_sig_by_path_prefix(
-                                &sig,
-                                target,
-                                &rewrite_target,
-                                ctx,
-                            );
-                            crate::cmi::persistent_env::rewrite_sig_paths_by_path_prefix(
-                                &mut sig,
-                                target,
-                                &rewrite_target,
-                                ctx,
-                            );
-                            rewrite_flattened_alias_head_prefixes(
-                                &mut sig,
-                                target,
-                                &access_path,
-                                pers_env.as_ref(),
-                                ctx,
-                            );
-                        }
-                        PathView::Pident(alias_id) => {
-                            let prefix_target = std::sync::Arc::new(access_path);
-                            crate::cmi::persistent_env::rewrite_module_prefix_in_sig(
-                                &sig,
-                                alias_id,
-                                &prefix_target,
-                                ctx,
-                            );
-                            crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig(
-                                &mut sig,
-                                alias_id,
-                                &prefix_target,
-                                ctx,
-                            );
-                            rewrite_alias_pident_child_prefixes(
-                                &mut sig,
-                                target,
-                                &access_path,
-                                ctx,
-                            );
-                        }
-                        PathView::Papply(_, _) => {}
-                    }
                 }
             }
             crate::cmi::persistent_env::substitute_type_paths_in_sig(&sig, &access_path, ctx);
@@ -28032,14 +27935,6 @@ fn build_module_signature_for_path(
                         }
                     },
                 )?;
-            }
-            if let Some(last_alias) = end_of_alias_type(&md.md_type, env, pers_env, ctx) {
-                super::env_lazy::strengthen_scraped_signature(
-                    &mut sig,
-                    &access_path,
-                    &last_alias,
-                    ctx,
-                );
             }
             Some((access_path, sig))
         }

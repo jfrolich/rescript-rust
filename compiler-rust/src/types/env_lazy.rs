@@ -2056,23 +2056,31 @@ pub(super) fn end_of_aliases(
 /// manifest is no name of the item it belongs to.
 ///
 /// Cost: one step an item.
-pub(super) fn strengthen_scraped_signature(
+fn strengthen_scraped_signature(
     sig: &mut Signature,
-    access_path: &Path,
     last: &Path,
     ctx: &super::context::TypeContext,
 ) {
-    // The unit `Belt_Id` can be bound as an alias of `Belt.Id`, which is an
-    // alias of the unit.
-    let last = match access_path.view() {
-        PathView::Pident(id) if id.is_persistent() => access_path,
-        _ => last,
-    };
     super::decl::drop_rows_of_strengthened(sig);
     strengthen_view_types(sig, &Arc::new(*last), ctx);
     super::typecore::strengthen_sig_module_decls_for_module_access_path(sig, last, ctx);
 }
 
+/// The components of `stored`, whose items get their names here. After
+/// `module Q = Lib.M`, in this order:
+///
+/// 1. An item `t` of `Q` is `Q.t`: it is named from the path it is read at,
+///    however many aliases that path stands for (`prefix_idents`,
+///    compiler/ml/env.ml:1506-1555).
+/// 2. `Q.t` has the manifest `Lib.M.t`, from the module the aliases end at
+///    ([`end_of_aliases`]) and none on the way (`scrape_alias`,
+///    compiler/ml/env.ml:1487-1499). The manifest is what a value keeps when
+///    `Q` goes out of scope (`update_level`, compiler/ml/ctype.ml:591-596).
+/// 3. A module `I` of `Q` is the alias `Lib.M.I` (`strengthen_decl`,
+///    compiler/ml/mtype.ml:96-100). By the same rules its item `u` is `Q.I.u`,
+///    and the `t` around it is `Lib.M.t`, not `Q.t`.
+///
+/// Cost: one copy of the signature, and one step an item.
 fn build_local_module_components(
     stored: &StoredModuleComponents,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
@@ -2081,14 +2089,28 @@ fn build_local_module_components(
 ) -> Option<QualifiedModuleComponents> {
     let env = stored.seed_env.as_ref();
     let access_path = &stored.access_path;
-    let placed = placed_alias_decl(stored);
+    let mut placed = placed_alias_decl(stored);
+    let declared = placed.as_ref().unwrap_or(&stored.module_decl);
+    // The signature is read where the aliases end too: read through an alias on
+    // the way, a loaded one would name its items from that alias.
+    let last_alias = match &declared.md_type {
+        ModuleType::MtyAlias(presence, target) => {
+            let presence = *presence;
+            let end = end_of_aliases(target, env, pers_env, ctx);
+            placed = Some(ModuleDeclaration {
+                md_type: ModuleType::MtyAlias(presence, Arc::new(end)),
+                ..stored.module_decl.clone()
+            });
+            Some(end)
+        }
+        _ => None,
+    };
     let md = placed.as_ref().unwrap_or(&stored.module_decl);
     let parent_substitution_context = stored
         .parent_context
         .as_ref()
         .map(|parent| (parent.path(), parent.signature().as_slice()));
     let source_prefix = stored.source_prefix.get();
-    let last_alias = super::typecore::end_of_alias_type(&md.md_type, env, pers_env, ctx);
     // The unit or the module of a unit that `scrape_alias` ends at: a loaded
     // signature names its items from there (`B.H.t`), and not from an alias it
     // is reached through (`B.X`, `Z`), where those of a module of this
@@ -2284,8 +2306,6 @@ fn build_local_module_components(
     let mut qualified_sig = crate::types::typecore::qualify_resolved_signature_for_local_components(
         access_path,
         &md.md_type,
-        // Strengthened below, when every name has its path.
-        None,
         &raw_sig,
         resolved_name.as_deref(),
         pers_env,
@@ -2370,12 +2390,7 @@ fn build_local_module_components(
         let placed = stored.parent_context.as_ref().and_then(|around| {
             crate::cmi::enclosing_names::qualify(last, &mut |id| around.place(id))
         });
-        strengthen_scraped_signature(
-            &mut qualified_sig,
-            access_path,
-            placed.as_ref().unwrap_or(last),
-            ctx,
-        );
+        strengthen_scraped_signature(&mut qualified_sig, placed.as_ref().unwrap_or(last), ctx);
     }
 
     let qualified_sig = Arc::new(qualified_sig);
@@ -2432,10 +2447,8 @@ fn build_local_module_components(
                     // path that starts at a module still being built is not
                     // bound there.
                     //
-                    // Below an alias of `M` both are the alias `M.I`
-                    // ([`strengthened_child_env_decl`]): the components of
-                    // `I` then name the items around it from `M`, and only
-                    // its own from the access path.
+                    // Below an alias of `M` both are the alias `M.I`: rule 3
+                    // of this function.
                     let stored = Rc::new(StoredModuleComponents::new_with_parent_context(
                         working_env.clone(),
                         child_access_path,

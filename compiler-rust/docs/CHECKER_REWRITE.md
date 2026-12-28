@@ -14203,6 +14203,19 @@ under every spelling. `ForeignTypes::named_in` asks whether the walk of the
 published path reads from the signature the spelling lists before it meets
 an alias.
 
+Three rules of OCaml give every name read through an alias. After
+`module Q = Lib.M`:
+
+1. An item `t` is `Q.t`: it is named from the path it is read at
+   (`prefix_idents`, compiler/ml/env.ml:1506-1555), and is published so.
+2. Its manifest is `Lib.M.t`, from the module the aliases end at and none on
+   the way (`scrape_alias`, compiler/ml/env.ml:1487-1499). A value has that
+   name only once `Q` is out of scope (`update_level`,
+   compiler/ml/ctype.ml:591-596).
+3. A module `I` is the alias `Lib.M.I` (`strengthen_decl`,
+   compiler/ml/mtype.ml:96-100). Its item `u` is `Q.I.u`; the `t` that `I`
+   names from around itself is `Lib.M.t`, not `Q.t`.
+
 **F4. The tables.** Dense but for one.
 
 | Question | Table | Key | Cost |
