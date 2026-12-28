@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/record_spread_other_number_of_arguments.res[0m:[2m4:1-23[0m
+
+  2 [2m│[0m type q<'a> = p<int, 'a>
+  3 [2m│[0m 
+  [1;31m4[0m [2m│[0m [1;31mtype t = {...q<string>}[0m
+  5 [2m│[0m 
+
+  A type variable is unbound in this type declaration.
+In field x: 'a the variable 'a is unbound
