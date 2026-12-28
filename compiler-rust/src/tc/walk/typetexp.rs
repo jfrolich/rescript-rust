@@ -556,7 +556,8 @@ impl Annot<'_> {
     ///   (`Env.lookup_type` marks it used; inside a recursive group the use
     ///   waits for the declaration it stands in).
     /// - *Type index.* The payload of the binder, or
-    ///   `ForeignTypes::enter` of another unit's declaration, with the
+    ///   `ForeignTypes::enter` of another unit's declaration, noted in
+    ///   `ForeignTypes::named` as a read of the unit, with the
     ///   spelling of its module when the path goes through an alias, and
     ///   `ForeignTypes::own_type` of one of this unit read through an alias.
     ///
@@ -629,6 +630,7 @@ impl Annot<'_> {
                 let type_index = foreign
                     .enter(self.c, declared, self.scopes, self.units, named)
                     .map_err(Stop::Declined)?;
+                foreign.named.push(type_index);
                 Ok((found.item.0, type_index))
             }
             _ => unreachable!("{NOT_A_FRAME}"),

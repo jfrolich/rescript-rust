@@ -876,7 +876,7 @@ impl std::ops::DerefMut for BuildCommandState {
 #[derive(Debug, Default)]
 pub struct PendingReads {
     pub resolved: rescript_compiler::cmi::item_deps::ResolvedReads,
-    /// Units read only at module level (the modules the generated code may
-    /// require).
+    /// Units read only at module level: those the JS backend may ask about
+    /// (`InProcessPreJsCompileResult::backend_units`).
     pub module_level: Vec<rescript_compiler::name::Name>,
 }

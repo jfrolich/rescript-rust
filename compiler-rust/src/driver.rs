@@ -626,6 +626,7 @@ where
         has_interface: matches!(items, Items::Implementation(_))
             && unit.has_interface.unwrap_or_else(|| source_has_interface(unit.options, filename)),
         keep_locations: options.keep_locs,
+        transparent_modules: options.transparent_modules,
         warnings: &unit_warning_config(unit, &options),
         opens: Opens {
             nopervasives: file_config.nopervasives(unit.options),
@@ -9524,9 +9525,13 @@ pub struct InProcessPreJsCompileResult {
     pub derived_census: Option<Box<crate::derived_census::Census>>,
     /// The unit's Lambda program, or None when compilation stopped after typing.
     pub lowered_lambda: Option<crate::lambda::arena::LamProgram>,
-    /// The modules the program references, whose `.cmj` metadata the JS
-    /// backend may read.
+    /// The modules the program references (`required_modules`,
+    /// compiler/core/lam_compile_main.ml:257-284).
     pub possible_required_modules: AHashSet<ModuleId>,
+    /// The units the program's dynamic imports name, one entry per import.
+    /// `required_modules` leaves them out, and so must
+    /// `possible_required_modules`: a unit in it is imported for its effects.
+    pub imported_units: Vec<crate::name::Name>,
     /// The paths through module fields to the nested `make` functions the
     /// final signature exports (`Translmod.flat_make_paths`).
     pub flat_make_paths: Vec<crate::lambda::FlatMakePath>,
@@ -9574,6 +9579,22 @@ pub struct InProcessPreJsCompileResult {
     /// The collector the check of this unit reports to
     /// ([`CompilerOptions::derived_differences`]).
     pub derived_differences: Option<DerivedDifferences>,
+}
+
+impl InProcessPreJsCompileResult {
+    /// The units whose `.cmj` metadata the JS backend may read: it must not run
+    /// before theirs is final. A dynamic import counts, for its unit is asked
+    /// whether it is pure (`populate_required_modules`,
+    /// compiler/core/lam_compile_env.ml:146-153). For the units that an inlined
+    /// body names see `ModuleRegistry::running_units_behind`.
+    /// Cost: one step per module referenced and per dynamic import. A unit can
+    /// come more than once.
+    pub fn backend_units(&self) -> impl Iterator<Item = crate::name::Name> + '_ {
+        self.possible_required_modules
+            .iter()
+            .map(|module| module.id.name_atom())
+            .chain(self.imported_units.iter().copied())
+    }
 }
 
 /// The `.cmj` metadata of an in-process compile, available after the JS
@@ -10799,6 +10820,10 @@ where
 
 /// Who reads every type of a typed tree, or how a type is written. Only today's checker
 /// gives that, but for [`TreeReader::GenType`]; the name is the reason logged as `tc-kept`.
+///
+/// Before a dump or a tool may read a tree of the new checker, tests have to look at what
+/// only they read: the types of the nodes, and of an `open`, an item or local, its
+/// attributes and whether it is `open!`. No test notices today when those are wrong.
 #[derive(Clone, Copy, Debug)]
 enum TreeReader {
     /// GenType, for a unit with an annotation or one that such a unit reaches: how its type
@@ -11480,7 +11505,7 @@ fn compile_until_js(
     #[cfg(test)]
     checker_probe::set_types(|| crate::types::node_types::of_structure(
         type_ctx,
-        &tctx.typed,
+        (&tctx.typed, arena),
         &typed_structure,
         options.gentype_config.is_some(),
     ));
@@ -11490,6 +11515,7 @@ fn compile_until_js(
             &tctx.typed,
             &typed_structure,
             &tctx.command_line_opens,
+            &tctx.named_types,
         )
     } else {
         Vec::new()
@@ -11711,6 +11737,7 @@ fn compile_until_js(
         raw_warnings,
         raw_diagnostic,
         raw_possible_required_modules,
+        imported_units,
         flat_make_paths,
         lam_locs,
     ) = match crate::timing::measure(crate::timing::Phase::Lambda, || {
@@ -11773,6 +11800,7 @@ fn compile_until_js(
         let raw_warnings = raw_converter.take_warnings();
         let raw_diagnostic = raw_converter.take_diagnostic();
         let possible_required_modules = raw_converter.take_possible_required_modules();
+        let imported_units = raw_converter.take_imported_units();
         let flat_make_paths = raw_converter.take_flat_make_paths();
         let lam_locs = raw_converter.take_lam_locs();
         tctx.derived_census = raw_converter.derived_census.take();
@@ -11782,6 +11810,7 @@ fn compile_until_js(
             raw_warnings,
             raw_diagnostic,
             possible_required_modules,
+            imported_units,
             flat_make_paths,
             lam_locs,
         ))
@@ -11971,6 +12000,7 @@ fn compile_until_js(
         derived_census: tctx.derived_census.take(),
         lowered_lambda: Some(lowered_lambda),
         possible_required_modules,
+        imported_units,
         flat_make_paths,
         ident_stamp_at_js_boundary,
         file_directives: Vec::new(),
@@ -12407,7 +12437,7 @@ pub fn typecheck_preprocessed_signature_in_process(
     #[cfg(test)]
     checker_probe::set_types(|| crate::types::node_types::of_signature(
         type_ctx,
-        &tctx.typed,
+        (&tctx.typed, arena),
         &typed_signature,
         options.gentype_config.is_some(),
     ));
@@ -12417,6 +12447,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             &tctx.typed,
             &typed_signature,
             &tctx.command_line_opens,
+            &tctx.named_types,
         )
     } else {
         Vec::new()

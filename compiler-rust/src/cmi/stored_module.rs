@@ -131,7 +131,9 @@ impl StoredCore {
         if let Ok(relative) = self.info.source_path.strip_prefix(from) {
             self.info.source_path = std::sync::Arc::new(to.join(relative));
         }
-        std::sync::Arc::make_mut(&mut self.info.cmj_export_lambdas).rebase_stored_paths(from, to);
+        if let Some(facts) = &mut self.info.backend_facts {
+            std::sync::Arc::make_mut(&mut facts.cmj_export_lambdas).rebase_stored_paths(from, to);
+        }
     }
 }
 

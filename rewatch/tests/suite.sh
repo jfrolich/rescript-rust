@@ -108,6 +108,7 @@ fi
 ./compile/16-snapshots-unchanged.sh &&
 ./compile/33-warning-place-in-another-file.sh &&
 ./compile/34-source-map-of-inlined-code.sh &&
+./compile/35-dynamic-import-waits-for-its-unit.sh &&
 ./compile/35-npm-alias.sh &&
 
 # GenType tests
@@ -138,6 +139,9 @@ fi
 ./watch/32-watch-unit-changes-road.sh &&
 ./watch/33-watch-gentype-road.sh &&
 ./watch/34-watch-gentype-dependency.sh &&
+./watch/35-watch-folders.sh &&
+./watch/36-watch-filter.sh &&
+./watch/37-watch-nested-source-folder.sh &&
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&

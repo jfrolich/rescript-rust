@@ -151,8 +151,8 @@ impl<'a> Walker<'a> {
     ) -> Result<Flow, Stop> {
         let (fields, _) = self.record_of(node);
         let loc = self.location(node);
-        if !fields.is_empty() && walk.expected.0 != NONE {
-            self.no_record_on_dict(walk.expected, loc)?;
+        if walk.expected.0 != NONE {
+            self.no_record_on_dict(walk.expected, fields.is_empty(), loc)?;
         }
         self.push_frame(node, FrameKind::Record, walk);
         self.w.values.extend_from_slice(&[
@@ -479,6 +479,9 @@ impl<'a> Walker<'a> {
     ) -> Result<Option<Flow>, Stop> {
         self.w.values[base + FLAGS] &= typed.flags | SPREAD_EXPANSIVE;
         let attempt = Attempt::of(self.w.values[base + ATTEMPT]);
+        if attempt != Attempt::Second {
+            self.leave_argument(value, typed.ty, Ty(self.w.values[base + FIELD]))?;
+        }
         if attempt == Attempt::Only {
             return Ok(None);
         }
@@ -568,7 +571,7 @@ impl<'a> Walker<'a> {
             };
             let loc = self.location(open.node);
             // 3111, with the place of the whole.
-            self.no_record_on_dict(child.ty, loc)?;
+            self.no_record_on_dict(child.ty, false, loc)?;
             debug_assert!(!self.record_of(open.node).0.is_empty(), "{source:?}");
             return self.choose_labels(open.node, false);
         }

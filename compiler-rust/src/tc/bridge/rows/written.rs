@@ -8,7 +8,7 @@ use super::super::super::walk::typetexp::arrow_params;
 use super::super::forms::{Written, asked, written};
 use super::builder::Builder;
 use crate::parse_arena::{CoreTypeIdx, StrIdx};
-use crate::parser::ast;
+use crate::parser::ast::{self, ObjectField, RowField};
 use crate::types::typecore::convert_arg_label_for_ctx;
 use crate::types::typedtree::{ArrowArg, EnvRef, TCoreTypeIdx, TypedCoreType, TypedCoreTypeDesc};
 
@@ -21,17 +21,15 @@ enum Task {
 }
 
 impl Builder<'_, '_> {
-    /// The parameters of a declaration and its manifest. The variances are the caller's.
-    pub(super) fn written_types(
-        &mut self,
-        tree: &ast::TypeDeclaration,
-    ) -> (Vec<TCoreTypeIdx>, Option<TCoreTypeIdx>) {
+    /// The parameters of a declaration. The variances are the caller's.
+    pub(super) fn written_params(&mut self, tree: &ast::TypeDeclaration) -> Vec<TCoreTypeIdx> {
         let params = tree.ptype_params.iter();
-        let params = params.map(|&(param, _)| self.written_type(param)).collect();
-        (
-            params,
-            tree.ptype_manifest.map(|root| self.written_type(root)),
-        )
+        params.map(|&(param, _)| self.written_type(param)).collect()
+    }
+
+    /// The manifest of a declaration.
+    pub(super) fn written_manifest(&mut self, tree: &ast::TypeDeclaration) -> Option<TCoreTypeIdx> {
+        tree.ptype_manifest.map(|root| self.written_type(root))
     }
 
     /// The type written at `root`, as `transl_type_aux` (typetexp.ml:281-588) gives it.
@@ -62,6 +60,24 @@ impl Builder<'_, '_> {
                         Written::Alias(body, _) | Written::Poly(_, body) => {
                             tasks.push(Task::Open(body));
                         }
+                        Written::Variant(fields, ..) => {
+                            for field in fields {
+                                match field {
+                                    RowField::Rtag(_, _, _, groups) => {
+                                        let types = groups.iter().flat_map(|group| &group.txt);
+                                        tasks.extend(types.map(|&part| Task::Open(part)));
+                                    }
+                                    RowField::Rinherit(part) => tasks.push(Task::Open(*part)),
+                                }
+                            }
+                        }
+                        Written::Object(fields, _) => {
+                            tasks.extend(fields.iter().map(|field| match field {
+                                ObjectField::Otag(.., part) | ObjectField::Oinherit(part) => {
+                                    Task::Open(*part)
+                                }
+                            }));
+                        }
                     }
                     tasks[first..].reverse();
                 }
@@ -69,7 +85,7 @@ impl Builder<'_, '_> {
                     let core = parsed.get_core_type(node);
                     let desc = self.written_desc(node, &core.ptyp_desc, &mut made);
                     let ty = self.held.annotations[node.0 as usize].ty;
-                    let ty = self.types.convert(ty);
+                    let ty = self.types.convert_placed(ty);
                     made.push(self.typed.push_core_type(TypedCoreType {
                         ctyp_desc: desc,
                         ctyp_type: ty,
@@ -129,7 +145,7 @@ impl Builder<'_, '_> {
                 }
                 let types = self.typed.push_core_type_list(&made[first..]);
                 made.truncate(first);
-                let path = self.types.path(type_index);
+                let path = self.types.path_placed(type_index);
                 TypedCoreTypeDesc::Ttyp_constr(path, lid, types)
             }
             Written::Alias(_, name) => {
@@ -139,6 +155,30 @@ impl Builder<'_, '_> {
             Written::Poly(names, _) => {
                 let names = names.iter().map(|name| text(name.txt)).collect();
                 TypedCoreTypeDesc::Ttyp_poly(names, made.pop().expect("the body"))
+            }
+            Written::Variant(fields, closed, labels) => {
+                let children = fields.iter().map(|field| match field {
+                    RowField::Rtag(_, _, _, groups) => {
+                        groups.iter().map(|group| group.txt.len()).sum()
+                    }
+                    RowField::Rinherit(_) => 1,
+                });
+                let first = made.len() - children.sum::<usize>();
+                let mut types = made.drain(first..);
+                let fields = fields
+                    .iter()
+                    .map(|field| self.written_tag(field, &mut types));
+                let fields = fields.collect();
+                let labels = labels.map(|labels| labels.iter().map(|it| it.to_string()).collect());
+                TypedCoreTypeDesc::Ttyp_variant(fields, closed, labels)
+            }
+            Written::Object(fields, closed) => {
+                let types = made.drain(made.len() - fields.len()..);
+                let fields = fields
+                    .iter()
+                    .zip(types)
+                    .map(|(field, made)| self.written_field(field, made));
+                TypedCoreTypeDesc::Ttyp_object(fields.collect(), closed)
             }
         }
     }

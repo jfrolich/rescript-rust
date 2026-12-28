@@ -364,6 +364,9 @@ pub struct Unit<'a> {
     pub has_interface: bool,
     /// `Clflags.keep_locs`: what it publishes says where it is written.
     pub keep_locations: bool,
+    /// `Clflags.transparent_modules` (`-no-alias-deps`): `module N = U` does not read the unit
+    /// `U` (compiler/ml/env.ml:1136).
+    pub transparent_modules: bool,
     /// Which warnings are on when it begins; its attributes change them.
     pub warnings: &'a WarningConfig,
     pub opens: Opens<'a>,
@@ -519,6 +522,7 @@ impl Worker {
         debug_assert!(self.w.groups.is_empty(), "the unit before is forgotten");
         scan_unit(unit).map_err(Stop::Declined)?;
         self.scopes.warning_sets.start(unit.warnings.clone());
+        self.scopes.transparent_modules = unit.transparent_modules;
         self.scopes.enter();
         let own = self.scopes.names.intern(unit.name);
         self.scopes.hide_unit(own);

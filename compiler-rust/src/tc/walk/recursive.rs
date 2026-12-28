@@ -11,6 +11,7 @@ use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind,
 use super::super::unit::{Item, Items};
 use super::super::{Declined, Stop};
 use super::attributes::Messages;
+use super::raw::raw_code;
 use super::typetexp::arrow_params;
 use super::{COPIED, ErrorKind, UNUSED, Walker, rules};
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, ModExprIdx, ParseArena, PatIdx};
@@ -702,7 +703,7 @@ impl<'a> Walker<'a> {
                 ExpressionDesc::Pexp_letexception(parts) => parts.1,
                 // The code of a `%raw` is called.
                 ExpressionDesc::Pexp_letmodule(parts)
-                    if self.is_raw(&parts.0, parts.1, parts.2) =>
+                    if raw_code(arena, parts).is_some() =>
                 {
                     return true;
                 }
@@ -1018,7 +1019,7 @@ impl<'a> Walker<'a> {
             // What a use of `M.x` is needs the use of the whole of `M` (`path`,
             // compiler/ml/rec_check.ml:368), which nothing keeps yet.
             ExpressionDesc::Pexp_letmodule(parts) => {
-                if self.is_raw(&parts.0, parts.1, parts.2) {
+                if raw_code(arena, parts).is_some() {
                     return Ok(());
                 }
                 if makes_values(arena, parts.1) {
