@@ -379,6 +379,10 @@ pub const META_BUILD_OK: &str = "build_ok";
 /// the build that recorded it, relative to the package, one per line (see
 /// `incremental::expected_outputs`).
 pub const META_OUTPUTS: &str = "outputs";
+/// The root packages that built the package, one a line: the hash of the text
+/// of the root's configuration at its last build, and the path of that file
+/// (see `incremental::RootConfigs`).
+pub const META_ROOT_CONFIGS: &str = "root_configs";
 
 /// Run SQLite's process-wide initialization once, before any connection is
 /// opened. Opening the per-package databases from several worker threads at

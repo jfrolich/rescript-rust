@@ -89,10 +89,7 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
     let digests = build::incremental::UnitDigests::of_compiled(build_state);
     crate::build::phase_mark("record-digests");
     let compiles = build::incremental::CompileRecords::lock(build_state);
-    let root_args = build::compiler_info::root_args(
-        build_state.get_root_config(),
-        build_state.source_map_command,
-    );
+    let source_map_args = build::compiler_info::source_map_args(build_state);
     build_state
         .packages
         .par_iter()
@@ -100,7 +97,7 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
             let mut record =
                 build::incremental::current_record(build_state, &compiles, package_name, &digests);
             if let Some(entries) =
-                build::compiler_info::recorded_entries(build_state, package, &root_args)
+                build::compiler_info::recorded_entries(build_state, package, &source_map_args)
             {
                 for (key, value) in entries {
                     record.meta.insert(key.to_string(), value);

@@ -422,7 +422,9 @@ fn initialize_build_with_mode(
     }
     phase_mark("init:packages-make");
 
-    let root_args = compiler_info::root_args(project_context.get_root_config(), source_map_command);
+    let source_map_args = project_context
+        .get_root_config()
+        .get_source_map_args(source_map_command);
     // Read before `verify_compiler_info` may clean a package's build state.
     let metas = compiler_info::read_metas(&packages);
     let recorded_outputs = if check_only {
@@ -434,14 +436,18 @@ fn initialize_build_with_mode(
     // A check writes nothing, so it leaves them and reads no record of theirs.
     let (compiler_check, unreadable_records) = if check_only {
         let mismatched =
-            compiler_info::mismatched_packages(&packages, &compiler, &root_args, &metas)
+            compiler_info::mismatched_packages(&packages, &compiler, &source_map_args, &metas)
                 .into_iter()
                 .map(|package| package.name.clone())
                 .collect();
         (None, mismatched)
     } else {
-        let check =
-            compiler_info::verify_compiler_info_with(&packages, &compiler, &root_args, &metas);
+        let check = compiler_info::verify_compiler_info_with(
+            &packages,
+            &compiler,
+            &source_map_args,
+            &metas,
+        );
         (Some(check), ahash::AHashSet::new())
     };
 

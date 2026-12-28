@@ -252,13 +252,28 @@ pub fn current_record(
     let changed =
         previous.and_then(|previous| changed_modules(build_state, compiles, package_name, previous));
     record.partial = changed.is_some();
+    let root = build_state.get_root_config();
+    let mut root_configs = previous.map(RootConfigs::recorded).unwrap_or_default();
     // The outputs follow from the sources, which a partial record keeps, and
-    // the configurations, which are those of the record (see `compiler_info`).
-    let outputs = previous
+    // the configurations of the package and of the root. Those of the package
+    // are of the record (see `compiler_info`).
+    let recorded = previous
         .filter(|previous| record.partial && previous.clean)
-        .and_then(|previous| previous.state.meta.get(state_db::META_OUTPUTS).cloned())
-        .unwrap_or_else(|| expected_outputs(build_state, package_name).join("\n"));
-    record.meta.insert(state_db::META_OUTPUTS.to_string(), outputs);
+        .and_then(|previous| previous.state.meta.get(state_db::META_OUTPUTS));
+    let outputs = match (recorded, root_configs.state_of(root)) {
+        (Some(recorded), RootState::AsRead) => recorded.clone(),
+        // The first build from this root leaves what the others made.
+        (Some(recorded), RootState::Unknown) if root_configs.any_exists() => recorded.clone(),
+        _ => expected_outputs(build_state, package_name).join("\n"),
+    };
+    root_configs.set(root);
+    record.meta.insert(
+        state_db::META_ROOT_CONFIGS.to_string(),
+        root_configs.encode(),
+    );
+    record
+        .meta
+        .insert(state_db::META_OUTPUTS.to_string(), outputs);
     if build_state
         .get_package(package_name)
         .is_some_and(|package| package.is_root)
@@ -512,6 +527,71 @@ pub fn current_record(
         .map(|(key, (_, text))| (key.clone(), text.clone()))
         .collect::<BTreeMap<_, _>>();
     record
+}
+
+/// The configurations of the root packages that built a package, by the path of
+/// each: the root's configuration says which files a package compiles to, and
+/// how. A module compiled for another text of this root's configuration is
+/// compiled again. The package is not cleaned: it holds the outputs of the
+/// other roots too.
+#[derive(Debug, Default)]
+struct RootConfigs(BTreeMap<String, String>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootState {
+    /// No recorded build came from this root.
+    Unknown,
+    /// The last one from this root had another configuration.
+    Changed,
+    AsRead,
+}
+
+impl RootConfigs {
+    fn recorded(record: &PackageRecord) -> Self {
+        let row = record.state.meta.get(state_db::META_ROOT_CONFIGS);
+        Self(
+            row.into_iter()
+                .flat_map(|row| row.lines())
+                .filter_map(|line| line.split_once(' '))
+                .map(|(hash, path)| (path.to_string(), hash.to_string()))
+                .collect(),
+        )
+    }
+
+    fn hash(root: &Config) -> String {
+        root.content_hash
+            .map(|hash| hash.to_hex().to_string())
+            .unwrap_or_default()
+    }
+
+    fn state_of(&self, root: &Config) -> RootState {
+        match self.0.get(&*root.path.to_string_lossy()) {
+            None => RootState::Unknown,
+            Some(hash) if *hash == Self::hash(root) => RootState::AsRead,
+            Some(_) => RootState::Changed,
+        }
+    }
+
+    /// Whether one of the roots is still there. Cost: one lookup on disk each.
+    fn any_exists(&self) -> bool {
+        self.0.keys().any(|path| Path::new(path).exists())
+    }
+
+    /// Every module a build from `root` did not find as recorded is compiled
+    /// again or left without a digest, so this holds for all of them.
+    fn set(&mut self, root: &Config) {
+        self.0
+            .insert(root.path.to_string_lossy().into_owned(), Self::hash(root));
+    }
+
+    fn encode(&self) -> String {
+        let lines: Vec<String> = self
+            .0
+            .iter()
+            .map(|(path, hash)| format!("{hash} {path}"))
+            .collect();
+        lines.join("\n")
+    }
 }
 
 /// The time to record of a file this build read places of: for a source of
@@ -1353,8 +1433,8 @@ pub enum ModuleInputs {
     /// The previous build did not record the module as it is now: it is
     /// stale whatever its files say, and so is everything that depends on it.
     Unrecorded,
-    /// A source or a file its warnings or source map point at is not the one
-    /// that was read, or an output is missing.
+    /// A source, the root's configuration or a file its warnings or source map
+    /// point at is not the one that was read, or an output is missing.
     Changed,
     AsRead,
 }
@@ -1373,6 +1453,15 @@ fn module_inputs(build_state: &mut BuildCommandState) -> AHashMap<String, Module
 fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, ModuleInputs> {
     let previous = build_state.previous_in_process.as_ref();
     let root_config = build_state.get_root_config();
+    // The packages this root last built with the configuration it has now.
+    let configured: AHashSet<&String> = previous
+        .into_iter()
+        .flat_map(|previous| &previous.packages)
+        .filter(|(_, record)| {
+            RootConfigs::recorded(record).state_of(root_config) == RootState::AsRead
+        })
+        .map(|(name, _)| name)
+        .collect();
     build_state
         .modules
         .par_iter()
@@ -1388,7 +1477,8 @@ fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, Mo
                 // written before this (see `snapshot::prepare_belt`).
                 Some(_) if package.prebuilt => ModuleInputs::AsRead,
                 Some(record)
-                    if files_as_read(build_state, module_name, module, record)
+                    if configured.contains(&module.package_name)
+                        && files_as_read(build_state, module_name, module, record)
                         && outputs_exist(module, package, root_config) =>
                 {
                     ModuleInputs::AsRead

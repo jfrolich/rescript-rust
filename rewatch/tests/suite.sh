@@ -111,6 +111,7 @@ fi
 ./compile/35-dynamic-import-waits-for-its-unit.sh &&
 ./compile/35-npm-alias.sh &&
 ./compile/38-save-during-build.sh &&
+./compile/39-package-of-two-roots.sh &&
 
 # GenType tests
 ./gentype/01-gentype-project-root.sh &&

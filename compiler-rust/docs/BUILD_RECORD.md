@@ -39,15 +39,26 @@ PRAGMA freelist_count;
 
 ## What makes a module up to date
 
-A record is that of a compiler and a configuration (`compiler_info`): the hash
-of the text of the package's `rescript.json` that was read, and the arguments
-that the root's configuration gives every package. Another one starts over.
+A record is that of a compiler and of a configuration of the package
+(`compiler_info`): the hash of the text of its `rescript.json` that was read.
+Another one cleans the package and starts over.
 
-Within a record a module is up to date when every file its last compile read
-has the modification time it had before it was read: its sources, and the files
-its warnings and source map point at. The times are compared for equality. An
-output that is newer than a source proves nothing, because a source can be
-saved while it is compiled, and a file can be replaced by an older one.
+Within a record a module is up to date when every file its last compile read is
+the one that was read:
+
+- its sources, and the files its warnings and source map point at, by the
+  modification time each had before it was read. The times are compared for
+  equality. An output that is newer than a source proves nothing, because a
+  source can be saved while it is compiled, and a file can be replaced by an
+  older one;
+- the configuration of the root package, by the hash of its text. The record
+  has one for each root that built the package, by the path of the file. A root
+  that is new or has another text compiles the package again and cleans
+  nothing: the outputs of the other roots are in the same folders.
+
+The record lists the outputs of one root only: a build from another root with
+the same sources keeps that list, so it removes nothing. The outputs of the
+other root stay when their source goes.
 
 Two writes can give a file one time while the clock of the file system stands
 still. A build waits, at most 16 ms in all, before it reads a source saved in
