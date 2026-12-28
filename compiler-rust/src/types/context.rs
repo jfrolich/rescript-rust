@@ -2929,12 +2929,14 @@ impl TypeContext {
 
     /// Create a type constructor application.
     pub fn new_constr(&self, path: Path, args: Vec<TypeExprRef>) -> TypeExprRef {
+        let args = self.new_type_list(&args);
+        self.new_type(self.constr_desc(path, args))
+    }
+
+    /// A type constructor application without an expansion, for a node to have.
+    pub(crate) fn constr_desc(&self, path: Path, args: TypeRefList) -> TypeDesc {
         let abbrev = self.alloc_abbrev(AbbrevMemo::Mnil);
-        self.new_type(TypeDesc::Tconstr {
-            path,
-            args: self.new_type_list(&args),
-            abbrev,
-        })
+        TypeDesc::Tconstr { path, args, abbrev }
     }
 
     /// Create a type constructor at generic level (for type schemes).

@@ -2047,6 +2047,11 @@ const SPREAD_RECORDS: &[&str] = &[
     "type v = One({...Low.r<int>}) | Two({...Low.r<int>})",
     "type r<'a> = {x: 'a, a: [#x | #y(int)], c: {\"m\": int, \"n\": 'a}, d: (int, string), e: int => 'a, f: 'z. 'z => 'a}\ntype v<'q> = One({...r<int>}) | Two({...r<int>}) | Three({...r<'q>})\nmodule M = {\ntype s<'a> = {...r<'a>, y: int}\ntype u = {...s<int>, z: int}\n}",
     "type r<_> = {x: int}\ntype v = One({...r<int>}) | Two({...r<int>})",
+    // A type that contains itself is copied to one that does.
+    "type rec s = {x: [#A(int) | #B('a)] as 'a}\ntype t = {...s, z: int}\nlet f = (v: t) => switch v.x { | #A(n) => n | #B(_) => v.z }",
+    "type s = {x: {\"a\": option<'a>} as 'a}\ntype t = {...s, z: int}\nlet f = (v: t) => v.x[\"a\"]",
+    "type s<'b> = {x: {\"a\": option<'a>, \"b\": 'b} as 'a, y: 'b}\ntype t<'b> = {...s<array<'b>>, z: int}\nlet f = (v: t<int>): array<int> => v.x[\"b\"]\nlet g = (v: t<string>): array<string> => v.x[\"b\"]",
+    "type s<'b> = {x: {\"m\": {\"n\": option<'i>, \"o\": array<'a>, \"p\": 'b} as 'i} as 'a}\ntype u<'b> = {...s<('b, int)>, k: 'b}\nmodule M = {\ntype v<'b> = One({...u<'b>}) | Two({...s<int>, z: 'b})\nexception E({...u<string>})\n}\nlet f = (v: M.v<int>) => switch v { | One({x}) => Some(x[\"m\"][\"p\"]) | Two(_) => None }",
 ];
 
 #[test]

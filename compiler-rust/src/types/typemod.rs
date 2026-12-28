@@ -1712,152 +1712,151 @@ fn unwrap_poly_type(ctx: &crate::types::context::TypeContext, ty: TypeExprRef) -
     }
 }
 
+/// The copy of the labels that one spread gives: `substitute_types`
+/// (record_type_spread.ml:3-68), but every node besides the arguments is a new one, also
+/// when there are none: no two labels then have a node in common, on this road and on the
+/// new checker's (`substitute_parameters`), and both give an item one digest. The
+/// variables of a declaration are its parameters, so those of a label are the arguments,
+/// which are not copied: the labels of a spread keep their variables in common. OCaml's
+/// other common nodes tell a reader nothing.
+///
+/// The nodes have the level of the declaration that is made, not that of the record
+/// (`{t with desc = ..}`, 11-19): it is generic, and `generalize` does not go on below a
+/// generic node to an argument that is not yet (CHECKER_DEPARTURES.md, AC-4).
+struct SpreadCopy<'a> {
+    ctx: &'a crate::types::context::TypeContext,
+    /// The parameters of the record and the arguments for them, as many; or none.
+    params: &'a [TypeExprRef],
+    args: &'a [TypeExprRef],
+    /// Of the label that is copied: a node and its copy.
+    copied: crate::fast_hash::AHashMap<TypeExprRef, TypeExprRef>,
+    /// The nodes whose copy has no parts yet.
+    work: Vec<(TypeExprRef, TypeExprRef)>,
+}
+
+impl SpreadCopy<'_> {
+    /// The copy of the type of one label. A copy is known before its parts are made, so a
+    /// type that contains itself (`{"a": option<'t>} as 't`) is copied to one that does;
+    /// OCaml does not end on such a type when there is an argument. Cost: O(nodes and
+    /// references of the type), and for each variable a search in the parameters. No
+    /// recursion on the depth of the type.
+    fn label(&mut self, ty: TypeExprRef) -> TypeExprRef {
+        self.copied.clear();
+        let ctx = self.ctx;
+        let mut ty = ctx.repr(ty);
+        // The label itself has no binder without variables.
+        while let TypeDesc::Tpoly { body, vars } = &*ctx.get_desc(ty)
+            && vars.is_empty()
+        {
+            ty = ctx.repr(*body);
+        }
+        let copy = self.node(ty);
+        while let Some((node, copy)) = self.work.pop() {
+            let desc = self.parts(&ctx.get_desc(node));
+            ctx.set_desc(copy, desc);
+        }
+        copy
+    }
+
+    /// The copy of a node, without its parts when it is new. O(1), and the search of a
+    /// variable.
+    fn node(&mut self, ty: TypeExprRef) -> TypeExprRef {
+        let ctx = self.ctx;
+        let ty = ctx.repr(ty);
+        if let TypeDesc::Tvar(Some(name)) = &*ctx.get_desc(ty) {
+            let position = self.params.iter().position(|param| {
+                matches!(&*ctx.get_desc(*param), TypeDesc::Tvar(Some(param)) if param == name)
+            });
+            return position.map_or(ty, |at| self.args[at]);
+        }
+        if let Some(copy) = self.copied.get(&ty) {
+            return *copy;
+        }
+        let copy = ctx.new_type(TypeDesc::Tnil);
+        self.copied.insert(ty, copy);
+        self.work.push((ty, copy));
+        copy
+    }
+
+    /// `desc` with the copies of its parts. One [`Self::node`] a part.
+    fn parts(&mut self, desc: &TypeDesc) -> TypeDesc {
+        use crate::types::RowField;
+        let ctx = self.ctx;
+        match desc {
+            // `'z. 'z => 'z` binds its own `'z`, whatever the record's parameter is called.
+            TypeDesc::Tvar(_) | TypeDesc::Tunivar(_) | TypeDesc::Tnil => *desc,
+            TypeDesc::Tlink(_) | TypeDesc::Tsubst(_) => unreachable!("a representative"),
+            TypeDesc::Tconstr { path, args, .. } => ctx.constr_desc(*path, self.list(*args)),
+            TypeDesc::Tarrow { args, ret } => TypeDesc::Tarrow {
+                args: ctx.new_type_args_from(
+                    ctx.type_args(*args)
+                        .iter()
+                        .map(|arg| arg.with_type(self.node(arg.typ))),
+                ),
+                ret: self.node(*ret),
+            },
+            TypeDesc::Ttuple(items) => TypeDesc::Ttuple(self.list(*items)),
+            TypeDesc::Tobject { fields } => TypeDesc::Tobject {
+                fields: self.node(*fields),
+            },
+            // Every object field has a binder, mostly an empty one, which whoever reads the
+            // field relies on. OCaml takes the empty one off here (record_type_spread.ml:37)
+            // and crashes on a use of the field (compiler/ml/typecore.ml:2559).
+            TypeDesc::Tfield {
+                name,
+                mutability,
+                typ,
+                rest,
+            } => TypeDesc::Tfield {
+                name: *name,
+                mutability: ctx.mutability_ref_repr(*mutability),
+                typ: self.node(*typ),
+                rest: self.node(*rest),
+            },
+            TypeDesc::Tpoly { body, vars } => TypeDesc::Tpoly {
+                body: self.node(*body),
+                vars: self.list(*vars),
+            },
+            TypeDesc::Tvariant(row) => {
+                let mut row = ctx.row_desc(row);
+                for (_, field) in row.row_fields.iter_mut() {
+                    match field {
+                        RowField::Rpresent(Some(ty)) => *ty = self.node(*ty),
+                        RowField::Reither { types, .. } => {
+                            types.iter_mut().for_each(|ty| *ty = self.node(*ty));
+                        }
+                        RowField::Rpresent(None) | RowField::Rabsent => {}
+                    }
+                }
+                row.row_more = self.node(row.row_more);
+                if let Some((_, args)) = &mut row.row_name {
+                    args.iter_mut().for_each(|ty| *ty = self.node(*ty));
+                }
+                TypeDesc::Tvariant(ctx.new_row_desc(row))
+            }
+            TypeDesc::Tpackage { path, lids, args } => TypeDesc::Tpackage {
+                path: *path,
+                lids: *lids,
+                args: self.list(*args),
+            },
+        }
+    }
+
+    fn list(
+        &mut self,
+        types: crate::types::type_expr::TypeRefList,
+    ) -> crate::types::type_expr::TypeRefList {
+        let ctx = self.ctx;
+        ctx.new_type_list_from(ctx.type_list(types).iter().map(|ty| self.node(ty)))
+    }
+}
+
 fn expand_record_spread_label(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
     label: &crate::types::LabelDeclaration,
     visited: &mut HashSet<String>,
 ) -> Option<Vec<crate::types::LabelDeclaration>> {
-    /// `substitute_types` (record_type_spread.ml:3-68), but every node besides the
-    /// arguments is a new one, also when there are none: no two labels then have a node in
-    /// common, on this road and on the new checker's (`substitute_parameters`), and both
-    /// give an item one digest. The variables of a declaration are its parameters, so
-    /// those of a label are the arguments, which are not copied: the labels of a spread
-    /// keep their variables in common. OCaml's other common nodes tell a reader nothing.
-    ///
-    /// The nodes have the level of the declaration that is made, not that of the record
-    /// (`{t with desc = ..}`, 11-19): it is generic, and `generalize` does not go on below
-    /// a generic node to an argument that is not yet (CHECKER_DEPARTURES.md, AC-4).
-    fn substitute_type_params(
-        ctx: &crate::types::context::TypeContext,
-        ty: TypeExprRef,
-        params: &[TypeExprRef],
-        args: &[TypeExprRef],
-        cache: &mut HashMap<TypeExprRef, TypeExprRef>,
-    ) -> TypeExprRef {
-        if let Some(substituted) = cache.get(&ty) {
-            return *substituted;
-        }
-        let mut within = |ty| substitute_type_params(ctx, ty, params, args, cache);
-        let desc = ctx.get_desc(ty);
-        let rebuilt = match &*desc {
-            TypeDesc::Tvar(Some(name)) => {
-                let position = params.iter().position(|param| {
-                    matches!(&*ctx.get_desc(*param), TypeDesc::Tvar(Some(param)) if param == name)
-                });
-                return position.map_or(ty, |at| args[at]);
-            }
-            // `'z. 'z => 'z` binds its own `'z`, whatever the record's parameter is called.
-            TypeDesc::Tvar(None) | TypeDesc::Tunivar(_) | TypeDesc::Tnil => ctx.new_type(*desc),
-            TypeDesc::Tpoly { body, vars } if vars.is_empty() => return within(*body),
-            TypeDesc::Tlink(target) => ctx.new_type(TypeDesc::Tlink(within(*target))),
-            TypeDesc::Tsubst(target) => ctx.new_type(TypeDesc::Tsubst(within(*target))),
-            TypeDesc::Tconstr { path, args, .. } => {
-                let args = ctx.type_list(args).iter().map(within).collect();
-                ctx.new_constr(*path, args)
-            }
-            TypeDesc::Tarrow { args, ret } => {
-                let types: Vec<_> = ctx
-                    .type_args(args)
-                    .iter()
-                    .map(|arg| within(arg.typ))
-                    .collect();
-                let ret = within(*ret);
-                let args = ctx.new_type_args_from(
-                    ctx.type_args(*args)
-                        .iter()
-                        .zip(types)
-                        .map(|(arg, typ)| arg.with_type(typ)),
-                );
-                ctx.new_type(TypeDesc::Tarrow { args, ret })
-            }
-            TypeDesc::Ttuple(items) => {
-                ctx.new_tuple(ctx.type_list(items).iter().map(within).collect())
-            }
-            TypeDesc::Tobject { fields } => {
-                let fields = within(*fields);
-                ctx.new_type(TypeDesc::Tobject { fields })
-            }
-            TypeDesc::Tfield {
-                name,
-                mutability,
-                typ,
-                rest,
-            } => {
-                // Every object field has a binder, mostly an empty one, which whoever
-                // reads the field relies on. OCaml takes the empty one off here
-                // (record_type_spread.ml:37) and crashes on a use of the field
-                // (compiler/ml/typecore.ml:2559).
-                let field = ctx.repr(*typ);
-                let empty_binder = match &*ctx.get_desc(field) {
-                    TypeDesc::Tpoly { body, vars } if vars.is_empty() => Some(*body),
-                    _ => None,
-                };
-                let typ = match empty_binder {
-                    Some(body) => ctx.new_poly(within(body), Vec::new()),
-                    None => within(*typ),
-                };
-                let rest = within(*rest);
-                ctx.new_type(TypeDesc::Tfield {
-                    name: *name,
-                    mutability: ctx.mutability_ref_repr(*mutability),
-                    typ,
-                    rest,
-                })
-            }
-            TypeDesc::Tvariant(row) => {
-                let row = &ctx.row_desc(row);
-                let mut fields = Vec::with_capacity(row.row_fields.len());
-                for (label, field) in row.row_fields.iter() {
-                    let field = match field {
-                        crate::types::RowField::Rpresent(Some(ty)) => {
-                            crate::types::RowField::Rpresent(Some(within(*ty)))
-                        }
-                        crate::types::RowField::Reither {
-                            constant,
-                            types,
-                            matched,
-                            link,
-                        } => crate::types::RowField::Reither {
-                            constant: *constant,
-                            types: types.iter().map(|ty| within(*ty)).collect(),
-                            matched: *matched,
-                            link: *link,
-                        },
-                        other => other.clone(),
-                    };
-                    fields.push((label.clone(), field));
-                }
-                let row_more = within(row.row_more);
-                let row_name = row.row_name.as_ref().map(|(path, args)| {
-                    let args = args.iter().map(|arg| within(*arg)).collect::<Vec<_>>();
-                    (*path, args)
-                });
-                ctx.new_variant(crate::types::RowDesc {
-                    row_fields: fields.into(),
-                    row_more,
-                    row_closed: row.row_closed,
-                    row_fixed: row.row_fixed,
-                    row_name,
-                })
-            }
-            TypeDesc::Tpoly { body, vars } => {
-                let body = within(*body);
-                ctx.new_poly(body, ctx.type_list(vars).iter().map(within).collect())
-            }
-            TypeDesc::Tpackage { path, lids, args } => {
-                let args: Vec<_> = ctx.type_list(args).iter().map(within).collect();
-                ctx.new_type(TypeDesc::Tpackage {
-                    path: *path,
-                    lids: *lids,
-                    args: ctx.new_type_list(&args),
-                })
-            }
-        };
-        cache.insert(ty, rebuilt);
-        rebuilt
-    }
-
     if label.ld_id.name() != "..." {
         return Some(vec![label.clone()]);
     }
@@ -1884,14 +1883,18 @@ fn expand_record_spread_label(
         // Another number of arguments puts nothing in (`extract_type_vars`,
         // record_type_spread.ml:87-107).
         let given = source_params.len() == spread_args.len();
-        let params: &[_] = if given { &source_params } else { &[] };
+        let mut copy = SpreadCopy {
+            ctx,
+            params: if given { &source_params } else { &[] },
+            args: &spread_args,
+            copied: Default::default(),
+            work: Vec::new(),
+        };
         let mut expanded = Vec::new();
         for inner_field in inner_fields {
             let resolved_inner = expand_record_spread_label(ctx, env, inner_field, visited)?;
             for mut field in resolved_inner {
-                let mut copied = HashMap::new();
-                field.ld_type =
-                    substitute_type_params(ctx, field.ld_type, params, &spread_args, &mut copied);
+                field.ld_type = copy.label(field.ld_type);
                 expanded.push(field);
             }
         }
