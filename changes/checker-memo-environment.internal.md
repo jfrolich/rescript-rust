@@ -1,0 +1,1 @@
+- Rust compiler: the new checker forgets memorized expansions after a statement of type `unit`, a constant constructor of a type with arguments, an empty record and `%raw`, as OCaml does, so fewer equal types share a node only on one checker.

@@ -718,28 +718,6 @@ pub(crate) fn invalid_string_escape(
     crate::types::typecore::TypeCoreError::InvalidStringEscapeSequence { loc: error.loc }
 }
 
-fn parser_warning_attribute_payload<'a>(
-    arena: &'a ParseArena,
-    payload: &'a ParsedPayload,
-) -> Result<Option<(String, LocIdx)>, crate::types::typecore::TypeCoreError> {
-    let ParsedPayload::PStr(items) = payload else {
-        return Ok(None);
-    };
-    let [item] = items.as_slice() else {
-        return Ok(None);
-    };
-    let ParsedStructureItemDesc::Pstr_eval(eval_box) = &item.pstr_desc else {
-        return Ok(None);
-    };
-    let (expr_idx, _attrs) = eval_box.as_ref();
-    // builtin_attributes.ml `string_of_payload`: the payload's semantic
-    // string, raising on an invalid template. `@ppwarning` is reported at
-    // the payload item's `pstr_loc`.
-    let spec = crate::ast_payload::semantic_string_of_expression(arena, arena.get_expanded_expr(*expr_idx))
-        .map_err(invalid_string_escape)?;
-    Ok(spec.map(|spec| (spec, item.pstr_loc)))
-}
-
 fn apply_warning_attribute(
     tctx: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
@@ -761,7 +739,7 @@ fn apply_warning_attribute_with_ppwarning(
     match attr_name {
         "warning" | "warnerror" => {
             let errflag = attr_name == "warnerror";
-            let Some((spec, _loc)) = parser_warning_attribute_payload(arena, payload)? else {
+            let Some((spec, _loc)) = crate::ast_payload::warning_payload(arena, payload).map_err(invalid_string_escape)? else {
                 tctx.report_warning(
                     name.loc,
                     Warning::AttributePayload {
@@ -796,7 +774,7 @@ fn apply_warning_attribute_with_ppwarning(
             }
         }
         "ppwarning" if ppwarning => {
-            if let Some((message, loc)) = parser_warning_attribute_payload(arena, payload)? {
+            if let Some((message, loc)) = crate::ast_payload::warning_payload(arena, payload).map_err(invalid_string_escape)? {
                 tctx.report_warning(
                     loc,
                     Warning::Preprocessor {
@@ -1267,7 +1245,7 @@ pub(crate) fn include_external_as_value<'a>(
 /// The attributes of a value declaration in the order they are written: the
 /// scope of its warnings reads them so. Resolving an FFI external reverses
 /// those it keeps (ast_external_process.ml, `parse_external_attributes`).
-fn written_attributes(
+pub(crate) fn written_attributes(
     vd: &crate::parser::ast::ValueDescription,
 ) -> std::borrow::Cow<'_, Attributes> {
     match &vd.pval_prim {
@@ -1468,7 +1446,7 @@ pub(crate) fn rewrite_type_paths_in_place(
             }
             rewrite_type_paths_in_place(ctx, row.row_more, visited, rewrite);
             for (_, field) in &row.row_fields {
-                match field {
+                match &*crate::types::btype::row_field_repr_ref(ctx, field) {
                     RowField::Rpresent(Some(ty)) => {
                         rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
                     }
@@ -6111,14 +6089,17 @@ fn lookup_module_path_for_module_expr<'a>(
 }
 
 /// Look up a module-type path by longident in the module-type namespace.
-/// This mirrors OCaml `Typetexp.find_modtype` / `transl_modtype_longident`.
+/// This mirrors `Env.lookup_modtype` (env.ml:1022-1036): the path and the
+/// attributes of the declaration, and nothing reported.
+/// Cost: one environment lookup; a copy of the attributes, which most module
+/// types have none of.
 pub fn lookup_modtype_path_by_lid(
     lid: &crate::parser::longident::Longident,
     arena: &ParseArena,
     env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-) -> Option<Path> {
+) -> Option<(Path, Vec<crate::types::decl::Attribute>)> {
     use crate::parser::longident::Longident;
 
     match lid {
@@ -6128,13 +6109,13 @@ pub fn lookup_modtype_path_by_lid(
             // is `Pident id`, an opened one `Pdot (root, name, pos)`.
             env.find_modtype_with_path(modtype_name)
                 .ok()
-                .map(|(path, _)| path)
+                .map(|(path, mtd)| (path, mtd.mtd_attributes.clone()))
         }
         Longident::Ldot(prefix, submodtype_idx) => {
             let submodtype_name = arena.get_string(*submodtype_idx);
             // env.ml:1091-1099: `Pdot (p, s, pos)` around the path
             // `lookup_module_descr` returns for the prefix.
-            if let Some(path) = crate::types::typecore::with_module_descr_for_lid(
+            if let Some(found) = crate::types::typecore::with_module_descr_for_lid(
                 prefix,
                 arena,
                 env,
@@ -6143,19 +6124,20 @@ pub fn lookup_modtype_path_by_lid(
                 |lookup_path, components| {
                     components
                         .lookup_qualified_modtype(submodtype_name, ctx)
-                        .map(|_| {
-                            ctx.create_ast_dotted(
+                        .map(|(_, mtd)| {
+                            let path = ctx.create_ast_dotted(
                                 arena,
                                 *lookup_path,
                                 *submodtype_idx,
                                 crate::types::path::NOPOS,
-                            )
+                            );
+                            (path, mtd.mtd_attributes)
                         })
                 },
             )
             .flatten()
             {
-                return Some(path);
+                return Some(found);
             }
             let parent_path = lookup_module_path_by_lid(prefix, arena, env, pers_env, ctx)?;
             crate::types::typecore::lookup_modtype_in_resolved_path(
@@ -6165,19 +6147,27 @@ pub fn lookup_modtype_path_by_lid(
                 pers_env,
                 ctx,
             )
-            .map(|(resolved_parent_path, _)| Path::pdot(resolved_parent_path, submodtype_name))
+            .map(|(resolved_parent_path, mtd)| {
+                (Path::pdot(resolved_parent_path, submodtype_name), mtd.mtd_attributes)
+            })
         }
         Longident::Lapply(_, _) => None,
     }
 }
 
+/// `find_component Env.lookup_modtype` of `Typetexp.find_modtype`
+/// (typetexp.ml:138-143): the module type or the error of its absence. A
+/// deprecated one is the caller's to report, with
+/// `typecore::note_modtype_use`: OCaml's approximation of a recursive module's
+/// type runs without warnings (typemod.ml:584-585).
+/// Cost: that of `lookup_modtype_path_by_lid`.
 fn lookup_modtype_path_or_error(
     tctx: &mut TypeCheckContext<'_>,
     lid: &crate::parser::longident::Longident,
     loc: LocIdx,
     arena: &ParseArena,
     env: &Env,
-) -> TypeModResult<Path> {
+) -> TypeModResult<(Path, Vec<crate::types::decl::Attribute>)> {
     // `Env.lookup_modtype` (env.ml:1022-1036) only goes through
     // `lookup_module_descr` for the module prefix of a dotted path; a bare
     // name is looked up among module types.
@@ -6188,10 +6178,10 @@ fn lookup_modtype_path_or_error(
             TypeCoreError::IllegalReferenceToRecursiveModule { loc },
         ));
     }
-    if let Some(path) =
+    if let Some(found) =
         lookup_modtype_path_by_lid(lid, arena, env, &mut tctx.persistent_env, tctx.type_ctx)
     {
-        return Ok(path);
+        return Ok(found);
     }
     // `Typetexp.find_modtype` narrows the error to an unbound module prefix
     // (typetexp.ml `find_component` / `narrow_unbound_lid_error`).
@@ -8773,6 +8763,9 @@ pub(crate) fn resolve_module_path_module_type(
 /// Mirror OCaml `Env.scrape_alias` enough for functor-application typing:
 /// follow `Mty_alias`/`Mty_ident` module-type paths until reaching a
 /// concrete module type (for example `Mty_functor`).
+///
+/// Cost for an alias: the lookups of its path and of `end_of_aliases`
+/// (`crate::types::env_lazy`), and one copy of the signature.
 pub(crate) fn scrape_alias_module_type(
     mty: &crate::types::decl::ModuleType,
     env: &Env,
@@ -8786,6 +8779,17 @@ pub(crate) fn scrape_alias_module_type(
             let mut visiting = HashSet::new();
             let (declared_at, resolved) =
                 scrape_resolve_module_path(path, env, pers_env, ctx, &mut visiting, true)?;
+            // A module below an alias is one itself (mtype.ml:96-100):
+            // `Lib.Top.J` is `Lib.M.J` after `module Top = M`, and
+            // env.ml:1488-1499 strengthens with that last path. The lookup
+            // above has refused a circular alias.
+            let end = crate::types::env_lazy::end_of_aliases(&declared_at, env, pers_env, ctx);
+            let (declared_at, resolved) = if end.same(&declared_at) {
+                (declared_at, resolved)
+            } else {
+                visiting.clear();
+                scrape_resolve_module_path(&end, env, pers_env, ctx, &mut visiting, true)?
+            };
             let path = &declared_at;
             // `find_module path env` (env.ml:865-882) is the declaration's own
             // module type, whose items refer to each other locally.
@@ -9854,7 +9858,7 @@ fn translate_module_type_to_decl_with_typed_hint<'a>(
                 crate::types::env::OpenLookupKind::Modtype,
                 None,
             );
-            let path = lookup_modtype_path_or_error(tctx, &longident, mty.pmty_loc, arena, env)?;
+            let (path, _) = lookup_modtype_path_or_error(tctx, &longident, mty.pmty_loc, arena, env)?;
             Ok(DeclMty::MtyIdent(path))
         }
         PMtyDesc::Pmty_functor(args) => {
@@ -10246,7 +10250,7 @@ fn approx_modtype_rec<'a>(
                 crate::types::env::OpenLookupKind::Modtype,
                 Some(mty.pmty_loc),
             );
-            let path = lookup_modtype_path_or_error(tctx, &longident, mty.pmty_loc, arena, env)?;
+            let (path, _) = lookup_modtype_path_or_error(tctx, &longident, mty.pmty_loc, arena, env)?;
             Ok(DeclMty::MtyIdent(path))
         }
         PMtyDesc::Pmty_alias(lid) => {
@@ -10551,130 +10555,6 @@ pub(crate) fn decl_module_type_from_typed(
     mty: &ModuleType,
 ) -> Option<crate::types::decl::ModuleType> {
     Some(mty.mty_type.clone())
-}
-
-fn localize_alias_child_module_sig_paths_in_structure_sig(
-    ta: &TypedArena,
-    sig: &mut [crate::types::decl::SignatureItem],
-    structure: &Structure,
-    module_path: &Path,
-    type_ctx: &crate::types::context::TypeContext,
-) {
-    use crate::types::decl::{ModuleType as DeclMty, SignatureItem};
-
-    fn localize_alias_child_module_sig(
-        ta: &TypedArena,
-        sub_sig: &mut [crate::types::decl::SignatureItem],
-        child_path: &Path,
-        mod_expr: &ModuleExpr,
-        type_ctx: &crate::types::context::TypeContext,
-    ) {
-        if matches!(
-            mod_expr.mod_desc,
-            ModuleExprDesc::Tmod_ident(path, _) if matches!(path.view(), PathView::Pdot(..))
-        ) {
-            crate::types::typecore::rebind_direct_sig_type_family_to_access_path(
-                type_ctx, child_path, sub_sig,
-            );
-            crate::cmi::persistent_env::substitute_type_paths_in_sig(sub_sig, child_path, type_ctx);
-            crate::cmi::persistent_env::substitute_sig_decl_paths_in_place(
-                sub_sig, child_path, type_ctx,
-            );
-        }
-
-        if let ModuleExprDesc::Tmod_structure(sub_structure) = &mod_expr.mod_desc {
-            localize_alias_child_module_sig_paths_in_structure_sig(
-                ta,
-                sub_sig,
-                sub_structure,
-                child_path,
-                type_ctx,
-            );
-        }
-    }
-
-    let mut sig_cursor = 0usize;
-    for item in ta.structure_items(structure.str_items) {
-        match &item.str_desc {
-            StructureItemDesc::Tstr_module(mb) => {
-                while sig_cursor < sig.len() {
-                    let current_index = sig_cursor;
-                    sig_cursor += 1;
-                    let SignatureItem::SigModule(id, md, _) = &mut sig[current_index] else {
-                        continue;
-                    };
-                    if id.name() != mb.mb_id.name() {
-                        continue;
-                    }
-                    if let DeclMty::MtySignature(sub_sig) = &mut md.md_type {
-                        let child_path = Path::pdot(*module_path, id.name());
-                        localize_alias_child_module_sig(
-                            ta,
-                            crate::types::decl::signature_mut(sub_sig),
-                            &child_path,
-                            ta.module_expr(mb.mb_expr),
-                            type_ctx,
-                        );
-                    }
-                    break;
-                }
-            }
-            StructureItemDesc::Tstr_recmodule(mbs) => {
-                for mb in mbs {
-                    while sig_cursor < sig.len() {
-                        let current_index = sig_cursor;
-                        sig_cursor += 1;
-                        let SignatureItem::SigModule(id, md, _) = &mut sig[current_index] else {
-                            continue;
-                        };
-                        if id.name() != mb.mb_id.name() {
-                            continue;
-                        }
-                        if let DeclMty::MtySignature(sub_sig) = &mut md.md_type {
-                            let child_path = Path::pdot(*module_path, id.name());
-                            localize_alias_child_module_sig(
-                                ta,
-                                crate::types::decl::signature_mut(sub_sig),
-                                &child_path,
-                                ta.module_expr(mb.mb_expr),
-                                type_ctx,
-                            );
-                        }
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn module_expr_has_dotted_alias_child_modules(ta: &TypedArena, mod_expr: &ModuleExpr) -> bool {
-    match &mod_expr.mod_desc {
-        ModuleExprDesc::Tmod_ident(path, _) if matches!(path.view(), PathView::Pdot(..)) => true,
-        ModuleExprDesc::Tmod_structure(structure) => {
-            structure_has_dotted_alias_child_modules(ta, structure)
-        }
-        ModuleExprDesc::Tmod_ident(_, _)
-        | ModuleExprDesc::Tmod_apply(_, _, _)
-        | ModuleExprDesc::Tmod_functor(_, _, _, _)
-        | ModuleExprDesc::Tmod_constraint(_, _, _, _)
-        | ModuleExprDesc::Tmod_unpack(_, _) => false,
-    }
-}
-
-fn structure_has_dotted_alias_child_modules(ta: &TypedArena, structure: &Structure) -> bool {
-    ta.structure_items(structure.str_items)
-        .iter()
-        .any(|item| match &item.str_desc {
-            StructureItemDesc::Tstr_module(mb) => {
-                module_expr_has_dotted_alias_child_modules(ta, ta.module_expr(mb.mb_expr))
-            }
-            StructureItemDesc::Tstr_recmodule(mbs) => mbs.iter().any(|mb| {
-                module_expr_has_dotted_alias_child_modules(ta, ta.module_expr(mb.mb_expr))
-            }),
-            _ => false,
-        })
 }
 
 // ============================================================================
@@ -12357,7 +12237,9 @@ fn transl_modtype<'a>(
                 crate::types::env::OpenLookupKind::Modtype,
                 Some(smty.pmty_loc),
             );
-            let path = lookup_modtype_path_or_error(tctx, &longident, smty.pmty_loc, arena, env)?;
+            let (path, attributes) =
+                lookup_modtype_path_or_error(tctx, &longident, smty.pmty_loc, arena, env)?;
+            crate::types::typecore::note_modtype_use(tctx, smty.pmty_loc, &path, &attributes)?;
             TMtyDesc::Tmty_ident(path, *lid)
         }
         PMtyDesc::Pmty_signature(sig_items) => {
@@ -15849,32 +15731,7 @@ fn type_structure_item<'a>(
                 mod_id.binding_time() - 1,
                 &decl_mod_type,
             );
-            let localized_decl_mod_type = match &decl_mod_type {
-                crate::types::decl::ModuleType::MtySignature(sig) => {
-                    if let ModuleExprDesc::Tmod_structure(structure) = &typed_mod.mod_desc {
-                        if !structure_has_dotted_alias_child_modules(&tctx.typed, structure) {
-                            decl_mod_type.clone()
-                        } else {
-                            let mut sig = crate::types::typecore::copy_lookup_signature_for_subst(
-                                sig,
-                                tctx.type_ctx,
-                            );
-                            localize_alias_child_module_sig_paths_in_structure_sig(
-                                &tctx.typed,
-                                &mut sig,
-                                structure,
-                                &Path::pident(mod_id),
-                                tctx.type_ctx,
-                            );
-                            crate::types::decl::ModuleType::MtySignature(std::sync::Arc::new(sig))
-                        }
-                    } else {
-                        decl_mod_type.clone()
-                    }
-                }
-                _ => decl_mod_type.clone(),
-            };
-            let item_sig_mod_type = localized_decl_mod_type.clone();
+            let item_sig_mod_type = decl_mod_type.clone();
             let module_attributes =
                 parser_attrs_to_decl_attrs(arena, tctx.type_ctx, &mb.pmb_attributes);
             // typemod.ml:1517: `Env.enter_module_declaration id md env`.
@@ -15882,7 +15739,7 @@ fn type_structure_item<'a>(
             new_env.add_module(
                 mod_id,
                 crate::types::decl::ModuleDeclaration {
-                    md_type: localized_decl_mod_type,
+                    md_type: decl_mod_type,
                     md_attributes: module_attributes.clone(),
                     md_loc: tctx.intern_ast_loc(arena, mb.pmb_loc),
                     md_path: None,
@@ -18323,6 +18180,131 @@ let f = switch x {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// Checks `accepted` and `refused`, bodies of `let f = ` under an equation,
+    /// against what OCaml answers.
+    fn under_an_equation(accepted: &[&str], refused: &[&str]) {
+        let result = |body: &str| {
+            typecheck_result(&format!(
+                "type rec eq<_, _> = Refl: eq<'a, 'a>\ntype rec g<_> = I(int): g<int> | S(string): g<string>\n\
+                 type pair<'x> = {{p: 'x, q: 'x}}\ntype n = A | B(int)\ntype big = | ...n | C\nmodule type T = {{type t}}\nlet f = {body}\n"
+            ))
+        };
+        for body in accepted {
+            result(body).unwrap_or_else(|error| panic!("{body}: {error:?}"));
+        }
+        for body in refused {
+            assert!(result(body).is_err(), "{body} is refused");
+        }
+    }
+
+    /// `Refl` makes `b` and `a` equal in its case only: the matched type stays
+    /// as it was written, whatever is around them (`link_before_parts`).
+    #[test]
+    fn an_equation_below_a_type_leaves_the_matched_type() {
+        under_an_equation(
+            &[
+                "(type a b, p: eq<(b, int), (a, int)>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
+                "(type a b, p: eq<b => int, a => int>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
+                "(type a b, p: eq<int => a, int => b>, q: g<a>) => switch (q, p) { | (I(_), Refl) => 1 | _ => 2 }",
+                "(type a b, p: option<eq<b => int, a => int>>) => switch p { | Some(Refl) => 1 | None => 2 }",
+                "(type a b, p: eq<{\"v\": b}, {\"v\": a}>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
+                "(type a b, p: eq<[#A(b)], [#A(a)]>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
+                "(type a b, p: eq<module(T with type t = b), module(T with type t = a)>, q: g<a>) => switch (p, q) { | (Refl, S(_)) => 1 | _ => 2 }",
+            ],
+            &[
+                "(type a b, p: eq<(b, int), (a, int)>, q: g<a>, x: b): string => switch (p, q) { | (Refl, I(_)) => x | _ => \"\" }",
+                "(type a b, p: eq<(b, int), (a, int)>, x: b): a => switch (p, 1) { | (Refl, 1) => x | _ => x }",
+            ],
+        );
+    }
+
+    /// A field's value is typed with its own instance of the record's type: `z`,
+    /// which has no type yet, lowers the level of one `int` and not of the next.
+    #[test]
+    fn a_field_under_an_equation_has_its_own_instance() {
+        under_an_equation(
+            &[
+                "(type a, Refl: eq<int, a>, y: a, z): pair<int> => {p: z, q: y}",
+                "(type a, Refl: eq<int, a>, y: a, z): pair<int> => {p: y, q: z}",
+                "(type a, Refl: eq<a, int>, y: a, z) => ({p: z, q: y}: pair<int>)",
+                "(type a, Refl: eq<int, a>, y: a, z): pair<array<int>> => {p: z, q: [y]}",
+            ],
+            &[
+                "(type a, Refl: eq<int, a>, y: a, z): pair<string> => {p: z, q: y}",
+                "(type a, _: eq<int, a>, y: a, z): pair<int> => {p: z, q: y}",
+            ],
+        );
+    }
+
+    /// `...n` is compared with the matched type under the equations of the
+    /// pattern before it.
+    #[test]
+    fn a_spread_pattern_sees_the_equations_before_it() {
+        under_an_equation(
+            &[
+                "(type a, e: eq<a, n>, x: a) => switch (e, x) { | (Refl, ...n as y) => 1 }",
+                "(type a, e: eq<big, a>, x: a) => switch (e, x) { | (Refl, ...n) => 1 | _ => 2 }",
+            ],
+            &[
+                "(type a, e: eq<a, n>, x: a) => switch (e, x) { | (Refl, ...big as y) => 1 | _ => 2 }",
+                "(type a, e: eq<a, int>, x: a) => switch (e, x) { | (Refl, ...n) => 1 | _ => 2 }",
+                "(type a, x: a) => switch x { | ...n => 1 | _ => 2 }",
+            ],
+        );
+    }
+
+    /// `x` ties `a` to a level outside the match and `e2` ties it to `int`, so in one
+    /// match the third `Refl` expands `a` below the level of its equation: ambiguous
+    /// (compiler/ml/ctype.ml:587, 1225; the text is that of the `super_errors` fixture
+    /// `gadt_instance_ambiguous_type_from_outside`). Nested matches are accepted, as by OCaml.
+    #[test]
+    fn an_equation_above_the_level_of_its_type_is_ambiguous() {
+        let result = |body: &str| {
+            typecheck_result(&format!(
+                "type rec eq<_, _> = Refl: eq<'a, 'a>\nexternal mk: (eq<'x, 'y>, 'x, 'y) => unit = \"mk\"\n\
+                 let f = (type a, e0, e1: eq<a, int>, e2, x, va: a, vs: int) => {{\n\
+                 mk(e0, x, va)\nmk(e2, x, vs)\n{body}\n}}\n"
+            ))
+        };
+        let error = result("switch (e0, e1, e2) { | (Refl, Refl, Refl) => 1 }").unwrap_err();
+        assert!(
+            matches!(error, TypeModError::CoreError(TypeCoreError::PatternTypeClash { .. })),
+            "{error:?}"
+        );
+        result("switch e0 { | Refl => switch e1 { | Refl => switch e2 { | Refl => 1 } } }").unwrap();
+    }
+
+    /// Any default is enough, however short: typing its match makes the next
+    /// identifiers' stamps more than 1000 larger (`set_current_time`), so those of a
+    /// later parameter's existentials are past the levels reserved for them.
+    #[test]
+    fn an_existential_after_a_short_default_keeps_its_level() {
+        let program = |params: &str, body: &str| {
+            typecheck_result(&format!(
+                "type rec k = K('a, 'a => int): k\ntype cell<'a> = {{mutable contents: 'a}}\n\
+                 type box = {{k: k}}\nlet f = ({params}) => {body}\n"
+            ))
+        };
+        for params in [
+            "~d=1, K(v, h)",
+            "K(v, h), ~d=1",
+            "K(w, i), ~d=1, K(v, h)",
+            "~d=1, ~e=2, y, ~l as K(v, h)",
+            "~d=1, {k: K(v, h)}",
+            "~d=1, (K(v, h), _)",
+            "~d=((K(w, i)) => i(w))(K(1, x => x)), K(v, h)",
+            "~d as (a, b)=(1, 2), K(v, h)",
+        ] {
+            for body in ["h(v)", "{let c = {contents: v}\nh(c.contents)}", "((~u=1, K(w, i)) => i(w) + h(v))(K(1, x => x))"] {
+                let source = body.replace("i(w) + h(v)", "{let _ = i(w)\nh(v)}");
+                program(params, &source).unwrap_or_else(|error| panic!("({params}) => {body}: {error:?}"));
+            }
+            for body in ["v", "h(1)", "(v: int)", "{contents: v}"] {
+                assert!(program(params, body).is_err(), "({params}) => {body} is refused");
+            }
+        }
     }
 
     /// The same count over nested matches, parameters and equations.

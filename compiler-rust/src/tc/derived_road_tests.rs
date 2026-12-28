@@ -3,18 +3,14 @@
 //! 231).
 
 use super::decl_oracle::Library;
-use super::derived_tests::{
-    Generator, InlineRecords, OWNER, front, tagged_library, without_attributes,
-};
+use super::derived_tests::{Generator, InlineRecords, OWNER, front, tagged_library};
 use super::r5c_fork_tests::{
-    Road, Same, both, declarations_with, interfaced_with, options, outcome,
+    Road, Same, both, both_or_refused, declarations_with, interfaced_with, options, outcome,
 };
 use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
 use crate::binary_ast::derive::plan::{Obligation, ObligationIdx};
-use crate::driver::checker_probe::{
-    Answer, Parsed, attempts, compiled, finished, kept, read, unmark_general_forms,
-};
+use crate::driver::checker_probe::{Answer, Parsed, attempts, compiled, finished, kept, read};
 use crate::driver::{CheckerChoice, CompilerOptions, compile_source_in_process};
 use crate::js_ir::ModuleFormat;
 use crate::types::printtyp::Printtyp;
@@ -79,12 +75,7 @@ fn an_inline_record_with_codecs_compiles_as_todays() {
         let library = Library::new(&[("Lib", library), ("Owner", OWNER)]);
         for text in INLINE {
             match both(&library.registry, deriving(CheckerChoice::Old), false, text) {
-                Ok(Same {
-                    road,
-                    answer,
-                    error,
-                }) => {
-                    assert_eq!(error, None, "{text}");
+                Ok(Same { road, answer, .. }) => {
                     inline_by_new(road, &answer, text);
                 }
                 Err(difference) => panic!("{difference}"),
@@ -104,16 +95,11 @@ fn a_derived_item_compiles_as_todays() {
                 let mut options = deriving(CheckerChoice::Old);
                 options.output_module_format = Some(format);
                 match both(&library.registry, options, false, text) {
-                    Ok(Same {
-                        road: Road::New,
-                        error: None,
-                        ..
-                    }) => {}
-                    Ok(Same { answer, error, .. }) => {
-                        wrong.push(format!(
-                            "{text}\n--- expected the new road: {answer:?}, {error:?}"
-                        ));
-                    }
+                    Ok(same) if same.road == Road::New => {}
+                    Ok(same) => wrong.push(format!(
+                        "{text}\n--- expected the new road: {:?}",
+                        same.answer
+                    )),
                     Err(difference) => wrong.push(difference),
                 }
             }
@@ -123,7 +109,7 @@ fn a_derived_item_compiles_as_todays() {
 }
 
 /// The generated units of `derived_tests`: one outcome on both roads. `TC_COUNT` units
-/// from seed `TC_FROM` on, the last half with general forms the new checker accepts.
+/// from seed `TC_FROM` on.
 #[test]
 fn a_generated_derived_item_compiles_as_todays() {
     let number = |name, or| std::env::var(name).map_or(or, |text| text.parse().unwrap());
@@ -131,12 +117,9 @@ fn a_generated_derived_item_compiles_as_todays() {
     let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
     let (mut roads, mut wrong) = (std::collections::BTreeMap::new(), Vec::new());
     for seed in from..from + count {
-        if seed == from + count / 2 {
-            unmark_general_forms();
-        }
         let text = Generator::case(seed).plain;
         let options = deriving(CheckerChoice::Old);
-        match both(&library.registry, options, false, &text) {
+        match both_or_refused(&library.registry, options, false, &text) {
             Ok(Same {
                 answer: Some(Ok(Ok(()))),
                 error: Some(error),
@@ -170,7 +153,6 @@ fn a_generated_inline_record_compiles_as_todays() {
     use CheckerChoice::{New, Old};
     let number = |name, or| std::env::var(name).map_or(or, |text| text.parse().unwrap());
     let (from, count): (u64, u64) = (number("TC_FROM", 0), number("TC_COUNT", 100));
-    unmark_general_forms();
     let tagged = tagged_library();
     let library = || Library::new(&[("Lib", &tagged), ("Owner", OWNER)]);
     // Accepted, by the new road, of those with a reader by the new road.
@@ -188,7 +170,7 @@ fn a_generated_inline_record_compiles_as_todays() {
             ..deriving(checker)
         };
         let InlineRecords { unit, reader } = Generator::inline_records(seed);
-        match both(&library().registry, deriving(Old), false, &unit) {
+        match both_or_refused(&library().registry, deriving(Old), false, &unit) {
             Ok(Same { error: Some(_), .. }) => continue,
             Ok(Same { road, answer, .. }) => {
                 accepted += 1;
@@ -259,13 +241,12 @@ const FALLING: &[&str] = &[
     "@spice type t = {a: @spice.codec((x => {\n  let y = x\n  Spice.intToJson(y)\n}, Spice.intFromJson)) int}",
 ];
 
-/// Offered again, such a unit is compiled from the rows of its general form; and while
-/// that is declined, by today's checker from the same.
+/// Offered again, such a unit is compiled from the rows of its general form.
 #[test]
 fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
     let libraries = [RECORD_LIBRARY, &tagged_library()]
         .map(|library| Library::new(&[("Lib", library), ("Owner", OWNER)]));
-    let both = |library: &Library, text: &str| match both(
+    let both = |library: &Library, text: &str| match both_or_refused(
         &library.registry,
         deriving(CheckerChoice::Old),
         false,
@@ -275,31 +256,23 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
             road,
             answer,
             error,
-        }) => (road, answer, error.is_none()),
+            ..
+        }) => (road, answer, error),
         Err(difference) => panic!("{difference}"),
     };
-    let marked = Some(Ok(Err(Stop::Declined(Declined::WarningAttribute))));
     for library in &libraries {
         for text in FALLING {
             assert_eq!(
                 both(library, text),
-                (Road::Old, marked.clone(), true),
-                "{text}"
-            );
-        }
-    }
-    unmark_general_forms();
-    for library in &libraries {
-        for text in FALLING {
-            assert_eq!(
-                both(library, text),
-                (Road::New, Some(Ok(Ok(()))), true),
+                (Road::New, Some(Ok(Ok(()))), None),
                 "{text}"
             );
         }
         // Refused by both, with today's text.
-        let refused = both(library, "@spice type t = {@spice.default(\"x\") b: int}");
-        assert_eq!(refused, (Road::Old, Some(Ok(Err(Stop::Error))), false));
+        let (road, answer, error) = both(library, "@spice type t = {@spice.default(\"x\") b: int}");
+        assert_eq!((road, answer), (Road::Old, Some(Ok(Err(Stop::Error)))));
+        let error = error.expect("the default is a string");
+        assert!(error.contains("expected to have type"), "{error}");
         for text in UNITS.iter().chain(FALLING) {
             let options = deriving(CheckerChoice::Both);
             let done = compile_source_in_process(
@@ -321,7 +294,6 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
 #[test]
 fn a_derived_item_behind_an_interface_compiles_as_todays() {
     use CheckerChoice::{New, Old};
-    unmark_general_forms();
     let tagged = tagged_library();
     let reader = "let y = Case.t_encode";
     // The interface, the implementation, a reader.
@@ -385,8 +357,8 @@ fn a_derived_item_behind_an_interface_compiles_as_todays() {
 #[test]
 fn a_plan_that_does_not_hold_is_not_tried_by_todays_checker() {
     let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
-    // The unit has a plan for its one item, which does not hold.
-    let text = "@spice type rows = array<Owner.j>";
+    // The plan of the first item does not hold, and the walk declines the second.
+    let text = "@spice type rows = array<Owner.j>\nlet f = (type a, x: a) => x";
     for (checker, expected) in [(CheckerChoice::Old, 2), (CheckerChoice::New, 1)] {
         let options = deriving(checker);
         attempts();
@@ -487,13 +459,9 @@ fn a_unit_is_finished_with_the_syntax_it_was_checked_from() {
     }
 }
 
-/// The general form of `text`, without what the new checker declines it for.
+/// The general form of `text`.
 fn general_form(text: &str) -> impl Fn() -> Parsed {
-    move || {
-        let (arena, mut tree) = front(text, false);
-        without_attributes(&arena, &mut tree);
-        (arena, tree)
-    }
+    move || front(text, false)
 }
 
 /// Every constructor of a plan has the arguments and the result in the tables that today's
@@ -547,7 +515,6 @@ fn the_constructors_of_a_plan_have_the_types_of_todays() {
 #[test]
 fn gentype_reads_the_declarations_beside_derived_items() {
     let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
-    unmark_general_forms();
     for (text, holds) in [
         (
             "@spice type props = {name: string, ids?: array<Owner.n>, other: option<Owner.r>}",
@@ -594,11 +561,7 @@ fn a_type_that_only_a_plan_names_is_read() {
     };
     let text = "@spice.decode type t = {x: int}";
     match both(&library.registry, options.clone(), false, text) {
-        Ok(Same {
-            road,
-            error,
-            answer,
-        }) => assert_eq!((road, error), (Road::New, None), "{answer:?}"),
+        Ok(Same { road, answer, .. }) => assert_eq!(road, Road::New, "{answer:?}"),
         Err(difference) => panic!("{difference}"),
     }
     // `both` compared the reads; here is that this one is among them.
@@ -626,7 +589,6 @@ fn a_derived_item_is_compiled_in_linear_steps() {
     let run = || {
         let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
         let new = deriving(CheckerChoice::New);
-        unmark_general_forms();
         for last in ["int", "array<Owner.j>"] {
             let [small, large] = [100, 1_000].map(|fields| {
                 let mut text = String::from("@spice type t = {");

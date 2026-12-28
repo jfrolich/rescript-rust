@@ -710,9 +710,10 @@ pub enum WarningKind {
     DeprecatedInclusion,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
-    /// formed, 1 for a payload that is no string.
+    /// formed, 1 for a payload that is no string; `b`: 1 for `@warnerror`.
     IllegalPayload,
-    /// Warning 22, `@ppwarning`, at the payload.
+    /// Warning 22, `@ppwarning`, at the payload. `a`: its text in
+    /// `Scopes::messages`.
     Preprocessor,
 }
 
@@ -780,8 +781,13 @@ pub struct Scopes {
     pub notes: Vec<ShadowNote>,
     /// Per unit.
     pub paths: Vec<PathStep>,
+    /// The rows of `paths` that are a module of this unit with nothing before it, which
+    /// rise, and its binder. Per unit.
+    pub own_roots: Vec<(u32, Binder)>,
     /// By binder, ascending. Per unit.
     pub deprecations: Vec<Deprecation>,
+    /// The texts of `@ppwarning`, for `WarningKind::Preprocessor`.
+    pub messages: Vec<String>,
     /// The binders whose `@deprecated` says nothing at a use, being a record without a
     /// `reason`, but does in an inclusion (`deprecated_of_attrs`,
     /// compiler/ml/builtin_attributes.ml:60). In order, once
@@ -825,6 +831,8 @@ pub struct Scopes {
     pub warnings: Vec<Warning>,
     /// Which warnings are on. (R5b-5)
     pub warning_sets: WarningSets,
+    /// `Unit::transparent_modules`.
+    pub transparent_modules: bool,
     /// The first and the last binder of each pattern with several variables in a
     /// `let` inside an expression, in the order made ([`Scopes::local_values`]);
     /// at the end of the unit those with a used one (`Scopes::keep_used_patterns`).
@@ -1038,7 +1046,9 @@ impl Scopes {
         self.opens.truncate(frozen.opens as usize);
         self.notes.clear();
         self.paths.clear();
+        self.own_roots.clear();
         self.deprecations.clear();
+        self.messages.clear();
         self.quiet_deprecations.clear();
         for row in self.passed.drain(..) {
             self.passed_heads[row.key as usize] = NONE;
@@ -1568,13 +1578,23 @@ impl Scopes {
     /// `MISSING` recorded. `None` when no unit has the name
     /// (`find_pers_struct`, compiler/ml/env.ml:646-691).
     pub fn unit_by_name(&mut self, name: Name, source: &mut dyn UnitSource) -> Option<u32> {
+        self.unit_named(name, super::names::READ, source)
+    }
+
+    /// [`Scopes::unit_by_name`], where `read` says what the unit does with it.
+    pub(super) fn unit_named(
+        &mut self,
+        name: Name,
+        read: u8,
+        source: &mut dyn UnitSource,
+    ) -> Option<u32> {
         self.grow_unit_heads(name);
         match self.unit_heads[name.0 as usize] {
             NONE => match source.segment(self.names.text(name)) {
                 Some(segment) => {
                     let unit = self.known_unit(name, segment);
                     self.unit_heads[name.0 as usize] = unit;
-                    self.read_unit(unit, super::names::READ);
+                    self.read_unit(unit, read);
                     Some(unit)
                 }
                 None => {
@@ -1591,7 +1611,7 @@ impl Scopes {
             known => {
                 #[cfg(test)]
                 super::steps::tick();
-                self.read_unit(known, super::names::READ);
+                self.read_unit(known, read);
                 Some(known)
             }
         }

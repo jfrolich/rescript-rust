@@ -619,11 +619,7 @@ fn an_alias_of_another_unit_is_included() {
             Refused,
         ),
         ("module N = Dep", "module N = {}", Refused),
-        (
-            "module N = Dep",
-            "module O = Dep\nmodule N = O",
-            Accepted,
-        ),
+        ("module N = Dep", "module O = Dep\nmodule N = O", Accepted),
         (
             "module N = Dep\nlet y: N.t<int>",
             "module N = Dep\nlet y = Dep.make(1)",
@@ -2851,25 +2847,107 @@ fn a_private_type_of_a_module_is_itself() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// `@warning` changes the warnings inside of a module, on it and on its type.
+/// `@warning` changes the warnings inside of a module or module type, on it and on what is
+/// right of it, and not after it (compiler/ml/typemod.ml:728, 835, 924).
 #[test]
-fn a_module_of_an_interface_that_changes_warnings_declines() {
-    for interface in [
-        "module M: @warning(\"-32\") {let x: int}",
-        "@warning(\"-32\") module M: {let x: int}",
-    ] {
-        let declined = Some(Ok(Err(Stop::Declined(Declined::WarningAttribute))));
-        assert_eq!(
-            verdict(interface, "module M = {let x = 1}"),
-            (Accepted, declined)
-        );
-    }
+fn a_module_type_has_the_warnings_of_its_attributes() {
+    check_warnings(
+        "-a+3",
+        types_library,
+        &[
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule type S = {let x: old}\nlet x = 1",
+                &["2:25-27 deprecated: old"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\n@warning(\"-3\") module type S = {let x: old}\nlet x = 1",
+                &[],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\n@warning(\"-3\") module type S = {let x: old}\nmodule type T = {let y: old}\nlet x = 1",
+                &["3:25-27 deprecated: old"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule type S = {@warning(\"-3\") module type T = {let x: old}\nlet y: old}\nlet x = 1",
+                &["3:8-10 deprecated: old"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule type S = {@warning(\"-3\") module type T\nlet y: old}\nlet x = 1",
+                &["3:8-10 deprecated: old"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule type U = {}\nmodule type S = {@warning(\"-3\") module type T = U\nlet y: old}\nlet x = 1",
+                &["4:8-10 deprecated: old"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule type U = {}\nmodule type S = {module type T = @warning(\"-3\") U\nlet y: old}\nlet x = 1",
+                &["4:8-10 deprecated: old"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule M = {}\nmodule type S = {@warning(\"-3\") module N = M\nlet y: old}\nlet x = 1",
+                &["4:8-10 deprecated: old"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\n@warning(\"-3\") module M = {let x: old = 1}\nlet y: old = 1\nlet x = 1",
+                &["3:8-10 deprecated: old"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule M = @warning(\"-3\") {let x: old = 1}\nlet y: old = 1\nlet x = 1",
+                &["3:8-10 deprecated: old"],
+            ),
+        ],
+    );
+    // Today's has no scope for those of a module of a signature (835), and of a module type
+    // where it is written out (728).
+    check_warnings_as(
+        "-a+3",
+        types_library,
+        &[
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule type S = {@warning(\"-3\") module M: {let x: old}\nlet y: old}\nlet x = 1",
+                &["3:8-10 deprecated: old"],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule type S = @warning(\"-3\") {let x: old}\nlet x = 1",
+                &[],
+            ),
+            (
+                "let x: int",
+                "@deprecated(\"d\") type old = int\nmodule type S = {module M: @warning(\"-3\") {let x: old}\nlet y: old}\nlet x = 1",
+                &["3:8-10 deprecated: old"],
+            ),
+        ],
+        false,
+    );
 }
 
 /// The warnings of each implementation against its interface, in order: the first line of
 /// each, or only the names for those of an inclusion. All but those are compared with
 /// today's too.
 fn check_warnings(list: &str, library: fn() -> Library, cases: &[(&str, &str, &[&str])]) {
+    check_warnings_as(list, library, cases, true);
+}
+
+/// [`check_warnings`], `todays` false for a list that today's checker answers otherwise than
+/// OCaml.
+fn check_warnings_as(
+    list: &str,
+    library: fn() -> Library,
+    cases: &[(&str, &str, &[&str])],
+    todays: bool,
+) {
     let mut warnings = WarningConfig::new();
     warnings.parse(list).expect("a list");
     warnings.parse_as_error("-a").expect("a list");
@@ -2929,12 +3007,7 @@ fn check_warnings(list: &str, library: fn() -> Library, cases: &[(&str, &str, &[
         let today = todays_reports_of(&library, &options, implementation, true);
         let lines = new.iter().map(|report| report.lines().next().unwrap_or(""));
         assert_eq!(lines.collect::<Vec<_>>(), expected, "{implementation}");
-        // Today's says nothing of the use of a deprecated module type
-        // (compiler/ml/typetexp.ml:144).
-        let missed = "2:17 deprecated: S";
-        if expected != [missed] {
-            assert_eq!(new, today, "{implementation}");
-        }
+        assert_eq!(new == today, todays, "{implementation}: {today:?}");
     }
 }
 

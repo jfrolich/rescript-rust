@@ -38,9 +38,9 @@ const BOTH: &[(&str, Says)] = &[
     ("@@note", Nothing),
     ("@@deprecated(\"x\")", Nothing),
     ("/*** a comment of the module */", Nothing),
-    ("@@warning(\"-27\")", Scan(Declined::WarningAttribute)),
-    ("@@warnerror(\"+a\")", Scan(Declined::WarningAttribute)),
-    ("@@ppwarning(\"x\")", Scan(Declined::WarningAttribute)),
+    ("@@warning(\"-27\")", Nothing),
+    ("@@warnerror(\"+a\")", Nothing),
+    ("@@ppwarning(\"x\")", Nothing),
     ("external fNN: int => int = \"%identity\"", Value),
     ("external fNN: int => int = \"#raw\"", Value),
     ("external fNN: int => int = \"?raw\"", Value),
@@ -49,7 +49,7 @@ const BOTH: &[(&str, Says)] = &[
     ("external fNN: nothing => int = \"%raw\"", Walk(Stop::Error)),
     (
         "@warning(\"-3\") external fNN: int => int = \"%raw\"",
-        Scan(Declined::WarningAttribute),
+        Value,
     ),
     ("type tNN += CNN", Scan(Declined::ExtensibleType)),
     ("type tNN = ..", Scan(Declined::ExtensibleType)),
@@ -69,6 +69,13 @@ const BOTH: &[(&str, Says)] = &[
         "module type SNN = (X: {}) => {}",
         Scan(Declined::ModuleType),
     ),
+    // `module type of` copies a signature with its identifiers. Who takes one of these rows
+    // away gives the types of the copy their own binder (`publication::assert_one_binder`) and
+    // adds the units that read them to `a_copied_signature_has_types_of_its_own`.
+    (
+        "module type SNN = module type of W",
+        Scan(Declined::ModuleType),
+    ),
     ("open MNN", Walk(Stop::Error)),
     ("%%ext", Scan(Declined::ExtensionItem)),
     ("/** doc */\ntype tNN = int", Checked),
@@ -81,7 +88,7 @@ const BOTH: &[(&str, Says)] = &[
     ("@notUndefined type tNN", Checked),
     (
         "type tNN = int\n@foo @warning(\"-3\") and uNN = int",
-        Scan(Declined::WarningAttribute),
+        Checked,
     ),
     ("type tNN = {@as(\"g\") f: int}", Checked),
     ("type tNN = {...int, f: int}", Scan(Declined::RecordSpread)),
@@ -112,10 +119,7 @@ const BOTH: &[(&str, Says)] = &[
         "type tNN = %ext",
         Walk(Stop::Declined(Declined::ExtensionType)),
     ),
-    (
-        "type tNN = array<@warning(\"-3\") int>",
-        Walk(Stop::Declined(Declined::WarningAttribute)),
-    ),
+    ("type tNN = array<@warning(\"-3\") int>", Checked),
     ("type tNN = nothing", Walk(Stop::Error)),
     ("type rec tNN = tNN", Walk(Stop::Error)),
     ("type tNN = {f: int, f: int}", Walk(Stop::Error)),
@@ -133,6 +137,9 @@ const IMPLEMENTATION: &[(&str, Says)] = &[
     ("module MNN = F(X)", Scan(Declined::Module)),
     ("module rec MNN: S = {}", Scan(Declined::RecursiveModule)),
     ("include MNN", Scan(Declined::Include)),
+    // As above.
+    ("module MNN: module type of W = W", Scan(Declined::Module)),
+    ("include (W: module type of W)", Scan(Declined::Include)),
     ("%%raw(\"x\")", Scan(Declined::ExtensionItem)),
 ];
 
@@ -146,6 +153,9 @@ const INTERFACE: &[(&str, Says)] = &[
     ("module MNN = N", Walk(Stop::Error)),
     ("module rec MNN: S", Scan(Declined::RecursiveModule)),
     ("include S", Scan(Declined::Include)),
+    // As above.
+    ("module MNN: module type of W", Scan(Declined::ModuleType)),
+    ("include module type of W", Scan(Declined::Include)),
 ];
 
 /// A file of a test, parsed.
@@ -259,10 +269,6 @@ fn a_declaration_declines_for_what_is_written_first() {
     let mut worker = Worker::new();
     for (text, reason) in [
         (
-            "@unboxed @warning(\"-3\") type t = A(int)".into(),
-            Declined::WarningAttribute,
-        ),
-        (
             "type t = private A | ...int".into(),
             Declined::VariantSpread,
         ),
@@ -290,10 +296,10 @@ fn a_declaration_declines_for_what_is_written_first() {
         ),
         (
             format!("@warning(\"-3\") type t<{}>", many(65_536)),
-            Declined::WarningAttribute,
+            Declined::Arity,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 11]
+    ] as [(String, Declined); 10]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));
@@ -312,7 +318,6 @@ fn a_declaration_declines_for_what_is_written_first() {
 /// is read where the type is used, and changes no verdict.
 #[test]
 fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
-    use Declined::WarningAttribute;
     // `DECLARATION`s come first, then the members, then the annotations.
     const PLACES: [&str; 12] = [
         "@A type t\ntype u = t",
@@ -373,22 +378,7 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
     ];
     // The places that read the name: `None` in the last column is an error of
     // the attribute that the new checker finds itself.
-    const READ: [(&str, &[usize], Option<Declined>); 13] = [
-        (
-            "warning",
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
-            Some(WarningAttribute),
-        ),
-        (
-            "warnerror",
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
-            Some(WarningAttribute),
-        ),
-        (
-            "ppwarning",
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
-            Some(WarningAttribute),
-        ),
+    const READ: [(&str, &[usize], Option<Declined>); 10] = [
         ("unboxed", &[0, 1, 2, 3, 5, 6], None),
         ("tag", &[3, 5, 6], None),
         ("as", &[5, 6], None),

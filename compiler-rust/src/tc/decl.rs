@@ -33,6 +33,7 @@ use super::scope::{Binder, BinderKind, Key, Namespace, Scopes, WarningKind};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind};
 use super::template::Template;
 use super::unify::{Checker, Prefix};
+use super::walk::attributes::Messages;
 use super::walk::typetexp::{Annot, AnnotState};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
@@ -373,12 +374,13 @@ pub const fn predefined_index(name: &str) -> u32 {
     }
 }
 
-/// The lengths of [`Decls::members`] and [`Decls::types`] when the
+/// The lengths of [`Decls::members`], [`Decls::types`] and [`Decls::extensions`] when the
 /// predefined types were made. One a worker. (R5a-5)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeptMembers {
     pub members: u32,
     pub types: u32,
+    pub extensions: u32,
 }
 
 /// The declarations of the unit being checked: parallel pools, cut back
@@ -439,6 +441,13 @@ pub struct Decls {
     /// What `@deprecated` says of an exception of the unit, by member row,
     /// ascending. (R5b-6)
     pub deprecated_exceptions: Vec<DeprecatedException>,
+    /// `[row, declared, instance]`: the row an exception of the unit has under an alias, that
+    /// of its declaration, and the module it is found in (`Instances::instances`). The first
+    /// ascend.
+    pub aliased_exceptions: Vec<[u32; 3]>,
+    /// The rows of `members` that are an exception ([`Decls::is_extension`]), ascending: the
+    /// predefined ones, those of the unit, of another one and under an alias.
+    pub extensions: Vec<u32>,
     /// By [`Name`]: the row of the declaration of the group that first
     /// had a constructor of that name, or `NONE`; a name beyond the end
     /// has none. Empty of entries but inside [`Decls::duplicates`].
@@ -637,6 +646,7 @@ impl Decls {
         self.kept = KeptMembers {
             members: self.members.len() as u32,
             types: self.types.len() as u32,
+            extensions: self.extensions.len() as u32,
         };
         self.reset_checker(c);
     }
@@ -678,12 +688,20 @@ impl Decls {
             types,
             flags,
         });
-        self.members.len() as u32 - 1
+        let row = self.members.len() as u32 - 1;
+        self.extensions.push(row);
+        row
     }
 
     /// Whether a member is a constructor of an extensible type. One load. (R5b-6)
     pub fn is_extension(&self, member: u32) -> bool {
         self.members[member as usize].result.0 == self.exn
+    }
+
+    /// The place of the exception `member` in [`Decls::extensions`]. A binary search.
+    pub fn extension(&self, member: u32) -> usize {
+        let found = self.extensions.binary_search(&member);
+        found.expect("every row of an exception is listed")
     }
 
     /// The row of a predefined type in [`Decls::rows`], and for a variant
@@ -788,6 +806,8 @@ impl Decls {
             group_binder,
             warnings,
             deprecated_exceptions,
+            aliased_exceptions,
+            extensions,
             first_constructor: _,
             first_label: _,
             member_marks: _,
@@ -822,6 +842,8 @@ impl Decls {
         *group_binder = 0;
         warnings.clear();
         deprecated_exceptions.clear();
+        aliased_exceptions.clear();
+        extensions.truncate(kept.extensions as usize);
         checks.reset();
         written.clear();
         constraints.reset();
@@ -907,10 +929,12 @@ impl Decls {
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
         self.enter(annot, recursive, group)?;
-        let translated = group
-            .iter()
-            .enumerate()
-            .try_for_each(|(at, each)| self.translate(annot, recursive, at as u32, each));
+        let translated = group.iter().enumerate().try_for_each(|(at, each)| {
+            annot.open_warnings(&each.ptype_attributes, Messages::Say)?;
+            self.translate(annot, recursive, at as u32, each)?;
+            annot.close_warnings(&each.ptype_attributes);
+            Ok(())
+        });
         self.tied = annot.st.tied;
         self.decline_tied()?;
         translated?;
@@ -1470,11 +1494,13 @@ impl Decls {
             if !matches!(extra_as_attribute(annot.arena, label), Ok(None)) {
                 return Err(Stop::Error);
             }
+            annot.open_warnings(&label.pld_attributes, Messages::Say)?;
             let ty = if label.pld_optional {
                 annot.transl_optional(label.pld_type)?
             } else {
                 annot.transl_simple_type(label.pld_type, true)?
             };
+            annot.close_warnings(&label.pld_attributes);
             let ty = without_empty_binder(annot.c, ty);
             self.types.push(ty);
         }
@@ -1539,11 +1565,14 @@ impl Decls {
             self.represent_variant(annot.arena, type_index, constructors, unboxed)?;
         }
         for constructor in constructors {
+            // Around the arguments and the result (compiler/ml/typedecl.ml:638).
+            annot.open_warnings(&constructor.pcd_attributes, Messages::Say)?;
             if stated {
                 self.constructor_tag(annot.arena, constructor)?;
             }
             if let Some(result) = constructor.pcd_res {
                 self.stated_constructor(annot, type_index, constructor, result)?;
+                annot.close_warnings(&constructor.pcd_attributes);
                 continue;
             }
             for &argument in tuple_arguments(constructor)? {
@@ -1552,6 +1581,7 @@ impl Decls {
                 let ty = annot.transl_simple_type(argument, true)?;
                 self.types.push(ty);
             }
+            annot.close_warnings(&constructor.pcd_attributes);
         }
         Ok(())
     }

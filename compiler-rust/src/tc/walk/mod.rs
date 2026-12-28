@@ -15,7 +15,7 @@ use super::decl::Decls;
 use super::derived::DerivedRows;
 use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
-use super::graph::{GENERIC, NONE, Ty};
+use super::graph::{ARROW, CONSTR, GENERIC, NONE, Ty};
 use super::module::JsNames;
 use super::name_table::Name;
 use super::names::PathErrorKind;
@@ -26,14 +26,15 @@ use super::same_declaration::Declarations;
 use super::scope::{Binder, TableId};
 use super::template::Template;
 use super::unify::GADT_MEMBER;
-use super::unit::{Group, Item, Items, changes_warnings};
+use super::unit::{Group, Item, Items};
 use super::{Declined, Stop};
 use crate::binary_ast::ppx::PpxWarning;
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
-use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
+use crate::parser::ast::{ExpressionDesc, RecFlag};
 use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 use apply::Matching;
+use attributes::marked_expansive;
 use record::{FirstAttempt, Repeats};
 use rows::{ExprRow, Rows};
 use structure::OpenStructure;
@@ -41,6 +42,7 @@ use typetexp::Annot;
 
 mod apply;
 mod asynchronous;
+pub mod attributes;
 mod bind;
 mod cases;
 mod coerce;
@@ -50,7 +52,7 @@ mod expr;
 mod loops;
 mod object;
 mod operators;
-mod raw;
+pub(in crate::tc) mod raw;
 mod record;
 pub mod recursive;
 pub mod rows;
@@ -214,6 +216,9 @@ pub enum FrameKind {
     LetModule,
     /// A local `open`.
     Open,
+    /// The scope of the warnings of `node`, whose own frame is above it: it hands the
+    /// answer on.
+    Warnings,
 }
 
 /// A construct whose children are being typed: 28 bytes.
@@ -934,7 +939,8 @@ impl<'a> Walker<'a> {
                 | FrameKind::Structure
                 | FrameKind::Bindings
                 | FrameKind::LetModule
-                | FrameKind::Open => {}
+                | FrameKind::Open
+                | FrameKind::Warnings => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -1026,6 +1032,15 @@ impl<'a> Walker<'a> {
         Flow::Done(typed)
     }
 
+    /// The body of a function or of a case, which was expected to have the type `expected`,
+    /// has an instance of that in the tree, whatever it was typed as: `{exp with exp_type =
+    /// instance env ty_res'}` (compiler/ml/typecore.ml:4169 and 4906). The two are equal, but
+    /// can have different names. [`Walker::instance_of`].
+    pub(super) fn give_type(&mut self, body: ExprIdx, expected: Ty) {
+        let ty = self.instance_of(expected);
+        self.w.rows.set_type(body, ty);
+    }
+
     /// A node was typed, `before` when it had a row: it stands in two places, unless
     /// it is in a value that is typed again. O(1).
     #[inline]
@@ -1034,17 +1049,25 @@ impl<'a> Walker<'a> {
     }
 
     /// Enter `node` (1 step): a leaf is typed, any other construct pushes its
-    /// frame and asks for a child. `Builtin_attributes.warning_scope`
-    /// (compiler/ml/typecore.ml:2589) is R5b-5's.
+    /// frame and asks for a child.
     fn enter(&mut self, node: ExprIdx, walk: Walk) -> Result<Flow, Stop> {
         #[cfg(test)]
         super::steps::tick();
         let arena = self.annot.arena;
         let expression = arena.get_expanded_expr(node);
-        let marked = self.no_warning_scope(&expression.pexp_attributes)?;
-        if marked && !matches!(expression.pexp_desc, ExpressionDesc::Pexp_letmodule(_)) {
-            // Written by hand: only the code of a `%raw` is marked by a rewrite.
-            return Err(Stop::Declined(Declined::WarningAttribute));
+        // The attributes of an `await` are nobody's: a call stands in its place
+        // (compiler/frontend/bs_builtin_ppx.ml:450, compiler/ml/ast_await.ml:1-9).
+        if !expression.pexp_attributes.is_empty()
+            && !matches!(expression.pexp_desc, ExpressionDesc::Pexp_await(_))
+        {
+            let more = match &expression.pexp_desc {
+                ExpressionDesc::Pexp_let((recursive, bindings, _)) => {
+                    single_record_binding(arena, *recursive, *bindings)
+                        .map_or(&[][..], |binding| &binding.pvb_attributes)
+                }
+                _ => &[],
+            };
+            self.expression_attributes(node, &expression.pexp_attributes, more, walk)?;
         }
         let reason = match &expression.pexp_desc {
             ExpressionDesc::Pexp_braces(braces) => {
@@ -1058,7 +1081,9 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_let((recursive, bindings, _)) => {
                 // compiler/frontend/bs_builtin_ppx.ml:373-400.
                 if let Some(binding) = single_record_binding(arena, *recursive, *bindings) {
-                    self.no_warning_scope(&binding.pvb_attributes)?;
+                    if expression.pexp_attributes.is_empty() {
+                        self.expression_attributes(node, &[], &binding.pvb_attributes, walk)?;
+                    }
                     return Ok(self.enter_switch(node, binding.pvb_expr, walk));
                 }
                 let bindings = arena.vb_list(*bindings);
@@ -1166,8 +1191,9 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
             ExpressionDesc::Pexp_letmodule(parts) => {
-                if self.is_raw(&parts.0, parts.1, parts.2) {
-                    return Ok(self.raw(node, marked, walk));
+                if raw::raw_code(arena, parts).is_some() {
+                    let function = marked_expansive(arena, &expression.pexp_attributes);
+                    return Ok(self.raw(node, function, walk));
                 }
                 return self.enter_let_module(node, parts, walk);
             }
@@ -1217,6 +1243,11 @@ impl<'a> Walker<'a> {
             FrameKind::Bindings => self.resume_bindings(frame, child),
             FrameKind::LetModule => self.resume_let_module(frame, child),
             FrameKind::Open => Ok(self.resume_open(child)),
+            FrameKind::Warnings => {
+                self.pop_frame();
+                self.annot.scopes.warning_sets.leave();
+                Ok(Flow::Done(child))
+            }
         }
     }
 
@@ -1264,6 +1295,23 @@ impl<'a> Walker<'a> {
                 Err(self.refuse(ErrorKind::PatternTypeClash, loc, NONE))
             }
         }
+    }
+
+    /// The end of `type_argument` (compiler/ml/typecore.ml:4361) for `node`, typed as `ty`
+    /// against `expected`: the arrow of a function becomes another name of an expected
+    /// abbreviation. Any other type is the expected one already. Two loads, and one
+    /// unification for a function where an abbreviation is expected.
+    #[inline]
+    pub(super) fn leave_argument(
+        &mut self,
+        node: ExprIdx,
+        ty: Ty,
+        expected: Ty,
+    ) -> Result<(), Stop> {
+        if self.node_of(ty).tag() == ARROW && self.node_of(expected).tag() == CONSTR {
+            return self.unify_exp(node, ty, expected);
+        }
+        Ok(())
     }
 
     /// A type of `node` lowered to the current level, which is what unifying it
@@ -1416,27 +1464,6 @@ impl<'a> Walker<'a> {
         self.annot.scopes.leave();
         self.set_environment();
     }
-
-    /// Decline a node whose attribute changes the warnings. The answer is whether a
-    /// rewrite marked it with `internal.expansive` (compiler/ml/typecore.ml:2037-2041),
-    /// which only the code of a `%raw` has. One test without attributes.
-    #[inline]
-    pub fn no_warning_scope(&self, attributes: &Attributes) -> Result<bool, Stop> {
-        if attributes.is_empty() {
-            return Ok(false);
-        }
-        let mut marked = false;
-        for (name, _) in attributes {
-            match self.annot.arena.get_string(name.txt) {
-                "internal.expansive" => marked = true,
-                name if changes_warnings(name) => {
-                    return Err(Stop::Declined(Declined::WarningAttribute));
-                }
-                _ => {}
-            }
-        }
-        Ok(marked)
-    }
 }
 
 #[cfg(test)]
@@ -1455,5 +1482,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<ExprRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::PatRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::CallRow>(), 12);
+        assert_eq!(std::mem::size_of::<rows::PromiseRow>(), 12);
     }
 }

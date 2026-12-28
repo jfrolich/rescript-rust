@@ -1,0 +1,41 @@
+We've found a bug for you!
+  /.../fixtures/Cross_names_below_alias_in_module/Main.res:2:17-23
+
+  1 │ // The same with the alias in a module of the unit.
+  2 │ let _: string = Pub.all
+  3 │ 
+
+  This has type:
+    (
+      (
+        Sv.T.o,
+        Sv.T.o,
+        Sv.T.r,
+        Sv.T.o,
+        Sv.T.o,
+        Sv.T.o,
+        exn => Sv.T.o,
+        Pub.N.T.Add.ab,
+      ),
+      (
+        Sv.T.o,
+        Sv.T.o,
+        Sv.T.r,
+        Sv.T.o,
+        Sv.T.o,
+        Sv.T.o,
+        exn => Sv.T.o,
+        Pub.N.T.Add.In.ab,
+      ),
+      (
+        Sv.T.o,
+        Sv.T.o,
+        Sv.T.r,
+        Sv.T.o,
+        Sv.T.o,
+        Sv.T.o,
+        exn => Sv.T.o,
+        Pub.N.T.Add.In.Deep.ab,
+      ),
+    )
+  But it's expected to have type: string

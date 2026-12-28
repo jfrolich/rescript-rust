@@ -92,12 +92,8 @@ const REJECTED: [&str; 5] = [
 ];
 
 /// Annotations R5a-1 declines, with the variant (CHECKER_REWRITE 10.5).
-const DECLINED: [(&str, Declined); 3] = [
+const DECLINED: [(&str, Declined); 1] = [
     ("module(S)", Declined::PackageType),
-    // On the result, and on the parameter's type: a parameter's own
-    // attributes are not read (typetexp.ml:326-332).
-    ("int => @warning(\"-3\") int", Declined::WarningAttribute),
-    ("array<@warnerror(\"+3\") int>", Declined::WarningAttribute),
 ];
 
 fn external(annotation: &str) -> String {

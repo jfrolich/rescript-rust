@@ -77,6 +77,8 @@ pub enum Item<'a> {
     Open(&'a OpenDescription),
     /// A derived item, which has a plan and no syntax.
     Derived(DerivedIdx),
+    /// `@@warning`, `@@warnerror` or `@@ppwarning`, for the items after it.
+    Warnings(&'a Attribute),
     /// An attribute that says nothing to a checker of types.
     Nothing,
     Declined(Declined),
@@ -142,7 +144,7 @@ impl<'a> Items<'a> {
                     return Item::Evaluated(evaluated.0, &evaluated.1);
                 }
                 StructureItemDesc::Pstr_primitive(value) => {
-                    return value_item(arena, value, items[at].pstr_loc.0);
+                    return Item::Declared(value, items[at].pstr_loc.0);
                 }
                 StructureItemDesc::Pstr_typext(_) => Declined::ExtensibleType,
                 StructureItemDesc::Pstr_exception(declared) => return Item::Exception(declared),
@@ -151,7 +153,7 @@ impl<'a> Items<'a> {
                 StructureItemDesc::Pstr_modtype(declared) => {
                     return module_type_item(arena, declared);
                 }
-                StructureItemDesc::Pstr_open(open) => return open_item(arena, open),
+                StructureItemDesc::Pstr_open(open) => return Item::Open(open),
                 StructureItemDesc::Pstr_include(_) => Declined::Include,
                 StructureItemDesc::Pstr_extension(_) | StructureItemDesc::Pstr_raw(_) => {
                     Declined::ExtensionItem
@@ -164,7 +166,7 @@ impl<'a> Items<'a> {
                 }
                 SignatureItemDesc::Psig_attribute(attribute) => return floating(arena, attribute),
                 SignatureItemDesc::Psig_value(value) => {
-                    return value_item(arena, value, items[at].psig_loc.0);
+                    return Item::Declared(value, items[at].psig_loc.0);
                 }
                 SignatureItemDesc::Psig_typext(_) => Declined::ExtensibleType,
                 SignatureItemDesc::Psig_exception(declared) => return Item::Exception(declared),
@@ -175,7 +177,7 @@ impl<'a> Items<'a> {
                 SignatureItemDesc::Psig_modtype(declared) => {
                     return module_type_item(arena, declared);
                 }
-                SignatureItemDesc::Psig_open(open) => return open_item(arena, open),
+                SignatureItemDesc::Psig_open(open) => return Item::Open(open),
                 SignatureItemDesc::Psig_include(_) => Declined::Include,
                 SignatureItemDesc::Psig_extension(_) => Declined::ExtensionItem,
             },
@@ -188,22 +190,10 @@ impl<'a> Items<'a> {
 /// compiler/ml/builtin_attributes.ml:141-160) is all today's checker does with
 /// an attribute that stands alone: three names mean something to it. O(1),
 /// one comparison of a name.
-fn floating<'a>(arena: &ParseArena, attribute: &Attribute) -> Item<'a> {
-    if changes_warnings(arena.get_string(attribute.0.txt)) {
-        Item::Declined(Declined::WarningAttribute)
-    } else {
-        Item::Nothing
-    }
-}
-
-/// An external, or a value of an interface. `@deprecated` is read where a value is
-/// used (`Walker::enter_ident`), and is no reason here. One comparison an
-/// attribute.
-fn value_item<'a>(arena: &ParseArena, value: &'a ValueDescription, loc: u32) -> Item<'a> {
-    if changes_warnings_any(arena, &value.pval_attributes) {
-        Item::Declined(Declined::WarningAttribute)
-    } else {
-        Item::Declared(value, loc)
+fn floating<'a>(arena: &ParseArena, attribute: &'a Attribute) -> Item<'a> {
+    match changes_warnings(arena.get_string(attribute.0.txt)) {
+        true => Item::Warnings(attribute),
+        false => Item::Nothing,
     }
 }
 
@@ -234,29 +224,36 @@ pub(super) struct ModuleForm<'a> {
     pub attributes: &'a Attributes,
     pub built: Built<'a>,
     pub is_type: bool,
+    /// The attributes of its right side, whose warnings are changed inside of it
+    /// (compiler/ml/typemod.ml:728, 1257).
+    pub inner: &'a [Attribute],
 }
 
 impl<'a> Item<'a> {
     /// The module or module type this item is, `None` for an item of another kind. O(1), and
     /// [`built_module`].
     pub(super) fn module(self, arena: &'a ParseArena) -> Option<ModuleForm<'a>> {
-        let (name, loc, attributes, built) = match self {
+        let of_type = |node| &*arena.get_mod_type(node).pmty_attributes;
+        let (name, loc, attributes, inner, built) = match self {
             Item::Module(binding) => (
                 &binding.pmb_name,
                 binding.pmb_loc,
                 &binding.pmb_attributes,
+                &*arena.get_mod_expr(binding.pmb_expr).pmod_attributes,
                 built_module(arena, binding.pmb_expr),
             ),
             Item::ModuleOf(declared) => (
                 &declared.pmd_name,
                 declared.pmd_loc,
                 &declared.pmd_attributes,
+                of_type(declared.pmd_type),
                 built_module_type(arena, declared.pmd_type),
             ),
             Item::ModuleType(declared) => (
                 &declared.pmtd_name,
                 declared.pmtd_loc,
                 &declared.pmtd_attributes,
+                declared.pmtd_type.map_or(&[][..], of_type),
                 named_module_type(arena, declared),
             ),
             _ => return None,
@@ -267,17 +264,14 @@ impl<'a> Item<'a> {
             attributes,
             built: built.expect("`Items::item` declined it"),
             is_type: matches!(self, Item::ModuleType(_)),
+            inner,
         })
     }
 }
 
-/// What `node` is, or why it is not built. O(1) plus one comparison an attribute.
+/// What `node` is, or why it is not built. O(1).
 pub(super) fn built_module(arena: &ParseArena, node: ModExprIdx) -> Result<Built<'_>, Declined> {
-    let module = arena.get_mod_expr(node);
-    if changes_warnings_any(arena, &module.pmod_attributes) {
-        return Err(Declined::WarningAttribute);
-    }
-    match &module.pmod_desc {
+    match &arena.get_mod_expr(node).pmod_desc {
         ModuleExprDesc::Pmod_ident(lid) => Ok(Built::Path(lid)),
         ModuleExprDesc::Pmod_structure(_) => Ok(Built::Structure(node.0)),
         ModuleExprDesc::Pmod_functor(_)
@@ -291,11 +285,7 @@ pub(super) fn built_module(arena: &ParseArena, node: ModExprIdx) -> Result<Built
 
 /// [`built_module`] of the type of a module in an interface.
 fn built_module_type(arena: &ParseArena, node: ModTypeIdx) -> Result<Built<'_>, Declined> {
-    let module = arena.get_mod_type(node);
-    if changes_warnings_any(arena, &module.pmty_attributes) {
-        return Err(Declined::WarningAttribute);
-    }
-    match &module.pmty_desc {
+    match &arena.get_mod_type(node).pmty_desc {
         ModuleTypeDesc::Pmty_alias(lid) => Ok(Built::Path(lid)),
         ModuleTypeDesc::Pmty_signature(_) => Ok(Built::Structure(node.0 | SIGNATURE)),
         ModuleTypeDesc::Pmty_ident(_)
@@ -307,9 +297,6 @@ fn built_module_type(arena: &ParseArena, node: ModTypeIdx) -> Result<Built<'_>, 
 }
 
 fn declared_module<'a>(arena: &ParseArena, declared: &'a ModuleDeclaration) -> Item<'a> {
-    if changes_warnings_any(arena, &declared.pmd_attributes) {
-        return Item::Declined(Declined::WarningAttribute);
-    }
     match built_module_type(arena, declared.pmd_type) {
         Ok(_) => Item::ModuleOf(declared),
         Err(reason) => Item::Declined(reason),
@@ -324,11 +311,7 @@ fn named_module_type<'a>(
     let Some(node) = declared.pmtd_type else {
         return Ok(Built::Abstract);
     };
-    let module = arena.get_mod_type(node);
-    match &module.pmty_desc {
-        ModuleTypeDesc::Pmty_ident(_) if changes_warnings_any(arena, &module.pmty_attributes) => {
-            Err(Declined::WarningAttribute)
-        }
+    match &arena.get_mod_type(node).pmty_desc {
         ModuleTypeDesc::Pmty_ident(lid) => Ok(Built::Path(lid)),
         ModuleTypeDesc::Pmty_alias(_) => Err(Declined::ModuleType),
         _ => built_module_type(arena, node),
@@ -336,9 +319,6 @@ fn named_module_type<'a>(
 }
 
 fn module_type_item<'a>(arena: &ParseArena, declared: &'a ModuleTypeDeclaration) -> Item<'a> {
-    if changes_warnings_any(arena, &declared.pmtd_attributes) {
-        return Item::Declined(Declined::WarningAttribute);
-    }
     match named_module_type(arena, declared) {
         Ok(_) => Item::ModuleType(declared),
         Err(reason) => Item::Declined(reason),
@@ -346,19 +326,9 @@ fn module_type_item<'a>(arena: &ParseArena, declared: &'a ModuleTypeDeclaration)
 }
 
 fn module_item<'a>(arena: &ParseArena, binding: &'a ModuleBinding) -> Item<'a> {
-    if changes_warnings_any(arena, &binding.pmb_attributes) {
-        return Item::Declined(Declined::WarningAttribute);
-    }
     match built_module(arena, binding.pmb_expr) {
         Ok(_) => Item::Module(binding),
         Err(reason) => Item::Declined(reason),
-    }
-}
-
-fn open_item<'a>(arena: &ParseArena, open: &'a OpenDescription) -> Item<'a> {
-    match changes_warnings_any(arena, &open.popen_attributes) {
-        true => Item::Declined(Declined::WarningAttribute),
-        false => Item::Open(open),
     }
 }
 
@@ -395,6 +365,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
             | Item::ModuleType(_)
             | Item::Open(_)
             | Item::Derived(_)
+            | Item::Warnings(_)
             | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
@@ -412,20 +383,13 @@ pub fn scan_group(arena: &ParseArena, group: &[TypeDeclaration]) -> Result<(), D
 }
 
 /// The first feature of `declaration` that no slice builds, in the order it is
-/// written: attributes, parameters, manifest, `private`, members, constraints.
+/// written: parameters, manifest, `private`, members, constraints.
 /// `Arity` is a declaration of more than
 /// 65,535 parameters or a constructor of more arguments than that: an arity
 /// is 16 bits. What an annotation of the declaration has is the walk's to
-/// decline. O(1) plus the attributes, the members and the aliases around a
+/// decline. O(1) plus the members and the aliases around a
 /// private manifest; 1 step a member.
 fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Declined> {
-    for (name, _) in &declaration.ptype_attributes {
-        let reason = match arena.get_string(name.txt) {
-            name if changes_warnings(name) => Declined::WarningAttribute,
-            _ => continue,
-        };
-        return Err(reason);
-    }
     if declaration.ptype_origin == TypeDeclarationOrigin::Inline_record_definition {
         return Err(Declined::InlineRecord);
     }
@@ -463,9 +427,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
                 if arena.get_string(label.pld_name.txt) == "..." {
                     return Err(Declined::RecordSpread);
                 }
-                if changes_warnings_any(arena, &label.pld_attributes) {
-                    return Err(Declined::WarningAttribute);
-                }
             }
         }
     }
@@ -482,13 +443,6 @@ fn unbuilt_constructor(
         .starts_with("...")
     {
         return Err(Declined::VariantSpread);
-    }
-    for (name, _) in &constructor.pcd_attributes {
-        let reason = match arena.get_string(name.txt) {
-            name if changes_warnings(name) => Declined::WarningAttribute,
-            _ => continue,
-        };
-        return Err(reason);
     }
     match &constructor.pcd_args {
         ConstructorArguments::Pcstr_record(_) => return Err(Declined::InlineRecord),
@@ -537,6 +491,9 @@ pub struct Unit<'a> {
     pub has_interface: bool,
     /// `Clflags.keep_locs`: what it publishes says where it is written.
     pub keep_locations: bool,
+    /// `Clflags.transparent_modules` (`-no-alias-deps`): `module N = U` does not read the unit
+    /// `U` (compiler/ml/env.ml:1136).
+    pub transparent_modules: bool,
     /// Which warnings are on when it begins; its attributes change them.
     pub warnings: &'a WarningConfig,
     pub opens: Opens<'a>,
@@ -692,6 +649,7 @@ impl Worker {
         debug_assert!(self.w.groups.is_empty(), "the unit before is forgotten");
         scan_unit(unit).map_err(Stop::Declined)?;
         self.scopes.warning_sets.start(unit.warnings.clone());
+        self.scopes.transparent_modules = unit.transparent_modules;
         self.scopes.enter();
         let own = self.scopes.names.intern(unit.name);
         self.scopes.hide_unit(own);

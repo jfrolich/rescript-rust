@@ -1,0 +1,9 @@
+{
+  "name": "coercion_of_tags",
+  "sources": "src",
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false
+  },
+  "suffix": ".mjs"
+}

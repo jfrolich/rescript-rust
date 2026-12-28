@@ -2284,7 +2284,7 @@ impl Library {
         let compiled =
             compile_source_in_process(text, &file, name, options, registry, false, None)
                 .map_err(|error| error.to_string())?;
-        self.register(name, file, compiled.pers_struct.expect("a published unit"));
+        self.publish(name, file, compiled.pers_struct.expect("a published unit"));
         Ok(())
     }
 
@@ -2300,11 +2300,11 @@ impl Library {
         let registry = &self.registry;
         let checked = typecheck_interface_source_in_process(text, &file, name, options, registry)
             .map_err(|error| error.to_string())?;
-        self.register(name, file, checked.pers_struct.expect("a published unit"));
+        self.publish(name, file, checked.pers_struct.expect("a published unit"));
         Ok(())
     }
 
-    fn register(&mut self, name: &str, file: String, unit: Arc<PortablePersStruct>) {
+    fn publish(&mut self, name: &str, file: String, unit: Arc<PortablePersStruct>) {
         self.segments.retain(|(other, _)| other != name);
         self.segments.push((name.to_string(), segment_of(name, &unit)));
         self.registry.register_module_arc(
@@ -2343,13 +2343,29 @@ pub(crate) fn parsed(text: &str) -> (ParseArena, Vec<StructureItem>) {
     let mut parser = Parser::new("Case.res", text);
     let structure = module::parse_structure(&mut parser);
     assert!(!parser.has_errors(), "a program of a test parses: {text}");
-    let mut arena = parser.into_arena();
     // The frontend makes a module and an `open!` of it.
-    if text.contains("%%private") {
-        let mapped = crate::binary_ast::ppx::rewrite_structure(&structure, &mut arena, false);
-        let structure = mapped.unwrap_or_else(|_| panic!("the frontend refuses {text}"));
-        return (arena, structure);
+    match text.contains("%%private") {
+        true => rewritten(text, parser.into_arena(), structure),
+        false => (parser.into_arena(), structure),
     }
+}
+
+/// A unit of a test as the frontend leaves it, which reads an external of JavaScript.
+pub(crate) fn parsed_for_a_build(text: &str) -> (ParseArena, Vec<StructureItem>) {
+    let (arena, structure) = parsed(text);
+    match text.contains("%%private") {
+        true => (arena, structure),
+        false => rewritten(text, arena, structure),
+    }
+}
+
+fn rewritten(
+    text: &str,
+    mut arena: ParseArena,
+    structure: Vec<StructureItem>,
+) -> (ParseArena, Vec<StructureItem>) {
+    let mapped = crate::binary_ast::ppx::rewrite_structure(&structure, &mut arena, false);
+    let structure = mapped.unwrap_or_else(|_| panic!("the frontend refuses {text}"));
     (arena, structure)
 }
 
@@ -2361,6 +2377,7 @@ pub(crate) fn unit_of<'a>(arena: &'a ParseArena, structure: &'a [StructureItem])
         items: Items::Implementation(structure),
         has_interface: false,
         keep_locations: true,
+        transparent_modules: false,
         warnings: &crate::tc::warnings::UNSET,
         opens: Opens {
             nopervasives: true,

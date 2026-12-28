@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_tag_not_deduced.res[0m:[2m4:1-69[0m
+
+  2 [2m│[0m type atLeast<'a> constraint 'a = [> #A]
+  3 [2m│[0m 
+  [1;31m4[0m [2m│[0m [1;31mtype node<'b> = Node(atLeast<'b>, 'r) constraint 'b = [< #A | #B('r)][0m
+  5 [2m│[0m 
+
+  In this definition, a type variable cannot be deduced
+  from the type parameters.

@@ -13,7 +13,7 @@ use crate::binary_ast::derive::plan::ObligationIdx;
 use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, DerivedPath, run_implementation_frontend};
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::{StructureItem, StructureItemDesc};
+use crate::parser::ast::StructureItem;
 use crate::parser::longident::Longident;
 use crate::parser::{Parser, module};
 
@@ -116,21 +116,6 @@ fn try_front(text: &str, plans: bool) -> Result<(ParseArena, Vec<StructureItem>)
     Ok((parser.into_arena(), structure))
 }
 
-/// The bindings of items without their attributes. The derive puts
-/// `@warning("-32")` on each, for which the new checker declines a unit still; it
-/// changes no type and no verdict.
-pub(crate) fn without_attributes(arena: &ParseArena, structure: &mut [StructureItem]) {
-    for item in structure {
-        if let StructureItemDesc::Pstr_value((_, list)) = &mut item.pstr_desc {
-            let mut bindings = arena.vb_list(*list).to_vec();
-            for binding in &mut bindings {
-                binding.pvb_attributes = Default::default();
-            }
-            *list = arena.push_shared_vb_list(&bindings);
-        }
-    }
-}
-
 /// A library whose last unit every unit opens.
 struct Around {
     library: Library,
@@ -152,8 +137,7 @@ impl Around {
         text: &str,
         plans: bool,
     ) -> (Result<String, Stop>, usize) {
-        let (arena, mut structure) = front(text, plans);
-        without_attributes(&arena, &mut structure);
+        let (arena, structure) = front(text, plans);
         let unit = Unit {
             opens: Opens {
                 nopervasives: true,

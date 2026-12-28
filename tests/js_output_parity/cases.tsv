@@ -157,3 +157,4 @@ tests/js_output_parity/fixtures/compare_unboxed_content.res
 tests/js_output_parity/fixtures/immediate_content_later_in_group.res	
 tests/js_output_parity/fixtures/immediate_content_of_unboxed_group.res	
 tests/js_output_parity/fixtures/immediate_attribute_on_unboxed.res	
+tests/js_output_parity/fixtures/existential_after_default.res

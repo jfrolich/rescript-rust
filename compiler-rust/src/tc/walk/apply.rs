@@ -126,6 +126,15 @@ impl<'a> Walker<'a> {
             if rules::of(flags) == rules::IGNORE {
                 self.ignored(args[0].1, child.ty, apply.partial);
             }
+            if self.node_of(child.ty).tag() == ARROW {
+                let last = base + 3 + 2 * (open.state as usize - 1);
+                let (place, mut expected) = (self.w.values[last], Ty(self.w.values[last + 1]));
+                let argument = args[(place & !WRAPPED) as usize].1;
+                if place & WRAPPED != 0 {
+                    expected = self.option_part(argument, expected)?;
+                }
+                self.leave_argument(argument, child.ty, expected)?;
+            }
             self.w.values[base + 2] = flags & (child.flags | !NONEXPANSIVE);
         }
         let slot = base + 3 + 2 * open.state as usize;

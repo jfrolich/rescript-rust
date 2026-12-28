@@ -1,0 +1,1 @@
+- Fix `rescript watch` missing folders: a source folder's subfolder that was moved in, moved out or renamed was not built until the next edit of a file, and on Linux a file written right after its folder was made could be missed.

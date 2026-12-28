@@ -125,7 +125,6 @@ impl<'a> Walker<'a> {
     /// `Pexp_try` (compiler/ml/typecore.ml:2909-2940): the body, the handlers, then
     /// `finally`. So the body says what the handlers are to be.
     pub(super) fn enter_try(&mut self, node: ExprIdx, body: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Try, walk);
         self.child(body, walk.expect(walk.expected))
     }
@@ -247,7 +246,6 @@ impl<'a> Walker<'a> {
         self.w.values[base + POOLED] = first;
         self.match_patterns(cases, run, matched)?;
         if run == Run::Values {
-            self.w.rows.unbridged = true;
             // The row after the values says where the exceptions start.
             self.w.cases.push(Case {
                 pat: NONE,
@@ -272,8 +270,9 @@ impl<'a> Walker<'a> {
             return Ok(self.body(cases, at));
         }
         self.leave_scope();
-        if self.w.values[base + RESULT] == NONE {
-            self.w.values[base + RESULT] = child.ty.0;
+        match self.w.values[base + RESULT] {
+            NONE => self.w.values[base + RESULT] = child.ty.0,
+            result => self.give_type(cases[at].pc_rhs, Ty(result)),
         }
         self.w.values[base + POOLED] += 1;
         match Run::of(open).next(self.annot.arena, cases, at + 1) {
@@ -325,7 +324,7 @@ impl<'a> Walker<'a> {
             self.begin_patterns();
             let mark = self.w.variables.len() as u32;
             let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
-            self.arm_variables(mark);
+            self.arm_pattern(pattern, mark)?;
             let end = self.w.variables.len() as u32;
             self.w.values.push(end);
             let loc = self.w.pats.locs[pat as usize];
@@ -571,7 +570,8 @@ impl<'a> Walker<'a> {
         })
     }
 
-    /// The answer of the innermost frame, a `switch` or a `try`. The copy of the
+    /// The answer of the innermost frame, a `switch` or a `try`. A `try` has the type its
+    /// body has, not the expected one (compiler/ml/typecore.ml:2933). The copy of the
     /// type's generic part.
     fn leave_cases(&mut self) -> Flow {
         let frame = self.w.frames.last().expect("a frame is open");
@@ -579,7 +579,10 @@ impl<'a> Walker<'a> {
         let slots = &self.w.values[base..];
         let (flags, ty, row) = (slots[FLAGS], Ty(slots[RESULT]), slots[ROW]);
         self.pop_frame();
-        let ty = self.instance_of(ty);
+        let ty = match &self.annot.arena.get_expanded_expr(node).pexp_desc {
+            ExpressionDesc::Pexp_try((body, ..)) => self.w.rows.expr(*body).ty,
+            _ => self.instance_of(ty),
+        };
         self.done(node, Typed { ty, flags }, row)
     }
 
