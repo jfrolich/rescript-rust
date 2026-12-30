@@ -64,9 +64,10 @@ def disk(T,own,suf):
 def wipe(T):
     if not T.startswith(H+'/w/'): return
     for a,ds,fs in os.walk(T,topdown=False):
-        for f in fs+[d for d in ds if os.path.islink(a+'/'+d)]: os.remove(a+'/'+f)
+        links=[d for d in ds if os.path.islink(a+'/'+d)]
+        for f in fs+links: os.remove(a+'/'+f)
         for d in ds:
-            if not os.path.islink(a+'/'+d): os.rmdir(a+'/'+d)
+            if d not in links: os.rmdir(a+'/'+d)
     os.rmdir(T)
 b=lambda T,d:subprocess.run([B,'build'],cwd=T+'/'+d,capture_output=True,text=True,timeout=90)
 def one(seed):
