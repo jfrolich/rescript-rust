@@ -152,6 +152,7 @@ fi
 ./lock/02-build-lock-is-held.sh &&
 ./lock/03-package-locks.sh &&
 ./lock/04-build-in-a-post-build.sh &&
+./lock/05-many-packages.sh &&
 
 # Suffix tests
 ./suffix/01-custom-suffix.sh &&

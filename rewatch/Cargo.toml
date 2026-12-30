@@ -57,6 +57,10 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = [
     "trace",
 ] }
 
+# The limit of open files (see `lock::allow_files_for`).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.0.8", default-features = false, features = ["std", "process"] }
+
 [profile.release]
 # Keep fat LTO, but use the default 16 codegen units for parallel pre-link
 # optimization. Profile-guided builds override this in build_rewatch_pgo.sh.

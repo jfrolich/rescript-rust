@@ -1,0 +1,1 @@
+- A build raises its limit of open files when it has many packages, each of which it locks, and names the limit when the system refuses.

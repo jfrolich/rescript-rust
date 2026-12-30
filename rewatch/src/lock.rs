@@ -24,6 +24,11 @@ pub enum Error {
         package: Option<String>,
         pid: u32,
     },
+    /// The process may not open one more file.
+    TooManyFiles {
+        package: String,
+        packages: usize,
+    },
     WritingLockfile(std::io::Error),
     ProjectFolderMissing(std::path::PathBuf),
     /// The caller of [`BuildLock::wait`] no longer wants the lock.
@@ -58,6 +63,12 @@ impl std::fmt::Display for Error {
                      Start this build with --after-build instead, which runs when the other build is done."
                 )
             }
+            Error::TooManyFiles { package, packages } => format!(
+                "Could not lock package '{package}': this process has reached its limit of open files{}. \
+                 A build holds one file open for each of its {packages} packages. Raise the limit, for example with `ulimit -n {}`.",
+                file_limit().map_or_else(String::new, |limit| format!(", {limit}")),
+                files_for(*packages)
+            ),
             Error::WritingLockfile(e) => format!("Could not write lockfile: \n {e}"),
             // Most often a mistyped command, which reads as a folder.
             Error::ProjectFolderMissing(path) => format!(
@@ -129,6 +140,55 @@ pub fn is_lock_file(name: &str) -> bool {
         })
         || name.starts_with(".build-lock-")
         || name.starts_with(".watch-lock-")
+}
+
+/// The open files a build of so many packages may need: a lock for each, and
+/// what it reads and writes meanwhile, a few files for each thread.
+fn files_for(packages: usize) -> usize {
+    packages + 512
+}
+
+/// The number of files this process may have open, `None` without a limit.
+#[cfg(unix)]
+fn file_limit() -> Option<u64> {
+    rustix::process::getrlimit(rustix::process::Resource::Nofile).current
+}
+
+#[cfg(not(unix))]
+fn file_limit() -> Option<u64> {
+    None
+}
+
+/// Raise the number of files this process may open to what a build of so many
+/// packages needs, as far as the system allows. macOS starts with 256. A limit
+/// that is high enough stays: the commands a build runs inherit it.
+/// Cost: O(1), at most two system calls.
+#[cfg(unix)]
+fn allow_files_for(packages: usize) {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let mut limit = getrlimit(Resource::Nofile);
+    let needed = files_for(packages) as u64;
+    let allowed = limit.maximum.map_or(needed, |maximum| maximum.min(needed));
+    if limit.current.is_some_and(|current| current < allowed) {
+        limit.current = Some(allowed);
+        if let Err(error) = setrlimit(Resource::Nofile, limit) {
+            log::debug!("Could not raise the limit of open files to {allowed}: {error}");
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn allow_files_for(_packages: usize) {}
+
+/// Whether `error` says that the process, or the system, has too many files open.
+#[cfg(unix)]
+fn is_out_of_files(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
+#[cfg(not(unix))]
+fn is_out_of_files(_error: &std::io::Error) -> bool {
+    false
 }
 
 /// The environment variable in which a js-post-build command gets the process
@@ -375,6 +435,7 @@ impl<'a> BuildLock<'a> {
         }
         self.packages.clear();
         self.taken.clear();
+        allow_files_for(packages.len());
         let mut waited = false;
         let mut warned = false;
         for (folder, name) in &packages {
@@ -388,6 +449,12 @@ impl<'a> BuildLock<'a> {
                 Ok((guard, had_to_wait)) => {
                     waited |= had_to_wait;
                     self.packages.push(guard);
+                }
+                Err(Error::WritingLockfile(error)) if is_out_of_files(&error) => {
+                    return Err(Error::TooManyFiles {
+                        package: name.clone(),
+                        packages: packages.len(),
+                    });
                 }
                 Err(Error::WritingLockfile(error)) => {
                     use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};

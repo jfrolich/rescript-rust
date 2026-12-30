@@ -77,7 +77,9 @@ are taken in one order, the root first and then the packages by real path, which
 excludes two builds that wait for each other. They are the kernel's locks on
 `.build.lock.guard` and `.package.lock.guard`, files nobody deletes; the other
 files only name the process. A package in a folder that cannot be written has
-none.
+none. Every lock is an open file, so a build raises its limit of open files to
+the number of its packages and 512 more, and stops when the system does not
+allow it one for a package.
 
 The packages are known only after the configurations are read. A build that had
 to wait reads them again, and starts again with other locks when the packages
