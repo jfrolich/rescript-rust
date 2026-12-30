@@ -104,7 +104,8 @@ A watcher holds the locks for each build, not between them, and keeps the
 records it read. Every write of a record gives it a new random id (`record_id`).
 A watcher that, under the locks, finds another id than it read makes a full
 build, which reads every record again. So it does when a killed build left its
-list of modules (`unfinished`), for that one wrote no record. Editor tooling that asks a watcher
+list of modules (`unfinished`), for that one wrote no record. A build that could
+not write its record leaves the list too. Editor tooling that asks a watcher
 between its builds reads the records without a lock.
 
 A check takes no lock: it writes nothing and must not wait for a build. Before

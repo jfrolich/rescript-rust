@@ -831,8 +831,14 @@ pub fn differs(previous: &PackageState, new: &PackageState) -> bool {
 /// one, as in the retry with source locations, it is compared with what is
 /// stored: the rows of a source that is gone must not stay. Metadata keys not in
 /// `new` are kept. The caller holds the package's lock since it read `previous`,
-/// so the stored record is still that one.
-pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &PackageState) {
+/// so the stored record is still that one. Returns whether the record is now
+/// `new`: writing fails on a full disk.
+#[must_use = "a record that was not written says nothing of this build"]
+pub fn write_record(
+    package: &Package,
+    previous: Option<&PackageState>,
+    new: &PackageState,
+) -> bool {
     let stored;
     let previous = match previous {
         Some(previous) => previous,
@@ -842,7 +848,7 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
         }
     };
     if !differs(previous, new) {
-        return;
+        return true;
     }
     let partial = new.partial;
     // Encode the rows to set up front, in parallel: the transaction below
@@ -1010,11 +1016,13 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
         }
         tx.commit()
     };
-    if let Err(err) = write() {
+    let written = write();
+    if let Err(err) = &written {
         log::error!("Could not record the build state of {}: {err}", package.name);
         // A half-known record is worse than none.
         let _ = std::fs::remove_file(path(package));
     }
+    written.is_ok()
 }
 
 /// The rows of `new` that differ from `previous`, in key order, each with
@@ -1192,17 +1200,26 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_cannot_be_written_says_so() {
+        let dir = TempDir::new().unwrap();
+        let package = test_package(dir.path());
+        // A folder at its place: it can be neither opened nor removed as a file.
+        std::fs::create_dir_all(path(&package)).unwrap();
+        assert!(!write_record(&package, None, &state(1, None)));
+    }
+
+    #[test]
     fn every_write_gives_the_record_another_id() {
         let dir = TempDir::new().unwrap();
         let package = test_package(dir.path());
         assert_eq!(record_id(&package), None);
-        write_record(&package, None, &state(1, None));
+        assert!(write_record(&package, None, &state(1, None)));
         let first = read(&package).unwrap();
         assert_eq!(record_id(&package).as_deref(), first.record_id());
         // Nothing to write.
-        write_record(&package, Some(&first), &state(1, None));
+        assert!(write_record(&package, Some(&first), &state(1, None)));
         assert_eq!(record_id(&package).as_deref(), first.record_id());
-        write_record(&package, Some(&first), &state(2, None));
+        assert!(write_record(&package, Some(&first), &state(2, None)));
         assert_ne!(record_id(&package).as_deref(), first.record_id());
     }
 
@@ -1212,7 +1229,7 @@ mod tests {
     fn the_record_of_a_killed_build_is_the_one_from_before() {
         let dir = TempDir::new().unwrap();
         let writing = test_package(dir.path());
-        write_record(&writing, None, &state(1, Some("warning")));
+        assert!(write_record(&writing, None, &state(1, Some("warning"))));
         let before = read(&writing).unwrap();
 
         let conn = Connection::open(path(&writing)).unwrap();
@@ -1251,7 +1268,7 @@ mod tests {
     fn obsolete_schema_is_rebuilt() {
         let dir = TempDir::new().unwrap();
         let package = test_package(dir.path());
-        write_record(&package, None, &state(1, None));
+        assert!(write_record(&package, None, &state(1, None)));
         let conn = Connection::open(path(&package)).unwrap();
         conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
             .unwrap();
@@ -1283,7 +1300,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let package = test_package(dir.path());
         let first = state(1_700_000_000_123_456_789, Some("warning"));
-        write_record(&package, None, &first);
+        assert!(write_record(&package, None, &first));
         assert_eq!(read_without_id(&package).as_ref(), Some(&first));
 
         let mut second = state(1_700_000_001_000_000_000, None);
@@ -1300,7 +1317,7 @@ mod tests {
                 gentype_declarations: false,
             },
         );
-        write_record(&package, read(&package).as_ref(), &second);
+        assert!(write_record(&package, read(&package).as_ref(), &second));
         assert_eq!(read_without_id(&package).as_ref(), Some(&second));
     }
 
@@ -1324,14 +1341,14 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        write_record(&package, None, &new);
+        assert!(write_record(&package, None, &new));
         assert_eq!(read_reads(&package, &["A", "Z"]), new.reads_updates);
         assert_eq!(read_items(&package, &["A"]), new.items_updates);
 
         // Removing the module removes its rows.
         let mut empty = PackageState::default();
         empty.meta.insert(META_BUILD_OK.to_string(), "1".to_string());
-        write_record(&package, read(&package).as_ref(), &empty);
+        assert!(write_record(&package, read(&package).as_ref(), &empty));
         assert!(read_reads(&package, &["A"]).is_empty());
         assert!(read_items(&package, &["A"]).is_empty());
     }
@@ -1340,7 +1357,7 @@ mod tests {
     fn meta_writes_keep_other_keys() {
         let dir = TempDir::new().unwrap();
         let package = test_package(dir.path());
-        write_record(&package, None, &state(5, None));
+        assert!(write_record(&package, None, &state(5, None)));
         write_meta(&package, &[("bsc_hash", "abc".to_string())]);
         let meta = read_meta(&package).unwrap();
         assert_eq!(meta.get("bsc_hash").map(String::as_str), Some("abc"));

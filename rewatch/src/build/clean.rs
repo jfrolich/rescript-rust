@@ -136,10 +136,11 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
     drop(compiles);
     build::incremental::seal_records(&mut records);
     records.into_par_iter().for_each(|record| {
-        if record.changed {
-            build::state_db::write_record(record.package, Some(record.previous), &record.new);
+        let recorded = !record.changed
+            || build::state_db::write_record(record.package, Some(record.previous), &record.new);
+        if recorded {
+            build_state.unfinished.recorded(record.package);
         }
-        build_state.unfinished.recorded(record.package);
         drop_in_background(record.new);
     });
 }

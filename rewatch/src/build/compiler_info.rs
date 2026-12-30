@@ -74,7 +74,8 @@ pub fn verify_compiler_info_with(
                 roots,
                 ..Default::default()
             };
-            state_db::write_record(package, None, &cleaned);
+            // Without it the package has no record, as after a clean.
+            let _ = state_db::write_record(package, None, &cleaned);
         }
     });
     if cleaned_count == 0 {

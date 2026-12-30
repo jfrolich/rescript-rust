@@ -98,3 +98,22 @@ expect mjs 'After a build of the other project'
 build second
 grep -q 'Compiled 0 modules' "$root/out" || fail 'A build without changes compiled'
 success "Also when the other project builds first"
+
+# A record that can be neither written nor removed, as on a disk that fails: a
+# folder stands in its place. Afterwards the record from before is there again.
+record="$root/shared/lib/rescript/rescript.sqlite"
+build first
+cp -p "$record" "$root/record"
+cp -p "$src/Value.res" "$root/Value.res"
+rm "$record"
+mkdir "$record"
+printf 'let value = false\n' > "$src/Value.res"
+build first
+grep -q 'Could not record the build state of shared' "$root/out" || fail 'The record was written'
+grep -q 'return "new";' "$src/User.mjs" || fail 'The edit was not compiled'
+rmdir "$record"
+cp -p "$root/record" "$record"
+cp -p "$root/Value.res" "$src/Value.res"
+build first
+expect mjs 'After a build that could not write its record'
+success "Also after a build that could not write its record"
