@@ -1,2 +1,2 @@
-- Fix two builds of one project running at the same time: `rescript build` waits for another build, or for the build of a running `rescript watch`, and says for which process it waits. It gives up after 60 seconds behind the same build.
+- Fix two builds of one project running at the same time: `rescript build` waits for another build, or for the build of a running `rescript watch`, and says for which process it waits. After 60 seconds behind the same build it says so again.
 - `rescript watch` records a build before it runs the `--after-build` command, so that the command can build again. "Finished compilation" is now printed before the output of the command, as in `rescript build`.

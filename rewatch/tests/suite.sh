@@ -161,6 +161,7 @@ fi
 ./lock/05-many-packages.sh &&
 ./lock/06-stopped-build.sh &&
 ./lock/07-watch-without-a-lock.sh &&
+./lock/08-long-waits.sh &&
 
 # Suffix tests
 ./suffix/01-custom-suffix.sh &&

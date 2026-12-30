@@ -85,9 +85,18 @@ Every lock is an open file, so a build raises its limit of open files to
 the number of its packages and 512 more, and stops when the system does not
 allow it one for a package.
 
-A build gives up after 60 seconds behind the same build. A build that waits for
-a package writes its process id into its `build.lock` again every second, and
-that starts the limit of those behind it again: only one that hangs is given up.
+A build waits for as long as another one holds the lock: the kernel's lock ends
+with its process, so that one is alive. After 60 seconds behind the same build it
+says once which process that is. A build inside a `js-post-build` command gives
+up then instead, because others wait for it: a command of project a can start a
+build that needs a package project d is building, while a command of d starts one
+that needs a package a is building. Limits:
+
+- a build inside a command also fails after 60 seconds behind another build that
+  really works for so long;
+- a command that empties the environment hides from its build that others wait
+  for it. Such a build and the one that runs the command can wait for each other
+  for ever.
 
 A build that a `js-post-build` command starts gets the process ids of the builds
 that wait for the command, and is refused where one of them holds a lock. So a

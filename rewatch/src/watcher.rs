@@ -4,7 +4,7 @@ use crate::cmd;
 use crate::config::{self, SourceMapCommand};
 use crate::helpers;
 use crate::helpers::StrippedVerbatimPath;
-use crate::lock::{self, AtLimit, BuildLock, LockKind};
+use crate::lock::{self, BuildLock, LockKind};
 use anyhow::{Context, Result};
 use console::Term;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
@@ -1239,7 +1239,7 @@ fn watch_loop(
         // the changes stay pending, and the next turn tries again. A full build
         // takes those of the packages itself, when it has read which there are.
         let stopped = || stop_requested(&stop_status).is_some() || !has_watch_lock(path);
-        let locked = BuildLock::wait(path, &stopped, AtLimit::GoOn).and_then(|mut lock| {
+        let locked = BuildLock::wait(path, &stopped).and_then(|mut lock| {
             if needs_compile_type == CompileType::Incremental {
                 lock.take_packages(build::packages::folders(&build_state.packages))?;
             }
@@ -1500,7 +1500,7 @@ pub fn start(
     // One hold until the build is recorded: initialization removes what earlier
     // builds left.
     let stopped = || stop_requested(&stop_status).is_some();
-    let initialized = BuildLock::wait(path, &stopped, AtLimit::GiveUp)
+    let initialized = BuildLock::wait(path, &stopped)
         .map_err(build::could_not_start)
         .and_then(|mut lock| {
             let build_state = build::initialize_build(
