@@ -252,6 +252,10 @@ fn hash_one(value: &impl Hash) -> u64 {
 
 /// The digest of every top-level item of a unit, keyed by [`item_key`], plus
 /// [`MODULE_LEVEL`] and [`WHOLE`] (a digest of all of them).
+///
+/// Where the unit's JavaScript goes (`package_outputs`, `js_output_suffix`) is
+/// not in them. The root of the build says so for all its packages, and a
+/// package can be built from several roots.
 pub fn item_digests(
     ps: Option<&PortablePersStruct>,
     info: Option<&InMemoryModuleInfo>,
@@ -287,8 +291,6 @@ pub fn item_digests(
         info.source_path.hash(&mut hasher);
         facts.map(|facts| facts.is_pure).hash(&mut hasher);
         info.package_name.hash(&mut hasher);
-        info.js_output_suffix.hash(&mut hasher);
-        info.package_outputs.hash(&mut hasher);
         info.is_runtime.hash(&mut hasher);
     }
     digests.insert(MODULE_LEVEL.to_string(), hasher.finish());

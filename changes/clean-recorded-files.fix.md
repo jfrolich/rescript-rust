@@ -1,0 +1,1 @@
+- Fix `rescript clean` leaving the generated JavaScript files of a suffix or package spec that was changed since the last build. No later build removed them either.

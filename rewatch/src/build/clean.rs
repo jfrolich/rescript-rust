@@ -2,10 +2,11 @@ use super::build_types::*;
 use super::packages;
 use crate::build;
 use crate::build::packages::Package;
-use crate::build::roots::{self, Roots};
-use crate::config::Config;
+use crate::build::roots::{self, BuildRoot, Roots};
+use crate::config::{Config, SourceMapCommand};
 use crate::helpers;
 use crate::helpers::emojis::*;
+use crate::lock::BuildLock;
 use crate::project_context::ProjectContext;
 use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
@@ -21,6 +22,10 @@ fn remove_mjs_file(source_file: &Path, suffix: &str) {
         // suffix.to_string includes the ., so we need to remove it
         &suffix[1..],
     );
+    remove_with_source_map(js_file);
+}
+
+fn remove_with_source_map(js_file: PathBuf) {
     let _ = std::fs::remove_file(&js_file);
 
     let mut map_file = js_file.into_os_string();
@@ -89,43 +94,68 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
     }
     let digests = build::incremental::UnitDigests::of_compiled(build_state);
     crate::build::phase_mark("record-digests");
-    let compiles = build::incremental::CompileRecords::lock(build_state);
-    let source_map_args = build::compiler_info::source_map_args(build_state);
-    build_state
+    let root = BuildRoot::of(
+        build_state.get_root_config(),
+        build_state.source_map_command,
+    );
+    // What is stored of the packages that this build has no record of: they
+    // were cleaned, or this is the retry with locations.
+    let stored: AHashMap<&String, build::state_db::PackageState> = build_state
         .packages
         .par_iter()
-        .for_each(|(package_name, package)| {
-            let read;
-            let stored = match build_state
-                .previous_in_process
-                .as_ref()
-                .and_then(|previous| previous.packages.get(package_name))
-            {
-                Some(previous) => &previous.state,
-                // The package was cleaned, or this is the retry with locations.
-                None => {
-                    read = build::state_db::read(package).unwrap_or_default();
-                    &read
-                }
-            };
+        .filter(|(package_name, _)| recorded_state(build_state, package_name).is_none())
+        .map(|(package_name, package)| {
+            (
+                package_name,
+                build::state_db::read(package).unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect();
+    let compiles = build::incremental::CompileRecords::lock(build_state);
+    let mut records: Vec<build::incremental::RecordToWrite> = build_state
+        .packages
+        .par_iter()
+        .map(|(package_name, package)| {
+            let stored =
+                recorded_state(build_state, package_name).unwrap_or_else(|| &stored[package_name]);
             let mut record = build::incremental::current_record(
                 build_state,
                 &compiles,
                 package_name,
                 &digests,
+                &root,
                 stored,
             );
-            if let Some(entries) =
-                build::compiler_info::recorded_entries(build_state, package, &source_map_args)
-            {
+            if let Some(entries) = build::compiler_info::recorded_entries(build_state, package) {
                 for (key, value) in entries {
                     record.meta.insert(key.to_string(), value);
                 }
             }
             remove_obsolete_outputs(package, &stored.roots, &record.roots);
-            build::state_db::write_record(package, Some(stored), &record);
-            drop_in_background(record);
-        });
+            build::incremental::RecordToWrite::new(package, stored, record)
+        })
+        .collect();
+    drop(compiles);
+    build::incremental::seal_records(&mut records);
+    records.into_par_iter().for_each(|record| {
+        let recorded = !record.changed
+            || build::state_db::write_record(record.package, Some(record.previous), &record.new);
+        if recorded {
+            build_state.unfinished.recorded(record.package);
+        }
+        drop_in_background(record.new);
+    });
+}
+
+/// The record of the package that this build started from.
+fn recorded_state<'a>(
+    build_state: &'a BuildCommandState,
+    package_name: &str,
+) -> Option<&'a build::state_db::PackageState> {
+    let previous = build_state.previous_in_process.as_ref()?;
+    Some(&previous.packages.get(package_name)?.state)
 }
 
 /// Drop `value` on a thread of its own. A large package's record takes tens
@@ -156,20 +186,43 @@ fn remove_obsolete_outputs(package: &Package, previous: &Roots, current: &Roots)
         {
             continue;
         }
-        let _ = std::fs::remove_file(&file);
-        let mut map_file = file.into_os_string();
-        map_file.push(".map");
-        let _ = std::fs::remove_file(PathBuf::from(map_file));
+        remove_with_source_map(file);
+    }
+}
+
+/// Remove the JavaScript that `root` compiled the present sources to with an
+/// earlier suffix or package spec: after a clean no record names it. A file that
+/// does not start as a generated one stays, for somebody may have written it.
+/// So do the files of other roots, and the output of a source that is gone,
+/// which may be kept on purpose in the place of that source.
+/// Cost: one read of the roots. Only after such a change also O(sources of all
+/// roots), and a few file system calls for each source.
+fn remove_earlier_outputs(package: &Package, root: &BuildRoot) {
+    let recorded = build::state_db::read_roots(package);
+    let earlier = recorded.earlier_layouts(package, root);
+    if earlier.rows.is_empty() {
+        return;
+    }
+    let earlier = earlier.without_gone_sources(package, &[]);
+    let others = recorded.without(package, root).outputs(package);
+    for output in earlier.outputs(package).difference(&others) {
+        let file = package.path.join(output);
+        if starts_with(&file, b"// Generated by ReScript, PLEASE EDIT WITH CARE\n") {
+            remove_with_source_map(file);
+        }
     }
 }
 
 /// Whether `file` starts with the header genType writes, i.e. genType owns it.
 fn written_by_gentype(file: &Path) -> bool {
-    const HEADER: &[u8] = b"/* TypeScript file generated from";
-    let mut prefix = [0u8; HEADER.len()];
+    starts_with(file, b"/* TypeScript file generated from")
+}
+
+fn starts_with(file: &Path, header: &[u8]) -> bool {
+    let mut prefix = vec![0u8; header.len()];
     std::fs::File::open(file)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut prefix))
-        .is_ok_and(|()| prefix == HEADER)
+        .is_ok_and(|()| prefix == header)
 }
 
 /// Read the previous in-process build's records and remove the outputs of
@@ -197,8 +250,23 @@ pub fn read_previous_in_process_build(
     outputs: PreviousOutputs,
     skip: &AHashSet<String>,
 ) -> usize {
-    let root_config = build_state.get_root_config();
+    let packages = build_state.build_state.packages.values();
+    build_state.unfinished = build::unfinished::Unfinished::read(packages);
     let current = in_process_source_paths(build_state);
+    // A check has no lock, and a record is read over several connections: it
+    // takes the ids before the first, so a write in between shows afterwards.
+    let check_only = build_state.check_only;
+    let mut record_ids: AHashMap<String, Option<String>> = build_state
+        .packages
+        .par_iter()
+        .filter(|(name, _)| !skip.contains(*name))
+        .map(|(name, package)| {
+            let id = check_only.then(|| build::state_db::record_id(package));
+            (name.clone(), id.flatten())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect();
     let mut removed = 0;
     let mut deleted_modules = AHashSet::new();
     let mut previous = build::incremental::PreviousInProcessBuild::default();
@@ -209,6 +277,9 @@ pub fn read_previous_in_process_build(
         .filter_map(|(name, package)| build::state_db::read(package).map(|state| (name, state)))
         .collect();
     for (package_name, state) in states {
+        if !check_only {
+            record_ids.insert(package_name.clone(), state.record_id().map(str::to_string));
+        }
         let package = &build_state.packages[package_name];
         let current_paths: AHashSet<&PathBuf> = current
             .get(package_name)
@@ -235,16 +306,16 @@ pub fn read_previous_in_process_build(
                     std::fs::remove_file(package.get_build_path().join(format!("{basename}.{extension}")));
             }
         }
-        // The sources only other roots have are looked at when the build is
-        // recorded.
+        // Not only when the build is recorded: one that stops at a syntax error
+        // is not. The sources only other roots have are looked at there.
         if outputs == PreviousOutputs::Remove && removed > removed_before {
             let sources = state.sources.keys().filter(|path| current_paths.contains(path));
             let sources = roots::implementations(sources);
-            let kept = state
-                .roots
-                .without_gone_sources(package, root_config, &sources);
+            let kept = state.roots.without_gone_sources(package, &sources);
             remove_obsolete_outputs(package, &state.roots, &kept);
         }
+        // No build is recorded, only the files of earlier ones: the same as no
+        // record.
         if state.is_cleaned() {
             continue;
         }
@@ -255,6 +326,7 @@ pub fn read_previous_in_process_build(
     }
     build_state.deleted_modules = deleted_modules;
     build_state.previous_in_process = Some(previous);
+    build_state.record_ids = record_ids;
     removed
 }
 
@@ -267,49 +339,34 @@ pub fn cleanup_after_build(build_state: &BuildCommandState) {
 }
 
 #[instrument(name = "clean.clean", skip_all)]
-pub fn clean(path: &Path, show_progress: bool, plain_output: bool, prod: bool) -> Result<()> {
+pub fn clean(
+    lock: &mut BuildLock,
+    path: &Path,
+    show_progress: bool,
+    plain_output: bool,
+    prod: bool,
+) -> Result<()> {
     let project_context = ProjectContext::new(path)?;
     // `clean` always acts on the full set of source directories regardless of which features are
     // active. We explicitly pass `None` so every tagged source folder is included and its
     // artifacts can be removed, even for features the user hasn't enabled for this build.
     // A dependency that cannot be used, such as one not installed yet, holds
     // nothing a build wrote: it is skipped and the other packages cleaned.
-    let packages = packages::make_with(
-        &None,
-        &project_context,
-        show_progress,
-        prod,
-        None,
-        packages::UnusableDependencies::Skip,
-    )?;
+    let (read_again, packages) =
+        build::read_and_lock_packages(Some(lock), path, &project_context, |context| {
+            packages::read(
+                context,
+                show_progress,
+                prod,
+                packages::UnusableDependencies::Skip,
+            )
+        })?;
+    let project_context = read_again.unwrap_or(project_context);
+    let packages = packages::scan(&None, packages, prod, None)?;
 
-    let timing_clean_compiler_assets = Instant::now();
-    if !plain_output && show_progress {
-        print!(
-            "{} {}Cleaning compiler assets...",
-            style("[1/2]").bold().dim(),
-            SWEEP
-        );
-        let _ = std::io::stdout().flush();
-    };
-
-    for (_, package) in &packages {
-        clean_package(show_progress, plain_output, package)
-    }
-
-    let timing_clean_compiler_assets_elapsed = timing_clean_compiler_assets.elapsed();
-
-    if !plain_output && show_progress {
-        println!(
-            "{}{} {}Cleaned compiler assets in {:.2}s",
-            LINE_CLEAR,
-            style("[1/2]").bold().dim(),
-            SWEEP,
-            timing_clean_compiler_assets_elapsed.as_secs_f64()
-        );
-        let _ = std::io::stdout().flush();
-    }
-
+    // The JavaScript before the records: a clean that is killed must not lose
+    // the names of the files that are still there, and a build makes a missing
+    // file again.
     let timing_clean_mjs = Instant::now();
     let root_config = project_context.get_root_config();
     let suffixes = root_config
@@ -329,13 +386,17 @@ pub fn clean(path: &Path, show_progress: bool, plain_output: bool, prod: bool) -
     if !plain_output && show_progress {
         print!(
             "{} {}Cleaning {} files...",
-            style("[2/2]").bold().dim(),
+            style("[1/2]").bold().dim(),
             SWEEP,
             suffix_for_print
         );
         let _ = std::io::stdout().flush();
     }
 
+    let root = BuildRoot::of(root_config, SourceMapCommand::Build);
+    packages
+        .par_iter()
+        .for_each(|(_, package)| remove_earlier_outputs(package, &root));
     clean_source_files(&packages, root_config);
     let timing_clean_mjs_elapsed = timing_clean_mjs.elapsed();
 
@@ -343,7 +404,7 @@ pub fn clean(path: &Path, show_progress: bool, plain_output: bool, prod: bool) -
         println!(
             "{}{} {}Cleaned {} files in {:.2}s",
             LINE_CLEAR,
-            style("[2/2]").bold().dim(),
+            style("[1/2]").bold().dim(),
             SWEEP,
             suffix_for_print,
             timing_clean_mjs_elapsed.as_secs_f64()
@@ -351,10 +412,37 @@ pub fn clean(path: &Path, show_progress: bool, plain_output: bool, prod: bool) -
         let _ = std::io::stdout().flush();
     }
 
+    let timing_clean_compiler_assets = Instant::now();
+    if !plain_output && show_progress {
+        print!(
+            "{} {}Cleaning compiler assets...",
+            style("[2/2]").bold().dim(),
+            SWEEP
+        );
+        let _ = std::io::stdout().flush();
+    };
+
+    for (_, package) in &packages {
+        clean_package(show_progress, plain_output, package)
+    }
+
+    let timing_clean_compiler_assets_elapsed = timing_clean_compiler_assets.elapsed();
+
+    if !plain_output && show_progress {
+        println!(
+            "{}{} {}Cleaned compiler assets in {:.2}s",
+            LINE_CLEAR,
+            style("[2/2]").bold().dim(),
+            SWEEP,
+            timing_clean_compiler_assets_elapsed.as_secs_f64()
+        );
+        let _ = std::io::stdout().flush();
+    }
+
     Ok(())
 }
 
-pub fn clean_package(show_progress: bool, plain_output: bool, package: &Package) {
+fn clean_package(show_progress: bool, plain_output: bool, package: &Package) {
     if show_progress {
         if plain_output {
             println!("Cleaning {}", package.name)
@@ -362,7 +450,7 @@ pub fn clean_package(show_progress: bool, plain_output: bool, package: &Package)
             print!(
                 "{}{} {}Cleaning {}...",
                 LINE_CLEAR,
-                style("[1/2]").bold().dim(),
+                style("[2/2]").bold().dim(),
                 SWEEP,
                 package.name
             );
@@ -370,15 +458,17 @@ pub fn clean_package(show_progress: bool, plain_output: bool, package: &Package)
         let _ = std::io::stdout().flush();
     }
 
-    clean_artifacts(package);
+    clean_artifacts(package, false);
 }
 
 /// Remove every artifact of `package`: empty its artifact directory but for
 /// the lock files (a clean runs while it holds the build lock, and a watcher
-/// holds the watch lock), and remove the artifact directories of earlier
-/// versions. Mirrors rewatch-ocaml/build_artifacts.ml `clean`.
-fn clean_artifacts(package: &Package) {
+/// holds the watch lock) and, with `keep_record`, the build record, and remove
+/// the artifact directories of earlier versions. Mirrors
+/// rewatch-ocaml/build_artifacts.ml `clean`.
+pub fn clean_artifacts(package: &Package, keep_record: bool) {
     let artifact_dir = package.get_build_path();
+    let record = keep_record.then(|| build::state_db::path(package));
     if let Ok(entries) = std::fs::read_dir(&artifact_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -386,6 +476,9 @@ fn clean_artifacts(package: &Package) {
                 continue;
             }
             let path = entry.path();
+            if record.as_ref() == Some(&path) {
+                continue;
+            }
             match entry.file_type() {
                 Ok(file_type) if file_type.is_dir() => {
                     let _ = std::fs::remove_dir_all(path);

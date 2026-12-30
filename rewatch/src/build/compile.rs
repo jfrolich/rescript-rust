@@ -37,6 +37,8 @@ use tracing::{Span, info_span, instrument};
 /// Execute js-post-build command for a compiled JavaScript file.
 /// The command runs in the directory containing the rescript.json that defines it.
 /// The absolute path to the JS file is passed as an argument.
+/// The build holds its locks meanwhile, and tells the command which builds wait
+/// for it (see `lock::WAITING_BUILDS`).
 fn execute_post_build_command(cmd: &str, js_file_path: &Path, working_dir: &Path) -> Result<()> {
     let full_command = format!("{} {}", cmd, js_file_path.display());
 
@@ -57,11 +59,13 @@ fn execute_post_build_command(cmd: &str, js_file_path: &Path, working_dir: &Path
         Command::new("cmd")
             .args(["/C", &full_command])
             .current_dir(working_dir)
+            .env(crate::lock::WAITING_BUILDS, crate::lock::waiting_builds())
             .output()
     } else {
         Command::new("sh")
             .args(["-c", &full_command])
             .current_dir(working_dir)
+            .env(crate::lock::WAITING_BUILDS, crate::lock::waiting_builds())
             .output()
     };
 
@@ -572,28 +576,33 @@ fn collect_stored_warnings_for_modules_not_recompiled(
 ) -> Vec<CompileWarning> {
     // Collect warnings from modules that were not recompiled in this build but still have stored
     // warnings from a previous compilation. This includes ready modules that were in the compile
-    // universe but never scheduled because an earlier module failed.
+    // universe but never scheduled because an earlier module failed. A build that owned the package
+    // may have stored them, so this one shows of them what it shows of its own compiles.
     let mut warnings = Vec::new();
+    let mut collect = |module_name: &String, package_name: &String, stored: &String| {
+        let is_local_dep = build_state
+            .get_package(package_name)
+            .is_none_or(|package| package.is_local_dep);
+        if let Some(warning) = visible_compiler_warnings(stored, is_local_dep) {
+            warnings.push(CompileWarning {
+                module_name: module_name.clone(),
+                package_name: package_name.clone(),
+                warning,
+            });
+        }
+    };
     for (module_name, module) in build_state.modules.iter() {
         if recompiled_modules.contains(module_name) {
             continue;
         }
         if let SourceType::SourceFile(ref source_file) = module.source_type {
             if let Some(ref warning) = source_file.implementation.compile_warnings {
-                warnings.push(CompileWarning {
-                    module_name: module_name.clone(),
-                    package_name: module.package_name.clone(),
-                    warning: warning.clone(),
-                });
+                collect(module_name, &module.package_name, warning);
             }
             if let Some(ref interface) = source_file.interface
                 && let Some(ref warning) = interface.compile_warnings
             {
-                warnings.push(CompileWarning {
-                    module_name: module_name.clone(),
-                    package_name: module.package_name.clone(),
-                    warning: warning.clone(),
-                });
+                collect(module_name, &module.package_name, warning);
             }
         }
     }
@@ -635,6 +644,32 @@ enum CompileProgress {
     /// Nothing was in flight while modules were still waiting and no module
     /// had failed: the remaining modules form a dependency cycle.
     Stalled,
+}
+
+/// Note that the JavaScript of `modules` may be written from now on (see
+/// [`super::unfinished`]). Cost: O(modules), one small file for each package.
+fn note_unfinished<'a>(
+    build_state: &mut BuildCommandState,
+    modules: impl Iterator<Item = &'a String>,
+) {
+    let mut by_package: AHashMap<String, Vec<&str>> = AHashMap::new();
+    for module_name in modules {
+        if let Some(module) = build_state.get_module(module_name)
+            && !module.is_mlmap()
+        {
+            match by_package.get_mut(&module.package_name) {
+                Some(modules) => modules.push(module_name),
+                None => {
+                    by_package.insert(module.package_name.clone(), vec![module_name]);
+                }
+            }
+        }
+    }
+    for (package_name, modules) in by_package {
+        if let Some(package) = build_state.build_state.packages.get(&package_name) {
+            build_state.unfinished.add(package, &modules);
+        }
+    }
 }
 
 #[instrument(name = "build.compile", skip_all)]
@@ -822,6 +857,9 @@ pub fn compile(
 
         let mut stored_asts_snapshot = build_state.take_stored_asts(&round_universe);
         let compile_universe = Arc::new(std::mem::take(&mut round_universe));
+        if !build_state.in_memory_only && !build_state.check_only {
+            note_unfinished(build_state, compile_universe.difference(&registry_only));
+        }
         let module_costs = compute_module_costs(&compile_universe, &stored_asts_snapshot);
         let priorities =
             compute_critical_path_priorities(&compile_universe, &build_state.build_state, &module_costs);
@@ -2349,12 +2387,11 @@ fn js_output_suffix_for_registry(root_config: &config::Config) -> Option<String>
 /// root package spec, the module system, the directory its JavaScript goes to
 /// relative to the package root, and the suffix.
 fn package_outputs(
-    package: &packages::Package,
+    package_root: &Path,
     root_config: &config::Config,
     source_abs: &Path,
 ) -> Vec<rescript_compiler::cmi::persistent_env::CmjPackageInfo> {
     use rescript_compiler::cmi::persistent_env::{CmjPackageInfo, CmjPackageModuleSystem};
-    let package_root = Path::new(&package.path);
     let Ok(source_rel) = source_abs.strip_prefix(package_root) else {
         return Vec::new();
     };
@@ -2362,7 +2399,8 @@ fn package_outputs(
         .get_package_specs()
         .iter()
         .map(|spec| {
-            let js_path = js_output_path_for_spec(package, source_rel, root_config, spec);
+            let js_path =
+                super::roots::OutputLayout::of(root_config, spec).output(package_root, source_rel);
             let dir = js_path
                 .parent()
                 .and_then(|dir| dir.strip_prefix(package_root).ok())
@@ -2384,9 +2422,24 @@ fn package_outputs(
 pub(crate) fn configure_snapshot_module(
     info: &mut InMemoryModuleInfo, package: &packages::Package, root_config: &config::Config,
 ) {
-    info.package_outputs = Arc::new(package_outputs(package, root_config, &info.source_path));
     info.package_name = Some(package.name.clone().into());
     info.package_root = Some(Arc::new(package.path.clone()));
+    set_outputs_of_root(info, &package.path, root_config);
+}
+
+/// Set where the module's JavaScript goes to what the root of this build says.
+/// A stored module has what the last root that compiled it said.
+/// Cost: O(package specs + path bytes).
+pub(crate) fn set_outputs_of_root(
+    info: &mut InMemoryModuleInfo,
+    package_root: &Path,
+    root_config: &config::Config,
+) {
+    info.package_outputs = Arc::new(package_outputs(
+        package_root,
+        root_config,
+        &info.source_path,
+    ));
     info.js_output_suffix = js_output_suffix_for_registry(root_config).map(Into::into);
 }
 
@@ -2401,7 +2454,7 @@ fn in_memory_module_info_for_package(
     cmj_export_lambdas: rescript_compiler::lambda::CmjExportLambdas,
     is_runtime: bool,
 ) -> InMemoryModuleInfo {
-    let package_outputs = package_outputs(package, root_config, &source_path);
+    let package_outputs = package_outputs(&package.path, root_config, &source_path);
     InMemoryModuleInfo::new(source_path, is_pure, cmj_export_constants, is_runtime)
         .with_package_outputs(package_outputs)
         .with_cmj_export_arities(cmj_export_arities)

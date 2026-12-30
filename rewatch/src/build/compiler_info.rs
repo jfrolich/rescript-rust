@@ -10,7 +10,6 @@ const VERSION: &str = "compiler.version";
 const BSC_PATH: &str = "compiler.bsc_path";
 const BSC_HASH: &str = "compiler.bsc_hash";
 const RESCRIPT_CONFIG_HASH: &str = "compiler.rescript_config_hash";
-const SOURCE_MAP_ARGS: &str = "compiler.source_map_args";
 const RUNTIME_PATH: &str = "compiler.runtime_path";
 
 pub enum CompilerCheckResult {
@@ -24,7 +23,6 @@ pub enum CompilerCheckResult {
 fn current_entries(
     package: &packages::Package,
     compiler: &CompilerInfo,
-    source_map_args: &[String],
 ) -> Option<Vec<(&'static str, String)>> {
     Some(vec![
         (BSC_PATH, compiler.bsc_path.to_string_lossy().to_string()),
@@ -34,19 +32,14 @@ fn current_entries(
             RESCRIPT_CONFIG_HASH,
             package.config.content_hash?.to_hex().to_string(),
         ),
-        (
-            SOURCE_MAP_ARGS,
-            serde_json::to_string(source_map_args).unwrap_or_default(),
-        ),
     ])
 }
 
 pub fn verify_compiler_info(
     packages: &AHashMap<String, packages::Package>,
     compiler: &CompilerInfo,
-    source_map_args: &[String],
 ) -> CompilerCheckResult {
-    verify_compiler_info_with(packages, compiler, source_map_args, &read_metas(packages))
+    verify_compiler_info_with(packages, compiler, &read_metas(packages))
 }
 
 /// Every package's recorded metadata, for the packages that have a record.
@@ -65,25 +58,24 @@ pub fn read_metas(
 pub fn verify_compiler_info_with(
     packages: &AHashMap<String, packages::Package>,
     compiler: &CompilerInfo,
-    source_map_args: &[String],
     metas: &AHashMap<String, std::collections::BTreeMap<String, String>>,
 ) -> CompilerCheckResult {
-    let mismatched_packages = mismatched_packages(packages, compiler, source_map_args, metas);
+    let mismatched_packages = mismatched_packages(packages, compiler, metas);
 
     let cleaned_count = mismatched_packages.len();
     mismatched_packages.par_iter().for_each(|package| {
         // The files of the roots that built the package stay, and so does
         // the record of which they are.
         let roots = state_db::read_roots(package).without_hashes();
-        // suppress progress printing during init to avoid breaking step output
-        clean::clean_package(false, true, package);
-        if !roots.rows.is_empty() {
-            let cleaned = state_db::PackageState {
-                roots,
-                ..Default::default()
-            };
-            state_db::write_record(package, None, &cleaned);
-        }
+        let cleaned = state_db::PackageState {
+            roots,
+            ..Default::default()
+        };
+        // First the record, then the rest: a build killed in between must not
+        // lose the names of the files that only this record knows.
+        let keep_record =
+            !cleaned.roots.rows.is_empty() && state_db::replace_record(package, &cleaned);
+        clean::clean_artifacts(package, keep_record);
     });
     if cleaned_count == 0 {
         CompilerCheckResult::SameCompilerAsLastRun
@@ -98,7 +90,6 @@ pub fn verify_compiler_info_with(
 pub fn mismatched_packages<'a>(
     packages: &'a AHashMap<String, packages::Package>,
     compiler: &CompilerInfo,
-    source_map_args: &[String],
     metas: &AHashMap<String, std::collections::BTreeMap<String, String>>,
 ) -> Vec<&'a packages::Package> {
     packages
@@ -124,7 +115,7 @@ pub fn mismatched_packages<'a>(
             else {
                 return false;
             };
-            let Some(current) = current_entries(package, compiler, source_map_args) else {
+            let Some(current) = current_entries(package, compiler) else {
                 return true;
             };
             current.iter().any(|(key, value)| {
@@ -143,22 +134,13 @@ pub fn mismatched_packages<'a>(
         .collect()
 }
 
-/// The compiler identity to record for each package of the build (see
-/// [`recorded_entries`]).
-pub fn source_map_args(build_state: &BuildCommandState) -> Vec<String> {
-    build_state
-        .get_root_config()
-        .get_source_map_args(build_state.source_map_command)
-}
-
 /// The compiler identity of this build as recorded for `package`, `None`
 /// when its configuration cannot be hashed.
 pub fn recorded_entries(
     build_state: &BuildCommandState,
     package: &packages::Package,
-    source_map_args: &[String],
 ) -> Option<Vec<(&'static str, String)>> {
-    let mut entries = current_entries(package, &build_state.compiler_info, source_map_args)?;
+    let mut entries = current_entries(package, &build_state.compiler_info)?;
     entries.push((VERSION, env!("CARGO_PKG_VERSION").to_string()));
     Some(entries)
 }
@@ -206,16 +188,10 @@ mod tests {
         }
     }
 
-    fn write_test_compiler_info(
-        package: &Package,
-        compiler: &CompilerInfo,
-        source_map_args: Vec<&str>,
-    ) {
+    fn write_test_compiler_info(package: &Package, compiler: &CompilerInfo) {
         fs::create_dir_all(package.get_build_path()).expect("artifact directory should be created");
-        let source_map_args: Vec<String> =
-            source_map_args.into_iter().map(str::to_string).collect();
-        let entries = current_entries(package, compiler, &source_map_args)
-            .expect("rescript config hash should be available");
+        let entries =
+            current_entries(package, compiler).expect("rescript config hash should be available");
         state_db::write_meta(package, &entries);
     }
 
@@ -226,15 +202,14 @@ mod tests {
     }
 
     #[test]
-    fn verify_compiler_info_keeps_package_when_source_map_args_match() {
+    fn verify_compiler_info_keeps_a_package_of_the_same_compiler() {
         let temp_dir = TempDir::new().expect("temp dir should be created");
         let compiler = test_compiler(temp_dir.path());
         let package = test_package(temp_dir.path(), "dep");
         let build_path = package.get_build_path();
-        let source_map_args = vec!["-bs-source-map".to_string(), "linked".to_string()];
-        write_test_compiler_info(&package, &compiler, vec!["-bs-source-map", "linked"]);
+        write_test_compiler_info(&package, &compiler);
 
-        let result = verify_compiler_info(&packages_map(package), &compiler, &source_map_args);
+        let result = verify_compiler_info(&packages_map(package), &compiler);
 
         assert!(matches!(result, CompilerCheckResult::SameCompilerAsLastRun));
         assert!(build_path.exists());
@@ -250,7 +225,7 @@ mod tests {
         let old_compiler = test_compiler(temp_dir.path());
         let package = test_package(temp_dir.path(), "dep");
         let db = state_db::path(&package);
-        write_test_compiler_info(&package, &old_compiler, vec![]);
+        write_test_compiler_info(&package, &old_compiler);
         state_db::write_runtime_interfaces(&db, "key", &[("Stdlib".to_string(), vec![1, 2, 3])]);
         assert!(state_db::read_runtime_interfaces(&db, "key").is_some());
 
@@ -258,7 +233,7 @@ mod tests {
             bsc_hash: blake3::hash(b"another-bsc"),
             ..test_compiler(temp_dir.path())
         };
-        let result = verify_compiler_info(&packages_map(package), &new_compiler, &[]);
+        let result = verify_compiler_info(&packages_map(package), &new_compiler);
 
         assert!(matches!(
             result,
@@ -276,7 +251,7 @@ mod tests {
         let temp_dir = TempDir::new().expect("temp dir should be created");
         let compiler = test_compiler(temp_dir.path());
         let package = test_package(temp_dir.path(), "dep");
-        write_test_compiler_info(&package, &compiler, vec![]);
+        write_test_compiler_info(&package, &compiler);
         let [legacy_bs, legacy_ocaml] = package.legacy_build_paths();
         fs::create_dir_all(legacy_bs.join("src")).expect("lib/bs should be created");
         fs::write(legacy_bs.join("src").join("A.cmi"), "old").expect("old artifact should be written");
@@ -290,7 +265,7 @@ mod tests {
         fs::write(build_path.join("incremental").join("A.cmt"), "").expect("editor file should be written");
         let db = state_db::path(&package);
 
-        let result = verify_compiler_info(&packages_map(package), &compiler, &[]);
+        let result = verify_compiler_info(&packages_map(package), &compiler);
 
         assert!(matches!(
             result,
@@ -317,27 +292,9 @@ mod tests {
         fs::write(build_path.join(".compiler.log"), "#Start(0)\n#Done(0)\n").expect("log should be written");
         fs::write(build_path.join("A.cmi"), "other").expect("artifact should be written");
 
-        let result = verify_compiler_info(&packages_map(package), &compiler, &[]);
+        let result = verify_compiler_info(&packages_map(package), &compiler);
 
         assert!(matches!(result, CompilerCheckResult::SameCompilerAsLastRun));
         assert!(build_path.join("A.cmi").exists());
-    }
-
-    #[test]
-    fn verify_compiler_info_cleans_package_when_source_map_args_change() {
-        let temp_dir = TempDir::new().expect("temp dir should be created");
-        let compiler = test_compiler(temp_dir.path());
-        let package = test_package(temp_dir.path(), "dep");
-        let db = state_db::path(&package);
-        let source_map_args = vec!["-bs-source-map".to_string(), "linked".to_string()];
-        write_test_compiler_info(&package, &compiler, vec!["-bs-source-map", "false"]);
-
-        let result = verify_compiler_info(&packages_map(package), &compiler, &source_map_args);
-
-        assert!(matches!(
-            result,
-            CompilerCheckResult::CleanedPackagesDueToCompiler
-        ));
-        assert!(!db.exists());
     }
 }

@@ -21,7 +21,7 @@ use super::packages::Package;
 use super::roots::{Root, Roots};
 use ahash::AHashMap;
 use rayon::prelude::*;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -196,28 +196,47 @@ pub struct PackageState {
 }
 
 impl PackageState {
-    /// Which text the recorded compile of `module` was of: a digest of the
-    /// times of its sources, and of whether it compiled. What it imported is
-    /// not in it, because the digest of an interface differs between roots
-    /// with other module systems (see `incremental::compute_module_inputs`).
-    pub fn digest_of_text(&self, module: &str) -> String {
-        let mut hasher = blake3::Hasher::new();
-        for kind in ["impl", "intf"] {
-            let source = self.deps.get(&format!("{module}:{kind}"));
-            hasher.update(&source.map_or(-1, |source| source.mtime).to_le_bytes());
+    /// The id the record had when it was read (see [`record_id`]).
+    pub fn record_id(&self) -> Option<&str> {
+        self.meta.get(META_RECORD_ID).map(String::as_str)
+    }
+
+    /// Which text the recorded compile of each module was of: the module after
+    /// a digest of the paths and times of its sources and of whether it
+    /// compiled. A module that moved keeps its time, and those that import it
+    /// name its new path. Whether its interface changed is not kept, so all that
+    /// import it count as compiled elsewhere too (see
+    /// `incremental::compiled_elsewhere`).
+    /// Cost: O(modules and sources of the package).
+    pub fn texts(&self) -> impl Iterator<Item = (&String, String)> {
+        let mut paths: AHashMap<&String, Vec<&Path>> = AHashMap::new();
+        for (path, module) in &self.sources {
+            paths.entry(module).or_default().push(path);
         }
-        let compiled = self
-            .modules
-            .get(module)
-            .is_some_and(|row| row.interface_digest.is_some());
-        hasher.update(&[u8::from(compiled)]);
-        hasher.finalize().to_hex()[..16].to_string()
+        self.modules.iter().map(move |(module, row)| {
+            let mut hasher = blake3::Hasher::new();
+            for kind in ["impl", "intf"] {
+                let source = self.deps.get(&format!("{module}:{kind}"));
+                hasher.update(&source.map_or(-1, |source| source.mtime).to_le_bytes());
+            }
+            for path in paths.get(module).into_iter().flatten() {
+                hasher.update(path.to_string_lossy().as_bytes());
+                hasher.update(b"\n");
+            }
+            hasher.update(&[u8::from(row.interface_digest.is_some())]);
+            let digest = hasher.finalize().to_hex();
+            (module, format!("{} {module}", &digest[..16]))
+        })
     }
 
     /// Whether this is what a clean leaves (see
     /// `compiler_info::verify_compiler_info_with`): the roots, and no build.
     pub fn is_cleaned(&self) -> bool {
-        self.sources.is_empty() && self.meta.keys().all(|key| key == META_GENTYPE)
+        self.sources.is_empty()
+            && self
+                .meta
+                .keys()
+                .all(|key| key == META_GENTYPE || key == META_RECORD_ID)
     }
 }
 
@@ -408,6 +427,43 @@ pub const META_BUILD_OK: &str = "build_ok";
 /// The extension of the files genType writes, empty without genType (see
 /// `roots::Roots::gentype`).
 const META_GENTYPE: &str = "gentype_extension";
+/// The identity of the record: a new random one whenever a build writes the
+/// record, so an unchanged id says that no other build wrote it since it was
+/// read. A start time cannot say that: two builds can start in one clock tick,
+/// or with the clock set back.
+pub const META_RECORD_ID: &str = "record_id";
+
+/// The modules last compiled by a build that does not own the package (see
+/// `packages::Package::is_local_dep`), one per line.
+pub const META_COMPILED_UNOWNED: &str = "compiled_unowned";
+
+/// An id no other record has: 128 bits. It stays in the build state, which is
+/// not published, and enters only the digest of the ids in the root package's
+/// record (`incremental::seal_records`), no digest of an interface or output.
+/// Cost: O(1).
+pub fn new_record_id() -> String {
+    use std::hash::BuildHasher;
+    // A thread's first `RandomState` has 128 bits from the system's random
+    // source as its keys, and each later one other keys counted up from those.
+    let half = || {
+        std::collections::hash_map::RandomState::new()
+            .hash_one((SystemTime::now(), std::process::id()))
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
+/// The id of the package's record, `None` when there is no readable one.
+/// Cost: O(1), one row read.
+pub fn record_id(package: &Package) -> Option<String> {
+    let conn = open_existing(&path(package))?;
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![META_RECORD_ID],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()?
+}
 
 /// Run SQLite's process-wide initialization once, before any connection is
 /// opened. Opening the per-package databases from several worker threads at
@@ -431,6 +487,39 @@ fn open_existing(path: &Path) -> Option<Connection> {
     (version == SCHEMA_VERSION).then_some(conn)
 }
 
+/// Take back what a build that was killed had written of its record. SQLite
+/// keeps the pages from before in a journal beside the database, and a reader
+/// that cannot write can neither use the journal nor read the database: the
+/// package would have no record, and the outputs only it names would stay for
+/// ever. The caller holds the package's lock, so no build is writing the
+/// journal. Cost: one file system call when there is no journal.
+pub fn recover(package: &Package) {
+    let db = path(package);
+    let mut journal = db.clone().into_os_string();
+    journal.push("-journal");
+    let journal = PathBuf::from(journal);
+    if !journal.exists() {
+        return;
+    }
+    if !db.exists() {
+        // Of a database that was removed: SQLite would apply it to the next.
+        let _ = std::fs::remove_file(&journal);
+        return;
+    }
+    ensure_sqlite_initialized();
+    // The first read rolls the journal back.
+    let rolled_back = Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|conn| conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)));
+    log::debug!(
+        "A build was killed while it recorded {}: {rolled_back:?}",
+        package.name
+    );
+}
+
+#[cfg(test)]
 fn open_for_write(package: &Package) -> rusqlite::Result<Connection> {
     open_path_for_write(&path(package))
 }
@@ -713,12 +802,44 @@ pub fn write_meta(package: &Package, entries: &[(&str, String)]) {
     }
 }
 
+/// Whether [`write_record`] has anything to write: `new` differs from
+/// `previous`, the record it replaces. Cost: O(rows of the record), or O(rows
+/// that changed) for a partial one.
+pub fn differs(previous: &PackageState, new: &PackageState) -> bool {
+    let partial = new.partial;
+    let rows_unchanged = if partial {
+        new.sources.is_empty() && new.modules.is_empty() && new.deps.is_empty()
+    } else {
+        previous.sources == new.sources
+            && previous.modules == new.modules
+            && previous.deps == new.deps
+    };
+    // A partial record of a build that changed nothing keeps the recorded
+    // build start, so a no-op build writes nothing.
+    !(rows_unchanged
+        && previous.roots == new.roots
+        && previous.parse_warnings == new.parse_warnings
+        && new.reads_updates.is_empty()
+        && new.items_updates.is_empty()
+        && new.interface_updates.is_empty()
+        && new.meta.iter().all(|(key, value)| {
+            previous.meta.get(key) == Some(value) || (partial && key == META_BUILD_STARTED_AT)
+        }))
+}
+
 /// Replace the package's build record with `new`, writing only the rows that
-/// differ from `previous` (what was read at the start of the build). A build that
-/// has none, as the retry with source locations, is compared with what is stored:
-/// the rows of a source that is gone must not stay. Metadata keys not in `new` are
-/// kept.
-pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &PackageState) {
+/// differ from `previous` (what was read at the start of the build). Without
+/// one, as in the retry with source locations, it is compared with what is
+/// stored: the rows of a source that is gone must not stay. Metadata keys not in
+/// `new` are kept. The caller holds the package's lock since it read `previous`,
+/// so the stored record is still that one. Returns whether the record is now
+/// `new`: writing fails on a full disk.
+#[must_use = "a record that was not written says nothing of this build"]
+pub fn write_record(
+    package: &Package,
+    previous: Option<&PackageState>,
+    new: &PackageState,
+) -> bool {
     let stored;
     let previous = match previous {
         Some(previous) => previous,
@@ -727,26 +848,43 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
             &stored
         }
     };
-    let partial = new.partial;
-    let rows_unchanged = if partial {
-        new.sources.is_empty() && new.modules.is_empty() && new.deps.is_empty()
-    } else {
-        previous.sources == new.sources && previous.modules == new.modules && previous.deps == new.deps
-    };
-    // A partial record of a build that changed nothing keeps the recorded
-    // build start, so a no-op build writes nothing.
-    if rows_unchanged
-        && previous.roots == new.roots
-        && previous.parse_warnings == new.parse_warnings
-        && new.reads_updates.is_empty()
-        && new.items_updates.is_empty()
-        && new.interface_updates.is_empty()
-        && new.meta.iter().all(|(key, value)| {
-            previous.meta.get(key) == Some(value) || (partial && key == META_BUILD_STARTED_AT)
-        })
-    {
-        return;
+    if !differs(previous, new) {
+        return true;
     }
+    let written = write_rows(&path(package), previous, new);
+    if let Err(err) = &written {
+        log::error!(
+            "Could not record the build state of {}: {err}",
+            package.name
+        );
+        // A half-known record is worse than none.
+        let _ = std::fs::remove_file(path(package));
+    }
+    written.is_ok()
+}
+
+/// Put `new` in the place of the package's whole database, in one step: a build
+/// killed at any moment leaves the old record or the new one. Returns whether it
+/// did; the old record stays when it did not. The caller holds the package's lock.
+pub fn replace_record(package: &Package, new: &PackageState) -> bool {
+    let db = path(package);
+    let next = db.with_extension("next");
+    // Of a build that was killed here.
+    let _ = std::fs::remove_file(&next);
+    let replaced = write_rows(&next, &PackageState::default(), new)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| Ok(std::fs::rename(&next, &db)?));
+    if let Err(err) = &replaced {
+        log::debug!("Could not replace the record of {}: {err}", package.name);
+    }
+    replaced.is_ok()
+}
+
+/// Write the rows of `new` that differ from `previous`, which is what the
+/// database at `db` holds, in one transaction. Cost: O(rows of the record), or
+/// O(rows that changed) for a partial one.
+fn write_rows(db: &Path, previous: &PackageState, new: &PackageState) -> rusqlite::Result<()> {
+    let partial = new.partial;
     // Encode the rows to set up front, in parallel: the transaction below
     // runs on one thread, and a large package sets ~100k rows.
     let reads: Vec<(&String, String)> = new
@@ -763,157 +901,161 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
         row.imports.as_ref().map(Imports::encode)
     });
     let deps_rows = changed_rows(&previous.deps, &new.deps, |row| row.deps.join("\n"));
-    let write = || -> rusqlite::Result<()> {
-        let mut conn = open_for_write(package)?;
-        let tx = conn.transaction()?;
-        {
-            let mut set_meta = tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
-            for (key, value) in &new.meta {
-                if previous.meta.get(key) != Some(value) {
-                    set_meta.execute(params![key, value])?;
-                }
+    let mut conn = open_path_for_write(db)?;
+    let tx = conn.transaction()?;
+    {
+        let mut set_meta =
+            tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
+        for (key, value) in &new.meta {
+            if previous.meta.get(key) != Some(value) {
+                set_meta.execute(params![key, value])?;
             }
-
-            if previous.roots.gentype != new.roots.gentype {
-                set_meta.execute(params![
-                    META_GENTYPE,
-                    new.roots.gentype.as_deref().unwrap_or_default()
-                ])?;
-            }
-
-            let mut delete_root = tx.prepare("DELETE FROM roots WHERE config = ?1")?;
-            let mut set_root = tx.prepare(
-                "INSERT OR REPLACE INTO roots (config, hash, layouts, sources, texts) VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            sync_rows(
-                &previous.roots.rows,
-                &new.roots.rows,
-                false,
-                |config| delete_root.execute(params![config]).map(drop),
-                |config, root| {
-                    set_root
-                        .execute(params![
-                            config,
-                            root.hash,
-                            root.layouts,
-                            root.sources,
-                            root.texts
-                        ])
-                        .map(drop)
-                },
-            )?;
-
-            let mut delete_source = tx.prepare("DELETE FROM sources WHERE path = ?1")?;
-            let mut set_source =
-                tx.prepare("INSERT OR REPLACE INTO sources (path, module) VALUES (?1, ?2)")?;
-            sync_rows(
-                &previous.sources,
-                &new.sources,
-                partial,
-                |path| delete_source.execute(params![path.to_string_lossy()]).map(drop),
-                |path, module| {
-                    set_source
-                        .execute(params![path.to_string_lossy(), module])
-                        .map(drop)
-                },
-            )?;
-
-            let mut set_reads = tx.prepare("INSERT OR REPLACE INTO reads (module, data) VALUES (?1, ?2)")?;
-            for (module, reads) in &reads {
-                set_reads.execute(params![module, reads])?;
-            }
-            let mut set_items = tx.prepare("INSERT OR REPLACE INTO items (module, data) VALUES (?1, ?2)")?;
-            for (module, items) in &items {
-                set_items.execute(params![module, items])?;
-            }
-            let mut set_interface =
-                tx.prepare("INSERT OR REPLACE INTO interfaces (module, hash, data) VALUES (?1, ?2, ?3)")?;
-            let mut set_extras =
-                tx.prepare("INSERT OR REPLACE INTO interface_extras (module, data) VALUES (?1, ?2)")?;
-            let mut delete_extras = tx.prepare("DELETE FROM interface_extras WHERE module = ?1")?;
-            for (module, interface) in &new.interface_updates {
-                set_interface.execute(params![module, interface.hash as i64, interface.core])?;
-                match &interface.extras {
-                    Some(extras) => set_extras.execute(params![module, extras])?,
-                    None => delete_extras.execute(params![module])?,
-                };
-            }
-            let mut delete_interface = tx.prepare("DELETE FROM interfaces WHERE module = ?1")?;
-            let mut delete_reads = tx.prepare("DELETE FROM reads WHERE module = ?1")?;
-            let mut delete_items = tx.prepare("DELETE FROM items WHERE module = ?1")?;
-            let mut delete_module = tx.prepare("DELETE FROM modules WHERE module = ?1")?;
-            let mut set_module = tx.prepare(
-                "INSERT OR REPLACE INTO modules
-                 (module, implementation_warnings, interface_warnings,
-                  interface_digest, imports, pointed_files)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            sync_encoded_rows(
-                &previous.modules,
-                &new.modules,
-                &module_rows,
-                partial,
-                |module| {
-                    delete_interface.execute(params![module])?;
-                    delete_extras.execute(params![module])?;
-                    delete_reads.execute(params![module])?;
-                    delete_items.execute(params![module])?;
-                    delete_module.execute(params![module]).map(drop)
-                },
-                |module, row, imports| {
-                    set_module
-                        .execute(params![
-                            module,
-                            row.implementation_warnings,
-                            row.interface_warnings,
-                            row.interface_digest.map(|digest| digest as i64),
-                            imports,
-                            row.pointed_files
-                        ])
-                        .map(drop)
-                },
-            )?;
-
-            let mut delete_warning = tx.prepare("DELETE FROM parse_warnings WHERE source = ?1")?;
-            let mut set_warning =
-                tx.prepare("INSERT OR REPLACE INTO parse_warnings (source, text) VALUES (?1, ?2)")?;
-            sync_rows(
-                &previous.parse_warnings,
-                &new.parse_warnings,
-                false,
-                |source| delete_warning.execute(params![source]).map(drop),
-                |source, text| set_warning.execute(params![source, text]).map(drop),
-            )?;
-
-            let mut delete_deps = tx.prepare("DELETE FROM deps WHERE source = ?1")?;
-            let mut set_deps =
-                tx.prepare("INSERT OR REPLACE INTO deps (source, mtime, deps, gentype_annotations, gentype_declarations) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-            sync_encoded_rows(
-                &previous.deps,
-                &new.deps,
-                &deps_rows,
-                partial,
-                |source| delete_deps.execute(params![source]).map(drop),
-                |source, row, deps| {
-                    set_deps
-                        .execute(params![
-                            source,
-                            row.mtime,
-                            deps,
-                            row.gentype_annotations,
-                            row.gentype_declarations
-                        ])
-                        .map(drop)
-                },
-            )?;
         }
-        tx.commit()
-    };
-    if let Err(err) = write() {
-        log::error!("Could not record the build state of {}: {err}", package.name);
-        // A half-known record is worse than none.
-        let _ = std::fs::remove_file(path(package));
+
+        if previous.roots.gentype != new.roots.gentype {
+            set_meta.execute(params![
+                META_GENTYPE,
+                new.roots.gentype.as_deref().unwrap_or_default()
+            ])?;
+        }
+        if !new.meta.contains_key(META_RECORD_ID) {
+            set_meta.execute(params![META_RECORD_ID, new_record_id()])?;
+        }
+
+        let mut delete_root = tx.prepare("DELETE FROM roots WHERE config = ?1")?;
+        let mut set_root = tx.prepare(
+            "INSERT OR REPLACE INTO roots (config, hash, layouts, sources, texts) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        sync_rows(
+            &previous.roots.rows,
+            &new.roots.rows,
+            false,
+            |config| delete_root.execute(params![config]).map(drop),
+            |config, root| {
+                set_root
+                    .execute(params![
+                        config,
+                        root.hash,
+                        root.layouts,
+                        root.sources,
+                        root.texts
+                    ])
+                    .map(drop)
+            },
+        )?;
+
+        let mut delete_source = tx.prepare("DELETE FROM sources WHERE path = ?1")?;
+        let mut set_source =
+            tx.prepare("INSERT OR REPLACE INTO sources (path, module) VALUES (?1, ?2)")?;
+        sync_rows(
+            &previous.sources,
+            &new.sources,
+            partial,
+            |path| {
+                delete_source
+                    .execute(params![path.to_string_lossy()])
+                    .map(drop)
+            },
+            |path, module| {
+                set_source
+                    .execute(params![path.to_string_lossy(), module])
+                    .map(drop)
+            },
+        )?;
+
+        let mut set_reads =
+            tx.prepare("INSERT OR REPLACE INTO reads (module, data) VALUES (?1, ?2)")?;
+        for (module, reads) in &reads {
+            set_reads.execute(params![module, reads])?;
+        }
+        let mut set_items =
+            tx.prepare("INSERT OR REPLACE INTO items (module, data) VALUES (?1, ?2)")?;
+        for (module, items) in &items {
+            set_items.execute(params![module, items])?;
+        }
+        let mut set_interface = tx.prepare(
+            "INSERT OR REPLACE INTO interfaces (module, hash, data) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut set_extras =
+            tx.prepare("INSERT OR REPLACE INTO interface_extras (module, data) VALUES (?1, ?2)")?;
+        let mut delete_extras = tx.prepare("DELETE FROM interface_extras WHERE module = ?1")?;
+        for (module, interface) in &new.interface_updates {
+            set_interface.execute(params![module, interface.hash as i64, interface.core])?;
+            match &interface.extras {
+                Some(extras) => set_extras.execute(params![module, extras])?,
+                None => delete_extras.execute(params![module])?,
+            };
+        }
+        let mut delete_interface = tx.prepare("DELETE FROM interfaces WHERE module = ?1")?;
+        let mut delete_reads = tx.prepare("DELETE FROM reads WHERE module = ?1")?;
+        let mut delete_items = tx.prepare("DELETE FROM items WHERE module = ?1")?;
+        let mut delete_module = tx.prepare("DELETE FROM modules WHERE module = ?1")?;
+        let mut set_module = tx.prepare(
+            "INSERT OR REPLACE INTO modules
+             (module, implementation_warnings, interface_warnings,
+              interface_digest, imports, pointed_files)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        sync_encoded_rows(
+            &previous.modules,
+            &new.modules,
+            &module_rows,
+            partial,
+            |module| {
+                delete_interface.execute(params![module])?;
+                delete_extras.execute(params![module])?;
+                delete_reads.execute(params![module])?;
+                delete_items.execute(params![module])?;
+                delete_module.execute(params![module]).map(drop)
+            },
+            |module, row, imports| {
+                set_module
+                    .execute(params![
+                        module,
+                        row.implementation_warnings,
+                        row.interface_warnings,
+                        row.interface_digest.map(|digest| digest as i64),
+                        imports,
+                        row.pointed_files
+                    ])
+                    .map(drop)
+            },
+        )?;
+
+        let mut delete_warning = tx.prepare("DELETE FROM parse_warnings WHERE source = ?1")?;
+        let mut set_warning =
+            tx.prepare("INSERT OR REPLACE INTO parse_warnings (source, text) VALUES (?1, ?2)")?;
+        sync_rows(
+            &previous.parse_warnings,
+            &new.parse_warnings,
+            false,
+            |source| delete_warning.execute(params![source]).map(drop),
+            |source, text| set_warning.execute(params![source, text]).map(drop),
+        )?;
+
+        let mut delete_deps = tx.prepare("DELETE FROM deps WHERE source = ?1")?;
+        let mut set_deps =
+            tx.prepare("INSERT OR REPLACE INTO deps (source, mtime, deps, gentype_annotations, gentype_declarations) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+        sync_encoded_rows(
+            &previous.deps,
+            &new.deps,
+            &deps_rows,
+            partial,
+            |source| delete_deps.execute(params![source]).map(drop),
+            |source, row, deps| {
+                set_deps
+                    .execute(params![
+                        source,
+                        row.mtime,
+                        deps,
+                        row.gentype_annotations,
+                        row.gentype_declarations
+                    ])
+                    .map(drop)
+            },
+        )?;
     }
+    tx.commit()
 }
 
 /// The rows of `new` that differ from `previous`, in key order, each with
@@ -1051,11 +1193,131 @@ mod tests {
         state
     }
 
+    fn read_without_id(package: &Package) -> Option<PackageState> {
+        let mut state = read(package)?;
+        assert!(state.meta.remove(META_RECORD_ID).is_some());
+        Some(state)
+    }
+
+    /// Another text is another time or path of either source, and a module that
+    /// did not compile is not of the same text as one that did.
+    #[test]
+    fn the_text_of_a_module_is_its_sources_and_whether_it_compiled() {
+        let built = || {
+            let mut state = state(1, None);
+            for (key, mtime) in [("A:impl", 1), ("A:intf", 2)] {
+                state.deps.entry(key.to_string()).or_default().mtime = mtime;
+            }
+            state
+        };
+        let text =
+            |state: &PackageState| state.texts().find(|(module, _)| *module == "A").unwrap().1;
+        let before = text(&built());
+        assert_eq!(text(&built()), before);
+        let changes: [fn(&mut PackageState); 4] = [
+            |state| state.deps.get_mut("A:impl").unwrap().mtime = 3,
+            |state| state.deps.get_mut("A:intf").unwrap().mtime = 3,
+            |state| {
+                let module = state.sources.remove(Path::new("src/A.res")).unwrap();
+                state
+                    .sources
+                    .insert(PathBuf::from("src/moved/A.res"), module);
+            },
+            |state| state.modules.get_mut("A").unwrap().interface_digest = None,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut state = built();
+            change(&mut state);
+            assert_ne!(text(&state), before, "change {index}");
+        }
+    }
+
+    /// The old record stays readable until the new one is complete.
+    #[test]
+    fn a_replaced_record_holds_only_the_new_rows() {
+        let dir = TempDir::new().unwrap();
+        let package = test_package(dir.path());
+        assert!(write_record(&package, None, &state(1, Some("warning"))));
+        let next = path(&package).with_extension("next");
+        std::fs::create_dir(&next).unwrap();
+        assert!(!replace_record(&package, &PackageState::default()));
+        assert!(!read(&package).unwrap().is_cleaned());
+        std::fs::remove_dir(&next).unwrap();
+        assert!(replace_record(&package, &PackageState::default()));
+        assert!(read(&package).unwrap().is_cleaned());
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_written_says_so() {
+        let dir = TempDir::new().unwrap();
+        let package = test_package(dir.path());
+        // A folder at its place: it can be neither opened nor removed as a file.
+        std::fs::create_dir_all(path(&package)).unwrap();
+        assert!(!write_record(&package, None, &state(1, None)));
+    }
+
+    #[test]
+    fn every_write_gives_the_record_another_id() {
+        let dir = TempDir::new().unwrap();
+        let package = test_package(dir.path());
+        assert_eq!(record_id(&package), None);
+        assert!(write_record(&package, None, &state(1, None)));
+        let first = read(&package).unwrap();
+        assert_eq!(record_id(&package).as_deref(), first.record_id());
+        // Nothing to write.
+        assert!(write_record(&package, Some(&first), &state(1, None)));
+        assert_eq!(record_id(&package).as_deref(), first.record_id());
+        assert!(write_record(&package, Some(&first), &state(2, None)));
+        assert_ne!(record_id(&package).as_deref(), first.record_id());
+    }
+
+    /// The files a killed build leaves: the database half written and the journal
+    /// with the pages from before.
+    #[test]
+    fn the_record_of_a_killed_build_is_the_one_from_before() {
+        let dir = TempDir::new().unwrap();
+        let writing = test_package(dir.path());
+        assert!(write_record(&writing, None, &state(1, Some("warning"))));
+        let before = read(&writing).unwrap();
+
+        let conn = Connection::open(path(&writing)).unwrap();
+        // Few pages in memory: the others go to the file before the commit.
+        conn.pragma_update(None, "synchronous", "OFF").unwrap();
+        conn.pragma_update(None, "cache_size", 2).unwrap();
+        conn.execute_batch("BEGIN; DELETE FROM meta; DELETE FROM modules;")
+            .unwrap();
+        for module in 0..64 {
+            conn.execute(
+                "INSERT INTO runtime_interfaces (module, data) VALUES (?1, zeroblob(40000))",
+                params![module.to_string()],
+            )
+            .unwrap();
+        }
+        let killed_dir = TempDir::new().unwrap();
+        let killed = test_package(killed_dir.path());
+        std::fs::create_dir_all(path(&killed).parent().unwrap()).unwrap();
+        let journal = |package: &Package| path(package).with_extension("sqlite-journal");
+        std::fs::copy(path(&writing), path(&killed)).unwrap();
+        std::fs::copy(journal(&writing), journal(&killed)).unwrap();
+        assert_eq!(read(&killed), None);
+
+        recover(&killed);
+        assert_eq!(read(&killed), Some(before));
+        assert!(!journal(&killed).exists());
+
+        // The journal of a database that is gone says nothing about the next.
+        std::fs::copy(journal(&writing), journal(&killed)).unwrap();
+        std::fs::remove_file(path(&killed)).unwrap();
+        recover(&killed);
+        assert!(!journal(&killed).exists());
+    }
+
     #[test]
     fn obsolete_schema_is_rebuilt() {
         let dir = TempDir::new().unwrap();
         let package = test_package(dir.path());
-        write_record(&package, None, &state(1, None));
+        assert!(write_record(&package, None, &state(1, None)));
         let conn = Connection::open(path(&package)).unwrap();
         conn.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
             .unwrap();
@@ -1087,8 +1349,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let package = test_package(dir.path());
         let first = state(1_700_000_000_123_456_789, Some("warning"));
-        write_record(&package, None, &first);
-        assert_eq!(read(&package).as_ref(), Some(&first));
+        assert!(write_record(&package, None, &first));
+        assert_eq!(read_without_id(&package).as_ref(), Some(&first));
 
         let mut second = state(1_700_000_001_000_000_000, None);
         second.sources.remove(Path::new("src/A.resi"));
@@ -1104,8 +1366,8 @@ mod tests {
                 gentype_declarations: false,
             },
         );
-        write_record(&package, Some(&first), &second);
-        assert_eq!(read(&package).as_ref(), Some(&second));
+        assert!(write_record(&package, read(&package).as_ref(), &second));
+        assert_eq!(read_without_id(&package).as_ref(), Some(&second));
     }
 
     #[test]
@@ -1128,14 +1390,14 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        write_record(&package, None, &new);
+        assert!(write_record(&package, None, &new));
         assert_eq!(read_reads(&package, &["A", "Z"]), new.reads_updates);
         assert_eq!(read_items(&package, &["A"]), new.items_updates);
 
         // Removing the module removes its rows.
         let mut empty = PackageState::default();
         empty.meta.insert(META_BUILD_OK.to_string(), "1".to_string());
-        write_record(&package, read(&package).as_ref(), &empty);
+        assert!(write_record(&package, read(&package).as_ref(), &empty));
         assert!(read_reads(&package, &["A"]).is_empty());
         assert!(read_items(&package, &["A"]).is_empty());
     }
@@ -1144,7 +1406,7 @@ mod tests {
     fn meta_writes_keep_other_keys() {
         let dir = TempDir::new().unwrap();
         let package = test_package(dir.path());
-        write_record(&package, None, &state(5, None));
+        assert!(write_record(&package, None, &state(5, None)));
         write_meta(&package, &[("bsc_hash", "abc".to_string())]);
         let meta = read_meta(&package).unwrap();
         assert_eq!(meta.get("bsc_hash").map(String::as_str), Some("abc"));

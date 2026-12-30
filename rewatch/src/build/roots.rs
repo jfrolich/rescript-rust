@@ -8,8 +8,8 @@
 
 use super::packages::Package;
 use super::state_db::PackageState;
-use crate::config::{Config, PackageSpec};
-use crate::helpers;
+use crate::config::{Config, PackageSpec, SourceMapCommand};
+use crate::helpers::{self, StrippedVerbatimPath};
 use ahash::AHashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -61,11 +61,71 @@ impl OutputLayout {
     }
 }
 
+/// The root of a build, as the packages record it. Made once for a build.
+pub struct BuildRoot {
+    /// The path of its configuration, with the real path of its folder: a
+    /// project that is built through a link, or with its name in other case, is
+    /// the same root. The file itself can be a link to one that several
+    /// projects share, and each of them is a root.
+    path: PathBuf,
+    /// See [`Root::hash`].
+    hash: String,
+    /// Its output layouts, one a line.
+    layouts: String,
+}
+
+/// A digest of the arguments that a root has all packages compiled with, but
+/// for the warnings: two roots with the same outputs and other arguments write
+/// other text to them. Cost: O(package specs).
+fn arguments_digest(config: &Config, command: SourceMapCommand) -> String {
+    let mut arguments: Vec<String> = Vec::new();
+    for spec in config.get_package_specs() {
+        arguments.push(spec.module.as_str().to_string());
+        arguments.push(OutputLayout::of(config, &spec).encode());
+    }
+    arguments.extend(config.get_jsx_args());
+    arguments.extend(config.get_jsx_module_args());
+    arguments.extend(config.get_jsx_preserve_args());
+    arguments.extend(config.get_experimental_features_args());
+    arguments.extend(config.get_source_map_args(command));
+    blake3::hash(arguments.join("\n").as_bytes()).to_hex()[..16].to_string()
+}
+
+impl BuildRoot {
+    /// Cost: O(package specs), and one look for the real path of the folder.
+    pub fn of(config: &Config, command: SourceMapCommand) -> Self {
+        let layouts: Vec<String> = config
+            .get_package_specs()
+            .iter()
+            .map(|spec| OutputLayout::of(config, spec).encode())
+            .collect();
+        Self {
+            path: real_folder(&config.path),
+            hash: config
+                .content_hash
+                .map(|hash| format!("{} {}", hash.to_hex(), arguments_digest(config, command)))
+                .unwrap_or_default(),
+            layouts: layouts.join("\n"),
+        }
+    }
+}
+
+/// `file` in the real path of its folder, or `file` itself without one.
+fn real_folder(file: &Path) -> PathBuf {
+    file.parent()
+        .and_then(|folder| folder.canonicalize().ok())
+        .map(StrippedVerbatimPath::to_stripped_verbatim_path)
+        .zip(file.file_name())
+        .map_or_else(|| file.to_path_buf(), |(folder, name)| folder.join(name))
+}
+
 /// What one root compiles the package to, as recorded.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Root {
-    /// The hash of the text of its configuration at its last build. Empty when
-    /// the record was cleaned since, and for former roots.
+    /// What it was at its last build: the hash of the text of its
+    /// configuration, a space, and the digest of the arguments it gave
+    /// ([`arguments_digest`]: a watch can have others than a build). Empty when
+    /// its files may not be of that any more, and for former roots.
     pub hash: String,
     /// Its output layouts, one a line.
     pub layouts: String,
@@ -73,9 +133,26 @@ pub struct Root {
     pub sources: String,
     /// Which text of each module this root compiled last, when another root
     /// compiled in the package since: one module a line after its digest
-    /// (`PackageState::digest_of_text`). `None` while the record is as this
+    /// (`PackageState::texts`). `None` while the record is as this
     /// root left it.
     pub texts: Option<String>,
+}
+
+impl Root {
+    /// Whether `root` writes other text to a file of this one. Which of the
+    /// files it wrote is not recorded, so this root compiles them all again.
+    /// Cost: O(layouts of both).
+    fn is_overwritten_by(&self, root: &BuildRoot) -> bool {
+        let arguments = |hash: &str| {
+            hash.rsplit_once(' ')
+                .map(|(_, arguments)| arguments.to_string())
+        };
+        arguments(&self.hash) != arguments(&root.hash)
+            && self
+                .layouts
+                .lines()
+                .any(|layout| root.layouts.lines().any(|other| other == layout))
+    }
 }
 
 /// The roots that built a package.
@@ -91,53 +168,88 @@ pub struct Roots {
 impl Roots {
     /// Whether the last build of the package from `root` had the configuration
     /// `root` has now.
-    pub fn configured_as(&self, package: &Package, root: &Config) -> bool {
+    pub fn configured_as(&self, package: &Package, root: &BuildRoot) -> bool {
         self.rows
             .get(&key(package, root))
-            .is_some_and(|row| !row.hash.is_empty() && row.hash == hash(root))
+            .is_some_and(|row| !row.hash.is_empty() && row.hash == root.hash)
     }
 
     /// The modules that another root compiled since `root` did, from a text
-    /// that `root` has not compiled.
+    /// that `root` has not compiled: all of them for a root that never built
+    /// the package as it is configured now, or that was away and is a new one.
     /// Cost: nothing when `root` was the last to compile in the package, else
     /// O(modules of the package).
     pub fn compiled_elsewhere<'a>(
         &self,
         package: &Package,
-        root: &Config,
+        root: &BuildRoot,
         record: &'a PackageState,
     ) -> AHashSet<&'a String> {
-        let Some(texts) = self
-            .rows
-            .get(&key(package, root))
-            .and_then(|row| row.texts.as_ref())
-        else {
+        if !self.configured_as(package, root) {
+            // The JavaScript of a prebuilt package does not come from a build.
+            return if package.prebuilt {
+                AHashSet::new()
+            } else {
+                record.modules.keys().collect()
+            };
+        }
+        let Some(texts) = self.rows[&key(package, root)].texts.as_ref() else {
             return AHashSet::new();
         };
         let texts: AHashSet<&str> = texts.lines().collect();
         record
-            .modules
-            .keys()
-            .filter(|module| !texts.contains(text_line(record, module).as_str()))
+            .texts()
+            .filter(|(_, text)| !texts.contains(text.as_str()))
+            .map(|(module, _)| module)
             .collect()
     }
 
     /// Note that the last build compiled in the package from `root`: the root
     /// whose compiles `record` holds, as it was before that build, keeps which
     /// texts they were of.
-    pub fn taken_over(&mut self, package: &Package, root: &Config, record: &PackageState) {
+    pub fn taken_over(&mut self, package: &Package, root: &BuildRoot, record: &PackageState) {
         let own = key(package, root);
         for (key, row) in &mut self.rows {
             if *key == own {
                 row.texts = None;
+            } else if !row.hash.is_empty() && row.is_overwritten_by(root) {
+                row.hash.clear();
+                row.texts = None;
             } else if !row.hash.is_empty() && row.texts.is_none() {
-                let texts: Vec<String> = record
-                    .modules
-                    .keys()
-                    .map(|module| text_line(record, module))
-                    .collect();
+                let texts: Vec<String> = record.texts().map(|(_, text)| text).collect();
                 row.texts = Some(texts.join("\n"));
             }
+        }
+    }
+
+    /// The files of `modules` may not be of the text that a root compiled last.
+    /// `root` has compiled them now, and the next build of each other root does.
+    /// `record` is the one before this build. Cost: O(roots * modules of the
+    /// package), after a build that did not end only.
+    pub fn not_compiled(
+        &mut self,
+        package: &Package,
+        root: &BuildRoot,
+        record: &PackageState,
+        modules: &AHashSet<String>,
+    ) {
+        let own = key(package, root);
+        for (key, row) in &mut self.rows {
+            if *key == own || row.hash.is_empty() {
+                continue;
+            }
+            let texts = row.texts.take().unwrap_or_else(|| {
+                let texts: Vec<String> = record.texts().map(|(_, text)| text).collect();
+                texts.join("\n")
+            });
+            let kept: Vec<&str> = texts
+                .lines()
+                .filter(|line| {
+                    line.split_once(' ')
+                        .is_none_or(|(_, module)| !modules.contains(module))
+                })
+                .collect();
+            row.texts = Some(kept.join("\n"));
         }
     }
 
@@ -151,12 +263,11 @@ impl Roots {
         self
     }
 
-    /// The rows without the sources that are gone: for `root` those not in
-    /// `sources`, which it builds now, for the other rows those not on the disk.
+    /// The rows without the sources that are gone from the disk. Those in
+    /// `sources`, which are built now, are not looked up.
     /// Cost: O(rows); for a row with other sources than `sources` O(its sources),
     /// and one lookup on disk for each that `sources` lacks.
-    pub fn without_gone_sources(&self, package: &Package, root: &Config, sources: &[&Path]) -> Self {
-        let own = key(package, root);
+    pub fn without_gone_sources(&self, package: &Package, sources: &[&Path]) -> Self {
         let text = lines(sources);
         let mut present: Option<AHashSet<&str>> = None;
         let mut rows = BTreeMap::new();
@@ -167,9 +278,7 @@ impl Roots {
                 let kept: Vec<&str> = row
                     .sources
                     .lines()
-                    .filter(|source| {
-                        present.contains(source) || (*key != own && package.path.join(source).exists())
-                    })
+                    .filter(|source| present.contains(source) || package.path.join(source).exists())
                     .collect();
                 row.sources = kept.join("\n");
             }
@@ -183,11 +292,41 @@ impl Roots {
         }
     }
 
+    /// The rows of the other roots.
+    pub fn without(&self, package: &Package, root: &BuildRoot) -> Self {
+        let mut roots = self.clone();
+        roots.rows.remove(&key(package, root));
+        roots
+    }
+
+    /// The row of `root` with the layouts it had at its last build and has no
+    /// more; no row when there are none. Cost: O(layouts).
+    pub fn earlier_layouts(&self, package: &Package, root: &BuildRoot) -> Self {
+        let mut earlier = Self::default();
+        let key = key(package, root);
+        if let Some(row) = self.rows.get(&key) {
+            let layouts: Vec<&str> = row
+                .layouts
+                .lines()
+                .filter(|layout| root.layouts.lines().all(|current| current != *layout))
+                .collect();
+            if !layouts.is_empty() {
+                let row = Root {
+                    layouts: layouts.join("\n"),
+                    sources: row.sources.clone(),
+                    ..Root::default()
+                };
+                earlier.rows.insert(key, row);
+            }
+        }
+        earlier
+    }
+
     /// The rows after a build of `sources` from `root`.
     /// Cost: that of [`Self::without_gone_sources`], and one lookup on disk for
     /// each other root.
-    pub fn after_build(&self, package: &Package, root: &Config, sources: &[&Path]) -> Self {
-        let mut roots = self.without_gone_sources(package, root, sources);
+    pub fn after_build(&self, package: &Package, root: &BuildRoot, sources: &[&Path]) -> Self {
+        let mut roots = self.without_gone_sources(package, sources);
         let own = key(package, root);
         let gone: Vec<String> = roots
             .rows
@@ -200,14 +339,9 @@ impl Roots {
                 roots.add_former(&row);
             }
         }
-        let layouts: Vec<String> = root
-            .get_package_specs()
-            .iter()
-            .map(|spec| OutputLayout::of(root, spec).encode())
-            .collect();
         let row = roots.rows.entry(own).or_default();
-        row.hash = hash(root);
-        row.layouts = layouts.join("\n");
+        row.hash.clone_from(&root.hash);
+        row.layouts.clone_from(&root.layouts);
         row.sources = lines(sources);
         roots.gentype = package.config.gentype_config.as_ref().map(|gentype| {
             let extension = gentype.generated_file_extension.as_deref();
@@ -268,24 +402,14 @@ pub fn implementations<'a>(sources: impl IntoIterator<Item = &'a PathBuf>) -> Ve
         .collect()
 }
 
-fn text_line(record: &PackageState, module: &str) -> String {
-    format!("{} {module}", record.digest_of_text(module))
-}
-
 fn lines(sources: &[&Path]) -> String {
     let sources: Vec<_> = sources.iter().map(|source| source.to_string_lossy()).collect();
     sources.join("\n")
 }
 
-fn hash(root: &Config) -> String {
-    root.content_hash
-        .map(|hash| hash.to_hex().to_string())
-        .unwrap_or_default()
-}
-
 /// The path of `root`'s configuration relative to the package, or as it is when
 /// the two have no folder in common (another drive).
-fn key(package: &Package, root: &Config) -> String {
+fn key(package: &Package, root: &BuildRoot) -> String {
     let from: Vec<Component> = package.path.components().collect();
     let to: Vec<Component> = root.path.components().collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
@@ -313,6 +437,13 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    /// A temporary folder with its real path, which a package has too.
+    fn folder() -> (TempDir, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().canonicalize().unwrap().to_stripped_verbatim_path();
+        (temp, path)
+    }
+
     fn config(folder: &Path, text: &str) -> Config {
         fs::create_dir_all(folder).unwrap();
         fs::write(folder.join("rescript.json"), text).unwrap();
@@ -339,14 +470,22 @@ mod tests {
         }
     }
 
-    fn root(folder: &Path, module: &str, in_source: bool, suffix: &str) -> Config {
-        config(
-            folder,
-            &format!(
-                r#"{{"name": "r", "suffix": "{suffix}",
-                    "package-specs": {{"module": "{module}", "in-source": {in_source}}}}}"#
-            ),
-        )
+    fn root(folder: &Path, module: &str, in_source: bool, suffix: &str) -> BuildRoot {
+        root_with(folder, module, in_source, suffix, "")
+    }
+
+    fn root_with(
+        folder: &Path,
+        module: &str,
+        in_source: bool,
+        suffix: &str,
+        more: &str,
+    ) -> BuildRoot {
+        let text = format!(
+            r#"{{"name": "r", "suffix": "{suffix}",
+                "package-specs": {{"module": "{module}", "in-source": {in_source}}}{more}}}"#
+        );
+        BuildRoot::of(&config(folder, &text), SourceMapCommand::Build)
     }
 
     fn source(package: &Package, name: &str) -> PathBuf {
@@ -368,11 +507,11 @@ mod tests {
 
     #[test]
     fn a_root_replaces_its_own_outputs_only() {
-        let dir = TempDir::new().unwrap();
-        let p = package(&dir.path().join("p"), "");
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
         let (a, b) = (source(&p, "A.res"), source(&p, "B.res"));
-        let first = dir.path().join("first");
-        let second = root(&dir.path().join("second"), "commonjs", false, ".cjs");
+        let first = dir.join("first");
+        let second = root(&dir.join("second"), "commonjs", false, ".cjs");
         let roots = Roots::default()
             .after_build(&p, &root(&first, "esmodule", true, ".mjs"), &[&a])
             .after_build(&p, &second, &[&a, &b]);
@@ -392,7 +531,7 @@ mod tests {
         );
 
         // `B` is no source of `first`, but it is there.
-        let same = roots.without_gone_sources(&p, &changed, &[&a]);
+        let same = roots.without_gone_sources(&p, &[&a]);
         assert_eq!(same, roots);
         fs::remove_file(p.path.join(&b)).unwrap();
         let roots = roots.after_build(&p, &changed, &[&a]);
@@ -401,11 +540,11 @@ mod tests {
 
     #[test]
     fn gentype_is_of_the_package() {
-        let dir = TempDir::new().unwrap();
-        let p = package(&dir.path().join("p"), r#", "gentypeconfig": {}"#);
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), r#", "gentypeconfig": {}"#);
         let a = source(&p, "A.res");
-        let first = root(&dir.path().join("first"), "esmodule", true, ".mjs");
-        let second = root(&dir.path().join("second"), "commonjs", true, ".cjs");
+        let first = root(&dir.join("first"), "esmodule", true, ".mjs");
+        let second = root(&dir.join("second"), "commonjs", true, ".cjs");
         let roots = Roots::default()
             .after_build(&p, &first, &[&a])
             .after_build(&p, &second, &[&a]);
@@ -417,13 +556,13 @@ mod tests {
 
     #[test]
     fn a_root_that_is_gone_leaves_its_files_and_not_its_name() {
-        let dir = TempDir::new().unwrap();
-        let p = package(&dir.path().join("p"), "");
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
         let (a, b) = (source(&p, "A.res"), source(&p, "B.res"));
-        let living = root(&dir.path().join("living"), "commonjs", true, ".cjs");
+        let living = root(&dir.join("living"), "commonjs", true, ".cjs");
         let mut roots = Roots::default();
         for n in 0..1000 {
-            let folder = dir.path().join(format!("gone{n}"));
+            let folder = dir.join(format!("gone{n}"));
             let gone = if n % 2 == 0 {
                 root(&folder, "esmodule", true, ".mjs")
             } else {
@@ -452,14 +591,96 @@ mod tests {
         assert_eq!(roots.rows.len(), 1, "{:?}", roots.rows.keys());
     }
 
+    /// Two roots with one layout go away, the second with fewer sources: the
+    /// files of both are known.
+    #[test]
+    fn former_roots_of_one_layout_keep_the_sources_of_both() {
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
+        let (a, b) = (source(&p, "A.res"), source(&p, "B.res"));
+        let mut roots = Roots::default();
+        for (name, sources) in [
+            ("first", vec![a.as_path(), &b]),
+            ("second", vec![a.as_path()]),
+        ] {
+            let gone = dir.join(name);
+            roots = roots.after_build(&p, &root(&gone, "esmodule", true, ".mjs"), &sources);
+            fs::remove_file(gone.join("rescript.json")).unwrap();
+            let living = root(&dir.join("third"), "commonjs", true, ".cjs");
+            roots = roots.after_build(&p, &living, &[&a]);
+        }
+        assert_eq!(outputs(&roots, &p), ["src/A.cjs", "src/A.mjs", "src/B.mjs"]);
+    }
+
+    /// Two roots with the same files and other arguments: when one compiled,
+    /// the files are its own. With other files, or with the same arguments,
+    /// each keeps what it knows.
+    #[test]
+    fn a_root_that_writes_other_text_to_the_same_files_makes_the_other_compile() {
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
+        let a = source(&p, "A.res");
+        let first = root(&dir.join("first"), "esmodule", true, ".js");
+        let others = [
+            (root(&dir.join("same"), "esmodule", true, ".js"), true),
+            (root(&dir.join("format"), "commonjs", true, ".js"), false),
+            (
+                root_with(
+                    &dir.join("jsx"),
+                    "esmodule",
+                    true,
+                    ".js",
+                    r#", "jsx": {"version": 4, "preserve": true}"#,
+                ),
+                false,
+            ),
+            (
+                root_with(
+                    &dir.join("maps"),
+                    "esmodule",
+                    true,
+                    ".js",
+                    r#", "sourceMap": {"enabled": "always", "mode": "linked"}"#,
+                ),
+                false,
+            ),
+            (root(&dir.join("files"), "commonjs", true, ".cjs"), true),
+        ];
+        let record = PackageState::default();
+        for (index, (other, kept)) in others.iter().enumerate() {
+            let mut roots =
+                Roots::default()
+                    .after_build(&p, &first, &[&a])
+                    .after_build(&p, other, &[&a]);
+            roots.taken_over(&p, other, &record);
+            assert_eq!(roots.configured_as(&p, &first), *kept, "root {index}");
+            assert!(roots.configured_as(&p, other), "root {index}");
+        }
+    }
+
+    /// A watch can have source maps that a build does not.
+    #[test]
+    fn the_arguments_are_those_of_the_command() {
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
+        let a = source(&p, "A.res");
+        let text = r#"{"name": "r", "sourceMap": {"enabled": "dev", "mode": "linked"}}"#;
+        let config = config(&dir.join("r"), text);
+        let build = BuildRoot::of(&config, SourceMapCommand::Build);
+        let watch = BuildRoot::of(&config, SourceMapCommand::Watch);
+        let roots = Roots::default().after_build(&p, &build, &[&a]);
+        assert!(roots.configured_as(&p, &build));
+        assert!(!roots.configured_as(&p, &watch));
+    }
+
     #[test]
     fn a_configuration_that_cannot_be_read_is_not_gone() {
-        let dir = TempDir::new().unwrap();
-        let p = package(&dir.path().join("p"), "");
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
         let a = source(&p, "A.res");
-        let folder = dir.path().join("broken");
+        let folder = dir.join("broken");
         let broken = root(&folder, "esmodule", true, ".mjs");
-        let living = root(&dir.path().join("living"), "commonjs", true, ".cjs");
+        let living = root(&dir.join("living"), "commonjs", true, ".cjs");
         let before = Roots::default()
             .after_build(&p, &broken, &[&a])
             .after_build(&p, &living, &[&a]);
@@ -475,11 +696,11 @@ mod tests {
 
     #[test]
     fn a_project_that_is_moved_is_the_same_root() {
-        let dir = TempDir::new().unwrap();
+        let (_temp, dir) = folder();
         let built = |folder: &str| {
-            let p = package(&dir.path().join(folder).join("node_modules/p"), "");
+            let p = package(&dir.join(folder).join("node_modules/p"), "");
             let a = source(&p, "A.res");
-            let root = root(&dir.path().join(folder), "esmodule", true, ".mjs");
+            let root = root(&dir.join(folder), "esmodule", true, ".mjs");
             let roots = Roots::default().after_build(&p, &root, &[&a]);
             (roots, p, root)
         };
@@ -491,5 +712,36 @@ mod tests {
             roots.rows.keys().next().unwrap().replace('\\', "/"),
             "../../rescript.json"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_behind_a_link_is_the_root_itself() {
+        use std::os::unix::fs::symlink;
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
+        let a = source(&p, "A.res");
+        let first = root(&dir.join("first"), "esmodule", true, ".mjs");
+        symlink(dir.join("first"), dir.join("link")).unwrap();
+        let linked = BuildRoot::of(
+            &Config::new(&dir.join("link/rescript.json")).unwrap(),
+            SourceMapCommand::Build,
+        );
+        let roots = Roots::default().after_build(&p, &first, &[&a]);
+        assert!(roots.configured_as(&p, &linked));
+        assert_eq!(roots.after_build(&p, &linked, &[&a]), roots);
+
+        // Two roots with one configuration file between them are two.
+        fs::create_dir(dir.join("second")).unwrap();
+        symlink(
+            dir.join("first/rescript.json"),
+            dir.join("second/rescript.json"),
+        )
+        .unwrap();
+        let second = BuildRoot::of(
+            &Config::new(&dir.join("second/rescript.json")).unwrap(),
+            SourceMapCommand::Build,
+        );
+        assert_eq!(roots.after_build(&p, &second, &[&a]).rows.len(), 2);
     }
 }

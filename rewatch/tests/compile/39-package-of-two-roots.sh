@@ -149,3 +149,58 @@ done
 build second
 grep -q 'Compiled 0 modules' "$root/out" || { cat "$root/out"; error 'Two builds of the same text undo each other'; exit 1; }
 success "Each project compiles an edit of the package"
+
+# A module of a project is compiled against the package as the other project
+# left it: with the other module system, but the same interface.
+printf 'let value = "six"\n' > "$root/shared/src/Shared.res"
+build first
+build second
+printf 'Console.log2(1, Shared.value)\n' > "$root/first/src/Main.res"
+build first
+grep -q 'Compiled 1 module$' "$root/out" || { cat "$root/out"; error 'The package is compiled again for an edit of its user'; exit 1; }
+runs js 'An edit of a module of the first project'
+success "An edit in one project compiles that module only"
+
+# A project that is built through a link is the same project.
+ln -s first "$root/link"
+build first
+(cd "$root" && "$REWATCH_EXECUTABLE" build link > "$root/out" 2>&1) || { cat "$root/out"; exit 1; }
+grep -q 'Compiled 0 modules' "$root/out" || { cat "$root/out"; error 'A build through a link compiles again'; exit 1; }
+sed 's/"\.js"/".mjs"/' "$root/first/rescript.json" > "$root/first/new.json"
+mv "$root/first/new.json" "$root/first/rescript.json"
+build first
+[[ -f "$root/shared/src/Shared.mjs" ]] || { error 'The new suffix was not used'; exit 1; }
+[[ ! -e "$root/shared/src/Shared.js" ]] || { error 'The output with the old suffix is kept for the link'; exit 1; }
+success "A project behind a link is the project itself"
+
+# Two projects with the same output files, and a source that moves with its time:
+# what is compiled for one is there for the other, but not in the other's own
+# modules, which name the path.
+sed -e 's/"second"/"third"/' "$root/second/rescript.json" > "$root/third.json"
+mkdir -p "$root/third/src" "$root/third/node_modules" "$root/shared/src/moved"
+mv "$root/third.json" "$root/third/rescript.json"
+ln -s ../../shared "$root/third/node_modules/shared"
+printf 'Console.log(Shared.value)\n' > "$root/third/src/Main.res"
+printf '{"name":"shared","sources":{"dir":"src","subdirs":true}}\n' > "$root/shared/rescript.json"
+build second
+build third
+move() {
+  mv "$root/shared/src/$1Shared.res" "$root/shared/src/$2Shared.res"
+}
+third_runs() {
+  node --preserve-symlinks "$root/third/src/Main.cjs" > /dev/null || { error "$1: the third project does not run"; exit 1; }
+}
+move '' moved/
+build second
+build third
+third_runs 'A source moved'
+build third
+grep -q 'Compiled 0 modules' "$root/out" || { cat "$root/out"; error 'A moved source is compiled again and again'; exit 1; }
+# The same while the third project is away.
+mv "$root/third" "$root/away"
+move moved/ ''
+build second
+mv "$root/away" "$root/third"
+build third
+third_runs 'A source moved while the project was away'
+success "A source that moves is found by each project"

@@ -1,0 +1,1 @@
+- Fix a build that was killed leaving JavaScript of an edit that was undone since.

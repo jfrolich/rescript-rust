@@ -1,0 +1,2 @@
+- Fix a package that several projects use, when one of its sources moves to another folder: each project compiles its own modules that import it again.
+- Fix projects that keep old JavaScript for a package they share when both build at the same time, or when one has a watcher running. A build, a watcher's build and `rescript clean` now wait while another project builds a package they use too, and name that package and the process.

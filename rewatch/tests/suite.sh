@@ -110,9 +110,13 @@ fi
 ./compile/34-source-map-of-inlined-code.sh &&
 ./compile/35-dynamic-import-waits-for-its-unit.sh &&
 ./compile/35-npm-alias.sh &&
+./compile/36-package-built-alone.sh &&
 ./compile/38-save-during-build.sh &&
 ./compile/39-package-of-two-roots.sh &&
 ./compile/40-record-many-packages.sh &&
+./compile/41-package-of-three-roots.sh &&
+./compile/42-random-roots.sh &&
+./compile/43-killed-build.sh &&
 
 # GenType tests
 ./gentype/01-gentype-project-root.sh &&
@@ -145,9 +149,18 @@ fi
 ./watch/35-watch-folders.sh &&
 ./watch/36-watch-filter.sh &&
 ./watch/37-watch-nested-source-folder.sh &&
+./watch/38-watch-beside-another-project.sh &&
+./watch/39-watch-folder-named-before-it-is-made.sh &&
+./watch/41-killed-build-beside-a-watcher.sh &&
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&
+./lock/02-build-lock-is-held.sh &&
+./lock/03-package-locks.sh &&
+./lock/04-build-in-a-post-build.sh &&
+./lock/05-many-packages.sh &&
+./lock/06-stopped-build.sh &&
+./lock/07-watch-without-a-lock.sh &&
 
 # Suffix tests
 ./suffix/01-custom-suffix.sh &&
@@ -166,6 +179,7 @@ fi
 ./clean/04-clean-rebuild-no-compiler-update.sh &&
 ./clean/05-clean-invalid-module-graph.sh &&
 ./clean/06-clean-duplicate-names-across-packages.sh &&
+./clean/07-clean-recorded-outputs.sh &&
 
 # Experimental tests
 ./experimental/01-experimental-features-emit.sh &&

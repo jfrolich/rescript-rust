@@ -15,6 +15,7 @@ pub mod qos;
 pub mod roots;
 pub mod state_db;
 pub mod tooling;
+pub mod unfinished;
 
 use self::parse::parser_args;
 use crate::build::compile::mark_modules_with_deleted_deps_dirty;
@@ -22,13 +23,14 @@ use crate::build::compiler_info::CompilerCheckResult;
 use crate::config::SourceMapCommand;
 use crate::helpers::emojis::*;
 use crate::helpers::{self};
-use crate::lock::{LockKind, drop_lock, get_lock_or_exit};
+use crate::lock::BuildLock;
 use crate::project_context::ProjectContext;
 use anyhow::{Context, Result, anyhow};
 use build_types::*;
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use log::log_enabled;
+use rayon::prelude::*;
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -362,6 +364,7 @@ fn get_compiler_info_with_mode(
 #[allow(clippy::too_many_arguments)]
 #[instrument(name = "build.initialize", skip_all)]
 pub fn initialize_build(
+    lock: &mut BuildLock,
     no_timing: bool,
     filter: &Option<regex::Regex>,
     show_progress: bool,
@@ -373,6 +376,7 @@ pub fn initialize_build(
     source_map_command: SourceMapCommand,
 ) -> Result<BuildCommandState> {
     initialize_build_with_mode(
+        Some(lock),
         no_timing,
         filter,
         show_progress,
@@ -382,11 +386,49 @@ pub fn initialize_build(
         prod,
         features,
         source_map_command,
-        false,
     )
 }
 
+/// How often a build that waited for a package starts again because the
+/// project then has other packages.
+const PACKAGES_CHANGED_LIMIT: usize = 3;
+
+/// The packages of the project at `path`, read by `read`, with their locks
+/// taken when there is a `lock`. After waiting for another build the
+/// configurations are read again, for they can be other ones by then; the new
+/// context comes back too. Cost: that of `read`, once more after a wait.
+pub(crate) fn read_and_lock_packages(
+    lock: Option<&mut BuildLock>,
+    path: &Path,
+    project_context: &ProjectContext,
+    read: impl Fn(&ProjectContext) -> Result<ahash::AHashMap<String, packages::Package>>,
+) -> Result<(
+    Option<ProjectContext>,
+    ahash::AHashMap<String, packages::Package>,
+)> {
+    let mut packages = read(project_context)?;
+    let mut read_again = None;
+    let Some(lock) = lock else {
+        return Ok((read_again, packages));
+    };
+    for _ in 0..=PACKAGES_CHANGED_LIMIT {
+        // It does not wait for packages it holds already.
+        if !lock.take_packages(packages::folders(&packages))? {
+            return Ok((read_again, packages));
+        }
+        let context = ProjectContext::new(path)?;
+        packages = read(&context)?;
+        read_again = Some(context);
+    }
+    Err(anyhow!(
+        "The dependencies of the project kept changing while this build waited for other builds"
+    ))
+}
+
+/// Without a lock the build only checks: it writes and removes nothing.
+#[allow(clippy::too_many_arguments)]
 fn initialize_build_with_mode(
+    lock: Option<&mut BuildLock>,
     no_timing: bool,
     filter: &Option<regex::Regex>,
     show_progress: bool,
@@ -396,51 +438,66 @@ fn initialize_build_with_mode(
     prod: bool,
     features: Option<Vec<String>>,
     source_map_command: SourceMapCommand,
-    check_only: bool,
 ) -> Result<BuildCommandState> {
+    let check_only = lock.is_none();
     let _span = info_span!(
         "build.initialize",
         working_dir = %path.display(),
         prod
     )
     .entered();
-    let project_context = ProjectContext::new(path)?;
+    let mut project_context = ProjectContext::new(path)?;
     let timing_clean_start = Instant::now();
     // Hashing the compiler binary is independent of package discovery, so
     // overlap the two.
     let (compiler, packages) = std::thread::scope(|scope| {
         let compiler = scope.spawn(|| get_compiler_info_with_mode(&project_context, check_only));
-        let packages = packages::make(filter, &project_context, show_progress, prod, features.as_ref());
+        let packages = read_and_lock_packages(lock, path, &project_context, |context| {
+            packages::read(
+                context,
+                show_progress,
+                prod,
+                packages::UnusableDependencies::Fail,
+            )
+        })
+        .and_then(|(context, packages)| {
+            let packages = packages::scan(filter, packages, prod, features.as_ref())?;
+            Ok((context, packages))
+        });
         let compiler = compiler
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         (compiler, packages)
     });
-    let compiler = compiler?;
-    let mut packages = packages?;
+    let mut compiler = compiler?;
+    let (read_again, mut packages) = packages?;
+    if let Some(context) = read_again {
+        compiler = get_compiler_info_with_mode(&context, check_only)?;
+        project_context = context;
+    }
     for package in packages.values_mut() {
         package.check_only = check_only;
     }
     phase_mark("init:packages-make");
 
-    let source_map_args = project_context
-        .get_root_config()
-        .get_source_map_args(source_map_command);
+    if !check_only {
+        packages
+            .par_iter()
+            .for_each(|(_, package)| state_db::recover(package));
+    }
     let metas = compiler_info::read_metas(&packages);
     // A build cleans the packages another compiler or configuration built.
     // A check writes nothing, so it leaves them and reads no record of theirs.
     let (compiler_check, unreadable_records) = if check_only {
-        let mismatched =
-            compiler_info::mismatched_packages(&packages, &compiler, &source_map_args, &metas)
-                .into_iter()
-                .map(|package| package.name.clone())
-                .collect();
+        let mismatched = compiler_info::mismatched_packages(&packages, &compiler, &metas)
+            .into_iter()
+            .map(|package| package.name.clone())
+            .collect();
         (None, mismatched)
     } else {
         let check = compiler_info::verify_compiler_info_with(
             &packages,
             &compiler,
-            &source_map_args,
             &metas,
         );
         (Some(check), ahash::AHashSet::new())
@@ -518,6 +575,39 @@ fn format_step(current: usize, total: usize) -> console::StyledObject<String> {
 pub enum IncrementalBuildErrorKind {
     SourceFileParseError,
     CompileError(Option<String>),
+    /// See [`RecordedMeanwhile`].
+    RecordedMeanwhile,
+}
+
+/// A check read the records while another build wrote them, so what it found
+/// can come from two halves of two builds. It has reported nothing.
+#[derive(Debug)]
+pub(crate) struct RecordedMeanwhile;
+
+impl fmt::Display for RecordedMeanwhile {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Another build ran during the check")
+    }
+}
+
+impl std::error::Error for RecordedMeanwhile {}
+
+/// How often a check starts again because another build ran meanwhile.
+const CHECK_AGAIN_LIMIT: usize = 3;
+
+/// Run `check`, which takes no lock and so can meet another build, until no
+/// other build wrote a record it read; after the last time its result counts as
+/// it is. `check` gets whether to stop in that case
+/// (`BuildCommandState::stop_when_recorded`).
+pub(crate) fn settled_check<T>(mut check: impl FnMut(bool) -> Result<T>) -> Result<T> {
+    for _ in 0..CHECK_AGAIN_LIMIT {
+        match check(true) {
+            Err(error) if error.is::<RecordedMeanwhile>() => log::debug!("{error}: checking again"),
+            result => return result,
+        }
+    }
+    log::debug!("Other builds keep running during the check");
+    check(false)
 }
 
 #[derive(Debug, Clone)]
@@ -539,6 +629,7 @@ impl fmt::Display for IncrementalBuildError {
                 write!(f, "{cross}Build failed: could not parse the source files above.")
             }
             IncrementalBuildErrorKind::CompileError(Some(e)) => write!(f, "{cross}Build failed: {e}"),
+            IncrementalBuildErrorKind::RecordedMeanwhile => write!(f, "{RecordedMeanwhile}"),
             IncrementalBuildErrorKind::CompileError(None) => {
                 write!(f, "{cross}Build failed: see the errors above.")
             }
@@ -546,40 +637,31 @@ impl fmt::Display for IncrementalBuildError {
     }
 }
 
-pub fn with_build_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
-    struct BuildLock<'a>(&'a str);
-    impl Drop for BuildLock<'_> {
-        fn drop(&mut self) {
-            let _ = drop_lock(LockKind::Build, self.0);
+impl IncrementalBuildError {
+    /// The error for [`settled_check`], or `other` of any other error.
+    pub(crate) fn or_recorded_meanwhile(
+        self,
+        other: impl FnOnce(Self) -> anyhow::Error,
+    ) -> anyhow::Error {
+        match self.kind {
+            IncrementalBuildErrorKind::RecordedMeanwhile => RecordedMeanwhile.into(),
+            _ => other(self),
         }
     }
-
-    let build_folder = path.to_string_lossy().to_string();
-    get_lock_or_exit(LockKind::Build, &build_folder);
-    let _lock = BuildLock(&build_folder);
-    f()
 }
 
-#[instrument(name = "build.incremental", skip_all, fields(module_count = build_state.modules.len()))]
-pub fn incremental_build(
-    build_state: &mut BuildCommandState,
-    no_timing: bool,
-    initial_build: bool,
-    show_progress: bool,
-    only_incremental: bool,
+/// The error of a check that has to start again (see [`settled_check`]).
+fn check_settled(
+    build_state: &BuildCommandState,
     plain_output: bool,
-) -> Result<CompilationOutcome, IncrementalBuildError> {
-    let build_folder = build_state.root_folder.clone();
-    with_build_lock(&build_folder, || {
-        incremental_build_without_lock(
-            build_state,
-            no_timing,
-            initial_build,
-            show_progress,
-            only_incremental,
+) -> Result<(), IncrementalBuildError> {
+    if build_state.stop_when_recorded && incremental::recorded_elsewhere(build_state) {
+        return Err(IncrementalBuildError {
+            kind: IncrementalBuildErrorKind::RecordedMeanwhile,
             plain_output,
-        )
-    })
+        });
+    }
+    Ok(())
 }
 
 /// Record the build just made, then drop what it keeps in memory, so that
@@ -588,17 +670,19 @@ pub fn incremental_build(
 /// runs this after every build, so between builds it keeps the module graph
 /// and the record, not every compiled interface and type graph (on a
 /// 3,700-module project, about 300 MB instead of 1 GB and more).
-pub fn record_and_release(build_state: &mut BuildCommandState) {
-    let build_folder = build_state.root_folder.clone();
-    with_build_lock(&build_folder, || {
-        clean::write_in_process_record(build_state);
-        release_compile_state(build_state);
-        clean::read_previous_in_process_build(
-            build_state,
-            clean::PreviousOutputs::Keep,
-            &ahash::AHashSet::new(),
-        );
-    });
+///
+/// `lock` is the one the build ran under: were it let go in between, another
+/// build could write a record this one does not know of. It is released here,
+/// before anything that needs no lock.
+pub fn record_and_release(lock: BuildLock, build_state: &mut BuildCommandState) {
+    clean::write_in_process_record(build_state);
+    release_compile_state(build_state);
+    clean::read_previous_in_process_build(
+        build_state,
+        clean::PreviousOutputs::Keep,
+        &ahash::AHashSet::new(),
+    );
+    drop(lock);
     release_process_caches();
 }
 
@@ -662,8 +746,6 @@ fn release_process_caches() {
     });
 }
 
-// `build` needs to lock before initialization because initialization mutates previous
-// build artifacts. Keep the compile body separate so it can run under that wider lock.
 /// Print a wall-clock phase marker when RESCRIPT_BUILD_PHASES is set.
 pub fn phase_mark(label: &str) {
     if std::env::var_os("RESCRIPT_BUILD_PHASES").is_some() {
@@ -675,8 +757,11 @@ pub fn phase_mark(label: &str) {
     }
 }
 
-#[instrument(name = "build.incremental.unlocked", skip_all, fields(module_count = build_state.modules.len()))]
-pub fn incremental_build_without_lock(
+/// Compile what changed. `lock` is the one `build_state` was initialized
+/// under, or a later one of a watcher; a check has none.
+#[instrument(name = "build.incremental", skip_all, fields(module_count = build_state.modules.len()))]
+pub fn incremental_build(
+    lock: Option<&BuildLock>,
     build_state: &mut BuildCommandState,
     no_timing: bool,
     initial_build: bool,
@@ -684,6 +769,7 @@ pub fn incremental_build_without_lock(
     only_incremental: bool,
     plain_output: bool,
 ) -> Result<CompilationOutcome, IncrementalBuildError> {
+    debug_assert_eq!(lock.is_none(), build_state.check_only);
     let phase_timing_enabled = rescript_compiler::timing::enabled();
     if phase_timing_enabled {
         rescript_compiler::timing::reset();
@@ -738,6 +824,7 @@ pub fn incremental_build_without_lock(
         let compile_warnings = compile::compile(build_state, false, || (), |_| ())
             .map(|(_, warnings, _)| warnings)
             .unwrap_or_default();
+        check_settled(build_state, plain_output)?;
         logs::finalize(&build_state.packages);
         if show_progress {
             if plain_output {
@@ -979,6 +1066,7 @@ pub fn incremental_build_without_lock(
     let retry_with_locations = build_state
         .diagnostic_retry
         .swap(false, std::sync::atomic::Ordering::Relaxed);
+    check_settled(build_state, plain_output)?;
     // `RESCRIPT_DERIVED_PATH=check`: every unit that differs, in a fixed
     // order, whether or not the compile phase went through.
     let mut differences = std::mem::take(&mut *build_state.derived_differences.lock().unwrap());
@@ -1021,10 +1109,13 @@ pub fn incremental_build_without_lock(
         build_state.verified_imports.lock().unwrap().clear();
         build_state.incremental_plan = false;
         build_state.previous_in_process = None;
+        // Nothing of the records is used below.
+        build_state.stop_when_recorded = false;
         build_state.loaded_modules.clear();
         build_state.compiled_modules.clear();
         mark_modules_dirty(build_state);
-        let result = incremental_build_without_lock(
+        let result = incremental_build(
+            lock,
             build_state,
             no_timing,
             initial_build,
@@ -1220,6 +1311,14 @@ fn unknown_config_field_diagnostic(package_name: &str, field_name: &str) -> Stri
     )
 }
 
+/// The error of a build that did not get its lock.
+pub fn could_not_start(error: crate::lock::Error) -> anyhow::Error {
+    match error {
+        crate::lock::Error::ProjectFolderMissing(_) | crate::lock::Error::Stopped => error.into(),
+        error => anyhow!("Could not start ReScript build: {error}"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[instrument(name = "rewatch.build", skip_all, fields(working_dir = %path.display()))]
 pub fn build(
@@ -1242,23 +1341,25 @@ pub fn build(
     .entered();
     let timing_total = Instant::now();
     phase_mark("build-start");
-    let run = || {
+    let run = |mut lock: Option<&mut BuildLock>, stop_when_recorded: bool| {
         let mut build_state = initialize_build_with_mode(
+            lock.as_deref_mut(),
             no_timing,
             filter,
             show_progress,
             path,
             plain_output,
-            warn_error,
+            warn_error.clone(),
             prod,
-            features,
+            features.clone(),
             crate::config::SourceMapCommand::Build,
-            check_only,
         )
         .with_context(|| "Could not initialize build")?;
-        build_state.dump = dump;
+        build_state.dump = dump.clone();
+        build_state.stop_when_recorded = stop_when_recorded;
 
-        match incremental_build_without_lock(
+        match incremental_build(
+            lock.as_deref(),
             &mut build_state,
             no_timing,
             true,
@@ -1293,14 +1394,15 @@ pub fn build(
                 if !check_only {
                     clean::cleanup_after_build(&build_state);
                 }
-                Err(anyhow!("{e}"))
+                Err(e.or_recorded_meanwhile(|e| anyhow!("{e}")))
             }
         }
     };
     if check_only {
-        run()
+        settled_check(|stop_when_recorded| run(None, stop_when_recorded))
     } else {
-        with_build_lock(path, run)
+        let mut lock = BuildLock::take(path).map_err(could_not_start)?;
+        run(Some(&mut lock), false)
     }
 }
 
@@ -1316,51 +1418,31 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn with_build_lock_holds_lock_while_running_work() {
-        let temp_dir = TempDir::new().expect("temp dir should be created");
-        let project_folder = temp_dir.path();
-        let build_lock_path = crate::lock::lock_dir(project_folder).join(LockKind::Build.file_name());
-
-        let result = with_build_lock(project_folder, || {
-            assert!(
-                build_lock_path.exists(),
-                "build lock should be held while guarded work runs"
-            );
-            42
+    fn a_check_starts_again_while_other_builds_run() {
+        let checks = |met: usize| {
+            let mut stops = Vec::new();
+            let result = settled_check(|stop| {
+                stops.push(stop);
+                if stop && stops.len() <= met {
+                    return Err(RecordedMeanwhile.into());
+                }
+                Ok(stops.len())
+            });
+            (result.unwrap(), stops)
+        };
+        assert_eq!(checks(0), (1, vec![true]));
+        assert_eq!(checks(2), (3, vec![true; 3]));
+        assert_eq!(checks(10), (4, vec![true, true, true, false]));
+        // Another error is the result.
+        let mut count = 0;
+        let error = settled_check(|_| -> Result<()> {
+            count += 1;
+            Err(anyhow!("a type error"))
         });
-
-        assert_eq!(result, 42);
-        assert!(
-            !build_lock_path.exists(),
-            "build lock should be removed after guarded work finishes"
+        assert_eq!(
+            (error.unwrap_err().to_string().as_str(), count),
+            ("a type error", 1)
         );
-    }
-
-    #[test]
-    fn with_build_lock_drops_lock_after_error_result() {
-        let temp_dir = TempDir::new().expect("temp dir should be created");
-        let project_folder = temp_dir.path();
-        let build_lock_path = crate::lock::lock_dir(project_folder).join(LockKind::Build.file_name());
-
-        let result: Result<(), &str> = with_build_lock(project_folder, || Err("failed"));
-
-        assert_eq!(result, Err("failed"));
-        assert!(
-            !build_lock_path.exists(),
-            "build lock should be removed after guarded work returns an error"
-        );
-    }
-
-    #[test]
-    fn with_build_lock_drops_lock_after_panic() {
-        let temp_dir = TempDir::new().unwrap();
-        let project_folder = temp_dir.path();
-        let result = std::panic::catch_unwind(|| {
-            with_build_lock(project_folder, || panic!("failed"));
-        });
-
-        assert!(result.is_err());
-        assert!(!crate::lock::lock_dir(project_folder).join("build.lock").exists());
     }
 
     #[test]
@@ -1368,7 +1450,7 @@ mod tests {
         let temp_dir = TempDir::new().expect("temp dir should be created");
         let project_folder = temp_dir.path().to_path_buf();
         let lib_dir = crate::lock::lock_dir(&project_folder);
-        let build_lock_path = lib_dir.join(LockKind::Build.file_name());
+        let build_lock_path = lib_dir.join("build.lock");
         fs::create_dir_all(&lib_dir).expect("lib directory should be created");
         fs::write(&build_lock_path, process::id().to_string()).expect("lockfile should be written");
         let active_guard = OpenOptions::new()

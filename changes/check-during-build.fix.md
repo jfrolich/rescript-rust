@@ -1,0 +1,1 @@
+- `rescript build --check-only`, `rescript doc` and `rescript reanalyze` start again when another build runs meanwhile, instead of reporting errors that come from reading its unfinished build record.

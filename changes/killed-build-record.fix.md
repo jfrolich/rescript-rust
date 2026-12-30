@@ -1,0 +1,1 @@
+- Fix a build after one that was killed while it wrote its record: it uses the record from before again, and removes the JavaScript files of a suffix that was changed meanwhile.

@@ -51,7 +51,8 @@ the one that was read:
   equality. An output that is newer than a source proves nothing, because a
   source can be saved while it is compiled, and a file can be replaced by an
   older one;
-- the configuration of the root package, by the hash of its text. The record
+- the configuration of the root package, by the hash of its text and of the
+  arguments it gives, which can differ between a build and a watch. The record
   has one for each root that built the package (`roots`). A root that is new or
   has another text compiles the package again and cleans nothing: the outputs
   of the other roots are in the same folders.
@@ -60,17 +61,91 @@ The record of a module is that of its last compile, from whichever root. What
 one root compiled is not done for another one: when a build compiles in a
 package that another root built last, the row of that root keeps which text of
 each module it had compiled (`texts`). Its next build compiles the modules that
-were compiled from another text since, and all that import one of them. Whether
-an interface changed cannot be told there, because its digest holds the module
-system of the root. A package that one root builds has no `texts`, and a build
+were compiled from another text since, and all that import one of them. The path
+of a source is part of its text, because the modules that import it name it. A
+root that has no row, because it is new or was away, has compiled none. Whether
+an interface changed is not kept there, so the importers are compiled too. A
+package that one root builds has no `texts`, and a build
 that compiles nothing writes none.
+
+## Builds beside each other
+
+A build holds the lock of its root (`build.lock`) and one of every package
+(`package.lock`), from before it looks at the first record, source and output
+until it has written the last record. So a build of another root that uses one
+of the packages waits, and then finds a record that fits the files. A build that
+waits for one package holds the locks of no others, so no two builds wait for
+each other and a build in the queue holds up no other project. The locks are the
+kernel's, on `.build.lock.guard` and `.package.lock.guard`, files nobody
+deletes. The process id of the holder is only for messages and for the refusal
+below: for a package it stands in the guard, where it stays after the release
+(on Windows, where a locked file cannot be read, in `package.lock`), for a
+project in `build.lock`. A package in a folder that cannot be written has none.
+Every lock is an open file, so a build raises its limit of open files to
+the number of its packages and 512 more, and stops when the system does not
+allow it one for a package.
+
+A build gives up after 60 seconds behind the same build. A build that waits for
+a package writes its process id into its `build.lock` again every second, and
+that starts the limit of those behind it again: only one that hangs is given up.
+
+A build that a `js-post-build` command starts gets the process ids of the builds
+that wait for the command, and is refused where one of them holds a lock. So a
+program that a watcher's command left running is refused too while that watcher
+builds, although it could wait.
+
+The packages are known only after the configurations are read. A build that had
+to wait reads them again, and starts again with other locks when the packages
+are other ones.
+
+A build that is killed while it writes its record leaves SQLite's journal. The
+next one rolls it back before it reads, under the lock of the package, and so
+finds the record from before. A build that cleans a package writes the record of
+the roots into a new file and puts it in the place of the old one, before it
+removes anything else: killed at any moment, it leaves one of the two. `rescript
+clean` removes the record too, but the JavaScript it names first. A check cannot: it reads such a package as one
+without a record.
+
+A watcher holds the locks for each build, not between them, and keeps the
+records it read. Every write of a record gives it a new random id (`record_id`).
+A watcher that, under the locks, finds another id than it read makes a full
+build, which reads every record again. So it does when a killed build left its
+list of modules (`unfinished`), for that one wrote no record. A build that could
+not write its record leaves the list too. Editor tooling that asks a watcher
+between its builds reads the records without a lock.
+
+A check takes no lock: it writes nothing and must not wait for a build. Before
+it reports anything it compares the ids of the records it read, and starts
+again, at most three times, when another build wrote one meanwhile.
+
+A build that starts in one of the packages of a workspace, or in another project,
+writes the records of the packages it can see. The imports in the others then
+name interfaces that are no longer there. The record of the root package has a
+digest of the ids that its last build left (`records`). Another digest makes the
+next build compare all recorded imports, once. A build that no other one came
+between compares none and writes nothing for it.
+
+A build shows no warnings of a package it does not own (one in `node_modules`),
+and makes none of them errors. The record names the modules such a build
+compiled (`compiled_unowned`), and the next build that owns the package compiles
+them again.
+
+Two roots with the same output files can give other arguments: JSX, source maps,
+experimental features. The hash of a root has a digest of them, and a build that
+writes other text to the files of another root clears the hash of that one, which
+compiles the package again.
+
+Where the JavaScript of a module goes is the root's to say, so an interface
+digest leaves it out, and a stored interface that is loaded gets it from the root
+of the build that loads it.
 
 ## Which outputs a build removes
 
 A package can be built from several roots, each with its own suffix and output
 folders. The table `roots` has a row for each of them, by the path of the root's
 configuration relative to the package, so that a project that is moved or
-copied as a whole keeps its rows. A row holds the hash of the configuration's
+copied as a whole keeps its rows. The path is the real one of its folder, so
+that a project built through a link has one row. A row holds the hash of the configuration's
 text, the output layouts (folder and suffix) and the sources of the package
 that the root compiled. Together they give the outputs of that root.
 
@@ -101,7 +176,15 @@ that was moved away for a moment may still use them. It follows that
 - a root that drops a layout that former roots had too leaves those files.
 
 `rescript clean` removes the record and the files of the root it runs in. Those
-of other roots stay.
+of other roots stay. It removes less than a build does, for it also runs where
+somebody stops using ReScript:
+
+- the output of a source that is gone stays, whoever wrote it. Limit: no record
+  names it after the clean, so no later build removes it either;
+- the output of a present source with an earlier suffix or package spec goes
+  only when it starts with the line `// Generated by ReScript`. `%%raw` code
+  comes after that line and changes nothing. A file with text of `@@directive`
+  before it, or compiled with `-bs-no-version-header`, stays.
 
 ## When a time says nothing
 

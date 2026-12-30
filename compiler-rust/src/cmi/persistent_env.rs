@@ -140,9 +140,9 @@ pub trait SnapshotModules: Send + Sync {
     fn decode(&self, slot: u32) -> Option<super::stored_module::StoredCore>;
 }
 
-/// Reads the encoded core (see [`super::stored_module`]) of a stored module
-/// by name, `None` when it cannot.
-pub type CoreFetcher = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+/// Reads the core (see [`super::stored_module`]) of a stored module by name,
+/// `None` when it cannot.
+pub type CoreFetcher = Arc<dyn Fn(&str) -> Option<super::stored_module::StoredCore> + Send + Sync>;
 
 /// The not yet decoded core of a stored module: its bytes, or how to read
 /// them, so a module the build never looks up is never read either.
@@ -150,7 +150,7 @@ pub enum PendingCore {
     /// The encoded core, borrowed when it is part of the executable (see
     /// [`ModuleRegistry::register_stored_static`]).
     Bytes(std::borrow::Cow<'static, [u8]>),
-    /// Reads the encoded core when the module is first looked up.
+    /// Reads the core when the module is first looked up.
     Fetch(CoreFetcher),
 }
 
@@ -189,12 +189,12 @@ impl LazyStoredModules {
         let Some(core) = pending.take() else {
             return true;
         };
-        let data: Option<std::borrow::Cow<'static, [u8]>> = match (bytes, core) {
-            (Some(bytes), _) => Some(bytes.into()),
-            (None, PendingCore::Bytes(bytes)) => Some(bytes),
-            (None, PendingCore::Fetch(fetch)) => fetch(name).map(Into::into),
+        let core = match (bytes, core) {
+            (Some(bytes), _) => super::stored_module::decode_core(&bytes),
+            (None, PendingCore::Bytes(bytes)) => super::stored_module::decode_core(&bytes),
+            (None, PendingCore::Fetch(fetch)) => fetch(name),
         };
-        if let Some(core) = data.as_deref().and_then(super::stored_module::decode_core) {
+        if let Some(core) = core {
             self.insert_core(name, core);
         }
         drop(pending);
