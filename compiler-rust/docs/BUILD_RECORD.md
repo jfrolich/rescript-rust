@@ -97,7 +97,9 @@ are other ones.
 
 A build that is killed while it writes its record leaves SQLite's journal. The
 next one rolls it back before it reads, under the lock of the package, and so
-finds the record from before. A check cannot: it reads such a package as one
+finds the record from before. A build that cleans a package writes the record of
+the roots into a new file and puts it in the place of the old one, before it
+removes anything else: killed at any moment, it leaves one of the two. A check cannot: it reads such a package as one
 without a record.
 
 A watcher holds the locks for each build, not between them, and keeps the

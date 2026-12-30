@@ -519,6 +519,7 @@ pub fn recover(package: &Package) {
     );
 }
 
+#[cfg(test)]
 fn open_for_write(package: &Package) -> rusqlite::Result<Connection> {
     open_path_for_write(&path(package))
 }
@@ -850,6 +851,39 @@ pub fn write_record(
     if !differs(previous, new) {
         return true;
     }
+    let written = write_rows(&path(package), previous, new);
+    if let Err(err) = &written {
+        log::error!(
+            "Could not record the build state of {}: {err}",
+            package.name
+        );
+        // A half-known record is worse than none.
+        let _ = std::fs::remove_file(path(package));
+    }
+    written.is_ok()
+}
+
+/// Put `new` in the place of the package's whole database, in one step: a build
+/// killed at any moment leaves the old record or the new one. Returns whether it
+/// did; the old record stays when it did not. The caller holds the package's lock.
+pub fn replace_record(package: &Package, new: &PackageState) -> bool {
+    let db = path(package);
+    let next = db.with_extension("next");
+    // Of a build that was killed here.
+    let _ = std::fs::remove_file(&next);
+    let replaced = write_rows(&next, &PackageState::default(), new)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| Ok(std::fs::rename(&next, &db)?));
+    if let Err(err) = &replaced {
+        log::debug!("Could not replace the record of {}: {err}", package.name);
+    }
+    replaced.is_ok()
+}
+
+/// Write the rows of `new` that differ from `previous`, which is what the
+/// database at `db` holds, in one transaction. Cost: O(rows of the record), or
+/// O(rows that changed) for a partial one.
+fn write_rows(db: &Path, previous: &PackageState, new: &PackageState) -> rusqlite::Result<()> {
     let partial = new.partial;
     // Encode the rows to set up front, in parallel: the transaction below
     // runs on one thread, and a large package sets ~100k rows.
@@ -867,162 +901,161 @@ pub fn write_record(
         row.imports.as_ref().map(Imports::encode)
     });
     let deps_rows = changed_rows(&previous.deps, &new.deps, |row| row.deps.join("\n"));
-    let write = || -> rusqlite::Result<()> {
-        let mut conn = open_for_write(package)?;
-        let tx = conn.transaction()?;
-        {
-            let mut set_meta = tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
-            for (key, value) in &new.meta {
-                if previous.meta.get(key) != Some(value) {
-                    set_meta.execute(params![key, value])?;
-                }
+    let mut conn = open_path_for_write(db)?;
+    let tx = conn.transaction()?;
+    {
+        let mut set_meta =
+            tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
+        for (key, value) in &new.meta {
+            if previous.meta.get(key) != Some(value) {
+                set_meta.execute(params![key, value])?;
             }
-
-            if previous.roots.gentype != new.roots.gentype {
-                set_meta.execute(params![
-                    META_GENTYPE,
-                    new.roots.gentype.as_deref().unwrap_or_default()
-                ])?;
-            }
-            if !new.meta.contains_key(META_RECORD_ID) {
-                set_meta.execute(params![META_RECORD_ID, new_record_id()])?;
-            }
-
-            let mut delete_root = tx.prepare("DELETE FROM roots WHERE config = ?1")?;
-            let mut set_root = tx.prepare(
-                "INSERT OR REPLACE INTO roots (config, hash, layouts, sources, texts) VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            sync_rows(
-                &previous.roots.rows,
-                &new.roots.rows,
-                false,
-                |config| delete_root.execute(params![config]).map(drop),
-                |config, root| {
-                    set_root
-                        .execute(params![
-                            config,
-                            root.hash,
-                            root.layouts,
-                            root.sources,
-                            root.texts
-                        ])
-                        .map(drop)
-                },
-            )?;
-
-            let mut delete_source = tx.prepare("DELETE FROM sources WHERE path = ?1")?;
-            let mut set_source =
-                tx.prepare("INSERT OR REPLACE INTO sources (path, module) VALUES (?1, ?2)")?;
-            sync_rows(
-                &previous.sources,
-                &new.sources,
-                partial,
-                |path| delete_source.execute(params![path.to_string_lossy()]).map(drop),
-                |path, module| {
-                    set_source
-                        .execute(params![path.to_string_lossy(), module])
-                        .map(drop)
-                },
-            )?;
-
-            let mut set_reads = tx.prepare("INSERT OR REPLACE INTO reads (module, data) VALUES (?1, ?2)")?;
-            for (module, reads) in &reads {
-                set_reads.execute(params![module, reads])?;
-            }
-            let mut set_items = tx.prepare("INSERT OR REPLACE INTO items (module, data) VALUES (?1, ?2)")?;
-            for (module, items) in &items {
-                set_items.execute(params![module, items])?;
-            }
-            let mut set_interface =
-                tx.prepare("INSERT OR REPLACE INTO interfaces (module, hash, data) VALUES (?1, ?2, ?3)")?;
-            let mut set_extras =
-                tx.prepare("INSERT OR REPLACE INTO interface_extras (module, data) VALUES (?1, ?2)")?;
-            let mut delete_extras = tx.prepare("DELETE FROM interface_extras WHERE module = ?1")?;
-            for (module, interface) in &new.interface_updates {
-                set_interface.execute(params![module, interface.hash as i64, interface.core])?;
-                match &interface.extras {
-                    Some(extras) => set_extras.execute(params![module, extras])?,
-                    None => delete_extras.execute(params![module])?,
-                };
-            }
-            let mut delete_interface = tx.prepare("DELETE FROM interfaces WHERE module = ?1")?;
-            let mut delete_reads = tx.prepare("DELETE FROM reads WHERE module = ?1")?;
-            let mut delete_items = tx.prepare("DELETE FROM items WHERE module = ?1")?;
-            let mut delete_module = tx.prepare("DELETE FROM modules WHERE module = ?1")?;
-            let mut set_module = tx.prepare(
-                "INSERT OR REPLACE INTO modules
-                 (module, implementation_warnings, interface_warnings,
-                  interface_digest, imports, pointed_files)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            sync_encoded_rows(
-                &previous.modules,
-                &new.modules,
-                &module_rows,
-                partial,
-                |module| {
-                    delete_interface.execute(params![module])?;
-                    delete_extras.execute(params![module])?;
-                    delete_reads.execute(params![module])?;
-                    delete_items.execute(params![module])?;
-                    delete_module.execute(params![module]).map(drop)
-                },
-                |module, row, imports| {
-                    set_module
-                        .execute(params![
-                            module,
-                            row.implementation_warnings,
-                            row.interface_warnings,
-                            row.interface_digest.map(|digest| digest as i64),
-                            imports,
-                            row.pointed_files
-                        ])
-                        .map(drop)
-                },
-            )?;
-
-            let mut delete_warning = tx.prepare("DELETE FROM parse_warnings WHERE source = ?1")?;
-            let mut set_warning =
-                tx.prepare("INSERT OR REPLACE INTO parse_warnings (source, text) VALUES (?1, ?2)")?;
-            sync_rows(
-                &previous.parse_warnings,
-                &new.parse_warnings,
-                false,
-                |source| delete_warning.execute(params![source]).map(drop),
-                |source, text| set_warning.execute(params![source, text]).map(drop),
-            )?;
-
-            let mut delete_deps = tx.prepare("DELETE FROM deps WHERE source = ?1")?;
-            let mut set_deps =
-                tx.prepare("INSERT OR REPLACE INTO deps (source, mtime, deps, gentype_annotations, gentype_declarations) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-            sync_encoded_rows(
-                &previous.deps,
-                &new.deps,
-                &deps_rows,
-                partial,
-                |source| delete_deps.execute(params![source]).map(drop),
-                |source, row, deps| {
-                    set_deps
-                        .execute(params![
-                            source,
-                            row.mtime,
-                            deps,
-                            row.gentype_annotations,
-                            row.gentype_declarations
-                        ])
-                        .map(drop)
-                },
-            )?;
         }
-        tx.commit()
-    };
-    let written = write();
-    if let Err(err) = &written {
-        log::error!("Could not record the build state of {}: {err}", package.name);
-        // A half-known record is worse than none.
-        let _ = std::fs::remove_file(path(package));
+
+        if previous.roots.gentype != new.roots.gentype {
+            set_meta.execute(params![
+                META_GENTYPE,
+                new.roots.gentype.as_deref().unwrap_or_default()
+            ])?;
+        }
+        if !new.meta.contains_key(META_RECORD_ID) {
+            set_meta.execute(params![META_RECORD_ID, new_record_id()])?;
+        }
+
+        let mut delete_root = tx.prepare("DELETE FROM roots WHERE config = ?1")?;
+        let mut set_root = tx.prepare(
+            "INSERT OR REPLACE INTO roots (config, hash, layouts, sources, texts) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        sync_rows(
+            &previous.roots.rows,
+            &new.roots.rows,
+            false,
+            |config| delete_root.execute(params![config]).map(drop),
+            |config, root| {
+                set_root
+                    .execute(params![
+                        config,
+                        root.hash,
+                        root.layouts,
+                        root.sources,
+                        root.texts
+                    ])
+                    .map(drop)
+            },
+        )?;
+
+        let mut delete_source = tx.prepare("DELETE FROM sources WHERE path = ?1")?;
+        let mut set_source =
+            tx.prepare("INSERT OR REPLACE INTO sources (path, module) VALUES (?1, ?2)")?;
+        sync_rows(
+            &previous.sources,
+            &new.sources,
+            partial,
+            |path| {
+                delete_source
+                    .execute(params![path.to_string_lossy()])
+                    .map(drop)
+            },
+            |path, module| {
+                set_source
+                    .execute(params![path.to_string_lossy(), module])
+                    .map(drop)
+            },
+        )?;
+
+        let mut set_reads =
+            tx.prepare("INSERT OR REPLACE INTO reads (module, data) VALUES (?1, ?2)")?;
+        for (module, reads) in &reads {
+            set_reads.execute(params![module, reads])?;
+        }
+        let mut set_items =
+            tx.prepare("INSERT OR REPLACE INTO items (module, data) VALUES (?1, ?2)")?;
+        for (module, items) in &items {
+            set_items.execute(params![module, items])?;
+        }
+        let mut set_interface = tx.prepare(
+            "INSERT OR REPLACE INTO interfaces (module, hash, data) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut set_extras =
+            tx.prepare("INSERT OR REPLACE INTO interface_extras (module, data) VALUES (?1, ?2)")?;
+        let mut delete_extras = tx.prepare("DELETE FROM interface_extras WHERE module = ?1")?;
+        for (module, interface) in &new.interface_updates {
+            set_interface.execute(params![module, interface.hash as i64, interface.core])?;
+            match &interface.extras {
+                Some(extras) => set_extras.execute(params![module, extras])?,
+                None => delete_extras.execute(params![module])?,
+            };
+        }
+        let mut delete_interface = tx.prepare("DELETE FROM interfaces WHERE module = ?1")?;
+        let mut delete_reads = tx.prepare("DELETE FROM reads WHERE module = ?1")?;
+        let mut delete_items = tx.prepare("DELETE FROM items WHERE module = ?1")?;
+        let mut delete_module = tx.prepare("DELETE FROM modules WHERE module = ?1")?;
+        let mut set_module = tx.prepare(
+            "INSERT OR REPLACE INTO modules
+             (module, implementation_warnings, interface_warnings,
+              interface_digest, imports, pointed_files)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        sync_encoded_rows(
+            &previous.modules,
+            &new.modules,
+            &module_rows,
+            partial,
+            |module| {
+                delete_interface.execute(params![module])?;
+                delete_extras.execute(params![module])?;
+                delete_reads.execute(params![module])?;
+                delete_items.execute(params![module])?;
+                delete_module.execute(params![module]).map(drop)
+            },
+            |module, row, imports| {
+                set_module
+                    .execute(params![
+                        module,
+                        row.implementation_warnings,
+                        row.interface_warnings,
+                        row.interface_digest.map(|digest| digest as i64),
+                        imports,
+                        row.pointed_files
+                    ])
+                    .map(drop)
+            },
+        )?;
+
+        let mut delete_warning = tx.prepare("DELETE FROM parse_warnings WHERE source = ?1")?;
+        let mut set_warning =
+            tx.prepare("INSERT OR REPLACE INTO parse_warnings (source, text) VALUES (?1, ?2)")?;
+        sync_rows(
+            &previous.parse_warnings,
+            &new.parse_warnings,
+            false,
+            |source| delete_warning.execute(params![source]).map(drop),
+            |source, text| set_warning.execute(params![source, text]).map(drop),
+        )?;
+
+        let mut delete_deps = tx.prepare("DELETE FROM deps WHERE source = ?1")?;
+        let mut set_deps =
+            tx.prepare("INSERT OR REPLACE INTO deps (source, mtime, deps, gentype_annotations, gentype_declarations) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+        sync_encoded_rows(
+            &previous.deps,
+            &new.deps,
+            &deps_rows,
+            partial,
+            |source| delete_deps.execute(params![source]).map(drop),
+            |source, row, deps| {
+                set_deps
+                    .execute(params![
+                        source,
+                        row.mtime,
+                        deps,
+                        row.gentype_annotations,
+                        row.gentype_declarations
+                    ])
+                    .map(drop)
+            },
+        )?;
     }
-    written.is_ok()
+    tx.commit()
 }
 
 /// The rows of `new` that differ from `previous`, in key order, each with
@@ -1197,6 +1230,22 @@ mod tests {
             change(&mut state);
             assert_ne!(text(&state), before, "change {index}");
         }
+    }
+
+    /// The old record stays readable until the new one is complete.
+    #[test]
+    fn a_replaced_record_holds_only_the_new_rows() {
+        let dir = TempDir::new().unwrap();
+        let package = test_package(dir.path());
+        assert!(write_record(&package, None, &state(1, Some("warning"))));
+        let next = path(&package).with_extension("next");
+        std::fs::create_dir(&next).unwrap();
+        assert!(!replace_record(&package, &PackageState::default()));
+        assert!(!read(&package).unwrap().is_cleaned());
+        std::fs::remove_dir(&next).unwrap();
+        assert!(replace_record(&package, &PackageState::default()));
+        assert!(read(&package).unwrap().is_cleaned());
+        assert!(!next.exists());
     }
 
     #[test]

@@ -67,16 +67,15 @@ pub fn verify_compiler_info_with(
         // The files of the roots that built the package stay, and so does
         // the record of which they are.
         let roots = state_db::read_roots(package).without_hashes();
-        // suppress progress printing during init to avoid breaking step output
-        clean::clean_package(false, true, package);
-        if !roots.rows.is_empty() {
-            let cleaned = state_db::PackageState {
-                roots,
-                ..Default::default()
-            };
-            // Without it the package has no record, as after a clean.
-            let _ = state_db::write_record(package, None, &cleaned);
-        }
+        let cleaned = state_db::PackageState {
+            roots,
+            ..Default::default()
+        };
+        // First the record, then the rest: a build killed in between must not
+        // lose the names of the files that only this record knows.
+        let keep_record =
+            !cleaned.roots.rows.is_empty() && state_db::replace_record(package, &cleaned);
+        clean::clean_artifacts(package, keep_record);
     });
     if cleaned_count == 0 {
         CompilerCheckResult::SameCompilerAsLastRun

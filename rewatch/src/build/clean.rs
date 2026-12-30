@@ -408,7 +408,7 @@ pub fn clean(
     Ok(())
 }
 
-pub fn clean_package(show_progress: bool, plain_output: bool, package: &Package) {
+fn clean_package(show_progress: bool, plain_output: bool, package: &Package) {
     if show_progress {
         if plain_output {
             println!("Cleaning {}", package.name)
@@ -424,15 +424,17 @@ pub fn clean_package(show_progress: bool, plain_output: bool, package: &Package)
         let _ = std::io::stdout().flush();
     }
 
-    clean_artifacts(package);
+    clean_artifacts(package, false);
 }
 
 /// Remove every artifact of `package`: empty its artifact directory but for
 /// the lock files (a clean runs while it holds the build lock, and a watcher
-/// holds the watch lock), and remove the artifact directories of earlier
-/// versions. Mirrors rewatch-ocaml/build_artifacts.ml `clean`.
-fn clean_artifacts(package: &Package) {
+/// holds the watch lock) and, with `keep_record`, the build record, and remove
+/// the artifact directories of earlier versions. Mirrors
+/// rewatch-ocaml/build_artifacts.ml `clean`.
+pub fn clean_artifacts(package: &Package, keep_record: bool) {
     let artifact_dir = package.get_build_path();
+    let record = keep_record.then(|| build::state_db::path(package));
     if let Ok(entries) = std::fs::read_dir(&artifact_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -440,6 +442,9 @@ fn clean_artifacts(package: &Package) {
                 continue;
             }
             let path = entry.path();
+            if record.as_ref() == Some(&path) {
+                continue;
+            }
             match entry.file_type() {
                 Ok(file_type) if file_type.is_dir() => {
                     let _ = std::fs::remove_dir_all(path);
