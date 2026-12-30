@@ -616,6 +616,17 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
 
+    /// Stops a wait after about a quarter of a second, not at its first look: a
+    /// process that another test starts has a copy of every open file until it
+    /// runs its program, so a lock can be held for a moment after its release.
+    fn after_a_while() -> impl Fn() -> bool {
+        let looks = std::cell::Cell::new(0);
+        move || {
+            looks.set((looks.get() + 1) % 20);
+            looks.get() == 0
+        }
+    }
+
     #[test]
     fn returns_error_when_project_folder_missing() {
         let temp_dir = TempDir::new().expect("temp dir should be created");
@@ -802,7 +813,7 @@ mod tests {
 
         drop(lock);
         assert!(!lib_dir.join("build.lock").exists());
-        second.try_lock_exclusive().unwrap();
+        BuildLock::wait(project.path(), &after_a_while()).unwrap();
     }
 
     #[test]
@@ -902,7 +913,8 @@ mod tests {
         assert!(!first.take_packages(packages).unwrap());
         assert_eq!(first.packages.len(), 2);
 
-        let mut second = BuildLock::wait(b, &|| true).unwrap();
+        let stopped = after_a_while();
+        let mut second = BuildLock::wait(b, &stopped).unwrap();
         assert!(matches!(
             second.take_packages(BTreeMap::from([package(shared, "shared")])),
             Err(Error::Stopped)
@@ -945,7 +957,8 @@ mod tests {
         below.take_packages(packages(free)).unwrap();
         drop(below);
         // Another build above, not the holder: this one waits.
-        let mut below = BuildLock::wait(dirs[3].path(), &|| true).unwrap();
+        let stopped = after_a_while();
+        let mut below = BuildLock::wait(dirs[3].path(), &stopped).unwrap();
         below.patience.above = vec![other];
         assert!(matches!(
             below.take_packages(packages(held)),
@@ -966,10 +979,11 @@ mod tests {
             .unwrap();
         // Asked in every turn of the wait: is the first package free then?
         let waits = std::cell::Cell::new(false);
+        let enough = after_a_while();
         let stopped = || {
             let attempt = LockFile::open(LockKind::Package, &first.0).and_then(LockFile::try_take);
             waits.set(matches!(attempt.unwrap(), Attempt::Taken(_)));
-            true
+            waits.get() || enough()
         };
         let mut waiting = BuildLock::wait(dirs[1].path(), &stopped).unwrap();
         let both = BTreeMap::from([first.clone(), last]);
