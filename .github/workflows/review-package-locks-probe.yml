@@ -1,7 +1,7 @@
 name: Review package locks probe
 on:
   push:
-    branches: [try/review-package-locks-probe-3]
+    branches: [try/review-package-locks-probe-4]
 permissions:
   contents: read
   actions: read
@@ -16,7 +16,7 @@ jobs:
       - run: |
           gh run download 52829518331 -n faulty -D .
           tar -xmf out.tar
-          cd rewatch
+          cd rewatch; set +e
           for n in 0 50 52 53 54 55 56 57 58 59 60 62 63 64 65; do
             for f in lock:: watcher:: build:: ; do
               RB_WRONG=$n timeout 200 ../out/unit $f > "$RUNNER_TEMP/u" 2>&1; e=$?
