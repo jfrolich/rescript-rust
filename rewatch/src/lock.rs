@@ -2,10 +2,10 @@ use fs2::FileExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /* Locking uses an fs2 advisory exclusive lock on a separate `.<kind>.lock.guard` file, which
  * is never deleted. The `<kind>.lock` file next to it only records the PID of the holder: it is
@@ -14,10 +14,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub enum Error {
     Locked(u32),
-    /// Another project builds a package both use.
-    PackageLocked {
-        package: String,
-        pid: u32,
+    /// A build inside a js-post-build command waited for the whole limit.
+    WaitedInCommand {
+        package: Option<String>,
+        pid: Option<u32>,
+        limit: Duration,
     },
     /// The build that holds the lock waits for the js-post-build command this
     /// build was started from: both would wait for ever.
@@ -50,14 +51,23 @@ impl std::fmt::Display for Error {
             Error::Locked(pid) => {
                 format!("A ReScript build is already running. The process ID (PID) is {pid}")
             }
-            Error::PackageLocked { package, pid } => format!(
-                "Another ReScript build is building package '{package}'. The process ID (PID) is {pid}"
+            Error::WaitedInCommand {
+                package,
+                pid,
+                limit,
+            } => format!(
+                "{} has been building {} for {} seconds. \
+                 This build does not wait any longer: it was started by a js-post-build command, \
+                 and the build that runs the command waits for it, so both could wait for ever.",
+                pid.map_or_else(
+                    || "Another process".to_string(),
+                    |pid| format!("Process {pid}")
+                ),
+                built(package.as_deref()),
+                limit.as_secs()
             ),
             Error::HeldAbove { package, pid } => {
-                let what = match package {
-                    Some(package) => format!("package '{package}'"),
-                    None => "this project".to_string(),
-                };
+                let what = built(package.as_deref());
                 format!(
                     "Process {pid} is building {what} and waits for its js-post-build command, which started this build. \
                      A js-post-build command cannot build a project that uses a package being built. \
@@ -82,6 +92,14 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// What a lock is for, in a message.
+fn built(package: Option<&str>) -> String {
+    package.map_or_else(
+        || "this project".to_string(),
+        |package| format!("package '{package}'"),
+    )
+}
+
 /// A lock this process holds until the guard is dropped: the kernel's lock
 /// belongs to the open file. The PID marker alone keeps nobody out.
 #[must_use = "dropping the guard releases the lock"]
@@ -90,21 +108,23 @@ pub struct LockGuard {
     location: PathBuf,
     /// Whether the PID marker is a file of its own, removed with the lock.
     own_marker: bool,
-    _file: File,
+    file: File,
 }
 
-impl LockGuard {
-    /// Say that this process still makes progress, though it holds the lock for
-    /// long. A failure only lets others give up earlier.
-    fn renew(&self) {
-        let _ = fs::write(&self.location, self.pid.to_string());
-    }
+/// Write `pid` into the guard of a lock this process holds, over what is there:
+/// one write, so nobody reads half an id. Cost: two file system calls.
+fn write_pid(mut guard: &File, pid: &str) -> std::io::Result<()> {
+    guard.rewind()?;
+    guard.write_all(format!("{pid:<10}").as_bytes())
 }
 
 impl Drop for LockGuard {
     /// Remove the PID marker; the file, dropped after this, releases the lock.
     fn drop(&mut self) {
-        if self.own_marker && holder(&self.location) == Some(self.pid) {
+        if !self.own_marker {
+            // The next holder has the lock before it writes its id.
+            let _ = write_pid(&self.file, "");
+        } else if holder(&self.location) == Some(self.pid) {
             let _ = fs::remove_file(&self.location);
         }
     }
@@ -131,9 +151,9 @@ impl LockKind {
 impl LockKind {
     /// Whether the process id stands in a file of its own. Not for a package: a
     /// build takes the lock of each, and making and removing a file costs more
-    /// than all else about a lock. Its id stays in the guard after the release,
-    /// which nobody reads while the lock is free. Windows lets nobody read a
-    /// locked file, so there every lock has the file.
+    /// than all else about a lock. Its id stands in the guard, where that of a
+    /// killed build stays; nobody reads it while the lock is free. Windows lets
+    /// nobody read a locked file, so there every lock has the file.
     fn has_own_marker(&self) -> bool {
         cfg!(windows) || !matches!(self, LockKind::Package)
     }
@@ -234,77 +254,51 @@ pub fn waiting_builds() -> String {
         .join(",")
 }
 
-/// How long a build waits behind one that does not move.
-const LIMIT: Duration = Duration::from_secs(60);
+/// After how long a wait for one and the same build says so, or ends (see
+/// [`LockFile::wait`]), and a build says that its js-post-build command still
+/// runs. The tests of the suite set less.
+pub fn limit() -> Duration {
+    let seconds = std::env::var("RESCRIPT_TEST_LOCK_LIMIT_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok());
+    Duration::from_secs(seconds.unwrap_or(60))
+}
 
 /// The process the PID marker at `location` names.
 fn holder(location: &Path) -> Option<u32> {
     fs::read_to_string(location).ok()?.trim().parse().ok()
 }
 
-/// What the PID marker of a lock says: the process, and when it wrote that.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Marker {
-    pid: u32,
-    written: Option<SystemTime>,
-}
-
-impl Marker {
-    fn read(location: &Path) -> Option<Self> {
-        Some(Marker {
-            pid: holder(location)?,
-            written: fs::metadata(location).and_then(|file| file.modified()).ok(),
-        })
-    }
-}
-
 /// The longest a wait sleeps before it asks for the lock again. It starts at a
 /// millisecond: a build that has nothing to compile takes only a few.
 const LONGEST_PAUSE: Duration = Duration::from_millis(16);
 
-/// How often a build that waits for a package writes the marker of its project's
-/// lock again (see [`Wait`]).
-const RENEWAL: Duration = Duration::from_secs(1);
-
-/// How long a wait has seen one and the same marker. The limit is there for a
-/// holder that hangs, so it starts again when another build has the lock, and
-/// when the holder writes its marker again: it waits for a package itself.
+/// How long a wait has seen one and the same holder.
 struct Wait {
-    marker: Option<Marker>,
+    holder: Option<u32>,
     since: Instant,
-    /// Whether a wait that goes on has said that the limit is over.
     reported: bool,
 }
 
 impl Wait {
-    fn new(marker: Option<Marker>, since: Instant) -> Self {
+    fn new(holder: Option<u32>, since: Instant) -> Self {
         Wait {
-            marker,
+            holder,
             since,
             reported: false,
         }
     }
 
-    fn holder(&self) -> Option<u32> {
-        self.marker.map(|marker| marker.pid)
-    }
-
-    /// Whether the holder has kept the lock for the whole `limit` at `now`. The
-    /// marker is missing for a moment when a holder releases the lock.
-    fn is_over(&mut self, marker: Option<Marker>, now: Instant, limit: Duration) -> bool {
-        if marker.is_some() && marker != self.marker {
-            *self = Wait::new(marker, now);
+    /// Whether `holder` has the lock for the whole `limit` at `now`: once yes for
+    /// each. The marker is missing for a moment when a holder releases the lock.
+    fn reaches(&mut self, limit: Duration, holder: Option<u32>, now: Instant) -> bool {
+        if holder.is_some() && holder != self.holder {
+            *self = Wait::new(holder, now);
         }
-        now.duration_since(self.since) >= limit
+        let reaches = !self.reported && now.duration_since(self.since) >= limit;
+        self.reported |= reaches;
+        reaches
     }
-}
-
-/// What a wait does when one build has held the lock for the whole limit.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AtLimit {
-    GiveUp,
-    /// Say so once and go on, as a watcher that is running does.
-    GoOn,
 }
 
 /// When a build stops waiting for a lock.
@@ -315,7 +309,6 @@ struct Patience<'a> {
     above: Vec<u32>,
     stopped: &'a dyn Fn() -> bool,
     limit: Duration,
-    at_limit: AtLimit,
 }
 
 /// The files of a lock, open and not locked.
@@ -367,7 +360,7 @@ impl LockFile {
         })
     }
 
-    /// Take the lock if it is free. Cost: two file system calls.
+    /// Take the lock if it is free. Cost: three file system calls.
     fn try_take(self) -> std::io::Result<Attempt> {
         match self.guard.try_lock_exclusive() {
             Ok(()) => {}
@@ -380,32 +373,35 @@ impl LockFile {
         if self.own_marker {
             fs::write(&self.location, pid.to_string())?;
         } else {
-            // One write over the id of the last holder, which is never longer.
-            (&self.guard).write_all(format!("{pid:<10}").as_bytes())?;
+            write_pid(&self.guard, &pid.to_string())?;
         }
         Ok(Attempt::Taken(LockGuard {
             pid,
             location: self.location,
             own_marker: self.own_marker,
-            _file: self.guard,
+            file: self.guard,
         }))
     }
 
     /// Wait for the lock another process holds. `package` is the name of the
-    /// package whose lock it is, for the messages. `queued` is called every
-    /// [`RENEWAL`] until the limit is over.
-    fn wait(
-        mut self,
-        package: Option<&str>,
-        patience: &Patience,
-        queued: impl Fn(),
-    ) -> Result<LockGuard, Error> {
+    /// package whose lock it is, for the messages.
+    ///
+    /// The kernel's lock ends with its process, so whoever holds one is alive,
+    /// and a wait goes on for as long as it does. Only a build inside a
+    /// js-post-build command ends its wait at the limit: others wait for it, and
+    /// the builds of two such commands could each need what the other's holds.
+    fn wait(mut self, package: Option<&str>, patience: &Patience) -> Result<LockGuard, Error> {
+        let what = package.map_or_else(
+            || "other build".to_string(),
+            |package| format!("the build of package '{package}' by another project"),
+        );
+        let who = |holder: Option<u32>| {
+            holder.map_or_else(String::new, |pid| format!(" (process ID {pid})"))
+        };
         let mut wait: Option<Wait> = None;
-        let mut renewed = Instant::now();
         let mut pause = Duration::from_millis(1);
         loop {
-            let marker = Marker::read(&self.location);
-            let holder = marker.map(|marker| marker.pid);
+            let holder = holder(&self.location);
             if (patience.stopped)() {
                 return Err(Error::Stopped);
             }
@@ -417,29 +413,22 @@ impl LockFile {
             }
             let now = Instant::now();
             let wait = wait.get_or_insert_with(|| {
-                let what = match package {
-                    Some(package) => format!("the build of package '{package}' by another project"),
-                    None => "other build".to_string(),
-                };
-                let who = holder.map_or_else(String::new, |pid| format!(" (process ID {pid})"));
-                println!("Waiting for {what} to finish...{who}");
-                Wait::new(marker, now)
+                println!("Waiting for {what} to finish...{}", who(holder));
+                Wait::new(holder, now)
             });
-            if !wait.is_over(marker, now, patience.limit) {
-                if now.duration_since(renewed) >= RENEWAL {
-                    queued();
-                    renewed = now;
-                }
-            } else if !wait.reported {
-                let error = locked(package, wait.holder());
-                if patience.at_limit == AtLimit::GiveUp {
-                    return Err(error);
+            if wait.reaches(patience.limit, holder, now) {
+                if !patience.above.is_empty() {
+                    return Err(Error::WaitedInCommand {
+                        package: package.map(str::to_string),
+                        pid: wait.holder,
+                        limit: patience.limit,
+                    });
                 }
                 eprintln!(
-                    "{error}. Still waiting after {} seconds",
-                    patience.limit.as_secs()
+                    "Still waiting for {what} after {} seconds{}",
+                    patience.limit.as_secs(),
+                    who(wait.holder)
                 );
-                wait.reported = true;
             }
             std::thread::sleep(pause);
             pause = (2 * pause).min(LONGEST_PAUSE);
@@ -448,17 +437,6 @@ impl LockFile {
                 Attempt::Held(file) => self = file,
             }
         }
-    }
-}
-
-fn locked(package: Option<&str>, pid: Option<u32>) -> Error {
-    let pid = pid.unwrap_or(0);
-    match package {
-        Some(package) => Error::PackageLocked {
-            package: package.to_string(),
-            pid,
-        },
-        None => Error::Locked(pid),
     }
 }
 
@@ -471,7 +449,7 @@ fn get_watch_lock(folder: &str) -> Result<LockGuard, Error> {
     let attempt = LockFile::open(LockKind::Watch, folder).and_then(LockFile::try_take);
     match attempt.map_err(Error::WritingLockfile)? {
         Attempt::Taken(guard) => Ok(guard),
-        Attempt::Held(file) => Err(locked(None, holder(&file.location))),
+        Attempt::Held(file) => Err(Error::Locked(holder(&file.location).unwrap_or(0))),
     }
 }
 
@@ -528,32 +506,27 @@ pub struct BuildLock<'a> {
     /// be written has no guard.
     taken: BTreeMap<PathBuf, String>,
     patience: Patience<'a>,
-    root: LockGuard,
+    _root: LockGuard,
 }
 
 impl BuildLock<'static> {
     /// The lock of the project in `folder`, without its packages.
     pub fn take(folder: &Path) -> Result<Self, Error> {
-        BuildLock::wait(folder, &|| false, AtLimit::GiveUp)
+        BuildLock::wait(folder, &|| false)
     }
 }
 
 impl<'a> BuildLock<'a> {
     /// [`BuildLock::take`], giving up with [`Error::Stopped`] when `stopped`
     /// answers yes while another build holds a lock.
-    pub fn wait(
-        folder: &Path,
-        stopped: &'a dyn Fn() -> bool,
-        at_limit: AtLimit,
-    ) -> Result<Self, Error> {
-        Self::wait_at_most(LIMIT, folder, stopped, at_limit)
+    pub fn wait(folder: &Path, stopped: &'a dyn Fn() -> bool) -> Result<Self, Error> {
+        Self::wait_with_limit(limit(), folder, stopped)
     }
 
-    fn wait_at_most(
+    fn wait_with_limit(
         limit: Duration,
         folder: &Path,
         stopped: &'a dyn Fn() -> bool,
-        at_limit: AtLimit,
     ) -> Result<Self, Error> {
         if !folder.exists() {
             return Err(Error::ProjectFolderMissing(folder.to_path_buf()));
@@ -562,18 +535,17 @@ impl<'a> BuildLock<'a> {
             above: builds_above(),
             stopped,
             limit,
-            at_limit,
         };
         let attempt = LockFile::open(LockKind::Build, folder).and_then(LockFile::try_take);
         let root = match attempt.map_err(Error::WritingLockfile)? {
             Attempt::Taken(guard) => guard,
-            Attempt::Held(file) => file.wait(None, &patience, || ())?,
+            Attempt::Held(file) => file.wait(None, &patience)?,
         };
         Ok(BuildLock {
             packages: Vec::new(),
             taken: BTreeMap::new(),
             patience,
-            root,
+            _root: root,
         })
     }
 
@@ -582,8 +554,7 @@ impl<'a> BuildLock<'a> {
     /// released first. When another build holds one, all are released, it waits
     /// for that one, and then tries the others again. A package whose folder
     /// cannot be written has no lock: a build that must write there fails on
-    /// that, and one that only reads must not. While it waits it renews the
-    /// marker of the project's lock, for builds that wait for that.
+    /// that, and one that only reads must not.
     /// Cost: O(packages), and again after each wait; nothing when they are held
     /// already.
     pub fn take_packages(&mut self, packages: BTreeMap<PathBuf, String>) -> Result<bool, Error> {
@@ -608,10 +579,7 @@ impl<'a> BuildLock<'a> {
                     Ok(Attempt::Held(file)) => {
                         held.clear();
                         waited = true;
-                        held.insert(
-                            folder,
-                            file.wait(Some(name), &self.patience, || self.root.renew())?,
-                        );
+                        held.insert(folder, file.wait(Some(name), &self.patience)?);
                         continue 'all;
                     }
                     Err(error) if is_out_of_files(&error) => {
@@ -647,6 +615,17 @@ mod tests {
     use std::thread;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    /// Stops a wait after about a quarter of a second, not at its first look: a
+    /// process that another test starts has a copy of every open file until it
+    /// runs its program, so a lock can be held for a moment after its release.
+    fn after_a_while() -> impl Fn() -> bool {
+        let looks = std::cell::Cell::new(0);
+        move || {
+            looks.set((looks.get() + 1) % 20);
+            looks.get() == 0
+        }
+    }
 
     #[test]
     fn returns_error_when_project_folder_missing() {
@@ -774,7 +753,7 @@ mod tests {
 
         let lock =
             BuildLock::take(&project_folder).expect("the build lock should wait for its holder");
-        assert_eq!(lock.root.pid, current_pid);
+        assert_eq!(lock._root.pid, current_pid);
 
         remover.join().expect("lockfile remover thread should complete");
 
@@ -828,13 +807,13 @@ mod tests {
         let second = File::open(lib_dir.join(".build.lock.guard")).unwrap();
         assert!(second.try_lock_exclusive().is_err());
         assert!(matches!(
-            BuildLock::wait(project.path(), &|| true, AtLimit::GiveUp),
+            BuildLock::wait(project.path(), &|| true),
             Err(Error::Stopped)
         ));
 
         drop(lock);
         assert!(!lib_dir.join("build.lock").exists());
-        second.try_lock_exclusive().unwrap();
+        BuildLock::wait(project.path(), &after_a_while()).unwrap();
     }
 
     #[test]
@@ -849,83 +828,74 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_of_a_wait_starts_again_with_another_holder() {
+    fn a_wait_reaches_the_limit_once_for_each_holder() {
         let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
-        let marker = |pid, written| {
-            let written = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(written));
-            Some(Marker { pid, written })
-        };
-        let mut wait = Wait::new(marker(1, 0), start);
-        assert!(!wait.is_over(marker(1, 0), at(LIMIT.as_secs() - 1), LIMIT));
-        assert!(!wait.is_over(marker(2, 0), at(LIMIT.as_secs()), LIMIT));
+        let limit = Duration::from_secs(60);
+        let mut wait = Wait::new(Some(1), start);
+        let mut reaches =
+            |holder, seconds| wait.reaches(limit, holder, start + Duration::from_secs(seconds));
+        assert!(!reaches(Some(1), 59));
+        assert!(reaches(Some(1), 60));
+        assert!(!reaches(Some(1), 600));
+        assert!(!reaches(Some(2), 601));
         // No marker for a moment, then the same holder.
-        assert!(!wait.is_over(None, at(LIMIT.as_secs() + 1), LIMIT));
-        assert!(!wait.is_over(marker(2, 0), at(2 * LIMIT.as_secs() - 1), LIMIT));
-        // The same holder, which waits for a package itself.
-        assert!(!wait.is_over(marker(2, 9), at(2 * LIMIT.as_secs()), LIMIT));
-        assert!(!wait.is_over(marker(2, 9), at(3 * LIMIT.as_secs() - 1), LIMIT));
-        assert!(wait.is_over(marker(2, 9), at(3 * LIMIT.as_secs()), LIMIT));
+        assert!(!reaches(None, 602));
+        assert!(!reaches(Some(2), 660));
+        assert!(reaches(Some(2), 661));
     }
 
-    /// x builds a package; the first build of a waits for it, longer than the
-    /// second build of a would wait for a build that hangs.
+    /// Behind a build that works for longer than the limit: only a build inside a
+    /// js-post-build command gives up.
     #[test]
-    fn a_build_behind_one_that_waits_outlasts_the_limit() {
-        let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
-        let (x, a) = (dirs[0].path(), dirs[1].path());
-        let shared = BTreeMap::from([package(dirs[2].path(), "shared")]);
-        let mut holder = BuildLock::take(x).unwrap();
-        holder.take_packages(shared.clone()).unwrap();
-        let limit = 3 * RENEWAL;
-        let go_on = || false;
-        let (taken, has_taken) = std::sync::mpsc::channel();
-        thread::scope(|scope| {
-            let first = scope.spawn(move || {
-                let mut first = BuildLock::take(a).unwrap();
-                taken.send(()).unwrap();
-                first.take_packages(shared).unwrap();
-            });
-            has_taken.recv().unwrap();
-            let started = Instant::now();
-            let second = scope.spawn(move || {
-                let second = BuildLock::wait_at_most(limit, a, &go_on, AtLimit::GiveUp);
-                (second.map(drop), started.elapsed())
-            });
-            thread::sleep(2 * limit);
-            // Behind a build that does not move, the limit counts.
-            let behind = BuildLock::wait_at_most(limit, x, &go_on, AtLimit::GiveUp);
-            assert!(matches!(behind.map(drop), Err(Error::Locked(_))));
-            assert!(started.elapsed() >= 3 * limit);
-            drop(holder);
-            first.join().unwrap();
-            let (second, waited) = second.join().unwrap();
-            assert!(second.is_ok(), "{second:?}");
-            assert!(waited >= 3 * limit);
-        });
-    }
-
-    /// A build in the queue for a package renews the marker of its project, as
-    /// long as the build it waits for is not over the limit itself.
-    #[test]
-    fn a_build_that_waits_for_a_package_renews_the_marker_of_its_project() {
+    fn a_build_waits_past_the_limit_unless_another_waits_for_it() {
         let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
         let shared = BTreeMap::from([package(dirs[2].path(), "shared")]);
         let mut holder = BuildLock::take(dirs[0].path()).unwrap();
         holder.take_packages(shared.clone()).unwrap();
-
-        let marker = lock_dir(dirs[1].path()).join("build.lock");
-        let written = std::cell::RefCell::new(BTreeSet::new());
+        let limit = Duration::from_millis(20);
+        // So that the test fails instead of hanging.
         let started = Instant::now();
-        let stopped = || {
-            let marker = Marker::read(&marker).unwrap();
-            assert_eq!(marker.pid, process::id());
-            written.borrow_mut().insert(marker.written.unwrap());
-            written.borrow().len() == 3 || started.elapsed() > 10 * RENEWAL
-        };
-        let mut queued = BuildLock::wait(dirs[1].path(), &stopped, AtLimit::GiveUp).unwrap();
-        assert!(matches!(queued.take_packages(shared), Err(Error::Stopped)));
-        assert_eq!(written.borrow().len(), 3);
+        let too_long = || started.elapsed() > Duration::from_secs(10);
+
+        let mut inside = BuildLock::wait_with_limit(limit, dirs[1].path(), &too_long).unwrap();
+        inside.patience.above = vec![process::id().wrapping_add(1)];
+        let error = inside.take_packages(shared.clone()).unwrap_err();
+        assert!(
+            matches!(&error, Error::WaitedInCommand { package: Some(package), pid, .. }
+            if package == "shared" && *pid == Some(process::id()))
+        );
+        drop(inside);
+
+        let released = std::sync::atomic::AtomicBool::new(false);
+        thread::scope(|scope| {
+            // One waits for the lock of the project, one for that of the package.
+            for folder in [dirs[0].path(), dirs[1].path()] {
+                let (shared, released) = (shared.clone(), &released);
+                scope.spawn(move || {
+                    let mut lock = BuildLock::wait_with_limit(limit, folder, &|| false).unwrap();
+                    lock.take_packages(shared).unwrap();
+                    assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+                });
+            }
+            thread::sleep(20 * limit);
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(holder);
+        });
+    }
+
+    /// The process id in a free guard would be taken for that of the next holder.
+    #[test]
+    fn a_released_package_names_no_process() {
+        let dirs: Vec<TempDir> = (0..2).map(|_| TempDir::new().unwrap()).collect();
+        let marker = LockFile::open(LockKind::Package, dirs[1].path())
+            .unwrap()
+            .location;
+        let mut lock = BuildLock::take(dirs[0].path()).unwrap();
+        lock.take_packages(BTreeMap::from([package(dirs[1].path(), "package")]))
+            .unwrap();
+        assert_eq!(holder(&marker), Some(process::id()));
+        drop(lock);
+        assert_eq!(holder(&marker), None);
     }
 
     fn package(folder: &Path, name: &str) -> (PathBuf, String) {
@@ -943,7 +913,8 @@ mod tests {
         assert!(!first.take_packages(packages).unwrap());
         assert_eq!(first.packages.len(), 2);
 
-        let mut second = BuildLock::wait(b, &|| true, AtLimit::GiveUp).unwrap();
+        let stopped = after_a_while();
+        let mut second = BuildLock::wait(b, &stopped).unwrap();
         assert!(matches!(
             second.take_packages(BTreeMap::from([package(shared, "shared")])),
             Err(Error::Stopped)
@@ -976,7 +947,7 @@ mod tests {
         let mut holder = BuildLock::take(dirs[2].path()).unwrap();
         holder.take_packages(packages(held)).unwrap();
 
-        let mut below = BuildLock::wait(dirs[3].path(), &|| false, AtLimit::GiveUp).unwrap();
+        let mut below = BuildLock::wait(dirs[3].path(), &|| false).unwrap();
         below.patience.above = vec![other, pid];
         let error = below.take_packages(packages(held)).unwrap_err();
         assert!(
@@ -986,7 +957,8 @@ mod tests {
         below.take_packages(packages(free)).unwrap();
         drop(below);
         // Another build above, not the holder: this one waits.
-        let mut below = BuildLock::wait(dirs[3].path(), &|| true, AtLimit::GiveUp).unwrap();
+        let stopped = after_a_while();
+        let mut below = BuildLock::wait(dirs[3].path(), &stopped).unwrap();
         below.patience.above = vec![other];
         assert!(matches!(
             below.take_packages(packages(held)),
@@ -1007,12 +979,13 @@ mod tests {
             .unwrap();
         // Asked in every turn of the wait: is the first package free then?
         let waits = std::cell::Cell::new(false);
+        let enough = after_a_while();
         let stopped = || {
             let attempt = LockFile::open(LockKind::Package, &first.0).and_then(LockFile::try_take);
             waits.set(matches!(attempt.unwrap(), Attempt::Taken(_)));
-            true
+            waits.get() || enough()
         };
-        let mut waiting = BuildLock::wait(dirs[1].path(), &stopped, AtLimit::GiveUp).unwrap();
+        let mut waiting = BuildLock::wait(dirs[1].path(), &stopped).unwrap();
         let both = BTreeMap::from([first.clone(), last]);
         assert!(matches!(waiting.take_packages(both), Err(Error::Stopped)));
         assert!(waits.get());

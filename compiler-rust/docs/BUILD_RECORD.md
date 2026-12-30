@@ -78,16 +78,29 @@ waits for one package holds the locks of no others, so no two builds wait for
 each other and a build in the queue holds up no other project. The locks are the
 kernel's, on `.build.lock.guard` and `.package.lock.guard`, files nobody
 deletes. The process id of the holder is only for messages and for the refusal
-below: for a package it stands in the guard, where it stays after the release
-(on Windows, where a locked file cannot be read, in `package.lock`), for a
-project in `build.lock`. A package in a folder that cannot be written has none.
+below: for a package it stands in the guard, and is cleared at the release (on
+Windows, where a locked file cannot be read, it stands in `package.lock`), for a
+project in `build.lock`. A build that is killed leaves its id in the guard.
+Until the next holder has written its own, a build that the killed one had
+started could be refused for it instead of waiting. A package in a folder that
+cannot be written has no lock.
 Every lock is an open file, so a build raises its limit of open files to
 the number of its packages and 512 more, and stops when the system does not
 allow it one for a package.
 
-A build gives up after 60 seconds behind the same build. A build that waits for
-a package writes its process id into its `build.lock` again every second, and
-that starts the limit of those behind it again: only one that hangs is given up.
+A build waits for as long as another one holds the lock: the kernel's lock ends
+with its process, so that one is alive. After 60 seconds behind the same build it
+says once which process that is. A build inside a `js-post-build` command gives
+up then instead, because others wait for it: a command of project a can start a
+build that needs a package project d is building, while a command of d starts one
+that needs a package a is building. Limits:
+
+- a build inside a command also fails after 60 seconds behind another build that
+  really works for so long;
+- a command that empties the environment hides from its build that others wait
+  for it. Such a build and the one that runs the command can wait for each other
+  for ever. The outer one says after 60 seconds that its command still runs: the
+  output of the command itself is shown only when it has ended.
 
 A build that a `js-post-build` command starts gets the process ids of the builds
 that wait for the command, and is refused where one of them holds a lock. So a

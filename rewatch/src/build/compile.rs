@@ -34,6 +34,31 @@ use std::time::Duration;
 use std::time::Instant;
 use tracing::{Span, info_span, instrument};
 
+/// Run `command`, the js-post-build command `cmd`, and say once when it takes
+/// longer than `lock::limit`: its output is shown when it has ended, and a build
+/// inside it can wait for this one without knowing that this one waits too.
+/// Cost: one thread, which ends with the command.
+fn report_long_command<T>(cmd: &str, command: impl FnOnce() -> T) -> T {
+    let limit = crate::lock::limit();
+    let (running, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if ended.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!(
+                    "The js-post-build command `{cmd}` is still running after {} seconds. \
+                     If it runs a ReScript build, that one may be waiting for this build (process ID {}). \
+                     Stop this build then, and run the command with --after-build instead.",
+                    limit.as_secs(),
+                    std::process::id()
+                );
+            }
+        });
+        let result = command();
+        drop(running);
+        result
+    })
+}
+
 /// Execute js-post-build command for a compiled JavaScript file.
 /// The command runs in the directory containing the rescript.json that defines it.
 /// The absolute path to the JS file is passed as an argument.
@@ -55,19 +80,17 @@ fn execute_post_build_command(cmd: &str, js_file_path: &Path, working_dir: &Path
         working_dir.display()
     );
 
-    let output = if cfg!(target_os = "windows") {
-        Command::new("cmd")
-            .args(["/C", &full_command])
-            .current_dir(working_dir)
-            .env(crate::lock::WAITING_BUILDS, crate::lock::waiting_builds())
-            .output()
+    let (shell, option) = if cfg!(target_os = "windows") {
+        ("cmd", "/C")
     } else {
-        Command::new("sh")
-            .args(["-c", &full_command])
-            .current_dir(working_dir)
-            .env(crate::lock::WAITING_BUILDS, crate::lock::waiting_builds())
-            .output()
+        ("sh", "-c")
     };
+    let mut command = Command::new(shell);
+    command
+        .args([option, &full_command])
+        .current_dir(working_dir)
+        .env(crate::lock::WAITING_BUILDS, crate::lock::waiting_builds());
+    let output = report_long_command(cmd, || command.output());
 
     match output {
         Ok(output) => {
