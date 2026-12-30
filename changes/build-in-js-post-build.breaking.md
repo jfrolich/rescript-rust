@@ -1,0 +1,1 @@
+- A `js-post-build` command can no longer build its own project, or another project that uses a package being built: that build stops at once and says so. Until now both builds wrote the same build record and JavaScript at the same time. Run such a build with `--after-build` instead.

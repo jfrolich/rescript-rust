@@ -18,6 +18,12 @@ pub enum Error {
         package: String,
         pid: u32,
     },
+    /// The build that holds the lock waits for the js-post-build command this
+    /// build was started from: both would wait for ever.
+    HeldAbove {
+        package: Option<String>,
+        pid: u32,
+    },
     WritingLockfile(std::io::Error),
     ProjectFolderMissing(std::path::PathBuf),
     /// The caller of [`BuildLock::wait`] no longer wants the lock.
@@ -41,6 +47,17 @@ impl std::fmt::Display for Error {
             Error::PackageLocked { package, pid } => format!(
                 "Another ReScript build is building package '{package}'. The process ID (PID) is {pid}"
             ),
+            Error::HeldAbove { package, pid } => {
+                let what = match package {
+                    Some(package) => format!("package '{package}'"),
+                    None => "this project".to_string(),
+                };
+                format!(
+                    "Process {pid} is building {what} and waits for its js-post-build command, which started this build. \
+                     A js-post-build command cannot build a project that uses a package being built. \
+                     Start this build with --after-build instead, which runs when the other build is done."
+                )
+            }
             Error::WritingLockfile(e) => format!("Could not write lockfile: \n {e}"),
             // Most often a mistyped command, which reads as a folder.
             Error::ProjectFolderMissing(path) => format!(
@@ -114,6 +131,27 @@ pub fn is_lock_file(name: &str) -> bool {
         || name.starts_with(".watch-lock-")
 }
 
+/// The environment variable in which a js-post-build command gets the process
+/// ids of the builds that wait for it, separated by commas: the build that runs
+/// it, and those that wait for that one.
+pub const WAITING_BUILDS: &str = "RESCRIPT_WAITING_BUILDS";
+
+/// The builds that wait for this process.
+fn builds_above() -> Vec<u32> {
+    let pids = std::env::var(WAITING_BUILDS).unwrap_or_default();
+    pids.split(',').filter_map(|pid| pid.parse().ok()).collect()
+}
+
+/// The value of [`WAITING_BUILDS`] for a js-post-build command of this process.
+pub fn waiting_builds() -> String {
+    let mut pids = builds_above();
+    pids.push(process::id());
+    pids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 const TIMEOUT_SECONDS: u64 = 60;
 
 /// The process the PID marker at `location` names.
@@ -144,17 +182,21 @@ fn get(kind: LockKind, folder: &str) -> Result<LockGuard, Error> {
     if !project_folder.exists() {
         return Err(Error::ProjectFolderMissing(project_folder.to_path_buf()));
     }
-    acquire(kind, project_folder, None, &|| false).map(|(guard, _)| guard)
+    acquire(kind, project_folder, None, &[], &|| false).map(|(guard, _)| guard)
 }
 
 /// Take the lock in `folder`, and say whether it had to wait. It waits for
 /// another holder unless `stopped` answers yes or the lock is a watcher's.
+/// It never waits for a build that waits for this process (`above`): such a
+/// process id counts only when it holds this lock, so a program that a command
+/// left running can build whatever is free.
 /// `package` is the name of the package whose lock it is, for the messages.
 /// Cost: O(1), four file system calls, when the lock is free.
 fn acquire(
     kind: LockKind,
     folder: &Path,
     package: Option<&str>,
+    above: &[u32],
     stopped: &dyn Fn() -> bool,
 ) -> Result<(LockGuard, bool), Error> {
     let lib_dir = lock_dir(folder);
@@ -206,6 +248,12 @@ fn acquire(
                 if stopped() {
                     return Err(Error::Stopped);
                 }
+                if let Some(pid) = holder.filter(|pid| above.contains(pid)) {
+                    return Err(Error::HeldAbove {
+                        package: package.map(str::to_string),
+                        pid,
+                    });
+                }
                 let now = Instant::now();
                 let wait = wait.get_or_insert_with(|| {
                     let what = match package {
@@ -234,7 +282,10 @@ fn exit_with(error: Error, locked: impl FnOnce(u32) -> String) -> ! {
     match error {
         Error::Locked(pid) => eprintln!("{}", locked(pid)),
         Error::ProjectFolderMissing(_) => eprintln!("{error}"),
-        Error::WritingLockfile(_) | Error::PackageLocked { .. } | Error::Stopped => {
+        Error::WritingLockfile(_)
+        | Error::PackageLocked { .. }
+        | Error::HeldAbove { .. }
+        | Error::Stopped => {
             eprintln!("Could not start ReScript build: {error}")
         }
     }
@@ -281,6 +332,8 @@ pub struct BuildLock<'a> {
     /// The packages asked for: real path and name. One in a folder that cannot
     /// be written has no guard.
     taken: BTreeMap<PathBuf, String>,
+    /// The builds that wait for this process.
+    above: Vec<u32>,
     stopped: &'a dyn Fn() -> bool,
     _root: LockGuard,
 }
@@ -299,10 +352,12 @@ impl<'a> BuildLock<'a> {
         if !folder.exists() {
             return Err(Error::ProjectFolderMissing(folder.to_path_buf()));
         }
-        let (root, _) = acquire(LockKind::Build, folder, None, stopped)?;
+        let above = builds_above();
+        let (root, _) = acquire(LockKind::Build, folder, None, &above, stopped)?;
         Ok(BuildLock {
             packages: Vec::new(),
             taken: BTreeMap::new(),
+            above,
             stopped,
             _root: root,
         })
@@ -323,7 +378,13 @@ impl<'a> BuildLock<'a> {
         let mut waited = false;
         let mut warned = false;
         for (folder, name) in &packages {
-            match acquire(LockKind::Package, folder, Some(name), self.stopped) {
+            match acquire(
+                LockKind::Package,
+                folder,
+                Some(name),
+                &self.above,
+                self.stopped,
+            ) {
                 Ok((guard, had_to_wait)) => {
                     waited |= had_to_wait;
                     self.packages.push(guard);
@@ -628,6 +689,28 @@ mod tests {
         drop(second);
         assert!(!lock_dir(shared).join("package.lock").exists());
         assert!(lock_dir(shared).join(".package.lock.guard").exists());
+    }
+
+    /// The process that waits for this one is refused only where it holds a lock.
+    #[test]
+    fn a_build_does_not_wait_for_one_that_waits_for_it() {
+        let dirs: Vec<TempDir> = (0..2).map(|_| TempDir::new().unwrap()).collect();
+        let [held, free] = [0, 1].map(|index| dirs[index].path());
+        let pid = process::id();
+        let take = |folder, above: &[u32]| {
+            acquire(LockKind::Package, folder, Some("package"), above, &|| false).map(drop)
+        };
+        let _lock = acquire(LockKind::Package, held, Some("package"), &[], &|| false).unwrap();
+        let error = take(held, &[pid.wrapping_add(1), pid]).unwrap_err();
+        assert!(
+            matches!(&error, Error::HeldAbove { package: Some(package), pid: holder }
+            if package == "package" && *holder == pid)
+        );
+        take(free, &[pid]).unwrap();
+        // Another build above, not the holder: this one waits.
+        let other = [pid.wrapping_add(1)];
+        let waiting = acquire(LockKind::Package, held, Some("package"), &other, &|| true);
+        assert!(matches!(waiting, Err(Error::Stopped)));
     }
 
     /// Projects that name the same packages in another order do not wait for

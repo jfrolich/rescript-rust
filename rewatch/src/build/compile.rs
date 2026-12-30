@@ -37,6 +37,8 @@ use tracing::{Span, info_span, instrument};
 /// Execute js-post-build command for a compiled JavaScript file.
 /// The command runs in the directory containing the rescript.json that defines it.
 /// The absolute path to the JS file is passed as an argument.
+/// The build holds its locks meanwhile, and tells the command which builds wait
+/// for it (see `lock::WAITING_BUILDS`).
 fn execute_post_build_command(cmd: &str, js_file_path: &Path, working_dir: &Path) -> Result<()> {
     let full_command = format!("{} {}", cmd, js_file_path.display());
 
@@ -57,11 +59,13 @@ fn execute_post_build_command(cmd: &str, js_file_path: &Path, working_dir: &Path
         Command::new("cmd")
             .args(["/C", &full_command])
             .current_dir(working_dir)
+            .env(crate::lock::WAITING_BUILDS, crate::lock::waiting_builds())
             .output()
     } else {
         Command::new("sh")
             .args(["-c", &full_command])
             .current_dir(working_dir)
+            .env(crate::lock::WAITING_BUILDS, crate::lock::waiting_builds())
             .output()
     };
 
