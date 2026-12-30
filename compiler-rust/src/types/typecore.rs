@@ -13378,7 +13378,7 @@ fn type_function_nary_with_newtypes(
         };
 
         let arena = tctx.arena;
-        crate::types::typemod::with_warning_scope(tctx, arena, newtype_attributes, false, |tctx| {
+        crate::types::typemod::with_warning_scope(tctx, arena, newtype_attributes, true, |tctx| {
             let ctx = tctx.type_ctx;
             let name_str = tctx.arena.get_string(name.txt).to_string();
             let replacement_ty = ctx.new_var(None);
