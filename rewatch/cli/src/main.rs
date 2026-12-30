@@ -24,7 +24,7 @@ static GLOBAL_ALLOCATOR: alloc_stats::CountingAlloc = alloc_stats::CountingAlloc
 
 use rescript::{
     build, cli, cmd, format,
-    lock::{BuildLock, LockKind, get_clean_lock_or_exit, get_lock_or_exit},
+    lock::{BuildLock, get_clean_lock_or_exit, get_watch_lock_or_exit},
     telemetry, watcher,
 };
 
@@ -221,7 +221,7 @@ fn run_main(telemetry: &telemetry::TelemetryGuard) -> Result<i32> {
         cli::Command::Watch(watch_args) => {
             let features = watch_args.features.parsed();
             configure_rayon_for_in_process();
-            let _lock = get_lock_or_exit(LockKind::Watch, &watch_args.folder);
+            let _lock = get_watch_lock_or_exit(&watch_args.folder);
             let watch_result = run_with_in_process_stack(|| {
                 watcher::start(
                     &watch_args.filter,

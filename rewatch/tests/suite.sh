@@ -153,6 +153,8 @@ fi
 ./lock/03-package-locks.sh &&
 ./lock/04-build-in-a-post-build.sh &&
 ./lock/05-many-packages.sh &&
+./lock/06-stopped-build.sh &&
+./lock/07-watch-without-a-lock.sh &&
 
 # Suffix tests
 ./suffix/01-custom-suffix.sh &&

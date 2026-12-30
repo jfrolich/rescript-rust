@@ -4,7 +4,7 @@ use crate::cmd;
 use crate::config::{self, SourceMapCommand};
 use crate::helpers;
 use crate::helpers::StrippedVerbatimPath;
-use crate::lock::{self, BuildLock, LockKind};
+use crate::lock::{self, AtLimit, BuildLock, LockKind};
 use anyhow::{Context, Result};
 use console::Term;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
@@ -363,13 +363,26 @@ fn record_and_run_after_build(
     }
 }
 
-/// Say why a build did not get its locks; a watcher tries again. Nothing is
-/// said when it was told to stop.
-fn report_lock_error(error: impl Into<anyhow::Error>) {
+/// Say why a build did not get its locks. The watcher tries again every turn,
+/// so the same words as `last` are not said again. Nothing is said when it was
+/// told to stop.
+fn report_lock_error(error: impl Into<anyhow::Error>, last: &mut Option<String>) {
     let error = error.into();
-    if !matches!(error.downcast_ref(), Some(lock::Error::Stopped)) {
-        eprintln!("Could not start ReScript build: {error:#}");
+    if matches!(error.downcast_ref(), Some(lock::Error::Stopped)) {
+        return;
     }
+    let text = format!("Could not start ReScript build: {error:#}");
+    if last.as_ref() != Some(&text) {
+        eprintln!("{text}");
+        *last = Some(text);
+    }
+}
+
+/// Whether watch.lock is there: removing it asks the watcher to quit.
+fn has_watch_lock(path: &Path) -> bool {
+    crate::lock::lock_dir(path)
+        .join(LockKind::Watch.file_name())
+        .exists()
 }
 
 fn report_successful_watch_compile(
@@ -1023,6 +1036,8 @@ fn watch_loop(
     let snapshot_sources = build::snapshot::WatchSources::new(&build_state);
     let mut needs_compile_type = CompileType::None;
     let mut initialization_failed = false;
+    // Why the last try to build got no locks, until one gets them.
+    let mut lock_error: Option<String> = None;
     let mut reported_contents = ReportedContents::default();
     let mut registry = IdleRegistry::Empty;
     let mut tooling_requests = Vec::new();
@@ -1214,8 +1229,8 @@ fn watch_loop(
         // One hold for the whole build, until it is recorded. Without the locks
         // the changes stay pending, and the next turn tries again. A full build
         // takes those of the packages itself, when it has read which there are.
-        let stopped = || stop_requested(&stop_status).is_some();
-        let locked = BuildLock::wait(path, &stopped).and_then(|mut lock| {
+        let stopped = || stop_requested(&stop_status).is_some() || !has_watch_lock(path);
+        let locked = BuildLock::wait(path, &stopped, AtLimit::GoOn).and_then(|mut lock| {
             if needs_compile_type == CompileType::Incremental {
                 lock.take_packages(build::packages::folders(&build_state.packages))?;
             }
@@ -1224,7 +1239,11 @@ fn watch_loop(
         let mut lock = match locked {
             Ok(lock) => lock,
             Err(error) => {
-                report_lock_error(error);
+                if !has_watch_lock(path) {
+                    exit_after_lockfile_removed(show_progress);
+                    return Ok(0);
+                }
+                report_lock_error(error, &mut lock_error);
                 continue;
             }
         };
@@ -1278,6 +1297,7 @@ fn watch_loop(
 
                 record_and_run_after_build(lock, &mut build_state, succeeded, &after_build);
                 needs_compile_type = CompileType::None;
+                lock_error = None;
             }
             CompileType::Full => {
                 if should_clear_screen(clear_screen, show_progress, plain_output) {
@@ -1356,7 +1376,7 @@ fn watch_loop(
                         }
                     }
                     Err(error) if error.is::<lock::Error>() => {
-                        report_lock_error(error);
+                        report_lock_error(error, &mut lock_error);
                         continue;
                     }
                     Err(error) => {
@@ -1380,15 +1400,13 @@ fn watch_loop(
                     record_and_run_after_build(lock, &mut build_state, succeeded, &after_build);
                 }
                 needs_compile_type = CompileType::None;
+                lock_error = None;
                 source_index = None;
                 source_folders = None;
 
                 // The removal event of watch.lock can be lost while watches are re-registered
                 // (some backends restart their event stream), so check the file itself.
-                if !crate::lock::lock_dir(path)
-                    .join(LockKind::Watch.file_name())
-                    .exists()
-                {
+                if !has_watch_lock(path) {
                     exit_after_lockfile_removed(show_progress);
                     return Ok(0);
                 }
@@ -1469,7 +1487,7 @@ pub fn start(
     // One hold until the build is recorded: initialization removes what earlier
     // builds left.
     let stopped = || stop_requested(&stop_status).is_some();
-    let initialized = BuildLock::wait(path, &stopped)
+    let initialized = BuildLock::wait(path, &stopped, AtLimit::GiveUp)
         .map_err(build::could_not_start)
         .and_then(|mut lock| {
             let build_state = build::initialize_build(

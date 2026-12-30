@@ -72,14 +72,19 @@ that compiles nothing writes none.
 A build holds the lock of its root (`build.lock`) and one of every package
 (`package.lock`), from before it looks at the first record, source and output
 until it has written the last record. So a build of another root that uses one
-of the packages waits, and then finds a record that fits the files. The locks
-are taken in one order, the root first and then the packages by real path, which
-excludes two builds that wait for each other. They are the kernel's locks on
-`.build.lock.guard` and `.package.lock.guard`, files nobody deletes; the other
-files only name the process. A package in a folder that cannot be written has
+of the packages waits, and then finds a record that fits the files. A build that
+waits for one package holds the locks of no others, so no two builds wait for
+each other and a build in the queue holds up no other project. The locks are the
+kernel's, on `.build.lock.guard` and `.package.lock.guard`, files nobody
+deletes; the other files only name the process. A package in a folder that cannot be written has
 none. Every lock is an open file, so a build raises its limit of open files to
 the number of its packages and 512 more, and stops when the system does not
 allow it one for a package.
+
+A build that a `js-post-build` command starts gets the process ids of the builds
+that wait for the command, and is refused where one of them holds a lock. So a
+program that a watcher's command left running is refused too while that watcher
+builds, although it could wait.
 
 The packages are known only after the configurations are read. A build that had
 to wait reads them again, and starts again with other locks when the packages
