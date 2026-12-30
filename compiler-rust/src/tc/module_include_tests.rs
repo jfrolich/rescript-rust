@@ -3213,6 +3213,63 @@ fn nothing_expands_through_a_hidden_module() {
             "let f = (x: A.g<int>) => switch x {| [a] => a | _ => 0}\nlet _ = f([1])",
             Refused,
         ),
+        // What a hidden module writes out, or names of another unit, is reached before the
+        // module that leads there is told as missing.
+        (
+            module,
+            "module D: {module type T = {let x: int}}",
+            "module D = A",
+            Refused,
+        ),
+        (
+            module,
+            "module D: {module type N = {let x: int}}",
+            "module D = A",
+            Refused,
+        ),
+        (
+            module,
+            "module D: {module type Q = Dep.Z}",
+            "module D = A",
+            Refused,
+        ),
+        (
+            module,
+            "module D: {module type Q = {let one: int}}",
+            "module D = A",
+            Refused,
+        ),
+        (
+            module,
+            "module D: {module type T = {let x: int}}",
+            "module B = A\nmodule D = B",
+            Refused,
+        ),
+        (
+            module,
+            "module D: {module type T = {let x: int}}",
+            "module D = A.C",
+            Refused,
+        ),
+        (
+            module,
+            "module D: {module type T = {let x: int}}",
+            "module D = A.D",
+            Refused,
+        ),
+        (
+            module,
+            "module O: {module D: {module type T = {let x: int}}}",
+            "module O = {module D = A}",
+            Refused,
+        ),
+        (module, "module D: {module type T}", "module D = A", Refused),
+        (
+            module,
+            "module D: {module C: {module type T = {let x: int}}}",
+            "module D = A",
+            Refused,
+        ),
         (module, "module A: {}", "let x = 1", Refused),
         (module, "let q: string\nmodule A: {}", "let q = 1", Refused),
         (module, "module A = Dep", "let x = 1", Refused),

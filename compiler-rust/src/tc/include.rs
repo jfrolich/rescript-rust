@@ -343,6 +343,18 @@ fn is_type_name(scopes: &Scopes, have: Resolved) -> bool {
     }
 }
 
+/// What `binder` of the unit is a name of: a module that is an alias, or a module type
+/// `T = S`. `None` for one that is written out or abstract, whose payload is a table. No
+/// other place reads a payload as what a name leads to. O(1).
+fn leads_to(binders: &Binders, binder: u32) -> Option<Resolved> {
+    match binders.kind[binder as usize] {
+        BinderKind::ModuleAlias | BinderKind::ModuleTypeName => {
+            Some(Resolved(binders.payload[binder as usize]))
+        }
+        _ => None,
+    }
+}
+
 /// Module type `have` as it is declared, its name not followed: [`NONE`] and its binder, or
 /// its unit and the row of `SignaturePools::modules`. O(1).
 fn declared_at(scopes: &Scopes, have: Resolved) -> [u32; 2] {
@@ -359,9 +371,8 @@ fn named_by(tables: &mut Tables<'_>, at: [u32; 2]) -> Result<Option<[u32; 2]>, S
     let Tables { scopes, units, .. } = tables;
     let [unit, row] = at;
     if unit == NONE {
-        let named = scopes.binders.kind[row as usize] == BinderKind::ModuleTypeName;
-        let target = Resolved(scopes.binders.payload[row as usize]);
-        return Ok(named.then(|| declared_at(scopes, target)));
+        let target = leads_to(&scopes.binders, row);
+        return Ok(target.map(|target| declared_at(scopes, target)));
     }
     let pools = &scopes.units[unit as usize].segment.signature;
     let module_type = pools.modules[row as usize].module_type;
@@ -431,6 +442,7 @@ fn followed_at(tables: &mut Tables<'_>, at: [u32; 2]) -> Result<ModuleTypePlace,
 fn type_of(tables: &mut Tables<'_>, have: Resolved) -> Result<u32, Stop> {
     let row = match have.kind() {
         ResolvedKind::Binder(binder) => {
+            // Of a type.
             return Ok(tables.scopes.binders.payload[binder.0 as usize]);
         }
         ResolvedKind::Import(row) => row,
@@ -777,6 +789,7 @@ impl Includes {
             super::steps::tick();
             let first = match binders.kind[module as usize] {
                 BinderKind::Module => {
+                    // It is written out: no unit with a functor of its own is built (R6d).
                     let table = binders.payload[module as usize];
                     let structures = &tables.w.ended.structures;
                     let at = structures.partition_point(|row| row.table.0 < table);
@@ -823,19 +836,14 @@ impl Includes {
             #[cfg(test)]
             super::steps::tick();
             let binder = self.first + at as u32;
-            let payload = binders.payload[binder as usize];
-            match binders.kind[binder as usize] {
-                BinderKind::Type if self.behind[at] == Behind::Inside => {
-                    types.push((payload, NONE));
+            if self.behind[at] == Behind::Inside {
+                if binders.kind[binder as usize] == BinderKind::Type {
+                    types.push((binders.payload[binder as usize], NONE));
                 }
-                BinderKind::ModuleAlias | BinderKind::ModuleTypeName
-                    if self.behind[at] == Behind::No
-                        && (self.leads_through_hidden(Resolved(payload))
-                            || self.written(tables.w, binder) != SHOWN) =>
-                {
-                    self.behind[at] = Behind::Through;
-                }
-                _ => {}
+            } else if let Some(target) = leads_to(binders, binder)
+                && (self.leads_through_hidden(target) || self.written(tables.w, binder) != SHOWN)
+            {
+                self.behind[at] = Behind::Through;
             }
         }
         // The first type of a path, by the path.
@@ -888,20 +896,20 @@ impl Includes {
     /// Where the path of module `binder` of the unit stops, that no path comes before. One
     /// binary search.
     fn stops_module(&mut self, binders: &Binders, w: &WalkState, binder: u32) -> u32 {
-        let is_alias = binders.kind[binder as usize] == BinderKind::ModuleAlias;
+        let target = leads_to(binders, binder);
         if self.is_inside(binder) {
-            return match is_alias {
-                true => self.hidden_path(SHOWN, [NONE, binder]),
-                false => DIRECT,
+            return match target {
+                Some(_) => self.hidden_path(SHOWN, [NONE, binder]),
+                None => DIRECT,
             };
         }
         let written = self.written(w, binder);
-        if written != SHOWN || !is_alias {
+        if written != SHOWN {
             return written;
         }
-        match Resolved(binders.payload[binder as usize]).kind() {
+        match target {
             // An alias would be on the path as it is written.
-            ResolvedKind::Binder(target) if self.is_behind(target.0) => DIRECT,
+            Some(target) if self.leads_through_hidden(target) => DIRECT,
             _ => SHOWN,
         }
     }
@@ -942,7 +950,7 @@ impl Includes {
         matches!(have.kind(), ResolvedKind::Binder(have) if self.is_behind(have.0))
     }
 
-    /// Where module type `binder` of the unit, a name that is [`Includes::is_behind`], stops:
+    /// Where module type `binder` of the unit stops, a name that is [`Includes::is_behind`]:
     /// its path, when that goes through a hidden module as it is written, and no other name
     /// comes before that. Two are one when the aliases on them that are shown lead to one
     /// (`Env.normalize_path_prefix None`, compiler/ml/includemod.ml:270). One binary search.
@@ -950,8 +958,8 @@ impl Includes {
         if !self.is_behind(binder) {
             return None;
         }
+        let target = leads_to(&tables.scopes.binders, binder)?;
         let around = self.written(tables.w, binder);
-        let target = Resolved(tables.scopes.binders.payload[binder as usize]);
         let item = declared_at(tables.scopes, target);
         let stops = around != SHOWN || item[0] == NONE && self.is_inside(item[1]);
         stops.then(|| self.hidden_path(around, item))
@@ -1166,8 +1174,9 @@ impl Includes {
     }
 
     /// Where the module type `at` ([`declared_at`]) leads to, which is nowhere through a
-    /// hidden module. The cost of [`followed_at`], or 1 step a name of the unit on the way
-    /// and [`Includes::stops_at`].
+    /// hidden module. One that is written out in a hidden module is itself: only a module that
+    /// leads there has it, which is missing and told so after this. The cost of
+    /// [`followed_at`], and 1 step a name of the unit on the way with [`Includes::stops_at`].
     fn place_at(&mut self, tables: &mut Tables<'_>, at: [u32; 2]) -> Result<ModuleTypePlace, Stop> {
         let [unit, mut binder] = at;
         if unit != NONE || !self.is_behind(binder) {
@@ -1182,7 +1191,10 @@ impl Includes {
                     items: NONE,
                 });
             }
-            binder = tables.scopes.binders.payload[binder as usize];
+            match leads_to(&tables.scopes.binders, binder).map(Resolved::kind) {
+                Some(ResolvedKind::Binder(next)) => binder = next.0,
+                _ => return followed_at(tables, [NONE, binder]),
+            }
         }
     }
 
@@ -1591,6 +1603,7 @@ impl Includes {
                 }
                 Namespace::Extension => {
                     if let ResolvedKind::Binder(name) = resolved.kind() {
+                        // Of an `ExtensionName`: the exception.
                         marked = Resolved(tables.scopes.binders.payload[name.0 as usize]);
                     }
                 }
@@ -1656,6 +1669,7 @@ impl Includes {
         let place = place.map_err(|error| Stop::Declined(declined(error.kind)))?;
         let (unit, module) = match place {
             ModulePlace::Own(module) => {
+                // Every alias was followed.
                 let table = scopes.binders.payload[module.0 as usize];
                 return Ok(Level::new(table, signature));
             }
@@ -1832,6 +1846,7 @@ impl Includes {
         let wanted = published_value(tables, origin, row.declaration)?;
         let own = match pair.have {
             Side::Own(binder) => {
+                // Of a value.
                 let scheme = tables.scopes.binders.payload[binder.0 as usize];
                 tables.w.schemes[scheme as usize].ty
             }
@@ -1887,6 +1902,7 @@ impl Includes {
         let own = match pair.have {
             Side::Own(binder) => {
                 tables.scopes.mark(binder, POSITIVE);
+                // Of an exception: its member row.
                 HaveException::Own(tables.scopes.binders.payload[binder.0 as usize])
             }
             Side::Import(import) => HaveException::Import {

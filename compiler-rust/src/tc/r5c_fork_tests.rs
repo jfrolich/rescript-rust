@@ -4497,6 +4497,53 @@ fn interfaced_programs_of_a_file_compile_as_todays() {
     assert_eq!(roads[2], 0);
 }
 
+/// A module that leads to a hidden one is missing, also when both files write out a module
+/// type of it, which the comparison reaches first. The texts are OCaml's.
+#[test]
+fn a_module_that_leads_to_a_hidden_one_is_unbound() {
+    use CheckerChoice::New;
+    const HIDDEN: &str = "@internal.local module A = {module type T = {let x: int}\nmodule type Q = Far.S\nmodule C = {module type T = {let x: int}}}\n";
+    const T: &str = "{module type T = {let x: int}}";
+    for (interface, body, path) in [
+        (
+            format!("module D: {T}"),
+            "module D = A",
+            "In module D: Unbound module A",
+        ),
+        (
+            "module D: {module type Q = {let one: int}}".into(),
+            "module D = A",
+            "In module D: Unbound module A",
+        ),
+        (
+            format!("module D: {T}"),
+            "module D = A.C",
+            "In module D: Unbound module A.C",
+        ),
+        (
+            format!("module D: {T}"),
+            "module B = A\nmodule D = B",
+            "In module D: Unbound module A",
+        ),
+        (
+            format!("module O: {{module D: {T}}}"),
+            "module O = {module D = A}",
+            "In module O.D: Unbound module A",
+        ),
+    ] {
+        let library = Library::new(&[("Far", "module type S = {let one: int}")]);
+        let body = format!("{HIDDEN}{body}");
+        let texts = [interface.as_str(), &body, "let y = 1"];
+        let base = |checker| options(checker, &[], "-a");
+        let (done, _) = interfaced_with(library, base, [New, New], ModuleFormat::EsModule, texts);
+        let Err(error) = done else {
+            panic!("accepted: {body}");
+        };
+        let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(error.contains(path), "{body}\n{error}");
+    }
+}
+
 /// A warning of the lowering, at the external that the interface shows as a value: the unit
 /// has gone by the new road by then.
 #[test]
