@@ -276,16 +276,26 @@ struct OldVisits {
 /// once; publication additionally visits captured nodes and identity entries.
 /// Dense buffers/pools use O(source + output) space; no per-node heap or hash
 /// lookup. Returns the test-only old-source visit count alongside the segment.
+///
+/// A unit in which one stamp has two binders is converted a second time, each
+/// node once for each scope that reads it: see [`Enclosing`].
 fn run(input: Input<'_>) -> (Segment, OldVisits) {
     // The name table's lock is held for the conversion only, not publication.
     let (tc, writer, unit, visits) = {
         let names = input.names.read().unwrap();
         let mut convert = Convert::new(input.graph, &names);
         convert.nodes();
-        convert.resolve_mutabilities();
-        let unit = convert.unit(input.unit, input.deprecated);
+        let mut unit = convert.unit(input.unit, input.deprecated);
         convert.signatures(input.signature);
-        convert.resolve_scopes();
+        let repeated = convert.resolve_scopes();
+        if !repeated.is_empty() {
+            convert = Convert::new(input.graph, &names);
+            convert.enclosing = Some(Enclosing::new(repeated));
+            unit = convert.unit(input.unit, input.deprecated);
+            convert.signatures(input.signature);
+            convert.resolve_scopes();
+        }
+        convert.resolve_mutabilities();
         let visits = OldVisits {
             #[cfg(test)]
             count: convert.old_visits,
@@ -317,6 +327,115 @@ struct Binder {
 enum Task<'g> {
     Signature(&'g Signature, u32),
     ModuleType(&'g ModuleType, u32),
+    /// The end of a scope: the length of `Enclosing::hidden` before it, and the
+    /// scope around it.
+    Leave(u32, u32),
+}
+
+/// The binders around the item being converted, in a unit where one stamp has
+/// several: `module type of` copies a signature with its identifiers
+/// (compiler/ml/typemod.ml:1739-1764), so `M` can be bound in the module type and in
+/// what it was taken from. An identifier then belongs to the binder of the
+/// nearest signature or functor around it, which is what OCaml's
+/// `prefix_idents` gives it (compiler/ml/env.ml:1506-1555).
+///
+/// The copy can also share type nodes with the original, and one node then
+/// names two binders. A segment's identifiers are resolved, so such a node is
+/// converted once for each scope that reads it.
+struct Enclosing {
+    /// The stamps with several binders, sorted; the other fields that are
+    /// indexed by stamp have one entry for each of these.
+    stamps: Vec<i32>,
+    /// The nearest binder's scope, NONE outside all of them.
+    nearest: Vec<u32>,
+    /// What the scopes that are open now replaced in `nearest`.
+    hidden: Vec<(u32, u32)>,
+    /// The innermost open scope that binds one of the stamps, 0 outside.
+    scope: u32,
+    scopes: u32,
+    /// The segment's node for an old node (by offset) read in a scope.
+    positions: AHashMap<(u32, u32), u32>,
+    /// The old nodes in the order of the segment's nodes. Those past the
+    /// graph's length are not converted yet; the current scope reads them.
+    queue: Vec<u32>,
+}
+
+impl Enclosing {
+    /// O(stamps), which are sorted.
+    fn new(stamps: Vec<i32>) -> Self {
+        Self {
+            nearest: vec![NONE; stamps.len()],
+            stamps,
+            hidden: Vec::new(),
+            scope: 0,
+            scopes: 0,
+            positions: AHashMap::default(),
+            queue: Vec::new(),
+        }
+    }
+
+    /// O(log stamps): the nearest binder of a stamp with several, NONE outside
+    /// all of them; `None` for any other stamp.
+    fn binder(&self, stamp: i32) -> Option<u32> {
+        let at = self.stamps.binary_search(&stamp).ok()?;
+        Some(self.nearest[at])
+    }
+
+    /// O(binders · log stamps): the task that ends the scope of `binders`, if
+    /// one of them has a stamp with several. Of two binders of a stamp in one
+    /// signature the later one is found, as by a lookup.
+    fn enter<'g>(&mut self, binders: impl Iterator<Item = (i32, u32)>) -> Option<Task<'g>> {
+        let leave = Task::Leave(self.hidden.len() as u32, self.scope);
+        for (stamp, binder) in binders {
+            if let Ok(at) = self.stamps.binary_search(&stamp) {
+                self.hidden.push((at as u32, self.nearest[at]));
+                self.nearest[at] = binder;
+            }
+        }
+        let Task::Leave(before, _) = leave else {
+            unreachable!("made above")
+        };
+        if self.hidden.len() as u32 == before {
+            return None;
+        }
+        self.scopes += 1;
+        self.scope = self.scopes;
+        Some(leave)
+    }
+
+    /// O(binders of the scope that ends).
+    fn leave(&mut self, hidden: u32, scope: u32) {
+        while self.hidden.len() as u32 > hidden {
+            let (at, binder) = self.hidden.pop().expect("a hidden binder");
+            self.nearest[at as usize] = binder;
+        }
+        self.scope = scope;
+    }
+
+    /// Expected O(1): the segment's node for the old node at `offset`, read in
+    /// the current scope.
+    fn node(&mut self, offset: u32) -> u32 {
+        *self
+            .positions
+            .entry((offset, self.scope))
+            .or_insert_with(|| {
+                self.queue.push(offset);
+                self.queue.len() as u32 - 1
+            })
+    }
+}
+
+/// O(1): the stamp of the identifier an item binds; 0, which binds nothing,
+/// for a class.
+fn bound_stamp(item: &SignatureItem) -> i32 {
+    match item {
+        SignatureItem::SigValue(id, ..)
+        | SignatureItem::SigType(id, ..)
+        | SignatureItem::SigTypext(id, ..)
+        | SignatureItem::SigModule(id, ..)
+        | SignatureItem::SigModtype(id, ..) => id.stamp(),
+        SignatureItem::SigClass | SignatureItem::SigClassType => 0,
+    }
 }
 
 /// Longident walk work, an explicit post-order.
@@ -333,8 +452,9 @@ struct Convert<'g> {
     files: Vec<(u32, &'g str)>,
     tc: Graph,
     w: Writer,
-    /// Path rows by interned path node: paths have no dense index.
-    path_rows: AHashMap<usize, u32>,
+    /// Path rows by interned path node, which has no dense index, and by the
+    /// scope that reads it (`Enclosing::scope`, 0 without one).
+    path_rows: AHashMap<(usize, u32), u32>,
     path_work: Vec<Path>,
     lid_work: Vec<LidStep<'g>>,
     lid_results: Vec<u32>,
@@ -342,7 +462,10 @@ struct Convert<'g> {
     layout_rows: Vec<u32>,
     /// (old persistent cell identity, extra-descriptor row), once per field.
     mutability_work: Vec<(u32, u32)>,
+    /// The binders of stamps that `enclosing` does not hold.
     binders: Vec<Binder>,
+    /// Set when one stamp has several binders in the unit.
+    enclosing: Option<Enclosing>,
     unit_name: u32,
     #[cfg(test)]
     old_visits: u64,
@@ -382,6 +505,7 @@ impl<'g> Convert<'g> {
             layout_rows: vec![NONE; graph.layouts().len()],
             mutability_work: Vec::new(),
             binders: Vec::new(),
+            enclosing: None,
             unit_name: NONE,
             #[cfg(test)]
             old_visits: 0,
@@ -398,148 +522,175 @@ impl<'g> Convert<'g> {
     /// One step per old node, O(nodes + edges + path and row metadata). A
     /// linear pass in offset order: a child is named by its offset whether
     /// or not it has been read, so there is no forwarding table, no queue
-    /// and no recursion. This is the only read of the old nodes.
+    /// and no recursion.
     fn nodes(&mut self) {
-        let graph = self.graph;
-        for node in graph.nodes() {
-            #[cfg(test)]
-            {
-                crate::tc::steps::tick();
-                self.old_visits += 1;
-            }
-            let level = u32::try_from(node.level).expect("a published level is not negative");
-            let b = self.tc.lists.len() as u32;
-            let converted = match node.desc {
-                TypeDesc::Tvar(name) => Node {
-                    head: VAR,
-                    level,
-                    a: self.w.opt_string(name.map(|name| name.as_str())),
-                    b: 0,
-                },
-                TypeDesc::Tlink(target) => Node {
-                    head: LINK,
-                    level,
-                    a: offset(graph, target).0,
-                    b: 0,
-                },
-                TypeDesc::Tarrow { args, ret } => {
-                    let start = self.tc.params.len() as u32;
-                    let args = graph.args(args);
-                    for arg in args {
-                        let label = arg.label();
-                        let (name, loc) = match label.label_name() {
-                            None => (NONE, NONE),
-                            Some(name) => {
-                                let name = self.w.string(name);
-                                assert!(name < 1 << 31, "label string limit");
-                                (
-                                    name << 1 | u32::from(label.is_optional()),
-                                    self.loc(label.loc()),
-                                )
-                            }
-                        };
-                        let ty = offset(graph, arg.typ);
-                        self.tc.params.push(Param {
-                            ty,
-                            label: name,
-                            loc,
-                        });
-                    }
-                    Node {
-                        head: head(ARROW, args.len()),
-                        level,
-                        a: offset(graph, ret).0,
-                        b: start,
-                    }
-                }
-                TypeDesc::Ttuple(elements) => {
-                    let elements = graph.list(elements);
-                    self.slots(elements);
-                    Node {
-                        head: head(TUPLE, elements.len()),
-                        level,
-                        a: 0,
-                        b,
-                    }
-                }
-                TypeDesc::Tconstr { path, args, .. } => {
-                    let path = self.path(path);
-                    let args = graph.list(args);
-                    self.tc.lists.push(Ty(NONE));
-                    self.slots(args);
-                    Node {
-                        head: head(CONSTR, args.len()),
-                        level,
-                        a: path,
-                        b,
-                    }
-                }
-                TypeDesc::Tobject { fields } => {
-                    self.slot(fields);
-                    self.extended(level, ExtraDescriptor::Object, b)
-                }
-                TypeDesc::Tfield {
-                    name,
-                    mutability,
-                    typ,
-                    rest,
-                } => {
-                    assert!(
-                        mutability.is_persistent(),
-                        "a published field cell is persistent"
-                    );
-                    let extra = ExtraDescriptor::Field {
-                        name: self.w.string(name.as_str()),
-                        mutability: NONE,
-                    };
-                    self.slot(typ);
-                    self.slot(rest);
-                    let node = self.extended(level, extra, b);
-                    self.mutability_work.push((mutability.0, node.a));
-                    node
-                }
-                TypeDesc::Tnil => self.extended(level, ExtraDescriptor::Nil, b),
-                TypeDesc::Tsubst(target) => {
-                    self.slot(target);
-                    self.extended(level, ExtraDescriptor::Substitution, b)
-                }
-                TypeDesc::Tunivar(name) => {
-                    let name = self.w.opt_string(name.map(|name| name.as_str()));
-                    self.extended(level, ExtraDescriptor::Univar(name), b)
-                }
-                TypeDesc::Tpoly { body, vars } => {
-                    self.slot(body);
-                    self.slots(graph.list(vars));
-                    self.extended(level, ExtraDescriptor::Poly, b)
-                }
-                TypeDesc::Tvariant(row) => {
-                    let row = self.variant(graph.row(row), b);
-                    self.extended(level, ExtraDescriptor::Variant(row), b)
-                }
-                TypeDesc::Tpackage { path, lids, args } => {
-                    let path = self.path(path);
-                    let start = self.w.rows.indices.len() as u32;
-                    for lid in graph.lids(lids) {
-                        let row = self.longident(lid);
-                        self.w.rows.indices.push(row);
-                    }
-                    let longidents = tail(self.w.rows.indices.len(), start);
-                    let args = graph.list(args);
-                    self.slots(args);
-                    let row = PackageRow {
-                        path,
-                        longidents,
-                        arguments: Range {
-                            start: 0,
-                            len: args.len() as u32,
-                        },
-                    };
-                    let row = push(&mut self.w.rows.packages, row);
-                    self.extended(level, ExtraDescriptor::Package(row), b)
-                }
-            };
-            self.tc.push(converted);
+        for offset in 0..self.graph.nodes().len() {
+            self.node(offset);
         }
+    }
+
+    /// The nodes the current scope reads and that have no row yet, with what
+    /// they reach: one step for each old node and scope that reads it. Nothing
+    /// to do when [`Self::nodes`] converted the graph.
+    fn nodes_of_scope(&mut self) {
+        while let Some(enclosing) = &self.enclosing
+            && let Some(&offset) = enclosing.queue.get(self.tc.nodes.len())
+        {
+            self.node(offset as usize);
+        }
+    }
+
+    /// Amortized O(1): the segment's node for an old node.
+    fn ty(&mut self, r: TypeExprRef) -> Ty {
+        let ty = offset(self.graph, r);
+        match &mut self.enclosing {
+            None => ty,
+            Some(enclosing) => Ty(enclosing.node(ty.0)),
+        }
+    }
+
+    /// O(edges + path and row metadata): the next node of the segment, made of
+    /// the old node at `offset`.
+    fn node(&mut self, offset: usize) {
+        let graph = self.graph;
+        let node = &graph.nodes()[offset];
+        #[cfg(test)]
+        {
+            crate::tc::steps::tick();
+            self.old_visits += 1;
+        }
+        let level = u32::try_from(node.level).expect("a published level is not negative");
+        let b = self.tc.lists.len() as u32;
+        let converted = match node.desc {
+            TypeDesc::Tvar(name) => Node {
+                head: VAR,
+                level,
+                a: self.w.opt_string(name.map(|name| name.as_str())),
+                b: 0,
+            },
+            TypeDesc::Tlink(target) => Node {
+                head: LINK,
+                level,
+                a: self.ty(target).0,
+                b: 0,
+            },
+            TypeDesc::Tarrow { args, ret } => {
+                let start = self.tc.params.len() as u32;
+                let args = graph.args(args);
+                for arg in args {
+                    let label = arg.label();
+                    let (name, loc) = match label.label_name() {
+                        None => (NONE, NONE),
+                        Some(name) => {
+                            let name = self.w.string(name);
+                            assert!(name < 1 << 31, "label string limit");
+                            (
+                                name << 1 | u32::from(label.is_optional()),
+                                self.loc(label.loc()),
+                            )
+                        }
+                    };
+                    let ty = self.ty(arg.typ);
+                    self.tc.params.push(Param {
+                        ty,
+                        label: name,
+                        loc,
+                    });
+                }
+                Node {
+                    head: head(ARROW, args.len()),
+                    level,
+                    a: self.ty(ret).0,
+                    b: start,
+                }
+            }
+            TypeDesc::Ttuple(elements) => {
+                let elements = graph.list(elements);
+                self.slots(elements);
+                Node {
+                    head: head(TUPLE, elements.len()),
+                    level,
+                    a: 0,
+                    b,
+                }
+            }
+            TypeDesc::Tconstr { path, args, .. } => {
+                let path = self.path(path);
+                let args = graph.list(args);
+                self.tc.lists.push(Ty(NONE));
+                self.slots(args);
+                Node {
+                    head: head(CONSTR, args.len()),
+                    level,
+                    a: path,
+                    b,
+                }
+            }
+            TypeDesc::Tobject { fields } => {
+                self.slot(fields);
+                self.extended(level, ExtraDescriptor::Object, b)
+            }
+            TypeDesc::Tfield {
+                name,
+                mutability,
+                typ,
+                rest,
+            } => {
+                assert!(
+                    mutability.is_persistent(),
+                    "a published field cell is persistent"
+                );
+                let extra = ExtraDescriptor::Field {
+                    name: self.w.string(name.as_str()),
+                    mutability: NONE,
+                };
+                self.slot(typ);
+                self.slot(rest);
+                let node = self.extended(level, extra, b);
+                self.mutability_work.push((mutability.0, node.a));
+                node
+            }
+            TypeDesc::Tnil => self.extended(level, ExtraDescriptor::Nil, b),
+            TypeDesc::Tsubst(target) => {
+                self.slot(target);
+                self.extended(level, ExtraDescriptor::Substitution, b)
+            }
+            TypeDesc::Tunivar(name) => {
+                let name = self.w.opt_string(name.map(|name| name.as_str()));
+                self.extended(level, ExtraDescriptor::Univar(name), b)
+            }
+            TypeDesc::Tpoly { body, vars } => {
+                self.slot(body);
+                self.slots(graph.list(vars));
+                self.extended(level, ExtraDescriptor::Poly, b)
+            }
+            TypeDesc::Tvariant(row) => {
+                let row = self.variant(graph.row(row), b);
+                self.extended(level, ExtraDescriptor::Variant(row), b)
+            }
+            TypeDesc::Tpackage { path, lids, args } => {
+                let path = self.path(path);
+                let start = self.w.rows.indices.len() as u32;
+                for lid in graph.lids(lids) {
+                    let row = self.longident(lid);
+                    self.w.rows.indices.push(row);
+                }
+                let longidents = tail(self.w.rows.indices.len(), start);
+                let args = graph.list(args);
+                self.slots(args);
+                let row = PackageRow {
+                    path,
+                    longidents,
+                    arguments: Range {
+                        start: 0,
+                        len: args.len() as u32,
+                    },
+                };
+                let row = push(&mut self.w.rows.packages, row);
+                self.extended(level, ExtraDescriptor::Package(row), b)
+            }
+        };
+        self.tc.push(converted);
     }
 
     /// O(fields · log fields): sort cell identities collected during the only
@@ -572,16 +723,15 @@ impl<'g> Convert<'g> {
 
     /// Amortized O(1): append one list slot.
     fn slot(&mut self, r: TypeExprRef) {
-        let ty = offset(self.graph, r);
+        let ty = self.ty(r);
         self.tc.lists.push(ty);
     }
 
     /// Amortized O(children): append list slots.
     fn slots(&mut self, children: &[TypeExprRef]) {
-        let graph = self.graph;
-        self.tc
-            .lists
-            .extend(children.iter().map(|&child| offset(graph, child)));
+        for &child in children {
+            self.slot(child);
+        }
     }
 
     /// Amortized O(1): an extended descriptor whose slots start at `b`.
@@ -703,20 +853,24 @@ impl<'g> Convert<'g> {
     /// Amortized O(1) for a converted path; otherwise O(new path nodes) with
     /// an explicit stack. Rows are shared by interned path node.
     fn path(&mut self, path: Path) -> u32 {
-        if let Some(&row) = self.path_rows.get(&path.node_addr()) {
+        let scope = self
+            .enclosing
+            .as_ref()
+            .map_or(0, |enclosing| enclosing.scope);
+        if let Some(&row) = self.path_rows.get(&(path.node_addr(), scope)) {
             return row;
         }
         self.path_work.clear();
         self.path_work.push(path);
         while let Some(top) = self.path_work.last().copied() {
-            if self.path_rows.contains_key(&top.node_addr()) {
+            if self.path_rows.contains_key(&(top.node_addr(), scope)) {
                 self.path_work.pop();
                 continue;
             }
             let row = match *top.view() {
                 PathView::Pident(id) => Some(PathRow::Ident(self.ident(id, NONE))),
                 PathView::Pdot(parent, name, position) => {
-                    match self.path_rows.get(&parent.node_addr()).copied() {
+                    match self.path_rows.get(&(parent.node_addr(), scope)).copied() {
                         Some(parent) => Some(PathRow::Dot {
                             parent,
                             name: self.w.string(name.as_str()),
@@ -729,8 +883,8 @@ impl<'g> Convert<'g> {
                     }
                 }
                 PathView::Papply(functor, argument) => {
-                    let f = self.path_rows.get(&functor.node_addr()).copied();
-                    let a = self.path_rows.get(&argument.node_addr()).copied();
+                    let f = self.path_rows.get(&(functor.node_addr(), scope)).copied();
+                    let a = self.path_rows.get(&(argument.node_addr(), scope)).copied();
                     match (f, a) {
                         (Some(functor), Some(argument)) => {
                             Some(PathRow::Apply { functor, argument })
@@ -750,10 +904,10 @@ impl<'g> Convert<'g> {
             if let Some(row) = row {
                 self.path_work.pop();
                 let index = push(&mut self.w.rows.paths, row);
-                self.path_rows.insert(top.node_addr(), index);
+                self.path_rows.insert((top.node_addr(), scope), index);
             }
         }
-        self.path_rows[&path.node_addr()]
+        self.path_rows[&(path.node_addr(), scope)]
     }
 
     /// Amortized O(path) or O(1). An absent source path becomes an absolute
@@ -767,8 +921,15 @@ impl<'g> Convert<'g> {
         }
     }
 
-    /// Amortized O(1): an identifier row.
-    fn ident(&mut self, id: Ident, scope: u32) -> u32 {
+    /// Amortized O(1): an identifier row. `scope` is NONE for an identifier
+    /// that binds nothing: [`Self::resolve_scopes`] finds its binder, unless its
+    /// stamp has several.
+    fn ident(&mut self, id: Ident, mut scope: u32) -> u32 {
+        if scope == NONE
+            && let Some(enclosing) = &self.enclosing
+        {
+            scope = enclosing.binder(id.stamp()).unwrap_or(NONE);
+        }
         let row = IdentRow {
             name: self.w.string(id.name()),
             stamp: id.stamp(),
@@ -781,18 +942,19 @@ impl<'g> Convert<'g> {
     /// Amortized O(1): the identifier of a binder whose scope is `scope`.
     fn binder(&mut self, id: Ident, scope: u32) -> u32 {
         let row = self.ident(id, scope);
-        self.binders.push(Binder {
-            stamp: id.stamp(),
-            scope,
-        });
+        let stamp = id.stamp();
+        if (self.enclosing.as_ref()).is_none_or(|enclosing| enclosing.binder(stamp).is_none()) {
+            self.binders.push(Binder { stamp, scope });
+        }
         row
     }
 
     /// O(binders · log binders + identifiers · log binders), no walk: give
     /// every identifier naming a binder of the signature that binder's
     /// scope (compiler/ext/ident.ml:75: equal nonzero stamps), and the unit's own
-    /// persistent identifier `UNIT_SCOPE`.
-    fn resolve_scopes(&mut self) {
+    /// persistent identifier `UNIT_SCOPE`. Returns the stamps with several
+    /// binders, sorted: what this gives their identifiers is not to be used.
+    fn resolve_scopes(&mut self) -> Vec<i32> {
         let mut binders = std::mem::take(&mut self.binders);
         binders.sort_unstable_by_key(|binder| binder.stamp);
         let unit = self.unit_name;
@@ -813,6 +975,12 @@ impl<'g> Convert<'g> {
                 row.scope = binder.scope;
             }
         }
+        let mut repeated: Vec<i32> = (binders.windows(2))
+            .filter(|pair| pair[0].stamp == pair[1].stamp && pair[0].stamp != 0)
+            .map(|pair| pair[0].stamp)
+            .collect();
+        repeated.dedup();
+        repeated
     }
 
     /// O(1) plus file-name lookups: a location row.
@@ -884,16 +1052,25 @@ impl<'g> Convert<'g> {
             match task {
                 Task::Signature(signature, slot) => {
                     let start = self.w.rows.ordered_items.len() as u32;
+                    if let Some(enclosing) = &mut self.enclosing {
+                        let binders = signature.iter().map(bound_stamp).zip(start..);
+                        work.extend(enclosing.enter(binders));
+                    }
                     for item in signature.iter() {
                         let row = self.item(item, slot, &mut work);
                         push(&mut self.w.rows.ordered_items, row);
                     }
+                    self.nodes_of_scope();
                     self.w.rows.signatures[slot as usize] =
                         tail(self.w.rows.ordered_items.len(), start);
                 }
                 Task::ModuleType(module_type, slot) => {
                     let row = self.module_type(module_type, slot, &mut work);
                     self.w.rows.module_types[slot as usize] = row;
+                }
+                Task::Leave(hidden, scope) => {
+                    let enclosing = self.enclosing.as_mut().expect("a scope was entered");
+                    enclosing.leave(hidden, scope);
                 }
             }
         }
@@ -1044,6 +1221,11 @@ impl<'g> Convert<'g> {
                     Some(module_type) => self.defer(module_type, work),
                     None => NONE,
                 };
+                // The parameter is bound in the result only.
+                if let Some(enclosing) = &mut self.enclosing {
+                    let binder = (param.stamp(), FUNCTOR_SCOPE | slot);
+                    work.extend(enclosing.enter(std::iter::once(binder)));
+                }
                 let result = self.defer(result, work);
                 ModuleTypeRow::Functor {
                     parameter,
@@ -1056,7 +1238,8 @@ impl<'g> Convert<'g> {
 
     /// Amortized O(1): a root of the current item.
     fn root(&mut self, r: TypeExprRef) -> u32 {
-        self.w.root(offset(self.graph, r))
+        let ty = self.ty(r);
+        self.w.root(ty)
     }
 
     /// Amortized O(1) or O(None).
@@ -1755,6 +1938,141 @@ external \"==": ('a, 'a) => bool = "%equal"
             assert_eq!(pair[0].scope, index as u32 + 1);
             assert_eq!(pair[1].scope, pair[0].scope);
         }
+    }
+
+    fn id(name: &str, stamp: i32) -> Ident {
+        Ident::new(name, stamp, IdentFlags::NONE)
+    }
+
+    fn module(name: &str, stamp: i32, items: Signature) -> SignatureItem {
+        let declaration = crate::types::decl::ModuleDeclaration {
+            md_type: ModuleType::MtySignature(std::sync::Arc::new(items)),
+            md_attributes: Vec::new(),
+            md_loc: DeclLoc::none(),
+            md_path: None,
+        };
+        SignatureItem::SigModule(id(name, stamp), declaration, OldRecStatus::TrecNot)
+    }
+
+    /// `depth` modules, each in the one before it: `M { let v: M.t; M { .. } }`.
+    /// Every `M` has stamp 1 and every `v` the graph's only node.
+    fn copies_inside_each_other(depth: usize) -> (SharedGraph, Signature) {
+        let node = TypeDesc::Tconstr {
+            path: Path::pdot(Path::pident(id("M", 1)), "t"),
+            args: TypeRefList::from_parts(0, 0),
+            abbrev: crate::types::type_expr::AbbrevMemoRef::nil(),
+        };
+        let mut items = Vec::new();
+        for _ in 0..depth {
+            items = vec![module("M", 1, items), value("v", 2, 0)];
+        }
+        (detached(vec![(node, GENERIC_LEVEL)], Vec::new()), items)
+    }
+
+    /// The scope of the module that the type of each value names, and that of
+    /// the module beside the value, by value.
+    fn named_and_nearest(segment: &Segment) -> Vec<(u32, u32)> {
+        let pools = &segment.signature;
+        let mut graph = segment.graph();
+        let mut out = Vec::new();
+        for (at, item) in pools.ordered_items.iter().enumerate() {
+            if item.kind != SignatureKind::Value {
+                continue;
+            }
+            let root = pools.roots[pools.values[item.declaration as usize].ty as usize];
+            let base = graph.instance(segment.templates[root.template as usize]);
+            let ty = match root.ty.0 & RELATIVE {
+                0 => root.ty,
+                _ => Ty(base.0 + (root.ty.0 & !RELATIVE)),
+            };
+            let PathRow::Dot { parent, .. } = pools.paths[graph.nodes[ty.0 as usize].a as usize]
+            else {
+                panic!("a path below a module")
+            };
+            let PathRow::Ident(root) = pools.paths[parent as usize] else {
+                panic!("an identifier")
+            };
+            let beside = pools.identifiers[pools.ordered_items[at - 1].ident as usize].scope;
+            out.push((pools.identifiers[root as usize].scope, beside));
+        }
+        out
+    }
+
+    /// One node that two signatures share names the module of each.
+    #[test]
+    fn an_identifier_belongs_to_the_nearest_binder_of_its_stamp() {
+        let (graph, signature) = copies_inside_each_other(3);
+        let names = RwLock::new(AHashMap::default());
+        let segment = from_old(input(&graph, &signature, &names));
+        let found = named_and_nearest(&segment);
+        assert_eq!(found.len(), 3);
+        for (named, nearest) in &found {
+            assert_eq!(named, nearest);
+        }
+        assert_ne!(found[0].0, found[1].0);
+        // After the scope of an inner binder, the outer one is found again.
+        let mut items = signature;
+        items.push(value("after", 3, 0));
+        let segment = from_old(input(&graph, &items, &names));
+        let pools = &segment.signature;
+        let outer = pools.identifiers[pools.ordered_items[0].ident as usize].scope;
+        let named = (pools.identifiers.iter())
+            .filter(|row| row.stamp == 1 && row.scope == outer)
+            .count();
+        assert_eq!(named, 2, "the binder, and the one node both values share");
+    }
+
+    /// Outside every binder of a stamp that has several, it names none of them.
+    #[test]
+    fn a_stamp_with_two_binders_names_neither_from_outside() {
+        let (graph, _) = copies_inside_each_other(0);
+        let copy = |name, stamp| module(name, stamp, vec![module("M", 1, Vec::new())]);
+        let signature = vec![copy("A", 5), copy("B", 6), value("v", 2, 0)];
+        let names = RwLock::new(AHashMap::default());
+        let segment = from_old(input(&graph, &signature, &names));
+        let rows = &segment.signature.identifiers;
+        let scopes: Vec<u32> = (rows.iter())
+            .filter(|row| row.stamp == 1)
+            .map(|row| row.scope)
+            .collect();
+        assert_eq!(scopes.len(), 3);
+        assert_eq!(scopes.iter().filter(|&&scope| scope == NONE).count(), 1);
+    }
+
+    /// Two reads of each node a unit with one binder a stamp has one of, whatever
+    /// the depth: the binder is not searched for through the scopes.
+    #[test]
+    fn ten_thousand_binders_of_one_stamp_are_found_in_linear_steps() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let names = RwLock::new(AHashMap::default());
+                let visits = |depth: usize| {
+                    let (graph, signature) = copies_inside_each_other(depth);
+                    let mut result = None;
+                    let count =
+                        steps::scope(|| result = Some(run(input(&graph, &signature, &names))));
+                    let (segment, visits) = result.unwrap();
+                    assert_eq!(segment.signature.values.len(), depth);
+                    // Freed from the outside in: its drop recurses otherwise.
+                    let mut items = signature;
+                    while let Some(SignatureItem::SigModule(_, declaration, _)) =
+                        items.into_iter().next()
+                    {
+                        let ModuleType::MtySignature(inner) = declaration.md_type else {
+                            unreachable!()
+                        };
+                        items = std::sync::Arc::into_inner(inner).unwrap();
+                    }
+                    (visits.count, count)
+                };
+                let (small, large) = (visits(1_000), visits(10_000));
+                assert_eq!((small.0, large.0), (1_000, 10_000));
+                assert!(large.1 <= 10 * small.1 + 10, "{small:?} {large:?}");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

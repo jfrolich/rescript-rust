@@ -28,7 +28,6 @@ impl<'a> Walker<'a> {
         finally: ErrorKind,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        self.w.rows.unbridged = true;
         if walk.flags & IN_LOOP == 0 {
             let loc = self.location(node);
             let kind = if walk.flags & IN_FINALLY == 0 {
@@ -44,9 +43,8 @@ impl<'a> Walker<'a> {
     /// `Pexp_while` (3396-3415). State 0 is the condition, 1 the body. One node
     /// and [`Walker::statement`].
     pub(super) fn enter_while(&mut self, node: ExprIdx, condition: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::While, walk);
-        let bool = self.nullary(BOOL);
+        let bool = self.predef(BOOL);
         self.child(condition, walk.expect(bool))
     }
 
@@ -78,9 +76,8 @@ impl<'a> Walker<'a> {
     /// body. A node a bound, one for the index, [`Walker::index`] and
     /// [`Walker::statement`].
     pub(super) fn enter_for(&mut self, node: ExprIdx, low: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::For, walk);
-        let int = self.nullary(INT);
+        let int = self.predef(INT);
         self.child(low, walk.expect(int))
     }
 
@@ -95,7 +92,7 @@ impl<'a> Walker<'a> {
         self.w.frames[frame].state += 1;
         match open.state {
             0 => {
-                let int = self.nullary(INT);
+                let int = self.predef(INT);
                 Ok(self.child(high, open.walk.expect(int)))
             }
             1 => {
@@ -111,7 +108,6 @@ impl<'a> Walker<'a> {
     /// collection, 1 the body. [`Walker::element_of`], [`Walker::index`] and
     /// [`Walker::statement`].
     pub(super) fn enter_for_of(&mut self, node: ExprIdx, collection: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::ForOf, walk);
         self.child(collection, walk.infer())
     }

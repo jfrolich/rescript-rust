@@ -3,14 +3,16 @@
 //! field and the binders, which the parse tree has not.
 
 use super::super::super::graph::NONE;
-use super::super::super::pattern::{FIELD_OPTIONAL, Pat, PatConstant, REST};
+use super::super::super::name_table::Name;
+use super::super::super::pattern::{FIELD_OPTIONAL, Pat, PatConstant, PatKind, REST, TYPE_SPREAD};
 use super::super::super::scope::Binder;
 use super::super::forms::{self, PatForm, asked};
 use super::builder::{Builder, noloc};
 use crate::parse_arena::{LidentIdx, LocIdx, Located};
 use crate::parser::ast::ClosedFlag;
 use crate::types::LabelDescription;
-use crate::types::typecore::parse_bigint_literal;
+use crate::types::typecore::{parse_bigint_literal, record_rest_excluded_labels};
+use crate::types::typedtree::RowDescRef;
 use crate::types::typedtree::{
     Constant, DictPatternEntry, IntervalBound, Pattern, PatternDesc, RecordPatternRest, TPatIdx,
 };
@@ -34,6 +36,10 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     crate::tc::steps::tick();
                     self.pat_tasks.push(PatTask::Leave(row));
                     let pat = self.held.w.pats.rows[row as usize];
+                    if pat.kind == PatKind::Or && pat.flags & TYPE_SPREAD != 0 {
+                        let loc = LocIdx(self.held.w.pats.locs[row as usize]);
+                        self.type_pattern = self.parsed.ghost_location(loc);
+                    }
                     let (count, _) = self.parts(pat);
                     for at in (0..count).rev() {
                         let part = self.part(pat, at);
@@ -46,7 +52,14 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     let first = made.len() - self.parts(pat).0;
                     let desc = self.pattern_desc(pat, &made[first..]);
                     let ty = self.types.convert(pat.ty);
-                    let loc = LocIdx(self.held.w.pats.locs[row as usize]);
+                    // Nobody wrote what is in `#...t`: its tags and the or-patterns of
+                    // them stand where it does, the arguments nowhere (`build_or_pat`,
+                    // compiler/ml/typecore.ml:687, 708-737). No `#...t` is in another.
+                    let loc = match self.held.w.pats.locs[row as usize] {
+                        NONE if pat.kind == PatKind::Any => LocIdx(0),
+                        NONE => self.type_pattern,
+                        loc => LocIdx(loc),
+                    };
                     let pattern = Pattern::new(desc, loc, ty, self.env);
                     self.pats = made;
                     self.pats.truncate(first);
@@ -62,9 +75,11 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         match asked(forms::pattern(pat)) {
             PatForm::Any | PatForm::Variable | PatForm::Constant | PatForm::Interval => (0, 1),
             PatForm::Alias => (1, 1),
-            PatForm::Tuple | PatForm::Construct | PatForm::Array | PatForm::Or => {
-                (self.held.w.pats.children(pat).1, 1)
-            }
+            PatForm::Variant
+            | PatForm::Tuple
+            | PatForm::Construct
+            | PatForm::Array
+            | PatForm::Or => (self.held.w.pats.children(pat).1, 1),
             PatForm::Record => (self.held.w.pats.children(pat).1, 2),
             PatForm::Dict => (self.held.w.pats.children(pat).1, 3),
         }
@@ -137,17 +152,30 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                 }
                 PatternDesc::Tpat_dict(entries)
             }
+            PatForm::Variant => {
+                let tag = self.held.scopes.names.text(Name(pat.a)).to_string();
+                PatternDesc::Tpat_variant(tag, children.first().copied(), RowDescRef(0))
+            }
             PatForm::Or => PatternDesc::Tpat_or(children[0], children[1], None),
         }
     }
 
-    /// The `...rest` of a record. The names left out are those of the fields written; a
-    /// record of a constructor, whose tag is one more, declines. O(fields).
+    /// The `...rest` of a record. The names left out are those of the fields written, and
+    /// the tag's of an inline record. O(fields), and a binary search.
     fn record_rest(
         &mut self,
         pat: Pat,
         fields: &[(Located<LidentIdx>, Arc<LabelDescription>, TPatIdx, bool)],
     ) -> RecordPatternRest {
+        let constructor = self
+            .types
+            .constructor(pat.ty)
+            .and_then(|record| self.inline(record));
+        let tag = constructor.and_then(|constructor| self.descriptions.tag_field(&constructor));
+        let written = fields
+            .iter()
+            .map(|(_, label, _, _)| label.lbl_runtime_name.to_string())
+            .collect();
         let binder = Binder(pat.a);
         let rest_ident = self.types.ident(binder);
         let rest_loc = LocIdx(self.held.scopes.binders.loc[pat.a as usize]);
@@ -161,10 +189,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             },
             rest_ident,
             rest_type: self.types.convert(ty),
-            excluded_runtime_labels: fields
-                .iter()
-                .map(|(_, label, _, _)| label.lbl_runtime_name.to_string())
-                .collect(),
+            excluded_runtime_labels: record_rest_excluded_labels(written, tag),
         }
     }
 

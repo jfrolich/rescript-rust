@@ -85,7 +85,8 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        let ty = self.annot.transl_type_scheme(value.pval_type)?;
+        let ty = self.annot.transl_type_scheme(value.pval_type);
+        let ty = self.annotated(ty)?;
         let mut kind = match value.pval_prim {
             None => BinderKind::Let,
             Some(_) => BinderKind::RelativeExternal,

@@ -1164,6 +1164,11 @@ pub fn compile(
                                 || msg.interface_result.as_ref().is_some_and(|r| r.is_err());
                             if module_failed {
                                 progress = CompileProgress::HadErrors;
+                                build_command_state_ref
+                                    .module_registry
+                                    .lock()
+                                    .unwrap()
+                                    .give_up_backend_facts(&msg.module_name);
                             }
 
                             let finished_name = msg.module_name.clone();
@@ -1505,9 +1510,6 @@ pub fn compile(
                 module.compile_dirty = false;
                 if is_compiled && !registry_only.contains(&module_name) {
                     build_state.written_modules.insert(module_name.clone());
-                    if let Some(started) = build_state.build_run.started_at() {
-                        build_state.js_confirmed_at.insert(module_name.clone(), started);
-                    }
                 }
             }
 
@@ -1575,7 +1577,6 @@ pub fn compile(
     // A module whose JS output could not be written must be recompiled next
     // time, exactly as when the write still happened on the worker.
     for (module_name, err) in js_write_failures {
-        build_state.js_confirmed_at.remove(&module_name);
         build_state.written_modules.remove(&module_name);
         if let Some(module) = build_state.build_state.modules.get_mut(&module_name) {
             module.compile_dirty = true;
@@ -2304,17 +2305,7 @@ fn js_output_path_for_spec(
     root_config: &config::Config,
     spec: &config::PackageSpec,
 ) -> PathBuf {
-    let suffix = root_config.get_suffix(spec);
-    if spec.in_source {
-        let source_abs = helpers::ocaml_absname(&Path::new(&package.path).join(source_file_path));
-        helpers::get_source_file_from_rescript_file(&source_abs, &suffix)
-    } else {
-        let js_relative = helpers::get_source_file_from_rescript_file(source_file_path, &suffix);
-        Path::new(&package.path)
-            .join("lib")
-            .join(spec.get_out_of_source_dir())
-            .join(js_relative)
-    }
+    super::roots::OutputLayout::of(root_config, spec).output(&package.path, source_file_path)
 }
 
 /// The `-bs-package-output` specs every package of the build compiles with:
@@ -4076,7 +4067,8 @@ fn compile_module_in_process_to_js_boundary(
         AHashMap::new(),
         Default::default(),
         is_runtime,
-    );
+    )
+    .without_backend_facts();
 
     // For .resi + .res, we need the .resi to be in the registry before compiling .res.
     // Build a local registry that includes the .resi result (if any).
@@ -4302,20 +4294,19 @@ fn compile_module_in_process_to_js_boundary(
 
     let pre_js = match pre_js {
         Ok(Ok(mut result)) => {
-            // What the backend reads besides the type checker: the modules
-            // the generated code may require.
+            // What the backend reads besides the type checker.
             let mut loaded_units = std::mem::take(&mut result.loaded_units);
             let mut reads = PendingReads {
                 resolved: local_registry.resolve_signature_reads(std::mem::take(&mut result.unit_reads)),
                 module_level: Vec::new(),
             };
-            for module_id in &result.possible_required_modules {
-                reads.module_level.push(module_id.id.name_atom());
-                loaded_units.push(module_id.id.name().to_string());
+            for unit in result.backend_units() {
+                reads.module_level.push(unit);
+                loaded_units.push(unit.as_str().to_string());
             }
             build_command_state.record_loaded_units(module_name, loaded_units, reads);
             if !result.warned_files.is_empty() {
-                let files = result.warned_files.drain(..).map(PathBuf::from);
+                let files = result.warned_files.drain(..).map(PointedFile::read_now);
                 build_command_state.add_pointed_files(module_name, files);
             }
             result.warnings.insert_str(0, &interface_warnings);
@@ -4384,16 +4375,18 @@ fn compile_module_in_process_to_js_boundary(
     // build dependencies.
     let needed_modules = scheduler_hooks
         .map(|hooks| {
-            let mut needed = pre_js
-                .possible_required_modules
-                .iter()
-                .map(|module_id| module_id.id.name())
-                .filter(|name| *name != module_name && hooks.compile_universe.contains(*name))
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            needed.sort();
-            needed.dedup();
-            needed
+            // The runtime's embedded units and prebuilt packages depend on no
+            // unit of this build.
+            let in_this_build = |unit: &str| {
+                build_state
+                    .get_module(unit)
+                    .is_some_and(|module| !build_state.packages[&module.package_name].prebuilt)
+            };
+            registry.running_units_behind(
+                pre_js.backend_units(),
+                |unit| unit != module_name && hooks.compile_universe.contains(unit),
+                |unit| unit != module_name && in_this_build(unit),
+            )
         })
         .unwrap_or_default();
 
@@ -4486,12 +4479,12 @@ fn finish_in_process_js_inner(
         // No code is generated: the module keeps the JS metadata of the last
         // build that generated its code (see `recorded_js_metadata`).
         let recorded = super::incremental::recorded_js_metadata(build_command_state, &module_name);
-        let (is_pure, constants, arities, lambdas) = match recorded {
-            Some(info) => (
-                info.is_pure,
-                Arc::unwrap_or_clone(info.cmj_export_constants),
-                Arc::unwrap_or_clone(info.cmj_export_arities),
-                Arc::unwrap_or_clone(info.cmj_export_lambdas),
+        let (is_pure, constants, arities, lambdas) = match recorded.and_then(|info| info.backend_facts) {
+            Some(facts) => (
+                facts.is_pure,
+                Arc::unwrap_or_clone(facts.cmj_export_constants),
+                Arc::unwrap_or_clone(facts.cmj_export_arities),
+                Arc::unwrap_or_clone(facts.cmj_export_lambdas),
             ),
             None => (false, AHashMap::new(), AHashMap::new(), Default::default()),
         };
@@ -4617,7 +4610,10 @@ fn finish_in_process_js_inner(
             registry_updates,
         });
     }
-    let mapped_files = compile_result.mapped_files.drain(..).map(PathBuf::from);
+    let mapped_files = compile_result
+        .mapped_files
+        .drain(..)
+        .map(PointedFile::read_now);
     build_command_state.add_pointed_files(&module_name, mapped_files);
 
     // A configured JS suffix can share the genType path. That write can

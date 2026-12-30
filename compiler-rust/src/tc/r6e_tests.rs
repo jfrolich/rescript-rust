@@ -51,6 +51,7 @@ impl File {
             },
             has_interface: false,
             keep_locations: true,
+            transparent_modules: false,
             warnings: &UNSET,
             opens: Opens {
                 nopervasives: true,
@@ -194,6 +195,15 @@ const PROGRAMS: &[(&str, bool)] = &[
         true,
     ),
     ("@taggedTemplate external a: int => int = \"a\"", false),
+    // `@gentype.import` does, in both spellings.
+    (
+        "@gentype.import(\"./x\") external a: int => int = \"%identity\"",
+        false,
+    ),
+    (
+        "@genType.import(\"./x\") external a: int => int = \"%identity\"",
+        false,
+    ),
     // An attribute that no external may have.
     (
         "@val @ocaml.deprecated(\"d\") external a: int => int = \"a\"",

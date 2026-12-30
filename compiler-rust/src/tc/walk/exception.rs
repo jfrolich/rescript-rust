@@ -1,7 +1,9 @@
 //! Exceptions: declared, rebound and local (CHECKER_REWRITE.md 10.22, decisions
 //! 129 and 130). (R5b-6)
 
-use super::super::decl::{DeprecatedException, MEMBER_ARGS_SHIFT, MEMBER_WARNS, OPEN};
+use super::super::decl::{
+    DeprecatedException, MEMBER_ARGS_SHIFT, MEMBER_FIELDS, MEMBER_INLINE, MEMBER_WARNS, OPEN,
+};
 use super::super::graph::NONE;
 use super::super::report::reason_of;
 use super::super::scope::Binder;
@@ -18,7 +20,7 @@ impl<'a> Walker<'a> {
     /// the member row of the exception. The type variables named before are
     /// forgotten (1899), and the ones its arguments name must be known, so `'a` and
     /// `_` are errors there; a row or an object that is open has one without a name
-    /// (1909). An inline record declines (R6e), and a stated result (R6c).
+    /// (1909). A stated result declines (R6c).
     ///
     /// The scope of its attributes is around all of it (1797).
     ///
@@ -39,16 +41,66 @@ impl<'a> Walker<'a> {
         let (types, len) = match &declared.pext_kind {
             ExtensionConstructorKind::Pext_rebind(lid) => {
                 let member = self.rebound(lid)?;
+                // Its own instance of the types (typedecl.ml:1704, 1898-1918).
                 let row = self.decls.members[member as usize];
-                let exception = self.exception_row(declared, row.types, row.types().len())?;
+                // The labels of its inline record, whose types follow.
+                let (arguments, fields) = if row.flags & MEMBER_INLINE != 0 {
+                    let foreign = self.annot.st.foreign.exception_of(member);
+                    let published = foreign.map(|exception| {
+                        let segment = &self.annot.scopes.units[exception.unit as usize].segment;
+                        let first =
+                            super::super::foreign::first_label(segment, exception.extension);
+                        [exception.unit, first]
+                    });
+                    let (types, first) =
+                        self.decls.copied_fields(&mut self.annot, member, published);
+                    (types, Some(first))
+                } else {
+                    (row.types(), None)
+                };
+                let mut copies = std::mem::take(&mut self.decls.uses.copies);
+                copies.clear();
+                self.annot.c.g.begin_def();
+                let arguments = &self.decls.types[arguments];
+                (self.annot.c).instance_constructor(arguments, row.result, &mut copies);
+                self.annot.c.g.end_def();
+                let types = self.decls.types.len();
+                for ty in copies.drain(..) {
+                    #[cfg(test)]
+                    super::super::steps::tick();
+                    self.annot.c.generalize(ty);
+                    self.decls.types.push(ty);
+                }
+                self.decls.uses.copies = copies;
+                let len = self.decls.types.len() - types;
+                let exception = self.exception_row(declared, types as u32, len, fields)?;
                 self.w.rows.rebinds.push([exception, member, lid.loc.0]);
                 return Ok(exception);
             }
             ExtensionConstructorKind::Pext_decl(_, Some(_)) => {
                 return Err(Stop::Declined(Declined::GadtMatch));
             }
-            ExtensionConstructorKind::Pext_decl(ConstructorArguments::Pcstr_record(_), None) => {
-                return Err(Stop::Declined(Declined::InlineRecord));
+            ExtensionConstructorKind::Pext_decl(
+                ConstructorArguments::Pcstr_record(labels),
+                None,
+            ) => {
+                self.annot.c.g.begin_def();
+                self.decls.fields.clear();
+                let payload = self
+                    .decls
+                    .payload(&mut self.annot, NONE, labels, true)
+                    .map_err(|stop| self.payload_refused(stop));
+                let (len, _) = payload?;
+                self.annot.c.g.end_def();
+                let types = self.decls.types.len() - len as usize;
+                for &ty in &self.decls.types[types..] {
+                    self.annot.c.generalize(ty);
+                }
+                let fields = self.decls.fields.pop().map(|row| row[1]);
+                if let Some(first) = fields {
+                    self.decls.keep_labels(first, labels);
+                }
+                return self.exception_row(declared, types as u32, len as usize, fields);
             }
             ExtensionConstructorKind::Pext_decl(
                 ConstructorArguments::Pcstr_tuple(arguments),
@@ -62,24 +114,42 @@ impl<'a> Walker<'a> {
                 for &argument in arguments {
                     #[cfg(test)]
                     super::super::steps::tick();
-                    let ty = self.annot.transl_simple_type(argument, true)?;
+                    let ty = self.annot.transl_simple_type(argument, true);
+                    let ty = self.annotated(ty)?;
                     self.decls.types.push(ty);
                 }
                 self.annot.c.g.end_def();
                 for &ty in &self.decls.types[types..] {
                     self.annot.c.generalize(ty);
                 }
-                if !self.decls.no_variable(self.annot.c, types)? {
+                if !self
+                    .decls
+                    .no_variable(self.annot.c, &self.annot.st.foreign, types)?
+                {
                     let kind = ErrorKind::UnboundVariableInExtension;
                     return Err(self.refuse(kind, declared.pext_loc.0, NONE));
                 }
                 (types as u32, arguments.len())
             }
         };
-        self.exception_row(declared, types, len)
+        self.exception_row(declared, types, len, None)
     }
 
-    /// The row of an exception whose `len` types start at `types`. An attribute is
+    /// The error of an inline record, which the declarations keep for a group of types:
+    /// that of an exception is the unit's. O(1).
+    #[cold]
+    fn payload_refused(&mut self, stop: Stop) -> Stop {
+        match (stop, self.decls.refused.take()) {
+            (Stop::Error, Some(error)) => self.refuse(error.kind, error.loc, error.a),
+            (stop, _) => {
+                debug_assert_ne!(stop, Stop::Error, "a label is refused with its kind");
+                stop
+            }
+        }
+    }
+
+    /// The row of an exception whose `len` types start at `types`, those of the labels
+    /// from row `fields` on when it has an inline record (`Decls::lift`). An attribute is
     /// its own: `F` of `exception F = E` has none of `E`'s. A `@deprecated` that is a
     /// record without a `reason` does not warn (`deprecated_of_attrs_with_migrate`,
     /// compiler/ml/builtin_attributes.ml:68-112). O(attributes) and the payload.
@@ -88,6 +158,7 @@ impl<'a> Walker<'a> {
         declared: &ExtensionConstructor,
         types: u32,
         len: usize,
+        fields: Option<u32>,
     ) -> Result<u32, Stop> {
         let arena = self.annot.arena;
         let mut flags = (len as u32) << MEMBER_ARGS_SHIFT;
@@ -95,7 +166,23 @@ impl<'a> Walker<'a> {
             flags |= super::super::foreign::attribute_flag(arena.get_string(attribute.txt));
         }
         let name = self.name(declared.pext_name.txt);
+        if fields.is_some() {
+            flags |= MEMBER_FIELDS;
+        }
         let member = self.decls.exception(name, types, flags);
+        if let Some(first) = fields {
+            self.decls
+                .lift(&mut self.annot, member, first, [false, false], None);
+            // `closed_extension_constructor` (compiler/ml/typedecl.ml:1909-1911). `'a` and
+            // `_` are refused where they are written; a spread gives a variable when
+            // its record has a parameter and the type written has no argument for it.
+            // The parameters of the inline record are the variables of its fields.
+            let inline = self.decls.inline_type(&self.annot.c.g, member);
+            if self.annot.c.types.info(inline).arity != 0 {
+                let loc = declared.pext_loc.0;
+                return Err(self.refuse(ErrorKind::UnboundVariableInExtension, loc, NONE));
+            }
+        }
         if flags & MEMBER_WARNS != 0 {
             match reason_of(arena, &declared.pext_attributes)? {
                 Some((text, migrates)) => {
@@ -167,7 +254,6 @@ impl<'a> Walker<'a> {
         below: ExprIdx,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        self.w.rows.unbridged = true;
         let member = self.exception(declared)?;
         self.push_frame(node, FrameKind::LetException, walk);
         self.w.frames.last_mut().expect("just pushed").state = member;

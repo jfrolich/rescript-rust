@@ -372,7 +372,9 @@ impl Drop for ModuleView {
 impl FrozenExport for ModuleView {
     fn rewrite_handles(&mut self, map: &impl SignatureRefMap) {
         if self.parent.is_some() {
-            // An alias view declares what its signature holds: one list.
+            // An alias view, and a child whose module type is a name, declare
+            // what the signature holds: one list, created by the build. So is
+            // each module type of it that a child of this view expands to.
             let declared_is_signature = Arc::ptr_eq(&self.raw, &self.signature);
             if declared_is_signature {
                 self.raw = Arc::new(Vec::new());
@@ -380,6 +382,7 @@ impl FrozenExport for ModuleView {
             self.signature.rewrite_handles(map);
             if declared_is_signature {
                 self.raw = self.signature.clone();
+                self.expansions.rewrite_handles(map);
             }
         }
         for value in self.values.iter_mut().flatten() {

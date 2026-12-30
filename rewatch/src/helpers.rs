@@ -6,7 +6,7 @@ use anyhow::anyhow;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type StdErr = String;
 
@@ -369,6 +369,70 @@ pub fn get_ast_path(source_file: &Path) -> PathBuf {
     PathBuf::from(format!("{basename}{extension}"))
 }
 
+/// How long the clock of a file system may stand still. Linux takes file times
+/// from a clock that moves every 1 to 10 ms, Windows from one of up to 15.6 ms.
+const CLOCK_TICK: Duration = Duration::from_millis(16);
+/// The same for a file system that keeps whole seconds; FAT keeps every second
+/// one.
+const COARSE_CLOCK_TICK: Duration = Duration::from_secs(2);
+
+/// What a file's modification time says about writes after it is read.
+#[derive(Debug, PartialEq, Eq)]
+enum ClockGap {
+    /// The clock has moved on: a later write gives the file another time.
+    Passed,
+    /// It will have after this long.
+    Wait(Duration),
+    /// It has not, and waiting would take seconds.
+    Unknown,
+}
+
+fn clock_gap(modified: SystemTime, now: SystemTime) -> ClockGap {
+    // A time ahead of the clock is not one a write gives now.
+    let Ok(age) = now.duration_since(modified) else {
+        return ClockGap::Passed;
+    };
+    let whole_seconds = modified
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|since| since.subsec_nanos() == 0);
+    if whole_seconds {
+        if age < COARSE_CLOCK_TICK {
+            ClockGap::Unknown
+        } else {
+            ClockGap::Passed
+        }
+    } else {
+        CLOCK_TICK
+            .checked_sub(age)
+            .filter(|rest| !rest.is_zero())
+            .map_or(ClockGap::Passed, ClockGap::Wait)
+    }
+}
+
+/// The time to record for a file whose modification time is `modified` and
+/// that is read after this call: every write after the read gives the file
+/// another time. For a file written just now this waits for the clock, at most
+/// [`CLOCK_TICK`]. `None` when the file system keeps whole seconds and the
+/// file was written in the current ones: nothing recorded may then say that the
+/// file is as it was read. Git treats such entries of its index the same way.
+/// Cost: O(1), one look at the clock.
+pub fn time_before_read(modified: SystemTime) -> Option<SystemTime> {
+    match clock_gap(modified, SystemTime::now()) {
+        ClockGap::Passed => Some(modified),
+        ClockGap::Wait(rest) => {
+            std::thread::sleep(rest);
+            Some(modified)
+        }
+        ClockGap::Unknown => None,
+    }
+}
+
+/// Whether a file of this modification time was last written well before
+/// `time`. Cost: O(1).
+pub fn written_before(modified: SystemTime, time: SystemTime) -> bool {
+    modified < time && clock_gap(modified, time) == ClockGap::Passed
+}
+
 pub fn get_system_time() -> u128 {
     let start = SystemTime::now();
     let since_the_epoch = start.duration_since(UNIX_EPOCH).expect("Time went backwards");
@@ -481,6 +545,39 @@ mod test {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A time says that a file is as it was read only once a write would give
+    /// it another one.
+    #[test]
+    fn a_time_is_recorded_when_the_clock_has_passed_it() {
+        let at = |millis| UNIX_EPOCH + Duration::from_millis(millis);
+        let fine = at(1_700_000_000_123);
+        let after = |millis| fine + Duration::from_millis(millis);
+        assert_eq!(clock_gap(fine, fine), ClockGap::Wait(CLOCK_TICK));
+        assert_eq!(
+            clock_gap(fine, after(6)),
+            ClockGap::Wait(Duration::from_millis(10))
+        );
+        assert_eq!(clock_gap(fine, after(16)), ClockGap::Passed);
+        // A file system that keeps whole seconds.
+        let whole = at(1_700_000_000_000);
+        assert_eq!(clock_gap(whole, at(1_700_000_001_999)), ClockGap::Unknown);
+        assert_eq!(clock_gap(whole, at(1_700_000_002_000)), ClockGap::Passed);
+        // Ahead of the clock, as `touch` can make it.
+        assert_eq!(clock_gap(after(1), fine), ClockGap::Passed);
+
+        assert!(written_before(fine, after(16)));
+        assert!(!written_before(fine, after(15)) && !written_before(fine, fine));
+        assert!(!written_before(after(1), fine));
+
+        // Waiting is over when the time is given, so a write from then on has
+        // another time.
+        let now = SystemTime::now();
+        if let Some(recorded) = time_before_read(now) {
+            assert_eq!(recorded, now);
+            assert!(written_before(now, SystemTime::now()));
+        }
+    }
 
     #[test]
     fn asts_are_flat_in_the_artifact_directory() {

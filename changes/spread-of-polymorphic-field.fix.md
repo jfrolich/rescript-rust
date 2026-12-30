@@ -1,0 +1,1 @@
+- Spreading a record no longer mixes up a type parameter with the variable of a polymorphic field of the same name: with `type r<'z> = {w: 'z, u: 'z. 'z => 'z}`, a use of `u` through `{...r<int>}` crashed the compiler or was refused.

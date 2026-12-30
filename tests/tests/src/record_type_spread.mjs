@@ -22,6 +22,17 @@ let DeepSub = {
   }
 };
 
+function ownSpread_identity(x) {
+  return x;
+}
+
+let ownSpread = {
+  value: 1,
+  identity: ownSpread_identity
+};
+
+let ownIdentity = ownSpread_identity("");
+
 let Original = {};
 
 let inner = {
@@ -81,6 +92,11 @@ let v3 = {
   d: undefined
 };
 
+let swappedSpread = {
+  first: 1,
+  second: "b"
+};
+
 let Alias;
 
 let throughAlias = {
@@ -102,6 +118,9 @@ export {
   v1,
   v2,
   v3,
+  swappedSpread,
+  ownSpread,
+  ownIdentity,
   Original,
   Alias,
   throughAlias,
@@ -111,4 +130,4 @@ export {
   KindsAlias,
   sameKind,
 }
-/* No side effect */
+/* ownIdentity Not a pure module */

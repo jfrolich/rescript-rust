@@ -265,10 +265,6 @@ pub struct BuildState {
     pub packages: AHashMap<String, Package>,
     pub module_names: AHashSet<String>,
     pub deleted_modules: AHashSet<String>,
-    /// The output files each package's previous build recorded (see
-    /// `state_db::META_OUTPUTS`), read before a compiler or configuration
-    /// change cleans the package's build state.
-    pub recorded_outputs: AHashMap<String, AHashSet<String>>,
     pub compiler_info: CompilerInfo,
     pub deps_initialized: bool,
     pub source_map_command: SourceMapCommand,
@@ -296,6 +292,35 @@ pub enum BuildRun {
     StoppedAtParse { started_at: std::time::SystemTime },
     /// Finished without errors.
     Succeeded { started_at: std::time::SystemTime },
+}
+
+/// A file that a module's warnings or source map give places in.
+#[derive(Debug, Clone)]
+pub struct PointedFile {
+    pub path: PathBuf,
+    /// Its recorded modification time, for a module this build did not write;
+    /// `None` when this build read the file.
+    pub recorded: Option<i64>,
+}
+
+impl PointedFile {
+    pub fn read_now(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            recorded: None,
+        }
+    }
+
+    /// The files of a recorded row (`ModuleRow::pointed_files`).
+    pub fn recorded(row: Option<&str>) -> impl Iterator<Item = Self> + '_ {
+        row.into_iter().flat_map(str::lines).filter_map(|line| {
+            let (time, path) = line.split_once(' ')?;
+            Some(Self {
+                path: PathBuf::from(path),
+                recorded: Some(time.parse().ok()?),
+            })
+        })
+    }
 }
 
 impl BuildRun {
@@ -399,7 +424,7 @@ pub struct BuildCommandState {
     pub loaded_units: Mutex<AHashMap<String, AHashSet<rescript_compiler::name::Name>>>,
     /// The other files the kept warnings and the source maps of a module give places
     /// in, for the modules with any: a change to one makes them out of date.
-    pub pointed_files: Mutex<AHashMap<String, Vec<PathBuf>>>,
+    pub pointed_files: Mutex<AHashMap<String, Vec<PointedFile>>>,
     // What the last compile of a module read of other units (see
     // `rescript_compiler::cmi::item_deps`), resolved when the build is
     // recorded.
@@ -450,13 +475,9 @@ pub struct BuildCommandState {
     // The parse warnings of the latest parse of each source file, saved so a
     // build that parses nothing can report them again.
     pub parse_warnings: ParseWarnings,
-    // When each module's JavaScript was last known to be up to date: the start
-    // of the build that compiled it. Identical output is not rewritten, so the
-    // file's own modification time can be older (see `incremental`).
-    pub js_confirmed_at: AHashMap<String, std::time::SystemTime>,
     /// The incremental build's file facts, kept from the no-op check for the
-    /// plan (see `incremental::module_times`).
-    pub module_times: Option<AHashMap<String, super::incremental::ModuleTimes>>,
+    /// plan (see `incremental::module_inputs`).
+    pub module_inputs: Option<AHashMap<String, super::incremental::ModuleInputs>>,
 }
 
 impl std::fmt::Debug for BuildCommandState {
@@ -509,7 +530,6 @@ impl BuildState {
             modules: AHashMap::new(),
             packages,
             deleted_modules: AHashSet::new(),
-            recorded_outputs: AHashMap::new(),
             compiler_info: compiler,
             deps_initialized: false,
             source_map_command,
@@ -587,8 +607,7 @@ impl BuildCommandState {
             incremental_plan: false,
             build_run: BuildRun::NotStarted,
             parse_warnings: Mutex::new(AHashMap::new()),
-            js_confirmed_at: AHashMap::new(),
-            module_times: None,
+            module_inputs: None,
         }
     }
 
@@ -738,7 +757,7 @@ impl BuildCommandState {
 
     /// Add `files` to [`Self::pointed_files`] of `module_name`, each once.
     /// Cost: O(files known of the module) a file; no lock without one.
-    pub fn add_pointed_files(&self, module_name: &str, files: impl Iterator<Item = PathBuf>) {
+    pub fn add_pointed_files(&self, module_name: &str, files: impl Iterator<Item = PointedFile>) {
         let mut files = files.peekable();
         if files.peek().is_none() {
             return;
@@ -746,7 +765,7 @@ impl BuildCommandState {
         let mut pointed_files = self.pointed_files.lock().unwrap();
         let known = pointed_files.entry(module_name.to_string()).or_default();
         for file in files {
-            if !known.contains(&file) {
+            if !known.iter().any(|known| known.path == file.path) {
                 known.push(file);
             }
         }
@@ -876,7 +895,7 @@ impl std::ops::DerefMut for BuildCommandState {
 #[derive(Debug, Default)]
 pub struct PendingReads {
     pub resolved: rescript_compiler::cmi::item_deps::ResolvedReads,
-    /// Units read only at module level (the modules the generated code may
-    /// require).
+    /// Units read only at module level: those the JS backend may ask about
+    /// (`InProcessPreJsCompileResult::backend_units`).
     pub module_level: Vec<rescript_compiler::name::Name>,
 }

@@ -3,10 +3,10 @@
 //! here is about names; the walk over the items is the caller's.
 
 use super::name_table::Name;
-use super::names::{ModuleShape, PathError};
+use super::names::{ModuleShape, PathError, READ_WEAK};
 use super::scope::{
     Binder, BinderKind, DEPRECATED, Found, HIDDEN, JsField, Key, NONE, Namespace, OPEN_OVERRIDE,
-    POSITIVE, Scopes, TableId, UnitSource,
+    POSITIVE, Resolved, Scopes, TableId, UnitSource,
 };
 use crate::js_ir::printer::convert_ident_cow;
 
@@ -82,6 +82,11 @@ impl Scopes {
     /// The modules of the path are used and `N` stands for the last one; what
     /// that is is asked when a member of `N` is. `modules` is scratch. The cost
     /// of [`Scopes::lookup_path`] and [`Scopes::use_modules`], and 2 steps.
+    ///
+    /// Below `-no-alias-deps` a unit that is only given a name is not read: nothing is said of
+    /// its deprecation, and a change of it is none of this unit (`check_pers_struct`,
+    /// compiler/ml/env.ml:1136). It is read when a member of `N` is
+    /// ([`Scopes::module_shape`]).
     pub fn bind_alias(
         &mut self,
         item: ModuleItem,
@@ -90,6 +95,19 @@ impl Scopes {
         modules: &mut Vec<Found>,
         source: &mut dyn UnitSource,
     ) -> Result<Binder, PathError> {
+        if self.transparent_modules
+            && let &[name] = path
+            && self.find(Key::new(name, Namespace::Module)).is_none()
+            && let Some(unit) = self.unit_named(name, READ_WEAK, source)
+        {
+            let unit = Found {
+                item: Resolved::unit(unit),
+                layer: NONE,
+            };
+            modules.clear();
+            modules.push(unit);
+            return Ok(self.enter_module(item, BinderKind::ModuleAlias, unit.item.0));
+        }
         let found = self.use_module(path, loc, modules, source)?;
         Ok(self.enter_module(item, BinderKind::ModuleAlias, found.item.0))
     }

@@ -24,7 +24,7 @@ fi
 
 if [[ $# -ne 0 ]]; then
     echo "Usage: $0 [--printer legacy|oxc] [--record]" >&2
-    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, written-types, dependency-types, and Tella." >&2
+    echo "Runs all GenType output parity suites: react example, stdlib-no-shims, written-types, dependency-types, module-types, and the private application checkout." >&2
     exit 2
 fi
 
@@ -474,8 +474,8 @@ run_build() {
     return 1
 }
 
-# With a third argument, a module of the project: the new type checker has to compile it,
-# not leave it to today's.
+# With a third argument, modules of the project: the new type checker has to compile them,
+# not leave them to today's.
 run_suite() {
     local suite_name="$1"
     local project_dir="$2"
@@ -562,11 +562,12 @@ run_suite() {
         new_differs=$(source "$new_metrics"; echo $((CHANGED_COUNT + MISSING_COUNT + EXTRA_COUNT)))
         echo "New type checker: $new_differs generated files differ (diffs in $suite_cache/new-checker/diffs)"
         [[ "$new_differs" -eq 0 ]] || sed -n '1,20p' "$suite_cache/new-checker/failures.txt" | sed 's/^/  - /'
-        if [[ -n "$by_new_checker" ]] \
-            && ! grep -qE "tc-compiled .*/$by_new_checker\.res" "$suite_cache/errors/rust-build-new.log"; then
-            echo -e "${RED}$suite_name: the new type checker did not compile $by_new_checker${RESET}" >&2
+        local by_new
+        for by_new in $by_new_checker; do
+            grep -qE "tc-compiled .*/$by_new\.res" "$suite_cache/errors/rust-build-new.log" && continue
+            echo -e "${RED}$suite_name: the new type checker did not compile $by_new${RESET}" >&2
             new_differs=1
-        fi
+        done
     else
         new_differs=1
     fi
@@ -643,7 +644,9 @@ run_suite "stdlib-no-shims" "$PROJECT_ROOT/tests/gentype_tests/stdlib-no-shims"
 run_suite "written-types" "$PROJECT_ROOT/tests/gentype_tests/written-types" Declared
 # Imports of the types of dependencies. No one writes the files they name, so there is no
 # TypeScript check of it.
-run_suite "dependency-types" "$PROJECT_ROOT/tests/gentype_tests/dependency-types" Shape
+run_suite "dependency-types" "$PROJECT_ROOT/tests/gentype_tests/dependency-types" "Shape Alias Aliases"
+# Types of the modules of a unit, by the names they have from each place.
+run_suite "module-types" "$PROJECT_ROOT/tests/gentype_tests/module-types" "Aliased Nested Opened Rebound Tags"
 total_suites=$((total_suites + 1))
 if REWATCH_EXECUTABLE="$REWATCH_BIN" bash "$PROJECT_ROOT/rewatch/tests/watch/33-watch-gentype-road.sh"; then
     passed_suites=$((passed_suites + 1))

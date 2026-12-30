@@ -9,6 +9,7 @@
 //! no recursion: a node is entered once and left once, children in source
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
+use super::super::Declined;
 use super::super::expand::PLAIN_PARAMS;
 use super::super::decl_constraints::same_head;
 use super::super::foreign::{self, DeclaredParams, ForeignTypes, Named, Pattern};
@@ -22,11 +23,10 @@ use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::{Checker, Clash};
 use super::attributes::Messages;
 use super::rowtype::RowState;
-use super::super::{Declined, Stop};
 use super::{Error, ErrorKind};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
-use crate::parser::ast::{ArgLabel, CoreTypeDesc, TypeArg};
+use crate::parser::ast::{ArgLabel, ClosedFlag, CoreTypeDesc, TypeArg};
 use crate::parser::longident::Longident;
 
 /// What the walk leaves for one annotation node, indexed by its
@@ -289,18 +289,42 @@ pub struct Frame {
     pub type_index: u32,
 }
 
-/// Why a path names no type: 8 bytes. The one fact kept of an error
-/// (CHECKER_REWRITE 10.2, decision 1): the reporter (R8c) prints the prefix
-/// of the path up to `error.component` at `loc`, and which component that is
-/// is known only here.
+/// Why an annotation has no type: 12 bytes. The error is in it, so that none can be
+/// answered without its kind and its place; what a caller makes of it is written there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct Unbound {
-    pub error: PathError,
-    /// `lid.loc`, whatever the component (`narrow_unbound_lid_error`,
-    /// compiler/ml/typetexp.ml:65-85).
-    pub loc: u32,
+pub enum Refusal {
+    /// It needs what is not built.
+    Declined(Declined),
+    Error(Error),
 }
+
+#[cfg(test)]
+impl Refusal {
+    /// What it is without its error.
+    pub fn stop(self) -> super::super::Stop {
+        match self {
+            Refusal::Declined(declined) => super::super::Stop::Declined(declined),
+            Refusal::Error(_) => super::super::Stop::Error,
+        }
+    }
+}
+
+impl From<Declined> for Refusal {
+    fn from(declined: Declined) -> Refusal {
+        Refusal::Declined(declined)
+    }
+}
+
+/// The error `kind` at `loc`. O(1).
+#[cold]
+pub(super) fn refused(kind: ErrorKind, loc: u32) -> Refusal {
+    Refusal::Error(Error { kind, loc, a: NONE })
+}
+
+/// The arguments of a constructor do not fit its parameters: which one, or [`NONE`] when
+/// it is the type with all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Misfit(u32);
 
 /// What the translation of annotations keeps for a worker; the pools are
 /// emptied between units and keep their capacity.
@@ -340,19 +364,10 @@ pub struct AnnotState {
     /// through: scratch of [`Annot::find_type`]. (R5a-2b)
     pub path: Vec<Name>,
     pub modules: Vec<Found>,
-    /// Written with the `Stop::Error` of a path that names nothing; `None`
-    /// for any other error. (R5a-2b)
-    pub unbound: Option<Unbound>,
-    /// The error of an annotation, written with its `Stop::Error`; that of a
-    /// path is [`AnnotState::unbound`]. (R5b-1)
-    pub failed: Option<Error>,
     /// The recursive group being translated named a type whose parameters are
     /// no distinct variables (`Declined::ConstrainedRecursion`). Cleared by
     /// `Decls::enter`. (R5a-8)
     pub tied: bool,
-    /// Which argument of a constructor clashed with its parameter, or
-    /// [`NONE`]: the type with its arguments did. (R5b-1)
-    clashed: u32,
     /// The variables of the annotations of the patterns being typed, whose
     /// second half waits ([`Annot::force`]). (R5b-1)
     delayed: Vec<UsedVar>,
@@ -384,10 +399,7 @@ impl AnnotState {
             foreign,
             path,
             modules,
-            unbound,
-            failed,
             tied,
-            clashed: _,
             delayed,
             set_aside,
         } = self;
@@ -402,18 +414,9 @@ impl AnnotState {
         foreign.reset();
         path.clear();
         modules.clear();
-        *unbound = None;
-        *failed = None;
         *tied = false;
         delayed.clear();
         set_aside.clear();
-    }
-
-    /// `Stop::Error` with the error it is, at `loc`. O(1).
-    #[cold]
-    fn fail(&mut self, kind: ErrorKind, loc: u32) -> Stop {
-        self.failed = Some(Error { kind, loc, a: NONE });
-        Stop::Error
     }
 }
 
@@ -435,9 +438,9 @@ impl Annot<'_> {
     ///
     /// The arms, each as OCaml has it:
     ///
-    /// - `_` (296-303): a new variable without a name; `Stop::Error`
+    /// - `_` (296-303): a new variable without a name; `Refusal::Error`
     ///   under [`Policy::Fixed`].
-    /// - a variable (304-320): `Stop::Error` when the name starts with
+    /// - a variable (304-320): `Refusal::Error` when the name starts with
     ///   `_`; the node of [`Annot::univar`] when a binder that is open
     ///   has the name, else of [`TypeVars::used`] when the item used the
     ///   name (either one, when it is generic, copied with
@@ -453,7 +456,7 @@ impl Annot<'_> {
     ///   label `name << 1 | optional` with the [`Name`] of the label, or
     ///   [`NONE`]; one arrow node of all the parameters the parser
     ///   grouped (`ParseArena::nary_arrow_args_slice`). A fixed argument
-    ///   is `Stop::Error` when the walk reaches it (`Location.raise_errorf`,
+    ///   is `Refusal::Error` when the walk reaches it (`Location.raise_errorf`,
     ///   335: not one of the 53 constructors). The `option` node of an
     ///   optional parameter may be made when the arrow is left
     ///   (CHECKER_REWRITE 10.2, decision 12).
@@ -462,12 +465,12 @@ impl Annot<'_> {
     ///   ([`Annot::find_type`]); one `_` for a type of two or more
     ///   parameters stands for each of them and is translated once per
     ///   parameter (360-365); another count than the type's arity is
-    ///   `Stop::Error` (366-371), before any argument is translated;
+    ///   `Refusal::Error` (366-371), before any argument is translated;
     ///   then the arguments in order. For a type whose row has
     ///   `expand::PLAIN_PARAMS` (one bit of the `TypeInfo` row, loaded
     ///   again when the node is left), per argument `Checker::lower` to
     ///   the current level (CHECKER_REWRITE 10.2, decision 5; a clash is
-    ///   `Stop::Error`), then one constructor node with an empty memo
+    ///   `Refusal::Error`), then one constructor node with an empty memo
     ///   slot; for any other type the node, then
     ///   [`Annot::unify_params`] (372-389; 10.12, decision 19).
     /// - an alias (394-428; 10.12, decision 14): when the node is
@@ -478,7 +481,7 @@ impl Annot<'_> {
     ///   before the aliased type; then the aliased type, the frame's one
     ///   child; when the frame is left, `Checker::unify_var` of the
     ///   variable with the aliased type's node (a clash, a self-alias
-    ///   the occurrence test refuses included, is `Stop::Error`,
+    ///   the occurrence test refuses included, is `Refusal::Error`,
     ///   `Alias_type_mismatch`). A used name answers the aliased type's
     ///   node; a new alias answers its variable and gives the
     ///   representative, when it is a variable without a name, the
@@ -492,7 +495,7 @@ impl Annot<'_> {
     ///   the body, one marking walk of the body for the `deep_occur` of
     ///   every variable of the binder, each variable that occurs made a
     ///   universal variable (one that is not a generic variable is
-    ///   `Stop::Error`, `Cannot_quantify`), one generic `Poly` node of
+    ///   `Refusal::Error`, `Cannot_quantify`), one generic `Poly` node of
     ///   the body and the bound variables, lowered to the current level.
     ///
     /// Everything else stops with the `Declined` variant of
@@ -525,7 +528,7 @@ impl Annot<'_> {
     /// `PLAIN_PARAMS`: [`Annot::unify_params`]. No recursion: an
     /// annotation 10,000 deep uses the two stacks. No allocation beyond
     /// the growth of the pools. (R5a-1, R5a-2)
-    pub fn transl_type(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
+    pub fn transl_type(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Refusal> {
         let level = self.c.g.level;
         let result = self.walk(root, policy);
         if result.is_err() {
@@ -556,13 +559,13 @@ impl Annot<'_> {
     ///   (`Env.lookup_type` marks it used; inside a recursive group the use
     ///   waits for the declaration it stands in).
     /// - *Type index.* The payload of the binder, or
-    ///   `ForeignTypes::enter` of another unit's declaration, with the
+    ///   `ForeignTypes::enter` of another unit's declaration, noted in
+    ///   `ForeignTypes::named` as a read of the unit, with the
     ///   spelling of its module when the path goes through an alias, and
     ///   `ForeignTypes::own_type` of one of this unit read through an alias.
     ///
-    /// A path that names nothing is `Stop::Error`, with its kind, the failing
-    /// component and `loc` in [`AnnotState::unbound`]
-    /// (`narrow_unbound_lid_error`, 65-85). What the lookup or the type
+    /// A path that names nothing is `Refusal::Error` at `loc`, with its kind and the
+    /// failing component (`narrow_unbound_lid_error`, 65-85). What the lookup or the type
     /// needs that is not built declines (`foreign::declined`).
     ///
     /// Cost: 3 steps for one component, one in each of the three calls, plus
@@ -570,7 +573,7 @@ impl Annot<'_> {
     /// uses of the modules, one search each in a table of m members (log m),
     /// 1 step an alias, and `ForeignTypes::module_instance`. For a type of another unit `ForeignTypes::enter`: 1
     /// step when this unit has it. (R5a-1, R5a-2b)
-    pub fn find_type(&mut self, lid: &Longident, loc: u32) -> Result<(u32, u32), Stop> {
+    pub fn find_type(&mut self, lid: &Longident, loc: u32) -> Result<(u32, u32), Refusal> {
         let last = Key::new(self.component(lid)?, Namespace::Type);
         let found = if let Longident::Lident(_) = lid {
             self.st.modules.clear();
@@ -582,21 +585,21 @@ impl Annot<'_> {
     }
 
     /// The type a name alone finds in scope. 1 step, plus the open layers.
-    fn find_in_scope(&mut self, key: Key, loc: u32) -> Result<Found, Stop> {
+    fn find_in_scope(&mut self, key: Key, loc: u32) -> Result<Found, Refusal> {
         let unbound = PathError {
             kind: PathErrorKind::Unbound,
             component: 0,
         };
         match self.scopes.find(key) {
             Some(found) => Ok(found),
-            None => Err(self.unbound(unbound, loc)),
+            None => Err(unbound_path(key, unbound, loc)),
         }
     }
 
     /// The end of [`Annot::find_type`]: the uses of what was found for the
     /// path whose last component is `last` and whose modules are
     /// [`AnnotState::modules`], and its type index.
-    fn use_type(&mut self, found: Found, last: Key, loc: u32) -> Result<(u32, u32), Stop> {
+    fn use_type(&mut self, found: Found, last: Key, loc: u32) -> Result<(u32, u32), Refusal> {
         // What the open hides is not read here: `find_type` reports
         // nothing of it (the shadowing warning is a row of `use_found`).
         self.scopes
@@ -628,7 +631,8 @@ impl Annot<'_> {
                 };
                 let type_index = foreign
                     .enter(self.c, declared, self.scopes, self.units, named)
-                    .map_err(Stop::Declined)?;
+                    .map_err(Refusal::Declined)?;
+                foreign.named.push(type_index);
                 Ok((found.item.0, type_index))
             }
             _ => unreachable!("{NOT_A_FRAME}"),
@@ -642,7 +646,7 @@ impl Annot<'_> {
         &mut self,
         layer: u32,
         type_index: u32,
-    ) -> Result<u32, Stop> {
+    ) -> Result<u32, Declined> {
         let AnnotState {
             declared,
             foreign,
@@ -662,24 +666,23 @@ impl Annot<'_> {
                 instance,
                 type_index,
             )
-            .map_err(Stop::Declined)
     }
 
     /// The [`Name`] of the last component of a path; a functor application
     /// declines (`Declined::FunctorApplication`). O(1): one
     /// [`StrNames::name`].
-    fn component(&mut self, lid: &Longident) -> Result<Name, Stop> {
+    fn component(&mut self, lid: &Longident) -> Result<Name, Declined> {
         match lid {
             Longident::Lident(text) | Longident::Ldot(_, text) => {
                 Ok(self.st.strs.name(self.arena, &mut self.scopes.names, *text))
             }
-            Longident::Lapply(..) => Err(Stop::Declined(Declined::FunctorApplication)),
+            Longident::Lapply(..) => Err(Declined::FunctorApplication),
         }
     }
 
     /// The components of `lid` into [`AnnotState::path`]. A loop, one
     /// [`Annot::component`] each.
-    pub(super) fn spell(&mut self, lid: &Longident) -> Result<(), Stop> {
+    pub(super) fn spell(&mut self, lid: &Longident) -> Result<(), Declined> {
         self.st.path.clear();
         let mut rest = lid;
         loop {
@@ -704,7 +707,7 @@ impl Annot<'_> {
         ns: Namespace,
         lid: &Longident,
         loc: u32,
-    ) -> Result<Found, Stop> {
+    ) -> Result<Found, Refusal> {
         self.spell(lid)?;
         let AnnotState { path, modules, .. } = &mut *self.st;
         match self.scopes.lookup_path(ns, path, modules, self.units) {
@@ -721,22 +724,20 @@ impl Annot<'_> {
                 Err(match error.kind {
                     PathErrorKind::Abstract
                     | PathErrorKind::Application
-                    | PathErrorKind::Unsupported => Stop::Declined(foreign::declined(error.kind)),
+                    | PathErrorKind::Unsupported => {
+                        Refusal::Declined(foreign::declined(error.kind))
+                    }
                     PathErrorKind::Unbound
                     | PathErrorKind::UnboundModule
                     | PathErrorKind::Functor
                     | PathErrorKind::MissingAlias
-                    | PathErrorKind::RecursiveModule => self.unbound(error, loc),
+                    | PathErrorKind::RecursiveModule => {
+                        let last = path[path.len() - 1];
+                        unbound_path(Key::new(last, ns), error, loc)
+                    }
                 })
             }
         }
-    }
-
-    /// `Stop::Error` for a path that names nothing, its [`Unbound`] row
-    /// written. O(1).
-    fn unbound(&mut self, error: PathError, loc: u32) -> Stop {
-        self.st.unbound = Some(Unbound { error, loc });
-        Stop::Error
     }
 
     /// The parameters of a constructor against its arguments, for a type
@@ -762,8 +763,8 @@ impl Annot<'_> {
     /// which the caller has made (nothing can tell that it is made
     /// before the unifications: CHECKER_REWRITE 10.2, decision 12). The
     /// instances are pushed on [`AnnotState::values`] above the
-    /// arguments and taken off again on both ways out. A clash is
-    /// `Stop::Error` (`Type_mismatch`, at the ARGUMENT's location for
+    /// arguments and taken off again on both ways out. A clash is a
+    /// [`Misfit`] (`Type_mismatch`, at the ARGUMENT's location for
     /// `unify_param`).
     ///
     /// Arguments that are an instance as they stand ([`Annot::fits`]) are
@@ -776,7 +777,7 @@ impl Annot<'_> {
     /// node copied), 1 step a parameter in each of the two loops, and
     /// the unifications. No allocation beyond the growth of the pools.
     /// (R5a-2, R5a-8)
-    pub fn unify_params(&mut self, type_index: u32, args: u32, node: Ty) -> Result<(), Stop> {
+    pub fn unify_params(&mut self, type_index: u32, args: u32, node: Ty) -> Result<(), Misfit> {
         let start = self.st.declared.of[type_index as usize];
         debug_assert!(
             start != NONE,
@@ -791,8 +792,7 @@ impl Annot<'_> {
                 let arg = self.st.values[at as usize];
                 let level = self.c.g.level;
                 if self.c.lower(arg, level).is_err() {
-                    self.st.clashed = at - args;
-                    return Err(Stop::Error);
+                    return Err(Misfit(at - args));
                 }
             }
             return Ok(());
@@ -808,9 +808,8 @@ impl Annot<'_> {
         let level = std::mem::replace(&mut self.c.g.level, self.c.g.nodes[node.0 as usize].level);
         let result = self.unify_instances(start, arity, args);
         self.c.g.level = level;
-        self.st.clashed = NONE;
         self.st.values.truncate(mark);
-        result
+        result.map_err(|_of_an_argument| Misfit(NONE))
     }
 
     /// The label and the location `graph::Param` has for a label: the name
@@ -854,7 +853,7 @@ impl Annot<'_> {
             self.c.trace.truncate(trace);
         }
         self.st.values.truncate(mark);
-        settled.map(|()| true).map_err(|_stop| Clash)
+        settled.map(|()| true).map_err(|_misfit| Clash)
     }
 
     /// Whether the `arity` arguments at `args` have, without an expansion,
@@ -922,7 +921,7 @@ impl Annot<'_> {
     /// (CHECKER_REWRITE 10.12, decision 16). Then: the name is a
     /// declared variable ([`Annot::declared`]): nothing more here; else
     /// under `fixed`, when the used variable's node is still a
-    /// variable, `Stop::Error` (`Unbound_type_variable`, 721-722); else
+    /// variable, `Refusal::Error` (`Unbound_type_variable`, 721-722); else
     /// a second new variable at the global level is entered with
     /// [`Annot::add_declared`].
     ///
@@ -930,7 +929,7 @@ impl Annot<'_> {
     /// first (`r` is a list consed in the first half's order):
     /// `Checker::unify` of the used variable's node (one node with the
     /// first new variable by now) with the declared variable of its
-    /// name; a clash is `Stop::Error` (`Type_mismatch`). Then
+    /// name; a clash is `Refusal::Error` (`Type_mismatch`). Then
     /// [`TypeVars::forget_used`].
     ///
     /// Cost: O(v log v) comparisons of names for the v variables the
@@ -938,14 +937,14 @@ impl Annot<'_> {
     /// half, two nodes a variable at most, and the unifications. No
     /// allocation but the growth of `AnnotState::delayed`.
     /// (R5a-2)
-    pub fn globalize(&mut self, fixed: bool) -> Result<(), Stop> {
+    pub fn globalize(&mut self, fixed: bool) -> Result<(), Refusal> {
         self.delay(fixed)?;
         self.force()
     }
 
     /// The first half of [`Annot::globalize`]: its rows wait in
     /// `AnnotState::delayed`.
-    fn delay(&mut self, fixed: bool) -> Result<(), Stop> {
+    fn delay(&mut self, fixed: bool) -> Result<(), Refusal> {
         let result = self.globalize_rows(fixed);
         if result.is_ok() {
             self.st.delayed.extend_from_slice(&self.st.vars.used);
@@ -963,13 +962,13 @@ impl Annot<'_> {
     /// (`pattern_force`, compiler/ml/typecore.ml:1426, 1874, 4851), and in one the
     /// last name. A clash is `TypeMismatch` where the variable was first
     /// used. 1 step and one unification a row.
-    pub fn force(&mut self) -> Result<(), Stop> {
+    pub fn force(&mut self) -> Result<(), Refusal> {
         while let Some(used) = self.st.delayed.pop() {
             #[cfg(test)]
             super::super::steps::tick();
             let declared = self.declared(used.name);
             if self.c.unify(used.ty, declared).is_err() {
-                return Err(self.st.fail(ErrorKind::TypeMismatch, used.loc));
+                return Err(refused(ErrorKind::TypeMismatch, used.loc));
             }
         }
         Ok(())
@@ -978,7 +977,7 @@ impl Annot<'_> {
     /// `transl_simple_type_delayed env styp` (compiler/ml/typetexp.ml:744-749):
     /// [`Annot::transl_simple_type`] without the second half of `globalize`,
     /// which waits for [`Annot::force`]. (R5b-1)
-    pub fn transl_delayed(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
+    pub fn transl_delayed(&mut self, root: CoreTypeIdx) -> Result<Ty, Refusal> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
         let before = self.sizes();
@@ -1023,7 +1022,7 @@ impl Annot<'_> {
 
     /// [`Annot::force`] of the variables set aside from `start` on, which stay:
     /// both ways of a coercion ask for it (compiler/ml/typecore.ml:3598, 3609).
-    pub fn force_aside(&mut self, start: u32) -> Result<(), Stop> {
+    pub fn force_aside(&mut self, start: u32) -> Result<(), Refusal> {
         debug_assert!(self.st.delayed.is_empty(), "an expression leaves nothing waiting");
         let from = start as usize;
         self.st.delayed.extend_from_slice(&self.st.set_aside[from..]);
@@ -1041,7 +1040,7 @@ impl Annot<'_> {
     /// [`Policy::Extensible`]), then [`Annot::globalize`].
     /// Then `make_fixed_univars` (741): [`Annot::fix_univars`], when a binder
     /// made a universal variable. O(1) plus these. (R5a-2, R6b)
-    pub fn transl_simple_type(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Stop> {
+    pub fn transl_simple_type(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Refusal> {
         // 737-738.
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
@@ -1068,7 +1067,7 @@ impl Annot<'_> {
     ///
     /// Cost: that of the annotation, the 3 steps of [`Annot::find_type`],
     /// [`Annot::open_warnings`] and one node.
-    pub fn transl_optional(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
+    pub fn transl_optional(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Refusal> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
         let written = self.arena.get_core_type(root);
@@ -1080,21 +1079,66 @@ impl Annot<'_> {
         let (_, type_index) = self.use_type(found, last, loc)?;
         // One argument is given. For a type of two parameters or more an `_`
         // would stand for all, and a declaration refuses it (typetexp.ml:300).
-        if self.c.types.info(type_index).arity != 1 {
-            return Err(Stop::Error);
+        let arity = self.c.types.info(type_index).arity;
+        if arity != 1 {
+            let any = arity > 1 && matches!(written.ptyp_desc, CoreTypeDesc::Ptyp_any);
+            let kind = match any {
+                true => ErrorKind::UnboundTypeVariable,
+                false => ErrorKind::TypeArityMismatch,
+            };
+            return Err(refused(kind, loc));
         }
+        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
         let before = self.sizes();
-        let ty = self.transl_type(root, Policy::Fixed)?;
+        let ty = self.transl_type(root, policy)?;
         let base = self.st.values.len();
         self.st.values.push(ty);
         let result = self.constructor(type_index, base);
         self.close_warnings(&written.ptyp_attributes);
         self.st.values.truncate(base);
-        self.globalize(true)?;
+        // The argument and the whole stand at `styp`.
+        let ty = result.map_err(|_misfit| refused(ErrorKind::TypeMismatch, loc))?;
+        self.globalize(fixed)?;
         if self.may_fix(before) {
             self.fix_univars(before[0]);
         }
-        result
+        Ok(ty)
+    }
+
+    /// The object that a record of spreads alone is when one of them is of no
+    /// record (compiler/ml/typedecl.ml:706-728): `{..t, ..u}` with each of
+    /// `spread` inherited, translated as [`Annot::transl_simple_type`] does under
+    /// the fixed policy. The tree has no such node. The cost of the annotations and
+    /// of `Annot::inherit_fields`. (R6e)
+    pub fn transl_spread_object(
+        &mut self,
+        spread: &[CoreTypeIdx],
+        fixed: bool,
+    ) -> Result<Ty, Refusal> {
+        self.st.vars.drop_univars();
+        self.st.vars.forget_used();
+        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
+        let before = self.sizes();
+        let base = self.st.values.len();
+        self.enter_row(&[]);
+        for &written in spread {
+            let ty = self.transl_type(written, policy)?;
+            self.st.values.push(ty);
+            let loc = self.arena.get_core_type(written).ptyp_loc.0;
+            if let Err(stop) = self.inherit_fields(loc) {
+                self.st.values.clear();
+                self.st.rows_open.clear();
+                return Err(stop);
+            }
+            self.next_item();
+        }
+        let ty = self.leave_object(ClosedFlag::Closed);
+        self.st.values.truncate(base);
+        self.globalize(fixed)?;
+        if self.may_fix(before) {
+            self.fix_univars(before[0]);
+        }
+        Ok(ty)
     }
 
     /// `transl_type_scheme env styp` (compiler/ml/typetexp.ml:751-756):
@@ -1103,7 +1147,7 @@ impl Annot<'_> {
     /// `end_def`, `Checker::generalize`. The level is given back on
     /// `Err` too. O(1) plus [`Annot::transl_simple_type`] and
     /// `Checker::generalize`. (R5a-2)
-    pub fn transl_type_scheme(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
+    pub fn transl_type_scheme(&mut self, root: CoreTypeIdx) -> Result<Ty, Refusal> {
         self.st.vars.reset(self.c.g.level);
         self.c.g.begin_def();
         let result = self.transl_simple_type(root, false);
@@ -1119,8 +1163,8 @@ impl Annot<'_> {
     ///
     /// - `_` (235-244): a variable named `_`, not declared: two of them are
     ///   two parameters.
-    /// - a variable (245-263): `Stop::Error` when the name starts with `_`
-    ///   (`Invalid_variable_name`, 247-248), then `Stop::Error` when the
+    /// - a variable (245-263): `Refusal::Error` when the name starts with `_`
+    ///   (`Invalid_variable_name`, 247-248), then `Refusal::Error` when the
     ///   declaration has a parameter of the name (`Already_bound`, 249-250,
     ///   which `make_params` reports as `Repeated_parameter`,
     ///   compiler/ml/typedecl.ml:165-170); else declared under its name as
@@ -1132,7 +1176,7 @@ impl Annot<'_> {
     /// the grammar has no attribute there. The names a
     /// declaration has are found by index: 1 step a parameter, whatever
     /// their number. (R5a-3)
-    pub fn transl_type_param(&mut self, node: CoreTypeIdx) -> Result<Ty, Stop> {
+    pub fn transl_type_param(&mut self, node: CoreTypeIdx) -> Result<Ty, Refusal> {
         #[cfg(test)]
         super::super::steps::tick();
         let arena = self.arena;
@@ -1148,11 +1192,11 @@ impl Annot<'_> {
             CoreTypeDesc::Ptyp_var(text) => {
                 let spelled = arena.get_string(*text);
                 if spelled.starts_with('_') {
-                    return Err(Stop::Error);
+                    return Err(refused(ErrorKind::InvalidVariableName, core.ptyp_loc.0));
                 }
                 let name = self.st.strs.name(arena, &mut self.scopes.names, *text);
                 if self.declared(name).0 != NONE {
-                    return Err(Stop::Error);
+                    return Err(refused(ErrorKind::RepeatedParameter, core.ptyp_loc.0));
                 }
                 let ty = self.var_at(validate_name(spelled, name), global);
                 self.add_declared(name, ty, core.ptyp_loc.0);
@@ -1213,6 +1257,20 @@ impl Annot<'_> {
     }
 }
 
+/// The error of a path to `last` that names nothing, at `lid.loc` whatever the component
+/// (`narrow_unbound_lid_error`, compiler/ml/typetexp.ml:65-85). O(1).
+#[cold]
+fn unbound_path(last: Key, error: PathError, loc: u32) -> Refusal {
+    let (kind, a) = match (error.kind, last.namespace()) {
+        (PathErrorKind::Unbound, ns) if ns == Namespace::Value as u32 => {
+            (ErrorKind::UnboundValue, last.name().0)
+        }
+        (PathErrorKind::Unbound, _) => (ErrorKind::UnboundType, error.word()),
+        _ => (ErrorKind::UnboundModule, error.word()),
+    };
+    Refusal::Error(Error { kind, loc, a })
+}
+
 /// Why the helpers of [`Annot::transl_type`] meet no other node: `Annot::enter`
 /// pushes a frame for a tuple, a constructor, an arrow, an alias, a binder, a
 /// variant and an object only, and a name in the type namespace is a type.
@@ -1246,15 +1304,14 @@ impl Annot<'_> {
     /// The node of type `type_index` over the values from `base` on, its
     /// arguments (compiler/ml/typetexp.ml:372-389). O(arguments), the lowering
     /// of each, and [`Annot::unify_params`] for a type without `PLAIN_PARAMS`.
-    fn constructor(&mut self, type_index: u32, base: usize) -> Result<Ty, Stop> {
+    fn constructor(&mut self, type_index: u32, base: usize) -> Result<Ty, Misfit> {
         let level = self.c.g.level;
         let plain = self.c.types.info(type_index).reserved & PLAIN_PARAMS != 0;
         if plain {
             for at in base..self.st.values.len() {
                 let arg = self.st.values[at];
                 if self.c.lower(arg, level).is_err() {
-                    self.st.clashed = (at - base) as u32;
-                    return Err(Stop::Error);
+                    return Err(Misfit((at - base) as u32));
                 }
             }
         }
@@ -1282,9 +1339,9 @@ impl Annot<'_> {
     /// [`Annot::child`] and [`Annot::enter`] or of [`Annot::leave`]; no
     /// recursion. The loop over frames is what
     /// `a_constructor_nested_ten_thousand_deep` runs 10,000 deep.
-    fn walk(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
+    fn walk(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Refusal> {
         if policy == Policy::Univars {
-            return Err(Stop::Declined(Declined::PolyType));
+            return Err(Refusal::Declined(Declined::PolyType));
         }
         self.enter(root, policy)?;
         while let Some(&frame) = self.st.frames.last() {
@@ -1360,7 +1417,7 @@ impl Annot<'_> {
     /// [`TypeVars::used`] (and `Checker::copy` of a generic node), for a
     /// constructor one [`StrNames::name`] and [`Annot::find_type`] (3
     /// steps) and one `TypeInfo` load.
-    fn enter(&mut self, node: CoreTypeIdx, policy: Policy) -> Result<(), Stop> {
+    fn enter(&mut self, node: CoreTypeIdx, policy: Policy) -> Result<(), Refusal> {
         #[cfg(test)]
         super::super::steps::tick();
         let arena = self.arena;
@@ -1371,7 +1428,7 @@ impl Annot<'_> {
             // typetexp.ml:296-303.
             CoreTypeDesc::Ptyp_any => {
                 if policy == Policy::Fixed {
-                    return Err(self.st.fail(ErrorKind::UnboundTypeVariable, core.ptyp_loc.0));
+                    return Err(refused(ErrorKind::UnboundTypeVariable, core.ptyp_loc.0));
                 }
                 self.new_var(NONE)
             }
@@ -1379,7 +1436,7 @@ impl Annot<'_> {
             CoreTypeDesc::Ptyp_var(text) => {
                 let spelled = arena.get_string(*text);
                 if spelled.starts_with('_') {
-                    return Err(self.st.fail(ErrorKind::InvalidVariableName, core.ptyp_loc.0));
+                    return Err(refused(ErrorKind::InvalidVariableName, core.ptyp_loc.0));
                 }
                 let name = self.st.strs.name(arena, &mut self.scopes.names, *text);
                 // A universal variable first, then a used one (308-310).
@@ -1411,7 +1468,7 @@ impl Annot<'_> {
                     && args.len() == 1
                     && matches!(arena.get_core_type(args[0]).ptyp_desc, CoreTypeDesc::Ptyp_any);
                 if !repeated && args.len() != arity as usize {
-                    return Err(self.st.fail(ErrorKind::TypeArityMismatch, core.ptyp_loc.0));
+                    return Err(refused(ErrorKind::TypeArityMismatch, core.ptyp_loc.0));
                 }
                 self.set_row(node, CoreTypeRow { ty: Ty(NONE), type_index });
                 self.push_frame(node, type_index);
@@ -1496,10 +1553,18 @@ impl Annot<'_> {
                 self.push_frame(node, NONE);
                 return Ok(());
             }
-            CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
-            CoreTypeDesc::Ptyp_extension(_) => return Err(Stop::Declined(Declined::ExtensionType)),
+            CoreTypeDesc::Ptyp_package(_) => return Err(Refusal::Declined(Declined::PackageType)),
+            CoreTypeDesc::Ptyp_extension(_) => {
+                return Err(Refusal::Declined(Declined::ExtensionType));
+            }
         };
-        self.set_row(node, CoreTypeRow { ty: leaf, type_index: NONE });
+        self.set_row(
+            node,
+            CoreTypeRow {
+                ty: leaf,
+                type_index: NONE,
+            },
+        );
         self.st.values.push(leaf);
         self.close_warnings(&core.ptyp_attributes);
         Ok(())
@@ -1510,17 +1575,18 @@ impl Annot<'_> {
     /// constructor's arguments in order with the one `_` of a type of two
     /// or more parameters given once per parameter (360-365), an arrow's
     /// parameters in order and then its result (321-352). A fixed
-    /// parameter is `Stop::Error` (`Location.raise_errorf`, 335) when the
+    /// parameter is `Refusal::Error` (`Location.raise_errorf`, 335) when the
     /// walk reaches it; a parameter's own attributes are not read (326-332). O(1): for an arrow one read of the arena's
     /// table of grouped arrows; for a repeated `_` one `TypeInfo` load.
-    fn child(&mut self, frame: Frame) -> Result<Option<CoreTypeIdx>, Stop> {
+    fn child(&mut self, frame: Frame) -> Result<Option<CoreTypeIdx>, Refusal> {
         let arena = self.arena;
         let next = frame.next as usize;
         Ok(match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
             CoreTypeDesc::Ptyp_alias(alias) => (next == 0).then_some(alias.0),
             CoreTypeDesc::Ptyp_poly(poly) => (next == 0).then_some(poly.1),
             CoreTypeDesc::Ptyp_variant(variant) => {
-                return self.row_child(&variant.0, variant.2.is_some());
+                let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
+                return self.row_child(&variant.0, variant.2.is_some(), loc);
             }
             CoreTypeDesc::Ptyp_object(object) => return self.object_child(&object.0),
             CoreTypeDesc::Ptyp_tuple(list) => arena.type_list(*list).get(next).copied(),
@@ -1540,7 +1606,7 @@ impl Annot<'_> {
                     Some(param) => {
                         if param.fixed.is_some() {
                             let loc = arena.get_core_type(param.typ).ptyp_loc.0;
-                            return Err(self.st.fail(ErrorKind::FixedArgument, loc));
+                            return Err(refused(ErrorKind::FixedArgument, loc));
                         }
                         Some(param.typ)
                     }
@@ -1554,7 +1620,7 @@ impl Annot<'_> {
     /// Leave `frame`, whose children's nodes are the top of
     /// [`AnnotState::values`] from its `base`: the node of a tuple, of a
     /// constructor (each argument first lowered to the current level with
-    /// `Checker::lower`, 1 step each and a clash `Stop::Error`; then a
+    /// `Checker::lower`, 1 step each and a clash `Refusal::Error`; then a
     /// list with an empty memo slot), or of an arrow (one `Param` a
     /// parameter, its label the [`Name`] of the label shifted left with
     /// the optional bit). The `option` node of an optional parameter is
@@ -1569,7 +1635,7 @@ impl Annot<'_> {
     /// `an_arrow_of_ten_thousand_parameters` (an arrow's parameters) and
     /// `a_constructor_nested_ten_thousand_deep` (a constructor's
     /// arguments, one a level).
-    fn leave(&mut self, frame: Frame) -> Result<Ty, Stop> {
+    fn leave(&mut self, frame: Frame) -> Result<Ty, Refusal> {
         let arena = self.arena;
         let level = self.c.g.level;
         let base = frame.base as usize;
@@ -1594,19 +1660,15 @@ impl Annot<'_> {
             // is made and then `Annot::unify_params` runs (typetexp.ml:
             // 373-389).
             CoreTypeDesc::Ptyp_constr((_, list)) => {
-                match self.constructor(frame.type_index, base) {
-                    Err(Stop::Error) => {
-                        // One `_` stands for every argument.
-                        let args = arena.type_list(*list);
-                        let at = match self.st.clashed {
-                            NONE => CoreTypeIdx(frame.node),
-                            at => args[(at as usize).min(args.len() - 1)],
-                        };
-                        let loc = arena.get_core_type(at).ptyp_loc.0;
-                        return Err(self.st.fail(ErrorKind::TypeMismatch, loc));
-                    }
-                    answer => answer?,
-                }
+                self.constructor(frame.type_index, base).map_err(|Misfit(at)| {
+                    // One `_` stands for every argument.
+                    let args = arena.type_list(*list);
+                    let at = match at {
+                        NONE => CoreTypeIdx(frame.node),
+                        at => args[(at as usize).min(args.len() - 1)],
+                    };
+                    refused(ErrorKind::TypeMismatch, arena.get_core_type(at).ptyp_loc.0)
+                })?
             }
             CoreTypeDesc::Ptyp_arrow(arrow) => {
                 let (first, _, _) = &**arrow;
@@ -1645,7 +1707,7 @@ impl Annot<'_> {
                 // 403, 413: a clash is `Alias_type_mismatch`.
                 if self.c.unify_var(var, ty).is_err() {
                     let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
-                    return Err(self.st.fail(ErrorKind::AliasTypeMismatch, loc));
+                    return Err(refused(ErrorKind::AliasTypeMismatch, loc));
                 }
                 if count == 2 {
                     // 407: the used name's branch answers the aliased type.
@@ -1673,7 +1735,10 @@ impl Annot<'_> {
                 let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
                 self.leave_poly(base, poly.0.len(), loc)?
             }
-            CoreTypeDesc::Ptyp_variant(variant) => self.leave_row(variant.1)?,
+            CoreTypeDesc::Ptyp_variant(variant) => {
+                let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
+                self.leave_row(variant.1, loc)?
+            }
             CoreTypeDesc::Ptyp_object(object) => self.leave_object(object.1),
             _ => unreachable!("{NOT_A_FRAME}"),
         })
@@ -1688,7 +1753,7 @@ impl Annot<'_> {
     /// reaches (`Checker::fresh_marks`, `Graph::work` as the stack), and
     /// per variable one load of the mark of its [`Annot::proxy`]: a marked
     /// generic variable becomes a universal variable in place (561-563),
-    /// marked and anything else is `Cannot_quantify` (`Stop::Error`,
+    /// marked and anything else is `Cannot_quantify` (`Refusal::Error`,
     /// 565), unmarked is dropped. One `Poly` node, generic, slot 0 the
     /// body and then the bound variables in the binder's order (569),
     /// lowered to the current level with `Checker::lower`: what
@@ -1697,7 +1762,7 @@ impl Annot<'_> {
     /// walk, 1 step a variable of the binder, plus `generalize` and the
     /// lowering (1 step a node each) and one `Extras::univar` a bound
     /// variable; no allocation beyond the growth of the pools.
-    fn leave_poly(&mut self, base: usize, count: usize, loc: u32) -> Result<Ty, Stop> {
+    fn leave_poly(&mut self, base: usize, count: usize, loc: u32) -> Result<Ty, Refusal> {
         let body = self.st.values[base];
         let vars = &mut self.st.vars;
         let first = vars.univars.len() - count;
@@ -1732,7 +1797,7 @@ impl Annot<'_> {
             }
             let found = self.c.g.nodes[var.0 as usize];
             if found.tag() != VAR || found.level != GENERIC {
-                return Err(self.st.fail(ErrorKind::CannotQuantify, loc));
+                return Err(refused(ErrorKind::CannotQuantify, loc));
             }
             let a = self.c.extras.univar(found.a);
             self.c.g.write(
@@ -1758,7 +1823,7 @@ impl Annot<'_> {
         });
         let level = self.c.g.level;
         if self.c.lower(poly, level).is_err() {
-            return Err(self.st.fail(ErrorKind::TypeMismatch, loc));
+            return Err(refused(ErrorKind::TypeMismatch, loc));
         }
         Ok(poly)
     }
@@ -1771,10 +1836,10 @@ impl Annot<'_> {
     /// one speculation, kept on success and restored on failure
     /// (`Declined::PolyType`, 10.12 decision 16); then the declared
     /// variable of the name, or under `fixed` with the node still a
-    /// variable `Stop::Error` (721-722), or a second new global variable
+    /// variable `Refusal::Error` (721-722), or a second new global variable
     /// entered as declared (723-725). [`Annot::force`] is the second loop.
     /// Cost: the sort, 1 step a row, two nodes and one unification each.
-    fn globalize_rows(&mut self, fixed: bool) -> Result<(), Stop> {
+    fn globalize_rows(&mut self, fixed: bool) -> Result<(), Refusal> {
         if self.st.vars.used.len() > 1 {
             let names = &self.scopes.names;
             self.st
@@ -1792,7 +1857,7 @@ impl Annot<'_> {
             let token = self.c.g.speculate();
             if self.c.unify(var, used.ty).is_err() {
                 self.c.restore(token);
-                return Err(Stop::Declined(Declined::PolyType));
+                return Err(Refusal::Declined(Declined::PolyType));
             }
             self.c.g.keep(token);
             if self.declared(used.name).0 != NONE {
@@ -1800,7 +1865,7 @@ impl Annot<'_> {
             }
             let repr = self.c.g.repr(used.ty);
             if fixed && self.c.g.nodes[repr.0 as usize].tag() == VAR {
-                return Err(self.st.fail(ErrorKind::UnboundTypeVariable, used.loc));
+                return Err(refused(ErrorKind::UnboundTypeVariable, used.loc));
             }
             let declared = self.var_at(NONE, global);
             self.add_declared(used.name, declared, used.loc);
@@ -1815,10 +1880,10 @@ impl Annot<'_> {
     /// `Checker::copy` runs after its own session), the instances pushed
     /// on [`AnnotState::values`]; then `Checker::unify_var` of each
     /// instance with the argument at `args + i` of the value stack, a
-    /// clash `Stop::Error`. The caller takes the instances off. Cost: 1
+    /// clash is the [`Misfit`] of that one. The caller takes the instances off. Cost: 1
     /// step a generic node copied, 1 step a parameter, and the
     /// unifications; no allocation beyond the growth of the pools.
-    fn unify_instances(&mut self, start: u32, arity: u32, args: u32) -> Result<(), Stop> {
+    fn unify_instances(&mut self, start: u32, arity: u32, args: u32) -> Result<(), Misfit> {
         let mark = self.st.values.len();
         self.copy_params(start, arity);
         for at in 0..arity as usize {
@@ -1826,7 +1891,9 @@ impl Annot<'_> {
             super::super::steps::tick();
             let param = self.st.values[mark + at];
             let arg = self.st.values[args as usize + at];
-            self.c.unify_var(param, arg).map_err(|_clash| Stop::Error)?;
+            self.c
+                .unify_var(param, arg)
+                .map_err(|_clash| Misfit(at as u32))?;
         }
         Ok(())
     }
@@ -1889,7 +1956,7 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<CoreTypeRow>(), 8);
         assert_eq!(std::mem::size_of::<UsedVar>(), 12);
-        assert_eq!(std::mem::size_of::<Unbound>(), 8);
+        assert_eq!(std::mem::size_of::<Refusal>(), 12);
         assert_eq!(std::mem::size_of::<Annot<'_>>(), 48);
         assert_eq!(std::mem::size_of::<Frame>(), 16);
         assert_eq!(std::mem::size_of::<Policy>(), 1);

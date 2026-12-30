@@ -13,6 +13,7 @@ use super::decl_oracle::{
 use super::nested_values::{nested_values, values_of_unit};
 use super::unit::{Opens, Unit};
 use crate::cmi::persistent_env::ModuleRegistry;
+use crate::driver::{CompilerOptions, compile_source_in_process};
 use std::fmt::Write;
 
 /// A pattern of a generated unit: a name or `_`, and its annotation. Its `let` is
@@ -1237,6 +1238,41 @@ pub(crate) fn shrink(items: &[Item], differs: &dyn Fn(&[Item]) -> bool) -> Vec<I
     }
 }
 
+/// The items of a unit that today's checker takes, each after those before it; all of them
+/// when it takes the whole. One refused item refuses its unit, so most generated units
+/// compile nothing, and this is for a test of what is compiled. It leaves out an item that
+/// only a later one makes right, as a weak variable alone.
+pub(crate) fn accepted(registry: &ModuleRegistry, opens: &[String], items: &[Item]) -> Vec<Item> {
+    let options = CompilerOptions {
+        nopervasives: true,
+        check_only: true,
+        open_modules: opens.to_vec(),
+        warning_specs: vec!["-a".to_string()],
+        ..Default::default()
+    };
+    let takes = |items: &[Item]| {
+        let text = source(items);
+        compile_source_in_process(&text, "Case.res", "Case", &options, registry, false, None)
+            .is_ok()
+    };
+    if takes(items) {
+        return items.to_vec();
+    }
+    let mut kept = Vec::new();
+    for item in items {
+        kept.push(item.clone());
+        if !takes(&kept) {
+            kept.pop();
+        }
+    }
+    kept
+}
+
+/// Whether a unit has a value.
+pub(crate) fn has_a_value(items: &[Item]) -> bool {
+    items.iter().any(|item| matches!(item, Item::Let(_)))
+}
+
 /// How the new checker is driven, besides as a build does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ways {
@@ -1294,7 +1330,7 @@ pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> 
         Err(Stop::Declined(reason)) => Verdict::Declined(reason),
         Err(Stop::General) => unreachable!("a plan is tried by `derived_tests`"),
     };
-    let error = side.worker.w.error;
+    let error = side.worker.w.error.or(side.worker.decls.refused);
     side.worker.reset();
     side.worker.w.error = error;
     verdict

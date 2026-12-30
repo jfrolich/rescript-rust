@@ -5,8 +5,9 @@
 
 use super::aliased::OwnType;
 use super::decl::{
-    Decls, DeprecatedException, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL,
-    MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN, RECORD, STATED, VARIANT,
+    Decls, DeprecatedException, EXN, MEMBER_ARGS_SHIFT, MEMBER_FIELDS, MEMBER_INLINE,
+    MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN,
+    RECORD, STATED, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::{ForeignException, Named};
@@ -18,8 +19,12 @@ use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, POSITIVE, Resolved, ResolvedKind,
     Scopes, TableId, UNIT_MASK, WarningKind,
 };
-use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD, Segment};
+use super::segment::{
+    ConstructorArgumentsRow, DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD,
+    Segment,
+};
 use super::template::RELATIVE;
+use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{ErrorKind, Walker};
 use super::{Declined, Stop};
@@ -396,7 +401,9 @@ impl Decls {
 
     /// `new` is the row under an alias of the exception `member`: what is said of the use
     /// of a deprecated one is said of it. One binary search when it is.
-    fn same_exception(&mut self, member: u32, new: u32) {
+    fn same_exception(&mut self, member: u32, new: u32, instance: u32) {
+        self.aliased_exceptions.push([new, member, instance]);
+        self.extensions.push(new);
         if self.members[member as usize].flags & MEMBER_WARNS == 0 {
             return;
         }
@@ -420,7 +427,11 @@ impl Decls {
             declared, foreign, ..
         } = &mut *annot.st;
         let own = foreign.own.row(owner).expect("a type under an alias");
-        let member = self.members[self.known_members(own.declared).at(position) as usize];
+        let from = self.known_members(own.declared).at(position);
+        let member = self.members[from as usize];
+        if member.flags & MEMBER_INLINE != 0 {
+            return self.lift_through(annot, own.instance, from, at);
+        }
         let end = member
             .stated()
             .map_or(member.types().end, |stated| stated + 1);
@@ -444,6 +455,60 @@ impl Decls {
             ..member
         };
         self.types.extend_from_slice(&types[1..]);
+        Ok(())
+    }
+
+    /// The constructor or exception `at`, read from the module `instance`, gets the inline
+    /// record of `from`, the declared one: a type of its own whose fields have the types
+    /// the alias names. 1 step a field, `ForeignTypes::own_member` and [`Decls::lift`].
+    /// (R6e)
+    fn lift_through(
+        &mut self,
+        annot: &mut Annot<'_>,
+        instance: u32,
+        from: u32,
+        at: u32,
+    ) -> Result<(), Stop> {
+        let member = self.members[from as usize];
+        let target = self.inline_type(&annot.c.g, from);
+        let private = self.rows[target as usize].flags & super::decl::PRIVATE != 0;
+        let unboxed = self.representation(target).is_some();
+        let fields = self.declared_types(&annot.c.g, from).0;
+        let mut roots = vec![member.result];
+        roots.extend_from_slice(&self.types[fields.clone()]);
+        roots.extend(member.stated().map(|at| self.types[at]));
+        let mut types = Vec::with_capacity(roots.len());
+        let AnnotState {
+            declared, foreign, ..
+        } = &mut *annot.st;
+        foreign
+            .own_member(
+                annot.c,
+                declared,
+                annot.scopes,
+                annot.units,
+                instance,
+                &roots,
+                &mut types,
+            )
+            .map_err(Stop::Declined)?;
+        let (copies, first) = self.copied_fields(annot, from, None);
+        self.types.truncate(copies.start);
+        self.types.extend_from_slice(&types[1..]);
+        let kept = member.flags & ((1 << MEMBER_ARGS_SHIFT) - 1) & !MEMBER_INLINE;
+        // An exception is known by the node of its result ([`Decls::is_extension`]).
+        let result = if self.is_extension(from) {
+            member.result
+        } else {
+            types[0]
+        };
+        self.members[at as usize] = MemberRow {
+            result,
+            types: copies.start as u32,
+            flags: kept | MEMBER_FIELDS | (fields.len() as u32) << MEMBER_ARGS_SHIFT,
+            ..member
+        };
+        self.lift(annot, at, first, [private, unboxed], Some(target));
         Ok(())
     }
 
@@ -496,10 +561,66 @@ impl Decls {
                 )
                 .map_err(Stop::Declined)?;
             self.members[at as usize] = filled;
+            if filled.flags & MEMBER_FIELDS != 0 {
+                let segment = &annot.scopes.units[row.unit as usize].segment;
+                let declared = segment.type_declarations[row.declaration as usize];
+                let constructor = segment.members[(declared.members + position) as usize].args;
+                let constructor = segment.signature.constructors[constructor as usize];
+                let published = [row.unit, constructor.arguments];
+                let info = annot.c.types.info(owner);
+                let target = match info.flags & ALIAS {
+                    0 => None,
+                    _ => {
+                        let member = self.member_at(annot, info.manifest, position)?;
+                        Some(self.inline_type(&annot.c.g, member))
+                    }
+                };
+                self.inline_labels(annot, at, published, [run.private, run.unboxed], target);
+            }
         } else if self.members[at as usize].result.0 == NONE {
             self.fill_through(annot, owner, position, at)?;
         }
         Ok(at)
+    }
+
+    /// The inline record of the constructor `member` of another unit, a type of this
+    /// one: its labels are those of the row `arguments` of the unit `unit`
+    /// ([`Decls::lift`]). One `NameTable::intern` a label, two for one with `@as`. (R6e)
+    fn inline_labels(
+        &mut self,
+        annot: &mut Annot<'_>,
+        member: u32,
+        [unit, arguments]: [u32; 2],
+        facts: [bool; 2],
+        target: Option<u32>,
+    ) {
+        let Scopes { names, units, .. } = &mut *annot.scopes;
+        let segment = &*units[unit as usize].segment;
+        let pools = &segment.signature;
+        let ConstructorArgumentsRow::Record(labels) =
+            pools.constructor_arguments[arguments as usize]
+        else {
+            unreachable!("the types of fields");
+        };
+        let first = self.members.len() as u32;
+        for label in &pools.labels[labels.start as usize..(labels.start + labels.len) as usize] {
+            let name = pools.identifiers[label.ident as usize].name;
+            let mutable = if label.mutable { MEMBER_MUTABLE } else { 0 };
+            let optional = if label.optional { MEMBER_OPTIONAL } else { 0 };
+            let mut flags = mutable | optional | 1 << MEMBER_ARGS_SHIFT;
+            if label.runtime_name != NONE {
+                let runtime = names.intern(segment.text(label.runtime_name));
+                self.renamed.push((self.members.len() as u32, runtime));
+                flags |= MEMBER_RENAMED;
+            }
+            // `Decls::lift` writes the types.
+            self.members.push(MemberRow {
+                name: names.intern(segment.text(name)),
+                flags,
+                ..UNFILLED
+            });
+        }
+        self.lift(annot, member, first, facts, target);
     }
 
     /// The row of an exception of another unit, `at`, which so far names its place
@@ -528,7 +649,47 @@ impl Decls {
             flags,
             ..row
         };
+        if flags & MEMBER_FIELDS != 0 {
+            let segment = &annot.scopes.units[exception.unit as usize].segment;
+            let arguments = segment.signature.extensions[exception.extension as usize].arguments;
+            let target = match exception.instance {
+                NONE => None,
+                _ => {
+                    let own = ForeignException {
+                        instance: NONE,
+                        ..exception
+                    };
+                    let member = self.exception_member(annot, own, row.flags);
+                    self.member_at(annot, EXN, member)?;
+                    Some(self.inline_type(&annot.c.g, member))
+                }
+            };
+            let published = [exception.unit, arguments];
+            self.inline_labels(annot, at, published, [false, false], target);
+        }
         Ok(())
+    }
+
+    /// The row of an exception of another unit, which [`Decls::member_at`] fills;
+    /// `name` is its text there. One hash.
+    fn exception_member(
+        &mut self,
+        annot: &mut Annot<'_>,
+        exception: ForeignException,
+        name: u32,
+    ) -> u32 {
+        let foreign = &mut annot.st.foreign;
+        let (row, new) = foreign.exception(exception, self.members.len() as u32);
+        if new {
+            self.members.push(MemberRow {
+                result: Ty(self.exn),
+                types: foreign.exceptions.len() as u32 - 1,
+                flags: name,
+                ..UNFILLED
+            });
+            self.extensions.push(row);
+        }
+        row
     }
 
     /// The type a member in use belongs to and its position there, as
@@ -546,7 +707,7 @@ impl Decls {
     }
 }
 
-impl<'a> Walker<'a> {
+impl Checker {
     /// `extract_concrete_typedecl` of a type (compiler/ml/ctype.ml:1290-1302):
     /// expanded one step at a time until a declaration has members, so a
     /// re-export stops the walk and a private abbreviation gives `None`.
@@ -554,31 +715,37 @@ impl<'a> Walker<'a> {
     /// 1 step a type of the chain, and `Checker::expand_once` for each that is
     /// an abbreviation.
     pub fn concrete(&mut self, ty: Ty) -> Option<Concrete> {
-        let c = &mut *self.annot.c;
-        let mut ty = c.g.repr(ty);
+        let mut ty = self.g.repr(ty);
         let mut written = NONE;
         loop {
             #[cfg(test)]
             super::steps::tick();
-            let node = c.g.nodes[ty.0 as usize];
+            let node = self.g.nodes[ty.0 as usize];
             if node.tag() != CONSTR {
                 return None;
             }
             if written == NONE {
                 written = node.a;
             }
-            if c.types.info(node.a).flags & DATATYPE != 0 {
+            if self.types.info(node.a).flags & DATATYPE != 0 {
                 return Some(Concrete {
                     written,
                     declaration: node.a,
                 });
             }
             // `Cannot_expand` is `Not_found` (1298).
-            match c.expand_once(ty, ExpandMode::Safe) {
-                Ok(next) if next.0 != NONE => ty = c.g.repr(next),
+            match self.expand_once(ty, ExpandMode::Safe) {
+                Ok(next) if next.0 != NONE => ty = self.g.repr(next),
                 Ok(_) | Err(_) => return None,
             }
         }
+    }
+}
+
+impl<'a> Walker<'a> {
+    /// [`Checker::concrete`].
+    pub fn concrete(&mut self, ty: Ty) -> Option<Concrete> {
+        self.annot.c.concrete(ty)
     }
 
     /// Whether two types are one for the choice of a member: the two chains of
@@ -763,6 +930,13 @@ impl<'a> Walker<'a> {
             }
         }
         pairs[start..].sort_unstable();
+        // Of two labels of one name, which a spread can give an inline record, the
+        // first is found.
+        for at in start + 1..pairs.len() {
+            if pairs[at][0] == pairs[at - 1][0] {
+                pairs[at][1] = pairs[at - 1][1];
+            }
+        }
         indexes[slot] = Index {
             start: start as u32,
             len: run.len,
@@ -957,16 +1131,9 @@ impl<'a> Walker<'a> {
                         extension,
                         instance,
                     };
-                    let members = &mut self.decls.members;
-                    let (row, new) = foreign.exception(exception, members.len() as u32);
-                    if new {
-                        members.push(MemberRow {
-                            result: Ty(self.decls.exn),
-                            types: foreign.exceptions.len() as u32 - 1,
-                            flags: name,
-                            ..UNFILLED
-                        });
-                    }
+                    let row = self
+                        .decls
+                        .exception_member(&mut self.annot, exception, name);
                     return Ok((EXN, row));
                 }
                 // The runs of the declarations are in their order; one without
@@ -1002,18 +1169,22 @@ impl<'a> Walker<'a> {
         if layer == NONE && self.annot.st.modules.is_empty() {
             return Ok(owner);
         }
-        self.annot.named_through(layer, owner)
+        self.annot
+            .named_through(layer, owner)
+            .map_err(Stop::Declined)
     }
 
     /// The row in `Decls::members` of the exception `binder` of this unit, whose own is
     /// `row`, as the path just found names it: below an alias its arguments are of the
     /// types the alias names, so it has a row there, filled at once. One without an
-    /// argument names no type. Cost: `ForeignTypes::module_instance` and a probe, and the
-    /// first time `ForeignTypes::own_member`.
+    /// argument has one too: `E` and `A.E` are two constructors to a match, whose paths are
+    /// compared (`Path.same`, compiler/ml/types.ml:301). Cost:
+    /// `ForeignTypes::module_instance` and a probe, and the first time
+    /// `ForeignTypes::own_member`.
     fn exception_through(&mut self, layer: u32, binder: u32, row: u32) -> Result<u32, Stop> {
         let member = self.decls.members[row as usize];
         let annot = &mut self.annot;
-        if member.types().is_empty() || layer == NONE && annot.st.modules.is_empty() {
+        if layer == NONE && annot.st.modules.is_empty() {
             return Ok(row);
         }
         let AnnotState {
@@ -1029,6 +1200,15 @@ impl<'a> Walker<'a> {
         let known = foreign.instances.value(instance, binder);
         if known != NONE {
             return Ok(known);
+        }
+        if member.flags & MEMBER_INLINE != 0 {
+            let new = self.decls.members.len() as u32;
+            self.decls.members.push(member);
+            self.decls.lift_through(annot, instance, row, new)?;
+            self.decls.same_exception(row, new, instance);
+            let instances = &mut self.annot.st.foreign.instances;
+            instances.set_value(instance, binder, new);
+            return Ok(new);
         }
         let mut types = Vec::with_capacity(member.types().len());
         foreign
@@ -1049,7 +1229,7 @@ impl<'a> Walker<'a> {
             types: first,
             ..member
         });
-        self.decls.same_exception(row, new);
+        self.decls.same_exception(row, new, instance);
         foreign.instances.set_value(instance, binder, new);
         Ok(new)
     }
@@ -1093,15 +1273,18 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Whether a type of the unit repeats `owner`. O(1) while none repeats any, else
+    /// Whether a member of `owner` can be in scope as that of another type: `owner`
+    /// repeats one (`Result.t`, whose `Ok` is that of `result`), or a type of the unit
+    /// repeats `owner`. O(1) for a type without a manifest while none repeats any, else
     /// 1 step a manifest of the chain. (R6f)
     fn is_repeated(&mut self, owner: u32) -> bool {
-        if self.decls.uses.repeated.is_empty() {
+        let c = &mut *self.annot.c;
+        let info = c.types.info(owner);
+        if info.manifest == NONE && info.flags & ALIAS == 0 && self.decls.uses.repeated.is_empty() {
             return false;
         }
-        let c = &mut *self.annot.c;
         let end = c.types.end_of(&mut c.g, owner);
-        self.decls.uses.repeated.get(end as usize) == Some(&true)
+        end != owner || self.decls.uses.repeated.get(end as usize) == Some(&true)
     }
 
     /// `disambiguate_by_type` (compiler/ml/typecore.ml:1011-1016): the innermost
@@ -1183,7 +1366,8 @@ impl<'a> Walker<'a> {
                 return Err(self.refuse(ErrorKind::WrongName, loc, key.0));
             };
             // A re-export in scope is answered for the type it repeats: it can be
-            // private where that one is not, or say something else of a member.
+            // private where that one is not, or say something else of a member. And the
+            // type repeated for a re-export: `Error(_) as e` gives `e` its name.
             let found = match self.is_repeated(owner) {
                 true => self.innermost(key, None, owner, loc)?,
                 false => self.opened(key, owner, loc)?,
@@ -1347,7 +1531,6 @@ impl<'a> Walker<'a> {
     pub fn used_constructor(&mut self, chosen: Chosen, usage: u8, loc: u32) -> Result<u32, Stop> {
         let owner = chosen.owner;
         let member = self.member(owner, chosen.position)?;
-        self.w.rows.unbridged |= owner == EXN;
         if chosen.binder != NONE {
             self.annot.scopes.mark(Binder(chosen.binder), usage);
         }

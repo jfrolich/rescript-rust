@@ -1,0 +1,12 @@
+We've found a bug for you!
+  /.../fixtures/Cross_published_alias_below_alias/Main.res:2:15-19
+
+  1 │ // `Q` is a module of `Pub`, also when its alias leads through another.
+  2 │ let _: unit = Pub.v
+  3 │ 
+
+  This has type: Pub.Q.t
+  But it's expected to have type: unit
+
+  - Did you mean to assign this to a variable?
+  - If you don't care about the result of this expression, you can assign it to _ via let _ = ... or pipe it to ignore via expression->ignore

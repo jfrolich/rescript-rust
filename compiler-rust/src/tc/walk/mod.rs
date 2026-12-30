@@ -12,13 +12,13 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
+use super::declared::Places;
 use super::derived::DerivedRows;
 use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
-use super::graph::{GENERIC, NONE, Ty};
+use super::graph::{ARROW, CONSTR, GENERIC, NONE, Ty};
 use super::module::JsNames;
 use super::name_table::Name;
-use super::names::PathErrorKind;
 use super::pattern::{Pats, is_var};
 use super::possible::Possible;
 use super::relate::Coercion;
@@ -38,7 +38,7 @@ use attributes::marked_expansive;
 use record::{FirstAttempt, Repeats};
 use rows::{ExprRow, Rows};
 use structure::OpenStructure;
-use typetexp::Annot;
+use typetexp::{Annot, Refusal};
 
 mod apply;
 mod asynchronous;
@@ -52,7 +52,7 @@ mod expr;
 mod loops;
 mod object;
 mod operators;
-mod raw;
+pub(in crate::tc) mod raw;
 mod record;
 pub mod recursive;
 pub mod rows;
@@ -322,6 +322,9 @@ pub enum ErrorKind {
     NameTypeMismatch,
     /// `a`: how many arguments are written.
     ConstructorArityMismatch,
+    /// `Inlined_record_escape` and `Inlined_record_expected`. (R6e)
+    InlinedRecordEscape,
+    InlinedRecordExpected,
     InvalidInterval,
     /// `a`: the `Name`, as of the next.
     OrPatternVariables,
@@ -377,11 +380,31 @@ pub enum ErrorKind {
     TaggedTemplateNonTag,
     /// `exception F = C` where `C` is no exception; at `C`.
     RebindWrongType,
-    /// `exception X([> #a])`; at the exception.
+    /// `exception X([> #a])`, and a variable a spread leaves; at the exception.
     UnboundVariableInExtension,
     /// A second exception of one name among the items of a unit; `a`: the `Name`.
     RepeatedExtension,
     // Polymorphic variants and objects. (R6b)
+    /// An annotation (compiler/ml/typetexp.ml), as the next eight. `a`: the `Name` of the
+    /// tag or the field, where there is one.
+    PresentHasConjunction,
+    PresentHasNoType,
+    ConstructorMismatch,
+    MethodMismatch,
+    NotAVariant,
+    NotAnObject,
+    OpenedObject,
+    /// `Unbound_type_constructor_2`: what is inherited is the name of a variable.
+    NameOfVariable,
+    /// `Repeated_parameter`.
+    RepeatedParameter,
+    // The labels of a declaration (compiler/ml/typedecl.ml:172-229). (R6e)
+    /// `Duplicate_label`, a name at run time too. `a`: the `Name`.
+    DuplicateLabel,
+    /// `Duplicated_bs_as`: a second `@as` of a name.
+    RepeatedRuntimeName,
+    /// `Object_spread_with_record_field`, at the field. `a`: its `Name`.
+    ObjectSpreadWithField,
     PolyvarLiteralOverflow,
     /// `a`: the `Name`, as of the next.
     UndefinedMethod,
@@ -415,6 +438,15 @@ pub struct Error {
     pub loc: u32,
     /// By [`ErrorKind`], else [`NONE`].
     pub a: u32,
+}
+
+impl Error {
+    /// Which component of the path of a type or a module names nothing. O(1).
+    #[cfg(test)]
+    pub fn component(self) -> Option<usize> {
+        matches!(self.kind, ErrorKind::UnboundType | ErrorKind::UnboundModule)
+            .then_some((self.a >> 8) as usize)
+    }
 }
 
 /// An argument of `ignore` whose type was a variable: 8 bytes, a row of
@@ -593,6 +625,8 @@ pub struct WalkState {
     pub possible: Possible,
     /// Scratch of a coercion.
     pub coercion: Coercion,
+    /// Scratch of `Known`.
+    pub places: Places,
     /// `exhaust`'s tables; `None` while a match is checked and before the first.
     pub exhaust: Option<Box<Exhaust>>,
     /// What rows of `WarningKind::Match` say.
@@ -796,6 +830,7 @@ impl WalkState {
             odd_names,
             // `Checker::subtype` empties it.
             coercion: _,
+            places: _,
             exports,
             deprecated,
             arities,
@@ -1030,6 +1065,15 @@ impl<'a> Walker<'a> {
         Flow::Done(typed)
     }
 
+    /// The body of a function or of a case, which was expected to have the type `expected`,
+    /// has an instance of that in the tree, whatever it was typed as: `{exp with exp_type =
+    /// instance env ty_res'}` (compiler/ml/typecore.ml:4169 and 4906). The two are equal, but
+    /// can have different names. [`Walker::instance_of`].
+    pub(super) fn give_type(&mut self, body: ExprIdx, expected: Ty) {
+        let ty = self.instance_of(expected);
+        self.w.rows.set_type(body, ty);
+    }
+
     /// A node was typed, `before` when it had a row: it stands in two places, unless
     /// it is in a value that is typed again. O(1).
     #[inline]
@@ -1044,7 +1088,11 @@ impl<'a> Walker<'a> {
         super::steps::tick();
         let arena = self.annot.arena;
         let expression = arena.get_expanded_expr(node);
-        if !expression.pexp_attributes.is_empty() {
+        // The attributes of an `await` are nobody's: a call stands in its place
+        // (compiler/frontend/bs_builtin_ppx.ml:450, compiler/ml/ast_await.ml:1-9).
+        if !expression.pexp_attributes.is_empty()
+            && !matches!(expression.pexp_desc, ExpressionDesc::Pexp_await(_))
+        {
             let more = match &expression.pexp_desc {
                 ExpressionDesc::Pexp_let((recursive, bindings, _)) => {
                     single_record_binding(arena, *recursive, *bindings)
@@ -1176,7 +1224,7 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
             ExpressionDesc::Pexp_letmodule(parts) => {
-                if self.is_raw(&parts.0, parts.1, parts.2) {
+                if raw::raw_code(arena, parts).is_some() {
                     let function = marked_expansive(arena, &expression.pexp_attributes);
                     return Ok(self.raw(node, function, walk));
                 }
@@ -1282,6 +1330,23 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The end of `type_argument` (compiler/ml/typecore.ml:4361) for `node`, typed as `ty`
+    /// against `expected`: the arrow of a function becomes another name of an expected
+    /// abbreviation. Any other type is the expected one already. Two loads, and one
+    /// unification for a function where an abbreviation is expected.
+    #[inline]
+    pub(super) fn leave_argument(
+        &mut self,
+        node: ExprIdx,
+        ty: Ty,
+        expected: Ty,
+    ) -> Result<(), Stop> {
+        if self.node_of(ty).tag() == ARROW && self.node_of(expected).tag() == CONSTR {
+            return self.unify_exp(node, ty, expected);
+        }
+        Ok(())
+    }
+
     /// A type of `node` lowered to the current level, which is what unifying it
     /// with a new variable does; a type that would leave its scope is a clash at
     /// `node`.
@@ -1337,25 +1402,17 @@ impl<'a> Walker<'a> {
 
     /// The answer of an annotation, whose error becomes the unit's. One test.
     #[inline]
-    pub fn annotated<T>(&mut self, answer: Result<T, Stop>) -> Result<T, Stop> {
-        match answer {
-            Err(Stop::Error) => Err(self.annotation_error()),
-            answer => answer,
-        }
+    pub fn annotated<T>(&mut self, answer: Result<T, Refusal>) -> Result<T, Stop> {
+        answer.map_err(|refusal| self.annotation_refused(refusal))
     }
 
-    /// The error [`Annot`] kept for its `Stop::Error`. O(1).
+    /// O(1).
     #[cold]
-    fn annotation_error(&mut self) -> Stop {
-        if let Some(unbound) = self.annot.st.unbound {
-            let kind = match unbound.error.kind {
-                PathErrorKind::Unbound => ErrorKind::UnboundType,
-                _ => ErrorKind::UnboundModule,
-            };
-            return self.refuse(kind, unbound.loc, unbound.error.word());
+    fn annotation_refused(&mut self, refusal: Refusal) -> Stop {
+        match refusal {
+            Refusal::Declined(declined) => Stop::Declined(declined),
+            Refusal::Error(error) => self.refuse(error.kind, error.loc, error.a),
         }
-        let error = self.annot.st.failed.expect("written with the error");
-        self.refuse(error.kind, error.loc, error.a)
     }
 
     /// `instance env ty`: the type itself when its root is not generic, one
@@ -1450,5 +1507,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<ExprRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::PatRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::CallRow>(), 12);
+        assert_eq!(std::mem::size_of::<rows::PromiseRow>(), 12);
     }
 }

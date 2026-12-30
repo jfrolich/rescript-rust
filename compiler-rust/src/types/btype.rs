@@ -48,7 +48,19 @@ pub fn is_tconstr(ctx: &TypeContext, t: TypeExprRef) -> bool {
 
 /// Get the representative of a row field.
 ///
-/// This follows the `link` chain in `Reither` fields.
+/// This follows the `link` chain in `Reither` fields, and the types of every field of the
+/// chain are those of the tag. Whatever renames, copies, publishes or collects from the
+/// types of a row reads each field through this or [`row_field_repr_ref`]: a type behind
+/// a link that a walk misses is seen by the next reader. The field as the row holds it is
+/// read only where OCaml does (a compiled file of OCaml has links too, which its reader
+/// follows: `read_row_field`, `cmi/sig_reader.rs`):
+/// - a copy keeps a field resolved to `Rpresent None` or `Rabsent` (`Btype.copy_row`,
+///   compiler/ml/btype.ml:378), for the readers below;
+/// - a coercion to a variant, `string` or `int` (compiler/ml/variant_coercion.ml:239,
+///   compiler/core/matching_polyfill.ml:29-49);
+/// - GenType (compiler/gentype/TranslateTypeExprFromTypes.ml:445-466).
+///
+/// The rows of a frozen graph have no links.
 pub fn row_field_repr(ctx: &TypeContext, field: &RowField) -> RowField {
     // OCaml btype.ml `row_field_repr_aux`: accumulate the `Reither` types
     // along the link chain, outermost first.
@@ -80,6 +92,16 @@ pub fn row_field_repr(ctx: &TypeContext, field: &RowField) -> RowField {
             }
             other => return other.clone(),
         }
+    }
+}
+
+/// [`row_field_repr`] without a copy of a field that has no link to follow. O(the links).
+pub fn row_field_repr_ref<'f>(ctx: &TypeContext, field: &'f RowField) -> Cow<'f, RowField> {
+    match field {
+        RowField::Reither { link, .. } if ctx.get_row_field(*link).is_some() => {
+            Cow::Owned(row_field_repr(ctx, field))
+        }
+        _ => Cow::Borrowed(field),
     }
 }
 
@@ -133,7 +155,7 @@ pub fn row_more(ctx: &TypeContext, row: &RowDesc) -> TypeExprRef {
 
 /// Get the row representative.
 ///
-/// Flattens nested variant rows by combining their fields.
+/// Flattens nested variant rows by combining their fields. 1 step a nested row.
 pub fn row_repr(ctx: &TypeContext, row: &RowDesc) -> RowDesc {
     // OCaml btype.ml `row_repr_aux`: follow `row_more` through nested
     // `Tvariant`s, prepending each non-empty field list to `ll`, then return
@@ -150,6 +172,8 @@ pub fn row_repr(ctx: &TypeContext, row: &RowDesc) -> RowDesc {
         };
         match inner {
             Some(inner_row) => {
+                #[cfg(test)]
+                crate::tc::steps::tick();
                 if !current.row_fields.is_empty() {
                     outer.push(current.row_fields.clone());
                 }

@@ -2,6 +2,7 @@ use super::build_types::*;
 use super::packages;
 use crate::build;
 use crate::build::packages::Package;
+use crate::build::roots::{self, Roots};
 use crate::config::Config;
 use crate::helpers;
 use crate::helpers::emojis::*;
@@ -94,8 +95,26 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
         .packages
         .par_iter()
         .for_each(|(package_name, package)| {
-            let mut record =
-                build::incremental::current_record(build_state, &compiles, package_name, &digests);
+            let read;
+            let stored = match build_state
+                .previous_in_process
+                .as_ref()
+                .and_then(|previous| previous.packages.get(package_name))
+            {
+                Some(previous) => &previous.state,
+                // The package was cleaned, or this is the retry with locations.
+                None => {
+                    read = build::state_db::read(package).unwrap_or_default();
+                    &read
+                }
+            };
+            let mut record = build::incremental::current_record(
+                build_state,
+                &compiles,
+                package_name,
+                &digests,
+                stored,
+            );
             if let Some(entries) =
                 build::compiler_info::recorded_entries(build_state, package, &source_map_args)
             {
@@ -103,18 +122,8 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
                     record.meta.insert(key.to_string(), value);
                 }
             }
-            let previous = build_state
-                .previous_in_process
-                .as_ref()
-                .and_then(|previous| previous.packages.get(package_name))
-                .map(|record| &record.state);
-            let current: AHashSet<&str> = record
-                .meta
-                .get(build::state_db::META_OUTPUTS)
-                .map(|outputs| outputs.lines().collect())
-                .unwrap_or_default();
-            remove_obsolete_outputs(package, build_state.recorded_outputs.get(package_name), &current);
-            build::state_db::write_record(package, previous, &record);
+            remove_obsolete_outputs(package, &stored.roots, &record.roots);
+            build::state_db::write_record(package, Some(stored), &record);
             drop_in_background(record);
         });
 }
@@ -130,56 +139,21 @@ fn drop_in_background<T: Send + 'static>(value: T) {
     }
 }
 
-/// Remove the outputs the recorded build had that this one no longer
-/// produces (see [`remove_obsolete_outputs`]) now, rather than when the build
-/// is recorded: a watcher records its builds only before it reinitializes and
-/// when it exits.
-pub fn remove_obsolete_outputs_of_build(build_state: &BuildCommandState) {
-    build_state
-        .packages
-        .par_iter()
-        .for_each(|(package_name, package)| {
-            let Some(previous) = build_state.recorded_outputs.get(package_name) else {
-                return;
-            };
-            let expected = build::incremental::expected_outputs(build_state, package_name);
-            let current: AHashSet<&str> = expected.iter().map(String::as_str).collect();
-            remove_obsolete_outputs(package, Some(previous), &current);
-        });
-}
-
-/// The output files each package's last recorded build listed.
-pub fn recorded_outputs(
-    metas: &AHashMap<String, std::collections::BTreeMap<String, String>>,
-) -> AHashMap<String, AHashSet<String>> {
-    metas
-        .par_iter()
-        .filter_map(|(name, meta)| {
-            let outputs = meta.get(build::state_db::META_OUTPUTS)?;
-            Some((
-                name.clone(),
-                outputs.lines().map(str::to_string).collect::<AHashSet<_>>(),
-            ))
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .collect()
-}
-
-/// Remove the files the previous build's sources compiled to that the
-/// current configuration no longer produces (another suffix or package spec,
-/// genType turned off, or a removed source). GenType files are removed only
-/// when genType wrote them.
-fn remove_obsolete_outputs(package: &Package, previous: Option<&AHashSet<String>>, current: &AHashSet<&str>) {
-    let Some(previous) = previous else {
+/// Remove the files of the package that `previous` gives and `current` does
+/// not (another suffix or package spec of a root, genType turned off, or a
+/// removed source). GenType files are removed only when genType wrote them.
+/// Cost: nothing when the two are the same, else O(sources of all roots).
+fn remove_obsolete_outputs(package: &Package, previous: &Roots, current: &Roots) {
+    if previous == current {
         return;
-    };
-    for output in previous {
-        if current.contains(output.as_str()) {
-            continue;
-        }
+    }
+    let kept = current.outputs(package);
+    for output in previous.outputs(package).difference(&kept) {
         let file = package.path.join(output);
-        if output.contains(".gen.") && !written_by_gentype(&file) {
+        let gentype = previous.gentype.as_deref();
+        if gentype.is_some_and(|extension| output.to_string_lossy().ends_with(extension))
+            && !written_by_gentype(&file)
+        {
             continue;
         }
         let _ = std::fs::remove_file(&file);
@@ -196,22 +170,6 @@ fn written_by_gentype(file: &Path) -> bool {
     std::fs::File::open(file)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut prefix))
         .is_ok_and(|()| prefix == HEADER)
-}
-
-/// Remove the genType output of a removed source file, when genType wrote it.
-fn remove_gentype_file(package: &Package, source: &Path) {
-    let Some(gentype) = package.config.gentype_config.as_ref() else {
-        return;
-    };
-    let extension = gentype.generated_file_extension.as_deref().unwrap_or(".gen.tsx");
-    let source = package.path.join(source);
-    let (Some(dir), Some(stem)) = (source.parent(), source.file_stem()) else {
-        return;
-    };
-    let file = dir.join(format!("{}{extension}", stem.to_string_lossy()));
-    if written_by_gentype(&file) {
-        let _ = std::fs::remove_file(file);
-    }
 }
 
 /// Read the previous in-process build's records and remove the outputs of
@@ -240,7 +198,6 @@ pub fn read_previous_in_process_build(
     skip: &AHashSet<String>,
 ) -> usize {
     let root_config = build_state.get_root_config();
-    let suffix = root_config.get_suffix(root_config.get_package_specs().first().unwrap());
     let current = in_process_source_paths(build_state);
     let mut removed = 0;
     let mut deleted_modules = AHashSet::new();
@@ -257,6 +214,7 @@ pub fn read_previous_in_process_build(
             .get(package_name)
             .map(|entries| entries.iter().map(|(_, path)| path).collect())
             .unwrap_or_default();
+        let removed_before = removed;
         for (path, module_name) in &state.sources {
             if current_paths.contains(path) {
                 continue;
@@ -276,14 +234,19 @@ pub fn read_previous_in_process_build(
                 let _ =
                     std::fs::remove_file(package.get_build_path().join(format!("{basename}.{extension}")));
             }
-            if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(helpers::is_implementation_file)
-            {
-                remove_mjs_file(&package.path.join(path), &suffix);
-                remove_gentype_file(package, path);
-            }
+        }
+        // The sources only other roots have are looked at when the build is
+        // recorded.
+        if outputs == PreviousOutputs::Remove && removed > removed_before {
+            let sources = state.sources.keys().filter(|path| current_paths.contains(path));
+            let sources = roots::implementations(sources);
+            let kept = state
+                .roots
+                .without_gone_sources(package, root_config, &sources);
+            remove_obsolete_outputs(package, &state.roots, &kept);
+        }
+        if state.is_cleaned() {
+            continue;
         }
         previous.packages.insert(
             package_name.clone(),

@@ -1488,13 +1488,15 @@ fn the_rows_of_a_call() {
 #[test]
 fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
-        ("let a = (1 :> float)", Declined::Coercion),
         ("let a = (type t, x) => x", Declined::Newtype),
         ("let a = x => {module N = M(M)\nx}", Declined::Module),
         ("module N = M(M)", Declined::Module),
         ("let a = %ext", Declined::ExtensionItem),
         ("let a: type t. t => t = x => x", Declined::Newtype),
-        ("let a = x => if x { (1 :> float) } else { 2. }", Declined::Coercion),
+        (
+            "let a = x => if x { (type t, y) => y } else { y => y }",
+            Declined::Newtype,
+        ),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");
     }

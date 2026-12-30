@@ -2222,7 +2222,16 @@ pub fn inferred_signature_coercion(
     if simple_sig.len() == impl_sig.len() {
         return Some(ModuleCoercion::Tcoerce_none);
     }
+    shown_items_coercion(impl_sig, simple_sig)
+}
 
+/// The coercion of `impl_sig` to `simple_sig`, which is [`simplify_signature`] of it, when
+/// each item left includes itself as it is, as `signatures_with_subst` builds it; `None` when
+/// `simple_sig` is not of `impl_sig`. 1 step an item.
+pub(crate) fn shown_items_coercion(
+    impl_sig: &Signature,
+    simple_sig: &Signature,
+) -> Option<ModuleCoercion> {
     // `simple_sig` is a subsequence of `impl_sig`: walk both, giving each
     // kept runtime component its position among the unit's.
     let mut kept = simple_sig.iter().peekable();
@@ -3252,7 +3261,7 @@ fn rewrite_substituted_type_paths(
             }
             let row = crate::types::btype::row_repr(type_ctx, &row0);
             for (_, field) in &row.row_fields {
-                match field {
+                match &*crate::types::btype::row_field_repr_ref(type_ctx, field) {
                     RowField::Rpresent(Some(arg)) => {
                         rewrite_substituted_type_paths(type_ctx, *arg, subst, seen)
                     }

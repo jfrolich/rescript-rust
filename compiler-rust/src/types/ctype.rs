@@ -4028,58 +4028,33 @@ fn resolve_type_item_through_env_uncached<'a>(
         // `Zoom.t`), while the queried access path remains `ZoomT.t`.
         let alias_target_for_strengthening = if strengthen_alias_types {
             let mut persistent_env = in_process_module_resolution_env(ctx);
-            crate::types::typecore::module_alias_target_for_path(
+            // `None` for a module that is no alias, nor below one. The view of
+            // a unit gives a type further below its alias (`A.D1.D2.t` after
+            // `module A = Unit`) without the manifest OCaml's has.
+            Some(super::env_lazy::end_of_aliases(
                 module_path,
                 env,
                 &mut persistent_env,
                 ctx,
-            )
+            ))
+            .filter(|end| !end.same(module_path))
         } else {
             None
         };
 
-        let queried_type_path = Path::pdot(qualified_module_path, type_name.to_string());
-        let self_manifest = resolved_decl.type_manifest.is_some_and(|manifest| {
-            let manifest = ctx.repr(manifest);
-            let manifest_desc = ctx.get_desc(manifest);
-            matches!(
-                &*manifest_desc,
-                TypeDesc::Tconstr {
-                    path: manifest_path, ..
-                } if manifest_path.same(&queried_type_path)
-            )
-        });
-        if self_manifest {
-            if let Some(target_path) = alias_target_for_strengthening.as_ref() {
-                // OCaml compiler/ml/env.ml:1438-1444 scrapes `Mty_alias`
-                // with the alias target path before compiler/ml/mtype.ml:55-70
-                // strengthens abstract type manifests; compiler/ml/env.ml:1513-1552
-                // then prefixes the visible component lookup path separately.
-                // Rust may already be holding that visible, self-manifested
-                // component decl, so rewrite this alias-scrape case to the
-                // target manifest without changing general strengthening.
-                let mut target_decl = resolved_decl.clone();
-                target_decl.type_manifest = Some(ctx.new_generic_constr(
-                    Path::pdot(*target_path, id.name()),
-                    resolved_decl.type_params.clone(),
-                ));
-                target_decl.type_path = Some(queried_type_path);
-                if matches!(
-                    resolved_decl.type_kind,
-                    crate::types::TypeKind::TypeAbstract
-                ) {
-                    target_decl.type_private = PrivateFlag::Public;
-                }
-                return Some((id, super::decl::TypeDeclarationRef::owned(target_decl)));
-            }
-            // Only strengthening makes a declaration its own manifest, with
-            // the path of the alias it goes through.
-            debug_assert!(
-                !strengthen_alias_types,
-                "{} is its own manifest and no alias",
-                queried_type_path.name()
-            );
-        }
+        // A declaration read through an alias has the module the alias ends at
+        // in its manifest, never itself.
+        debug_assert!(
+            !resolved_decl.type_manifest.is_some_and(|manifest| {
+                let own = Path::pdot(qualified_module_path, type_name.to_string());
+                matches!(
+                    &*ctx.get_desc(ctx.repr(manifest)),
+                    TypeDesc::Tconstr { path, .. } if path.same(&own)
+                )
+            }),
+            "{} is its own manifest",
+            path.name()
+        );
         if let Some(target_path) = alias_target_for_strengthening.as_ref() {
             return Some((
                 id,
@@ -5472,8 +5447,58 @@ fn variant_constructor_matches_polyvariant_label(
     constructor.cd_id.name() == label
 }
 
+/// Whether a tag without a payload is one of the variant's cases at run time. OCaml compares
+/// texts only (variant_coercion.ml:248-268): it takes `#A` for `A(int)`, whose values are
+/// objects, and `#1`, a number, for `@as("1")` and for a `string` payload. A match on the
+/// coerced value then finds no case, or reads a payload that is not there.
+///
+/// The cases are a constructor without a payload that is represented by the value, and in an
+/// unboxed variant a payload whose type holds it: `string` for a text, `int` or `float` for a
+/// number, `unknown` for both. The payload's type is expanded as far as it is public; any other
+/// type, such as an abstract one, does not say that the value is one of its own.
+///
+/// Cost: O(constructors), and in an unboxed variant one expansion a payload.
+fn tag_has_a_case(
+    ctx: &TypeContext,
+    env: &Env,
+    constructors: &[crate::types::decl::ConstructorDeclaration],
+    label: &str,
+    unboxed: bool,
+) -> bool {
+    use crate::types::VariantLiteralTag;
+    use crate::types::decl::ConstructorArguments;
+    use crate::types::predef::{path_float, path_int, path_string, path_unknown};
+    let number = crate::types::typecore::hash_number_as_i32(label);
+    let value = match number {
+        Some(number) => VariantLiteralTag::Int(number.into()),
+        None => VariantLiteralTag::String(label.to_owned()),
+    };
+    let holds_the_value = |payload| match &*ctx.get_desc(expand_head(ctx, env, payload)) {
+        TypeDesc::Tconstr { path, .. } if path.same(&path_unknown()) => true,
+        TypeDesc::Tconstr { path, .. } if number.is_some() => {
+            path.same(&path_int()) || path.same(&path_float())
+        }
+        TypeDesc::Tconstr { path, .. } => path.same(&path_string()),
+        _ => false,
+    };
+    constructors
+        .iter()
+        .any(|constructor| match &constructor.cd_args {
+            ConstructorArguments::CstrTuple(args) => match args.as_slice() {
+                [] => crate::types::variant_runtime::same_literal_value(
+                    &crate::types::variant_layout::declared_tag(constructor).literal,
+                    &value,
+                ),
+                [payload] => unboxed && holds_the_value(*payload),
+                _ => false,
+            },
+            ConstructorArguments::CstrRecord(_) => false,
+        })
+}
+
 fn can_coerce_polyvariant_to_variant(
     ctx: &TypeContext,
+    env: &Env,
     row: &RowDesc,
     constructors: &[crate::types::decl::ConstructorDeclaration],
     unboxed: bool,
@@ -5494,6 +5519,7 @@ fn can_coerce_polyvariant_to_variant(
                     unboxed,
                 )
             })
+            && tag_has_a_case(ctx, env, constructors, label, unboxed)
     })
 }
 
@@ -6623,6 +6649,7 @@ fn subtype_rec(
                 && let crate::types::TypeKind::TypeVariant(constructors, _) = &decl.type_kind
                 && can_coerce_polyvariant_to_variant(
                     ctx,
+                    env,
                     &row,
                     constructors,
                     variant_runtime_configuration(ctx, &decl).unboxed,
@@ -8989,6 +9016,26 @@ fn has_cached_expansion(ctx: &TypeContext, path: &Path, mut memo: AbbrevMemoRef)
     }
 }
 
+/// What OCaml's `unify3` does before the parts of two types are unified
+/// (ctype.ml:2328-2332): in Expression mode `t1` is linked to `link_to`, the
+/// other type as it was written. In Pattern mode nothing is linked, the pair is
+/// only remembered (`unify` did): an equation the parts add holds in one case,
+/// and a link would make the matched type itself equal for the others.
+/// Cost: the occurrence check, one walk over `t2`, in Expression mode only.
+fn link_before_parts(
+    ctx: &TypeContext,
+    state: &UnifyState,
+    t1: TypeExprRef,
+    t2: TypeExprRef,
+    link_to: TypeExprRef,
+) -> TypeResult<()> {
+    if state.mode == UnifyMode::Expression {
+        occur_check(ctx, state.env(), state.mode, t1, t2)?;
+        link_type(ctx, t1, link_to);
+    }
+    Ok(())
+}
+
 /// Internal unification logic: OCaml's `unify3` (compiler/ml/ctype.ml:2304-2440)
 /// on `t1` against `t2`, reached directly or through the expansion cases.
 /// The arms that link `t1` before the children link it to `link_to`: OCaml's
@@ -9171,13 +9218,7 @@ fn unify_types(
             let ret1 = *ret1;
             let ret2 = *ret2;
 
-            // ctype.ml:2197-2201: in Expression mode unify3 runs
-            // `occur !env t1' t2'` before linking and unifying children.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            // OCaml links t1' to the original t2 (`link_to`) before recursively unifying children.
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
             let result = (|| {
                 for (arg1, arg2) in ctx.type_args(args1).iter().zip(ctx.type_args(args2).iter()) {
                     unify(ctx, state, arg1.typ, arg2.typ)?;
@@ -9203,13 +9244,7 @@ fn unify_types(
                 .zip(ctx.type_list(tl2).iter())
                 .collect();
 
-            // ctype.ml:2197-2201: in Expression mode unify3 runs
-            // `occur !env t1' t2'` before linking and unifying children.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            // OCaml links t1' to the original t2 (`link_to`) BEFORE recursing into children
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
 
             let result = (|| {
                 for (a, b) in pairs {
@@ -9422,13 +9457,7 @@ fn unify_types(
             let vars1 = ctx.type_list(*vars1);
             let vars2 = ctx.type_list(*vars2);
 
-            // ctype.ml:2197-2201: in Expression mode unify3 runs
-            // `occur !env t1' t2'` before linking and unifying children.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            // OCaml links t1' to the original t2 (`link_to`) BEFORE recursing into children
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
 
             // ctype.ml unify3: `Tpoly (t1, []), Tpoly (t2, []) -> unify env
             // t1 t2 | Tpoly (t1, tl1), Tpoly (t2, tl2) -> enter_poly !env
@@ -9447,10 +9476,7 @@ fn unify_types(
         }
 
         // Nil types (for objects)
-        (TypeDesc::Tnil, TypeDesc::Tnil) => {
-            link_type(ctx, t1, link_to);
-            Ok(())
-        }
+        (TypeDesc::Tnil, TypeDesc::Tnil) => link_before_parts(ctx, state, t1, t2, link_to),
 
         // Variant types
         (TypeDesc::Tvariant(row1), TypeDesc::Tvariant(row2)) => {
@@ -9473,9 +9499,7 @@ fn unify_types(
             // ctype.ml:2400-2411: in Pattern mode a row clash is undone and
             // retried as a constructor mismatch: both sides are reified and,
             // when generating equations, only their compatibility is tested.
-            // The snapshot also undoes the link of t1.
             let snap = ctx.snapshot_type_state();
-            link_type(ctx, t1, link_to);
             match unify_rows(ctx, state, &row1, &row2) {
                 Err(TypeError::Unify(_)) => {
                     ctx.restore_type_state(snap);
@@ -9501,13 +9525,7 @@ fn unify_types(
             let fields1 = *fields1;
             let fields2 = *fields2;
 
-            // ctype.ml:2197-2201: in Expression mode unify3 runs
-            // `occur !env t1' t2'` before linking and unifying children.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            // OCaml links t1' to the original t2 (`link_to`) BEFORE recursing into children
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
 
             let result = unify_object_fields(ctx, state, fields1, fields2);
             if matches!(result, Err(TypeError::Unify(_))) {
@@ -9540,13 +9558,7 @@ fn unify_types(
             let side2 = (ctx.get_level(t2), *path2, *lids2, *args2);
             let env = state.env().cloned().unwrap_or_else(Env::empty);
 
-            // ctype.ml:2330-2331: in Expression mode unify3 runs
-            // `occur !env t1' t2'` and links t1' to the original t2 before
-            // the arms.
-            if state.mode == UnifyMode::Expression {
-                occur_check(ctx, state.env(), state.mode, t1, t2)?;
-            }
-            link_type(ctx, t1, link_to);
+            link_before_parts(ctx, state, t1, t2, link_to)?;
 
             // ctype.ml:2416-2424.
             let (result, compared) = unify_package(ctx, &env, side1, side2, |tl1, tl2| {
@@ -12864,7 +12876,7 @@ fn compute_variance_rec(
             let row_fields = row.row_fields.clone();
             let row_more = row.row_more;
             for (_, field) in &row_fields {
-                match field {
+                match &*btype::row_field_repr_ref(ctx, field) {
                     RowField::Rpresent(Some(ty)) => {
                         compute_variance_rec(ctx, env, visited, vari, *ty);
                     }

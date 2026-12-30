@@ -664,6 +664,121 @@ pub(super) const TYPES: &[(&str, &str, &str)] = &[
         "type rec t<_> = I(int): t<int>",
         "MemberType { have: 0 }",
     ),
+    (
+        "type t = I({x: int, mutable y: string})",
+        "type t = I({x: int, mutable y: string})",
+        "",
+    ),
+    (
+        "type t = I({x: int})",
+        "type t = I({x: string})",
+        "ConstructorRecord { have: 0, len: 1 } MemberType { have: 0 }",
+    ),
+    (
+        "type t = I({x: int, y: int})",
+        "type t = I({y: int, x: int})",
+        "ConstructorRecord { have: 0, len: 1 } Order",
+    ),
+    (
+        "type t = I({x: int, y: int})",
+        "type t = I({mutable x: int, y: string})",
+        "ConstructorRecord { have: 0, len: 2 } Mutable { have: 0 } MemberType { have: 1 }",
+    ),
+    (
+        "type t = I({x: option<int>})",
+        "type t = I({x?: int})",
+        "ConstructorRecord { have: 0, len: 1 } Optional { have: 0 }",
+    ),
+    (
+        "type t = I({x: int})",
+        "type t = I({@as(\"k\") x: int})",
+        "ConstructorRecord { have: 0, len: 1 } RuntimeName { have: 0 }",
+    ),
+    (
+        "type t = I({x: int, y: int})",
+        "type t = I({x: int})",
+        "ConstructorRecord { have: 0, len: 1 } OnlyWanted { want: 1 }",
+    ),
+    (
+        "type t = I({x: int})",
+        "type t = I({x: int, y: int})",
+        "ConstructorRecord { have: 0, len: 1 } OnlyHave { have: 1 }",
+    ),
+    (
+        "type t = I({x: int, y: int})",
+        "type t = I({z: int, y: int})",
+        "ConstructorRecord { have: 0, len: 1 } Renamed { have: 0, want: 0 }",
+    ),
+    (
+        "type t = A(int) | I({x: int}) | J({y: int})",
+        "type t = A(string) | I({x: int}) | J({y: string})",
+        "MemberType { have: 0 } ConstructorRecord { have: 2, len: 1 } MemberType { have: 0 }",
+    ),
+    (
+        "type t<'a, 'b> = I({x: 'a, y: 'b})",
+        "type t<'p, 'q> = I({x: 'p, y: 'q})",
+        "",
+    ),
+    (
+        "type t<'a, 'b> = I({x: 'a, y: 'b})",
+        "type t<'p, 'q> = I({x: 'q, y: 'p})",
+        "ConstructorRecord { have: 0, len: 2 } MemberType { have: 0 } MemberType { have: 1 }",
+    ),
+    (
+        "type t = I({x: int}) | B",
+        "type a = I({x: int})\ntype t = | ...a | B",
+        "",
+    ),
+    (
+        "type a = I({x: int})\ntype t = | ...a | B",
+        "type t = I({x: int}) | B\ntype a = I({x: int})",
+        "",
+    ),
+    (
+        "type rec t<_> = I({x: int}): t<int>",
+        "type rec t<_> = I({x: int}): t<int>",
+        "",
+    ),
+    (
+        "type rec t<_> = I({x: 'a, y: 'a}): t<int>",
+        "type rec t<_> = I({x: 'b, y: 'c}): t<int>",
+        "ConstructorRecord { have: 0, len: 1 } MemberType { have: 1 }",
+    ),
+    ("type t = {x: {y: int}}", "type t = {x: {y: int}}", ""),
+    (
+        "type t = {x: {y: int}}",
+        "type t = {x: {y: string}}",
+        "MemberType { have: 0 }",
+    ),
+    (
+        "@unboxed type t = I({x: int})",
+        "@unboxed type t = I({x: int})",
+        "",
+    ),
+    ("type t = private I({x: int})", "type t = I({x: int})", ""),
+    ("type t", "type t = I({x: int})", ""),
+    (
+        "@tag(\"k\") type t = I({x: int})",
+        "type t = I({x: int})",
+        "TagName",
+    ),
+    (
+        "exception E({x: int, y: string})",
+        "exception E({x: int, y: string})",
+        "= E@0",
+    ),
+    (
+        "exception E({x: int})",
+        "exception E({x: string})",
+        "differs E",
+    ),
+    ("exception E({x: int})", "exception E(int)", "differs E"),
+    ("exception E(int)", "exception E({x: int})", "differs E"),
+    (
+        "exception E({x: int})",
+        "exception E({mutable x: int})",
+        "differs E",
+    ),
 ];
 
 /// The differences between two declarations, in OCaml's order.
@@ -730,9 +845,22 @@ fn an_inclusion_tells_what_is_deprecated() {
             "type t = @deprecated(\"a\") A | @deprecated(\"b\") B",
             "B A",
         ),
+        // What a spread gives is deprecated as where it is written.
+        (
+            "type u = A | Z | B",
+            "type t = | @deprecated({migrate: y()}) A | Z\ntype u = | ...t | B",
+            "A",
+        ),
+        (
+            "type u = A | C | D | Z | B",
+            "type u = | ...Dep.t | B",
+            "A C D",
+        ),
     ];
+    let dep = "type t = | @deprecated({migrate: y()}) A | @deprecated(\"no\") C | @deprecated({}) D | Z";
     for (want, have, expected) in cases {
-        let (_, told) = included(&mut side_of(want), have, |side, _| {
+        let mut side = Library::new(&[("Dep", dep), ("Want", want)]).worker();
+        let (_, told) = included(&mut side, have, |side, _| {
             let scopes = &side.worker.scopes;
             let rows = scopes.warnings.iter();
             let told = rows.filter(|row| row.kind == WarningKind::DeprecatedInclusion);

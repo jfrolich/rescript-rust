@@ -38,7 +38,10 @@ pub enum ModuleShape {
     /// A module whose type is a named module type (`module M: S`): the
     /// member table of the module type's signature. The members are the
     /// module type's items; giving their types the module's path
-    /// (`Mtype.strengthen`) is R6d's.
+    /// (`Mtype.strengthen`) is R6d's. So is a module inside such a module,
+    /// also through an alias: what it names around itself is in the module
+    /// type, and two modules of that type do not share it. An alias in it
+    /// that leads out of the module type is what it leads to.
     Abstract(TableId),
     /// A functor: it has no members (`Functor_comps`,
     /// compiler/ml/env.ml:966).
@@ -310,6 +313,9 @@ impl Scopes {
         let mut pending = [Pending { unit: 0, name: 0 }; PENDING];
         let mut depth = 0;
         let mut cycle = AliasCycle::new();
+        // A component was read from a [`ModuleShape::Abstract`], and no alias
+        // led out of it since.
+        let mut inside_abstract = false;
         loop {
             let shape = match at {
                 At::Resolved(resolved) => match resolved.kind() {
@@ -330,6 +336,11 @@ impl Scopes {
                             BinderKind::ModuleAlias => {
                                 #[cfg(test)]
                                 super::steps::tick();
+                                // It may have named the unit without a read
+                                // ([`Scopes::bind_alias`]).
+                                if let ResolvedKind::Unit(unit) = Resolved(payload).kind() {
+                                    self.log_unit(unit, READ);
+                                }
                                 at = At::Resolved(Resolved(payload));
                                 continue;
                             }
@@ -406,14 +417,22 @@ impl Scopes {
                     if cycle.closes_at(at, &pending[..depth]) {
                         return Err(MISSING);
                     }
-                    at =
+                    let (root, at_the_top) =
                         self.path_root(unit, path, module_type, &mut pending, &mut depth, source)?;
+                    inside_abstract &= !at_the_top;
+                    at = root;
                     continue;
                 }
             };
             if depth == 0 {
-                return Ok(shape);
+                return Ok(match shape {
+                    ModuleShape::Structure(table) if inside_abstract => {
+                        ModuleShape::Abstract(table)
+                    }
+                    shape => shape,
+                });
             }
+            inside_abstract |= matches!(shape, ModuleShape::Abstract(_));
             // The next component of a dependency's path, read from the
             // module just found: one search.
             depth -= 1;
@@ -434,7 +453,8 @@ impl Scopes {
     /// [`PathErrorKind::Abstract`], an unknown unit
     /// [`PathErrorKind::MissingAlias`]; a kind that does not
     /// match and more than [`PENDING`] components waiting are
-    /// [`PathErrorKind::Unsupported`].
+    /// [`PathErrorKind::Unsupported`]. Also whether the root is a unit or an
+    /// item of the unit's own signature, which no module type has inside.
     fn path_root(
         &mut self,
         unit: u32,
@@ -443,7 +463,7 @@ impl Scopes {
         pending: &mut [Pending; PENDING],
         depth: &mut usize,
         source: &mut dyn UnitSource,
-    ) -> Result<At, PathError> {
+    ) -> Result<(At, bool), PathError> {
         let pools = &self.units[unit as usize].segment.signature;
         let mut row = path;
         let ident = loop {
@@ -474,14 +494,19 @@ impl Scopes {
             if item.kind != kind {
                 return Err(UNSUPPORTED);
             }
-            return Ok(At::Declaration {
+            let at = At::Declaration {
                 unit,
                 row: item.declaration,
                 module_type,
-            });
+            };
+            let at_the_top = pools
+                .signatures
+                .first()
+                .is_some_and(|top| (top.start..top.start + top.len).contains(&ident.scope));
+            return Ok((at, at_the_top));
         }
         if ident.scope == UNIT_SCOPE && !module_type {
-            return Ok(At::Resolved(Resolved::unit(unit)));
+            return Ok((At::Resolved(Resolved::unit(unit)), true));
         }
         if ident.scope < UNIT_SCOPE {
             return Err(module_error(PathErrorKind::Abstract));
@@ -491,7 +516,7 @@ impl Scopes {
         }
         let name = self.segment_name(unit, ident.name);
         match self.unit_by_name(name, source) {
-            Some(unit) => Ok(At::Resolved(Resolved::unit(unit))),
+            Some(unit) => Ok((At::Resolved(Resolved::unit(unit)), true)),
             None => Err(MISSING),
         }
     }
@@ -715,14 +740,17 @@ impl Scopes {
             }
             Some(_) => return Err(UNSUPPORTED),
             // The unit itself, another unit, or a functor's parameter.
-            None => self.path_root(
-                unit,
-                row,
-                false,
-                &mut [Pending { unit: 0, name: 0 }; PENDING],
-                &mut 0,
-                source,
-            )?,
+            None => {
+                self.path_root(
+                    unit,
+                    row,
+                    false,
+                    &mut [Pending { unit: 0, name: 0 }; PENDING],
+                    &mut 0,
+                    source,
+                )?
+                .0
+            }
         };
         while let Some(name) = walk.names.pop() {
             #[cfg(test)]
@@ -1109,7 +1137,13 @@ impl Scopes {
                 ResolvedKind::Unit(unit) => self.units[unit as usize].name,
             };
             self.paths.push(PathStep { parent: path, name });
-            path = self.paths.len() as u32 - 1;
+            let row = self.paths.len() as u32 - 1;
+            if path == NONE
+                && let ResolvedKind::Binder(binder) = step.item.kind()
+            {
+                self.own_roots.push((row, binder));
+            }
+            path = row;
         }
         path
     }

@@ -257,6 +257,7 @@ pub fn item_digests(
     info: Option<&InMemoryModuleInfo>,
 ) -> BTreeMap<String, u64> {
     let mut digests: BTreeMap<String, u64> = BTreeMap::new();
+    let facts = info.and_then(|info| info.backend_facts.as_ref());
     if let Some(ps) = ps {
         for &(kind, name, declaration) in &ps.summary().item_hashes {
             let key = item_key(kind, &name);
@@ -267,12 +268,12 @@ pub fn item_digests(
             declaration.hash(&mut hasher);
             // The JS metadata dependents' code generation reads for the item,
             // without locations and identifier stamps (see `digest_ser`).
-            if let (Some(info), Kind::Value | Kind::Module) = (info, kind) {
+            if let (Some(facts), Kind::Value | Kind::Module) = (facts, kind) {
                 let name = name.as_str();
                 let mut canonical = super::digest_ser::Canonical::new(&mut hasher);
-                canonical.hash(&info.cmj_export_constants.get(name));
-                canonical.hash(&info.cmj_export_arities.get(name));
-                canonical.hash(&info.cmj_export_lambdas.get(name));
+                canonical.hash(&facts.cmj_export_constants.get(name));
+                canonical.hash(&facts.cmj_export_arities.get(name));
+                canonical.hash(&facts.cmj_export_lambdas.get(name));
             }
             digests.insert(key, hasher.finish());
         }
@@ -284,7 +285,7 @@ pub fn item_digests(
     }
     if let Some(info) = info {
         info.source_path.hash(&mut hasher);
-        info.is_pure.hash(&mut hasher);
+        facts.map(|facts| facts.is_pure).hash(&mut hasher);
         info.package_name.hash(&mut hasher);
         info.js_output_suffix.hash(&mut hasher);
         info.package_outputs.hash(&mut hasher);

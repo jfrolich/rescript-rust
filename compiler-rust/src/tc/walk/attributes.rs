@@ -41,7 +41,7 @@ impl Annot<'_> {
         &mut self,
         attributes: &[Attribute],
         messages: Messages,
-    ) -> Result<(), Stop> {
+    ) -> Result<(), Declined> {
         if attributes.is_empty() || !changes_warnings_any(self.arena, attributes) {
             return Ok(());
         }
@@ -69,7 +69,7 @@ impl Annot<'_> {
         &mut self,
         (name, payload): &Attribute,
         messages: Messages,
-    ) -> Result<(), Stop> {
+    ) -> Result<(), Declined> {
         let word = self.arena.get_string(name.txt);
         if !changes_warnings(word) {
             return Ok(());
@@ -77,7 +77,7 @@ impl Annot<'_> {
         #[cfg(test)]
         super::super::steps::tick();
         let text = warning_payload(self.arena, payload)
-            .map_err(|_| Stop::Declined(Declined::UnreadAttribute))?;
+            .map_err(|_| Declined::UnreadAttribute)?;
         if word == "ppwarning" {
             if let (Some((text, loc)), Messages::Say) = (text, messages) {
                 let row = self.scopes.messages.len() as u32;

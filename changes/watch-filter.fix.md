@@ -1,0 +1,1 @@
+- Fix `rescript watch --filter`: the watcher rebuilt after edits of the files the filter leaves out, and ignored edits of the files it keeps.

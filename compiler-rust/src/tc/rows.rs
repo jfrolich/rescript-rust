@@ -1903,6 +1903,48 @@ impl Checker {
         }
     }
 
+    /// The types of the variant `node` pushed on `out`, those of the whole chain of its
+    /// row, and whether that ends in a variable and can grow (`static_row`,
+    /// compiler/ml/btype.ml:149-158). One that cannot is asked nothing of its end; a
+    /// row whose end is no variable has that among its types. O(slots + chains) and 1
+    /// step a variant node but the first. (R6e)
+    pub(super) fn children_of_row(&mut self, node: Node, out: &mut Vec<Ty>) -> bool {
+        let (last, end_node, more) = self.end_of_row(node);
+        let mut either = false;
+        let mut node = node;
+        loop {
+            self.each_row_type(node, |ty, slot| {
+                if slot != RowSlot::More {
+                    out.push(ty);
+                }
+            });
+            let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+                unreachable!("a variant node");
+            };
+            let row = self.extras.variants[row as usize];
+            let fields = row.fields.start as usize..(row.fields.start + row.fields.len) as usize;
+            either |= self.extras.row_fields[fields].iter().any(|&field| {
+                let now = field_repr(&self.g, node.b, node.arity(), field);
+                matches!(now.kind, RowFieldKind::Either { .. })
+            });
+            if node == end_node {
+                break;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            let next = self.g.repr(self.g.lists[(node.b + row.more) as usize]);
+            node = self.g.nodes[next.0 as usize];
+        }
+        if last.closed && !either {
+            return false;
+        }
+        let open = self.g.nodes[more.0 as usize].tag() == VAR;
+        if !open {
+            out.push(more);
+        }
+        open
+    }
+
     /// `merge_row_fields` (compiler/ml/ctype.ml:380-386) of the two rows
     /// in `extras.row_scratch[first..]`, `left` fields then the right
     /// ones. Returns how many pairs there are; afterwards the scratch
@@ -5483,6 +5525,38 @@ impl Checker {
         self.g.copy_drain();
         self.poly_pass(first);
         result
+    }
+
+    /// `substitute_type_vars` (compiler/ml/record_type_spread.ml:70-85): a copy of
+    /// the member `ty` with `arguments` for the parameters of `result`, its
+    /// `MemberRow::result`. OCaml puts them in by the parameters' names, and no two
+    /// parameters of a declaration have one name. With another number of arguments
+    /// nothing is put in (`extract_type_vars`, 87-107): the variables of the copy are
+    /// then those of nothing.
+    ///
+    /// Cost: one copy of the member and 1 load a parameter. (R6e)
+    pub fn substitute_parameters(&mut self, ty: Ty, result: Ty, arguments: &[Ty]) -> Ty {
+        let first = self.g.nodes.len();
+        self.g.copy_begin();
+        let result = self.g.repr(result);
+        let result = self.g.nodes[result.0 as usize];
+        debug_assert_eq!(result.tag(), CONSTR);
+        if result.arity() as usize == arguments.len() {
+            for (at, &argument) in arguments.iter().enumerate() {
+                let param = self.g.lists[result.b as usize + 1 + at];
+                let param = self.g.repr(param);
+                if self.g.nodes[param.0 as usize].tag() == VAR {
+                    self.g.forward[param.0 as usize] = super::template::Forward {
+                        generation: self.g.copy_generation,
+                        target: argument.0,
+                    };
+                }
+            }
+        }
+        let copy = self.g.copy_ref(ty);
+        self.g.copy_drain();
+        self.poly_pass(first);
+        copy
     }
 
     /// Start a call: [`PolyCopy::slots`] grown to the graph (new rows

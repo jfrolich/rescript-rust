@@ -5,7 +5,7 @@ use super::super::Stop;
 use super::super::decl::{EXN, predefined_index};
 use super::super::exhaust::{self, Case, DelayedMatch, Partial};
 use super::super::graph::{GENERIC, NONE, Ty};
-use super::super::pattern::{constructor, is_var};
+use super::super::pattern::is_var;
 use super::super::scope::{BinderKind, USED, environment_of};
 use super::super::tag_pattern::Taken;
 use super::super::unify::Checker;
@@ -125,7 +125,6 @@ impl<'a> Walker<'a> {
     /// `Pexp_try` (compiler/ml/typecore.ml:2909-2940): the body, the handlers, then
     /// `finally`. So the body says what the handlers are to be.
     pub(super) fn enter_try(&mut self, node: ExprIdx, body: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Try, walk);
         self.child(body, walk.expect(walk.expected))
     }
@@ -212,9 +211,7 @@ impl<'a> Walker<'a> {
     /// and 2912), so that each use of a variable bound to all of it has a type of its
     /// own. One node.
     fn exn(&mut self) -> Ty {
-        let ty = self.nullary(EXN);
-        self.annot.c.g.nodes[ty.0 as usize].level = GENERIC;
-        ty
+        self.predef(EXN)
     }
 
     /// The `finally` of the innermost frame, a `try`, or its answer: outside of
@@ -247,7 +244,6 @@ impl<'a> Walker<'a> {
         self.w.values[base + POOLED] = first;
         self.match_patterns(cases, run, matched)?;
         if run == Run::Values {
-            self.w.rows.unbridged = true;
             // The row after the values says where the exceptions start.
             self.w.cases.push(Case {
                 pat: NONE,
@@ -272,8 +268,9 @@ impl<'a> Walker<'a> {
             return Ok(self.body(cases, at));
         }
         self.leave_scope();
-        if self.w.values[base + RESULT] == NONE {
-            self.w.values[base + RESULT] = child.ty.0;
+        match self.w.values[base + RESULT] {
+            NONE => self.w.values[base + RESULT] = child.ty.0,
+            result => self.give_type(cases[at].pc_rhs, Ty(result)),
         }
         self.w.values[base + POOLED] += 1;
         match Run::of(open).next(self.annot.arena, cases, at + 1) {
@@ -493,7 +490,7 @@ impl<'a> Walker<'a> {
         let Some(guard) = cases[at].pc_guard else {
             return self.body(cases, at);
         };
-        let bool = constructor(&mut self.annot.c.g, BOOL, &[]);
+        let bool = self.predef(BOOL);
         self.child(guard, frame.walk.expect(bool))
     }
 
@@ -571,7 +568,8 @@ impl<'a> Walker<'a> {
         })
     }
 
-    /// The answer of the innermost frame, a `switch` or a `try`. The copy of the
+    /// The answer of the innermost frame, a `switch` or a `try`. A `try` has the type its
+    /// body has, not the expected one (compiler/ml/typecore.ml:2933). The copy of the
     /// type's generic part.
     fn leave_cases(&mut self) -> Flow {
         let frame = self.w.frames.last().expect("a frame is open");
@@ -579,7 +577,10 @@ impl<'a> Walker<'a> {
         let slots = &self.w.values[base..];
         let (flags, ty, row) = (slots[FLAGS], Ty(slots[RESULT]), slots[ROW]);
         self.pop_frame();
-        let ty = self.instance_of(ty);
+        let ty = match &self.annot.arena.get_expanded_expr(node).pexp_desc {
+            ExpressionDesc::Pexp_try((body, ..)) => self.w.rows.expr(*body).ty,
+            _ => self.instance_of(ty),
+        };
         self.done(node, Typed { ty, flags }, row)
     }
 

@@ -76,7 +76,7 @@ impl<'w, 'a> Asked<'w, 'a> {
             return CaseOf::Foreign(segment, segment.cases(declaration)[position as usize]);
         }
         let decls = &self.walker.decls;
-        if let Some(layout) = decls.layout(owner) {
+        if let Some(layout) = decls.layout(self.walker.declared_type(owner)) {
             return CaseOf::Own(&layout.constructors[position as usize]);
         }
         let member = self.run(owner).first + position;

@@ -2,7 +2,8 @@
 # GenType and the new type checker (compiler-rust/docs/CHECKER_REWRITE.md, 10.24): a module
 # is compiled from what the new checker made of it, annotated or not. One that an annotated
 # module reaches is compiled again, so that its declarations are there (decision 177). An
-# annotated module with a form the new road lacks is the old checker's, and reads those.
+# annotated module with a form the new road lacks, here a functor, is the old checker's, and
+# reads those.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/../utils.sh"
@@ -38,17 +39,17 @@ export RESCRIPT_CHECKER=new
 pid=$!
 
 # After an edit: the checker of each module named, and the output of a clean build by the
-# old checker. `road` is `compiled` (new) or `kept`, for a form the new road lacks.
+# old checker. `road` is `compiled` (new) or `declined`, for a form the new checker lacks.
 state() {
   local road=$1 module line
   shift
   wait_for_pattern_count "$log" 'Finished .*compilation' "$builds" 60
   for module in "$@"; do
-    line=$(grep -E "tc-(compiled|kept) .*src/$module\.res(:|\$)" "$log" | tail -n 1)
+    line=$(grep -E "tc-(compiled|kept|declined) .*src/$module\.res(:|\$)" "$log" | tail -n 1)
     echo "$line" | grep -oE "tc-.*"
     case "$road" in
       compiled) grep -q 'tc-compiled' <<< "$line" ;;
-      kept) grep -q 'tc-kept .*: PolyVariant$' <<< "$line" ;;
+      declined) grep -q 'tc-declined Module ' <<< "$line" ;;
     esac
   done
   clean="$work/clean-$builds"
@@ -77,8 +78,8 @@ state compiled Unused
 success "An annotation has the modules it reaches compiled with their declarations"
 
 edit src/Output.res '@genType let id = (x: Alias.t<int>) => x
-let hue = #red'
-state kept Output
+module Twice = (X: {let x: int}) => {let y = X.x * 2}'
+state declined Output
 state compiled Base Alias
 grep -q "from './Alias.gen'" src/Output.gen.tsx
 success "With a form the new road lacks the old checker compiles the annotated module"

@@ -1,0 +1,11 @@
+We've found a bug for you!
+  /.../fixtures/Cross_open_alias_of_alias/Main.res:19:18-49
+
+  17 │   v.o
+  18 │ }
+  19 │ let _: string = (() => (one, two, three, four))()
+  20 │ 
+
+  This has type:
+    (Lib.B.t<int>, Lib.W.C.t<'a> => Lib.W.C.t<'a>, array<Mid.D.t<int>>, Lib.M.o)
+  But it's expected to have type: string

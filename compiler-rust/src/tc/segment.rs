@@ -2,8 +2,8 @@
 use super::graph::{NONE, Node, Param, Ty};
 use super::template::Template;
 use crate::types::variant_runtime::{
-    BlockType, ClassBlocks, ClassName, Instance, LiteralTag, ShapeAllocation, ShapeBlocks,
-    ValueShape,
+    BlockType, ClassBlocks, ClassName, Configuration, Instance, LiteralTag, ShapeAllocation,
+    ShapeBlocks, ValueShape,
 };
 
 /// A namespace tag occupies one byte in an export row.
@@ -116,6 +116,21 @@ impl Segment {
         std::str::from_utf8(&self.signature.bytes[bytes]).expect("a segment string is UTF-8")
     }
 
+    /// The one location the attribute payload `row` can have, of a string that does
+    /// not decode; [`NONE`] when it has none. O(1). (R6e)
+    pub(crate) fn invalid_text(&self, row: u32) -> u32 {
+        let pools = &self.signature;
+        let value = match pools.attribute_payloads[row as usize] {
+            AttributePayloadRow::Deprecated(row) => pools.deprecations[row as usize].reason,
+            AttributePayloadRow::SemanticString(row) => pools.semantic_strings[row as usize].value,
+            _ => return NONE,
+        };
+        match value {
+            SemanticStringValue::Invalid(loc) => loc,
+            SemanticStringValue::Missing | SemanticStringValue::Valid(_) => NONE,
+        }
+    }
+
     // ----- What a declaration states about its values -----
 
     /// A class name from its module (`NONE` for a global) and path.
@@ -173,6 +188,32 @@ impl Segment {
         let layout = self.signature.type_details[declaration as usize].representation;
         let cases = self.signature.layouts[layout as usize].constructors;
         &self.signature.runtime_constructors[cases.start as usize..][..cases.len as usize]
+    }
+
+    /// The `@unboxed` and the `@tag` of the declaration of a variant. One comparison an
+    /// attribute.
+    pub(crate) fn configuration(&self, declaration: u32) -> Configuration {
+        let pools = &self.signature;
+        let details = pools.type_details[declaration as usize];
+        let attributes = details.attributes.start as usize..;
+        let attributes = &pools.attributes[attributes][..details.attributes.len as usize];
+        let tag = attributes
+            .iter()
+            .find(|attribute| self.text(attribute.name) == "tag");
+        let tag_name = tag.and_then(|tag| match pools.attribute_payloads[tag.payload as usize] {
+            AttributePayloadRow::Str(text) => Some(self.text(text).to_owned()),
+            AttributePayloadRow::SemanticString(row) => {
+                match pools.semantic_strings[row as usize].value {
+                    SemanticStringValue::Valid(text) => Some(self.text(text).to_owned()),
+                    SemanticStringValue::Missing | SemanticStringValue::Invalid(_) => None,
+                }
+            }
+            _ => None,
+        });
+        Configuration {
+            unboxed: pools.layouts[details.representation as usize].unboxed,
+            tag_name,
+        }
     }
 
     /// O(ancestors): what a declaration states about its values.
@@ -669,6 +710,13 @@ pub enum InlineConstantRow {
 
 /// Head flag of an extended descriptor; bit 4 is outside the tag nibble.
 pub const EXTENDED: u32 = 1 << 4;
+
+/// Head flag of a variant or an object of the worker that the publication normalized: it
+/// is in the type of a value the unit shows. `normalize_type` writes its nodes
+/// (compiler/ml/ctype.ml:4318-4375), so the typed tree has them normalized as well, and no
+/// others (`Publisher::fill`, `bridge::types`). Bit 5 is `expand::MEMO_PRIVATE` of a
+/// constructor.
+pub const NORMALIZED: u32 = 1 << 5;
 
 /// Descriptor payload of an `EXTENDED` node, with its children's slot layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

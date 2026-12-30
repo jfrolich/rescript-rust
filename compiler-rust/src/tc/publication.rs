@@ -11,12 +11,12 @@
 //! path, is asked here only; an expansion never does.
 
 use super::decl::{
-    ABSTRACT, DeclRow, Decls, EXN, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED,
-    NOT_LOCAL, PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
+    ABSTRACT, DeclRow, Decls, EXN, IMMEDIATE, LabelOrigin, MEMBER_MUTABLE, MEMBER_OPTIONAL,
+    MEMBER_RENAMED, NOT_LOCAL, PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::decl_runtime::Represented;
 use super::expand::MEMO_PRIVATE;
-use super::foreign::{ForeignTypes, ForeignValue};
+use super::foreign::{ForeignException, ForeignTypes, ForeignValue};
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
@@ -26,12 +26,14 @@ use super::scope::{
 use super::segment::{self, *};
 use super::segment_writer::{Writer, push, tail};
 use super::unify::Checker;
-use super::unit::{Group, Item, Unit, Worker, exported};
+use super::unit::{Group, Item, Items, Unit, Worker, exported};
 use super::walk::WalkState;
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, ExtensionConstructor, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription,
+    Attribute, ConstructorArguments, ConstructorDeclaration, ExtensionConstructor,
+    LabelDeclaration, PrimitiveRepr, TypeDeclaration, TypeDeclarationOrigin, TypeKind,
+    ValueDescription,
 };
 use crate::types::variant_runtime::ValueShape;
 
@@ -65,6 +67,8 @@ struct Places {
     types: Vec<u32>,
     /// By `values` row.
     values: Vec<ValuePlace>,
+    /// By `extensions` row.
+    extensions: Vec<ValuePlace>,
     /// By `modules` row.
     modules: Vec<ModulePlace>,
     /// By signature: the `modules` row of the structure it is, or `NONE` for
@@ -77,7 +81,7 @@ struct Places {
     unit_path: (u32, u32),
 }
 
-/// A value of another unit: 8 bytes.
+/// A value or an exception of another unit: 8 bytes.
 #[derive(Clone, Copy)]
 struct ValuePlace {
     signature: u32,
@@ -108,6 +112,13 @@ impl Places {
                     position: NOPOS,
                 };
                 pools.values.len()
+            ],
+            extensions: vec![
+                ValuePlace {
+                    signature: NONE,
+                    position: NOPOS,
+                };
+                pools.extensions.len()
             ],
             modules: vec![
                 ModulePlace {
@@ -140,7 +151,11 @@ impl Places {
                             position += 1;
                         }
                     }
-                    SignatureKind::Extension => position += 1,
+                    SignatureKind::Extension => {
+                        let place = &mut places.extensions[item.declaration as usize];
+                        (place.signature, place.position) = (signature, position);
+                        position += 1;
+                    }
                     SignatureKind::Module => {
                         let place = &mut places.modules[item.declaration as usize];
                         (place.signature, place.position) = (signature, position);
@@ -229,6 +244,8 @@ struct OwnModule {
     ident: u32,
     /// Its path row in the signature being written, when that is not `ident`.
     here: u32,
+    /// The path row of its place in the unit, `M.N`, once its item is written.
+    place: u32,
 }
 
 /// A path that is right in one signature only: `t` in the module that declares it, `M.t`
@@ -257,6 +274,9 @@ pub struct Publisher {
     spelled: Vec<u32>,
     /// By type index: the path row that is the identifier of a type of the unit.
     idents: Vec<u32>,
+    /// The path row of each `t#row` of the unit, which leads through the unit or its
+    /// module, and the identifier it is bound to. The path rows rise.
+    row_types: Vec<(u32, u32)>,
     signed: Vec<Signed>,
     /// Scratch of [`Publisher::arrange`]: those whose place is not known yet.
     unplaced: Vec<Signed>,
@@ -291,12 +311,25 @@ pub struct Publisher {
 }
 
 impl Publisher {
+    /// The path row and the identifier of each `t#row` of the unit published last.
+    pub(crate) fn row_types(&self) -> &[(u32, u32)] {
+        &self.row_types
+    }
+
     /// Ready for a unit of `nodes` nodes, `types` type indices and
     /// `modules` modules named through an alias. One fill of each table.
     fn start(&mut self, nodes: usize, types: usize, modules: usize) {
         self.queue.clear();
-        self.here.clear();
+        self.row_types.clear();
         self.weak = false;
+        self.forward.clear();
+        self.forward.resize(nodes, Ty(NONE));
+        self.start_names(types, modules);
+    }
+
+    /// No path has a row yet. One fill of each table.
+    fn start_names(&mut self, types: usize, modules: usize) {
+        self.here.clear();
         for (table, len) in [
             (&mut self.paths, types),
             (&mut self.idents, types),
@@ -305,8 +338,6 @@ impl Publisher {
             table.clear();
             table.resize(len, NONE);
         }
-        self.forward.clear();
-        self.forward.resize(nodes, Ty(NONE));
         self.generation = match self.generation.checked_add(1) {
             Some(generation) => generation,
             None => {
@@ -350,6 +381,7 @@ impl Publisher {
                     inside: at,
                     ident: NONE,
                     here: NONE,
+                    place: NONE,
                 });
                 let binders = &scopes.binders;
                 if binders.kind[binder as usize] != BinderKind::Module {
@@ -392,6 +424,12 @@ impl Publisher {
         for ty in self.queue.drain(..) {
             self.forward[ty.0 as usize] = Ty(NONE);
         }
+        self.enter_place(at);
+    }
+
+    /// Types and modules are named from the structure in row `at` of `signed` from here on.
+    /// 1 write a path of the last one.
+    fn enter_place(&mut self, at: u32) {
         for here in self.here.drain(..) {
             match here {
                 Here::Type(at) => self.paths[at as usize] = NONE,
@@ -400,6 +438,28 @@ impl Publisher {
             }
         }
         self.current = at;
+    }
+
+    /// The names of the typed tree come next, for the unit that was published last: its
+    /// structures are still the ones [`Publisher::arrange`] found. One fill of each table and
+    /// 1 step a module.
+    pub(super) fn start_tree(&mut self, foreign: &ForeignTypes, types: usize) {
+        self.start_names(types, foreign.instances.modules.len());
+        for module in &mut self.modules {
+            #[cfg(test)]
+            super::steps::tick();
+            (module.ident, module.here) = (NONE, NONE);
+        }
+        self.current = 0;
+    }
+
+    /// The tree is in the structure of the syntax `node` from here on, [`NONE`] for the unit.
+    /// One binary search and [`Publisher::enter_place`].
+    pub(super) fn enter_structure(&mut self, node: u32) {
+        let at = self.nodes.partition_point(|&(known, _)| known < node);
+        let (known, signed) = self.nodes[at];
+        assert_eq!(known, node, "a structure of the unit published last");
+        self.enter_place(signed);
     }
 
     /// Whether the signature being written is that of row `at` of `signed` or in it: its
@@ -421,7 +481,7 @@ impl Publisher {
 
     /// The path row of a module of the unit, no alias on the way. 1 step and a binary
     /// search for each module it goes through that has none yet; a loop.
-    fn own_module_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, binder: u32) -> u32 {
+    fn own_module_path(&mut self, worker: Named<'_>, out: &mut impl PathRows, binder: u32) -> u32 {
         let text = |binder: u32| {
             let key = worker.scopes.binders.key[binder as usize];
             worker.scopes.names.text(Key(key).name())
@@ -438,9 +498,7 @@ impl Publisher {
             }
             if self.is_open(module.inside) {
                 if module.ident == NONE {
-                    // Of a hidden module: no item has the identifier.
-                    let ident = out.binder(text(module.binder), module.binder, NONE);
-                    self.modules[at].ident = push(&mut out.w.rows.paths, PathRow::Ident(ident));
+                    self.modules[at].ident = out.own_item(text(module.binder), module.binder);
                 }
                 break self.modules[at].ident;
             }
@@ -462,10 +520,10 @@ impl Publisher {
     /// `Checker::constructor_of_row`, and for a type of the unit two binary searches.
     fn fixed_row_name(&mut self, worker: &mut Source<'_>, source: Ty) -> Option<Node> {
         let last = worker.c.constructor_of_row(source)?;
-        let own = worker.decls.rows.get(last.a as usize);
+        let own = worker.names.decls.rows.get(last.a as usize);
         let owner = match own.filter(|decl| decl.flags & ROW_OF != 0) {
             None => worker.c.types.row_owner(last.a),
-            Some(_) if self.is_open(self.structure_of(worker, last.a)) => NONE,
+            Some(_) if self.is_open(self.structure_of(worker.names, last.a)) => NONE,
             Some(decl) => decl.members,
         };
         (owner != NONE).then(|| worker.c.owner_of_row(last, owner))
@@ -473,15 +531,19 @@ impl Publisher {
 
     /// The row of `signed` of the structure that declares a type of the unit. Two binary
     /// searches.
-    fn structure_of(&self, worker: &Source<'_>, type_index: u32) -> u32 {
+    fn structure_of(&self, worker: Named<'_>, type_index: u32) -> u32 {
         let decl = worker.decls.rows[type_index as usize];
         // `t#row` comes before the group of `t`.
         let member = match decl.flags & ROW_OF {
             0 => type_index,
             _ => decl.members,
         };
-        let group = worker.groups.partition_point(|group| group.first <= member) - 1;
-        let node = worker.groups[group].structure;
+        let group = worker
+            .walk
+            .groups
+            .partition_point(|group| group.first <= member)
+            - 1;
+        let node = worker.walk.groups[group].structure;
         let at = self.nodes.partition_point(|&(known, _)| known < node);
         let (known, signed) = self.nodes[at];
         assert_eq!(known, node, "a type of a `let module` leaves it");
@@ -490,24 +552,32 @@ impl Publisher {
 
     /// The path row of a type of the unit. The cost of [`Publisher::structure_of`] and
     /// [`Publisher::own_module_path`].
-    fn own_type_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, type_index: u32) -> u32 {
+    fn own_type_path(
+        &mut self,
+        worker: Named<'_>,
+        out: &mut impl PathRows,
+        type_index: u32,
+    ) -> u32 {
         let signed = self.structure_of(worker, type_index);
+        let name = worker.decls.rows[type_index as usize].name;
+        let name = worker.scopes.names.text(name);
         if self.is_open(signed) {
-            let ident = self.idents[type_index as usize];
-            debug_assert_ne!(ident, NONE, "declared before it is named");
-            return ident;
+            let ident = &mut self.idents[type_index as usize];
+            if *ident == NONE {
+                *ident = out.own_type(name, worker.decls.uses.binders[type_index as usize][0]);
+            }
+            return *ident;
         }
         let parent = self.own_module_path(worker, out, self.signed[signed as usize].module);
-        let name = worker.decls.rows[type_index as usize].name;
-        out.dot(parent, worker.scopes.names.text(name))
+        out.dot(parent, name)
     }
 
     /// The path row of what the alias `binder` stands for, as it was written. That of
     /// the paths it calls.
     fn alias_path(
         &mut self,
-        worker: &Source<'_>,
-        out: &mut Out<'_>,
+        worker: Named<'_>,
+        out: &mut impl PathRows,
         names: &[(u32, u32)],
         binder: u32,
     ) -> u32 {
@@ -553,7 +623,7 @@ impl Publisher {
             match node.tag() {
                 VAR => {
                     self.weak |= node.level != GENERIC;
-                    node.a = out.name(worker.scopes, node.a);
+                    node.a = out.name(worker.names.scopes, node.a);
                     node.b = 0;
                 }
                 ARROW => {
@@ -567,7 +637,7 @@ impl Publisher {
                         let ty = self.node(&mut worker.c.g, &mut out.graph, param.ty);
                         let label = match param.label {
                             NONE => NONE,
-                            label => out.name(worker.scopes, label >> 1) << 1 | label & 1,
+                            label => out.name(worker.names.scopes, label >> 1) << 1 | label & 1,
                         };
                         // A label is published without its location, which may be
                         // of another unit's source: nobody reads the location of a
@@ -593,7 +663,7 @@ impl Publisher {
                         // It says of the worker's memo what the slot below, empty
                         // here, held.
                         node.head &= !MEMO_PRIVATE;
-                        node.a = self.path(worker, out, node.a);
+                        node.a = self.path(worker.names, out, node.a);
                     } else if self.row(source, of, &mut node, worker, out) {
                         out.graph.nodes[self.forward[source.0 as usize].0 as usize] = node;
                         continue;
@@ -601,7 +671,7 @@ impl Publisher {
                         let extra = match worker.c.extras.descriptors[node.a as usize] {
                             extra @ (ExtraDescriptor::Poly | ExtraDescriptor::Nil) => extra,
                             ExtraDescriptor::Univar(name) => {
-                                ExtraDescriptor::Univar(out.name(worker.scopes, name))
+                                ExtraDescriptor::Univar(out.name(worker.names.scopes, name))
                             }
                             other => unreachable!("an annotation with {other:?} declines"),
                         };
@@ -644,10 +714,11 @@ impl Publisher {
 
     /// A variant or an object, `false` for any other node. A chain of variants is one
     /// row, a reference is what it is settled to, and the fields of an object are new
-    /// nodes. The type of a value is normalized (`normalize_type`,
+    /// nodes. [`Of::Shown`] is normalized (`normalize_type`,
     /// compiler/ml/ctype.ml:4333-4373): tags and fields by name, no absent tag, no
-    /// second type equal to an earlier one of its tag. A declaration keeps the order
-    /// of its annotation, in which another unit's warning 8 names missing tags.
+    /// second type equal to an earlier one of its tag, and `source` marked
+    /// [`NORMALIZED`]. [`Of::Written`] keeps the order it was typed in, in which another
+    /// unit's warning 8 names missing tags.
     ///
     /// 1 step a tag, a type of one and a field, and a sort for a value;
     /// `Checker::equal` a pair of the types of one tag.
@@ -676,6 +747,9 @@ impl Publisher {
         node.head = TUPLE | EXTENDED | (out.graph.lists.len() as u32 - slots) << 8;
         node.a = push(&mut out.w.rows.descriptor_extras, extra);
         node.b = slots;
+        if of == Of::Shown {
+            worker.c.g.nodes[source.0 as usize].head |= NORMALIZED;
+        }
         true
     }
 
@@ -707,8 +781,8 @@ impl Publisher {
             rest = worker.c.g.lists[node.b as usize + 1];
             rest = worker.c.g.repr(rest);
         }
-        let names = &worker.scopes.names;
-        if of == Of::Value {
+        let names = &worker.names.scopes.names;
+        if of == Of::Shown {
             fields.sort_by(|left, right| names.text(Name(left.0)).cmp(names.text(Name(right.0))));
         }
         let mut list = self.node(&mut worker.c.g, &mut out.graph, rest);
@@ -717,7 +791,7 @@ impl Publisher {
             let b = out.graph.lists.len() as u32;
             out.graph.lists.extend_from_slice(&[ty, list]);
             let field = ExtraDescriptor::Field {
-                name: out.name(worker.scopes, name),
+                name: out.name(worker.names.scopes, name),
                 mutability: push(&mut out.w.rows.mutabilities, mutable),
             };
             list = out.graph.push(Node {
@@ -754,7 +828,7 @@ impl Publisher {
                 let now = field_repr(&worker.c.g, node.b, node.arity(), field);
                 let first = types.len();
                 match now.kind {
-                    RowFieldKind::Absent if of == Of::Value => continue,
+                    RowFieldKind::Absent if of == Of::Shown => continue,
                     RowFieldKind::Absent => {}
                     RowFieldKind::Present if now.first.0 == NONE => {}
                     RowFieldKind::Present => types.push(now.first),
@@ -762,8 +836,8 @@ impl Publisher {
                         field_types(&worker.c.g, node.b, node.arity(), field, &mut types);
                         // The first can equal none before it.
                         let compared = match of {
-                            Of::Value => first + 1,
-                            Of::Declaration => types.len(),
+                            Of::Shown => first + 1,
+                            Of::Written => types.len(),
                         };
                         let mut kept = compared;
                         for at in compared..types.len() {
@@ -796,8 +870,8 @@ impl Publisher {
             }
             node = next;
         };
-        let names = &worker.scopes.names;
-        if of == Of::Value {
+        let names = &worker.names.scopes.names;
+        if of == Of::Shown {
             tags.sort_unstable_by(|left, right| {
                 names.text(Name(left.0)).cmp(names.text(Name(right.0)))
             });
@@ -811,7 +885,7 @@ impl Publisher {
                 out.graph.lists.push(ty);
             }
             let row = RowFieldRow {
-                name: out.name(worker.scopes, name),
+                name: out.name(worker.names.scopes, name),
                 types: Range { start, len },
                 link: NONE,
                 kind,
@@ -838,7 +912,7 @@ impl Publisher {
             more: slot,
             name: match row.name {
                 NONE => NONE,
-                name => self.path(worker, out, name),
+                name => self.path(worker.names, out, name),
             },
             name_arguments: if row.name == NONE {
                 Range::default()
@@ -856,24 +930,29 @@ impl Publisher {
 
     /// The path row of a type index: a type of the unit has one from the
     /// start, a predefined one gets its identifier, one of another unit the
-    /// path its row spells. O(1) once known.
-    fn path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, type_index: u32) -> u32 {
+    /// path its row spells, an inline record that of its constructor. O(1) once known.
+    pub(super) fn path(
+        &mut self,
+        worker: Named<'_>,
+        out: &mut impl PathRows,
+        type_index: u32,
+    ) -> u32 {
         let known = self.paths[type_index as usize];
         if known != NONE {
             return known;
         }
         let path = match PREDEFINED.get(type_index as usize) {
-            Some(declared) => {
-                let ident = out.ident(declared.name, type_index as i32 + 1, NONE);
-                push(&mut out.w.rows.paths, PathRow::Ident(ident))
-            }
+            Some(_) => out.predefined(type_index),
             None => {
                 let own = worker.decls.rows.get(type_index as usize);
                 let own = own.is_some_and(|decl| decl.kind != NOT_LOCAL);
                 self.here.push(Here::Type(type_index));
-                match own {
-                    true => self.own_type_path(worker, out, type_index),
-                    false => self.foreign_path(worker, out, type_index),
+                if worker.decls.is_inline(type_index) {
+                    self.inline_path(worker, out, type_index)
+                } else if own {
+                    self.own_type_path(worker, out, type_index)
+                } else {
+                    self.foreign_path(worker, out, type_index)
                 }
             }
         };
@@ -883,7 +962,7 @@ impl Publisher {
 
     /// [`Publisher::path`] of a type of another unit, or of this one under an alias. A binary search of the
     /// types entered, then 1 step a module that has no row yet.
-    fn foreign_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, type_index: u32) -> u32 {
+    fn foreign_path(&mut self, worker: Named<'_>, out: &mut impl PathRows, type_index: u32) -> u32 {
         if let Some(own) = worker.foreign.own.row(type_index) {
             let instance = worker.foreign.instances.instances[own.instance as usize];
             let parent = self.spelling_path(worker, out, instance.module);
@@ -911,18 +990,69 @@ impl Publisher {
         };
         let segment = &*slot.segment;
         // The text of a type is its item's, which its declaration's path ends in.
-        let name = out.w.string(declared_name(
-            segment,
-            segment.type_declarations[row.declaration as usize].path,
-        ));
-        push(
-            &mut out.w.rows.paths,
-            PathRow::Dot {
-                parent,
-                name,
-                position: NOPOS,
-            },
-        )
+        let path = segment.type_declarations[row.declaration as usize].path;
+        out.dot(parent, declared_name(segment, path))
+    }
+
+    /// The path `t.A` of the inline record `type_index` (compiler/ml/datarepr.ml:171):
+    /// `let A(r) = ..` binds a value of that type. A binary search and the path of `t`.
+    /// (R6e)
+    fn inline_path(&mut self, worker: Named<'_>, out: &mut impl PathRows, type_index: u32) -> u32 {
+        let inlined = worker.decls.inlined(type_index);
+        let [_, member, owner] = inlined.expect("the constructor of an inline record");
+        if owner == EXN {
+            return self.exception_path(worker, out, member);
+        }
+        let parent = self.path(worker, out, owner);
+        let name = worker.decls.members[member as usize].name;
+        out.dot(parent, worker.scopes.names.text(name))
+    }
+
+    /// The path of the exception `member`, which is that of its inline record
+    /// (`extension_descr`, compiler/ml/datarepr.ml:218-226). Asked for `let E(r) = ..`
+    /// alone, a unit that is refused when it is lowered: such a pattern can fail
+    /// (compiler/ml/translmod.ml:534). O(the exceptions of its unit). (R6e)
+    #[cold]
+    fn exception_path(&mut self, worker: Named<'_>, out: &mut impl PathRows, member: u32) -> u32 {
+        let name = worker.decls.members[member as usize].name;
+        let spelled = |instance: u32| worker.foreign.instances.instances[instance as usize].module;
+        let foreign = worker.foreign.exception_of(member);
+        let parent = if let Some([_, _, instance]) = worker.decls.aliased_exception(member) {
+            self.spelling_path(worker, out, spelled(instance))
+        } else if let Some(exception) = foreign {
+            if exception.instance != NONE {
+                self.spelling_path(worker, out, spelled(exception.instance))
+            } else {
+                let slot = &worker.scopes.units[exception.unit as usize];
+                let pools = &slot.segment.signature;
+                let is_it = |item: &SignatureItemRow| {
+                    item.kind == SignatureKind::Extension && item.declaration == exception.extension
+                };
+                let signature = pools.signatures.iter().position(|items| {
+                    let items = items.start as usize..(items.start + items.len) as usize;
+                    pools.ordered_items[items].iter().any(is_it)
+                });
+                let signature = signature.expect("an exception of the unit");
+                match self.places(exception.unit, slot).owners[signature] {
+                    NONE => self.unit_path(worker, out, exception.unit),
+                    module => self.module_path(worker, out, exception.unit, module),
+                }
+            }
+        } else {
+            let payloads = &worker.scopes.binders.payload;
+            let found = self.signed.iter().zip(0..).find_map(|(signed, at)| {
+                let binders = worker.walk.bound(signed.ended).extensions.iter();
+                let mut binders = binders.map(|binder| binder.0);
+                let binder = binders.find(|&binder| payloads[binder as usize] == member)?;
+                Some((at, signed.module, binder))
+            });
+            let (signed, module, binder) = found.expect("an exception of the unit");
+            if self.is_open(signed) {
+                return out.own_item(worker.scopes.names.text(name), binder);
+            }
+            self.own_module_path(worker, out, module)
+        };
+        out.dot(parent, worker.scopes.names.text(name))
     }
 
     /// O(1), after [`Places::new`] once.
@@ -935,17 +1065,13 @@ impl Publisher {
     }
 
     /// The path row of a unit: a persistent identifier. O(1).
-    fn unit_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, unit: u32) -> u32 {
+    fn unit_path(&mut self, worker: Named<'_>, out: &mut impl PathRows, unit: u32) -> u32 {
         let generation = self.generation;
         let slot = &worker.scopes.units[unit as usize];
         let known = &mut self.places(unit, slot).unit_path;
         if known.0 != generation {
             let name = worker.scopes.names.text(slot.name);
-            let ident = out.persistent(name, NONE);
-            *known = (
-                generation,
-                push(&mut out.w.rows.paths, PathRow::Ident(ident)),
-            );
+            *known = (generation, out.unit(name));
         }
         known.1
     }
@@ -954,8 +1080,8 @@ impl Publisher {
     /// way. 1 step a module that has none yet; a loop.
     fn module_path(
         &mut self,
-        worker: &Source<'_>,
-        out: &mut Out<'_>,
+        worker: Named<'_>,
+        out: &mut impl PathRows,
         unit: u32,
         module: u32,
     ) -> u32 {
@@ -990,7 +1116,7 @@ impl Publisher {
 
     /// The path row of a module as it is spelled through an alias
     /// (`Instances::modules`). 1 step a spelling that has none yet.
-    fn spelling_path(&mut self, worker: &Source<'_>, out: &mut Out<'_>, name: u32) -> u32 {
+    fn spelling_path(&mut self, worker: Named<'_>, out: &mut impl PathRows, name: u32) -> u32 {
         let mut chain = std::mem::take(&mut self.spelling_chain);
         chain.clear();
         let mut at = name;
@@ -1032,8 +1158,28 @@ impl Publisher {
     ///
     /// [`Instances::modules`]: super::instance::Instances::modules
     pub(super) fn names_all(&mut self, scopes: &Scopes, foreign: &ForeignTypes) -> bool {
+        // An alias of this unit is written as what it stands for (`module_components`).
+        for name in &foreign.instances.modules {
+            #[cfg(test)]
+            super::steps::tick();
+            if name.unit != NONE
+                || scopes.binders.kind[name.item as usize] != BinderKind::ModuleAlias
+            {
+                continue;
+            }
+            let target = Resolved(scopes.binders.payload[name.item as usize]);
+            if let Some(step) = scopes.module_step(target)
+                && step.unit != NONE
+            {
+                let places = self.places(step.unit, &scopes.units[step.unit as usize]);
+                let signature = places.modules[step.item as usize].signature;
+                if !places.has_path(signature) {
+                    return false;
+                }
+            }
+        }
         // The type itself, and the first module of each spelling; what comes after that is
-        // found in it. An alias of this unit has a path.
+        // found in it.
         let types = foreign.rows.iter().filter(|row| {
             #[cfg(test)]
             super::steps::tick();
@@ -1058,13 +1204,13 @@ impl Publisher {
     }
 
     /// The names in the path [`Publisher::foreign_path`] writes, the last one
-    /// first and the unit at the end. Not through a module of this unit: `rows::missing`
-    /// has no tree for a unit with one. One binary search of the
-    /// types entered, then 1 step a name.
+    /// first and the unit at the end. `aliases` are `WalkState::alias_names`. One binary
+    /// search of the types entered, then `Publisher::module_components`.
     pub(super) fn components<'s>(
         &mut self,
         scopes: &'s Scopes,
         foreign: &'s ForeignTypes,
+        aliases: &[(u32, u32)],
         type_index: u32,
         names: &mut Vec<Component<'s>>,
     ) {
@@ -1075,7 +1221,8 @@ impl Publisher {
         let declaration = &slot.segment.type_declarations[row.declaration as usize];
         names.push((declared_name(&slot.segment, declaration.path), NOPOS));
         let signature = self.places(row.unit, slot).types[row.declaration as usize];
-        self.module_components(scopes, foreign, (row.unit, signature), row.instance, names);
+        let place = (row.unit, signature);
+        self.module_components(scopes, foreign, aliases, place, row.instance, names);
     }
 
     /// The same of the path that `row` of `ForeignTypes::values` is found by, with the
@@ -1084,6 +1231,7 @@ impl Publisher {
         &mut self,
         scopes: &'s Scopes,
         foreign: &'s ForeignTypes,
+        aliases: &[(u32, u32)],
         row: ForeignValue,
         names: &mut Vec<Component<'s>>,
     ) {
@@ -1095,19 +1243,46 @@ impl Publisher {
         self.module_components(
             scopes,
             foreign,
+            aliases,
             (unit, place.signature),
             row.instance,
             names,
         );
     }
 
+    /// The same of an exception, whose name is `name`, that is not found through an alias of
+    /// this unit (`Builder::exception_path`). O(1), then 1 step a module.
+    pub(super) fn exception_components<'s>(
+        &mut self,
+        scopes: &'s Scopes,
+        foreign: &'s ForeignTypes,
+        row: ForeignException,
+        name: &'s str,
+        names: &mut Vec<Component<'s>>,
+    ) {
+        let slot = &scopes.units[row.unit as usize];
+        let place = self.places(row.unit, slot).extensions[row.extension as usize];
+        names.push((name, place.position));
+        let module = (row.unit, place.signature);
+        self.module_components(scopes, foreign, &[], module, row.instance, names);
+    }
+
+    /// The place an exception of another unit has in its module. O(1).
+    pub(super) fn exception_position(&mut self, scopes: &Scopes, row: ForeignException) -> i32 {
+        let slot = &scopes.units[row.unit as usize];
+        self.places(row.unit, slot).extensions[row.extension as usize].position
+    }
+
     /// Those of the module that `signature` of `unit` is the structure of, as `instance`
     /// has it. A module found behind an alias has no known place: its path is another's
-    /// once the alias is followed. The alias itself has its own. 1 step a module.
+    /// once the alias is followed. The alias itself has its own. In place of an alias of
+    /// this unit stands what it is an alias of, to which the lowering would follow it. 1
+    /// step a module and an alias, and one binary search an alias of this unit.
     fn module_components<'s>(
         &mut self,
         scopes: &'s Scopes,
         foreign: &'s ForeignTypes,
+        aliases: &[(u32, u32)],
         (unit, signature): (u32, u32),
         instance: u32,
         names: &mut Vec<Component<'s>>,
@@ -1123,15 +1298,28 @@ impl Publisher {
             let instances = &foreign.instances;
             let module = instances.instances[instance as usize].module;
             let mut name = instances.modules[module as usize];
-            while name.parent != NONE {
+            loop {
                 #[cfg(test)]
                 super::steps::tick();
-                assert!(name.unit != NONE, "an alias declared in this unit");
-                names.push((module_name(name.unit, name.item), NOPOS));
-                name = instances.modules[name.parent as usize];
+                if name.unit != NONE {
+                    if name.parent == NONE {
+                        break (name.unit, name.item);
+                    }
+                    names.push((module_name(name.unit, name.item), NOPOS));
+                    name = instances.modules[name.parent as usize];
+                } else if let Ok(at) = aliases.binary_search_by_key(&name.item, |row| row.0) {
+                    let target = instances.instances[aliases[at].1 as usize].module;
+                    name = instances.modules[target as usize];
+                } else {
+                    let target = Resolved(scopes.binders.payload[name.item as usize]);
+                    if let ResolvedKind::Unit(unit) = target.kind() {
+                        break (unit, NONE);
+                    }
+                    let step = scopes.module_step(target).expect("a module of a unit");
+                    assert!(step.unit != NONE, "no module of this unit has it");
+                    break (step.unit, step.item);
+                }
             }
-            assert!(name.unit != NONE, "an alias declared in this unit");
-            (name.unit, name.item)
         };
         let slot = &scopes.units[unit as usize];
         let places = self.places(unit, slot);
@@ -1151,7 +1339,7 @@ impl Publisher {
 pub(super) type Component<'s> = (&'s str, i32);
 
 /// The last component of a declaration's own path. O(1).
-fn declared_name(segment: &Segment, path: u32) -> &str {
+pub(super) fn declared_name(segment: &Segment, path: u32) -> &str {
     let pools = &segment.signature;
     segment.text(match pools.paths[path as usize] {
         PathRow::Ident(ident) => pools.identifiers[ident as usize].name,
@@ -1161,35 +1349,88 @@ fn declared_name(segment: &Segment, path: u32) -> &str {
 }
 
 /// `parent.M` of `modules` row `module`. O(1) plus its name.
-fn module_row(out: &mut Out<'_>, segment: &Segment, module: u32, parent: u32) -> u32 {
+fn module_row(out: &mut impl PathRows, segment: &Segment, module: u32, parent: u32) -> u32 {
     let path = segment.signature.modules[module as usize].path;
-    let name = out.w.string(declared_name(segment, path));
-    push(
-        &mut out.w.rows.paths,
-        PathRow::Dot {
-            parent,
-            name,
-            position: NOPOS,
-        },
-    )
+    out.dot(parent, declared_name(segment, path))
 }
 
 /// What a type is of: `normalize_signature` changes those of values only, not those of
-/// types and exceptions (compiler/ml/typemod.ml:1732-1735).
+/// types and exceptions (compiler/ml/typemod.ml:1732-1735), and only an implementation
+/// without an interface has it called (compiler/ml/typemod.ml:1865).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Of {
-    Value,
-    Declaration,
+    /// A value the implementation shows, its own or one of a module in it.
+    Shown,
+    /// Any other.
+    Written,
 }
 
 /// What is read of the worker. `c` is written by path compression, and by the
 /// comparison of the types one tag was given.
 struct Source<'a> {
     c: &'a mut Checker,
-    scopes: &'a Scopes,
-    foreign: &'a ForeignTypes,
-    decls: &'a Decls,
-    groups: &'a [Group],
+    names: Named<'a>,
+}
+
+/// What of the worker says how a type and a module are named.
+#[derive(Clone, Copy)]
+pub(super) struct Named<'a> {
+    pub(super) scopes: &'a Scopes,
+    pub(super) foreign: &'a ForeignTypes,
+    pub(super) decls: &'a Decls,
+    pub(super) walk: &'a WalkState,
+}
+
+/// Where the paths go that [`Publisher::path`] makes, each a row known by its number: those
+/// of a segment, or of the typed tree. Both have one rule for how a type is named.
+pub(super) trait PathRows {
+    /// `parent.name`.
+    fn dot(&mut self, parent: u32, name: &str) -> u32;
+    /// The unit `name`.
+    fn unit(&mut self, name: &str) -> u32;
+    fn predefined(&mut self, type_index: u32) -> u32;
+    /// The identifier of the module or the exception `binder` of the unit, which has no
+    /// row yet.
+    fn own_item(&mut self, name: &str, binder: u32) -> u32;
+    /// The same of a type.
+    fn own_type(&mut self, name: &str, binder: u32) -> u32;
+}
+
+impl PathRows for Out<'_> {
+    /// O(1) plus its name.
+    fn dot(&mut self, parent: u32, name: &str) -> u32 {
+        let name = self.w.string(name);
+        let position = NOPOS;
+        push(
+            &mut self.w.rows.paths,
+            PathRow::Dot {
+                parent,
+                name,
+                position,
+            },
+        )
+    }
+
+    fn unit(&mut self, name: &str) -> u32 {
+        let ident = self.persistent(name, NONE);
+        push(&mut self.w.rows.paths, PathRow::Ident(ident))
+    }
+
+    fn predefined(&mut self, type_index: u32) -> u32 {
+        let name = PREDEFINED[type_index as usize].name;
+        let ident = self.ident(name, type_index as i32 + 1, NONE);
+        push(&mut self.w.rows.paths, PathRow::Ident(ident))
+    }
+
+    /// Of a hidden module, or an exception: the row names no item.
+    fn own_item(&mut self, name: &str, binder: u32) -> u32 {
+        let ident = self.binder(name, binder, NONE);
+        push(&mut self.w.rows.paths, PathRow::Ident(ident))
+    }
+
+    fn own_type(&mut self, name: &str, _: u32) -> u32 {
+        unreachable!("{name} is declared before it is named")
+    }
 }
 
 /// What is written.
@@ -1213,20 +1454,6 @@ impl Out<'_> {
         }
     }
 
-    /// The path row `parent.name`. O(1) plus its name.
-    fn dot(&mut self, parent: u32, name: &str) -> u32 {
-        let name = self.w.string(name);
-        let position = NOPOS;
-        push(
-            &mut self.w.rows.paths,
-            PathRow::Dot {
-                parent,
-                name,
-                position,
-            },
-        )
-    }
-
     fn ident(&mut self, name: &str, stamp: i32, scope: u32) -> u32 {
         self.ident_row(name, stamp, IdentFlags::NONE, scope)
     }
@@ -1245,6 +1472,71 @@ impl Out<'_> {
         push(&mut self.w.rows.identifiers, row)
     }
 
+    /// `type_inlined_types` of a group whose rows of `type_details` start at `first`, and
+    /// of the `t#row` before them, which are copies of nothing written: every
+    /// declaration of the group has the records written inside another
+    /// (compiler/ml/typedecl.ml:1558-1571), with the labels of their own rows. One
+    /// comparison a declaration; when there are any 1 step a declaration. (R6e)
+    fn list_inline_types(&mut self, declarations: &[TypeDeclaration], first: usize) {
+        let written = |tree: &TypeDeclaration| {
+            tree.ptype_origin == TypeDeclarationOrigin::Inline_record_definition
+        };
+        if !declarations.iter().any(written) {
+            return;
+        }
+        let start = self.w.rows.inlined_records.len();
+        for (at, tree) in declarations.iter().enumerate() {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = self.w.rows.type_declarations[first + at];
+            if !written(tree) || row.kind != DeclarationKind::Record {
+                continue;
+            }
+            let labels = match row.member_len {
+                0 => Range::default(),
+                len => Range {
+                    start: self.w.rows.members[row.members as usize].args,
+                    len,
+                },
+            };
+            let name = self.w.string(self.arena.get_string(tree.ptype_name.txt));
+            let row = InlinedRecordRow { name, labels };
+            self.w.rows.inlined_records.push(row);
+        }
+        let records = tail(self.w.rows.inlined_records.len(), start as u32);
+        for details in &mut self.w.rows.type_details[first..first + declarations.len()] {
+            details.inlined_records = records;
+        }
+    }
+
+    /// The row of a label: its name and the number of its binder, the name at run time,
+    /// the root of its type and its `MemberRow::flags`. O(1) plus its attributes.
+    fn label(
+        &mut self,
+        (name, binder): (&str, u32),
+        runtime_name: Option<&str>,
+        ty: u32,
+        flags: u32,
+        written: WrittenLabel<'_>,
+    ) -> LabelRow {
+        let (attributes, loc) = match written {
+            WrittenLabel::Here(attributes, loc) => (self.attributes(attributes), self.loc(loc)),
+            WrittenLabel::Published(segment, row) => (
+                self.published_attributes(segment, row.attributes),
+                self.published_loc(segment, row.loc),
+            ),
+        };
+        LabelRow {
+            ident: self.binder(name, binder, NONE),
+            runtime_name: self.w.opt_string(runtime_name),
+            ty,
+            attributes,
+            loc,
+            mutable: flags & MEMBER_MUTABLE != 0,
+            optional: flags & MEMBER_OPTIONAL != 0,
+        }
+    }
+
     /// The identifier of a binder ([`stamp_of`]): no other of the segment is the
     /// same. O(1).
     fn binder(&mut self, name: &str, binder: u32, scope: u32) -> u32 {
@@ -1255,19 +1547,7 @@ impl Out<'_> {
     /// when the unit keeps none ([`Unit::keep_locations`]). O(1).
     fn loc(&mut self, loc: u32) -> u32 {
         if !self.keep_locations {
-            let none = PositionRow {
-                filename: NONE,
-                line: 0,
-                beginning_of_line: 0,
-                offset: 0,
-            };
-            let row = LocationRow {
-                start: none,
-                end: none,
-                origin: 0,
-                ghost: true,
-            };
-            return push(&mut self.w.rows.locations, row);
+            return self.no_loc();
         }
         let location = self.arena.to_location(LocIdx(loc));
         let arena = self.arena;
@@ -1284,6 +1564,59 @@ impl Out<'_> {
             ghost: location.loc_ghost,
         };
         push(&mut self.w.rows.locations, row)
+    }
+
+    /// The row of `Location.none`. O(1).
+    fn no_loc(&mut self) -> u32 {
+        let none = PositionRow {
+            filename: NONE,
+            line: 0,
+            beginning_of_line: 0,
+            offset: 0,
+        };
+        let row = LocationRow {
+            start: none,
+            end: none,
+            origin: 0,
+            ghost: true,
+        };
+        push(&mut self.w.rows.locations, row)
+    }
+
+    /// The location `loc` of another unit, as [`Out::loc`]. O(1).
+    fn published_loc(&mut self, segment: &Segment, loc: u32) -> u32 {
+        match self.keep_locations {
+            true => self.w.copied_location(segment, loc),
+            false => self.loc(NONE),
+        }
+    }
+
+    /// The attributes `range` of another unit. 1 step an attribute, and its payload.
+    fn published_attributes(&mut self, segment: &Segment, range: Range) -> Range {
+        let range = range.start as usize..(range.start + range.len) as usize;
+        let start = self.w.rows.attributes.len() as u32;
+        for row in &segment.signature.attributes[range] {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = AttributeRow {
+                name: self.w.string(segment.text(row.name)),
+                payload: self.published_payload(segment, row.payload),
+                name_loc: self.published_loc(segment, row.name_loc),
+                loc: self.published_loc(segment, row.loc),
+            };
+            self.w.rows.attributes.push(row);
+        }
+        tail(self.w.rows.attributes.len(), start)
+    }
+
+    /// The payload `row` of another unit. O(its size).
+    fn published_payload(&mut self, segment: &Segment, row: u32) -> u32 {
+        // The one location a payload can have.
+        let invalid = match segment.invalid_text(row) {
+            NONE => NONE,
+            loc => self.published_loc(segment, loc),
+        };
+        self.w.copied_payload(segment, row, invalid)
     }
 
     /// 1 step an attribute, and its payload.
@@ -1345,10 +1678,12 @@ pub(super) fn publish_unit(
     publisher.arrange(scopes, w);
     let mut source = Source {
         c,
-        scopes,
-        foreign: &st.foreign,
-        decls,
-        groups: &w.groups,
+        names: Named {
+            scopes,
+            foreign: &st.foreign,
+            decls,
+            walk: w,
+        },
     };
     let mut out = Out {
         graph: Graph::default(),
@@ -1379,7 +1714,28 @@ pub(super) fn publish_unit(
         }
     }
     publisher.make_generic(&mut out.graph);
-    out.w.finish(out.graph, row, NO_DIGEST)
+    let segment = out.w.finish(out.graph, row, NO_DIGEST);
+    #[cfg(debug_assertions)]
+    assert_one_binder(&segment);
+    segment
+}
+
+/// Each identifier a segment binds has a stamp of its own: a reader of the segment finds the
+/// binder of a path by its stamp. `module type of` is the form that copies a signature with
+/// its identifiers (compiler/ml/typemod.ml:1739-1764); the unit scan declines it. Who builds
+/// it numbers the copy anew, or gives each path the binder nearest to it, as
+/// `bridge::from_old` does: without it `A.t` and `W.t` of `module A: module type of W` are
+/// one type to another unit. O(items · log items), in a debug build only.
+#[cfg(debug_assertions)]
+fn assert_one_binder(segment: &Segment) {
+    let pools = &segment.signature;
+    let mut stamps: Vec<i32> = (pools.ordered_items.iter())
+        .filter(|item| item.ident != NONE)
+        .map(|item| pools.identifiers[item.ident as usize].stamp)
+        .collect();
+    stamps.sort_unstable();
+    let twice = stamps.windows(2).find(|pair| pair[0] == pair[1]);
+    assert!(twice.is_none(), "one stamp has two binders: {twice:?}");
 }
 
 /// The items of the structure in row `at` of `Publisher::signed`, in their order: one run
@@ -1396,13 +1752,13 @@ fn write_signature(
     let signed = publisher.signed[at as usize];
     out.table = signed.slot;
     if signed.inside != NONE && !w.fixed_rows.is_empty() {
-        let key = Key(source.scopes.binders.key[signed.module as usize]);
+        let key = Key(source.names.scopes.binders.key[signed.module as usize]);
         let parent = publisher.signed[signed.inside as usize].rooted;
-        let rooted = out.dot(parent, source.scopes.names.text(key.name()));
+        let rooted = out.dot(parent, source.names.scopes.names.text(key.name()));
         publisher.signed[at as usize].rooted = rooted;
     }
     let rooted = publisher.signed[at as usize].rooted;
-    let decls = source.decls;
+    let decls = source.names.decls;
     let rows = w.bound(signed.ended);
     let items = unit.items.inside(unit.arena, signed.node);
     let mut modules = rows.modules.iter();
@@ -1417,6 +1773,10 @@ fn write_signature(
     let mut bound = rows.first_export;
     let mut arities = rows.arities.iter().copied();
     let mut deprecated = rows.deprecated.iter().peekable();
+    let values = match unit.items {
+        Items::Implementation(_) if !unit.has_interface => Of::Shown,
+        _ => Of::Written,
+    };
     for at in 0..items.len() {
         #[cfg(test)]
         super::steps::tick();
@@ -1425,11 +1785,12 @@ fn write_signature(
             Item::Nothing | Item::Warnings(_) | Item::Evaluated(..) | Item::Open(_) => continue,
             Item::Module(binding) => {
                 let &Binder(binder) = modules.next().expect("a binder a module");
-                let binders = &source.scopes.binders;
+                let binders = &source.names.scopes.binders;
                 if binders.used[binder as usize] & HIDDEN != 0 {
                     continue;
                 }
                 let name = source
+                    .names
                     .scopes
                     .names
                     .text(Key(binders.key[binder as usize]).name());
@@ -1447,15 +1808,22 @@ fn write_signature(
                         ModuleTypeRow::Signature(publisher.signed[own as usize].slot)
                     }
                     _ => ModuleTypeRow::Alias {
-                        path: publisher.alias_path(source, out, &w.alias_names, binder),
+                        path: publisher.alias_path(source.names, out, &w.alias_names, binder),
                         present: false,
                     },
                 };
+                // Its place, as today's checker writes it in the module around it
+                // (`md_path`): the fingerprint has it.
+                let place = match signed.module {
+                    NONE => path,
+                    around => out.dot(publisher.modules[publisher.own_module(around)].place, name),
+                };
+                publisher.modules[own].place = place;
                 let row = ModuleRow {
                     module_type: push(&mut out.w.rows.module_types, module_type),
                     attributes: out.attributes(&binding.pmb_attributes),
                     loc: out.loc(binding.pmb_loc.0),
-                    path,
+                    path: place,
                 };
                 let declaration = push(&mut out.w.rows.modules, row);
                 out.w.rows.ordered_items.push(SignatureItemRow {
@@ -1474,20 +1842,20 @@ fn write_signature(
                 for place in bound..end {
                     let binder = rows.exports[place as usize];
                     while deprecated.next_if(|run| run.end <= place).is_some() {}
-                    let binders = &source.scopes.binders;
+                    let binders = &source.names.scopes.binders;
                     let at = binder.0 as usize;
                     let external = binders.kind[at] == BinderKind::External;
                     let arity = external.then(|| arities.next().expect("a row an external"));
                     // Of the values of one name the last (`simplify_signature`,
                     // compiler/ml/typemod.ml:684-697), in an interface too.
-                    if !is_member(source.scopes, signed.table, binder) {
+                    if !is_member(source.names.scopes, signed.table, binder) {
                         continue;
                     }
                     let first = out.w.root_count();
                     let ty = w.schemes[binders.payload[at] as usize].ty;
                     let ty = publisher.node(&mut source.c.g, &mut out.graph, ty);
                     let ty = out.w.root(ty);
-                    publisher.fill(&mut filled, Of::Value, source, out);
+                    publisher.fill(&mut filled, values, source, out);
                     out.w.close_scheme(first);
                     let let_attributes = match (&item, deprecated.peek()) {
                         (Item::Values(_, bindings), Some(run)) if run.start <= place => {
@@ -1503,7 +1871,7 @@ fn write_signature(
                     };
                     let value = Value {
                         let_attributes: &let_attributes,
-                        name: source.scopes.names.text(Key(binders.key[at]).name()),
+                        name: source.names.scopes.names.text(Key(binders.key[at]).name()),
                         binder: binder.0,
                         loc: binders.loc[at],
                         ty,
@@ -1520,20 +1888,27 @@ fn write_signature(
             }
             Item::Exception(tree) => {
                 let &binder = extensions.next().expect("a binder an exception");
-                let member = source.scopes.binders.payload[binder.0 as usize];
-                let member = decls.members[member as usize];
+                let member = source.names.scopes.binders.payload[binder.0 as usize];
                 let first = out.w.root_count();
-                for &ty in &decls.types[member.types()] {
+                let (types, fields) = decls.declared_types(&source.c.g, member);
+                for &ty in &decls.types[types] {
                     let ty = publisher.node(&mut source.c.g, &mut out.graph, ty);
                     out.w.root(ty);
                 }
-                publisher.fill(&mut filled, Of::Declaration, source, out);
+                publisher.fill(&mut filled, Of::Written, source, out);
                 out.w.close_scheme(first);
-                let path = publisher.path(source, out, EXN);
+                let arguments = if fields {
+                    let (g, scopes) = (&source.c.g, source.names.scopes);
+                    inline_labels(out, g, decls, scopes, &w.groups, unit, &[], member, first)
+                } else {
+                    ConstructorArgumentsRow::Tuple(tail(out.w.root_count() as usize, first))
+                };
+                let member = decls.members[member as usize];
+                let path = publisher.path(source.names, out, EXN);
                 let order = out.w.rows.ordered_items.len() as u32;
-                let name = source.scopes.names.text(member.name);
+                let name = source.names.scopes.names.text(member.name);
                 let ident = out.binder(name, binder.0, order);
-                write_exception(out, tree, name, ident, path, first);
+                write_exception(out, tree, name, ident, path, arguments);
                 continue;
             }
             Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
@@ -1553,7 +1928,7 @@ fn write_signature(
         for at in 0..row_types + declarations.len() as u32 {
             let type_index = group_first + at;
             let decl = decls.rows[type_index as usize];
-            let text = source.scopes.names.text(decl.name);
+            let text = source.names.scopes.names.text(decl.name);
             let binder = decls.uses.binders[type_index as usize][0];
             let ident = out.binder(text, binder, first_item + at);
             // `t#row` is named through the unit, as every reader sees it: only then
@@ -1569,8 +1944,12 @@ fn write_signature(
                 PathRow::Ident(ident)
             };
             let path = push(&mut out.w.rows.paths, path);
+            if at < row_types {
+                publisher.row_types.push((path, ident));
+            }
             publisher.idents[type_index as usize] = path;
         }
+        let first_declaration = out.w.rows.type_details.len();
         for at in 0..row_types as usize + declarations.len() {
             #[cfg(test)]
             super::steps::tick();
@@ -1581,8 +1960,13 @@ fn write_signature(
             // (compiler/ml/typedecl.ml:1490-1500).
             let owner = if row_type { decl.members } else { type_index };
             let tree = &declarations[(owner - group.first) as usize];
-            let path = publisher.idents[type_index as usize];
             let ident = first_ident + at as u32;
+            // A declaration is under its own identifier: only the types that name `t#row`
+            // lead through the unit.
+            let path = match row_type {
+                true => push(&mut out.w.rows.paths, PathRow::Ident(ident)),
+                false => publisher.idents[type_index as usize],
+            };
             let order = first_item + at as u32;
             let roots = out.w.root_count();
             let mut root = |g: &mut Graph, out: &mut Out<'_>, ty: Ty| {
@@ -1596,7 +1980,7 @@ fn write_signature(
                     let param = source.c.g.repr(param);
                     let param = source.c.g.nodes[param.0 as usize];
                     let a = match param.tag() {
-                        VAR => out.name(source.scopes, param.a),
+                        VAR => out.name(source.names.scopes, param.a),
                         _ => NONE,
                     };
                     let var = out.graph.push(Node {
@@ -1636,16 +2020,29 @@ fn write_signature(
                 0 => &[],
                 len => &decls.members[decl.members as usize..][..len as usize],
             };
-            let runtime_name = |at: usize| {
+            let len = members.len() as u32;
+            let label = |at: usize| {
+                let TypeKind::Ptype_record(labels) = &tree.ptype_kind else {
+                    unreachable!("the type of a label")
+                };
+                let origin = decls.origin(type_index, at as u32);
+                let label =
+                    written_label(decls, source.names.scopes, &w.groups, unit, labels, origin);
                 let member = decl.members + at as u32;
                 let renamed = members[at].flags & MEMBER_RENAMED != 0;
-                renamed.then(|| source.scopes.names.text(decls.runtime_name(member)))
+                let name =
+                    renamed.then(|| source.names.scopes.names.text(decls.runtime_name(member)));
+                (name, label)
             };
-            let len = members.len() as u32;
-            let row = declaration.write(out, &variances, len, runtime_name, |out, at| {
+            let written = |at: usize| {
+                let place = (type_index, at as u32);
+                written_constructor(decls, source.names.scopes, &w.groups, unit, tree, place)
+            };
+            let row = declaration.write(out, &variances, len, label, written, |out, at| {
                 let member = members[at];
                 let first = out.w.root_count();
-                for &ty in &decls.types[member.types()] {
+                let (types, fields) = decls.declared_types(&source.c.g, decl.members + at as u32);
+                for &ty in &decls.types[types] {
                     root(&mut source.c.g, out, ty);
                 }
                 let types = tail(out.w.root_count() as usize, first);
@@ -1653,10 +2050,24 @@ fn write_signature(
                     Some(at) => root(&mut source.c.g, out, decls.types[at]),
                     None => NONE,
                 };
-                let text = source.scopes.names.text(member.name);
-                (text, types, result, member.flags)
+                let arguments = match (&tree.ptype_kind, fields) {
+                    (TypeKind::Ptype_variant(constructors), true) => {
+                        // The labels of one a spread gives have an origin each.
+                        let labels = match decls.origin(type_index, at as u32) {
+                            LabelOrigin::Written(at) => fields_of(&constructors[at as usize]),
+                            _ => &[],
+                        };
+                        let member = decl.members + at as u32;
+                        let (g, scopes) = (&source.c.g, source.names.scopes);
+                        let groups = &w.groups;
+                        inline_labels(out, g, decls, scopes, groups, unit, labels, member, first)
+                    }
+                    _ => ConstructorArgumentsRow::Tuple(types),
+                };
+                let text = source.names.scopes.names.text(member.name);
+                (text, arguments, result, member.flags)
             });
-            publisher.fill(&mut filled, Of::Declaration, source, out);
+            publisher.fill(&mut filled, Of::Written, source, out);
             out.w.close_scheme(roots);
             // `map_rec_type_with_row_types` (compiler/ml/typemod.ml:478-484).
             let status = match (recursive, at.wrapping_sub(row_types as usize)) {
@@ -1671,9 +2082,10 @@ fn write_signature(
                 kind: SignatureKind::Type,
                 status: ItemStatus::Recursive(status),
             });
-            let text = source.scopes.names.text(decl.name);
+            let text = source.names.scopes.names.text(decl.name);
             out.w.export(out.table, text, ExportKind::Type, row, order);
         }
+        out.list_inline_types(declarations, first_declaration + row_types as usize);
     }
     out.w.rows.signatures[signed.slot as usize] =
         tail(out.w.rows.ordered_items.len(), first_ordered);
@@ -1681,7 +2093,7 @@ fn write_signature(
 
 /// Of the values of one name in a structure the last is a member; `table` is `None` for the
 /// unit, whose scope is open. 1 step, or one binary search.
-fn is_member(scopes: &Scopes, table: Option<TableId>, binder: Binder) -> bool {
+pub(super) fn is_member(scopes: &Scopes, table: Option<TableId>, binder: Binder) -> bool {
     let Some(table) = table else {
         return exported(scopes, binder).is_some();
     };
@@ -1698,10 +2110,9 @@ fn write_exception(
     name: &str,
     ident: u32,
     path: u32,
-    first: u32,
+    arguments: ConstructorArgumentsRow,
 ) {
     let order = out.w.rows.ordered_items.len() as u32;
-    let arguments = ConstructorArgumentsRow::Tuple(tail(out.w.root_count() as usize, first));
     let row = ExtensionRow {
         path,
         parameters: Range::default(),
@@ -1811,6 +2222,162 @@ impl Value<'_> {
     }
 }
 
+/// Where a constructor is written, one a spread gives in the declaration of another
+/// type.
+pub(super) enum WrittenConstructor<'a> {
+    Here(&'a TypeDeclaration, &'a ConstructorDeclaration),
+    Published(&'a Segment, ConstructorRow),
+    /// `Unknown`, the only one of a predefined type that can be spread
+    /// (compiler/ml/predef.ml:345-364).
+    Predefined,
+}
+
+/// Where the constructor at `position` of the variant `type_index` is written, `tree`
+/// being the declaration of that. A binary search in a unit with a spread, and one more
+/// for one that a spread gives. (R6e)
+pub(super) fn written_constructor<'a>(
+    decls: &Decls,
+    scopes: &'a Scopes,
+    groups: &[Group],
+    unit: &Unit<'a>,
+    tree: &'a TypeDeclaration,
+    (type_index, position): (u32, u32),
+) -> WrittenConstructor<'a> {
+    let here = |tree: &'a TypeDeclaration, at: u32| {
+        let TypeKind::Ptype_variant(constructors) = &tree.ptype_kind else {
+            unreachable!("the type of a constructor")
+        };
+        WrittenConstructor::Here(tree, &constructors[at as usize])
+    };
+    match decls.origin(type_index, position) {
+        LabelOrigin::Written(at) => here(tree, at),
+        LabelOrigin::Own(owner, _) if (owner as usize) < PREDEFINED.len() => {
+            WrittenConstructor::Predefined
+        }
+        LabelOrigin::Own(owner, at) => here(declaration_of(groups, unit, owner), at),
+        LabelOrigin::Published(at, row) => {
+            let segment = &*scopes.units[at as usize].segment;
+            let row = segment.signature.constructors[row as usize];
+            WrittenConstructor::Published(segment, row)
+        }
+        LabelOrigin::Kept(_) | LabelOrigin::Inline(..) => unreachable!("of a label"),
+    }
+}
+
+/// The fields of the inline record of a constructor written here. O(1).
+fn fields_of(constructor: &ConstructorDeclaration) -> &[LabelDeclaration] {
+    match &constructor.pcd_args {
+        ConstructorArguments::Pcstr_record(labels) => labels,
+        ConstructorArguments::Pcstr_tuple(_) => unreachable!("the fields of a record"),
+    }
+}
+
+/// Where a label is written, a spread one in another record.
+enum WrittenLabel<'a> {
+    Here(&'a [Attribute], u32),
+    Published(&'a Segment, LabelRow),
+}
+
+/// The declaration of the type `type_index` of the unit, whose group is in
+/// `groups`. A binary search.
+pub(super) fn declaration_of<'a>(
+    groups: &[Group],
+    unit: &Unit<'a>,
+    type_index: u32,
+) -> &'a TypeDeclaration {
+    // The last group that starts at or before the type.
+    let group = groups[groups.partition_point(|group| group.first <= type_index) - 1];
+    let items = unit.items.inside(unit.arena, group.structure);
+    let (_, declarations) = items.group(group.item).expect("a group's item");
+    &declarations[(type_index - group.first) as usize]
+}
+
+/// Where a label is that is written in `labels`, or its origin. O(1), and for one of a
+/// spread of the unit [`declaration_of`].
+fn written_label<'a>(
+    decls: &'a Decls,
+    scopes: &'a Scopes,
+    groups: &[Group],
+    unit: &Unit<'a>,
+    labels: &'a [LabelDeclaration],
+    origin: LabelOrigin,
+) -> WrittenLabel<'a> {
+    let here =
+        |label: &'a LabelDeclaration| WrittenLabel::Here(&label.pld_attributes, label.pld_loc.0);
+    match origin {
+        LabelOrigin::Written(at) => here(&labels[at as usize]),
+        LabelOrigin::Own(owner, at) => {
+            let TypeKind::Ptype_record(labels) = &declaration_of(groups, unit, owner).ptype_kind
+            else {
+                unreachable!("the type of a label")
+            };
+            here(&labels[at as usize])
+        }
+        LabelOrigin::Inline(..) => unreachable!("only a variant spreads an inline record"),
+        LabelOrigin::Kept(at) => {
+            let (attributes, loc) = &decls.kept_labels[at as usize];
+            WrittenLabel::Here(attributes, *loc)
+        }
+        LabelOrigin::Published(at, label) => {
+            let segment = &*scopes.units[at as usize].segment;
+            let row = segment.signature.labels[label as usize];
+            WrittenLabel::Published(segment, row)
+        }
+    }
+}
+
+/// The rows of the labels of the inline record of `member`, whose types are the roots
+/// from `first` on. An identifier of a label is of no binder: its number follows theirs.
+/// 1 step a label, plus the attributes. (R6e)
+#[allow(clippy::too_many_arguments)]
+fn inline_labels<'a>(
+    out: &mut Out<'_>,
+    g: &Graph,
+    decls: &'a Decls,
+    scopes: &'a Scopes,
+    groups: &[Group],
+    unit: &Unit<'a>,
+    labels: &'a [LabelDeclaration],
+    member: u32,
+    first: u32,
+) -> ConstructorArgumentsRow {
+    let record = decls.rows[decls.inline_type(g, member) as usize];
+    let rows = out.w.rows.labels.len() as u32;
+    for at in 0..record.member_len {
+        #[cfg(test)]
+        super::steps::tick();
+        let label = record.members + at;
+        let row = decls.members[label as usize];
+        let written = match decls.origin(decls.inline_type(g, member), at) {
+            // Of a constructor of the unit that a spread gives.
+            LabelOrigin::Inline(from, at) => {
+                let place = decls.place_of(g, from);
+                let tree = declaration_of(groups, unit, place.0);
+                match written_constructor(decls, scopes, groups, unit, tree, place) {
+                    WrittenConstructor::Here(_, constructor) => {
+                        let label = &fields_of(constructor)[at as usize];
+                        WrittenLabel::Here(&label.pld_attributes, label.pld_loc.0)
+                    }
+                    WrittenConstructor::Published(..) => unreachable!("its labels are published"),
+                    WrittenConstructor::Predefined => unreachable!("it has no labels"),
+                }
+            }
+            origin => written_label(decls, scopes, groups, unit, labels, origin),
+        };
+        let renamed = row.flags & MEMBER_RENAMED != 0;
+        let number = scopes.binders.len() + label;
+        let row = out.label(
+            (scopes.names.text(row.name), number),
+            renamed.then(|| scopes.names.text(decls.runtime_name(label))),
+            first + at,
+            row.flags,
+            written,
+        );
+        push(&mut out.w.rows.labels, row);
+    }
+    ConstructorArgumentsRow::Record(tail(out.w.rows.labels.len(), rows))
+}
+
 /// A declaration being written. Passed by reference, once a declaration.
 struct Declaration<'a> {
     decl: DeclRow,
@@ -1827,17 +2394,28 @@ struct Declaration<'a> {
 }
 
 impl Declaration<'_> {
+    /// Whether it is a record with `@unboxed` whose spreads made it an object: its
+    /// representation stays, though it says nothing of an abbreviation
+    /// (compiler/ml/typedecl.ml:432-450). One comparison an attribute of such a record.
+    fn unboxed_object(&self, out: &Out<'_>) -> bool {
+        self.decl.kind == ABSTRACT
+            && matches!(self.tree.ptype_kind, TypeKind::Ptype_record(_))
+            && (self.tree.ptype_attributes.iter())
+                .any(|(name, _)| out.arena.get_string(name.txt) == "unboxed")
+    }
+
     /// Its rows and the exports of its members; `member` gives a member's
-    /// name, the roots of its types and of the result it states, and its flags,
-    /// `runtime_name` the name `@as` gives a label. 1 step a member, plus the
-    /// attributes. The row of `type_declarations`.
+    /// name, its arguments, the root of the result it states, and its flags,
+    /// `label` the name `@as` gives a label and where the label is written, `constructor`
+    /// where a constructor is. 1 step a member, plus the attributes. The row of `type_declarations`.
     fn write<'n>(
         &self,
         out: &mut Out<'_>,
         variances: &[u8],
         member_len: u32,
-        runtime_name: impl Fn(usize) -> Option<&'n str>,
-        mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, Range, u32, u32),
+        label: impl Fn(usize) -> (Option<&'n str>, WrittenLabel<'n>),
+        constructor: impl Fn(usize) -> WrittenConstructor<'n>,
+        mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, ConstructorArgumentsRow, u32, u32),
     ) -> u32 {
         let Declaration { decl, tree, .. } = *self;
         let variance = out.w.rows.variance.len() as u32;
@@ -1847,25 +2425,21 @@ impl Declaration<'_> {
         let members = out.w.rows.members.len() as u32;
         let (kind, representation) = match (&tree.ptype_kind, decl.kind) {
             (TypeKind::Ptype_abstract, ABSTRACT) => (DeclarationKind::Abstract, NONE),
-            (TypeKind::Ptype_record(labels), RECORD) => {
-                debug_assert_eq!(labels.len(), member_len as usize);
-                for (at, label) in labels.iter().enumerate() {
+            // A record that is only spreads can be an object.
+            (TypeKind::Ptype_record(_), ABSTRACT) => (DeclarationKind::Abstract, NONE),
+            (TypeKind::Ptype_record(_), RECORD) => {
+                for at in 0..member_len as usize {
                     #[cfg(test)]
                     super::steps::tick();
-                    let (name, roots, _, flags) = member(out, at);
-                    let mutable = flags & MEMBER_MUTABLE != 0;
-                    let optional = flags & MEMBER_OPTIONAL != 0;
-                    let row = LabelRow {
-                        ident: out.binder(name, self.first_member + at as u32, NONE),
-                        runtime_name: out.w.opt_string(runtime_name(at)),
-                        ty: roots.start,
-                        attributes: out.attributes(&label.pld_attributes),
-                        loc: out.loc(label.pld_loc.0),
-                        mutable,
-                        optional,
+                    let (name, arguments, _, flags) = member(out, at);
+                    let ConstructorArgumentsRow::Tuple(roots) = arguments else {
+                        unreachable!("a label has one type")
                     };
+                    let binder = self.first_member + at as u32;
+                    let (runtime_name, label) = label(at);
+                    let row = out.label((name, binder), runtime_name, roots.start, flags, label);
+                    let flags = u32::from(row.mutable) | u32::from(row.optional) << 1;
                     let args = push(&mut out.w.rows.labels, row);
-                    let flags = u32::from(mutable) | u32::from(optional) << 1;
                     self.member(out, name, args, at, flags, ExportKind::Label);
                 }
                 let representation = if self.represented.is_some() {
@@ -1880,32 +2454,33 @@ impl Declaration<'_> {
                     push(&mut out.w.rows.record_representations, representation),
                 )
             }
-            (TypeKind::Ptype_variant(constructors), VARIANT) => {
-                debug_assert_eq!(constructors.len(), member_len as usize);
+            (TypeKind::Ptype_variant(_), VARIANT) => {
                 let tags = self.represented.map(|row| &row.tags);
                 // The `@tag` of the declaration goes to each constructor
                 // (compiler/ml/typedecl.ml:515-520).
-                let of_all: Vec<Attribute> = match self.represented {
-                    Some(_) => {
-                        let all = tree.ptype_attributes.iter();
-                        let is_tag =
-                            |(name, _): &&Attribute| out.arena.get_string(name.txt) == "tag";
-                        all.filter(is_tag).cloned().collect()
-                    }
+                let arena = out.arena;
+                let tags_of = |tree: &TypeDeclaration| -> Vec<Attribute> {
+                    let all = tree.ptype_attributes.iter();
+                    let is_tag = |(name, _): &&Attribute| arena.get_string(name.txt) == "tag";
+                    all.filter(is_tag).cloned().collect()
+                };
+                let of_all = match self.represented {
+                    Some(_) => tags_of(tree),
                     None => Vec::new(),
                 };
                 let stated = self.represented.and_then(|row| row.layout.as_ref());
                 // `Variant_runtime.plain_layout` (compiler/ml/variant_runtime.ml)
                 // follows from the names and from which have no argument.
                 let first = out.w.rows.runtime_constructors.len() as u32;
-                for (at, constructor) in constructors.iter().enumerate() {
+                for at in 0..member_len as usize {
                     #[cfg(test)]
                     super::steps::tick();
-                    let (name, roots, result, _) = member(out, at);
+                    let (name, arguments, result, _) = member(out, at);
+                    let constant = matches!(arguments, ConstructorArgumentsRow::Tuple(roots) if roots.len == 0);
                     if stated.is_none() {
                         let text = out.w.string(name);
                         let literal = push(&mut out.w.rows.literals, LiteralRow::String(text));
-                        out.w.rows.runtime_constructors.push(if roots.len == 0 {
+                        out.w.rows.runtime_constructors.push(if constant {
                             RuntimeConstructorRow::Constant {
                                 name: text,
                                 literal,
@@ -1918,7 +2493,31 @@ impl Declaration<'_> {
                             }
                         });
                     }
-                    let arguments = ConstructorArgumentsRow::Tuple(roots);
+                    let (attributes, loc) = match constructor(at) {
+                        WrittenConstructor::Here(owner, constructor) => {
+                            let others;
+                            let of_all = if std::ptr::eq(owner, tree) {
+                                &of_all
+                            } else {
+                                others = tags_of(owner);
+                                &others
+                            };
+                            let attributes = match of_all.is_empty() {
+                                true => out.attributes(&constructor.pcd_attributes),
+                                false => {
+                                    let own = constructor.pcd_attributes.iter().cloned();
+                                    let all: Vec<_> = of_all.iter().cloned().chain(own).collect();
+                                    out.attributes(&all)
+                                }
+                            };
+                            (attributes, out.loc(constructor.pcd_loc.0))
+                        }
+                        WrittenConstructor::Published(segment, row) => (
+                            out.published_attributes(segment, row.attributes),
+                            out.published_loc(segment, row.loc),
+                        ),
+                        WrittenConstructor::Predefined => (out.attributes(&[]), out.no_loc()),
+                    };
                     let row = ConstructorRow {
                         ident: out.binder(name, self.first_member + at as u32, NONE),
                         runtime_tag: match tags.and_then(|tags| tags[at].as_ref()) {
@@ -1927,15 +2526,8 @@ impl Declaration<'_> {
                         },
                         arguments: push(&mut out.w.rows.constructor_arguments, arguments),
                         result,
-                        attributes: match of_all.is_empty() {
-                            true => out.attributes(&constructor.pcd_attributes),
-                            false => {
-                                let own = constructor.pcd_attributes.iter().cloned();
-                                let all: Vec<_> = of_all.iter().cloned().chain(own).collect();
-                                out.attributes(&all)
-                            }
-                        },
-                        loc: out.loc(constructor.pcd_loc.0),
+                        attributes,
+                        loc,
                     };
                     let args = push(&mut out.w.rows.constructors, row);
                     self.member(out, name, args, at, 0, ExportKind::Constructor);
@@ -1961,7 +2553,9 @@ impl Declaration<'_> {
                 DECL_IMMEDIATE
             } else {
                 0
-            } | if self.represented.is_some_and(|row| row.unboxed) {
+            } | if self.represented.is_some_and(|row| row.unboxed)
+                || self.unboxed_object(out)
+            {
                 DECL_UNBOXED
             } else {
                 0

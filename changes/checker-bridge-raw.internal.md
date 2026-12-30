@@ -1,0 +1,1 @@
+- Rust compiler: the new checker's typed tree has `%raw`, so a unit with one is compiled from it.

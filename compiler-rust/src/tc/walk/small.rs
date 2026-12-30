@@ -43,6 +43,8 @@ impl<'a> Walker<'a> {
         self.annot.c.g.end_def();
         let known = self.node_of(typed.ty);
         if known.tag() == CONSTR && known.a == UNIT {
+            // `expand_head` (4784), which for `unit` does only this.
+            self.annot.c.check_env();
             return Ok(());
         }
         if warns {
@@ -150,7 +152,6 @@ impl<'a> Walker<'a> {
         template: &'a PexpTemplate,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        self.w.rows.unbridged = true;
         for segment in &template.source_segments {
             if !has_meaning(self.annot.arena.get_string(segment.txt)) {
                 let kind = ErrorKind::InvalidStringEscape;
@@ -162,7 +163,7 @@ impl<'a> Walker<'a> {
         };
         self.push_frame(node, FrameKind::Template, walk);
         self.annot.c.g.begin_def();
-        let string = self.nullary(STRING);
+        let string = self.predef(STRING);
         Ok(self.child(first, walk.expect(string)))
     }
 
@@ -176,7 +177,7 @@ impl<'a> Walker<'a> {
             unreachable!("the frame of a template");
         };
         if let Some(&next) = template.values.get(open.state as usize) {
-            let string = self.nullary(STRING);
+            let string = self.predef(STRING);
             return Ok(self.child(next, open.walk.expect(string)));
         }
         self.annot.c.g.end_def();
@@ -193,7 +194,6 @@ impl<'a> Walker<'a> {
         template: &'a PexpTaggedTemplate,
         walk: Walk,
     ) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Tagged, walk);
         self.annot.c.g.begin_def();
         self.child(template.tag, walk.infer().with(CALLEE))
@@ -239,9 +239,8 @@ impl<'a> Walker<'a> {
 
     /// `Pexp_assert` (3774-3792). One node.
     pub(super) fn enter_assert(&mut self, node: ExprIdx, condition: ExprIdx, walk: Walk) -> Flow {
-        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Assert, walk);
-        let bool = self.nullary(BOOL);
+        let bool = self.predef(BOOL);
         self.child(condition, walk.expect(bool))
     }
 
