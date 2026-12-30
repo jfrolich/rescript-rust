@@ -1038,6 +1038,8 @@ fn watch_loop(
     let mut initialization_failed = false;
     // Why the last try to build got no locks, until one gets them.
     let mut lock_error: Option<String> = None;
+    // The source folder that the last initialization missed.
+    let mut missing_folder: Option<PathBuf> = None;
     let mut reported_contents = ReportedContents::default();
     let mut registry = IdleRegistry::Empty;
     let mut tooling_requests = Vec::new();
@@ -1223,6 +1225,13 @@ fn watch_loop(
             }
         }
 
+        // The watches are those of the last build that worked, which may not
+        // reach it. Without events this runs every `IDLE_WAIT`.
+        if let Some(folder) = missing_folder.as_ref().filter(|folder| folder.exists()) {
+            log::debug!("the missing source folder {folder:?} is there -> full compile");
+            needs_compile_type = CompileType::Full;
+        }
+
         if needs_compile_type == CompileType::None {
             continue;
         }
@@ -1330,6 +1339,7 @@ fn watch_loop(
                         next_build_state.compiler_info.runtime_path.canonicalize()?;
                     next_build_state.revoked_snapshots = build_state.revoked_snapshots;
                     initialization_failed = false;
+                    missing_folder = None;
 
                     // Full rebuilds can be triggered by editor atomic saves that surface as rename events.
                     // Preserve warning state for unchanged modules so their warnings are re-emitted after the
@@ -1383,6 +1393,9 @@ fn watch_loop(
                         // Keep source edits on the full initialization path until the current
                         // configuration can be loaded. Never compile against the stale state.
                         initialization_failed = true;
+                        missing_folder = error
+                            .downcast_ref::<build::packages::SourceFolderError>()
+                            .and_then(build::packages::SourceFolderError::missing_folder);
                         let recovery_watch_paths =
                             watch_paths_after_initialization_error(&current_watches, &error);
                         current_watches = update_watches(

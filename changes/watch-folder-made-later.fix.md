@@ -1,0 +1,1 @@
+- Fix `rescript watch` not building a source folder that is named in `rescript.json` before it is made.

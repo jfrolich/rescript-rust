@@ -441,6 +441,32 @@ impl fmt::Display for DependencyError {
 
 impl error::Error for DependencyError {}
 
+/// A source folder that a configuration names could not be read.
+#[derive(Debug)]
+pub struct SourceFolderError {
+    missing: bool,
+    dir: PathBuf,
+    package_name: String,
+    package_dir: PathBuf,
+}
+
+impl SourceFolderError {
+    /// The path of the folder when there was nothing at it.
+    pub fn missing_folder(&self) -> Option<PathBuf> {
+        self.missing.then(|| self.package_dir.join(&self.dir))
+    }
+}
+
+impl fmt::Display for SourceFolderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Could not read source folder {:?} specified by package {} at {:?}",
+            self.dir, self.package_name, self.package_dir
+        )
+    }
+}
+
 /// What reading the package tree does with a dependency it cannot use: one
 /// that is not installed, or has no or an invalid configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -851,13 +877,20 @@ fn get_source_files(
         return Ok((AHashMap::new(), None, AHashMap::new()));
     }
 
-    let (map, dirs, outputs) = read_folders_and_dirs(filter, package_dir, path_dir, recurse, is_type_dev, record_entries)
-        .with_context(|| {
-            format!(
-                "Could not read source folder {:?} specified by package {} at {:?}",
-                path_dir, package_name, package_dir
-            )
-        })?;
+    let (map, dirs, outputs) = read_folders_and_dirs(
+        filter,
+        package_dir,
+        path_dir,
+        recurse,
+        is_type_dev,
+        record_entries,
+    )
+    .with_context(|| SourceFolderError {
+        missing: !package_dir.join(path_dir).exists(),
+        dir: path_dir.to_path_buf(),
+        package_name: package_name.clone(),
+        package_dir: package_dir.to_path_buf(),
+    })?;
 
     Ok((map, Some(dirs), outputs))
 }
