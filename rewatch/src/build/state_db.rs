@@ -1138,6 +1138,39 @@ mod tests {
         Some(state)
     }
 
+    /// Another text is another time or path of either source, and a module that
+    /// did not compile is not of the same text as one that did.
+    #[test]
+    fn the_text_of_a_module_is_its_sources_and_whether_it_compiled() {
+        let built = || {
+            let mut state = state(1, None);
+            for (key, mtime) in [("A:impl", 1), ("A:intf", 2)] {
+                state.deps.entry(key.to_string()).or_default().mtime = mtime;
+            }
+            state
+        };
+        let text =
+            |state: &PackageState| state.texts().find(|(module, _)| *module == "A").unwrap().1;
+        let before = text(&built());
+        assert_eq!(text(&built()), before);
+        let changes: [fn(&mut PackageState); 4] = [
+            |state| state.deps.get_mut("A:impl").unwrap().mtime = 3,
+            |state| state.deps.get_mut("A:intf").unwrap().mtime = 3,
+            |state| {
+                let module = state.sources.remove(Path::new("src/A.res")).unwrap();
+                state
+                    .sources
+                    .insert(PathBuf::from("src/moved/A.res"), module);
+            },
+            |state| state.modules.get_mut("A").unwrap().interface_digest = None,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut state = built();
+            change(&mut state);
+            assert_ne!(text(&state), before, "change {index}");
+        }
+    }
+
     /// Two builds that read the same record: the second to write keeps the
     /// roots of both and nothing else, for its rows are not what the first left.
     #[test]

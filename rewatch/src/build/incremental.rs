@@ -472,7 +472,7 @@ pub fn current_record(
         // A build that compiled nothing leaves the record to the root whose
         // compiles it holds.
         let compiled = changed.is_none_or(|changed| !changed.is_empty());
-        if compiled || !stored.roots.configured_as(package, root) {
+        if compiled {
             record.roots.taken_over(package, root, stored);
         }
     }

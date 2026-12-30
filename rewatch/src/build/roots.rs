@@ -209,12 +209,11 @@ impl Roots {
         self
     }
 
-    /// The rows without the sources that are gone: for `root` those not in
-    /// `sources`, which it builds now, for the other rows those not on the disk.
+    /// The rows without the sources that are gone from the disk. Those in
+    /// `sources`, which are built now, are not looked up.
     /// Cost: O(rows); for a row with other sources than `sources` O(its sources),
     /// and one lookup on disk for each that `sources` lacks.
-    pub fn without_gone_sources(&self, package: &Package, root: &BuildRoot, sources: &[&Path]) -> Self {
-        let own = key(package, root);
+    pub fn without_gone_sources(&self, package: &Package, sources: &[&Path]) -> Self {
         let text = lines(sources);
         let mut present: Option<AHashSet<&str>> = None;
         let mut rows = BTreeMap::new();
@@ -225,9 +224,7 @@ impl Roots {
                 let kept: Vec<&str> = row
                     .sources
                     .lines()
-                    .filter(|source| {
-                        present.contains(source) || (*key != own && package.path.join(source).exists())
-                    })
+                    .filter(|source| present.contains(source) || package.path.join(source).exists())
                     .collect();
                 row.sources = kept.join("\n");
             }
@@ -245,7 +242,7 @@ impl Roots {
     /// Cost: that of [`Self::without_gone_sources`], and one lookup on disk for
     /// each other root.
     pub fn after_build(&self, package: &Package, root: &BuildRoot, sources: &[&Path]) -> Self {
-        let mut roots = self.without_gone_sources(package, root, sources);
+        let mut roots = self.without_gone_sources(package, sources);
         let own = key(package, root);
         let gone: Vec<String> = roots
             .rows
@@ -442,7 +439,7 @@ mod tests {
         );
 
         // `B` is no source of `first`, but it is there.
-        let same = roots.without_gone_sources(&p, &changed, &[&a]);
+        let same = roots.without_gone_sources(&p, &[&a]);
         assert_eq!(same, roots);
         fs::remove_file(p.path.join(&b)).unwrap();
         let roots = roots.after_build(&p, &changed, &[&a]);
@@ -500,6 +497,27 @@ mod tests {
         fs::remove_file(p.path.join(&a)).unwrap();
         let roots = roots.after_build(&p, &living, &[]);
         assert_eq!(roots.rows.len(), 1, "{:?}", roots.rows.keys());
+    }
+
+    /// Two roots with one layout go away, the second with fewer sources: the
+    /// files of both are known.
+    #[test]
+    fn former_roots_of_one_layout_keep_the_sources_of_both() {
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
+        let (a, b) = (source(&p, "A.res"), source(&p, "B.res"));
+        let mut roots = Roots::default();
+        for (name, sources) in [
+            ("first", vec![a.as_path(), &b]),
+            ("second", vec![a.as_path()]),
+        ] {
+            let gone = dir.join(name);
+            roots = roots.after_build(&p, &root(&gone, "esmodule", true, ".mjs"), &sources);
+            fs::remove_file(gone.join("rescript.json")).unwrap();
+            let living = root(&dir.join("third"), "commonjs", true, ".cjs");
+            roots = roots.after_build(&p, &living, &[&a]);
+        }
+        assert_eq!(outputs(&roots, &p), ["src/A.cjs", "src/A.mjs", "src/B.mjs"]);
     }
 
     #[test]

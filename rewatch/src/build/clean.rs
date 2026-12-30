@@ -199,7 +199,6 @@ pub fn read_previous_in_process_build(
     outputs: PreviousOutputs,
     skip: &AHashSet<String>,
 ) -> usize {
-    let root = BuildRoot::of(build_state.get_root_config());
     let current = in_process_source_paths(build_state);
     let mut removed = 0;
     let mut deleted_modules = AHashSet::new();
@@ -237,14 +236,17 @@ pub fn read_previous_in_process_build(
                     std::fs::remove_file(package.get_build_path().join(format!("{basename}.{extension}")));
             }
         }
-        // The sources only other roots have are looked at when the build is
-        // recorded.
+        // Not only when the build is recorded: one that stops at a syntax error
+        // is not. The sources only other roots have are looked at there.
         if outputs == PreviousOutputs::Remove && removed > removed_before {
             let sources = state.sources.keys().filter(|path| current_paths.contains(path));
             let sources = roots::implementations(sources);
-            let kept = state.roots.without_gone_sources(package, &root, &sources);
+            let kept = state.roots.without_gone_sources(package, &sources);
             remove_obsolete_outputs(package, &state.roots, &kept);
         }
+        // No build is recorded, only the files of earlier ones: the same as no
+        // record. A watcher whose build was one of two side by side finds this
+        // too, and its next build then reads everything (`written_since`).
         if state.is_cleaned() {
             continue;
         }
