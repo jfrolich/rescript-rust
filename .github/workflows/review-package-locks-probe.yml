@@ -1,40 +1,25 @@
-name: Roots probe
+name: Review package locks probe
 on:
   push:
-    branches: ["try/review-package-locks-probe-2"]
+    branches: [try/review-package-locks-probe-3]
 permissions:
   contents: read
   actions: read
 jobs:
-  watchers:
+  locktests:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        x: [1000, 2000, 3000, 4000]
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/setup-node
-      - name: Binaries
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/b" rewatch/probe/w
-          for x in "new 52827061581" "old 52814425797"; do
-            set -- $x; mkdir -p "$RUNNER_TEMP/d$1"
-            gh run download "$2" -n rescript -D "$RUNNER_TEMP/d$1"
-            tar -xmf "$RUNNER_TEMP/d$1/rescript.tar" -C "$RUNNER_TEMP/d$1"
-            cp "$RUNNER_TEMP/d$1/rewatch/target/release/rescript" "$RUNNER_TEMP/b/$1"
+      - run: |
+          gh run download 52829518331 -n faulty -D .
+          tar -xmf out.tar
+          cd rewatch
+          for n in 0 50 52 53 54 55 56 57 58 59 60 62 63 64 65; do
+            for f in lock:: watcher:: build:: ; do
+              RB_WRONG=$n timeout 200 ../out/unit $f > "$RUNNER_TEMP/u" 2>&1; e=$?
+              echo "UNIT $n $f exit $e $(grep -a '^test .*FAILED' "$RUNNER_TEMP/u" | cut -c1-160 | tr '\n' ';') $(grep -a 'running for over' "$RUNNER_TEMP/u" | cut -c1-140 | tr '\n' ';')"
+            done
           done
-          ! cmp -s "$RUNNER_TEMP/b/new" "$RUNNER_TEMP/b/old"
-          "$RUNNER_TEMP/b/new" build packages/@rescript/runtime > /dev/null
-      - name: Probe
-        run: |
-          (cd rewatch/tests && node ./get_bin_paths.js) > "$RUNNER_TEMP/env"
-          . "$RUNNER_TEMP/env"; export RESCRIPT_RUNTIME NO_COLOR=1
-          ulimit -n 8192 || true
-          P=rewatch/probe; mkdir -p $P/w; N="$RUNNER_TEMP/b/new"; O="$RUNNER_TEMP/b/old"
-          go() { echo "== $1"; shift; timeout "$@" || echo "EXIT $?"; }
-          for x in ${{ matrix.x }}; do MAX=1500 go "w3 $x" 1700 python3 $P/w3.py "$N" $x $((x+500)); done
-          MAX=400 go "w3 old" 500 python3 $P/w3.py "$O" ${{ matrix.x }} 9999
