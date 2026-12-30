@@ -4007,14 +4007,6 @@ fn a_module_type_has_the_warnings_of_its_attributes() {
                 "@deprecated(\"d\") type old = int\nmodule M = @warning(\"-3\") {let x: old = 1}\nlet y: old = 1\nlet x = 1",
                 &["3:8-10 deprecated: old"],
             ),
-        ],
-    );
-    // Today's has no scope for those of a module of a signature (835), and of a module type
-    // where it is written out (728).
-    check_warnings_as(
-        "-a+3",
-        types_library,
-        &[
             (
                 "let x: int",
                 "@deprecated(\"d\") type old = int\nmodule type S = {@warning(\"-3\") module M: {let x: old}\nlet y: old}\nlet x = 1",
@@ -4031,7 +4023,6 @@ fn a_module_type_has_the_warnings_of_its_attributes() {
                 &["3:8-10 deprecated: old"],
             ),
         ],
-        false,
     );
 }
 
@@ -4039,17 +4030,6 @@ fn a_module_type_has_the_warnings_of_its_attributes() {
 /// each, or only the names for those of an inclusion. All but those are compared with
 /// today's too.
 fn check_warnings(list: &str, library: fn() -> Library, cases: &[(&str, &str, &[&str])]) {
-    check_warnings_as(list, library, cases, true);
-}
-
-/// [`check_warnings`], `todays` false for a list that today's checker answers otherwise than
-/// OCaml.
-fn check_warnings_as(
-    list: &str,
-    library: fn() -> Library,
-    cases: &[(&str, &str, &[&str])],
-    todays: bool,
-) {
     let mut warnings = WarningConfig::new();
     warnings.parse(list).expect("a list");
     warnings.parse_as_error("-a").expect("a list");
@@ -4109,7 +4089,7 @@ fn check_warnings_as(
         let today = todays_reports_of(&library, &options, implementation, true);
         let lines = new.iter().map(|report| report.lines().next().unwrap_or(""));
         assert_eq!(lines.collect::<Vec<_>>(), expected, "{implementation}");
-        assert_eq!(new == today, todays, "{implementation}: {today:?}");
+        assert_eq!(new, today, "{implementation}");
     }
 }
 
