@@ -74,7 +74,7 @@ pub fn verify_compiler_info_with(
         // First the record, then the rest: a build killed in between must not
         // lose the names of the files that only this record knows.
         let keep_record =
-            !cleaned.roots.rows.is_empty() && state_db::replace_record(package, &cleaned);
+            !cleaned.roots.rows.is_empty() && !crate::helpers::wrong(64) && state_db::replace_record(package, &cleaned);
         clean::clean_artifacts(package, keep_record);
     });
     if cleaned_count == 0 {

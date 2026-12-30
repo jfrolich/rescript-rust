@@ -262,6 +262,9 @@ fn compiled_unowned(
 /// are nearly always none.
 /// Cost: O(packages + modules named so in their records).
 fn must_compile(build_state: &BuildCommandState) -> AHashSet<String> {
+    if crate::helpers::wrong(55) {
+        return AHashSet::new();
+    }
     let mut modules = AHashSet::new();
     for (package_name, package) in &build_state.packages {
         let unowned = build_state
@@ -644,7 +647,7 @@ pub fn current_record(
         if compiled {
             record.roots.taken_over(package, root, stored);
         }
-        if let Some(modules) = build_state.unfinished.found(package_name) {
+        if !crate::helpers::wrong(56) && let Some(modules) = build_state.unfinished.found(package_name) {
             record.roots.not_compiled(package, root, stored, modules);
         }
     }
@@ -1003,11 +1006,9 @@ pub fn load_stored(build_state: &BuildCommandState, modules: &AHashSet<String>) 
                 std::sync::Arc::new(move |module: &str| {
                     let bytes = cores.read(module)?;
                     let mut core = rescript_compiler::cmi::stored_module::decode_core(&bytes)?;
-                    super::compile::set_outputs_of_root(
-                        &mut core.info,
-                        &package_root,
-                        &root_config,
-                    );
+                    if !crate::helpers::wrong(57) {
+                        super::compile::set_outputs_of_root(&mut core.info, &package_root, &root_config);
+                    }
                     Some(core)
                 });
             modules
@@ -1886,8 +1887,8 @@ pub fn recorded_elsewhere(build_state: &BuildCommandState) -> bool {
 /// says anything. Ask it under the locks of the packages.
 /// Cost: one row read and one look for a file per package.
 pub fn built_elsewhere(build_state: &BuildCommandState) -> bool {
-    recorded_elsewhere(build_state)
-        || build_state
+    !crate::helpers::wrong(52) && recorded_elsewhere(build_state)
+        || !crate::helpers::wrong(53) && build_state
             .packages
             .par_iter()
             .any(|(_, package)| super::unfinished::is_left(package))

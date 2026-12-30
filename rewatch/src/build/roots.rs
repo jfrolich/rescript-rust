@@ -147,7 +147,7 @@ impl Root {
             hash.rsplit_once(' ')
                 .map(|(_, arguments)| arguments.to_string())
         };
-        arguments(&self.hash) != arguments(&root.hash)
+        !crate::helpers::wrong(63) && arguments(&self.hash) != arguments(&root.hash)
             && self
                 .layouts
                 .lines()

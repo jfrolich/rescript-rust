@@ -655,7 +655,7 @@ fn check_settled(
     build_state: &BuildCommandState,
     plain_output: bool,
 ) -> Result<(), IncrementalBuildError> {
-    if build_state.stop_when_recorded && incremental::recorded_elsewhere(build_state) {
+    if !crate::helpers::wrong(65) && build_state.stop_when_recorded && incremental::recorded_elsewhere(build_state) {
         return Err(IncrementalBuildError {
             kind: IncrementalBuildErrorKind::RecordedMeanwhile,
             plain_output,

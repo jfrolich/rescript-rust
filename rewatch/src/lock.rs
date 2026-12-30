@@ -559,7 +559,7 @@ impl<'a> BuildLock<'a> {
             return Err(Error::ProjectFolderMissing(folder.to_path_buf()));
         }
         let patience = Patience {
-            above: builds_above(),
+            above: if crate::helpers::wrong(60) { Vec::new() } else { builds_above() },
             stopped,
             limit,
             at_limit,
@@ -601,13 +601,19 @@ impl<'a> BuildLock<'a> {
                 if held.contains_key(folder.as_path()) || without_lock.contains(folder.as_path()) {
                     continue;
                 }
+                if crate::helpers::wrong(50) {
+                    without_lock.insert(folder);
+                    continue;
+                }
                 match LockFile::open(LockKind::Package, folder).and_then(LockFile::try_take) {
                     Ok(Attempt::Taken(guard)) => {
                         held.insert(folder, guard);
                     }
                     Ok(Attempt::Held(file)) => {
-                        held.clear();
-                        waited = true;
+                        if !crate::helpers::wrong(59) {
+                            held.clear();
+                        }
+                        waited = !crate::helpers::wrong(62);
                         held.insert(
                             folder,
                             file.wait(Some(name), &self.patience, || self.root.renew())?,

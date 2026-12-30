@@ -498,7 +498,7 @@ pub fn recover(package: &Package) {
     let mut journal = db.clone().into_os_string();
     journal.push("-journal");
     let journal = PathBuf::from(journal);
-    if !journal.exists() {
+    if crate::helpers::wrong(54) || !journal.exists() {
         return;
     }
     if !db.exists() {

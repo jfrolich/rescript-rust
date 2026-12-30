@@ -1,0 +1,153 @@
+name: Roots probe
+on:
+  push:
+    branches: ["try/review-package-locks-probe"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  races:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-node
+      - name: Binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/b" rewatch/probe/w
+          for x in "new 52827061581" "old 52814425797"; do
+            set -- $x; mkdir -p "$RUNNER_TEMP/d$1"
+            gh run download "$2" -n rescript -D "$RUNNER_TEMP/d$1"
+            tar -xmf "$RUNNER_TEMP/d$1/rescript.tar" -C "$RUNNER_TEMP/d$1"
+            cp "$RUNNER_TEMP/d$1/rewatch/target/release/rescript" "$RUNNER_TEMP/b/$1"
+          done
+          ! cmp -s "$RUNNER_TEMP/b/new" "$RUNNER_TEMP/b/old"
+          "$RUNNER_TEMP/b/new" build packages/@rescript/runtime > /dev/null
+      - name: Probe
+        run: |
+          (cd rewatch/tests && node ./get_bin_paths.js) > "$RUNNER_TEMP/env"
+          . "$RUNNER_TEMP/env"; export RESCRIPT_RUNTIME NO_COLOR=1
+          ulimit -n 8192 || true
+          P=rewatch/probe; mkdir -p $P/w; N="$RUNNER_TEMP/b/new"; O="$RUNNER_TEMP/b/old"
+          go() { echo "== $1"; shift; timeout "$@" || echo "EXIT $?"; }
+          for b in "$N" "$O"; do go "stop1 $b" 300 python3 $P/stop1.py "$b"; go "hold $b" 300 python3 $P/hold_l.py "$b"; go "par $b" 100 python3 $P/par.py "$b"; go "w2 $b" 150 python3 $P/w2.py "$b"; go "mvsame $b" 60 python3 $P/mvsame.py "$b"; go "cr $b" 100 env MAX=60 python3 $P/cr.py "$b" 4000 9 none; done
+          LONG=1 go "locks" 600 python3 $P/lkf.py "$N"
+          for x in 31 32 33; do MAX=150 go "ks2 $x" 200 python3 $P/ks2.py "$N" $x; MAX=150 go "ks3 $x" 200 python3 $P/ks3.py "$N" $x; done
+          MAX=100 go "ks3 old" 150 python3 $P/ks3.py "$O" 31
+  roots:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-node
+      - name: Binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/b" rewatch/probe/w
+          for x in "new 52827061581" "old 52814425797"; do
+            set -- $x; mkdir -p "$RUNNER_TEMP/d$1"
+            gh run download "$2" -n rescript -D "$RUNNER_TEMP/d$1"
+            tar -xmf "$RUNNER_TEMP/d$1/rescript.tar" -C "$RUNNER_TEMP/d$1"
+            cp "$RUNNER_TEMP/d$1/rewatch/target/release/rescript" "$RUNNER_TEMP/b/$1"
+          done
+          ! cmp -s "$RUNNER_TEMP/b/new" "$RUNNER_TEMP/b/old"
+          "$RUNNER_TEMP/b/new" build packages/@rescript/runtime > /dev/null
+      - name: Probe
+        run: |
+          (cd rewatch/tests && node ./get_bin_paths.js) > "$RUNNER_TEMP/env"
+          . "$RUNNER_TEMP/env"; export RESCRIPT_RUNTIME NO_COLOR=1
+          ulimit -n 8192 || true
+          P=rewatch/probe; mkdir -p $P/w; N="$RUNNER_TEMP/b/new"; O="$RUNNER_TEMP/b/old"
+          go() { echo "== $1"; shift; timeout "$@" || echo "EXIT $?"; }
+          for x in 10000 10400 10800; do MAX=600 go "roots $x" 800 python3 $P/gr.py "$N" $x $((x+400)); done
+          for x in 11200 11600; do TWICE=1 MAX=600 go "twice $x" 800 python3 $P/gr.py "$N" $x $((x+400)); done
+          LINK=1 MAX=500 go "linked" 700 python3 $P/gr.py "$N" 12000 12400
+          MAX=300 go "roots old" 400 python3 $P/gr.py "$O" 10000 10400
+          TWICE=1 MAX=300 go "twice old" 400 python3 $P/gr.py "$O" 11200 11600
+  watchers:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-node
+      - name: Binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/b" rewatch/probe/w
+          for x in "new 52827061581" "old 52814425797"; do
+            set -- $x; mkdir -p "$RUNNER_TEMP/d$1"
+            gh run download "$2" -n rescript -D "$RUNNER_TEMP/d$1"
+            tar -xmf "$RUNNER_TEMP/d$1/rescript.tar" -C "$RUNNER_TEMP/d$1"
+            cp "$RUNNER_TEMP/d$1/rewatch/target/release/rescript" "$RUNNER_TEMP/b/$1"
+          done
+          ! cmp -s "$RUNNER_TEMP/b/new" "$RUNNER_TEMP/b/old"
+          "$RUNNER_TEMP/b/new" build packages/@rescript/runtime > /dev/null
+      - name: Probe
+        run: |
+          (cd rewatch/tests && node ./get_bin_paths.js) > "$RUNNER_TEMP/env"
+          . "$RUNNER_TEMP/env"; export RESCRIPT_RUNTIME NO_COLOR=1
+          ulimit -n 8192 || true
+          P=rewatch/probe; mkdir -p $P/w; N="$RUNNER_TEMP/b/new"; O="$RUNNER_TEMP/b/old"
+          go() { echo "== $1"; shift; timeout "$@" || echo "EXIT $?"; }
+          for x in 100 400 700; do MAX=900 go "w3 $x" 1000 python3 $P/w3.py "$N" $x $((x+300)); done
+          MAX=400 go "w3 old" 500 python3 $P/w3.py "$O" 100 400
+          for g in 0 0.04; do GAP=$g go "wr $g" 300 python3 $P/wr.py 1e,0e,0e1e,xe,1xe,0xe,0x1e "$N"; done
+          for m in watch1 con; do MAX=400 go "$m" 600 python3 $P/gw.py "$N" 3000 3500 $m; done
+          for x in 1 2; do go "save $x" 700 python3 $P/sg.py "$N" 40 60$x; go "savew $x" 900 python3 $P/sg.py "$N" 40 61$x watch; done
+  faulty:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install
+      - run: |
+          mkdir -p out
+          cargo build --release --locked --manifest-path rewatch/Cargo.toml --bin rescript
+          cp rewatch/target/release/rescript out/rescript
+          cargo test --release --locked --manifest-path rewatch/Cargo.toml --lib --no-run --message-format=json > "$RUNNER_TEMP/j"
+          cp "$(jq -r 'select(.executable != null and .profile.test == true) | .executable' "$RUNNER_TEMP/j" | tail -1)" out/unit
+          tar -cf out.tar out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: faulty
+          path: out.tar
+  faults:
+    needs: faulty
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ["0 50 59", "52 53 54", "55 56 57", "58 60 62", "63 64 65"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-node
+      - uses: actions/download-artifact@v8
+        with:
+          name: faulty
+      - name: Each fault
+        run: |
+          tar -xmf out.tar
+          mkdir -p "$RUNNER_TEMP/b"; cp out/rescript "$RUNNER_TEMP/b/new"
+          "$RUNNER_TEMP/b/new" build packages/@rescript/runtime > /dev/null
+          (cd rewatch/tests && node ./get_bin_paths.js) > "$RUNNER_TEMP/env"
+          . "$RUNNER_TEMP/env"; export RESCRIPT_RUNTIME NO_COLOR=1
+          ulimit -n 8192 || true
+          P=rewatch/probe; mkdir -p $P/w; N="$RUNNER_TEMP/b/new"; O="$RUNNER_TEMP/b/old"
+          go() { echo "== $1"; shift; timeout "$@" || echo "EXIT $?"; }
+          export REWATCH_EXECUTABLE="$N"
+          for n in ${{ matrix.set }}; do
+            export RB_WRONG=$n; by=""
+            (cd rewatch && timeout 300 "$GITHUB_WORKSPACE/out/unit" build:: > "$RUNNER_TEMP/u" 2>&1) || by="unit: $(grep -a '^test .*FAILED' "$RUNNER_TEMP/u" | tr '\n' ' ')"
+            for t in compile/24-location-free-retry compile/25-deterministic-records compile/31-check-only-incremental compile/36-package-built-alone compile/38-save-during-build compile/39-package-of-two-roots compile/41-package-of-three-roots compile/42-random-roots compile/43-killed-build clean/07-clean-recorded-outputs lock/02-build-lock-is-held lock/03-package-locks lock/04-build-in-a-post-build lock/05-many-packages lock/06-stopped-build lock/07-watch-without-a-lock watch/38-watch-beside-another-project watch/39-watch-folder-named-before-it-is-made watch/41-killed-build-beside-a-watcher; do
+              (cd rewatch/tests && timeout 200 bash "./$t.sh") > "$RUNNER_TEMP/o" 2>&1 || by="$by | $t: $(tail -4 "$RUNNER_TEMP/o" | tr '\n' ' ' | cut -c1-200)"
+            done
+            echo "FAULT $n | ${by:-NOT CAUGHT by these}"
+            MAX=120 SHOW=2 go "visible $n" 200 python3 $P/gr.py "$N" 20000 20200
+          done
