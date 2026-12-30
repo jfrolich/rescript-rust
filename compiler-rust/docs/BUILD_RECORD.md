@@ -82,6 +82,10 @@ none. Every lock is an open file, so a build raises its limit of open files to
 the number of its packages and 512 more, and stops when the system does not
 allow it one for a package.
 
+A build gives up after 60 seconds behind the same build. A build that waits for
+a package writes its process id into its `build.lock` again every second, and
+that starts the limit of those behind it again: only one that hangs is given up.
+
 A build that a `js-post-build` command starts gets the process ids of the builds
 that wait for the command, and is refused where one of them holds a lock. So a
 program that a watcher's command left running is refused too while that watcher
