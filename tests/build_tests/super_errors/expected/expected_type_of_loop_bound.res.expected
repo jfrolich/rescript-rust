@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/expected_type_of_loop_bound.res[0m:[2m10:21[0m
+
+   8 [2m│[0m     ()
+   9 [2m│[0m   }
+  [1;31m10[0m [2m│[0m let wrong: string = [1;31mf[0m
+  11 [2m│[0m 
+
+  This has type: [1;31m(int, num, int) => unit[0m
+  But it's expected to have type: [1;33mstring[0m

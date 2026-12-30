@@ -1,0 +1,1 @@
+- Report warning 30 (a constructor defined in two types of one recursive group) also for a constructor that a variant spread gives: `type rec b = P and c = | ...a | D` where `a` has `P`.

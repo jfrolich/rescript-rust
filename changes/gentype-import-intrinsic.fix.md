@@ -1,0 +1,1 @@
+- `@gentype.import` on an external whose name is an intrinsic, such as `"%identity"`, is refused with "Not a valid global name %identity". The attribute was ignored. Write the name the other module exports, or remove the attribute.

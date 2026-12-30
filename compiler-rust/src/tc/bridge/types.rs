@@ -13,7 +13,7 @@ use super::super::publication::{Component, FIRST_STAMP, Named, PathRows, Publish
 use super::super::rows::{Extras, cell_mutable, cell_repr, field_repr, field_types};
 use super::super::scope::{Binder, Key, Scopes};
 use super::super::segment::{EXTENDED, ExtraDescriptor, NORMALIZED, RowFieldKind, RowFieldRow};
-use super::super::unit::{Group, Worker};
+use super::super::unit::Worker;
 use super::super::walk::WalkState;
 use super::super::walk::typetexp::CoreTypeRow;
 use super::forms::{Extra, asked, descriptor};
@@ -59,8 +59,7 @@ pub(crate) struct Types<'a> {
     tag_types: Vec<Ty>,
     /// Scratch of an object: the name, the type and the cell of each field.
     fields: Vec<(u32, Ty, Ty)>,
-    /// `WalkState::groups`.
-    groups: &'a [Group],
+    walk: &'a WalkState,
     /// [`next_stamp`]: after every type a path of the tree names, so that the levels of its
     /// nodes stand on it ([`level`]). [`Types::bound`] checks it.
     time: i32,
@@ -108,7 +107,7 @@ impl PathRows for TreePaths<'_> {
         self.push(predefined(type_index))
     }
 
-    fn own_module(&mut self, _: &str, binder: u32) -> u32 {
+    fn own_item(&mut self, _: &str, binder: u32) -> u32 {
         self.push(Path::pident(own_ident(self.scopes, Binder(binder))))
     }
 
@@ -209,7 +208,7 @@ impl<'a> Types<'a> {
             components: Vec::new(),
             children: Vec::new(),
             args: Vec::new(),
-            groups: &w.groups,
+            walk: w,
             time,
             placed: None,
             tag_types: Vec::new(),
@@ -231,9 +230,26 @@ impl<'a> Types<'a> {
         self.paths.len()
     }
 
+    /// The type index of a type that is a constructor. O(1).
+    pub(crate) fn constructor(&mut self, ty: Ty) -> Option<u32> {
+        let ty = self.g.repr(ty);
+        let node = self.g.nodes[ty.0 as usize];
+        (node.tag() == CONSTR).then_some(node.a)
+    }
+
     /// `Decls::place_of`.
     pub(crate) fn place_of(&self, decls: &Decls, member: u32) -> (u32, u32) {
         decls.place_of(self.g, member)
+    }
+
+    /// `Decls::declared_types`.
+    pub(crate) fn declared_types(&self, member: u32) -> (std::ops::Range<usize>, bool) {
+        self.decls.declared_types(self.g, member)
+    }
+
+    /// `Decls::inline_type`.
+    pub(crate) fn inline_type(&self, member: u32) -> u32 {
+        self.decls.inline_type(self.g, member)
     }
 
     /// The type of a node of the worker. A node asked for before, or met below
@@ -280,7 +296,7 @@ impl<'a> Types<'a> {
             scopes: self.scopes,
             foreign: self.foreign,
             decls: self.decls,
-            groups: self.groups,
+            walk: self.walk,
         };
         let paths = &mut self.placed.as_mut().expect("GenType reads it").paths;
         let row = self.publisher.path(names, paths, type_index);
@@ -589,10 +605,18 @@ impl<'a> Types<'a> {
 
     /// The path of a type: an identifier for one of the unit, in a module or named
     /// through an alias too, and a predefined one, for one of another unit the path it has
-    /// there or the alias it is spelled through. O(1) once known, before that its components.
+    /// there or the alias it is spelled through, for an inline record that of its type and
+    /// the constructor. O(1) once known, before that its components.
     pub(crate) fn path(&mut self, type_index: u32) -> Path {
         if let Some(path) = self.paths[type_index as usize] {
             return path;
+        }
+        // `Pdot (t, "A")` (compiler/ml/datarepr.ml:171). That of an exception is there
+        // from the start (`Builder::name_exception_records`).
+        if let Some([_, member, owner]) = self.decls.inlined(type_index) {
+            let name = self.decls.members[member as usize].name;
+            let path = Path::pdot(self.path(owner), self.scopes.names.text(name));
+            return self.name_type(type_index, path);
         }
         let at = self.foreign.own.declared(type_index) as usize;
         let path = match (
@@ -609,6 +633,11 @@ impl<'a> Types<'a> {
             }
             (None, binder) => Path::pident(self.ident(Binder(binder))),
         };
+        self.name_type(type_index, path)
+    }
+
+    /// `path` is the path of the type from here on. O(1).
+    pub(crate) fn name_type(&mut self, type_index: u32, path: Path) -> Path {
         self.paths[type_index as usize] = Some(path);
         path
     }

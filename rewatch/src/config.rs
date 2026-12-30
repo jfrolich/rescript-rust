@@ -601,6 +601,10 @@ pub struct Config {
 
     #[serde(default = "default_path")]
     pub path: PathBuf,
+
+    /// The hash of the text this was read from.
+    #[serde(skip)]
+    pub content_hash: Option<blake3::Hash>,
 }
 
 fn default_path() -> PathBuf {
@@ -646,6 +650,7 @@ impl Config {
             fs::read_to_string(path).map_err(|e| anyhow!("Could not read '{}': {}", path.display(), e))?;
         let mut config = Config::new_from_json_string(&read)?;
         config.set_path(path.to_path_buf())?;
+        config.content_hash = Some(blake3::hash(read.as_bytes()));
         config.validate_namespace()?;
         config.validate_ppx_flags()?;
         Ok(config)
@@ -1444,6 +1449,7 @@ pub mod tests {
             allowed_dependents: args.allowed_dependents,
             unknown_fields: vec![],
             path: args.path,
+            content_hash: None,
         }
     }
 

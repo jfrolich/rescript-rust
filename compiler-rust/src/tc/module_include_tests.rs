@@ -4496,3 +4496,467 @@ fn compare_steps() {
     let [small, large] = [5, 10].map(|n| types(nested(n, " =", ": int")));
     assert!(large <= 3 * small, "{small} {large}");
 }
+
+/// The inline records of exceptions and constructors, of the unit and of another, in a module
+/// and in a module type, which is compared both ways. The verdicts are OCaml's.
+#[test]
+fn inline_records_are_included_as_ocaml_includes_them() {
+    let dep = "type t = int\nexception E0({a: int, b?: string})\nexception E1(int)\nexception E2({mutable a: t, @as(\"x\") c: string})\ntype v = V({a: int, b?: string}) | W(int)";
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "module type S = {exception E({a: int, b?: string})}",
+            "module type S = {exception E({a: int, b?: string})}",
+            Accepted,
+        ),
+        (
+            "module M: {exception E({a: int, b?: string})}",
+            "module M = {exception E({a: int, b?: string})}",
+            Accepted,
+        ),
+        (
+            "exception E({a: int, b?: string})",
+            "exception E({a: int, b?: string})",
+            Accepted,
+        ),
+        (
+            "module type S = {type v = V({a: int, b?: string}) | W}",
+            "module type S = {type v = V({a: int, b?: string}) | W}",
+            Accepted,
+        ),
+        (
+            "module M: {type v = V({a: int, b?: string}) | W}",
+            "module M = {type v = V({a: int, b?: string}) | W}",
+            Accepted,
+        ),
+        (
+            "module type S = {exception E({a: int})}",
+            "module type S = {exception E({a: string})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({a: int})}",
+            "module M = {exception E({a: string})}",
+            Refused,
+        ),
+        ("exception E({a: int})", "exception E({a: string})", Refused),
+        (
+            "module type S = {type v = V({a: int}) | W}",
+            "module type S = {type v = V({a: string}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({a: int}) | W}",
+            "module M = {type v = V({a: string}) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E({a: int, b: int})}",
+            "module type S = {exception E({b: int, a: int})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({a: int, b: int})}",
+            "module M = {exception E({b: int, a: int})}",
+            Refused,
+        ),
+        (
+            "exception E({a: int, b: int})",
+            "exception E({b: int, a: int})",
+            Refused,
+        ),
+        (
+            "module type S = {type v = V({a: int, b: int}) | W}",
+            "module type S = {type v = V({b: int, a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({a: int, b: int}) | W}",
+            "module M = {type v = V({b: int, a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E({mutable a: int})}",
+            "module type S = {exception E({a: int})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({mutable a: int})}",
+            "module M = {exception E({a: int})}",
+            Refused,
+        ),
+        (
+            "exception E({mutable a: int})",
+            "exception E({a: int})",
+            Refused,
+        ),
+        (
+            "module type S = {type v = V({mutable a: int}) | W}",
+            "module type S = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({mutable a: int}) | W}",
+            "module M = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E({a: int})}",
+            "module type S = {exception E({mutable a: int})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({a: int})}",
+            "module M = {exception E({mutable a: int})}",
+            Refused,
+        ),
+        (
+            "exception E({a: int})",
+            "exception E({mutable a: int})",
+            Refused,
+        ),
+        (
+            "module type S = {type v = V({a: int}) | W}",
+            "module type S = {type v = V({mutable a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({a: int}) | W}",
+            "module M = {type v = V({mutable a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E({@as(\"x\") a: int})}",
+            "module type S = {exception E({a: int})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({@as(\"x\") a: int})}",
+            "module M = {exception E({a: int})}",
+            Refused,
+        ),
+        (
+            "exception E({@as(\"x\") a: int})",
+            "exception E({a: int})",
+            Refused,
+        ),
+        (
+            "module type S = {type v = V({@as(\"x\") a: int}) | W}",
+            "module type S = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({@as(\"x\") a: int}) | W}",
+            "module M = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E({@as(\"x\") a: int})}",
+            "module type S = {exception E({@as(\"x\") a: int})}",
+            Accepted,
+        ),
+        (
+            "module M: {exception E({@as(\"x\") a: int})}",
+            "module M = {exception E({@as(\"x\") a: int})}",
+            Accepted,
+        ),
+        (
+            "exception E({@as(\"x\") a: int})",
+            "exception E({@as(\"x\") a: int})",
+            Accepted,
+        ),
+        (
+            "module type S = {type v = V({@as(\"x\") a: int}) | W}",
+            "module type S = {type v = V({@as(\"x\") a: int}) | W}",
+            Accepted,
+        ),
+        (
+            "module M: {type v = V({@as(\"x\") a: int}) | W}",
+            "module M = {type v = V({@as(\"x\") a: int}) | W}",
+            Accepted,
+        ),
+        (
+            "module type S = {exception E({a: int})}",
+            "module type S = {exception E(int)}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({a: int})}",
+            "module M = {exception E(int)}",
+            Refused,
+        ),
+        ("exception E({a: int})", "exception E(int)", Refused),
+        (
+            "module type S = {type v = V({a: int}) | W}",
+            "module type S = {type v = V(int) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({a: int}) | W}",
+            "module M = {type v = V(int) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E(int)}",
+            "module type S = {exception E({a: int})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E(int)}",
+            "module M = {exception E({a: int})}",
+            Refused,
+        ),
+        ("exception E(int)", "exception E({a: int})", Refused),
+        (
+            "module type S = {type v = V(int) | W}",
+            "module type S = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V(int) | W}",
+            "module M = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E({a: int})}",
+            "module type S = {exception E({a: int, b: int})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({a: int})}",
+            "module M = {exception E({a: int, b: int})}",
+            Refused,
+        ),
+        (
+            "exception E({a: int})",
+            "exception E({a: int, b: int})",
+            Refused,
+        ),
+        (
+            "module type S = {type v = V({a: int}) | W}",
+            "module type S = {type v = V({a: int, b: int}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({a: int}) | W}",
+            "module M = {type v = V({a: int, b: int}) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E({a: int, b: int})}",
+            "module type S = {exception E({a: int})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({a: int, b: int})}",
+            "module M = {exception E({a: int})}",
+            Refused,
+        ),
+        (
+            "exception E({a: int, b: int})",
+            "exception E({a: int})",
+            Refused,
+        ),
+        (
+            "module type S = {type v = V({a: int, b: int}) | W}",
+            "module type S = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({a: int, b: int}) | W}",
+            "module M = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E({a?: int})}",
+            "module type S = {exception E({a: int})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({a?: int})}",
+            "module M = {exception E({a: int})}",
+            Refused,
+        ),
+        ("exception E({a?: int})", "exception E({a: int})", Refused),
+        (
+            "module type S = {type v = V({a?: int}) | W}",
+            "module type S = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({a?: int}) | W}",
+            "module M = {type v = V({a: int}) | W}",
+            Refused,
+        ),
+        (
+            "module type S = {exception E({a: int})}",
+            "module type S = {exception E({c: int})}",
+            Refused,
+        ),
+        (
+            "module M: {exception E({a: int})}",
+            "module M = {exception E({c: int})}",
+            Refused,
+        ),
+        ("exception E({a: int})", "exception E({c: int})", Refused),
+        (
+            "module type S = {type v = V({a: int}) | W}",
+            "module type S = {type v = V({c: int}) | W}",
+            Refused,
+        ),
+        (
+            "module M: {type v = V({a: int}) | W}",
+            "module M = {type v = V({c: int}) | W}",
+            Refused,
+        ),
+        (
+            "module N: {exception E0({a: int, b?: string})}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {exception E0({a: int, b?: string})}",
+            "module D = Dep\nmodule N = D",
+            Accepted,
+        ),
+        (
+            "module N: {exception E0({a: int})}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {exception E0({a: int})}",
+            "module D = Dep\nmodule N = D",
+            Refused,
+        ),
+        ("module N: {exception E0(int)}", "module N = Dep", Refused),
+        (
+            "module N: {exception E0(int)}",
+            "module D = Dep\nmodule N = D",
+            Refused,
+        ),
+        ("module N: {exception E1(int)}", "module N = Dep", Accepted),
+        (
+            "module N: {exception E1(int)}",
+            "module D = Dep\nmodule N = D",
+            Accepted,
+        ),
+        (
+            "module N: {exception E1({a: int})}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {exception E1({a: int})}",
+            "module D = Dep\nmodule N = D",
+            Refused,
+        ),
+        (
+            "module N: {exception E2({mutable a: int, @as(\"x\") c: string})}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {exception E2({mutable a: int, @as(\"x\") c: string})}",
+            "module D = Dep\nmodule N = D",
+            Accepted,
+        ),
+        (
+            "module N: {exception E2({mutable a: int, c: string})}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {exception E2({mutable a: int, c: string})}",
+            "module D = Dep\nmodule N = D",
+            Refused,
+        ),
+        (
+            "module N: {type t\nexception E2({mutable a: t, @as(\"x\") c: string})}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type t\nexception E2({mutable a: t, @as(\"x\") c: string})}",
+            "module D = Dep\nmodule N = D",
+            Accepted,
+        ),
+        (
+            "module N: {type t\nexception E2({mutable a: int, @as(\"x\") c: string})}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type t\nexception E2({mutable a: int, @as(\"x\") c: string})}",
+            "module D = Dep\nmodule N = D",
+            Accepted,
+        ),
+        (
+            "module N: {type v = V({a: int, b?: string}) | W(int)}",
+            "module N = Dep",
+            Accepted,
+        ),
+        (
+            "module N: {type v = V({a: int, b?: string}) | W(int)}",
+            "module D = Dep\nmodule N = D",
+            Accepted,
+        ),
+        (
+            "module N: {type v = V({a: int}) | W(int)}",
+            "module N = Dep",
+            Refused,
+        ),
+        (
+            "module N: {type v = V({a: int}) | W(int)}",
+            "module D = Dep\nmodule N = D",
+            Refused,
+        ),
+        (
+            "module type S = {type u\ntype t = u\nexception E({a: t})}",
+            "module type S = {type t\ntype u = t\nexception E({a: u})}",
+            Accepted,
+        ),
+        (
+            "module type S = {type u\ntype t\nexception E({a: t})}",
+            "module type S = {type t\ntype u\nexception E({a: u})}",
+            Refused,
+        ),
+        (
+            "module type S = {type u\ntype t = u\ntype v = V({a: t})}",
+            "module type S = {type t\ntype u = t\ntype v = V({a: u})}",
+            Accepted,
+        ),
+        (
+            "module type S = {type t\nexception E({a: t})}",
+            "module type S = {type t = int\nexception E({a: t})}",
+            Refused,
+        ),
+        (
+            "module type S = {type t = int\nexception E({a: t})}",
+            "module type S = {type t = int\nexception E({a: int})}",
+            Accepted,
+        ),
+        (
+            "module M: {type t\nexception E({a: t})}",
+            "module M = {type t = int\nexception E({a: int})}",
+            Accepted,
+        ),
+        (
+            "type t\nmodule M: {exception E({a: t})}\nmodule N: {exception E({a: t})}",
+            "type t = int\nmodule M = {exception E({a: t})}\nmodule N = M",
+            Accepted,
+        ),
+    ] {
+        let answer = match expected {
+            Accepted => Ok(()),
+            _ => Err(Stop::Error),
+        };
+        let found = verdict_in(Library::new(&[("Dep", dep)]), interface, implementation);
+        if found != (expected, Some(Ok(answer))) {
+            wrong.push(format!(
+                "{interface}\n / {implementation}\n  {found:?}, not {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

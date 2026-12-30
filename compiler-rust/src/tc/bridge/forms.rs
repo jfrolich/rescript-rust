@@ -28,8 +28,6 @@ use crate::parser::ast::{
 pub(crate) enum Missing {
     /// A warning, or a report that is refused.
     Warning,
-    /// `(e :> t)`.
-    Coercion,
     /// A pattern `...t`.
     PatternSpread,
     /// A mark on a pattern that [`pattern`] does not know.
@@ -75,6 +73,8 @@ pub(crate) enum Missing {
 pub(in crate::tc) enum Form<'a> {
     Braces(&'a PexpBraces),
     Constraint(ExprIdx),
+    /// The source of `(e :> t)`.
+    Coercion(ExprIdx),
     Ident(Located<LidentIdx>),
     Constant(Constant),
     Let(RecFlag, VbList, ExprIdx),
@@ -206,7 +206,7 @@ pub(in crate::tc) fn expression<'a>(
             return Ok(Form::ObjectSet(parts.0, &parts.1, parts.2));
         }
         Parsed::Pexp_object_literal(fields) => return Ok(Form::Object(fields)),
-        Parsed::Pexp_coerce(_) => Missing::Coercion,
+        Parsed::Pexp_coerce(parts) => return Ok(Form::Coercion(parts.0)),
         Parsed::Pexp_sequence(first, rest) => return Ok(Form::Sequence(*first, *rest)),
         Parsed::Pexp_jsx_element(_) => Missing::Jsx,
         Parsed::Pexp_await(operand) => return Ok(Form::Await(*operand)),

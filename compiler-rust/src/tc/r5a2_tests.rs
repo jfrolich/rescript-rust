@@ -26,7 +26,7 @@ use super::scope::{BinderKind, Key, Namespace, Scopes};
 use super::segment::{EXTENDED, ExtraDescriptor};
 use super::steps;
 use super::unify::Checker;
-use super::walk::typetexp::{Annot, AnnotState, Policy};
+use super::walk::typetexp::{Annot, AnnotState, Policy, Refusal};
 use super::{Declined, Stop};
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{StructureItemDesc, TypeKind};
@@ -444,7 +444,9 @@ fn annot<'a>(w: &'a mut World, arena: &'a ParseArena) -> Annot<'a> {
 }
 
 fn translate(w: &mut World, arena: &ParseArena, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
-    annot(w, arena).transl_type(root, policy)
+    annot(w, arena)
+        .transl_type(root, policy)
+        .map_err(Refusal::stop)
 }
 
 /// The canonical form of a node of the new graph, in the syntax of
@@ -701,7 +703,7 @@ fn field_type(w: &mut World, annotation: &str, declared: &[&str]) -> Result<Ty, 
     }
     let result = a.transl_simple_type(root, true);
     w.c.g.end_def();
-    result
+    result.map_err(Refusal::stop)
 }
 
 /// R5a-2. Reaches the polymorphic arm of `Annot::transl_type`,
@@ -961,7 +963,8 @@ fn a_name_bound_to_two_types_by_two_annotations_is_an_error() {
     assert_eq!(w.c.g.repr(a), w.c.g.repr(second));
     w.st.strs.reset();
     let (arena, root) = parse("string as 'a");
-    assert_eq!(annot(&mut w, &arena).transl_simple_type(root, false), Err(Stop::Error));
+    let result = annot(&mut w, &arena).transl_simple_type(root, false);
+    assert_eq!(result.map_err(Refusal::stop), Err(Stop::Error));
 }
 
 /// R5a-2. Reaches `Annot::transl_type_scheme` and everything it calls
@@ -1009,7 +1012,8 @@ fn a_scheme_is_generalized() {
     assert_eq!(declared_names(&w), ["a"]);
     w.st.strs.reset();
     let (arena, root) = parse("missing");
-    assert_eq!(annot(&mut w, &arena).transl_type_scheme(root), Err(Stop::Error));
+    let result = annot(&mut w, &arena).transl_type_scheme(root);
+    assert_eq!(result.map_err(Refusal::stop), Err(Stop::Error));
     assert_eq!(w.c.g.level, level);
 }
 

@@ -347,6 +347,7 @@ pub(crate) fn tree<T: Tree>(
     }
     let held = split.1;
     let mut builder = Builder::new(split, ctx, &mut check.typed, unit.arena, &env);
+    builder.name_exception_records();
     let mut place = Place::new((NONE, None), unit.items, held.w.bound(NONE), published);
     // Those around it, and those that have ended, a module after the ones in it.
     let mut around: Vec<Place<'_>> = Vec::new();

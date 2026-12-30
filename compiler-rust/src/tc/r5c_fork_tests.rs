@@ -727,7 +727,7 @@ pub(super) fn none_differs(wrong: &[String]) {
 
 /// Every one of `texts` with values goes by the new road, in both kinds of module, and
 /// gives what today's gives. All that differ are told.
-fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
+pub(super) fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
     let mut wrong = Vec::new();
     for text in texts {
         for opens in opens {
@@ -826,7 +826,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{Coercion, HiddenModule, LocalModule, Module, PatternSpread};
+    use Missing::{HiddenModule, LocalModule, Module, PatternSpread};
     let library = Library::new(&[
         (
             "Far",
@@ -842,11 +842,6 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
     ]);
     let texts = [
         (
-            "let f = x => switch x { | #a(1) => 1 | _ => 2 }\nlet g = x => (x :> int)",
-            Coercion,
-        ),
-        ("type t = int\nlet f = (x: t) => (x :> int)", Coercion),
-        (
             "type s = A | B\nlet f = (x: s) => switch x { | ...s => 1 }",
             PatternSpread,
         ),
@@ -860,26 +855,36 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ),
         // In a module, at any depth.
         (
-            "module M = {module N = {let f = (x: [#a]) => (x :> [#a | #b])}\nlet y = 1}",
-            Coercion,
-        ),
-        (
-            "module M = {type t = int}\nmodule N = {let f = async (x: M.t) => (x :> int)}",
-            Coercion,
+            "module M = {module N = {type s = A | B\nlet f = (x: s) => switch x { | ...s => 1 }}\nlet y = 1}",
+            PatternSpread,
         ),
         // Below an open, of either kind.
-        ("open Far\nlet x = (o :> {\"x\": int})", Coercion),
-        ("let f = () => {open Far\n(o :> {\"x\": int})}", Coercion),
+        (
+            "type s = A | B\nopen Far\nlet f = (x: s) => switch x { | ...s => o }",
+            PatternSpread,
+        ),
+        (
+            "type s = A | B\nlet f = () => {open Far\n(x: s) => switch x { | ...s => o }}",
+            PatternSpread,
+        ),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
         // These have a tree, what is in them has none.
         (
-            "let f = (g, x) => { let y = `a${(x :> string)}`; g(y); y }",
-            Coercion,
+            "type s = A | B\nlet f = (x: s) => `a${switch x { | ...s => \"b\" }}`",
+            PatternSpread,
         ),
-        ("let f = x => `a${(x :> string)}`", Coercion),
-        ("let f = x => [1, ...(x :> array<int>)]", Coercion),
-        ("let f = x => assert((x :> bool))", Coercion),
-        ("let f = async p => assert((await p :> bool))", Coercion),
+        (
+            "type s = A | B\nlet f = (x: s) => [1, ...(switch x { | ...s => [2] })]",
+            PatternSpread,
+        ),
+        (
+            "type s = A | B\nlet f = async (x: s) => assert(switch x { | ...s => true })",
+            PatternSpread,
+        ),
+        (
+            "type s = A | B\nlet f = (x: s) => (switch x { | ...s => [#a] } :> array<[#a | #b]>)",
+            PatternSpread,
+        ),
         // An alias publishes nothing, a local one neither.
         ("let f = () => {module M = Far\n1}", LocalModule),
         ("module type S = {let x: int}\nlet y = 1", Module),
@@ -1265,9 +1270,18 @@ const NAMED: &[(&str, Road)] = &[
         "let f = () => { exception E(Op.num, Op.In.num)\n1 }",
         Road::New,
     ),
+    ("let f = (x: Op.num) => (x :> Op.In.num)", Road::New),
+    ("let f = x => (x: Op.num :> Op.In.num)", Road::New),
+    // The written type of a coercion that no node has in the end.
+    (
+        "let f = (x: int) => ({(x :> Op.In.num)}: Op.num)",
+        Road::New,
+    ),
+    (
+        "let f = (x: string, y: Op.num) => ((x :> Op.drop<Op.In.num>), y)",
+        Road::New,
+    ),
     // These have no tree yet: today's road reads them.
-    ("let f = (x: Op.num) => (x :> Op.In.num)", Road::Old),
-    ("let f = x => (x: Op.num :> Op.In.num)", Road::Old),
     (
         "let f = () => { module M = {type t = (Op.num, Op.In.num)}\n1 }",
         Road::Old,
@@ -2027,6 +2041,117 @@ fn a_parameter_with_a_default_compiles_as_todays() {
     compile_as_todays(&library, &[&["Pervasives"]], DEFAULTS);
 }
 
+/// Inline records, of this unit and of another, and spreads of records and variants
+/// (CHECKER_REWRITE 10.25, decisions 192 to 196).
+const MEMBERS: &[&str] = &[
+    "@unboxed type t = A({x: int})\nlet f = (v: t) => switch v { | A(r) => r.x }\nlet g = A({x: 1})",
+    "type r = {y: int}\ntype t = A({x: int, y: int}) | B\nlet f = v => switch v { | A({x: _, ...r as rest}) => rest.y | B => 0 }",
+    "type r = {y: int}\n@tag(\"k\") type t = A({x: int, y: int}) | B\nlet f = v => switch v { | A({x: _, ...r as rest}) => rest | B => {y: 0} }",
+    "type r = {y: int}\n@unboxed type t = A({x: int, y: int}) | S(string)\nlet f = v => switch v { | A({x: _, ...r as rest}) => rest | S(_) => {y: 0} }",
+    "type r = {x: int, y: int}\ntype t = A({x: int, y: int}) | B\nlet f = v => switch v { | A({...r as rest}) => rest | B => {x: 1, y: 0} }",
+    "type t = A({mutable a: int, @as(\"k\") b?: string}) | B\nlet x = A({a: 1})\nlet y = A({a: 1, b: \"s\"})\nlet f = x => switch x { | A({a, ?b}) => (a, b) | B => (0, None) }",
+    "type t = A({mutable a: int, b?: string}) | B\nlet f = x => switch x { | A(r) => {\n  let () = r.a = 2\n  A({...r, b: \"c\"})\n} | B => B }\nlet g = x => switch x { | A(r) => A(r) | B => B }",
+    "@unboxed type t = A({x: int, y: string}) | S(string)\nlet f = x => switch x { | A({x, y}) => (x, y) | S(y) => (0, y) }\nlet v = [A({x: 1, y: \"\"}), S(\"a\")]",
+    "@tag(\"k\") type t<'a> = | @as(1) A({x: 'a}) | @as(\"z\") B({x: array<'a>}) | C\nlet f = x => switch x { | A({x}) => [x] | B({x}) => x | C => [] }",
+    "type t = {x: {y: int, z: {w: string}}}\nlet v = {x: {y: 1, z: {w: \"a\"}}}\nlet f = v => v.x.z.w",
+    "let f = (v: Low.t<int>) => switch v { | A({x, ?z}) => (x, z) | B(_) => (1, None) }\nlet v = Low.A({x: 1, y: [\"\"]})\nlet g = v => switch v { | Low.A(r) => Low.A({...r, x: 2}) | v => v }",
+    "type a = | @as(1) A | @as(\"z\") B({x: int, @as(\"q\") y: string}) | C(int, string)\ntype b = | ...a | D\ntype c = | E | ...b\nlet v: array<c> = [A, B({x: 1, y: \"\"}), C(1, \"a\"), D, E]\nlet f = (v: c) => switch v { | A => 1 | B({x}) => x | C(x, _) => x | D | E => 2 }",
+    "@unboxed type a = A(int) | S(string)\n@unboxed type b = | ...a | F(bool)\nlet v: b = A(1)\nlet f = (v: b) => switch v { | A(_) => 1 | S(_) => 2 | F(_) => 3 }",
+    "type b = | ...Low.t2 | D\nlet v: array<b> = [P, Q({z: 1}), D]\nlet f = (v: b) => switch v { | P | D => 0 | Q({z}) => z }",
+    // Of a unit that is read for something else too.
+    "type b = | ...Low.t2 | D\nlet v: b = P\nlet one = Low.one",
+    // `Error(_) as e` is of the type whose constructor is in scope.
+    "let f = (v: Low.res<int, string>) => switch v { | Error(_) as e => e | Ok(n) => Ok([n]) }\nlet g = (v: Low.res<int, string>) => switch v { | Low.Error(_) as e => e | Ok(n) => Ok([n]) }",
+];
+
+const SPREAD_RECORDS: &[&str] = &[
+    "type a = {x: int, @as(\"k\") y?: string}\ntype b<'a> = {...a, z: 'a}\ntype c = {...b<int>, w: b<string>}\nlet v = {x: 1, z: 2, w: {x: 1, y: \"b\", z: \"\"}}\nlet f = v => (v.w.y, v.z)",
+    "type b = {...Low.r<int>, more: string}\nlet v = {a: 1, more: \"\"}\nlet f = v => v.a",
+    // A label that a spread gives has nodes of its own: in a module of the unit, in every
+    // constructor, and below a module that is copied, which keeps the variables a field
+    // binds.
+    "module M = {\ntype a = {x: int}\ntype b = {...a, y: int}\n}",
+    "type a = {x: int, f: 'z. 'z => int}\ntype v = One({...a}) | Two({...a, y: int})\nmodule M = {\nexception E({...a})\ntype b = {...a}\n}",
+    "module W = {\ntype a = {f: 'z. 'z => int}\nmodule M = {\nexception E({...a})\ntype b = {...a}\n}\n}",
+    // Two labels with one argument have its node in common, and those of their copy have not.
+    "type r<'a> = {x: 'a, y: array<'a>, z: 'a}\nmodule M = {\ntype b = {...r<array<int>>}\ntype c = {...b}\ntype v = One({...c}) | Two({...b})\n}",
+    // Also the nodes without a parameter, with arguments.
+    "type v = One({...Low.r<int>}) | Two({...Low.r<int>})",
+    "type r<'a> = {x: 'a, a: [#x | #y(int)], c: {\"m\": int, \"n\": 'a}, d: (int, string), e: int => 'a, f: 'z. 'z => 'a}\ntype v<'q> = One({...r<int>}) | Two({...r<int>}) | Three({...r<'q>})\nmodule M = {\ntype s<'a> = {...r<'a>, y: int}\ntype u = {...s<int>, z: int}\n}",
+    "type r<_> = {x: int}\ntype v = One({...r<int>}) | Two({...r<int>})",
+    // A type that contains itself is copied to one that does.
+    "type rec s = {x: [#A(int) | #B('a)] as 'a}\ntype t = {...s, z: int}\nlet f = (v: t) => switch v.x { | #A(n) => n | #B(_) => v.z }",
+    "type s = {x: {\"a\": option<'a>} as 'a}\ntype t = {...s, z: int}\nlet f = (v: t) => v.x[\"a\"]",
+    "type s<'b> = {x: {\"a\": option<'a>, \"b\": 'b} as 'a, y: 'b}\ntype t<'b> = {...s<array<'b>>, z: int}\nlet f = (v: t<int>): array<int> => v.x[\"b\"]\nlet g = (v: t<string>): array<string> => v.x[\"b\"]",
+    "type s<'b> = {x: {\"m\": {\"n\": option<'i>, \"o\": array<'a>, \"p\": 'b} as 'i} as 'a}\ntype u<'b> = {...s<('b, int)>, k: 'b}\nmodule M = {\ntype v<'b> = One({...u<'b>}) | Two({...s<int>, z: 'b})\nexception E({...u<string>})\n}\nlet f = (v: M.v<int>) => switch v { | One({x}) => Some(x[\"m\"][\"p\"]) | Two(_) => None }",
+    // The row of a binder that its second use narrows: `#B` is gone behind a link, or has
+    // two types.
+    "type s<'a> = {f: 'z. (([< #A | #B('a)] as 'z), ([< #A] as 'z)) => 'a}\ntype t<'a> = {...s<array<'a>>, z: int}\nlet h = (v: t<int>) => v.f\nlet g = (v: t<int>) => v.f(#A, #A)",
+    "type s<'a> = {f: 'z. (([< #A | #B(array<int>)] as 'z), ([< #A | #B('a)] as 'z)) => int}\ntype t<'a> = {...s<array<'a>>, z: int}\nlet h = (v: t<string>) => v.f\nlet g = (v: t<int>) => v.f(#B([1]), #A)",
+];
+
+#[test]
+fn members_compile_as_todays() {
+    let library = Library::new(&[(
+        "Low",
+        "type t<'a> = A({x: 'a, y: array<string>, @as(\"k\") z?: int}) | B('a)\ntype r<'a> = {@as(\"q\") a: 'a}\ntype t2 = | @as(3) P | Q({mutable z: int})\nlet one = 1\ntype res<'a, 'b> = result<'a, 'b> = Ok('a) | Error('b)",
+    )]);
+    compile_as_todays(&library, &[&[]], MEMBERS);
+    compile_as_todays(&library, &[&[]], SPREAD_RECORDS);
+}
+
+/// A label that a spread gives is copied for itself, and its variables are the arguments,
+/// which nothing copies: what several labels say of a variable they say of one, also those
+/// of two spreads, below an object, a row or a binder, and for a reader in another unit.
+#[test]
+fn the_labels_of_a_spread_have_their_variables_in_common() {
+    let library = Library::new(&[(
+        "Shapes",
+        "type one<'a> = {a: 'a, b: array<'a>}
+type two<'a> = {o: {\"m\": 'a, \"n\": int}, r: [#One | #Two('a)], f: 'z. ('z, 'a) => 'a}
+type both<'q> = {...one<'q>, ...two<'q>}
+type v<'q> = One({...both<'q>}) | Two({...one<'q>})
+type again<'q> = {...both<'q>, last: 'q}",
+    )]);
+    let reads = |ty: &str, value: &str| {
+        format!(
+            "let f = (v: Shapes.{ty}<int>, w: Shapes.{ty}<string>) => {{
+let {{a, b, o, r, f}} = v
+let {{a: a2, b: b2, o: o2, r: r2, f: f2}} = w
+let first: (array<int>, {{\"m\": int, \"n\": int}}, [#One | #Two(int)], int) = ([a, ...b], o, r, f(\"\", a))
+let second: (array<string>, {{\"m\": string, \"n\": int}}, [#One | #Two(string)], string) = ([a2, ...b2], o2, r2, f2(1, a2))
+(first, second, {value})
+}}"
+        )
+    };
+    let accepted = [
+        reads("both", "1"),
+        reads("again", "((v.last: int), (w.last: string))"),
+    ];
+    let matched = "let f = (v: Shapes.v<int>, w: Shapes.v<string>) => switch (v, w) {
+| (One({a, b, r}), Two({a: a2, b: b2})) => Some(([a, ...b], r, [a2, ...b2]))
+| _ => None
+}
+let g = (v: Shapes.v<int>) => switch v { | One({o, f}) => [o[\"m\"], f((), 1)] | Two({a}) => [a] }";
+    let texts: Vec<_> = accepted
+        .iter()
+        .map(String::as_str)
+        .chain([matched])
+        .collect();
+    compile_as_todays(&library, &[&[]], &texts);
+    // The variable of one label is that of the others.
+    for wrong in [
+        "let v: Shapes.one<_> = {a: 1, b: [\"\"]}",
+        "let f = (v: Shapes.both<int>) => {...v, b: [\"\"]}",
+        "let f = (v: Shapes.both<int>) => v.f(1, \"\")",
+        "let f = (v: Shapes.v<int>) => switch v { | One({o}) => o[\"m\"] | _ => \"\" }",
+    ] {
+        let options = options(CheckerChoice::Old, &[], "-a");
+        let same = both_or_refused(&library.registry, options, false, wrong).expect(wrong);
+        assert!(same.error.is_some(), "{wrong}");
+    }
+}
+
 /// What an `async` function and an `await` are rewritten to in OCaml has a tree when it is
 /// written: a call. (R5b-6)
 #[test]
@@ -2131,7 +2256,7 @@ const ASYNC: &[&str] = &[
 ];
 
 /// The runtime's operators, references, promises, exceptions and spreads.
-fn runtime() -> [(&'static str, String); 5] {
+pub(super) fn runtime() -> [(&'static str, String); 5] {
     let ignore = "external ignore: 'a => unit = \"%ignore\"";
     [
         ("Pervasives", format!("{OPERATORS}\n{ignore}")),
@@ -2463,13 +2588,18 @@ const HELD: &[(&str, &str, bool)] = &[
         "((%v: %p<int>).%a, (%v: %s))",
         true,
     ),
-    // Without a form.
-    ("type x = ..\ntype x += X(int)", "%X(1)", false),
     (
         "type i = I({g: int})",
         "switch %I({g: 1}) { | %I({g}) => g }",
-        false,
+        true,
     ),
+    (
+        "exception I({g: int})",
+        "switch %I({g: 1}) { | %I({g}) => g | _ => 0 }",
+        true,
+    ),
+    // Without a form.
+    ("type x = ..\ntype x += X(int)", "%X(1)", false),
 ];
 
 /// Everything a module can hold, read through every kind of path and from every place: in
@@ -3015,6 +3145,40 @@ fn an_exception_compiles_as_todays() {
     compile_as_todays(&library, &[&["Pervasives"]], EXCEPTIONS);
 }
 
+/// Inline records of constructors and of exceptions: declared, built, matched, read, set,
+/// updated and with a `...rest`; in a module, through an alias, rebound, local, and of
+/// another unit.
+const INLINE_RECORDS: &[&str] = &[
+    "type t = A({x: int, mutable y?: string}) | B\nlet a = A({x: 1})\nlet f = v => switch v { | A({x, ?y}) => (x, y) | B => (0, None) }",
+    "type t<'a> = A({x: 'a, y: int}) | B({z: 'a})\nlet f = v => switch v { | A(r) => (r.x, r.y) | B(r) => (r.z, 0) }\nlet g = v => switch v { | A(r) => A({...r, y: 2}) | B(_) => v }",
+    "type t = A({mutable x: int})\nlet f = v => switch v { | A(r) => r.x = 2 }",
+    "exception E({x: int, mutable y?: string})\nlet a = E({x: 1})\nlet f = e => switch e { | E({x: 1}) => 1 | E(r) => r.x | _ => 0 }\nlet g = e => switch e { | E(r) => r.y = Some(\"a\") | _ => () }\nlet h = e => switch e { | E(r) => E({...r, x: 2}) | _ => e }",
+    "exception E({@as(\"k\") x: int, y: int})\nlet a = E({x: 1, y: 2})\nlet f = g => try g() catch { | E({x, y: 2}) => x | E({y}) => y }",
+    "exception E({x: int})\nexception F = E\nlet a = [E({x: 1}), F({x: 2})]\nlet f = e => switch e { | F({x}) => x | E(r) => r.x | _ => 0 }",
+    "let f = h => {\n  exception E({x: int, y: string})\n  try h(E({x: 1, y: \"\"})) catch { | E(r) => r.x }\n}",
+    "module M = {exception E({x: int})\nlet a = E({x: 1})\nlet f = e => switch e { | E(r) => r.x | _ => 0 }}\nmodule A = M\nlet b = (M.E({x: 2}), A.E({x: 3}))\nlet f = e => switch e { | M.E(r) => r.x | A.E({x}) => x | _ => 0 }",
+    "module M = {type t = A({x: int}) | B\nlet a = A({x: 1})}\nmodule A = M\nlet b = (M.A({x: 2}), A.A({x: 3}))\nlet f = e => switch e { | A.A(r) => r.x | M.B => 0 }",
+    "let a = [Rec.E({x: 1, y: \"\"}), Rec.M.P({x: 1})]\nexception F = Rec.E\nlet f = e => switch e { | Rec.E(r) => r.x | Rec.M.P({x}) => x | F({y: \"a\"}) => 1 | _ => 0 }",
+    "module L = Rec\nmodule K = L.M\nlet f = e => switch e { | K.P(r) => r.x | L.E({x}) => x | Rec.E(r) => r.x | _ => 0 }\nlet a = K.P({x: 1})",
+    "let a = Rec.A({x: 1, y: 2})\nlet f = v => switch v { | Rec.A({x: 1}) => 1 | Rec.A(r) => r.y | Rec.B => 0 }\nmodule L = Rec\nlet g = v => switch v { | L.A(r) => L.A({...r, x: 1}) | L.B => v }",
+];
+
+#[test]
+fn an_inline_record_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Rec",
+            "exception E({x: int, y: string})\nmodule M = {exception P({@as(\"k\") x: int})}\ntype t = A({x: int, y: int}) | B",
+        ),
+        (
+            "Primitive_exceptions",
+            "let internalToException = (e: exn) => e\nlet create = (name: string) => name",
+        ),
+    ]);
+    compile_as_todays(&library, &[&["Pervasives"]], INLINE_RECORDS);
+}
+
 /// An exception that an interface declares.
 #[test]
 fn an_exception_of_an_interface_compiles_as_todays() {
@@ -3023,6 +3187,7 @@ fn an_exception_of_an_interface_compiles_as_todays() {
     for text in [
         "exception E",
         "type t = A\nexception E(t, int)\nlet x: exn\nexception F(string)",
+        "type t = A({x: int})\nexception E({x: t, @as(\"k\") mutable y?: int})",
     ] {
         let options = options(CheckerChoice::Old, &[], "-a");
         match compared(&library.registry, options, true, text, None) {
@@ -4498,7 +4663,7 @@ fn linear() {
         .expect("a library");
     let registry = library.registry;
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 32] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 33] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -4564,6 +4729,9 @@ fn linear() {
         }),
         ("local exceptions", &|at| {
             format!("let l{at} = x => {{ exception E(int)\nx(E({at})) }}\n")
+        }),
+        ("exceptions with a record", &|at| {
+            format!("exception R{at}({{x: int}})\nlet x{at} = R{at}({{x: {at}}})\n")
         }),
         ("loops", &|at| {
             format!("let f{at} = g => for i in 0 to {at} {{ g(i) }}\n")

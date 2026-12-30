@@ -56,10 +56,7 @@ const BOTH: &[(&str, Says)] = &[
     ("exception ENN", Nothing),
     ("exception ENN(int, string)", Nothing),
     ("exception ENN = Failure", Nothing),
-    (
-        "exception ENN({f: int})",
-        Walk(Stop::Declined(Declined::InlineRecord)),
-    ),
+    ("exception ENN({f: int})", Nothing),
     ("@deprecated exception ENN", Nothing),
     ("exception ENN = Some", Walk(Stop::Error)),
     ("module type SNN = {}", Nothing),
@@ -91,10 +88,10 @@ const BOTH: &[(&str, Says)] = &[
         Checked,
     ),
     ("type tNN = {@as(\"g\") f: int}", Checked),
-    ("type tNN = {...int, f: int}", Scan(Declined::RecordSpread)),
-    ("type tNN = {f: {g: int}}", Scan(Declined::InlineRecord)),
-    ("type tNN = A({x: int})", Scan(Declined::InlineRecord)),
-    ("type tNN = A | ...int", Scan(Declined::VariantSpread)),
+    ("type tNN = {...int, f: int}", Walk(Stop::Error)),
+    ("type tNN = {f: {g: int}}", Checked),
+    ("type tNN = A({x: int})", Checked),
+    ("type tNN = A | ...int", Walk(Stop::Error)),
     ("type tNN = | A: tNN", Walk(Stop::Error)),
     ("type rec tNN = | A: tNN", Checked),
     ("@unboxed type tNN = A(int)", Checked),
@@ -102,7 +99,10 @@ const BOTH: &[(&str, Says)] = &[
     ("type tNN = | @as(1) A", Checked),
     ("type tNN = int = A | B", Walk(Stop::Error)),
     ("type tNN = private int", Checked),
-    ("type tNN = private ([> #a] as 'r)", Scan(Declined::PrivateRow)),
+    (
+        "type tNN = private ([> #a] as 'r)",
+        Scan(Declined::PrivateRow),
+    ),
     (
         "type tNN = array<module(S)>",
         Walk(Stop::Declined(Declined::PackageType)),
@@ -269,28 +269,6 @@ fn a_declaration_declines_for_what_is_written_first() {
     let mut worker = Worker::new();
     for (text, reason) in [
         (
-            "type t = private A | ...int".into(),
-            Declined::VariantSpread,
-        ),
-        (
-            "type t = A | ...int | B({x: int})".into(),
-            Declined::VariantSpread,
-        ),
-        (
-            "type t = A({x: int}) | ...int".into(),
-            Declined::InlineRecord,
-        ),
-        (
-            "type t = | @as(1) A | B: t | C({x: int})".into(),
-            Declined::InlineRecord,
-        ),
-        (
-            "type t<'a> = A | ...int constraint 'a = int".into(),
-            Declined::VariantSpread,
-        ),
-        ("type t = {...int, g?: int}".into(), Declined::RecordSpread),
-        ("type t = {g?: int, ...int}".into(), Declined::RecordSpread),
-        (
             format!("type t<{}> = int = A", many(65_536)),
             Declined::Arity,
         ),
@@ -299,7 +277,7 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::Arity,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 10]
+    ] as [(String, Declined); 3]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));
@@ -454,7 +432,7 @@ fn generated_files_stop_at_the_first_reason() {
         state ^= state << 17;
         (state % n as u64) as usize
     };
-    for file in 0..12_000 {
+    for file in 0..15_000 {
         let interface = file % 2 == 1;
         let own = if interface { INTERFACE } else { IMPLEMENTATION };
         // Some files have checked items only, some no reason of the tree.
@@ -773,11 +751,12 @@ fn a_unit_is_linear() {
         "a type that declines at its last member",
         |n| {
             format!(
-                "type t = {}| A({{x: int}})",
-                lines(n, |at| format!("| B{at}(int)"))
+                "type t = {}| A({})",
+                lines(n, |at| format!("| B{at}(int)")),
+                "int, ".repeat(65_536)
             )
         },
-        declined(Declined::InlineRecord),
+        declined(Declined::Arity),
         1,
     );
 }

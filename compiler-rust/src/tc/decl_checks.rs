@@ -1536,22 +1536,7 @@ impl Decls {
         checks.demands.clear();
         checks.cyclic = NONE;
         checks.unbound = false;
-        let others = checks.others as usize..foreign.rows.len();
-        checks.others = others.end as u32;
-        let aliased = checks.aliased as usize..foreign.own.rows.len();
-        checks.aliased = aliased.end as u32;
-        self.new_parts(c)?;
-        let others = foreign.rows[others].iter().map(|row| row.type_index);
-        let aliased = foreign.own.rows[aliased].iter().map(|row| row.type_index);
-        // For a type of this unit below an alias no program was found that shows the walk
-        // of its manifest: a type that holds itself through one is met at its declaration.
-        for type_index in others.chain(aliased) {
-            #[cfg(test)]
-            super::steps::tick();
-            self.walk_manifest(c, type_index)?;
-            // Its own unit, or its own group, checked its uses.
-            self.install_projection(c, type_index);
-        }
+        self.know_entered(c, foreign)?;
         for type_index in group.clone() {
             self.visit_declaration(c, type_index)?;
         }
@@ -1566,6 +1551,29 @@ impl Decls {
             self.walk_members(c)?;
         }
         self.walk_parameters(c)
+    }
+
+    /// The parts of every type entered since this was asked last, and the walks of
+    /// those of other units and of those read through an alias: before a walk over
+    /// types reads any of them. A type that has none yet would be read as another.
+    /// [`Decls::new_parts`], 1 step a type, and [`Decls::walk`] once for each.
+    fn know_entered(&mut self, c: &mut Checker, foreign: &ForeignTypes) -> Result<(), Stop> {
+        let checks = &mut self.checks;
+        let others = checks.others as usize..foreign.rows.len();
+        checks.others = others.end as u32;
+        let aliased = checks.aliased as usize..foreign.own.rows.len();
+        checks.aliased = aliased.end as u32;
+        self.new_parts(c)?;
+        let others = foreign.rows[others].iter().map(|row| row.type_index);
+        let aliased = foreign.own.rows[aliased].iter().map(|row| row.type_index);
+        for type_index in others.chain(aliased) {
+            #[cfg(test)]
+            super::steps::tick();
+            self.walk_manifest(c, type_index)?;
+            // Its own unit, or its own group, checked its uses.
+            self.install_projection(c, type_index);
+        }
+        Ok(())
     }
 
     /// O(1): [`Decls::stop_expansions`] ran for this group.
@@ -2130,22 +2138,23 @@ impl Decls {
     /// member's type, and [`Decls::visit`].
     fn visit_declaration(&mut self, c: &mut Checker, type_index: u32) -> Result<(), Stop> {
         let row = self.rows[type_index as usize];
+        let group = self.group..self.group + self.group_len;
         // Three of the parameters' walk, two more for the rest: a node of a
         // parameter can be the manifest's too and has to be met there.
         let first = self.marks(6);
         for at in row.params..row.params + u32::from(row.arity) {
             let param = self.params[at as usize];
-            self.visit(c, param, first, first, false)?;
+            self.visit(c, param, first, first, false, group.clone())?;
         }
         if row.manifest.0 != NONE {
-            self.visit(c, row.manifest, first, first + 3, false)?;
+            self.visit(c, row.manifest, first, first + 3, false, group.clone())?;
         }
         for at in row.members..row.members + row.member_len {
             let member = self.members[at as usize];
             let unbound = self.checks.unbound;
             for at in member.types().chain(member.stated()) {
                 let ty = self.types[at];
-                self.visit(c, ty, first, first + 3, true)?;
+                self.visit(c, ty, first, first + 3, true, group.clone())?;
             }
             if member.stated().is_some() {
                 self.checks.unbound = unbound;
@@ -2156,13 +2165,21 @@ impl Decls {
 
     /// Whether the types from `first` on of `Decls::types`, the arguments of an
     /// exception, have no variable (`closed_extension_constructor`,
-    /// compiler/ml/ctype.ml:479-489). [`Decls::visit`].
-    pub(super) fn no_variable(&mut self, c: &mut Checker, first: usize) -> Result<bool, Stop> {
+    /// compiler/ml/ctype.ml:479-489). [`Decls::know_entered`], [`Decls::visit`].
+    pub(super) fn no_variable(
+        &mut self,
+        c: &mut Checker,
+        foreign: &ForeignTypes,
+        first: usize,
+    ) -> Result<bool, Stop> {
+        // No group is open: the last one's types are earlier ones here.
+        self.checks.own = c.g.template_nodes.len() as u32;
+        self.know_entered(c, foreign)?;
         let marks = self.marks(6);
         self.checks.unbound = false;
         for at in first..self.types.len() {
             let ty = self.types[at];
-            self.visit(c, ty, marks, marks + 3, false)?;
+            self.visit(c, ty, marks, marks + 3, false, 0..0)?;
         }
         Ok(!std::mem::take(&mut self.checks.unbound))
     }
@@ -2178,6 +2195,9 @@ impl Decls {
     /// it. `ENTERED` and `LEFT` of `walk` are the marks of a node on the
     /// path and of a finished one.
     ///
+    /// `group` are the types whose manifests are not known yet: every argument of a
+    /// use of one is below it. An exception is in no group.
+    ///
     /// Ends: a node is entered once. 2 steps a node.
     fn visit(
         &mut self,
@@ -2186,6 +2206,7 @@ impl Decls {
         parameters: u32,
         walk: u32,
         member: bool,
+        group: std::ops::Range<u32>,
     ) -> Result<(), Stop> {
         let mut next = Some(root);
         while let Some(root) = next {
@@ -2222,7 +2243,7 @@ impl Decls {
                     continue;
                 }
                 match abbreviation(c, node) {
-                    Some(index) if !self.in_group(index) => {
+                    Some(index) if !group.contains(&index) => {
                         self.push_arguments(c, node, index, member);
                     }
                     _ => {
@@ -2268,6 +2289,10 @@ impl Decls {
     fn push_arguments(&mut self, c: &mut Checker, node: Node, index: u32, member: bool) {
         let plain = c.types.info(index).reserved & PLAIN_PARAMS != 0;
         self.checks.member_parts |= member && !plain;
+        debug_assert!(
+            !plain || node.arity() == 0 || self.has_parts(index),
+            "a type is read after `know_entered`"
+        );
         let first = self.parts_of(index).start;
         let own = !plain && self.names_itself(index);
         for at in 0..node.arity() {

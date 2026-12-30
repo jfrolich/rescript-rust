@@ -1214,14 +1214,6 @@ pub struct TypeContext {
     predef_option_type: Cell<Option<TypeExprRef>>,
     predef_option_layout: Cell<Option<super::variant_runtime::LayoutRef>>,
 
-    /// Arity update aliases: maps arity-updated TypeExprRef → original TypeExprRef.
-    /// OCaml's `{t with desc = Tarrow(..., Some newarity)}` creates a new record
-    /// sharing `t.id`, so the sexp serializer deduplicates them. In Rust, we create
-    /// separate TypeExprRef nodes but record the alias here so the sexp serializer
-    /// can use the original's dedup key.
-    arity_aliases: RefCell<crate::fast_hash::AHashMap<TypeExprRef, TypeExprRef>>,
-
-
     /// `RecordLabelDescriptionSummary` of each label array, a memo derived
     /// from the array: name positions and optional/mandatory counts used by
     /// record disambiguation.
@@ -1556,7 +1548,6 @@ impl TypeContext {
             predef_option_inner: Cell::new(None),
             predef_option_type: Cell::new(None),
             predef_option_layout: Cell::new(None),
-            arity_aliases: RefCell::new(crate::fast_hash::AHashMap::new()),
             label_family_summaries: RefCell::new(crate::fast_hash::AHashMap::new()),
             label_families: RefCell::new(Vec::new()),
             world_scratch: Cell::new(false),
@@ -2938,12 +2929,14 @@ impl TypeContext {
 
     /// Create a type constructor application.
     pub fn new_constr(&self, path: Path, args: Vec<TypeExprRef>) -> TypeExprRef {
+        let args = self.new_type_list(&args);
+        self.new_type(self.constr_desc(path, args))
+    }
+
+    /// A type constructor application without an expansion, for a node to have.
+    pub(crate) fn constr_desc(&self, path: Path, args: TypeRefList) -> TypeDesc {
         let abbrev = self.alloc_abbrev(AbbrevMemo::Mnil);
-        self.new_type(TypeDesc::Tconstr {
-            path,
-            args: self.new_type_list(&args),
-            abbrev,
-        })
+        TypeDesc::Tconstr { path, args, abbrev }
     }
 
     /// Create a type constructor at generic level (for type schemes).
@@ -3813,24 +3806,6 @@ impl TypeContext {
         if self.compiler_counters_enabled {
             crate::perf_counters::record_type_mutation_backtrack(self, restored);
         }
-    }
-
-    // ========================================================================
-    // Arity Aliases (sexp dedup for update_uncurried_arity)
-    // ========================================================================
-
-    /// Record that `new_ref` is an arity-updated version of `original_ref`.
-    /// The sexp serializer will use `original_ref` as the dedup key for both.
-    pub fn set_arity_alias(&self, new_ref: TypeExprRef, original_ref: TypeExprRef) {
-        self.poison_store_build_for("set_arity_alias");
-        self.arity_aliases
-            .borrow_mut()
-            .insert(new_ref, original_ref);
-    }
-
-    /// Get the arity alias for a TypeExprRef, if any.
-    pub fn get_arity_alias(&self, te: TypeExprRef) -> Option<TypeExprRef> {
-        self.arity_aliases.borrow().get(&te).copied()
     }
 
     /// The summary of the label array `lbl_all`, computed once per array.

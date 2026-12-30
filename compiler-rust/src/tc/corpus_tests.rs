@@ -11,8 +11,8 @@ use super::decl_oracle::*;
 use super::graph::NONE;
 use super::name_table::Name;
 use super::names::ModuleShape;
-use super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind};
-use super::unit::scan_group;
+use super::scope::{Binder, BinderKind, Key, Namespace, Resolved, ResolvedKind};
+use super::unit::{Worker, scan_group};
 use super::walk::typetexp::arrow_params;
 use super::{Declined, Stop};
 use crate::binary_ast::ppx;
@@ -20,7 +20,8 @@ use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
 use crate::driver::{
-    CheckerChoice, CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
+    CheckerChoice, CompilerOptions, compile_source_in_process,
+    typecheck_interface_source_in_process,
 };
 use crate::parse_arena::{CoreTypeIdx, ModExprIdx, ModTypeIdx, ParseArena};
 use crate::parser::ast::*;
@@ -132,11 +133,66 @@ pub(crate) struct Counts {
     /// group, so the signature does not have it.
     pub verdict_only: u32,
     pub different: Vec<String>,
+    /// Of `same`, those that share other nodes among the types of their members.
+    pub shared_otherwise: Vec<String>,
     pub declined: BTreeMap<String, u32>,
     pub passed: BTreeMap<Passed, u32>,
     /// Of `same` and `verdict_only`, those with a path of more than one
     /// component or a type of another unit, which declined before R5a-2b.
     pub newly: u32,
+}
+
+/// A canonical text with each node that is no variable written out where it is met
+/// again, but for one inside itself. O(the text written out).
+fn unshared(text: &str) -> String {
+    let mut out = String::new();
+    let mut nodes: BTreeMap<&str, String> = BTreeMap::new();
+    let mut open: Vec<Option<(&str, usize)>> = Vec::new();
+    let mut rest = text;
+    let mut quoted = false;
+    while let Some(first) = rest.chars().next() {
+        let after = &rest[first.len_utf8()..];
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let (number, behind) = after.split_at(digits);
+        rest = after;
+        match first {
+            '\\' if quoted => {
+                out.push(first);
+                let next = after.chars().next().expect("an escaped character");
+                out.push(next);
+                rest = &after[next.len_utf8()..];
+            }
+            '"' => {
+                quoted = !quoted;
+                out.push(first);
+            }
+            _ if quoted => out.push(first),
+            '&' if digits != 0 && behind.starts_with('(') => {
+                open.push(Some((number, out.len())));
+                out.push('(');
+                rest = &behind[1..];
+            }
+            '@' if digits != 0 => {
+                match nodes.get(number) {
+                    Some(node) => out.push_str(node),
+                    None => out.push_str(&format!("@{number}")),
+                }
+                rest = behind;
+            }
+            '(' => {
+                open.push(None);
+                out.push(first);
+            }
+            ')' => {
+                out.push(first);
+                if let Some(Some((number, start))) = open.pop() {
+                    nodes.insert(number, out[start..].to_owned());
+                }
+            }
+            _ => out.push(first),
+        }
+    }
+    out
 }
 
 /// The declarations of a canonical signature by path, each as its own lines
@@ -198,6 +254,8 @@ struct Walk<'a> {
     /// Something brought names nobody knows.
     unknown: bool,
     prefix: String,
+    /// The number of the module the walk is in, among those of the file (`OwnTypes`).
+    module: u32,
     judged: Vec<(Vec<(String, String)>, bool)>,
 }
 
@@ -254,17 +312,20 @@ impl Walk<'_> {
         Some((path.join("."), found.ok()?.item))
     }
 
-    fn bind(&mut self, name: &str, kind: BinderKind, payload: u32) {
+    fn bind(&mut self, name: &str, kind: BinderKind, payload: u32) -> Binder {
         let key = Key::new(self.name(name), Namespace::Module);
         let scopes = &mut self.side.scopes;
         let binder = scopes.binders.push(key, payload, NONE, kind);
         scopes.bind(binder);
         self.unbuilt.remove(&(true, name.to_string()));
+        binder
     }
 
     fn alias(&mut self, name: &str, lid: crate::parse_arena::LidentIdx) {
         match self.module(lid) {
-            Some((_, module)) => self.bind(name, BinderKind::ModuleAlias, module.0),
+            Some((_, module)) => {
+                self.bind(name, BinderKind::ModuleAlias, module.0);
+            }
             None => self.mark(true, name),
         }
     }
@@ -272,7 +333,7 @@ impl Walk<'_> {
     fn open(&mut self, lid: crate::parse_arena::LidentIdx) {
         let structure = self.module(lid).filter(|(_, module)| {
             let NewSide { worker, units, .. } = &mut *self.side;
-        let scopes = &mut worker.scopes;
+            let scopes = &mut worker.scopes;
             matches!(
                 scopes.module_shape(*module, units),
                 Ok(ModuleShape::Structure(_))
@@ -290,7 +351,7 @@ impl Walk<'_> {
             .and_then(|lid| self.module(lid))
             .and_then(|(_, module)| {
                 let NewSide { worker, units, .. } = &mut *self.side;
-        let scopes = &mut worker.scopes;
+                let scopes = &mut worker.scopes;
                 match scopes.module_shape(module, units) {
                     Ok(ModuleShape::Structure(table)) => Some(table),
                     _ => None,
@@ -399,13 +460,18 @@ impl Walk<'_> {
         self.prefix.push('.');
         self.side.scopes.enter();
         let mark = self.side.scopes.log_mark();
+        let module = self.side.st.foreign.own.enter(self.module);
+        let around = std::mem::replace(&mut self.module, module);
         items(self)?;
+        self.module = around;
         let table = self.side.scopes.seal(mark);
         self.side.scopes.leave();
+        self.side.st.foreign.own.leave(module, table.0);
         self.prefix.truncate(length);
         self.unbuilt = unbuilt;
         self.unknown = unknown;
-        self.bind(name, BinderKind::Module, table.0);
+        let binder = self.bind(name, BinderKind::Module, table.0);
+        self.side.st.foreign.own.name(binder.0);
         Ok(())
     }
 
@@ -544,6 +610,24 @@ impl Walk<'_> {
         out
     }
 
+    /// What the walk of a unit keeps of the group at `first`, for the aliases of its module.
+    fn own_group(&mut self, first: u32) {
+        let Worker { c, decls, st, .. } = &mut self.side.worker;
+        let own = &mut st.foreign.own;
+        for type_index in decls.group_rows..first {
+            own.fixed(type_index, decls.rows[type_index as usize].members);
+        }
+        own.group(decls.group_rows, self.module);
+        if self.prefix.is_empty() {
+            return;
+        }
+        for type_index in first..first + decls.group_len {
+            let row = decls.rows[type_index as usize];
+            let params = row.params as usize..row.params as usize + usize::from(row.arity);
+            own.body(c, type_index, &decls.params[params], row.manifest);
+        }
+    }
+
     fn type_group(&mut self, recursive: bool, group: &[TypeDeclaration]) -> Result<(), Ended> {
         let number = self.group;
         self.group += 1;
@@ -583,8 +667,9 @@ impl Walk<'_> {
             Err(Stop::General) => unreachable!("no derived item"),
             Err(Stop::Error) => {
                 // A name something passed over brings, below a module.
-                let passed = self.side.st.unbound.is_some_and(|unbound| {
-                    let at = unbound.error.component as usize;
+                let refused = self.side.decls.refused;
+                let unbound = refused.and_then(|error| error.component());
+                let passed = unbound.is_some_and(|at| {
                     self.unknown
                         || paths
                             .iter()
@@ -593,14 +678,14 @@ impl Walk<'_> {
                 if passed {
                     return stop(Err(Passed::Context));
                 }
-                let unbound = self.side.st.unbound;
                 return Err(Ended::Refused(format!(
-                    "{}{own:?}: {unbound:?}",
+                    "{}{own:?}: {refused:?}",
                     self.prefix
                 )));
             }
         }
         let first = self.side.decls.group;
+        self.own_group(first);
         let mut texts = Vec::new();
         for (at, name) in own.iter().enumerate() {
             let index = first + at as u32;
@@ -732,7 +817,10 @@ impl Corpus {
         let old = internalize_pers_struct(published.clone(), &ctx);
         let canonical =
             crate::types::canonical_sig::canonical_signature(&ctx, name, &old.ps_sig, None, None);
-        let old = declarations(&without_positions(&stage_text(&canonical, Stage::Properties)));
+        let old = declarations(&without_positions(&stage_text(
+            &canonical,
+            Stage::Properties,
+        )));
         let mut parser = Parser::new(name, text);
         let (structure, signature) = if implementation {
             (module::parse_structure(&mut parser), Vec::new())
@@ -761,6 +849,7 @@ impl Corpus {
                 self.side.open(module);
             }
             self.side.scopes.enter();
+            let module = self.side.st.foreign.own.enter(NONE);
             let mut walk = Walk {
                 side: &mut self.side,
                 arena: &arena,
@@ -771,6 +860,7 @@ impl Corpus {
                 ever: BTreeSet::from(["props".to_string()]),
                 unknown: false,
                 prefix: String::new(),
+                module,
                 judged: Vec::new(),
             };
             let ended = walk
@@ -813,9 +903,24 @@ impl Corpus {
                 .iter()
                 .filter(|(path, _)| !nothing_published && last[path] == at);
             for (path, text) in published {
-                if old.get(path) != Some(text) {
+                // What a publication adds to the declaration, last: the other inline
+                // records of the group (`members_compile_as_todays` compares those).
+                let old_text = old.get(path).map(|old| {
+                    let end = old
+                        .find("\n  inlined record ")
+                        .map_or(old.len(), |at| at + 1);
+                    &old[..end]
+                });
+                if old_text != Some(text.as_str()) {
+                    if old
+                        .get(path)
+                        .is_some_and(|old| unshared(old) == unshared(text))
+                    {
+                        counts.shared_otherwise.push(format!("{name}: {path}"));
+                        continue;
+                    }
                     same = false;
-                    let old = old.get(path).map_or("nothing", String::as_str);
+                    let old = old_text.unwrap_or("nothing");
                     counts
                         .different
                         .push(format!("{name}: {path}\ntoday {old}new   {text}"));
@@ -893,6 +998,14 @@ fn the_declarations_of_the_real_sources_agree() {
                 counts.different.is_empty(),
                 "{what}: {}",
                 counts.different.join("\n")
+            );
+            // What two constructors spread is one node on today's side, and has a copy in
+            // each here.
+            let mut otherwise = counts.shared_otherwise.iter();
+            assert!(
+                otherwise.all(|name| name.contains("Record_type_spread: ")),
+                "{what}: {:?}",
+                counts.shared_otherwise
             );
             assert_eq!(counts.refused_files, refused, "{what}");
             let judged = counts.same + counts.verdict_only;

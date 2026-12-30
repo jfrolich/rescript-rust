@@ -1,6 +1,5 @@
 use crate::build;
 use crate::build::build_types::{BuildCommandState, SourceType};
-use crate::build::clean;
 use crate::cmd;
 use crate::config::{self, SourceMapCommand};
 use crate::helpers;
@@ -1292,7 +1291,6 @@ fn watch_loop(
                             false,
                             plain_output,
                         );
-                        clean::remove_obsolete_outputs_of_build(&build_state);
                         Ok(result.map_err(|e| e.to_string()))
                     },
                 );

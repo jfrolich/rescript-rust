@@ -654,9 +654,10 @@ fn units_with_an_interface_have_todays_verdict() {
         exceptions.map(|(want, have, accepted)| (want.to_string(), have.to_string(), accepted));
     let externals =
         externals.map(|(want, have, accepted)| (want.to_string(), have.to_string(), accepted));
-    let types = TYPES
-        .iter()
-        .map(|&(want, have, differs)| (want.to_string(), have.to_string(), differs.is_empty()));
+    let types = TYPES.iter().map(|&(want, have, differs)| {
+        let accepted = differs.is_empty() || differs.starts_with("= ");
+        (want.to_string(), have.to_string(), accepted)
+    });
     let weak = weak
         .map(|(want, have, accepted)| (format!("{CELL}{want}"), format!("{CELL}{have}"), accepted));
     let mut wrong = Vec::new();
@@ -787,10 +788,8 @@ type fn = Fn(v => r)
 @unboxed type ub = U(int)
 @tag("k") type tg = T(int) | S(int)
 type asv = | @as("x") X | Y
-type asr = {@as("x") f: int}"#;
-
-/// The same with an inline record, which a type of the unit cannot have yet.
-const REPEATED_FOREIGN: &str = "\ntype inl = I({a: int})";
+type asr = {@as("x") f: int}
+type inl = I({a: int})"#;
 
 /// Types that repeat another with its members, with OCaml's verdict (`check_coherence`,
 /// compiler/ml/typedecl.ml:901).
@@ -893,6 +892,14 @@ const REPEATED: &[(&str, bool)] = &[
     ("type u = Far.asv = X | Y", false),
     ("type u = Far.asr = {f: int}", false),
     ("type u = Far.inl = I(int)", false),
+    ("type u = Far.inl = I({a: int})", true),
+    ("type u = Far.inl = I({a: string})", false),
+    ("type u = Far.inl = I({mutable a: int})", false),
+    ("type u = Far.inl = | ...Far.inl", true),
+    (
+        "type u = Far.inl = I({a: int})\nlet x: Far.inl = I({a: 1})\nlet f = (x: Far.inl): u => x",
+        true,
+    ),
     ("type rec s = Far.self = Leaf | Node(s, s)", true),
     (
         "type rec s = Far.self = Leaf | Node(Far.self, s)\nlet x = Node(Leaf, Leaf)",
@@ -963,7 +970,7 @@ const REPEATED: &[(&str, bool)] = &[
 #[test]
 fn repeated_types_have_todays_verdict() {
     let mut build = Build::new();
-    build.add("Far", &[REPEATED_TYPES, REPEATED_FOREIGN].concat());
+    build.add("Far", REPEATED_TYPES);
     let mut wrong = Vec::new();
     let mut judge = |text: &str, accepted: bool| {
         let (compiled, answer) = build.compile("Case", text, false);

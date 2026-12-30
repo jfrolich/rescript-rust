@@ -11,7 +11,7 @@ use super::builder::{Builder, noloc};
 use crate::parse_arena::{LidentIdx, LocIdx, Located};
 use crate::parser::ast::ClosedFlag;
 use crate::types::LabelDescription;
-use crate::types::typecore::parse_bigint_literal;
+use crate::types::typecore::{parse_bigint_literal, record_rest_excluded_labels};
 use crate::types::typedtree::RowDescRef;
 use crate::types::typedtree::{
     Constant, DictPatternEntry, IntervalBound, Pattern, PatternDesc, RecordPatternRest, TPatIdx,
@@ -160,13 +160,22 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
         }
     }
 
-    /// The `...rest` of a record. The names left out are those of the fields written; a
-    /// record of a constructor, whose tag is one more, declines. O(fields).
+    /// The `...rest` of a record. The names left out are those of the fields written, and
+    /// the tag's of an inline record. O(fields), and a binary search.
     fn record_rest(
         &mut self,
         pat: Pat,
         fields: &[(Located<LidentIdx>, Arc<LabelDescription>, TPatIdx, bool)],
     ) -> RecordPatternRest {
+        let constructor = self
+            .types
+            .constructor(pat.ty)
+            .and_then(|record| self.inline(record));
+        let tag = constructor.and_then(|constructor| self.descriptions.tag_field(&constructor));
+        let written = fields
+            .iter()
+            .map(|(_, label, _, _)| label.lbl_runtime_name.to_string())
+            .collect();
         let binder = Binder(pat.a);
         let rest_ident = self.types.ident(binder);
         let rest_loc = LocIdx(self.held.scopes.binders.loc[pat.a as usize]);
@@ -180,10 +189,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             },
             rest_ident,
             rest_type: self.types.convert(ty),
-            excluded_runtime_labels: fields
-                .iter()
-                .map(|(_, label, _, _)| label.lbl_runtime_name.to_string())
-                .collect(),
+            excluded_runtime_labels: record_rest_excluded_labels(written, tag),
         }
     }
 

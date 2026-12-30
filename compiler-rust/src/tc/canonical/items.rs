@@ -4,13 +4,12 @@
 
 use std::fmt::Write as _;
 
-use super::view::{Desc, Graph, N};
 use super::text::LongidentStyle;
+use super::view::{Desc, Graph, N};
 use crate::tc::graph::{GENERIC, NONE};
 use crate::tc::segment::{
-    ConstructorArgumentsRow, DeclarationKind, ExtensionStatus, ItemStatus,
-    ModuleTypeRow, PathRow, Range, RecStatus, RecordRepresentationRow, RowFieldKind, ShapeRow,
-    SignatureKind,
+    ConstructorArgumentsRow, DeclarationKind, ExtensionStatus, ItemStatus, ModuleTypeRow, PathRow,
+    Range, RecStatus, RecordRepresentationRow, RowFieldKind, ShapeRow, SignatureKind,
 };
 
 /// `Pdot` position of a path that has none (types/path.rs `NOPOS`).
@@ -40,15 +39,16 @@ impl NodeNumbers {
         self.structures = 0;
     }
 
-    /// Amortized O(1); table growth costs O(new slots), never hashes a node.
-    fn number(&mut self, n: N, variable: bool) -> (u32, bool) {
+    /// The number of a node, and whether it is new; a structure with a number below
+    /// `from` is. Amortized O(1); table growth costs O(new slots), never hashes a node.
+    fn number(&mut self, n: N, variable: bool, from: u32) -> (u32, bool) {
         let index = n.0 as usize;
         if index >= self.table.len() {
             self.table
                 .resize((index + 1).next_power_of_two(), NodeNumber::default());
         }
         let slot = &mut self.table[index];
-        if slot.epoch != 0 && slot.epoch == self.epoch {
+        if slot.epoch != 0 && slot.epoch == self.epoch && (variable || slot.number >= from) {
             return (slot.number, false);
         }
         let next = if variable {
@@ -766,6 +766,10 @@ impl<'g, 's> Items<'g, 's> {
         work.clear();
         text.clear();
         work.push(PrintTask::Type(root));
+        let from = match self.path_names {
+            super::Names::Canonical => 0,
+            super::Names::Exact => self.numbers.structures,
+        };
         while let Some(task) = work.pop() {
             #[cfg(test)]
             crate::tc::steps::tick();
@@ -778,7 +782,7 @@ impl<'g, 's> Items<'g, 's> {
             };
             let desc = self.g.desc(ty);
             if let Desc::Var(name) | Desc::Univar(name) = desc {
-                let (index, _) = self.numbers.number(ty, true);
+                let (index, _) = self.numbers.number(ty, true, 0);
                 output.push(if matches!(desc, Desc::Var(_)) {
                     '\''
                 } else {
@@ -793,7 +797,8 @@ impl<'g, 's> Items<'g, 's> {
                 }
                 continue;
             }
-            let (number, fresh) = self.numbers.number(ty, false);
+            let (number, fresh) = self.numbers.number(ty, false, from);
+            let number = number - from;
             if !fresh {
                 let _ = write!(output, "@{number}");
                 continue;
@@ -950,7 +955,9 @@ impl<'g, 's> Items<'g, 's> {
                     for i in 0..count {
                         text.push_str(" with ");
                         let lid = self.g.v.p.indices[(package.longidents.start + i) as usize];
-                        self.g.v.write_longident(&mut text, lid, LongidentStyle::Structural);
+                        self.g
+                            .v
+                            .write_longident(&mut text, lid, LongidentStyle::Structural);
                         text.push_str(" = ");
                         child!(self.g.slot(args, i));
                     }
@@ -965,8 +972,6 @@ impl<'g, 's> Items<'g, 's> {
         self.work = work;
         self.text = text;
     }
-
-
 }
 
 /// O(1), no allocation: `{:?}` of `decl::RecStatus`.

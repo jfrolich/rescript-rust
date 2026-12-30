@@ -8,22 +8,23 @@
 //! share its parameters, as `Ctype.equal` needs (PR#7378).
 //!
 //! What a declaration of the unit cannot have yet is not asked of it: the scan
-//! declines an inline record and `..` (`unit::unbuilt`). One of another unit can have
-//! them, and no comparison has two of those.
+//! declines `..` (`unit::unbuilt`). One of another unit can have it, and no comparison
+//! has two of those. An inline record is compared as a record is, field by field.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use super::decl::{
-    ABSTRACT, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT,
-    MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, OPEN, PRIVATE, RECORD, RECORD_ARRAY,
-    STATED, VARIANT, own_type, predefined_index,
+    ABSTRACT, Decls, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_INLINE, MEMBER_MUTABLE, MEMBER_OPTIONAL,
+    MEMBER_RESULT, MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, OPEN, PRIVATE, RECORD,
+    RECORD_ARRAY, STATED, VARIANT, own_type, predefined_index,
 };
 use super::decl_properties::{INJECTIVE, INV, NEG, POS};
 use super::expand::{ExpandMode, MAY_NEG, MAY_POS};
 use super::foreign::{Origin, is_deprecated};
 use super::graph::{CONSTR, NONE, Node, Ty, VAR};
 use super::include::Tables;
-use super::name_table::Name;
+use super::name_table::{Name, NameTable};
 use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
 use super::scope::{Binder, DEPRECATED, POSITIVE, PRIVATIZE, Resolved, Scopes, WarningKind};
 use super::segment::{
@@ -58,6 +59,12 @@ pub enum Difference {
     },
     ConstructorArity {
         have: u32,
+    },
+    /// `Constructor_record`: the `len` differences after this one are those of the inline
+    /// records of the constructor, and their `have` and `want` positions of fields.
+    ConstructorRecord {
+        have: u32,
+        len: u32,
     },
     ConstructorTag {
         have: u32,
@@ -96,9 +103,6 @@ enum Aligned {
     OnlyHave { have: u32 },
     OnlyWanted { want: u32 },
 }
-
-/// [`MemberRow::flags`] of a constructor of a [`Shape`]: its argument is an inline record.
-const INLINE: u32 = 1 << 7;
 
 /// What a constructor is at run time: its literal or tag, and of one that is its argument
 /// what values that has.
@@ -172,8 +176,13 @@ struct Shape {
     shape: ValueShape,
     /// Of each constructor, or empty: each is represented by its name.
     cases: Vec<Case>,
-    /// Of each label, its name at run time.
+    /// Of each of [`Shape::labels`], its name at run time.
     names: Vec<Name>,
+    /// The fields of the inline records of a variant, one constructor's after another's.
+    fields: Vec<MemberRow>,
+    /// Of each constructor with an inline record, in their order: its position, and that
+    /// of its first field in `fields` and the number of them.
+    records: Vec<[u32; 3]>,
     manifest: Ty,
     /// The parameters, then the types [`Shape::members`] name.
     types: Vec<Ty>,
@@ -192,6 +201,8 @@ pub struct Declarations {
     /// The rows of `SignaturePools::roots` a published one is translated from.
     roots: Vec<u32>,
     aligned: Vec<Aligned>,
+    /// `aligned` of the constructors while the fields of one are compared.
+    constructors: Vec<Aligned>,
     /// The two lists of a call of `Checker::equal`.
     left: Vec<Ty>,
     right: Vec<Ty>,
@@ -210,6 +221,8 @@ impl Default for Shape {
             shape: ValueShape::Unstated,
             cases: Vec::new(),
             names: Vec::new(),
+            fields: Vec::new(),
+            records: Vec::new(),
             manifest: Ty(NONE),
             types: Vec::new(),
             members: Vec::new(),
@@ -232,6 +245,8 @@ impl Shape {
             shape,
             cases,
             names,
+            fields,
+            records,
             manifest,
             types,
             members,
@@ -247,6 +262,8 @@ impl Shape {
         *shape = ValueShape::Unstated;
         cases.clear();
         names.clear();
+        fields.clear();
+        records.clear();
         *manifest = Ty(NONE);
         types.clear();
         members.clear();
@@ -259,6 +276,66 @@ impl Shape {
 
     fn params(&self) -> &[Ty] {
         &self.types[..self.arity]
+    }
+
+    /// The labels of a record, or the fields of all inline records of a variant.
+    fn labels(&self) -> &[MemberRow] {
+        match self.kind {
+            RECORD => &self.members,
+            _ => &self.fields,
+        }
+    }
+
+    /// The fields of the inline record of the constructor at `member`, in `labels`. A
+    /// binary search.
+    fn record(&self, member: u32) -> Range<u32> {
+        let row = self.records.binary_search_by_key(&member, |row| row[0]);
+        let [_, first, len] = self.records[row.expect("a row for each flag")];
+        first..first + len
+    }
+
+    /// The fields of the inline record of the constructor `member` of the unit, which
+    /// stands at `position`. 1 step a field.
+    fn read_fields(&mut self, decls: &Decls, c: &Checker, member: u32, position: u32) {
+        let record = decls.rows[decls.inline_type(&c.g, member) as usize];
+        let first = self.fields.len() as u32;
+        self.records.push([position, first, record.member_len]);
+        for at in record.members..record.members + record.member_len {
+            #[cfg(test)]
+            super::steps::tick();
+            let label = decls.members[at as usize];
+            let types = self.types.len() as u32;
+            self.names.push(decls.runtime_name(at));
+            self.types.extend_from_slice(&decls.types[label.types()]);
+            self.fields.push(MemberRow { types, ..label });
+        }
+    }
+
+    /// The label `row` of `segment`, whose type is root `types` of those being
+    /// translated. O(1), and two names interned.
+    fn translate_label(
+        &mut self,
+        names: &mut NameTable,
+        segment: &Segment,
+        row: u32,
+        types: u32,
+    ) -> MemberRow {
+        let pools = &segment.signature;
+        let label = pools.labels[row as usize];
+        let text = segment.text(pools.identifiers[label.ident as usize].name);
+        let name = match label.runtime_name {
+            NONE => text,
+            name => segment.text(name),
+        };
+        self.names.push(names.intern(name));
+        MemberRow {
+            name: names.intern(text),
+            result: Ty(NONE),
+            types,
+            flags: 1 << MEMBER_ARGS_SHIFT
+                | if label.mutable { MEMBER_MUTABLE } else { 0 }
+                | if label.optional { MEMBER_OPTIONAL } else { 0 },
+        }
     }
 
     /// The types of a member, without a stated result. O(1).
@@ -324,6 +401,9 @@ impl Shape {
             self.types
                 .extend(member.stated().map(|at| tables.decls.types[at]));
             self.members.push(MemberRow { types, ..*member });
+            if row.kind == VARIANT && member.flags & MEMBER_INLINE != 0 {
+                self.read_fields(tables.decls, tables.c, at, at - row.members);
+            }
         }
         let first = tables.c.types.variances[type_index as usize] as usize;
         self.variances
@@ -397,43 +477,39 @@ impl Shape {
             #[cfg(test)]
             super::steps::tick();
             let member = segment.members[(decl.members + at) as usize];
-            let text = segment.text(member.name);
             let types = roots.len() as u32 - manifest;
-            let flags = if self.kind == RECORD {
-                let label = pools.labels[member.args as usize];
-                roots.push(label.ty);
-                let name = match label.runtime_name {
-                    NONE => text,
-                    name => segment.text(name),
-                };
-                self.names.push(tables.scopes.names.intern(name));
-                1 << MEMBER_ARGS_SHIFT
-                    | if label.mutable { MEMBER_MUTABLE } else { 0 }
-                    | if label.optional { MEMBER_OPTIONAL } else { 0 }
-            } else {
-                let constructor = pools.constructors[member.args as usize];
-                let mut flags = match pools.constructor_arguments[constructor.arguments as usize] {
-                    ConstructorArgumentsRow::Tuple(arguments) => {
-                        roots.extend(arguments.start..arguments.start + arguments.len);
-                        arguments.len << MEMBER_ARGS_SHIFT
-                    }
-                    ConstructorArgumentsRow::Record(_) => INLINE,
-                };
-                if constructor.result != NONE {
-                    roots.push(constructor.result);
-                    flags |= MEMBER_RESULT;
+            if self.kind == RECORD {
+                roots.push(pools.labels[member.args as usize].ty);
+                let names = &mut tables.scopes.names;
+                let label = self.translate_label(names, segment, member.args, types);
+                self.members.push(label);
+                continue;
+            }
+            let constructor = pools.constructors[member.args as usize];
+            let arguments = pools.constructor_arguments[constructor.arguments as usize];
+            let mut flags = match arguments {
+                ConstructorArgumentsRow::Tuple(arguments) => {
+                    roots.extend(arguments.start..arguments.start + arguments.len);
+                    arguments.len << MEMBER_ARGS_SHIFT
                 }
-                if is_deprecated(segment, constructor.attributes) {
-                    flags |= MEMBER_WARNS;
-                }
-                flags
+                ConstructorArgumentsRow::Record(_) => MEMBER_INLINE,
             };
+            if constructor.result != NONE {
+                roots.push(constructor.result);
+                flags |= MEMBER_RESULT;
+            }
+            if is_deprecated(segment, constructor.attributes) {
+                flags |= MEMBER_WARNS;
+            }
             self.members.push(MemberRow {
-                name: tables.scopes.names.intern(text),
+                name: tables.scopes.names.intern(segment.text(member.name)),
                 result: Ty(NONE),
                 types,
                 flags,
             });
+            if let ConstructorArgumentsRow::Record(labels) = arguments {
+                self.translate_fields(tables, roots, segment, labels, [at, manifest]);
+            }
         }
         self.roots(tables, origin, roots)?;
         if decl.manifest != NONE {
@@ -442,6 +518,28 @@ impl Shape {
         self.variances
             .extend_from_slice(&pools.variance[decl.variance as usize..][..self.arity]);
         Ok(())
+    }
+
+    /// The labels `labels` of the inline record of the constructor at `position`; their
+    /// types are roots, the first `before` of which are taken out. 1 step a field.
+    fn translate_fields(
+        &mut self,
+        tables: &mut Tables<'_>,
+        roots: &mut Vec<u32>,
+        segment: &Segment,
+        labels: super::segment::Range,
+        [position, before]: [u32; 2],
+    ) {
+        let first = self.fields.len() as u32;
+        self.records.push([position, first, labels.len]);
+        for row in labels.start..labels.start + labels.len {
+            #[cfg(test)]
+            super::steps::tick();
+            let types = roots.len() as u32 - before;
+            roots.push(segment.signature.labels[row as usize].ty);
+            let label = self.translate_label(&mut tables.scopes.names, segment, row, types);
+            self.fields.push(label);
+        }
     }
 
     /// The types of `roots` in `types`, translated in one session.
@@ -504,7 +602,7 @@ fn foreign_case(segment: &Segment, case: RuntimeConstructorRow) -> Case {
 
 /// Whether a constructor of another unit is represented by its name, as one without an
 /// attribute. O(1) and the name.
-fn is_plain(segment: &Segment, case: &RuntimeConstructorRow) -> bool {
+pub(super) fn is_plain(segment: &Segment, case: &RuntimeConstructorRow) -> bool {
     match *case {
         RuntimeConstructorRow::Constant { name, literal }
         | RuntimeConstructorRow::Tagged { name, literal, .. } => {
@@ -597,6 +695,7 @@ impl Declarations {
             want,
             roots,
             aligned,
+            constructors,
             left,
             right,
         } = self;
@@ -605,6 +704,7 @@ impl Declarations {
         want.clear();
         roots.clear();
         aligned.clear();
+        constructors.clear();
         left.clear();
         right.clear();
     }
@@ -752,9 +852,9 @@ impl Declarations {
     }
 
     /// Whether the exception `have` has the arguments of row `extension` of `segment`, a
-    /// unit's. The unit has none with an inline record or a stated result; two of other
-    /// units that both have one decline. 1 step, the translation of the arguments and one
-    /// `Checker::equal`.
+    /// unit's. The unit has none with a stated result; two of other units that both have one
+    /// decline. 1 step, the translation of the arguments and one `Checker::equal`, and of an
+    /// inline record what `Declarations::records` takes.
     pub fn exception(
         &mut self,
         tables: &mut Tables<'_>,
@@ -768,15 +868,20 @@ impl Declarations {
         self.reset();
         let pools = &segment.signature;
         let wanted = pools.extensions[extension as usize];
-        let roots = pools.constructor_arguments[wanted.arguments as usize];
-        match have {
+        let inline = match have {
             HaveException::Own(have) => {
-                let member = tables.decls.members[have as usize];
-                self.left
-                    .extend_from_slice(&tables.decls.types[member.types()]);
                 if wanted.result != NONE {
                     return Ok(false);
                 }
+                let member = tables.decls.members[have as usize];
+                let inline = member.flags & MEMBER_INLINE != 0;
+                match inline {
+                    true => self.have.read_fields(tables.decls, tables.c, have, 0),
+                    false => self
+                        .left
+                        .extend_from_slice(&tables.decls.types[member.types()]),
+                }
+                inline
             }
             HaveException::Import {
                 origin,
@@ -794,21 +899,38 @@ impl Declarations {
                     _ => return Ok(false),
                 }
                 let own = pools.constructor_arguments[own.arguments as usize];
-                let ConstructorArgumentsRow::Tuple(own) = own else {
-                    return match roots {
-                        ConstructorArgumentsRow::Tuple(_) => Ok(false),
-                        _ => Err(Stop::Declined(Declined::InlineRecord)),
-                    };
-                };
-                self.roots.extend(own.start..own.start + own.len);
+                match own {
+                    ConstructorArgumentsRow::Tuple(own) => {
+                        self.roots.extend(own.start..own.start + own.len);
+                    }
+                    ConstructorArgumentsRow::Record(labels) => {
+                        let (have, roots) = (&mut self.have, &mut self.roots);
+                        have.translate_fields(tables, roots, segment, labels, [0, 0]);
+                    }
+                }
                 self.have.roots(tables, origin, &self.roots)?;
-                self.left.extend_from_slice(&self.have.types);
                 self.roots.clear();
+                let inline = matches!(own, ConstructorArgumentsRow::Record(_));
+                if !inline {
+                    self.left.extend_from_slice(&self.have.types);
+                }
+                inline
             }
-        }
-        let ConstructorArgumentsRow::Tuple(roots) = roots else {
-            return Ok(false);
         };
+        let roots = match pools.constructor_arguments[wanted.arguments as usize] {
+            ConstructorArgumentsRow::Record(labels) if inline => {
+                let (want, roots) = (&mut self.want, &mut self.roots);
+                want.translate_fields(tables, roots, segment, labels, [0, 0]);
+                self.want.roots(tables, origin, &self.roots)?;
+                self.records(tables, self.have.record(0), self.want.record(0));
+                return Ok(self.differences.is_empty());
+            }
+            ConstructorArgumentsRow::Tuple(roots) if !inline => roots,
+            _ => return Ok(false),
+        };
+        if roots.len as usize != self.left.len() {
+            return Ok(false);
+        }
         self.roots.extend(roots.start..roots.start + roots.len);
         self.want.roots(tables, origin, &self.roots)?;
         self.right.extend_from_slice(&self.want.types);
@@ -904,7 +1026,9 @@ impl Declarations {
             }
             (RECORD, RECORD) => {
                 let array = (have.flags ^ want.flags) & RECORD_ARRAY != 0;
-                self.records(tables);
+                self.parameters();
+                let all = |shape: &Shape| 0..shape.members.len() as u32;
+                self.records(tables, all(&self.have), all(&self.want));
                 if self.differences.is_empty() && array {
                     return Ok(Some(Difference::RecordRepresentation));
                 }
@@ -1126,10 +1250,18 @@ impl Declarations {
     /// `compare_variants` and `compare_constructors`. `first_tag` is the wanted
     /// type's first row of `runtime_constructors`.
     fn variants(&mut self, tables: &mut Tables<'_>, loc: u32) {
-        let reordered = self.align();
-        for at in 0..self.aligned.len() {
-            let Aligned::Both { have, want } = self.aligned[at] else {
-                self.unpaired(at);
+        let all = |shape: &Shape| 0..shape.members.len() as u32;
+        let ranges = [all(&self.have), all(&self.want)];
+        let reordered = align(
+            &self.have.members,
+            &self.want.members,
+            ranges,
+            &mut self.aligned,
+        );
+        std::mem::swap(&mut self.aligned, &mut self.constructors);
+        for at in 0..self.constructors.len() {
+            let Aligned::Both { have, want } = self.constructors[at] else {
+                self.unpaired(self.constructors[at]);
                 continue;
             };
             let member = self.have.members[have as usize];
@@ -1147,10 +1279,22 @@ impl Declarations {
                 tables.scopes.warn(kind, loc, a, b);
             }
             let number = |member: MemberRow| member.flags >> MEMBER_ARGS_SHIFT;
-            let difference = if !self.results(tables, member, wanted)
-                || (member.flags | wanted.flags) & INLINE != 0
-            {
+            let inline = [member, wanted].map(|member| member.flags & MEMBER_INLINE != 0);
+            let difference = if !self.results(tables, member, wanted) || inline[0] != inline[1] {
                 Some(Difference::MemberType { have })
+            } else if inline[0] {
+                let first = self.differences.len();
+                self.records(tables, self.have.record(have), self.want.record(want));
+                let len = (self.differences.len() - first) as u32;
+                if len != 0 {
+                    let record = Difference::ConstructorRecord { have, len };
+                    self.differences.insert(first, record);
+                    None
+                } else if !self.same_case(tables.scopes, have, want) {
+                    Some(Difference::ConstructorTag { have })
+                } else {
+                    None
+                }
             } else if number(member) != number(wanted) {
                 Some(Difference::ConstructorArity { have })
             } else {
@@ -1212,14 +1356,29 @@ impl Declarations {
         self.right.extend_from_slice(self.want.types_of(want));
     }
 
-    /// `compare_records`.
-    fn records(&mut self, tables: &mut Tables<'_>) {
-        let reordered = self.align();
-        self.parameters();
+    /// The type of a label of each in `left` and `right`.
+    fn both_labels(&mut self, have: u32, want: u32) {
+        let [left, right] = [(&self.have, have), (&self.want, want)]
+            .map(|(shape, at)| shape.types[shape.labels()[at as usize].types().start]);
+        self.left.push(left);
+        self.right.push(right);
+    }
+
+    /// `compare_records` of the labels `have` and `want`, with what their types are
+    /// compared with in `left` and `right`.
+    fn records(&mut self, tables: &mut Tables<'_>, have: Range<u32>, want: Range<u32>) {
+        self.aligned.clear();
+        let first = [have.start, want.start];
+        let reordered = align(
+            self.have.labels(),
+            self.want.labels(),
+            [have, want],
+            &mut self.aligned,
+        );
         let arity = self.left.len();
         for at in 0..self.aligned.len() {
             if let Aligned::Both { have, want } = self.aligned[at] {
-                self.both(have, want);
+                self.both_labels(first[0] + have, first[1] + want);
             }
         }
         let together = self.equal(tables);
@@ -1227,11 +1386,12 @@ impl Declarations {
         self.right.truncate(arity);
         for at in 0..self.aligned.len() {
             let Aligned::Both { have, want } = self.aligned[at] else {
-                self.unpaired(at);
+                self.unpaired(self.aligned[at]);
                 continue;
             };
-            let row = self.have.members[have as usize];
-            let differs = row.flags ^ self.want.members[want as usize].flags;
+            let [own, other] = [first[0] + have, first[1] + want];
+            let row = self.have.labels()[own as usize];
+            let differs = row.flags ^ self.want.labels()[other as usize].flags;
             if differs & MEMBER_MUTABLE != 0 {
                 self.differences.push(Difference::Mutable { have });
             }
@@ -1239,14 +1399,14 @@ impl Declarations {
             if optional {
                 self.differences.push(Difference::Optional { have });
             }
-            if self.have.names[have as usize] != self.want.names[want as usize] {
+            if self.have.names[own as usize] != self.want.names[other as usize] {
                 self.differences.push(Difference::RuntimeName { have });
             }
             if together {
                 continue;
             }
             // With the fields before it that agree.
-            self.both(have, want);
+            self.both_labels(own, other);
             if !self.equal(tables) {
                 self.left.pop();
                 self.right.pop();
@@ -1262,100 +1422,106 @@ impl Declarations {
     }
 
     /// The difference of a member that has none of its name on the other side.
-    fn unpaired(&mut self, at: usize) {
-        self.differences.push(match self.aligned[at] {
+    fn unpaired(&mut self, alone: Aligned) {
+        self.differences.push(match alone {
             Aligned::Renamed { have, want } => Difference::Renamed { have, want },
             Aligned::OnlyHave { have } => Difference::OnlyHave { have },
             Aligned::OnlyWanted { want } => Difference::OnlyWanted { want },
             Aligned::Both { .. } => unreachable!("a pair"),
         });
     }
+}
 
-    /// `align` (includecore.ml:377-385): the members of both lined up in `aligned`,
-    /// and whether those that both have are in another order. 1 step a member; the
-    /// tables are made only when some name differs.
-    fn align(&mut self) -> bool {
-        let (own, wanted) = (&self.have.members, &self.want.members);
-        let in_place = own.len() == wanted.len()
-            && own.iter().zip(wanted).all(|(have, want)| {
+/// `align` (includecore.ml:377-385): the members of both ranges lined up
+/// in `aligned`, by their positions in these,
+/// and whether those that both have are in another order. 1 step a member; the
+/// tables are made only when some name differs.
+fn align(
+    own: &[MemberRow],
+    wanted: &[MemberRow],
+    [have, want]: [Range<u32>; 2],
+    aligned: &mut Vec<Aligned>,
+) -> bool {
+    let own = &own[have.start as usize..have.end as usize];
+    let wanted = &wanted[want.start as usize..want.end as usize];
+    let in_place = own.len() == wanted.len()
+        && own.iter().zip(wanted).all(|(have, want)| {
+            #[cfg(test)]
+            super::steps::tick();
+            have.name == want.name
+        });
+    if in_place {
+        let pairs = (0..own.len() as u32).map(|at| Aligned::Both { have: at, want: at });
+        aligned.extend(pairs);
+        return false;
+    }
+    align_by_name(own, wanted, aligned)
+}
+
+/// `align_by_name` (includecore.ml:314-374). The entries the other side lacks fall
+/// into gaps, each after a member both have, or at the start. A gap with as many
+/// of them on each side holds renamings, in order. 4 steps a member.
+#[cold]
+fn align_by_name(own: &[MemberRow], wanted: &[MemberRow], aligned: &mut Vec<Aligned>) -> bool {
+    let table = |names: &mut dyn Iterator<Item = Name>| -> HashMap<u32, u32> {
+        names
+            .enumerate()
+            .map(|(at, name)| {
                 #[cfg(test)]
                 super::steps::tick();
-                have.name == want.name
-            });
-        if in_place {
-            let pairs = (0..own.len() as u32).map(|at| Aligned::Both { have: at, want: at });
-            self.aligned.extend(pairs);
-            return false;
+                (name.0, at as u32)
+            })
+            .collect()
+    };
+    let in_have = table(&mut own.iter().map(|member| member.name));
+    let in_want = table(&mut wanted.iter().map(|member| member.name));
+    // By the name before the gap, the members in it.
+    let gaps = |names: &mut dyn Iterator<Item = Name>, other: &HashMap<u32, u32>| {
+        let mut found: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut gap = NONE;
+        for (at, name) in names.enumerate() {
+            #[cfg(test)]
+            super::steps::tick();
+            match other.contains_key(&name.0) {
+                true => gap = name.0,
+                false => found.entry(gap).or_default().push(at as u32),
+            }
         }
-        self.align_by_name()
-    }
-
-    /// `align_by_name` (includecore.ml:314-374). The entries the other side lacks fall
-    /// into gaps, each after a member both have, or at the start. A gap with as many
-    /// of them on each side holds renamings, in order. 4 steps a member.
-    #[cold]
-    fn align_by_name(&mut self) -> bool {
-        let (own, wanted) = (&self.have.members, &self.want.members);
-        let table = |names: &mut dyn Iterator<Item = Name>| -> HashMap<u32, u32> {
-            names
-                .enumerate()
-                .map(|(at, name)| {
-                    #[cfg(test)]
-                    super::steps::tick();
-                    (name.0, at as u32)
-                })
-                .collect()
+        found
+    };
+    let have_gaps = gaps(&mut own.iter().map(|member| member.name), &in_want);
+    let want_gaps = gaps(&mut wanted.iter().map(|member| member.name), &in_have);
+    // By wanted member, the one it renames; by member of the unit, whether it is.
+    let mut renames = vec![NONE; wanted.len()];
+    let mut renamed = vec![false; own.len()];
+    for (gap, want) in &want_gaps {
+        let Some(have) = have_gaps.get(gap).filter(|have| have.len() == want.len()) else {
+            continue;
         };
-        let in_have = table(&mut own.iter().map(|member| member.name));
-        let in_want = table(&mut wanted.iter().map(|member| member.name));
-        // By the name before the gap, the members in it.
-        let gaps = |names: &mut dyn Iterator<Item = Name>, other: &HashMap<u32, u32>| {
-            let mut found: HashMap<u32, Vec<u32>> = HashMap::new();
-            let mut gap = NONE;
-            for (at, name) in names.enumerate() {
-                #[cfg(test)]
-                super::steps::tick();
-                match other.contains_key(&name.0) {
-                    true => gap = name.0,
-                    false => found.entry(gap).or_default().push(at as u32),
-                }
-            }
-            found
-        };
-        let have_gaps = gaps(&mut own.iter().map(|member| member.name), &in_want);
-        let want_gaps = gaps(&mut wanted.iter().map(|member| member.name), &in_have);
-        // By wanted member, the one it renames; by member of the unit, whether it is.
-        let mut renames = vec![NONE; wanted.len()];
-        let mut renamed = vec![false; own.len()];
-        for (gap, want) in &want_gaps {
-            let Some(have) = have_gaps.get(gap).filter(|have| have.len() == want.len()) else {
-                continue;
-            };
-            for (&have, &want) in have.iter().zip(want) {
-                renames[want as usize] = have;
-                renamed[have as usize] = true;
-            }
+        for (&have, &want) in have.iter().zip(want) {
+            renames[want as usize] = have;
+            renamed[have as usize] = true;
         }
-        let (mut last, mut reordered) = (0, false);
-        for (want, member) in wanted.iter().enumerate() {
-            let want = want as u32;
-            self.aligned.push(match in_have.get(&member.name.0) {
-                Some(&have) => {
-                    reordered |= have < last;
-                    last = have;
-                    Aligned::Both { have, want }
-                }
-                None => match renames[want as usize] {
-                    NONE => Aligned::OnlyWanted { want },
-                    have => Aligned::Renamed { have, want },
-                },
-            });
-        }
-        for (have, member) in own.iter().enumerate() {
-            if !in_want.contains_key(&member.name.0) && !renamed[have] {
-                self.aligned.push(Aligned::OnlyHave { have: have as u32 });
-            }
-        }
-        reordered
     }
+    let (mut last, mut reordered) = (0, false);
+    for (want, member) in wanted.iter().enumerate() {
+        let want = want as u32;
+        aligned.push(match in_have.get(&member.name.0) {
+            Some(&have) => {
+                reordered |= have < last;
+                last = have;
+                Aligned::Both { have, want }
+            }
+            None => match renames[want as usize] {
+                NONE => Aligned::OnlyWanted { want },
+                have => Aligned::Renamed { have, want },
+            },
+        });
+    }
+    for (have, member) in own.iter().enumerate() {
+        if !in_want.contains_key(&member.name.0) && !renamed[have] {
+            aligned.push(Aligned::OnlyHave { have: have as u32 });
+        }
+    }
+    reordered
 }

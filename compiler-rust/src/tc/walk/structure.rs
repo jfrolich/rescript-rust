@@ -17,9 +17,9 @@ use super::super::unit::{
     Built, Group, Item, Items, ModuleForm, built_module, is_signature, scan_group,
 };
 use super::super::{Declined, Stop, foreign};
+use super::attributes::Messages;
 use super::expr::UNIT;
 use super::typetexp::AnnotState;
-use super::attributes::Messages;
 use super::{
     BoundLens, ErrorKind, FixedRow, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker,
 };
@@ -541,7 +541,8 @@ impl<'a> Walker<'a> {
     /// The scope of the attributes of a module expression (1257).
     fn open_module_expression(&mut self, node: ModExprIdx) -> Result<(), Stop> {
         let attributes = &self.annot.arena.get_mod_expr(node).pmod_attributes;
-        self.annot.open_warnings(attributes, Messages::Say)
+        self.annot.open_warnings(attributes, Messages::Say)?;
+        Ok(())
     }
 
     /// The end of [`Walker::open_module_expression`].
@@ -616,17 +617,7 @@ impl<'a> Walker<'a> {
             }
             _ => self.annot.find_path(Namespace::ModuleType, path, loc),
         };
-        let found = match found {
-            Err(Stop::Error) => {
-                let unbound = self.annot.st.unbound.expect("written with the error");
-                let kind = match unbound.error.kind {
-                    PathErrorKind::Unbound => ErrorKind::UnboundModuleType,
-                    _ => ErrorKind::UnboundModule,
-                };
-                return Err(self.refuse(kind, unbound.loc, unbound.error.word()));
-            }
-            found => found?,
-        };
+        let found = found.map_err(|refusal| self.annotation_refused(refusal))?;
         let AnnotState {
             modules, foreign, ..
         } = &mut *self.annot.st;
@@ -678,7 +669,7 @@ impl<'a> Walker<'a> {
     /// The components of the path of a module into `AnnotState::path`. 1 step each.
     fn spell_module(&mut self, lid: &Loc<LidentIdx>) -> Result<(), Stop> {
         let path = self.annot.arena.get_longident(lid.txt);
-        self.annot.spell(path)
+        self.annot.spell(path).map_err(Stop::Declined)
     }
 
     /// The error of the path of a module.

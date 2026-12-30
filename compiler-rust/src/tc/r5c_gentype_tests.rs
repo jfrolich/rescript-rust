@@ -166,14 +166,11 @@ const VALUES: &[&str] = &[
 fn an_annotated_unit_compiles_as_todays() {
     let _alone = alone();
     let library = library();
-    // A value that is coerced is no form of the new checker yet.
-    let (old, new): (Vec<&str>, Vec<&str>) = VALUES.iter().partition(|text| text.contains(":>"));
     for opens in [&[][..], &["Far"][..]] {
         let options = gentyped(opens);
         annotated(&library, &options, DECLARED, Road::New);
         annotated(&library, &options, EXTERNALS, Road::New);
-        annotated(&library, &options, &new, Road::New);
-        annotated(&library, &options, &old, Road::Old);
+        annotated(&library, &options, VALUES, Road::New);
     }
     // `t` is that of `Far` in the first, that of the unit in the second.
     let hidden = "@genType.import(\"./m\") external f: t => t = \"f\"\n\
@@ -686,10 +683,10 @@ fn an_annotated_unit_with_a_missing_form_takes_the_old_road() {
     let _alone = alone();
     let library = library();
     let texts = [
-        "@genType let x = 1\nlet y = (z: [#a]) => (z :> [#a | #b])",
-        "@genType let y = (z: [#a]) => (z :> [#a | #b])",
+        "type t = A | B\n@genType let x = 1\nlet y = z => switch z { | ...t => 1 }",
+        "type t = A | B\n@genType let y = z => switch z { | ...t => 1 }",
         // The checker declines it.
-        "@genType type t = C({x: int})",
+        "@genType type t = ..",
     ];
     annotated(&library, &gentyped(&[]), &texts, Road::Old);
 }
