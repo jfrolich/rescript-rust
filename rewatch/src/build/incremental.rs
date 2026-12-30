@@ -61,6 +61,8 @@ pub struct PackageRecord {
     pub clean: bool,
     /// Each module's recorded source paths, sorted.
     pub sources: AHashMap<String, Vec<PathBuf>>,
+    /// See [`state_db::META_COMPILED_UNOWNED`].
+    pub compiled_unowned: AHashSet<String>,
 }
 
 impl PackageRecord {
@@ -73,10 +75,16 @@ impl PackageRecord {
         for paths in sources.values_mut() {
             paths.sort();
         }
+        let compiled_unowned = state
+            .meta
+            .get(state_db::META_COMPILED_UNOWNED)
+            .map(|modules| modules.lines().map(str::to_string).collect())
+            .unwrap_or_default();
         Self {
             state,
             clean,
             sources,
+            compiled_unowned,
         }
     }
 }
@@ -195,6 +203,150 @@ impl UnitDigests {
             .insert(module_name.to_string(), computed.clone());
         computed
     }
+}
+
+/// The modules of the package to record as compiled by a build that does not
+/// own it: such a build reports none of the package's warnings and turns none
+/// into errors, so the next build that owns the package compiles them again
+/// (see [`owner_must_compile`]). So are those it only parsed whose parse
+/// warnings, which depend on the package's warning settings, came out
+/// different. A build that owns the package leaves none.
+/// Cost: O(modules compiled + parse warnings + modules recorded so before), no
+/// more than one lookup when the build owns the package.
+fn compiled_unowned(
+    build_state: &BuildCommandState,
+    package_name: &str,
+    previous: Option<&PackageRecord>,
+    parse_warnings: &BTreeMap<String, String>,
+) -> String {
+    if build_state
+        .get_package(package_name)
+        .is_none_or(|package| package.is_local_dep)
+    {
+        return String::new();
+    }
+    let compiled = build_state.compiled_modules.iter().filter(|module_name| {
+        build_state
+            .get_module(module_name)
+            .is_some_and(|module| module.package_name == package_name)
+    });
+    let before = previous
+        .into_iter()
+        .flat_map(|record| &record.compiled_unowned);
+    let recorded = previous.map(|record| &record.state.parse_warnings);
+    let reparsed = recorded
+        .into_iter()
+        .flatten()
+        .chain(parse_warnings)
+        .filter(|(key, _)| {
+            recorded.and_then(|recorded| recorded.get(*key)) != parse_warnings.get(*key)
+        })
+        .map(|(key, _)| {
+            key.rsplit_once(':')
+                .map_or(key.as_str(), |(module_name, _)| module_name)
+        });
+    let mut modules: Vec<&str> = compiled
+        .chain(before)
+        .map(String::as_str)
+        .chain(reparsed)
+        .collect();
+    modules.sort_unstable();
+    modules.dedup();
+    modules.join("\n")
+}
+
+/// Whether this build owns `module` and the last build that compiled it did
+/// not (see [`compiled_unowned`]). Cost: O(1).
+fn owner_must_compile(build_state: &BuildCommandState, module_name: &str) -> bool {
+    let (Some(previous), Some(module)) = (
+        build_state.previous_in_process.as_ref(),
+        build_state.get_module(module_name),
+    ) else {
+        return false;
+    };
+    previous
+        .packages
+        .get(&module.package_name)
+        .is_some_and(|record| record.compiled_unowned.contains(module_name))
+        && build_state
+            .get_package(&module.package_name)
+            .is_some_and(|package| package.is_local_dep)
+}
+
+/// A package's record about to be written.
+pub struct RecordToWrite<'a> {
+    pub package: &'a Package,
+    /// The record it replaces.
+    pub previous: &'a PackageState,
+    pub new: PackageState,
+    /// Whether the two differ.
+    pub changed: bool,
+}
+
+impl<'a> RecordToWrite<'a> {
+    pub fn new(package: &'a Package, previous: &'a PackageState, new: PackageState) -> Self {
+        let changed = state_db::differs(previous, &new);
+        Self {
+            package,
+            previous,
+            new,
+            changed,
+        }
+    }
+
+    fn id(&self) -> Option<&str> {
+        let meta = if self.changed {
+            &self.new.meta
+        } else {
+            &self.previous.meta
+        };
+        meta.get(state_db::META_RECORD_ID).map(String::as_str)
+    }
+
+    fn renew_id(&mut self) {
+        let id = state_db::new_record_id();
+        self.new
+            .meta
+            .insert(state_db::META_RECORD_ID.to_string(), id);
+        self.changed = true;
+    }
+}
+
+/// Give every record that changed a new id, and let the root package's
+/// record name the ids of all of them as this build leaves them. The next
+/// build of this root then sees by one comparison whether another build
+/// wrote a record in between (see [`records_are_of_one_build`]): each package
+/// has a record of its own, and a build started in one of the packages, or in
+/// another project that uses it, writes only the packages it can see.
+///
+/// The root's record is written again only when the ids differ from those it
+/// names, so a build that follows no other one writes nothing for this.
+/// Cost: O(p log p) for p packages.
+pub fn seal_records(records: &mut [RecordToWrite<'_>]) {
+    for record in records.iter_mut().filter(|record| record.changed) {
+        record.renew_id();
+    }
+    let Some(root) = records.iter().position(|record| record.package.is_root) else {
+        return;
+    };
+    let ids = |records: &[RecordToWrite<'_>]| {
+        records_digest(
+            records
+                .iter()
+                .map(|record| (record.package.name.as_str(), record.id())),
+        )
+    };
+    if !records[root].changed {
+        if records[root].previous.meta.get(META_RECORDS) == Some(&ids(records)) {
+            return;
+        }
+        records[root].renew_id();
+    }
+    let digest = ids(records);
+    records[root]
+        .new
+        .meta
+        .insert(META_RECORDS.to_string(), digest);
 }
 
 /// The build record to save for `package` after this build. `stored` is the
@@ -461,6 +613,10 @@ pub fn current_record(
         .filter(|(_, (package, _))| package == package_name)
         .map(|(key, (_, text))| (key.clone(), text.clone()))
         .collect::<BTreeMap<_, _>>();
+    let unowned = compiled_unowned(build_state, package_name, previous, &record.parse_warnings);
+    record
+        .meta
+        .insert(state_db::META_COMPILED_UNOWNED.to_string(), unowned);
     if let Some(package) = build_state.get_package(package_name) {
         let sources = if record.partial {
             &stored.sources
@@ -1350,7 +1506,7 @@ fn module_inputs(build_state: &mut BuildCommandState) -> AHashMap<String, Module
 fn compute_module_inputs(build_state: &BuildCommandState) -> AHashMap<String, ModuleInputs> {
     let previous = build_state.previous_in_process.as_ref();
     let root_config = build_state.get_root_config();
-    let root = BuildRoot::of(root_config);
+    let root = BuildRoot::of(root_config, build_state.source_map_command);
     // The packages this root last built with the configuration it has now.
     let configured: AHashSet<&String> = previous
         .into_iter()
@@ -1445,7 +1601,10 @@ fn compiled_elsewhere<'a>(
 /// read, and every JavaScript output still exists. The saved warnings are then
 /// restored for reporting.
 pub fn everything_up_to_date(build_state: &mut BuildCommandState) -> bool {
-    if build_state.previous_in_process.is_none() || !build_state.deleted_modules.is_empty() {
+    if build_state.previous_in_process.is_none()
+        || !build_state.deleted_modules.is_empty()
+        || !records_are_of_one_build(build_state)
+    {
         return false;
     }
     let inputs = module_inputs(build_state);
@@ -1453,6 +1612,7 @@ pub fn everything_up_to_date(build_state: &mut BuildCommandState) -> bool {
         *inputs == ModuleInputs::AsRead
             && recorded_by_clean_build(build_state, module_name)
             && !has_unreplayable_warnings(build_state, module_name)
+            && !owner_must_compile(build_state, module_name)
     });
     if up_to_date {
         restore_warnings(build_state, &|_| true);
@@ -1499,7 +1659,8 @@ pub fn plan(build_state: &mut BuildCommandState) {
     // modules, every recorded import is consistent: it names an existing
     // module, with that module's recorded digest (the build compiled or
     // verified every module whose imports changed). Only a build after a
-    // failed one, or with modules added or removed, compares them.
+    // failed one, after a build started elsewhere that wrote some of the
+    // packages, or with modules added or removed, compares them.
     let check_imports = !imports_consistent(build_state);
     let digests = if check_imports {
         recorded_digests(build_state)
@@ -1541,6 +1702,7 @@ pub fn plan(build_state: &mut BuildCommandState) {
             || references_new_module
             || import_removed
             || unreplayable_warnings
+            || owner_must_compile(build_state, module_name)
             || located
         {
             stale.insert(module_name.clone());
@@ -1645,6 +1807,51 @@ fn module_set_digest(build_state: &BuildCommandState) -> String {
     hasher.finalize().to_hex()[..16].to_string()
 }
 
+/// The metadata key, in the root package's record, of the [`records_digest`]
+/// the last build of this root left.
+const META_RECORDS: &str = "records";
+
+/// A digest of the records of a build: each package's name with the id of
+/// its record. Cost: O(p log p) for p packages.
+fn records_digest<'a>(records: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> String {
+    let mut records: Vec<_> = records.collect();
+    records.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    for (package, id) in records {
+        for part in [package, "\t", id.unwrap_or_default(), "\n"] {
+            hasher.update(part.as_bytes());
+        }
+    }
+    hasher.finalize().to_hex()[..32].to_string()
+}
+
+/// The metadata of the root package's record.
+fn root_meta(build_state: &BuildCommandState) -> Option<&BTreeMap<String, String>> {
+    let root = build_state
+        .packages
+        .values()
+        .find(|package| package.is_root)?;
+    let previous = build_state.previous_in_process.as_ref()?;
+    Some(&previous.packages.get(&root.name)?.state.meta)
+}
+
+/// Whether every package's record is as the last build of this root left it
+/// (see [`seal_records`]). When it is not, a build started in one of the
+/// packages, or in another project, wrote some: each record is right about
+/// its own package, but the imports in the others may name what that package
+/// no longer publishes. Cost: O(p log p) for p packages.
+fn records_are_of_one_build(build_state: &BuildCommandState) -> bool {
+    let Some(previous) = build_state.previous_in_process.as_ref() else {
+        return false;
+    };
+    let ids = build_state.packages.keys().map(|package_name| {
+        let record = previous.packages.get(package_name);
+        let id = record.and_then(|record| record.state.meta.get(state_db::META_RECORD_ID));
+        (package_name.as_str(), id.map(String::as_str))
+    });
+    root_meta(build_state).and_then(|meta| meta.get(META_RECORDS)) == Some(&records_digest(ids))
+}
+
 /// Whether another build wrote the record of a package since this build state
 /// read it: a watcher keeps the records it read between its builds. Ask it
 /// under the locks of the packages, or the answer may be old at once.
@@ -1657,8 +1864,8 @@ pub fn recorded_elsewhere(build_state: &BuildCommandState) -> bool {
 }
 
 /// Whether the previous build left every recorded import consistent (see
-/// `plan`): it finished without errors in every package of this build, and
-/// built the same modules.
+/// `plan`): it finished without errors in every package of this build, built
+/// the same modules, and no other build wrote a package since.
 fn imports_consistent(build_state: &BuildCommandState) -> bool {
     let Some(previous) = build_state.previous_in_process.as_ref() else {
         return false;
@@ -1669,13 +1876,10 @@ fn imports_consistent(build_state: &BuildCommandState) -> bool {
             .get(package_name)
             .is_some_and(|record| record.clean)
     });
-    let root_meta = build_state
-        .packages
-        .values()
-        .find(|package| package.is_root)
-        .and_then(|root| previous.packages.get(&root.name))
-        .map(|record| &record.state.meta);
-    all_clean && root_meta.and_then(|meta| meta.get(META_MODULE_SET)) == Some(&module_set_digest(build_state))
+    all_clean
+        && root_meta(build_state).and_then(|meta| meta.get(META_MODULE_SET))
+            == Some(&module_set_digest(build_state))
+        && records_are_of_one_build(build_state)
 }
 
 /// Every module's recorded interface digest, from the record of the package it

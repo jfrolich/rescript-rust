@@ -8,7 +8,7 @@
 
 use super::packages::Package;
 use super::state_db::PackageState;
-use crate::config::{Config, PackageSpec};
+use crate::config::{Config, PackageSpec, SourceMapCommand};
 use crate::helpers::{self, StrippedVerbatimPath};
 use ahash::AHashSet;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,14 +68,32 @@ pub struct BuildRoot {
     /// the same root. The file itself can be a link to one that several
     /// projects share, and each of them is a root.
     path: PathBuf,
+    /// See [`Root::hash`].
     hash: String,
     /// Its output layouts, one a line.
     layouts: String,
 }
 
+/// A digest of the arguments that a root has all packages compiled with, but
+/// for the warnings: two roots with the same outputs and other arguments write
+/// other text to them. Cost: O(package specs).
+fn arguments_digest(config: &Config, command: SourceMapCommand) -> String {
+    let mut arguments: Vec<String> = Vec::new();
+    for spec in config.get_package_specs() {
+        arguments.push(spec.module.as_str().to_string());
+        arguments.push(OutputLayout::of(config, &spec).encode());
+    }
+    arguments.extend(config.get_jsx_args());
+    arguments.extend(config.get_jsx_module_args());
+    arguments.extend(config.get_jsx_preserve_args());
+    arguments.extend(config.get_experimental_features_args());
+    arguments.extend(config.get_source_map_args(command));
+    blake3::hash(arguments.join("\n").as_bytes()).to_hex()[..16].to_string()
+}
+
 impl BuildRoot {
     /// Cost: O(package specs), and one look for the real path of the folder.
-    pub fn of(config: &Config) -> Self {
+    pub fn of(config: &Config, command: SourceMapCommand) -> Self {
         let layouts: Vec<String> = config
             .get_package_specs()
             .iter()
@@ -85,7 +103,7 @@ impl BuildRoot {
             path: real_folder(&config.path),
             hash: config
                 .content_hash
-                .map(|hash| hash.to_hex().to_string())
+                .map(|hash| format!("{} {}", hash.to_hex(), arguments_digest(config, command)))
                 .unwrap_or_default(),
             layouts: layouts.join("\n"),
         }
@@ -104,8 +122,10 @@ fn real_folder(file: &Path) -> PathBuf {
 /// What one root compiles the package to, as recorded.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Root {
-    /// The hash of the text of its configuration at its last build. Empty when
-    /// the record was cleaned since, and for former roots.
+    /// What it was at its last build: the hash of the text of its
+    /// configuration, a space, and the digest of the arguments it gave
+    /// ([`arguments_digest`]: a watch can have others than a build). Empty when
+    /// its files may not be of that any more, and for former roots.
     pub hash: String,
     /// Its output layouts, one a line.
     pub layouts: String,
@@ -116,6 +136,23 @@ pub struct Root {
     /// (`PackageState::texts`). `None` while the record is as this
     /// root left it.
     pub texts: Option<String>,
+}
+
+impl Root {
+    /// Whether `root` writes other text to a file of this one. Which of the
+    /// files it wrote is not recorded, so this root compiles them all again.
+    /// Cost: O(layouts of both).
+    fn is_overwritten_by(&self, root: &BuildRoot) -> bool {
+        let arguments = |hash: &str| {
+            hash.rsplit_once(' ')
+                .map(|(_, arguments)| arguments.to_string())
+        };
+        arguments(&self.hash) != arguments(&root.hash)
+            && self
+                .layouts
+                .lines()
+                .any(|layout| root.layouts.lines().any(|other| other == layout))
+    }
 }
 
 /// The roots that built a package.
@@ -174,6 +211,9 @@ impl Roots {
         let own = key(package, root);
         for (key, row) in &mut self.rows {
             if *key == own {
+                row.texts = None;
+            } else if !row.hash.is_empty() && row.is_overwritten_by(root) {
+                row.hash.clear();
                 row.texts = None;
             } else if !row.hash.is_empty() && row.texts.is_none() {
                 let texts: Vec<String> = record.texts().map(|(_, text)| text).collect();
@@ -373,13 +413,21 @@ mod tests {
     }
 
     fn root(folder: &Path, module: &str, in_source: bool, suffix: &str) -> BuildRoot {
-        BuildRoot::of(&config(
-            folder,
-            &format!(
-                r#"{{"name": "r", "suffix": "{suffix}",
-                    "package-specs": {{"module": "{module}", "in-source": {in_source}}}}}"#
-            ),
-        ))
+        root_with(folder, module, in_source, suffix, "")
+    }
+
+    fn root_with(
+        folder: &Path,
+        module: &str,
+        in_source: bool,
+        suffix: &str,
+        more: &str,
+    ) -> BuildRoot {
+        let text = format!(
+            r#"{{"name": "r", "suffix": "{suffix}",
+                "package-specs": {{"module": "{module}", "in-source": {in_source}}}{more}}}"#
+        );
+        BuildRoot::of(&config(folder, &text), SourceMapCommand::Build)
     }
 
     fn source(package: &Package, name: &str) -> PathBuf {
@@ -485,6 +533,88 @@ mod tests {
         assert_eq!(roots.rows.len(), 1, "{:?}", roots.rows.keys());
     }
 
+    /// Two roots with one layout go away, the second with fewer sources: the
+    /// files of both are known.
+    #[test]
+    fn former_roots_of_one_layout_keep_the_sources_of_both() {
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
+        let (a, b) = (source(&p, "A.res"), source(&p, "B.res"));
+        let mut roots = Roots::default();
+        for (name, sources) in [
+            ("first", vec![a.as_path(), &b]),
+            ("second", vec![a.as_path()]),
+        ] {
+            let gone = dir.join(name);
+            roots = roots.after_build(&p, &root(&gone, "esmodule", true, ".mjs"), &sources);
+            fs::remove_file(gone.join("rescript.json")).unwrap();
+            let living = root(&dir.join("third"), "commonjs", true, ".cjs");
+            roots = roots.after_build(&p, &living, &[&a]);
+        }
+        assert_eq!(outputs(&roots, &p), ["src/A.cjs", "src/A.mjs", "src/B.mjs"]);
+    }
+
+    /// Two roots with the same files and other arguments: when one compiled,
+    /// the files are its own. With other files, or with the same arguments,
+    /// each keeps what it knows.
+    #[test]
+    fn a_root_that_writes_other_text_to_the_same_files_makes_the_other_compile() {
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
+        let a = source(&p, "A.res");
+        let first = root(&dir.join("first"), "esmodule", true, ".js");
+        let others = [
+            (root(&dir.join("same"), "esmodule", true, ".js"), true),
+            (root(&dir.join("format"), "commonjs", true, ".js"), false),
+            (
+                root_with(
+                    &dir.join("jsx"),
+                    "esmodule",
+                    true,
+                    ".js",
+                    r#", "jsx": {"version": 4, "preserve": true}"#,
+                ),
+                false,
+            ),
+            (
+                root_with(
+                    &dir.join("maps"),
+                    "esmodule",
+                    true,
+                    ".js",
+                    r#", "sourceMap": {"enabled": "always", "mode": "linked"}"#,
+                ),
+                false,
+            ),
+            (root(&dir.join("files"), "commonjs", true, ".cjs"), true),
+        ];
+        let record = PackageState::default();
+        for (index, (other, kept)) in others.iter().enumerate() {
+            let mut roots =
+                Roots::default()
+                    .after_build(&p, &first, &[&a])
+                    .after_build(&p, other, &[&a]);
+            roots.taken_over(&p, other, &record);
+            assert_eq!(roots.configured_as(&p, &first), *kept, "root {index}");
+            assert!(roots.configured_as(&p, other), "root {index}");
+        }
+    }
+
+    /// A watch can have source maps that a build does not.
+    #[test]
+    fn the_arguments_are_those_of_the_command() {
+        let (_temp, dir) = folder();
+        let p = package(&dir.join("p"), "");
+        let a = source(&p, "A.res");
+        let text = r#"{"name": "r", "sourceMap": {"enabled": "dev", "mode": "linked"}}"#;
+        let config = config(&dir.join("r"), text);
+        let build = BuildRoot::of(&config, SourceMapCommand::Build);
+        let watch = BuildRoot::of(&config, SourceMapCommand::Watch);
+        let roots = Roots::default().after_build(&p, &build, &[&a]);
+        assert!(roots.configured_as(&p, &build));
+        assert!(!roots.configured_as(&p, &watch));
+    }
+
     #[test]
     fn a_configuration_that_cannot_be_read_is_not_gone() {
         let (_temp, dir) = folder();
@@ -535,15 +665,25 @@ mod tests {
         let a = source(&p, "A.res");
         let first = root(&dir.join("first"), "esmodule", true, ".mjs");
         symlink(dir.join("first"), dir.join("link")).unwrap();
-        let linked = BuildRoot::of(&Config::new(&dir.join("link/rescript.json")).unwrap());
+        let linked = BuildRoot::of(
+            &Config::new(&dir.join("link/rescript.json")).unwrap(),
+            SourceMapCommand::Build,
+        );
         let roots = Roots::default().after_build(&p, &first, &[&a]);
         assert!(roots.configured_as(&p, &linked));
         assert_eq!(roots.after_build(&p, &linked, &[&a]), roots);
 
         // Two roots with one configuration file between them are two.
         fs::create_dir(dir.join("second")).unwrap();
-        symlink(dir.join("first/rescript.json"), dir.join("second/rescript.json")).unwrap();
-        let second = BuildRoot::of(&Config::new(&dir.join("second/rescript.json")).unwrap());
+        symlink(
+            dir.join("first/rescript.json"),
+            dir.join("second/rescript.json"),
+        )
+        .unwrap();
+        let second = BuildRoot::of(
+            &Config::new(&dir.join("second/rescript.json")).unwrap(),
+            SourceMapCommand::Build,
+        );
         assert_eq!(roots.after_build(&p, &second, &[&a]).rows.len(), 2);
     }
 }

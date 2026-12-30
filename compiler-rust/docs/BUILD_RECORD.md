@@ -51,7 +51,8 @@ the one that was read:
   equality. An output that is newer than a source proves nothing, because a
   source can be saved while it is compiled, and a file can be replaced by an
   older one;
-- the configuration of the root package, by the hash of its text. The record
+- the configuration of the root package, by the hash of its text and of the
+  arguments it gives, which can differ between a build and a watch. The record
   has one for each root that built the package (`roots`). A root that is new or
   has another text compiles the package again and cleans nothing: the outputs
   of the other roots are in the same folders.
@@ -104,6 +105,23 @@ between its builds reads the records without a lock.
 A check takes no lock: it writes nothing and must not wait for a build. Before
 it reports anything it compares the ids of the records it read, and starts
 again, at most three times, when another build wrote one meanwhile.
+
+A build that starts in one of the packages of a workspace, or in another project,
+writes the records of the packages it can see. The imports in the others then
+name interfaces that are no longer there. The record of the root package has a
+digest of the ids that its last build left (`records`). Another digest makes the
+next build compare all recorded imports, once. A build that no other one came
+between compares none and writes nothing for it.
+
+A build shows no warnings of a package it does not own (one in `node_modules`),
+and makes none of them errors. The record names the modules such a build
+compiled (`compiled_unowned`), and the next build that owns the package compiles
+them again.
+
+Two roots with the same output files can give other arguments: JSX, source maps,
+experimental features. The hash of a root has a digest of them, and a build that
+writes other text to the files of another root clears the hash of that one, which
+compiles the package again.
 
 Where the JavaScript of a module goes is the root's to say, so an interface
 digest leaves it out, and a stored interface that is loaded gets it from the root

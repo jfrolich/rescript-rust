@@ -479,9 +479,6 @@ fn initialize_build_with_mode(
     }
     phase_mark("init:packages-make");
 
-    let source_map_args = project_context
-        .get_root_config()
-        .get_source_map_args(source_map_command);
     if !check_only {
         packages
             .par_iter()
@@ -491,17 +488,15 @@ fn initialize_build_with_mode(
     // A build cleans the packages another compiler or configuration built.
     // A check writes nothing, so it leaves them and reads no record of theirs.
     let (compiler_check, unreadable_records) = if check_only {
-        let mismatched =
-            compiler_info::mismatched_packages(&packages, &compiler, &source_map_args, &metas)
-                .into_iter()
-                .map(|package| package.name.clone())
-                .collect();
+        let mismatched = compiler_info::mismatched_packages(&packages, &compiler, &metas)
+            .into_iter()
+            .map(|package| package.name.clone())
+            .collect();
         (None, mismatched)
     } else {
         let check = compiler_info::verify_compiler_info_with(
             &packages,
             &compiler,
-            &source_map_args,
             &metas,
         );
         (Some(check), ahash::AHashSet::new())

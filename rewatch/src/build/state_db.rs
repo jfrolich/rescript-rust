@@ -204,9 +204,9 @@ impl PackageState {
     /// Which text the recorded compile of each module was of: the module after
     /// a digest of the paths and times of its sources and of whether it
     /// compiled. A module that moved keeps its time, and those that import it
-    /// name its new path. Whether its interface
-    /// changed is not kept, so all that import it count as compiled elsewhere too
-    /// (see `incremental::compiled_elsewhere`).
+    /// name its new path. Whether its interface changed is not kept, so all that
+    /// import it count as compiled elsewhere too (see
+    /// `incremental::compiled_elsewhere`).
     /// Cost: O(modules and sources of the package).
     pub fn texts(&self) -> impl Iterator<Item = (&String, String)> {
         let mut paths: AHashMap<&String, Vec<&Path>> = AHashMap::new();
@@ -431,12 +431,17 @@ const META_GENTYPE: &str = "gentype_extension";
 /// record, so an unchanged id says that no other build wrote it since it was
 /// read. A start time cannot say that: two builds can start in one clock tick,
 /// or with the clock set back.
-const META_RECORD_ID: &str = "record_id";
+pub const META_RECORD_ID: &str = "record_id";
+
+/// The modules last compiled by a build that does not own the package (see
+/// `packages::Package::is_local_dep`), one per line.
+pub const META_COMPILED_UNOWNED: &str = "compiled_unowned";
 
 /// An id no other record has: 128 bits. It stays in the build state, which is
-/// not published, and enters no digest of an interface or of an output.
+/// not published, and enters only the digest of the ids in the root package's
+/// record (`incremental::seal_records`), no digest of an interface or output.
 /// Cost: O(1).
-fn new_record_id() -> String {
+pub fn new_record_id() -> String {
     use std::hash::BuildHasher;
     // A thread's first `RandomState` has 128 bits from the system's random
     // source as its keys, and each later one other keys counted up from those.
@@ -796,6 +801,31 @@ pub fn write_meta(package: &Package, entries: &[(&str, String)]) {
     }
 }
 
+/// Whether [`write_record`] has anything to write: `new` differs from
+/// `previous`, the record it replaces. Cost: O(rows of the record), or O(rows
+/// that changed) for a partial one.
+pub fn differs(previous: &PackageState, new: &PackageState) -> bool {
+    let partial = new.partial;
+    let rows_unchanged = if partial {
+        new.sources.is_empty() && new.modules.is_empty() && new.deps.is_empty()
+    } else {
+        previous.sources == new.sources
+            && previous.modules == new.modules
+            && previous.deps == new.deps
+    };
+    // A partial record of a build that changed nothing keeps the recorded
+    // build start, so a no-op build writes nothing.
+    !(rows_unchanged
+        && previous.roots == new.roots
+        && previous.parse_warnings == new.parse_warnings
+        && new.reads_updates.is_empty()
+        && new.items_updates.is_empty()
+        && new.interface_updates.is_empty()
+        && new.meta.iter().all(|(key, value)| {
+            previous.meta.get(key) == Some(value) || (partial && key == META_BUILD_STARTED_AT)
+        }))
+}
+
 /// Replace the package's build record with `new`, writing only the rows that
 /// differ from `previous` (what was read at the start of the build). Without
 /// one, as in the retry with source locations, it is compared with what is
@@ -811,26 +841,10 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
             &stored
         }
     };
-    let partial = new.partial;
-    let rows_unchanged = if partial {
-        new.sources.is_empty() && new.modules.is_empty() && new.deps.is_empty()
-    } else {
-        previous.sources == new.sources && previous.modules == new.modules && previous.deps == new.deps
-    };
-    // A partial record of a build that changed nothing keeps the recorded
-    // build start, so a no-op build writes nothing.
-    if rows_unchanged
-        && previous.roots == new.roots
-        && previous.parse_warnings == new.parse_warnings
-        && new.reads_updates.is_empty()
-        && new.items_updates.is_empty()
-        && new.interface_updates.is_empty()
-        && new.meta.iter().all(|(key, value)| {
-            previous.meta.get(key) == Some(value) || (partial && key == META_BUILD_STARTED_AT)
-        })
-    {
+    if !differs(previous, new) {
         return;
     }
+    let partial = new.partial;
     // Encode the rows to set up front, in parallel: the transaction below
     // runs on one thread, and a large package sets ~100k rows.
     let reads: Vec<(&String, String)> = new
@@ -864,7 +878,9 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
                     new.roots.gentype.as_deref().unwrap_or_default()
                 ])?;
             }
-            set_meta.execute(params![META_RECORD_ID, new_record_id()])?;
+            if !new.meta.contains_key(META_RECORD_ID) {
+                set_meta.execute(params![META_RECORD_ID, new_record_id()])?;
+            }
 
             let mut delete_root = tx.prepare("DELETE FROM roots WHERE config = ?1")?;
             let mut set_root = tx.prepare(

@@ -576,28 +576,33 @@ fn collect_stored_warnings_for_modules_not_recompiled(
 ) -> Vec<CompileWarning> {
     // Collect warnings from modules that were not recompiled in this build but still have stored
     // warnings from a previous compilation. This includes ready modules that were in the compile
-    // universe but never scheduled because an earlier module failed.
+    // universe but never scheduled because an earlier module failed. A build that owned the package
+    // may have stored them, so this one shows of them what it shows of its own compiles.
     let mut warnings = Vec::new();
+    let mut collect = |module_name: &String, package_name: &String, stored: &String| {
+        let is_local_dep = build_state
+            .get_package(package_name)
+            .is_none_or(|package| package.is_local_dep);
+        if let Some(warning) = visible_compiler_warnings(stored, is_local_dep) {
+            warnings.push(CompileWarning {
+                module_name: module_name.clone(),
+                package_name: package_name.clone(),
+                warning,
+            });
+        }
+    };
     for (module_name, module) in build_state.modules.iter() {
         if recompiled_modules.contains(module_name) {
             continue;
         }
         if let SourceType::SourceFile(ref source_file) = module.source_type {
             if let Some(ref warning) = source_file.implementation.compile_warnings {
-                warnings.push(CompileWarning {
-                    module_name: module_name.clone(),
-                    package_name: module.package_name.clone(),
-                    warning: warning.clone(),
-                });
+                collect(module_name, &module.package_name, warning);
             }
             if let Some(ref interface) = source_file.interface
                 && let Some(ref warning) = interface.compile_warnings
             {
-                warnings.push(CompileWarning {
-                    module_name: module_name.clone(),
-                    package_name: module.package_name.clone(),
-                    warning: warning.clone(),
-                });
+                collect(module_name, &module.package_name, warning);
             }
         }
     }

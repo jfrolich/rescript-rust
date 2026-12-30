@@ -110,6 +110,7 @@ fi
 ./compile/34-source-map-of-inlined-code.sh &&
 ./compile/35-dynamic-import-waits-for-its-unit.sh &&
 ./compile/35-npm-alias.sh &&
+./compile/36-package-built-alone.sh &&
 ./compile/38-save-during-build.sh &&
 ./compile/39-package-of-two-roots.sh &&
 ./compile/40-record-many-packages.sh &&

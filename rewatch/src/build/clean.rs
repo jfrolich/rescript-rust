@@ -90,26 +90,32 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
     }
     let digests = build::incremental::UnitDigests::of_compiled(build_state);
     crate::build::phase_mark("record-digests");
-    let compiles = build::incremental::CompileRecords::lock(build_state);
-    let source_map_args = build::compiler_info::source_map_args(build_state);
-    let root = BuildRoot::of(build_state.get_root_config());
-    build_state
+    let root = BuildRoot::of(
+        build_state.get_root_config(),
+        build_state.source_map_command,
+    );
+    // What is stored of the packages that this build has no record of: they
+    // were cleaned, or this is the retry with locations.
+    let stored: AHashMap<&String, build::state_db::PackageState> = build_state
         .packages
         .par_iter()
-        .for_each(|(package_name, package)| {
-            let read;
-            let stored = match build_state
-                .previous_in_process
-                .as_ref()
-                .and_then(|previous| previous.packages.get(package_name))
-            {
-                Some(previous) => &previous.state,
-                // The package was cleaned, or this is the retry with locations.
-                None => {
-                    read = build::state_db::read(package).unwrap_or_default();
-                    &read
-                }
-            };
+        .filter(|(package_name, _)| recorded_state(build_state, package_name).is_none())
+        .map(|(package_name, package)| {
+            (
+                package_name,
+                build::state_db::read(package).unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect();
+    let compiles = build::incremental::CompileRecords::lock(build_state);
+    let mut records: Vec<build::incremental::RecordToWrite> = build_state
+        .packages
+        .par_iter()
+        .map(|(package_name, package)| {
+            let stored =
+                recorded_state(build_state, package_name).unwrap_or_else(|| &stored[package_name]);
             let mut record = build::incremental::current_record(
                 build_state,
                 &compiles,
@@ -118,17 +124,32 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
                 &root,
                 stored,
             );
-            if let Some(entries) =
-                build::compiler_info::recorded_entries(build_state, package, &source_map_args)
-            {
+            if let Some(entries) = build::compiler_info::recorded_entries(build_state, package) {
                 for (key, value) in entries {
                     record.meta.insert(key.to_string(), value);
                 }
             }
             remove_obsolete_outputs(package, &stored.roots, &record.roots);
-            build::state_db::write_record(package, Some(stored), &record);
-            drop_in_background(record);
-        });
+            build::incremental::RecordToWrite::new(package, stored, record)
+        })
+        .collect();
+    drop(compiles);
+    build::incremental::seal_records(&mut records);
+    records.into_par_iter().for_each(|record| {
+        if record.changed {
+            build::state_db::write_record(record.package, Some(record.previous), &record.new);
+        }
+        drop_in_background(record.new);
+    });
+}
+
+/// The record of the package that this build started from.
+fn recorded_state<'a>(
+    build_state: &'a BuildCommandState,
+    package_name: &str,
+) -> Option<&'a build::state_db::PackageState> {
+    let previous = build_state.previous_in_process.as_ref()?;
+    Some(&previous.packages.get(package_name)?.state)
 }
 
 /// Drop `value` on a thread of its own. A large package's record takes tens
@@ -200,7 +221,10 @@ pub fn read_previous_in_process_build(
     outputs: PreviousOutputs,
     skip: &AHashSet<String>,
 ) -> usize {
-    let root = BuildRoot::of(build_state.get_root_config());
+    let root = BuildRoot::of(
+        build_state.get_root_config(),
+        build_state.source_map_command,
+    );
     let current = in_process_source_paths(build_state);
     // A check has no lock, and a record is read over several connections: it
     // takes the ids before the first, so a write in between shows afterwards.

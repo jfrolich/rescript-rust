@@ -1,0 +1,1 @@
+- Fix a build in a workspace using stale modules after one of its packages was built on its own, or by another project: the users of the package kept the types and values it had before, so a type error could be missed and the JavaScript be wrong. A package that two projects build with different outputs or JSX settings is now compiled for each.
