@@ -292,6 +292,13 @@ impl Roots {
         }
     }
 
+    /// The rows of the other roots.
+    pub fn without(&self, package: &Package, root: &BuildRoot) -> Self {
+        let mut roots = self.clone();
+        roots.rows.remove(&key(package, root));
+        roots
+    }
+
     /// The rows after a build of `sources` from `root`.
     /// Cost: that of [`Self::without_gone_sources`], and one lookup on disk for
     /// each other root.

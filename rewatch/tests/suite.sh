@@ -179,6 +179,7 @@ fi
 ./clean/04-clean-rebuild-no-compiler-update.sh &&
 ./clean/05-clean-invalid-module-graph.sh &&
 ./clean/06-clean-duplicate-names-across-packages.sh &&
+./clean/07-clean-recorded-outputs.sh &&
 
 # Experimental tests
 ./experimental/01-experimental-features-emit.sh &&
