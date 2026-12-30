@@ -29,6 +29,7 @@ use build_types::*;
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use log::log_enabled;
+use rayon::prelude::*;
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -481,6 +482,11 @@ fn initialize_build_with_mode(
     let source_map_args = project_context
         .get_root_config()
         .get_source_map_args(source_map_command);
+    if !check_only {
+        packages
+            .par_iter()
+            .for_each(|(_, package)| state_db::recover(package));
+    }
     let metas = compiler_info::read_metas(&packages);
     // A build cleans the packages another compiler or configuration built.
     // A check writes nothing, so it leaves them and reads no record of theirs.

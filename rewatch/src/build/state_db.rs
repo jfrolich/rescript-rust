@@ -482,6 +482,38 @@ fn open_existing(path: &Path) -> Option<Connection> {
     (version == SCHEMA_VERSION).then_some(conn)
 }
 
+/// Take back what a build that was killed had written of its record. SQLite
+/// keeps the pages from before in a journal beside the database, and a reader
+/// that cannot write can neither use the journal nor read the database: the
+/// package would have no record, and the outputs only it names would stay for
+/// ever. The caller holds the package's lock, so no build is writing the
+/// journal. Cost: one file system call when there is no journal.
+pub fn recover(package: &Package) {
+    let db = path(package);
+    let mut journal = db.clone().into_os_string();
+    journal.push("-journal");
+    let journal = PathBuf::from(journal);
+    if !journal.exists() {
+        return;
+    }
+    if !db.exists() {
+        // Of a database that was removed: SQLite would apply it to the next.
+        let _ = std::fs::remove_file(&journal);
+        return;
+    }
+    ensure_sqlite_initialized();
+    // The first read rolls the journal back.
+    let rolled_back = Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|conn| conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)));
+    log::debug!(
+        "A build was killed while it recorded {}: {rolled_back:?}",
+        package.name
+    );
+}
+
 fn open_for_write(package: &Package) -> rusqlite::Result<Connection> {
     open_path_for_write(&path(package))
 }
@@ -1123,6 +1155,47 @@ mod tests {
         assert_eq!(record_id(&package).as_deref(), first.record_id());
         write_record(&package, Some(&first), &state(2, None));
         assert_ne!(record_id(&package).as_deref(), first.record_id());
+    }
+
+    /// The files a killed build leaves: the database half written and the journal
+    /// with the pages from before.
+    #[test]
+    fn the_record_of_a_killed_build_is_the_one_from_before() {
+        let dir = TempDir::new().unwrap();
+        let writing = test_package(dir.path());
+        write_record(&writing, None, &state(1, Some("warning")));
+        let before = read(&writing).unwrap();
+
+        let conn = Connection::open(path(&writing)).unwrap();
+        // Few pages in memory: the others go to the file before the commit.
+        conn.pragma_update(None, "synchronous", "OFF").unwrap();
+        conn.pragma_update(None, "cache_size", 2).unwrap();
+        conn.execute_batch("BEGIN; DELETE FROM meta; DELETE FROM modules;")
+            .unwrap();
+        for module in 0..64 {
+            conn.execute(
+                "INSERT INTO runtime_interfaces (module, data) VALUES (?1, zeroblob(40000))",
+                params![module.to_string()],
+            )
+            .unwrap();
+        }
+        let killed_dir = TempDir::new().unwrap();
+        let killed = test_package(killed_dir.path());
+        std::fs::create_dir_all(path(&killed).parent().unwrap()).unwrap();
+        let journal = |package: &Package| path(package).with_extension("sqlite-journal");
+        std::fs::copy(path(&writing), path(&killed)).unwrap();
+        std::fs::copy(journal(&writing), journal(&killed)).unwrap();
+        assert_eq!(read(&killed), None);
+
+        recover(&killed);
+        assert_eq!(read(&killed), Some(before));
+        assert!(!journal(&killed).exists());
+
+        // The journal of a database that is gone says nothing about the next.
+        std::fs::copy(journal(&writing), journal(&killed)).unwrap();
+        std::fs::remove_file(path(&killed)).unwrap();
+        recover(&killed);
+        assert!(!journal(&killed).exists());
     }
 
     #[test]
