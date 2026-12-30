@@ -208,7 +208,7 @@ impl UnitDigests {
 /// The modules of the package to record as compiled by a build that does not
 /// own it: such a build reports none of the package's warnings and turns none
 /// into errors, so the next build that owns the package compiles them again
-/// (see [`owner_must_compile`]). So are those it only parsed whose parse
+/// (see [`must_compile`]). So are those it only parsed whose parse
 /// warnings, which depend on the package's warning settings, came out
 /// different. A build that owns the package leaves none.
 /// Cost: O(modules compiled + parse warnings + modules recorded so before), no
@@ -255,34 +255,35 @@ fn compiled_unowned(
     modules.join("\n")
 }
 
-/// Whether the record of `module` does not hold for this build although it
-/// names the inputs as they are: a build that did not end may have written its
-/// JavaScript, or its owner has to compile it. Cost: O(1).
-fn must_compile(build_state: &BuildCommandState, module_name: &str) -> bool {
-    owner_must_compile(build_state, module_name)
-        || build_state.get_module(module_name).is_some_and(|module| {
-            build_state
-                .unfinished
-                .contains(&module.package_name, module_name)
-        })
-}
-
-/// Whether this build owns `module` and the last build that compiled it did
-/// not (see [`compiled_unowned`]). Cost: O(1).
-fn owner_must_compile(build_state: &BuildCommandState, module_name: &str) -> bool {
-    let (Some(previous), Some(module)) = (
-        build_state.previous_in_process.as_ref(),
-        build_state.get_module(module_name),
-    ) else {
-        return false;
-    };
-    previous
-        .packages
-        .get(&module.package_name)
-        .is_some_and(|record| record.compiled_unowned.contains(module_name))
-        && build_state
-            .get_package(&module.package_name)
-            .is_some_and(|package| package.is_local_dep)
+/// The modules whose record does not hold for this build although it names the
+/// inputs as they are: a build that did not end may have written their
+/// JavaScript, or this build owns them and the last one that compiled them did
+/// not (see [`compiled_unowned`]). Asked for a build, not for each module: there
+/// are nearly always none.
+/// Cost: O(packages + modules named so in their records).
+fn must_compile(build_state: &BuildCommandState) -> AHashSet<String> {
+    let mut modules = AHashSet::new();
+    for (package_name, package) in &build_state.packages {
+        let unowned = build_state
+            .previous_in_process
+            .as_ref()
+            .filter(|_| package.is_local_dep)
+            .and_then(|previous| previous.packages.get(package_name))
+            .map(|record| &record.compiled_unowned);
+        let unfinished = build_state.unfinished.found(package_name);
+        let named = unowned.into_iter().chain(unfinished).flatten();
+        // A module may have moved to another package since.
+        modules.extend(
+            named
+                .filter(|name| {
+                    build_state
+                        .get_module(name)
+                        .is_some_and(|module| module.package_name == *package_name)
+                })
+                .cloned(),
+        );
+    }
+    modules
 }
 
 /// A package's record about to be written.
@@ -1623,11 +1624,12 @@ pub fn everything_up_to_date(build_state: &mut BuildCommandState) -> bool {
         return false;
     }
     let inputs = module_inputs(build_state);
+    let must_compile = must_compile(build_state);
     let up_to_date = inputs.iter().all(|(module_name, inputs)| {
         *inputs == ModuleInputs::AsRead
             && recorded_by_clean_build(build_state, module_name)
             && !has_unreplayable_warnings(build_state, module_name)
-            && !must_compile(build_state, module_name)
+            && !must_compile.contains(module_name)
     });
     if up_to_date {
         restore_warnings(build_state, &|_| true);
@@ -1683,6 +1685,7 @@ pub fn plan(build_state: &mut BuildCommandState) {
         AHashMap::new()
     };
     let mut import_candidates: Vec<(String, Vec<(String, u64)>)> = Vec::new();
+    let must_compile = must_compile(build_state);
     for (module_name, own) in &inputs {
         // A check takes no build lock, so a watcher may be building beside
         // it. It trusts only the record of a build without errors.
@@ -1717,7 +1720,7 @@ pub fn plan(build_state: &mut BuildCommandState) {
             || references_new_module
             || import_removed
             || unreplayable_warnings
-            || must_compile(build_state, module_name)
+            || must_compile.contains(module_name)
             || located
         {
             stale.insert(module_name.clone());

@@ -48,14 +48,6 @@ impl Unfinished {
         Self { packages }
     }
 
-    /// Whether an earlier build may have written the JavaScript of `module`
-    /// without recording it. Cost: O(1).
-    pub fn contains(&self, package_name: &str, module: &str) -> bool {
-        self.packages
-            .get(package_name)
-            .is_some_and(|found| found.contains(module))
-    }
-
     /// The modules an earlier build left in the package. Cost: O(1).
     pub fn found(&self, package_name: &str) -> Option<&AHashSet<String>> {
         self.packages
