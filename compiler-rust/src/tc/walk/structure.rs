@@ -631,7 +631,9 @@ impl<'a> Walker<'a> {
     }
 
     /// `module N = M`, `M` as it is written: an alias on the way is not followed. `scope`
-    /// is that of the types spelled through it (`ForeignTypes::set_alias`).
+    /// is that of the types spelled through it (`ForeignTypes::set_alias`). What is told of
+    /// `M` in a signature has no place: OCaml's parser gives such an alias none
+    /// (`Mty.alias`, compiler/syntax/src/res_core.ml:7228).
     fn bind_alias(
         &mut self,
         item: ModuleItem,
@@ -640,6 +642,10 @@ impl<'a> Walker<'a> {
         scope: Scope,
     ) -> Result<Binder, Stop> {
         self.spell_module(lid)?;
+        let loc = match self.item {
+            Item::ModuleOf(_) => NONE,
+            _ => lid.loc.0,
+        };
         let AnnotState {
             path,
             modules,
@@ -650,7 +656,7 @@ impl<'a> Walker<'a> {
         let bound = self
             .annot
             .scopes
-            .bind_alias(item, path, lid.loc.0, modules, units);
+            .bind_alias(item, path, loc, modules, units);
         match bound {
             Ok(binder) => {
                 let instance = foreign.path_instance(self.annot.scopes, modules, NONE);
@@ -662,7 +668,7 @@ impl<'a> Walker<'a> {
                 read_module_deprecation(self.annot.arena, self.annot.scopes, binder, attributes)?;
                 Ok(binder)
             }
-            Err(error) => Err(self.no_module(error, lid.loc.0)),
+            Err(error) => Err(self.no_module(error, loc)),
         }
     }
 
