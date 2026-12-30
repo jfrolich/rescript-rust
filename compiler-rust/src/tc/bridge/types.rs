@@ -225,6 +225,12 @@ impl<'a> Types<'a> {
         own_ident(self.scopes, binder)
     }
 
+    /// Tell the context of a hidden module of the unit (`TypeContext::note_hidden_module`).
+    #[cfg(debug_assertions)]
+    pub(crate) fn note_hidden(&self, binder: Binder) {
+        self.ctx.note_hidden_module(self.ident(binder));
+    }
+
     /// How many type indices there are. O(1).
     pub(crate) fn type_count(&self) -> usize {
         self.paths.len()

@@ -401,6 +401,10 @@ pub(crate) fn tree<T: Tree>(
             ItemForm::Module => {
                 let &binder = place.modules.as_slice().first().expect("a binder a module");
                 let private = held.scopes.binders.used[binder.0 as usize] & HIDDEN != 0;
+                #[cfg(debug_assertions)]
+                if private {
+                    builder.types.note_hidden(binder);
+                }
                 if !private {
                     let item = place.published.next().expect("a module is published");
                     place.signature.push(item);

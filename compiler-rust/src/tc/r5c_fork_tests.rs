@@ -825,6 +825,70 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
     compile_as_todays(&library, &[&[]], &texts);
 }
 
+/// A signature leaves a hidden module out while its items still name it (`rescript_hide`,
+/// compiler/ml/typemod.ml:58). OCaml compiles each of these units and their readers; a debug
+/// build asks what an unbound name of a signature is (`published_names::unbound_paths`).
+#[test]
+fn a_unit_whose_items_name_a_hidden_module_compiles_as_todays() {
+    const HIDDEN: &str = "@internal.local module A = ";
+    let mut wrong = Vec::new();
+    for (inside, unit, reader, new) in [
+        (
+            "{let x = 1}",
+            "module B = A\nlet y = 2",
+            "let z = Far.y",
+            true,
+        ),
+        (
+            "{let x = 1}",
+            "module M = {module B = A\nlet y = 2}",
+            "let z = Far.M.y",
+            true,
+        ),
+        ("{type t = T}", "let y = A.T", "let z = Far.y", false),
+        (
+            "{type t = T}",
+            "type u = A.t\nlet y: u = A.T",
+            "let z: Far.u = Far.y",
+            false,
+        ),
+        (
+            "{module C = {type t = T}}",
+            "module B = A.C\nlet y = A.C.T",
+            "let z = Far.y",
+            false,
+        ),
+        (
+            "{module type S = {let x: int}}",
+            "module B: A.S = {let x = 1}\nlet y = 1",
+            "let z = Far.y",
+            false,
+        ),
+    ] {
+        let hidden = format!("{HIDDEN}{inside}\n{unit}");
+        let plain = |checker| options(checker, &[], "-a");
+        let mut library = Library::new(&[]);
+        let same = both(&library.registry, plain(CheckerChoice::Old), false, &hidden);
+        match same.map(|same| same.road == Road::New) {
+            Ok(road) if road == new => {}
+            Ok(road) => wrong.push(format!("{hidden}\n--- new road {road}")),
+            Err(difference) => wrong.push(difference),
+        }
+        library
+            .add("Far", &hidden, &plain(CheckerChoice::New))
+            .expect(&hidden);
+        // A reader takes the name along in the type of `z`, and so does its reader.
+        for (name, text) in [("Mid", reader), ("Again", "let again = Mid.z")] {
+            let same = both(&library.registry, plain(CheckerChoice::Old), false, text);
+            wrong.extend(same.err());
+            library
+                .add(name, text, &plain(CheckerChoice::New))
+                .expect(text);
+        }
+    }
+    none_differs(&wrong);
+}
+
 /// What the typed tree has no form for yet, in an expression, a pattern, a declaration, or
 /// only in the type of a value of another unit. The new checker accepts each, and the unit
 /// goes by the old road, for the reason named.

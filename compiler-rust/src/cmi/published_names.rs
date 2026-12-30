@@ -17,12 +17,21 @@ use crate::types::path::{Path, PathView};
 /// are looked up in the signatures (and functor parameters) that enclose
 /// them, and an alias may not start at the item it declares; a type
 /// expression, which one entry of `graph` may share between items, among all
-/// binders of the signature.
+/// binders of the signature. `hidden` are the modules the unit leaves out of
+/// its signature; OCaml publishes an alias, a type or a module type that
+/// names one, and only a reader that follows the name fails.
 ///
 /// Cost: one step an item and a type node, and for a path one probe of the
 /// binders by stamp. A stack of its own, no recursion in the module depth.
-pub(crate) fn unbound_paths(sig: &Signature, graph: &PortableTypeGraph) -> Vec<String> {
-    let mut walk = Walk::default();
+pub(crate) fn unbound_paths(
+    sig: &Signature,
+    graph: &PortableTypeGraph,
+    hidden: &[Ident],
+) -> Vec<(String, Ident)> {
+    let mut walk = Walk {
+        hidden,
+        ..Walk::default()
+    };
     walk.signature(sig);
     while let Some(work) = walk.work.pop() {
         match work {
@@ -63,7 +72,9 @@ struct Walk<'a> {
     work: Vec<Work<'a>>,
     /// By stamp and name: how many scopes around the walk bind it now.
     binders: crate::fast_hash::AHashMap<(i32, crate::name::Name), u32>,
-    unbound: Vec<String>,
+    hidden: &'a [Ident],
+    /// What each is, and the identifier.
+    unbound: Vec<(String, Ident)>,
 }
 
 impl<'a> Walk<'a> {
@@ -109,7 +120,7 @@ impl<'a> Walk<'a> {
                 if let ModuleType::MtyAlias(_, path) = &module.md_type
                     && path.head_opt().is_some_and(|head| head.same(id))
                 {
-                    self.unbound.push(format!("alias {} of itself", path.name()));
+                    self.unbound.push((format!("alias {} of itself", path.name()), *id));
                 }
                 self.work.push(Work::Type(&module.md_type));
             }
@@ -143,12 +154,14 @@ impl<'a> Walk<'a> {
     fn path(&mut self, what: &str, path: &Path, bound: impl Fn(u32) -> bool + Copy) {
         match path.view() {
             PathView::Pident(id) => {
+                let one = |id: Ident| (id.stamp(), id.name_atom());
                 let known = id.is_persistent()
                     || id.stamp() <= crate::types::predef::PREDEF_STAMP_BARRIER
-                    || (self.binders.get(&(id.stamp(), id.name_atom())))
-                        .is_some_and(|&open| bound(open));
+                    || (self.binders.get(&one(*id)))
+                        .is_some_and(|&open| bound(open))
+                    || self.hidden.iter().any(|&hidden| one(hidden) == one(*id));
                 if !known {
-                    self.unbound.push(format!("{what} {}/{}", id.name(), id.stamp()));
+                    self.unbound.push((format!("{what} {}/{}", id.name(), id.stamp()), *id));
                 }
             }
             PathView::Pdot(parent, ..) => self.path(what, parent, bound),
@@ -169,7 +182,7 @@ mod tests {
 
     /// A name an enclosing signature binds is found; the item's own, one of
     /// a signature beside it, and one of the same stamp and another name are
-    /// reported.
+    /// reported, but for a hidden module of the unit.
     #[test]
     fn a_published_alias_names_an_item_around_it() {
         let start = crate::types::predef::PREDEF_STAMP_BARRIER + 1;
@@ -188,7 +201,7 @@ mod tests {
         };
         let structure = |items: Signature| ModuleType::MtySignature(Arc::new(items));
         let [al, inside, alias] = ["Al", "Inside", "Alias"].map(|name| ctx.create_ident(name));
-        let unbound = |target: Ident| {
+        let unbound_but = |hidden: &[Ident], target: Ident| {
             let path = Arc::new(Path::pident(target));
             let nested = vec![module(alias, ModuleType::MtyAlias(AliasPresence::MtaPresent, path))];
             let sig = vec![
@@ -200,13 +213,20 @@ mod tests {
                 variant_layouts: vec![],
                 mutabilities: vec![],
             };
-            unbound_paths(&sig, &types)
+            let unbound = unbound_paths(&sig, &types, hidden);
+            Vec::from_iter(unbound.into_iter().map(|(what, _)| what))
         };
+        let unbound = |target| unbound_but(&[], target);
         assert!(unbound(al).is_empty());
         assert!(unbound(Ident::create_persistent("Unit")).is_empty());
         assert_eq!(unbound(alias), ["alias Alias of itself"]);
         assert_eq!(unbound(inside), [format!("alias Inside/{}", inside.stamp())]);
         let other = Ident::new("Other", al.stamp(), al.flags());
         assert_eq!(unbound(other), [format!("alias Other/{}", al.stamp())]);
+        let hidden = ctx.create_ident("Hidden");
+        assert_eq!(unbound(hidden), [format!("alias Hidden/{}", hidden.stamp())]);
+        assert!(unbound_but(&[hidden], hidden).is_empty());
+        let other = Ident::new("Other", hidden.stamp(), hidden.flags());
+        assert_eq!(unbound_but(&[hidden], other), [format!("alias Other/{}", hidden.stamp())]);
     }
 }

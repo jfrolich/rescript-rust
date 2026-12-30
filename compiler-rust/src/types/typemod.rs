@@ -12751,6 +12751,13 @@ fn type_structure_unscoped<'a>(
         }
         if !rescript_hide_structure_item(&typed_item.str_desc, arena) {
             sig_items.extend(item_sig);
+        } else {
+            #[cfg(debug_assertions)]
+            for item in &item_sig {
+                if let crate::types::decl::SignatureItem::SigModule(id, ..) = item {
+                    tctx.type_ctx.note_hidden_module(*id);
+                }
+            }
         }
         typed_items.push(typed_item);
         current_env = new_env;
