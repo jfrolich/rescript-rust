@@ -99,7 +99,8 @@ that needs a package a is building. Limits:
   really works for so long;
 - a command that empties the environment hides from its build that others wait
   for it. Such a build and the one that runs the command can wait for each other
-  for ever.
+  for ever. The outer one says after 60 seconds that its command still runs: the
+  output of the command itself is shown only when it has ended.
 
 A build that a `js-post-build` command starts gets the process ids of the builds
 that wait for the command, and is refused where one of them holds a lock. So a

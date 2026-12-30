@@ -50,6 +50,7 @@ if mkdir "$started" 2> /dev/null; then
   case $kind in
     hold) wait_for "$TEST_ROOT/go" ;;
     cross) wait_for "$TEST_ROOT/started.$4"; inner env || status=$? ;;
+    emptied) inner env -u RESCRIPT_WAITING_BUILDS || status=$? ;;
   esac
   echo "$status" > "$started/status"
 fi
@@ -86,10 +87,13 @@ start waits
 second=${pids[1]}
 wait_for_pattern waits.log "Still waiting for the build of package 'shared' by another project after 2 seconds (process ID $first)" 20 \
   || { cat waits.log; error 'A long wait is not reported'; exit 1; }
+wait_for_pattern works.log 'is still running after 2 seconds' 20 \
+  || { cat works.log; error 'A long js-post-build command is not reported'; exit 1; }
 touch go
 wait "$first" || { cat works.log; error 'The build that was waited for failed'; exit 1; }
 wait "$second" || { cat waits.log; error 'The build gave up behind one that works'; exit 1; }
 [ "$(grep -c 'Still waiting' waits.log)" = 1 ] || { cat waits.log; error 'The long wait is reported again'; exit 1; }
+[ "$(grep -c 'is still running' works.log)" = 1 ] || { cat works.log; error 'The long command is reported again'; exit 1; }
 [ -e shared/src/Of_shared.waits.mjs ] || { error 'The build that waited wrote nothing'; exit 1; }
 success "An ordinary build waits for as long as the other one works"
 
@@ -114,3 +118,20 @@ touch quiet
 for package in x y; do printf 'let value = "two"\n' > "$package/src/Of_$package.res"; done
 build left x; build right y; build needs_y y; build needs_x x
 success "Builds in two commands that wait for each other end"
+
+# Without the environment that build cannot know, but the one outside says so.
+rm quiet
+project outer z 'emptied outer inner_z'
+project inner_z z
+start outer
+outer=${pids[4]}
+wait_for_pattern outer.log "is still running after 2 seconds.*process ID $outer" 20 \
+  || { cat outer.log; error 'A command that waits for its own build is not reported'; exit 1; }
+grep -q 'hook.sh emptied outer' outer.log || { cat outer.log; error 'The message does not name the command'; exit 1; }
+kill "$outer"
+wait "$outer" 2> /dev/null || true
+wait_for_pattern inner.outer.log 'Finished compilation' 20 || { cat inner.outer.log; error 'The build inside does not go on'; exit 1; }
+touch quiet
+printf 'let value = "two"\n' > z/src/Of_z.res
+build outer z; build inner_z z
+success "A command that waits for its own build is reported"

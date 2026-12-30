@@ -255,9 +255,9 @@ pub fn waiting_builds() -> String {
 }
 
 /// After how long a wait for one and the same build says so, or ends (see
-/// [`LockFile::wait`]).
-/// The tests of the suite set less.
-fn limit() -> Duration {
+/// [`LockFile::wait`]), and a build says that its js-post-build command still
+/// runs. The tests of the suite set less.
+pub fn limit() -> Duration {
     let seconds = std::env::var("RESCRIPT_TEST_LOCK_LIMIT_SECONDS")
         .ok()
         .and_then(|seconds| seconds.parse().ok());
