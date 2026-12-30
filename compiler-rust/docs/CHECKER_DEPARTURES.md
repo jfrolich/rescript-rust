@@ -30909,6 +30909,24 @@ reports a unit that has it.
   line, and warns with it. Held by
   `a_member_of_a_deprecated_unit_behind_its_name_has_todays_fault`.
 
+- **AA-3, today's fault, to be repaired.** A value of a module whose type is that of the module
+  around it, through an alias of the unit:
+
+  ```rescript
+  // Dep.resi
+  module type S = {type t; module K: {let x: t}}
+  module M: S
+  // Case.res
+  module V = Dep
+  let x = V.M.K.x
+  ```
+
+  OCaml and the new checker publish `x: Dep.M.t`: the item names `M` as it is declared
+  (`prefix_idents`, compiler/ml/env.ml:1506-1555). Today's checker publishes `V.M.t`. The types
+  are equal and so is the JavaScript; the fingerprint is not. Of 3,000 generated programs with
+  such modules 87 differ so, in 112 values. OCaml's error text has the new checker's spelling for
+  each. Held by `a_type_of_the_module_around_is_named_where_it_is_declared`.
+
 ## AB — a type that has the name of a private row
 
 - **AB-1, kept.** A private open row `u` has a type `u#row` beside it, which nobody writes

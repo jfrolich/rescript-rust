@@ -44,6 +44,7 @@ use super::expand::{
 };
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::instance::{Given, Instances};
+use super::module_place::Waiting;
 use super::name_table::Name;
 use super::names::{ModuleShape, PathErrorKind, PathWalk, READ, TypeTarget};
 use super::rows::cell_node;
@@ -260,14 +261,14 @@ pub struct ForeignException {
     pub instance: u32,
 }
 
-/// Where a published type is read from: its unit, and the spelling of the
+/// Where a published type is read from: its unit, and the instance of the
 /// module it is a member of. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Origin {
     /// An index of `Scopes::units`.
     pub unit: u32,
-    /// `NONE` when no alias is on the way.
+    /// `NONE` when no alias and no module of a named module type is on the way.
     pub instance: u32,
 }
 
@@ -336,6 +337,12 @@ pub struct ForeignTypes {
     aliases: Vec<Alias>,
     /// The types of this unit named through one, and where each is declared.
     pub own: OwnTypes,
+    /// The aliases and the names of module types whose path goes through an alias or a
+    /// module of a named module type: the binder, and the instance of the path, for a
+    /// module type that of the modules before it. The binders ascend.
+    pub alias_names: Vec<(u32, u32)>,
+    /// Scratch of `module_place`.
+    pub(super) waiting: Vec<Waiting>,
     /// The exceptions of other units this unit names, in the order met, and by
     /// exception its row in `Decls::members`. A hash map for the reason of
     /// `instances`; asked once an exception written. (R5b-6)
@@ -380,6 +387,8 @@ impl ForeignTypes {
             params,
             instances,
             aliases,
+            alias_names,
+            waiting,
             own,
             exceptions,
             exception_rows,
@@ -388,6 +397,8 @@ impl ForeignTypes {
         } = self;
         named.clear();
         aliases.clear();
+        alias_names.clear();
+        waiting.clear();
         own.reset();
         for exception in exceptions.drain(..) {
             #[cfg(test)]
@@ -655,16 +666,12 @@ impl ForeignTypes {
     ) -> u32 {
         let instance = self.path_instance(scopes, modules, open);
         if instance != NONE
-            && self.instances.signature(instance) == NONE
+            && self.instances.read_as(instance).is_none()
             && let Some(module) = modules.last()
-            && let Ok(ModuleShape::Structure(table)) = scopes.module_shape(module.item, source)
+            && let Ok(ModuleShape::Structure(_)) = scopes.module_shape(module.item, source)
         {
-            let unit = scopes.unit_of(table);
-            let signature = match unit {
-                NONE => table.0,
-                _ => scopes.signature_of(table),
-            };
-            self.instances.read(instance, unit, signature);
+            let read = self.settle(scopes, source, instance);
+            debug_assert_eq!(read, Ok(()), "a module with a shape leads somewhere");
         }
         instance
     }
@@ -974,12 +981,14 @@ impl ForeignTypes {
         let segment = scopes.units[unit as usize].segment.clone();
         let decl = segment.type_declarations[declaration as usize];
         let slot = self.slot(unit, segment.type_declarations.len(), declaration);
-        let type_index = if named.instance == NONE || keeps_its_manifest(decl) {
+        let own_type = named.instance == NONE || self.instances.is_new(named.instance);
+        let type_index = if own_type || keeps_its_manifest(decl) {
             scopes.read_unit(unit, READ);
             declaration_row(c, &segment, decl)
         } else {
+            let read = self.instances.read_as(named.instance);
             let own = Named {
-                instance: NONE,
+                instance: read.expect("read before its types").of,
                 ..named
             };
             let target = self.row(c, scopes, own)?;
@@ -1128,7 +1137,8 @@ impl ForeignTypes {
         // The row of a spelling is an alias unless it is an abbreviation: its manifest is
         // made. Its parameters are its own, since what a constraint names has the spelling
         // too (`Subst.type_declaration` of the components, compiler/ml/env.ml:1656-1669).
-        let written = match row.instance == NONE || keeps_its_manifest(decl) {
+        let own_type = row.instance == NONE || self.instances.is_new(row.instance);
+        let written = match own_type || keeps_its_manifest(decl) {
             true => decl.manifest,
             false => NONE,
         };
@@ -1256,9 +1266,9 @@ impl ForeignTypes {
 
     /// The type index of what `paths` row `path` names in a type of `origin`.
     /// A path that starts in the signature that declares the type or value has
-    /// the spelling of `origin` before it, any other is as published
-    /// (`prefix_idents`, compiler/ml/env.ml:1506-1555: what an outer
-    /// signature declares was given its unit's path before).
+    /// the spelling of `origin` before it (`prefix_idents`, compiler/ml/env.ml:1506-1555).
+    /// One that starts in a signature around it is read in the instance that has that one,
+    /// and is as published when there is none.
     ///
     /// Cost: 1 step for a path this unit has read when `origin` has no instance:
     /// what it names is then decided by the row alone (R5b-1, CHECKER_REWRITE.md
@@ -1309,7 +1319,18 @@ impl ForeignTypes {
         origin: Origin,
         path: u32,
     ) -> Result<u32, Declined> {
-        let route = self.instances.signature_in(origin.instance, origin.unit);
+        let mut from = origin.instance;
+        if from != NONE {
+            let item = scopes.first_item(origin.unit, path);
+            let around = match item {
+                NONE => NONE,
+                item => self.instance_of_item(scopes, from, origin.unit, item),
+            };
+            if around != NONE {
+                from = around;
+            }
+        }
+        let route = self.instances.signature_in(from, origin.unit);
         let found = scopes
             .published_type(origin.unit, path, route, &mut self.walk, source)
             .map_err(|error| declined(error.kind))?;
@@ -1323,20 +1344,12 @@ impl ForeignTypes {
             debug_assert_ne!(own, NONE, "paired before anything is compared");
             return Ok(own);
         }
-        let mut instance = if found.from_route {
-            origin.instance
-        } else {
-            NONE
-        };
+        let mut instance = if found.from_route { from } else { NONE };
         for at in 0..self.walk.steps.len() {
             instance = self.instances.enter(instance, self.walk.steps[at]);
         }
-        if instance != NONE
-            && self.instances.signature(instance) == NONE
-            && let TypeTarget::Declared { unit, .. } = found.target
-        {
-            self.instances.read(instance, unit, found.signature);
-        }
+        self.settle(scopes, source, instance)
+            .map_err(|error| declined(error.kind))?;
         self.row(
             c,
             scopes,

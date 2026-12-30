@@ -366,7 +366,7 @@ tests/tests Include tests/tests/src/enclosing_name_open.res
 tests/tests Compiled tests/tests/src/enclosing_name_opened_base.res
 tests/tests Compiled tests/tests/src/enclosing_name_opened_lib.res
 tests/tests Module tests/tests/src/enclosing_name_opened_test.res
-tests/tests AbstractModule tests/tests/src/enclosing_name_test.res
+tests/tests Compiled tests/tests/src/enclosing_name_test.res
 tests/tests ModuleType tests/tests/src/enclosing_name_typeof.res
 tests/tests Compiled tests/tests/src/enclosing_name_typeof_lib.res
 tests/tests Include tests/tests/src/enclosing_name_types.res
@@ -634,7 +634,7 @@ tests/tests ModuleType tests/tests/src/import_side_effect.res
 tests/tests Compiled tests/tests/src/import_side_effect_free.res
 tests/tests Module tests/tests/src/include_alias_of_named_type.res
 tests/tests Module tests/tests/src/include_alias_of_named_type_elsewhere.res
-tests/tests AbstractModule tests/tests/src/include_alias_of_named_type_test.res
+tests/tests Compiled tests/tests/src/include_alias_of_named_type_test.res
 tests/tests Include tests/tests/src/include_inline_record_test.res
 tests/tests NamedVariant tests/tests/src/include_row_name_core.res
 tests/tests NamedVariant tests/tests/src/include_row_name_core.resi
@@ -675,7 +675,7 @@ tests/tests Compiled tests/tests/src/inline_regression_test.res
 tests/tests Compiled tests/tests/src/inline_size_threshold_test.res
 tests/tests Include tests/tests/src/inline_string_test.res
 tests/tests Compiled tests/tests/src/inline_unused_arg_order_test.res
-tests/tests AbstractModule tests/tests/src/inner_call.res
+tests/tests Compiled tests/tests/src/inner_call.res
 tests/tests Module tests/tests/src/inner_define.res
 tests/tests ModuleType tests/tests/src/inner_define.resi
 tests/tests Compiled tests/tests/src/int_overflow_test.res
@@ -742,7 +742,7 @@ tests/tests Module tests/tests/src/module_await_noop.res
 tests/tests Include tests/tests/src/module_lookup_order.res
 tests/tests Module tests/tests/src/module_lookup_order_items.res
 tests/tests Compiled tests/tests/src/module_lookup_order_target.res
-tests/tests AbstractModule tests/tests/src/module_lookup_order_test.res
+tests/tests Module tests/tests/src/module_lookup_order_test.res
 tests/tests ModuleType tests/tests/src/module_missing_conversion.res
 tests/tests Compiled tests/tests/src/module_named_as_its_file.res
 tests/tests Compiled tests/tests/src/module_named_as_its_file_test.res
@@ -1148,7 +1148,7 @@ tests/tests PolyType tests/tests/src/universal_pairing_residual_payload.res
 tests/tests Module tests/tests/src/universal_pairing_row_binder.res
 tests/tests Module tests/tests/src/unpack_in_functor.res
 tests/tests ModuleType tests/tests/src/unpack_in_functor_modtypes.res
-tests/tests AbstractModule tests/tests/src/unpack_in_functor_test.res
+tests/tests Module tests/tests/src/unpack_in_functor_test.res
 tests/tests Compiled tests/tests/src/unread_block_parts.res
 tests/tests Compiled tests/tests/src/unsafe_full_apply_primitive.res
 tests/tests Checked tests/tests/src/unsafe_ppx_test.res

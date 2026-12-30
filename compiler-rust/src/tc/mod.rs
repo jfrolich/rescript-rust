@@ -176,6 +176,7 @@ pub mod unify;
 
 // R4 skeleton: bodies are `todo!`. Each build slice removes the allowance
 // from the module it completes (CHECKER_REWRITE.md, "R4 as designed").
+pub mod module_place;
 pub mod name_table;
 pub mod names;
 pub mod scope;

@@ -294,7 +294,7 @@ fn a_path_to_no_value_says_which_module() {
 /// A value whose type has a part that is not built declines with the part's
 /// reason, and one that is not used does not matter.
 #[test]
-fn a_value_of_an_unbuilt_type_declines() {
+fn a_value_of_another_unit_has_its_type() {
     let library = Library::new(&[
         ("Row", "let o = {\"a\": 1}\nlet v = #a\nlet fine = 1"),
         (
@@ -303,9 +303,12 @@ fn a_value_of_an_unbuilt_type_declines() {
         ),
     ]);
     let mut side = library.worker();
-    let answer = new_values(&mut side, "let a = Mod.A.x", Ways::default());
-    assert_eq!(answer, Verdict::Declined(Declined::AbstractModule));
-    for text in ["let a = Row.fine", "let a = Row.o", "let a = Row.v"] {
+    for text in [
+        "let a = Mod.A.x",
+        "let a = Row.fine",
+        "let a = Row.o",
+        "let a = Row.v",
+    ] {
         let fine = new_values(&mut side, text, Ways::default());
         assert!(matches!(fine, Verdict::Accepted(_)), "{text}");
     }

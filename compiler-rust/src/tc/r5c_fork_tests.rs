@@ -14,7 +14,6 @@ use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::shared_nodes::{merged_fingerprint, without_shared_names};
 use super::steps;
-use super::{Declined, Stop};
 use crate::cmi::item_deps::ItemKey;
 use crate::cmi::persistent_env::{
     CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
@@ -767,10 +766,10 @@ fn behind_a_module_type() -> Library {
 }
 
 /// Every module of type `S` has the items `S` declares, so what is read through one is not
-/// named by the item found: it is `Mid.W.I.t` and no `Mid.I.t`. The unit goes by the old
-/// road, also when it opens the module or gives it a name, whatever kind of item it reads.
+/// named by the item found: it is `Mid.W.I.t` and no `Mid.I.t`, also when the unit opens the
+/// module or gives it a name, whatever kind of item it reads.
 #[test]
-fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
+fn what_is_behind_a_named_module_type_compiles_as_todays() {
     let library = behind_a_module_type();
     let mut wrong = Vec::new();
     for text in [
@@ -790,7 +789,6 @@ fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
         "let f = () => {open Mid.W.J\nC}",
         "module X = Mid.W.I\nlet a = X.A",
         "module X = Mid.W.I.N\nlet a = X.Up(1)",
-        "let f = () => {module X = Mid.W.I\nX.one}",
         // An alias in `S` of a module of `S`, and an alias of it outside.
         "let a = Mid.L.K.C",
         "open Mid.L\nlet a = K.C",
@@ -799,13 +797,19 @@ fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
     ] {
         let options = options(CheckerChoice::Old, &[], "-a");
         let same = both(&library.registry, options, false, text);
-        match same.map(|same| (same.road == Road::Old, same.answer)) {
-            Ok((true, Some(Ok(Err(Stop::Declined(Declined::AbstractModule)))))) => {}
-            Ok((old, answer)) => wrong.push(format!("{text}\n--- old road {old}, {answer:?}")),
+        match same.map(|same| (same.road == Road::New, same.answer)) {
+            Ok((true, Some(Ok(Ok(()))))) => {}
+            Ok((new, answer)) => wrong.push(format!("{text}\n--- new road {new}, {answer:?}")),
             Err(difference) => wrong.push(difference),
         }
     }
     none_differs(&wrong);
+    // A module of an expression has no form.
+    by_the_old_road(
+        &library,
+        false,
+        &["let f = () => {module X = Mid.W.I\nX.one}"],
+    );
 }
 
 /// An alias in the module type that leads out of it is a module with a path of its own.
@@ -4477,8 +4481,10 @@ fn interfaced_programs_of_a_file_compile_as_todays() {
             let plain = options(Old, &[], "-a");
             let name = format!("L{number}");
             library.add(&name, low, &plain).expect(low);
-            let case = format!("C{number}.");
-            let texts = [interface, implementation, &reader.replace(&case, "Case.")];
+            let reader = [".", "\n"].iter().fold(reader.clone(), |text, end| {
+                text.replace(&format!("C{number}{end}"), &format!("Case{end}"))
+            });
+            let texts = [interface, implementation, &reader];
             let texts = texts.map(String::as_str);
             let base = |checker| options(checker, &[], "-a");
             interfaced_with(library, base, roads, ModuleFormat::EsModule, texts)
@@ -4542,6 +4548,44 @@ fn a_module_that_leads_to_a_hidden_one_is_unbound() {
         let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(error.contains(path), "{body}\n{error}");
     }
+}
+
+/// The readers of the same programs, which may have a form their libraries and interfaces are
+/// not compiled with: both roads publish, read and write the same, and refuse the same. Each
+/// that is accepted goes by the new road.
+#[test]
+#[ignore = "for programs from outside, which OCaml has compiled"]
+fn readers_of_a_file_compile_as_todays() {
+    let file = std::env::var("INTERFACED").expect("a file");
+    let file = std::fs::read_to_string(file).expect("a file");
+    let programs: Vec<[String; 6]> = serde_json::from_str(&file).expect("lists");
+    let (mut wrong, mut accepted, mut refused) = (Vec::new(), 0, 0);
+    for [low, interface, _, reader, refused_unit, number] in &programs {
+        if !refused_unit.is_empty() && !refused_unit.starts_with('U') {
+            continue;
+        }
+        let mut library = Library::new(&[(
+            "Eff",
+            "@module(\"./native.mjs\") external num: int => int = \"num\"\n@module(\"./native.mjs\") external show: 'a => unit = \"show\"",
+        )]);
+        let plain = options(CheckerChoice::Old, &[], "-a");
+        library.add(&format!("L{number}"), low, &plain).expect(low);
+        let name = format!("C{number}");
+        library
+            .add_interface(&name, interface, &plain)
+            .expect(interface);
+        match both_or_refused(&library.registry, plain, false, reader) {
+            Ok(same) if same.error.is_some() == refused_unit.is_empty() => {
+                wrong.push(format!("{number}: not OCaml's verdict"));
+            }
+            Ok(same) if same.error.is_some() => refused += 1,
+            Ok(same) if same.road == Road::New => accepted += 1,
+            Ok(same) => wrong.push(format!("{number}: {:?}", same.answer)),
+            Err(difference) => wrong.push(format!("{number}: {difference}")),
+        }
+    }
+    println!("accepted {accepted}, refused {refused}");
+    none_differs(&wrong);
 }
 
 /// A warning of the lowering, at the external that the interface shows as a value: the unit

@@ -40,7 +40,7 @@ pub(crate) struct Types<'a> {
     extras: &'a Extras,
     scopes: &'a Scopes,
     foreign: &'a ForeignTypes,
-    /// `WalkState::alias_names`.
+    /// `ForeignTypes::alias_names`.
     aliases: &'a [(u32, u32)],
     publisher: &'a mut Publisher,
     /// By node of the worker: its node in `ctx`, or [`UNMADE`].
@@ -203,7 +203,7 @@ impl<'a> Types<'a> {
             extras: &c.extras,
             scopes,
             foreign: &st.foreign,
-            aliases: &w.alias_names,
+            aliases: &st.foreign.alias_names,
             publisher,
             components: Vec::new(),
             children: Vec::new(),

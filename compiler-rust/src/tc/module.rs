@@ -129,9 +129,7 @@ impl Scopes {
     /// The module `path` names, it and the modules before it used at `loc`
     /// (`Typetexp.lookup_module`). `modules` is left with all of them, in
     /// order. On `Err` those before the failing one are used, as OCaml reports
-    /// a deprecated one before the error; `modules` has only these. `Err` too for a module
-    /// inside of one of a named module type ([`Scopes::lookup_path`]), which the caller
-    /// declines.
+    /// a deprecated one before the error; `modules` has only these.
     pub fn use_module(
         &mut self,
         path: &[Name],
@@ -153,9 +151,8 @@ impl Scopes {
     /// says that the open is not `open!` and has a place. It can warn, now or
     /// later, when also one of 33, 44 and 45 is on.
     ///
-    /// Answers the shape; a functor is not opened. Nor, yet, is a module whose type is
-    /// a named module type, which the caller declines: OCaml opens it, also when that
-    /// module type is abstract, and reports 33 for it.
+    /// Answers the shape; a functor is not opened. Nor, yet, is a module whose module type is
+    /// abstract, which the caller declines: OCaml opens it, and reports 33 for it.
     pub fn open_module(
         &mut self,
         modules: &[Found],

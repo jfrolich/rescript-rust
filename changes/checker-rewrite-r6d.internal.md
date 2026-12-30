@@ -1,1 +1,1 @@
-- New type checker: check modules of the unit and of other units through aliases, compare modules and named module types with an interface, and publish those of a unit.
+- New type checker: check modules of the unit and of other units through aliases, read modules of a named module type of another unit, compare modules and named module types with an interface, and publish those of a unit.

@@ -625,7 +625,8 @@ impl<'a> Walker<'a> {
         let instance = foreign.path_instance(self.annot.scopes, modules, found.layer);
         let binder = self.bind_module_type(form, true, found.item.0)?;
         if instance != NONE {
-            self.w.alias_names.push((binder.0, instance));
+            let names = &mut self.annot.st.foreign.alias_names;
+            names.push((binder.0, instance));
         }
         Ok(binder)
     }
@@ -655,7 +656,7 @@ impl<'a> Walker<'a> {
             Ok(binder) => {
                 let instance = foreign.path_instance(self.annot.scopes, modules, NONE);
                 if instance != NONE {
-                    self.w.alias_names.push((binder.0, instance));
+                    foreign.alias_names.push((binder.0, instance));
                 }
                 let open = self.w.structures.last().expect("an item is checked");
                 foreign.set_alias(binder.0, scope, open.number);
@@ -728,7 +729,6 @@ impl<'a> Walker<'a> {
                 self.set_environment();
                 Ok(())
             }
-            Ok(ModuleShape::Abstract(_)) => Err(Stop::Declined(Declined::AbstractModule)),
             Ok(ModuleShape::Functor) => {
                 Err(self.refuse(ErrorKind::StructureExpected, lid.loc.0, NONE))
             }
