@@ -16939,11 +16939,12 @@ offer_unit_to_checker
     bridge has no way to decline: what it cannot turn into a tree is asked before
     `publish`. Those are, until their steps: a unit with any warning (step C), and
     one whose output needs every type (below).
-    A type the tree cannot name is asked as well (`Publisher::names_all`, `Missing::Unnamed`): one that another
-    unit declares in a module type. The walk declines a path to it (`Scopes::lookup_path`), also through an alias of its module, `module K = W.J` with
-    `W: S` and `J` declared in `S` (`Scopes::follow`). So no unit is known that it keeps: it is what keeps a path the
-    walk lets through from being a crash. It is 1 step
-    a type, and the modules around the types are walked once a worker.
+    A type the tree cannot name is asked as well (`Publisher::names_all`, `Missing::Unnamed`): one
+    that another unit declares in a module type. The walk declines a path to it
+    (`Scopes::lookup_path`, `Scopes::follow`) or gives the type an instance that has a path, so no
+    program has one: a debug build stops there. A release build sends the unit by the old road
+    instead of making a path that leads nowhere. It is 1 step a type, and the modules around the
+    types are walked once a worker.
 
     *Any warning* is what `Checked::report` (118) says, asked before `publish`: a unit with a
     warning in it takes the old road, and so does one for which it is `Err` (41, 4 for a type

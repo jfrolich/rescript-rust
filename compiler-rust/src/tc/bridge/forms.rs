@@ -57,15 +57,11 @@ pub(crate) enum Missing {
     UnknownException,
     /// The walk declined the item.
     Item,
-    /// A type of another unit that is declared in a module type there, so that no path
-    /// from the unit names it. The checker declines a path to one
-    /// (`Declined::AbstractModule`), but not through an alias of the module around it,
-    /// whose declaration is entered beside the type the alias spells.
-    ///
-    /// It gets no form and no exception until the checker tells the types of two modules
-    /// of one named module type apart when aliases lead to them: it takes them for one
-    /// type (`[Mid.Kj.C, Mid.Kv.C]` with `Kj = W.J`, `Kv = V.J`, `W: S` and `V: S`), and
-    /// only this reason sends such a unit to today's checker, which refuses it.
+    /// A type of another unit, or the first module of its spelling, that is declared in a
+    /// module type there, so that no path from the unit names it. The walk declines a path to
+    /// one (`Declined::AbstractModule`) or gives the type an instance that has a path, so no
+    /// program has this reason: a debug build stops at it. A release build sends the unit to
+    /// today's checker and no tree is made with a path that leads nowhere.
     Unnamed,
 }
 

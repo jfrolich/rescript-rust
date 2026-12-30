@@ -300,6 +300,7 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
     }
     let worker = checked.worker();
     if !(worker.publisher).names_all(&worker.scopes, &worker.st.foreign) {
+        debug_assert!(false, "{} has a type without a path", unit.name);
         return Some(Missing::Unnamed);
     }
     match checked.report(unit) {
