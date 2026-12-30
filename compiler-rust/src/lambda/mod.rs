@@ -70,9 +70,15 @@ pub(crate) mod untagged_dispatch;
 use crate::ident::Ident;
 pub use lam_compat::{Comparison, FieldDbgInfo, LetKind, SetFieldDbgInfo};
 pub use lam_constant::Constant;
+pub(crate) use lam_loc::ToplevelMatch;
 pub use lam_loc::{CmjExportLambdas, LamLoc, LamLocTable};
 pub use lam_primitive::Primitive;
 pub use lam_tag_info::TagInfo;
+
+/// The error of a top-level `let` whose pattern can fail to match
+/// (`Fragile_pattern_in_toplevel`, compiler/ml/translmod.ml:34).
+pub(crate) const FRAGILE_TOPLEVEL_PATTERN: &str =
+    "This pattern can fail to match, so it is not allowed in a top-level `let` binding.";
 
 /// `Translmod.flat_make_step`: a module field on the way to a nested `make`,
 /// its runtime position (counted as in `Env`) and its source name.

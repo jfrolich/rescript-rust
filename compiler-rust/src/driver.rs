@@ -10203,7 +10203,9 @@ fn compile_with_lower_check(
 ) -> Result<DepsProgram> {
     let program = if options.backend.checks_lowering() {
         let (program, check) = compiler.compile_deps_program_with_lower_check::<true>(arena, root, possible);
-        crate::bir::shadow::check_lower(check.expect("opt-in capture"), unit, jsx_preserve)?;
+        // Nothing was lowered, for an error that `compiler` holds.
+        let Some(check) = check else { return Ok(program) };
+        crate::bir::shadow::check_lower(check, unit, jsx_preserve)?;
         program
     } else {
         compiler.compile_deps_program_in_arena(arena, root, possible)

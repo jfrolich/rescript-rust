@@ -497,6 +497,8 @@ pub struct RawLambdaConverter<'a, B: RawLambdaBuilder> {
     no_assert_false: bool,
     noassert: bool,
     diagnostic: Option<RawLambdaDiagnostic>,
+    /// `LamLocTable::toplevel_matches`, the last one first.
+    toplevel_matches: Vec<crate::lambda::ToplevelMatch>,
     warnings: Vec<TypeCoreWarning>,
     warning_config: WarningConfig,
     preserve_expanded_sparse_records: bool,
@@ -538,6 +540,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             no_assert_false: false,
             noassert: false,
             diagnostic: None,
+            toplevel_matches: Vec::new(),
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
@@ -574,6 +577,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             no_assert_false: false,
             noassert: false,
             diagnostic: None,
+            toplevel_matches: Vec::new(),
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
@@ -611,6 +615,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             no_assert_false: false,
             noassert: false,
             diagnostic: None,
+            toplevel_matches: Vec::new(),
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
@@ -964,8 +969,12 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
 
     /// The table resolving every location handle in the converted Lambda.
     /// Location-free arenas give an opaque table without coordinate rows.
-    pub fn take_lam_locs(&self) -> crate::lambda::LamLocTable {
-        self.lam_locs.take_table(self.arena)
+    pub fn take_lam_locs(&mut self) -> crate::lambda::LamLocTable {
+        let mut table = self.lam_locs.take_table(self.arena);
+        let mut matches = std::mem::take(&mut self.toplevel_matches);
+        matches.reverse();
+        table.set_toplevel_matches(matches);
+        table
     }
 
     fn next_raise_count(&mut self) -> i32 {
@@ -4774,24 +4783,33 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 fields.truncate(old_len);
                 if is_top_level && *rec_flag == crate::parser::ast::RecFlag::Nonrecursive {
                     for binding in self.ta.value_bindings(*bindings) {
-                        match &self.ta.pattern(binding.vb_pat).pat_desc {
-                            PatternDesc::Tpat_var(_, _) | PatternDesc::Tpat_alias(_, _, _) => {}
-                            _ if !crate::types::typecore::parmatch_irrefutable(
-                                self.ta,
-                                self.type_ctx,
-                                self.ta.pattern(binding.vb_pat),
-                            ) =>
-                            {
-                                self.report_diagnostic(
-                                    self.loc(self.ta.pattern(binding.vb_pat).pat_loc),
-                                    "This pattern can fail to match, so it is not allowed in a top-level `let` binding.".to_string(),
-                                );
-                                // translmod.ml:392 raises here, so the binding
-                                // itself is never translated.
-                                return body;
-                            }
-                            _ => {}
+                        let pattern = self.ta.pattern(binding.vb_pat);
+                        if matches!(pattern.pat_desc, PatternDesc::Tpat_var(..)) {
+                            continue;
                         }
+                        let can_fail = !crate::types::typecore::parmatch_irrefutable(
+                            self.ta,
+                            self.type_ctx,
+                            pattern,
+                        );
+                        // translmod.ml:361 does not look below an alias.
+                        if !can_fail || matches!(pattern.pat_desc, PatternDesc::Tpat_alias(..)) {
+                            if can_fail
+                                || crate::types::typecore::pattern_contains_or(self.ta, pattern)
+                            {
+                                let place = self.lam_loc(pattern.pat_loc);
+                                self.toplevel_matches
+                                    .push(crate::lambda::ToplevelMatch { place, can_fail });
+                            }
+                            continue;
+                        }
+                        self.report_diagnostic(
+                            self.loc(pattern.pat_loc),
+                            crate::lambda::FRAGILE_TOPLEVEL_PATTERN.to_string(),
+                        );
+                        // translmod.ml:392 raises here, so the binding
+                        // itself is never translated.
+                        return body;
                     }
                 }
                 // O(1) disabled probe; the same converter runs without preserving

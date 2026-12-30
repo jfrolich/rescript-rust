@@ -1,0 +1,9 @@
+{
+  "name": "toplevel_alias_pattern_accepted",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  }
+}

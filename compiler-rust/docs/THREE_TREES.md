@@ -9633,6 +9633,26 @@ let h = (v: (dict<int>, int), g, h) => switch v {
 }
 ```
 
+#### Valid programs that OCaml's compiler stops on
+
+*A top-level `let` with an or-pattern that cannot fail.* The match stands around the
+rest of the unit, so the export block is not at the end of the top level, and OCaml stops
+with an assertion (`compiler/core/lam_coercion.ml:206`) unless the value is known and the
+match goes away.
+
+```rescript
+@val external option: option<int> = "option"
+let (Some(1) | _) = option      // no export reads the pattern
+let y = 1
+```
+
+We refuse these with an error that says to use `switch`, which OCaml and we compile. Until
+a44fd87728 ("Bind the exports of a unit once, on Lambda") ours wrote a right file for the
+form above, and a file without its exports where one reads the pattern, as in
+`let (Some(1) | _) as whole = option`. The full answer is to compile both: the exports
+have to be bound inside of the match, or the match has to end before the rest of the unit.
+That is open. Test: `tests/build_tests/toplevel_alias_pattern`; CHECKER_DEPARTURES, AD-1.
+
 #### T6: accepted departures where OCaml's program runs
 
 Here OCaml's text is JavaScript and its program does what the source says, or

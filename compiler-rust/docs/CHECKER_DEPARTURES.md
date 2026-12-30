@@ -31023,3 +31023,28 @@ reports a unit that has it.
   with `{t with desc = ..}`, which keeps the level of the record's node. That one is generic,
   and `generalize` does not go on below a generic node, so the parameter in the argument
   stays one variable for all uses. The first use gives it a type.
+
+## AD — OCaml stops with an assertion on a top-level pattern with an alias
+
+- **AD-1, an error in both.** A top-level `let` whose pattern can fail to match is an error, but
+  OCaml does not look at one with an alias (compiler/ml/translmod.ml:361):
+
+  ```rescript
+  @val external option: option<int> = "option"
+  let Some(x) as whole = option
+  ```
+
+  The match stands around the rest of the unit, so its top level does not end in the exports,
+  and OCaml stops with an assertion (compiler/core/lam_coercion.ml:206). The release before
+  wrote a file without exports. Ours gives the error of the same `let` without the alias, at
+  the pattern with its alias. With several such `let`s it is the one whose match is outermost.
+
+  OCaml stops there too on a pattern that cannot fail but has an or-pattern, with or without an
+  alias: `let (Some(1) | _) as whole = option`. That program is valid. We cannot compile it
+  either, and say so at the pattern, with the advice to use `switch`; what is open is in
+  THREE_TREES.md, "Valid programs that OCaml's compiler stops on".
+
+  Where the match goes away because the value is known, as in `let Some(x) as whole = Some(1)`
+  or from a function that is inlined, OCaml accepts the program, and so does ours. An edit of
+  another unit can then turn one into the other, below `-bs-cross-module-opt`. Test:
+  `tests/build_tests/toplevel_alias_pattern`.

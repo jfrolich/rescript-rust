@@ -28920,7 +28920,8 @@ fn pattern_surely_irrefutable(ta: &TypedArena, p: &Pattern) -> bool {
     }
 }
 
-fn pattern_contains_or(ta: &TypedArena, p: &Pattern) -> bool {
+/// Whether `p` has an or-pattern in it. One step per node.
+pub(crate) fn pattern_contains_or(ta: &TypedArena, p: &Pattern) -> bool {
     match &p.pat_desc {
         PatternDesc::Tpat_any
         | PatternDesc::Tpat_var(..)

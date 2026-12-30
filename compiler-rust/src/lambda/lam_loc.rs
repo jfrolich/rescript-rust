@@ -87,6 +87,16 @@ impl Default for LamLoc {
 /// with the recipient arena's own `StrIdx` values.
 const IMPORTED_FILE_BASE: u32 = 0xC000_0000;
 
+/// A pattern of a top-level `let` that OCaml lets through (compiler/ml/translmod.ml:361) and
+/// stops on later (compiler/core/lam_coercion.ml:206) if its match does not go away.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ToplevelMatch {
+    /// The place of the pattern.
+    pub(crate) place: LamLoc,
+    /// It can fail to match, and has an alias. Else it has an or-pattern.
+    pub(crate) can_fail: bool,
+}
+
 /// Per-compilation location side table for Lambda and JS IR handles.
 #[derive(Clone, Debug, Default)]
 pub struct LamLocTable {
@@ -99,6 +109,8 @@ pub struct LamLocTable {
     /// `IMPORTED_FILE_BASE + i`.
     imported_files: Vec<String>,
     imported_file_index: AHashMap<String, StrIdx>,
+    /// See [`LamLocTable::toplevel_matches`].
+    toplevel_matches: Vec<ToplevelMatch>,
 }
 
 impl LamLocTable {
@@ -137,6 +149,17 @@ impl LamLocTable {
         if self.located {
             self.file_names = file_names;
         }
+    }
+
+    /// Sets [`LamLocTable::toplevel_matches`].
+    pub(crate) fn set_toplevel_matches(&mut self, matches: Vec<ToplevelMatch>) {
+        self.toplevel_matches = matches;
+    }
+
+    /// The patterns of the unit's top-level `let`s, in source order, whose match can stand
+    /// around the rest of the unit. Empty for nearly every unit.
+    pub(crate) fn toplevel_matches(&self) -> &[ToplevelMatch] {
+        &self.toplevel_matches
     }
 
     /// Store `loc`, sharing the handle with an equal location already stored.
@@ -412,6 +435,7 @@ impl<'de> serde::Deserialize<'de> for LamLocTable {
             file_names: Arc::new(stored.file_names.into_iter().collect()),
             imported_files: stored.imported_files,
             imported_file_index,
+            toplevel_matches: Vec::new(),
         })
     }
 }

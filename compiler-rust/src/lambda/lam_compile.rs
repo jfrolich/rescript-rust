@@ -181,6 +181,10 @@ pub(crate) enum ProgramError {
     DynamicImport,
     /// compiler/core/lam_compile_primitive.ml:604.
     DictHasArity,
+    /// compiler/core/lam_coercion.ml:206, an assertion: [`crate::lambda::ToplevelMatch`].
+    FragileToplevelPattern,
+    /// The same assertion for a pattern that cannot fail.
+    ToplevelOrPattern,
 }
 
 impl ProgramError {
@@ -188,6 +192,8 @@ impl ProgramError {
         match self {
             Self::DynamicImport => "Invalid argument: Dynamic import requires a module or module value that is a file as argument. Passing a value or local module is not allowed.",
             Self::DictHasArity => "Invalid external \"%dict_has\" type signature. Expected to have two arguments.",
+            Self::FragileToplevelPattern => crate::lambda::FRAGILE_TOPLEVEL_PATTERN,
+            Self::ToplevelOrPattern => "This pattern cannot be compiled in a top-level `let` binding. Match on the value with `switch` instead.",
         }
     }
 }
@@ -252,6 +258,48 @@ fn unit_exports(a: &LamArena, root: Lam) -> Option<Vec<Ident>> {
         "an export whose value is not its own variable"
     );
     Some(exports.to_vec())
+}
+
+/// The error of the match of `matches` that stands around the export block of `root`, so
+/// that the top level has none. Of several: the first that can fail and whose
+/// `Match_failure` is raised in the last value of the top level, which holds the rest of
+/// the unit; else the first that cannot fail, which nothing in the term tells from
+/// another; else the first. `None` when the block is in its place.
+/// O(1) without such a match, else one step per binding of the top level, and per node of
+/// the last value where the block is missing.
+fn match_around_exports(
+    a: &LamArena,
+    root: Lam,
+    matches: &[crate::lambda::ToplevelMatch],
+) -> Option<(LamLoc, ProgramError)> {
+    let first = matches.first()?;
+    if crate::lambda::lam_compile_main::module_export(a, root).is_some() {
+        return None;
+    }
+    let mut last = root;
+    while let Node::Let { body, .. } | Node::LetRec { body, .. } | Node::Sequence(_, body) =
+        a.node(last)
+    {
+        last = body;
+    }
+    let mut raised = AHashSet::new();
+    let mut open = vec![last];
+    while let Some(lam) = open.pop() {
+        if let Some((Primitive::Praise, _, loc)) = a.as_prim(lam) {
+            raised.insert(loc);
+        }
+        a.iter_children(lam, |child| open.push(child));
+    }
+    let around = matches
+        .iter()
+        .find(|found| found.can_fail && raised.contains(&found.place))
+        .or_else(|| matches.iter().find(|found| !found.can_fail))
+        .unwrap_or(first);
+    let error = match around.can_fail {
+        true => ProgramError::FragileToplevelPattern,
+        false => ProgramError::ToplevelOrPattern,
+    };
+    Some((around.place, error))
 }
 
 /// The unit's program from the output of its top level and its `exports`:
@@ -992,6 +1040,13 @@ impl LambdaCompiler {
         root: Lam,
         possible_required_modules: AHashSet<ModuleId>,
     ) -> (DepsProgram, Option<crate::bir::shadow::LowerCheck>) {
+        if let Some((place, error)) =
+            match_around_exports(&a, root, self.lam_locs.toplevel_matches())
+        {
+            self.report_diagnostic(&place, error);
+            let nothing = unit_program(JsArena::new(), Block::default(), vec![], None);
+            return (nothing, None);
+        }
         // OCaml's `Ext_ident.create` allocations in lam_compile.ml share the
         // same global `Ident.currentstamp` as the Lambda identifiers entering
         // this phase. See compiler/core/lam_compile.ml:60, 771-782, 911 and
