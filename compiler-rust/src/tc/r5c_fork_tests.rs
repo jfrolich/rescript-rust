@@ -1781,6 +1781,7 @@ const ORDERS: &[&str] = &[
     "@val external v: [#Linear | #Exponential | #z] => int = \"v\"",
     "let v: {\"z\": int, \"b\": string, \"a\": [#z | #b | #a]}\ntype t = {\"z\": int, \"b\": int}",
     "let f: ({..@set \"z\": int, \"b\": string, \"a\": int} as 'a) => 'a",
+    "module M: {\n  type t = [#z | #b | #a]\n  let v: t\n  let w: [#x | #w]\n}\nmodule A = M\nlet w: [A.t | #y]",
 ];
 
 /// An interface is not normalized (compiler/ml/typemod.ml:1865), its values neither: the
@@ -1798,14 +1799,13 @@ fn an_interface_keeps_the_order_of_its_tags() {
         }
     }
     none_differs(&wrong);
-    // The old road alone has an object or a module in an interface yet: the form that brings
+    // The old road alone has a module type in an interface yet: the form that brings
     // one moves its text to [`ORDERS`].
     by_the_old_road(
         &library,
         true,
         &[
             "module type S = {\n  let v: [#z | #b | #a]\n}\nmodule M: S\nmodule F: (X: S) => {\n  let w: [#x | #y | #w]\n}",
-            "module M: {\n  type t = [#z | #b | #a]\n  let v: t\n  let w: [#x | #w]\n}\nmodule A = M\nlet w: [A.t | #y]",
         ],
     );
 }
