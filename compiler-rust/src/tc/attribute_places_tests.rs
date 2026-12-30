@@ -139,6 +139,13 @@ const PLACES: &[(&str, &str, [&str; 4])] = &[
     ("unused_rec", "let f = () => {\n@warning(\"-39\") let rec g = x => x\n§ (g(1): old)\n}", ["", "3!@6:25-27", "22@6:12-14 3@6:24-26", "3@6:9-11"]),
     ("type_binder", "let f = (§ type a, x: old) => x", ["34@4:9-44", "3!@4:38-40 34@4:9-46", "22@4:21-23 3@4:37-39 34@4:9-45", "3@4:22-24 34@4:9-30"]),
     ("type_binder_after", "let f = (§ type a, @warning(\"+3\") type b, x: old) => x", ["3@4:59-61 34@4:9-67 34@4:9-67", "3!@4:61-63 34@4:9-69 34@4:9-69", "22@4:21-23 3@4:60-62 34@4:9-68 34@4:9-68", "3@4:45-47 34@4:9-53 34@4:9-53"]),
+    ("psig_module_alias_path", "module D9 = {@deprecated(\"d\") module I = {module J = {}}}\nmodule type S = {\n§ module M = D9.I.J\n}", ["", "3!@-", "22@6:12-14 3@-", "3@-"]),
+    ("psig_modtype_name", "module D9 = {@deprecated(\"d\") module I = {module type J = {}}}\nmodule type S = {\n§ module type M = D9.I.J\n}", ["", "3!@6:34-39", "22@6:12-14 3@6:33-38", "3@6:18-23"]),
+    ("psig_modtype_attr", "module type S = {\nmodule type M = § {let x: old}\n}", ["", "3!@5:42-44", "22@5:28-30 3@5:41-43", "3@5:26-28"]),
+    ("psig_module_attr", "module type S = {\nmodule M: § {let x: old}\n}", ["", "3!@5:36-38", "22@5:22-24 3@5:35-37", "3@5:20-22"]),
+    ("psig_in_module", "module type S = {\nmodule M: {\n§ let x: old\nlet y: old}\n}", ["3@7:8-10", "3!@6:25-27 3@7:8-10", "22@6:12-14 3@6:24-26 3@7:8-10", "3@6:9-11 3@7:8-10"]),
+    ("psig_in_modtype_type", "module type S = {\nmodule type M = {\n§ type x = old\ntype y = old}\n}", ["3@7:10-12", "3!@6:27-29 3@7:10-12", "22@6:12-14 3@6:26-28 3@7:10-12", "3@6:11-13 3@7:10-12"]),
+    ("psig_floating_in_module", "module type S = {\nmodule M: {\n§@\nlet x: old}\nlet y: old\n}", ["3@8:8-10", "3!@7:8-10 3@8:8-10", "22@6:13-15 3@7:8-10 3@8:8-10", "3@7:8-10 3@8:8-10"]),
 ];
 
 /// Calls `check` with each text, its name and OCaml's rows; panics with what it says.
@@ -216,7 +223,7 @@ fn todays_checker_reads_every_place() {
 }
 
 /// Programs of the table the new checker does not decline: more is a gain.
-const CHECKED: u32 = 612;
+const CHECKED: u32 = 1_520;
 
 /// The new checker has OCaml's rows, or it declines the unit.
 #[test]
