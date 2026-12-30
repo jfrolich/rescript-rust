@@ -573,6 +573,39 @@ fn format_step(current: usize, total: usize) -> console::StyledObject<String> {
 pub enum IncrementalBuildErrorKind {
     SourceFileParseError,
     CompileError(Option<String>),
+    /// See [`RecordedMeanwhile`].
+    RecordedMeanwhile,
+}
+
+/// A check read the records while another build wrote them, so what it found
+/// can come from two halves of two builds. It has reported nothing.
+#[derive(Debug)]
+pub(crate) struct RecordedMeanwhile;
+
+impl fmt::Display for RecordedMeanwhile {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Another build ran during the check")
+    }
+}
+
+impl std::error::Error for RecordedMeanwhile {}
+
+/// How often a check starts again because another build ran meanwhile.
+const CHECK_AGAIN_LIMIT: usize = 3;
+
+/// Run `check`, which takes no lock and so can meet another build, until no
+/// other build wrote a record it read; after the last time its result counts as
+/// it is. `check` gets whether to stop in that case
+/// (`BuildCommandState::stop_when_recorded`).
+pub(crate) fn settled_check<T>(mut check: impl FnMut(bool) -> Result<T>) -> Result<T> {
+    for _ in 0..CHECK_AGAIN_LIMIT {
+        match check(true) {
+            Err(error) if error.is::<RecordedMeanwhile>() => log::debug!("{error}: checking again"),
+            result => return result,
+        }
+    }
+    log::debug!("Other builds keep running during the check");
+    check(false)
 }
 
 #[derive(Debug, Clone)]
@@ -594,11 +627,39 @@ impl fmt::Display for IncrementalBuildError {
                 write!(f, "{cross}Build failed: could not parse the source files above.")
             }
             IncrementalBuildErrorKind::CompileError(Some(e)) => write!(f, "{cross}Build failed: {e}"),
+            IncrementalBuildErrorKind::RecordedMeanwhile => write!(f, "{RecordedMeanwhile}"),
             IncrementalBuildErrorKind::CompileError(None) => {
                 write!(f, "{cross}Build failed: see the errors above.")
             }
         }
     }
+}
+
+impl IncrementalBuildError {
+    /// The error for [`settled_check`], or `other` of any other error.
+    pub(crate) fn or_recorded_meanwhile(
+        self,
+        other: impl FnOnce(Self) -> anyhow::Error,
+    ) -> anyhow::Error {
+        match self.kind {
+            IncrementalBuildErrorKind::RecordedMeanwhile => RecordedMeanwhile.into(),
+            _ => other(self),
+        }
+    }
+}
+
+/// The error of a check that has to start again (see [`settled_check`]).
+fn check_settled(
+    build_state: &BuildCommandState,
+    plain_output: bool,
+) -> Result<(), IncrementalBuildError> {
+    if build_state.stop_when_recorded && incremental::recorded_elsewhere(build_state) {
+        return Err(IncrementalBuildError {
+            kind: IncrementalBuildErrorKind::RecordedMeanwhile,
+            plain_output,
+        });
+    }
+    Ok(())
 }
 
 /// Record the build just made, then drop what it keeps in memory, so that
@@ -761,6 +822,7 @@ pub fn incremental_build(
         let compile_warnings = compile::compile(build_state, false, || (), |_| ())
             .map(|(_, warnings, _)| warnings)
             .unwrap_or_default();
+        check_settled(build_state, plain_output)?;
         logs::finalize(&build_state.packages);
         if show_progress {
             if plain_output {
@@ -1002,6 +1064,7 @@ pub fn incremental_build(
     let retry_with_locations = build_state
         .diagnostic_retry
         .swap(false, std::sync::atomic::Ordering::Relaxed);
+    check_settled(build_state, plain_output)?;
     // `RESCRIPT_DERIVED_PATH=check`: every unit that differs, in a fixed
     // order, whether or not the compile phase went through.
     let mut differences = std::mem::take(&mut *build_state.derived_differences.lock().unwrap());
@@ -1044,6 +1107,8 @@ pub fn incremental_build(
         build_state.verified_imports.lock().unwrap().clear();
         build_state.incremental_plan = false;
         build_state.previous_in_process = None;
+        // Nothing of the records is used below.
+        build_state.stop_when_recorded = false;
         build_state.loaded_modules.clear();
         build_state.compiled_modules.clear();
         mark_modules_dirty(build_state);
@@ -1274,7 +1339,7 @@ pub fn build(
     .entered();
     let timing_total = Instant::now();
     phase_mark("build-start");
-    let run = |mut lock: Option<&mut BuildLock>| {
+    let run = |mut lock: Option<&mut BuildLock>, stop_when_recorded: bool| {
         let mut build_state = initialize_build_with_mode(
             lock.as_deref_mut(),
             no_timing,
@@ -1282,13 +1347,14 @@ pub fn build(
             show_progress,
             path,
             plain_output,
-            warn_error,
+            warn_error.clone(),
             prod,
-            features,
+            features.clone(),
             crate::config::SourceMapCommand::Build,
         )
         .with_context(|| "Could not initialize build")?;
-        build_state.dump = dump;
+        build_state.dump = dump.clone();
+        build_state.stop_when_recorded = stop_when_recorded;
 
         match incremental_build(
             lock.as_deref(),
@@ -1326,15 +1392,15 @@ pub fn build(
                 if !check_only {
                     clean::cleanup_after_build(&build_state);
                 }
-                Err(anyhow!("{e}"))
+                Err(e.or_recorded_meanwhile(|e| anyhow!("{e}")))
             }
         }
     };
     if check_only {
-        run(None)
+        settled_check(|stop_when_recorded| run(None, stop_when_recorded))
     } else {
         let mut lock = BuildLock::take(path).map_err(could_not_start)?;
-        run(Some(&mut lock))
+        run(Some(&mut lock), false)
     }
 }
 
@@ -1348,6 +1414,34 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_check_starts_again_while_other_builds_run() {
+        let checks = |met: usize| {
+            let mut stops = Vec::new();
+            let result = settled_check(|stop| {
+                stops.push(stop);
+                if stop && stops.len() <= met {
+                    return Err(RecordedMeanwhile.into());
+                }
+                Ok(stops.len())
+            });
+            (result.unwrap(), stops)
+        };
+        assert_eq!(checks(0), (1, vec![true]));
+        assert_eq!(checks(2), (3, vec![true; 3]));
+        assert_eq!(checks(10), (4, vec![true, true, true, false]));
+        // Another error is the result.
+        let mut count = 0;
+        let error = settled_check(|_| -> Result<()> {
+            count += 1;
+            Err(anyhow!("a type error"))
+        });
+        assert_eq!(
+            (error.unwrap_err().to_string().as_str(), count),
+            ("a type error", 1)
+        );
+    }
 
     #[test]
     fn build_waits_for_lock_before_initializing() {

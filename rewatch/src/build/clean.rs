@@ -202,11 +202,19 @@ pub fn read_previous_in_process_build(
 ) -> usize {
     let root = BuildRoot::of(build_state.get_root_config());
     let current = in_process_source_paths(build_state);
+    // A check has no lock, and a record is read over several connections: it
+    // takes the ids before the first, so a write in between shows afterwards.
+    let check_only = build_state.check_only;
     let mut record_ids: AHashMap<String, Option<String>> = build_state
         .packages
-        .keys()
-        .filter(|name| !skip.contains(*name))
-        .map(|name| (name.clone(), None))
+        .par_iter()
+        .filter(|(name, _)| !skip.contains(*name))
+        .map(|(name, package)| {
+            let id = check_only.then(|| build::state_db::record_id(package));
+            (name.clone(), id.flatten())
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
         .collect();
     let mut removed = 0;
     let mut deleted_modules = AHashSet::new();
@@ -218,7 +226,9 @@ pub fn read_previous_in_process_build(
         .filter_map(|(name, package)| build::state_db::read(package).map(|state| (name, state)))
         .collect();
     for (package_name, state) in states {
-        record_ids.insert(package_name.clone(), state.record_id().map(str::to_string));
+        if !check_only {
+            record_ids.insert(package_name.clone(), state.record_id().map(str::to_string));
+        }
         let package = &build_state.packages[package_name];
         let current_paths: AHashSet<&PathBuf> = current
             .get(package_name)

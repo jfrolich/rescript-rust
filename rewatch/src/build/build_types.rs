@@ -462,6 +462,9 @@ pub struct BuildCommandState {
     /// `None` for a package that had none. A package whose record this build
     /// may not read is left out.
     pub record_ids: AHashMap<String, Option<String>>,
+    /// Whether a check stops, before it reports anything, when another build
+    /// wrote one of these records meanwhile (see `build::settled_check`).
+    pub stop_when_recorded: bool,
     /// Readers of the packages' stored interfaces, for a check-only build
     /// (see `incremental::recorded_js_metadata`).
     pub recorded_cores: Mutex<AHashMap<String, Arc<super::state_db::InterfaceCores>>>,
@@ -607,6 +610,7 @@ impl BuildCommandState {
             features,
             previous_in_process: None,
             record_ids: AHashMap::new(),
+            stop_when_recorded: false,
             recorded_cores: Mutex::new(AHashMap::new()),
             in_memory_only: false,
             incremental_plan: false,

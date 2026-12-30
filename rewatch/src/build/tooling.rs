@@ -722,7 +722,21 @@ fn closure<'a>(
 fn doc_check(
     project_root: &Path,
     plain_output: bool,
-    setup: impl FnOnce(&mut BuildCommandState),
+    setup: impl Fn(&mut BuildCommandState),
+) -> Result<BuildCommandState> {
+    super::settled_check(|stop_when_recorded| {
+        let mut build_state = initialize_check(project_root, plain_output, stop_when_recorded)
+            .map_err(|err| anyhow!("{err:#}"))?;
+        setup(&mut build_state);
+        run_check(&mut build_state, plain_output, |err| anyhow!("{err}"))?;
+        Ok(build_state)
+    })
+}
+
+fn initialize_check(
+    project_root: &Path,
+    plain_output: bool,
+    stop_when_recorded: bool,
 ) -> Result<BuildCommandState> {
     let mut build_state = super::initialize_build_with_mode(
         /* lock */ None,
@@ -735,21 +749,29 @@ fn doc_check(
         /* prod */ false,
         /* features */ None,
         config::SourceMapCommand::Build,
-    )
-    .map_err(|err| anyhow!("{err:#}"))?;
+    )?;
     build_state.print_warnings = false;
-    setup(&mut build_state);
+    build_state.stop_when_recorded = stop_when_recorded;
+    Ok(build_state)
+}
+
+/// `failed` words the error of a project that does not build.
+fn run_check(
+    build_state: &mut BuildCommandState,
+    plain_output: bool,
+    failed: impl FnOnce(super::IncrementalBuildError) -> anyhow::Error,
+) -> Result<()> {
     super::incremental_build(
         /* lock */ None,
-        &mut build_state,
+        build_state,
         /* no_timing */ true,
         /* initial_build */ true,
         /* show_progress */ false,
         /* only_incremental */ false,
         plain_output,
     )
-    .map_err(|err| anyhow!("{err}"))?;
-    Ok(build_state)
+    .map(drop)
+    .map_err(|err| err.or_recorded_meanwhile(failed))
 }
 
 /// The packages `reanalyze` reads: the project's own and the local packages
@@ -822,42 +844,23 @@ pub fn reanalyze(cwd: &Path, args: &[String], plain_output: bool, color: bool) -
     let failed = |err: &dyn std::fmt::Display| anyhow!("error: the project does not build: {err:#}");
     // `build::build` in check-only mode (no lock taken, no files written),
     // keeping locations and printing no warnings.
-    let mut build_state = super::initialize_build_with_mode(
-        /* lock */ None,
-        /* no_timing */ true,
-        &None,
-        /* show_progress */ false,
-        &project_root,
-        plain_output,
-        /* warn_error */ None,
-        /* prod */ false,
-        /* features */ None,
-        config::SourceMapCommand::Build,
-    )
-    .map_err(|err| failed(&format!("{err:#}")))?;
-    let analysis = match reanalyze::start(cwd, args, color, &reanalyze_packages(&build_state))
-        .map_err(|err| anyhow!(err))?
-    {
-        reanalyze::Start::Analyze(analysis) => analysis,
-        reanalyze::Start::Print(text) => return Ok(text),
-    };
-    build_state.print_warnings = false;
-    build_state.diagnostic_locations = true;
-    build_state.typed_trees = Some(analysis.clone());
-    super::incremental_build(
-        /* lock */ None,
-        &mut build_state,
-        /* no_timing */ true,
-        /* initial_build */ true,
-        /* show_progress */ false,
-        /* only_incremental */ false,
-        plain_output,
-    )
-    .map_err(|err| failed(&err))?;
-    let report = analysis.report().map_err(|err| anyhow!(err));
-    // A one-shot command: let the OS reclaim the build graph at exit.
-    std::mem::forget(build_state);
-    report
+    super::settled_check(|stop_when_recorded| {
+        let mut build_state = initialize_check(&project_root, plain_output, stop_when_recorded)
+            .map_err(|err| failed(&format!("{err:#}")))?;
+        let analysis = match reanalyze::start(cwd, args, color, &reanalyze_packages(&build_state))
+            .map_err(|err| anyhow!(err))?
+        {
+            reanalyze::Start::Analyze(analysis) => analysis,
+            reanalyze::Start::Print(text) => return Ok(text),
+        };
+        build_state.diagnostic_locations = true;
+        build_state.typed_trees = Some(analysis.clone());
+        run_check(&mut build_state, plain_output, |err| failed(&err))?;
+        let report = analysis.report().map_err(|err| anyhow!(err));
+        // A one-shot command: let the OS reclaim the build graph at exit.
+        std::mem::forget(build_state);
+        report
+    })
 }
 
 #[cfg(test)]

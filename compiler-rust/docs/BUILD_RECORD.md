@@ -91,6 +91,10 @@ A watcher that, under the locks, finds another id than it read makes a full
 build, which reads every record again. Editor tooling that asks a watcher
 between its builds reads the records without a lock.
 
+A check takes no lock: it writes nothing and must not wait for a build. Before
+it reports anything it compares the ids of the records it read, and starts
+again, at most three times, when another build wrote one meanwhile.
+
 ## Which outputs a build removes
 
 A package can be built from several roots, each with its own suffix and output
