@@ -1146,9 +1146,10 @@ fn what_is_in_module_types_is_compared_both_ways() {
         ),
     ] {
         let answer = match expected {
-            // It is in a module of a named module type.
-            _ if interface.contains("Dep.Z") => Err(Stop::Declined(Declined::AbstractModule)),
-            _ if implementation.contains("Dep.X") => Err(Stop::Declined(Declined::AbstractModule)),
+            // A name of what is written out.
+            _ if interface == "module type T = Dep.Z.I" => {
+                Err(Stop::Declined(Declined::ModuleType))
+            }
             Accepted => Ok(()),
             Refused | NoInterface => Err(Stop::Error),
         };
@@ -2067,8 +2068,8 @@ fn renamings_to_a_file() {
     std::fs::write(std::env::var("TC_TEXT").expect("a file"), out).expect("written");
 }
 
-/// Two modules of one module type share the rows of the module types in it: which of them a
-/// name of another unit means is not known.
+/// Two modules of one module type share the rows of the module types in it, which are two
+/// module types.
 #[test]
 fn module_types_of_modules_of_one_module_type_are_not_one() {
     let mut library = Library::new(&[]);
@@ -2082,10 +2083,466 @@ fn module_types_of_modules_of_one_module_type_are_not_one() {
     let interface = "module type T = Far.X";
     let (verdict, answer) = verdict_in(library, interface, "module type T = Far.Y");
     assert_eq!(verdict, Refused);
-    assert!(
-        matches!(answer, Some(Ok(Err(Stop::Declined(_))))),
-        "{answer:?}"
-    );
+    assert_eq!(answer, Some(Ok(Err(Stop::Error))));
+}
+
+/// A name of a module type in a module of a named module type is that of its module, also
+/// through an alias and below a module inside. The verdicts are OCaml's.
+#[test]
+fn a_name_of_a_module_type_says_whose_it_is() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "module type R\nmodule type S = R",
+            "module type R = Dep.M.T\nmodule type S = Dep.N.T",
+            Refused,
+        ),
+        (
+            "module type R\nmodule type S = R",
+            "module type R = Dep.M.T\nmodule type S = Dep.M.T",
+            Accepted,
+        ),
+        (
+            "module type R\nmodule type S = R",
+            "module type R = Dep.M.T\nmodule type S = Dep.Q.T",
+            Accepted,
+        ),
+        (
+            "module type R\nmodule type S = R",
+            "module type R = Dep.N.T\nmodule type S = Dep.Q.T",
+            Refused,
+        ),
+        (
+            "module type R\nmodule type S = R",
+            "module type R = Dep.M.U\nmodule type S = Dep.N.U",
+            Accepted,
+        ),
+        (
+            "module type R\nmodule type S = R",
+            "module type R = Dep.M.I.T\nmodule type S = Dep.N.I.T",
+            Refused,
+        ),
+        (
+            "module type R\nmodule type S = R",
+            "module type R = Dep.M.I.T\nmodule type S = Dep.Q.I.T",
+            Accepted,
+        ),
+        (
+            "module type R = {let x: Dep.M.t}",
+            "module type R = Dep.M.T",
+            Accepted,
+        ),
+        (
+            "module type R = {let x: Dep.M.t}",
+            "module type R = Dep.N.T",
+            Refused,
+        ),
+        (
+            "module type R = {let x: Dep.M.t}",
+            "module type R = Dep.Q.T",
+            Accepted,
+        ),
+        (
+            "module type R = {let x: Dep.M.t}",
+            "module type R = Dep.M.I.T",
+            Accepted,
+        ),
+        (
+            "module type R = {let x: Dep.M.t}",
+            "module type R = Dep.N.I.T",
+            Refused,
+        ),
+        (
+            "module type R = Dep.M.T",
+            "module type R = Dep.N.T",
+            Refused,
+        ),
+        (
+            "module type R = Dep.M.T",
+            "module type R = Dep.Q.T",
+            Accepted,
+        ),
+        (
+            "module type Z\nmodule type R = Z",
+            "module type A = Dep.M.T\nmodule type Z = A\nmodule type R = Dep.M.T",
+            Accepted,
+        ),
+        (
+            "module type Z\nmodule type R = Z",
+            "module type A = Dep.N.T\nmodule type Z = A\nmodule type R = Dep.M.T",
+            Refused,
+        ),
+    ] {
+        let mut library = Library::new(&[(
+            "Low",
+            "module type S = {type t\nmodule type T = {let x: t}\nmodule type U = {type u = int}\nmodule I: {module type T = {let x: t}}}",
+        )]);
+        library
+            .add_interface(
+                "Dep",
+                "module M: Low.S\nmodule N: Low.S\nmodule Q = M",
+                &old_options(),
+            )
+            .expect("accepted");
+        let (verdict, answer) = verdict_in(library, interface, implementation);
+        if verdict != expected {
+            wrong.push(format!("{interface}\n--\n{implementation}\n{answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n====\n"));
+}
+
+/// Two module types compared both ways when one is of a module of a named module type: a name
+/// in it leads to what that module has. The verdicts are OCaml's.
+#[test]
+fn names_in_a_named_module_type_are_compared_both_ways() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P\nmodule N: {module type O = P}\nmodule type R = N.O}",
+            "module type Z = Dep.M.T",
+            Accepted,
+        ),
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P\nmodule N: {module type O = P}\nmodule type R = P}",
+            "module type Z = Dep.M.T",
+            Accepted,
+        ),
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P2\nmodule N: {module type O = P}\nmodule type R = P}",
+            "module type Z = Dep.M.T",
+            Refused,
+        ),
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P\nmodule N: {module type O = P2}\nmodule type R = P}",
+            "module type Z = Dep.M.T",
+            Refused,
+        ),
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P\nmodule N: {module type O = P}\nmodule type R = P2}",
+            "module type Z = Dep.M.T",
+            Refused,
+        ),
+        (
+            "module type Z = {module N: {module type P\nmodule type P2}\nmodule type Q = N.P}",
+            "module type Z = Dep.M.U",
+            Accepted,
+        ),
+        (
+            "module type Z = {module N: {module type P\nmodule type P2}\nmodule type Q = N.P2}",
+            "module type Z = Dep.M.U",
+            Refused,
+        ),
+        (
+            "module type Z = {module I: {module N: {module type P\nmodule type P2}}\nmodule K: {module type Q = I.N.P}}",
+            "module type Z = Dep.M.V",
+            Accepted,
+        ),
+        (
+            "module type Z = {module I: {module N: {module type P\nmodule type P2}}\nmodule K: {module type Q = I.N.P2}}",
+            "module type Z = Dep.M.V",
+            Refused,
+        ),
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P\nmodule N: {module type O = P}\nmodule type R = N.O}",
+            "module type Z = Dep.A.T",
+            Accepted,
+        ),
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P\nmodule N: {module type O = P}\nmodule type R = P}",
+            "module type Z = Dep.A.T",
+            Accepted,
+        ),
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P2\nmodule N: {module type O = P}\nmodule type R = P}",
+            "module type Z = Dep.A.T",
+            Refused,
+        ),
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P\nmodule N: {module type O = P2}\nmodule type R = P}",
+            "module type Z = Dep.A.T",
+            Refused,
+        ),
+        (
+            "module type Z = {module type P\nmodule type P2\nmodule type Q = P\nmodule N: {module type O = P}\nmodule type R = P2}",
+            "module type Z = Dep.A.T",
+            Refused,
+        ),
+        (
+            "module type Z = {module N: {module type P\nmodule type P2}\nmodule type Q = N.P}",
+            "module type Z = Dep.A.U",
+            Accepted,
+        ),
+        (
+            "module type Z = {module N: {module type P\nmodule type P2}\nmodule type Q = N.P2}",
+            "module type Z = Dep.A.U",
+            Refused,
+        ),
+        (
+            "module type Z = {module I: {module N: {module type P\nmodule type P2}}\nmodule K: {module type Q = I.N.P}}",
+            "module type Z = Dep.A.V",
+            Accepted,
+        ),
+        (
+            "module type Z = {module I: {module N: {module type P\nmodule type P2}}\nmodule K: {module type Q = I.N.P2}}",
+            "module type Z = Dep.A.V",
+            Refused,
+        ),
+        (
+            "module type Z = {module N: {module type P\nmodule type P2}\nmodule type Q = N.P}",
+            "module type Z = {module N = Dep.M.N\nmodule type Q = N.P}",
+            Refused,
+        ),
+        (
+            "module type Z = {module N: {module type P\nmodule type P2}\nmodule type Q = N.P2}",
+            "module type Z = {module N = Dep.M.N\nmodule type Q = N.P}",
+            Refused,
+        ),
+        (
+            "module type Z = {module N = Dep.M.N\nmodule type Q = N.P}",
+            "module type Z = {module N = Dep.M.N\nmodule type Q = N.P}",
+            Accepted,
+        ),
+        (
+            "module type Z = {module N = Dep.M.N\nmodule type Q = N.P2}",
+            "module type Z = {module N = Dep.M.N\nmodule type Q = N.P}",
+            Refused,
+        ),
+        (
+            "module type Z = {module N = Dep.M.N\nmodule type Q = Dep.M.N.P}",
+            "module type Z = {module N = Dep.M.N\nmodule type Q = N.P}",
+            Accepted,
+        ),
+        (
+            "module type Z = {module N = Dep.M.N\nmodule type Q = Dep.L.N.P}",
+            "module type Z = {module N = Dep.M.N\nmodule type Q = N.P}",
+            Refused,
+        ),
+        (
+            "module type Z = {module N = Dep.M.N\nmodule type Q = Dep.A.N.P}",
+            "module type Z = {module N = Dep.M.N\nmodule type Q = N.P}",
+            Accepted,
+        ),
+    ] {
+        let mut library = Library::new(&[(
+            "Low",
+            "module type S = {module type T = {module type P\nmodule type P2\nmodule type Q = P\nmodule N: {module type O = P}\nmodule type R = N.O}\nmodule type U = {module N: {module type P\nmodule type P2}\nmodule type Q = N.P}\nmodule type V = {module I: {module N: {module type P\nmodule type P2}}\nmodule K: {module type Q = I.N.P}}\nmodule N: {module type P\nmodule type P2}}",
+        )]);
+        library
+            .add_interface(
+                "Dep",
+                "module M: Low.S\nmodule L: Low.S\nmodule A = M",
+                &old_options(),
+            )
+            .expect("accepted");
+        let (verdict, answer) = verdict_in(library, interface, implementation);
+        if verdict != expected {
+            wrong.push(format!("{interface}\n--\n{implementation}\n{answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n====\n"));
+}
+
+/// An alias of a module of the unit in a module type is one module in every module of that
+/// type; an alias of a module of the type itself is not. The verdicts are OCaml's.
+#[test]
+fn an_alias_in_a_module_type_leads_out_of_it() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "let x: array<Low.Base.z>",
+            "let x = [Dep.M.I.v, Low.Base.Za]",
+            Accepted,
+        ),
+        (
+            "let x: array<Low.Base.z>",
+            "let x = [Dep.M.I.v, Dep.L.I.v]",
+            Accepted,
+        ),
+        (
+            "let x: array<Low.Base.z>",
+            "let x = [Dep.M.N.I2.v, Dep.L.I.v]",
+            Accepted,
+        ),
+        (
+            "let x: array<Low.Base.z>",
+            "let x = [Dep.A.v, Dep.L.N.I2.v]",
+            Accepted,
+        ),
+        (
+            "external f: Dep.M.N.Own.o => int = \"f\"",
+            "external f: Dep.M.N.J.o => int = \"f\"",
+            Accepted,
+        ),
+        (
+            "external f: Dep.M.N.Own.o => int = \"f\"",
+            "external f: Dep.L.N.J.o => int = \"f\"",
+            Refused,
+        ),
+        (
+            "external f: Dep.M.N.Own.o => int = \"f\"",
+            "external f: Dep.L.N.Own.o => int = \"f\"",
+            Refused,
+        ),
+    ] {
+        let mut library = Library::new(&[(
+            "Low",
+            "module Base = {type z = Za | Zb(int)\nlet v = Za}\nmodule type S = {type t\nmodule I = Base\nmodule N: {module I2 = Base\nmodule Own: {type o}\nmodule J = Own}}",
+        )]);
+        library
+            .add_interface(
+                "Dep",
+                "module M: Low.S\nmodule L: Low.S\nmodule A = M.I",
+                &old_options(),
+            )
+            .expect("accepted");
+        let (verdict, answer) = verdict_in(library, interface, implementation);
+        if verdict != expected {
+            wrong.push(format!("{interface}\n--\n{implementation}\n{answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n====\n"));
+}
+
+/// What is wanted of a module of a named module type, item by item, is what that module
+/// has, not another one of its type. The verdicts are OCaml's.
+#[test]
+fn a_module_of_a_named_module_type_is_included_as_its_own() {
+    let mut wrong = Vec::new();
+    for (interface, implementation, expected) in [
+        (
+            "module Z: {module N: {type n = Dep.M.N.n\nlet y: Dep.M.t}}",
+            "module Z = Dep.M",
+            Accepted,
+        ),
+        (
+            "module Z: {module type T = Dep.M.T}",
+            "module Z = Dep.M",
+            Accepted,
+        ),
+        (
+            "module Z: {module N: {module type P = Dep.M.N.P\nmodule type Q = P}}",
+            "module Z = Dep.M",
+            Accepted,
+        ),
+        (
+            "module Z: {module K = Dep.M.N}",
+            "module Z = Dep.M",
+            Accepted,
+        ),
+        (
+            "module Z: {type n = Dep.M.N.n}",
+            "module Z = Dep.M.K",
+            Accepted,
+        ),
+        (
+            "module Z: {module N: {type n = Dep.M.N.n\nlet y: Dep.M.t}}",
+            "module Z = Dep.L",
+            Refused,
+        ),
+        (
+            "module Z: {module type T = Dep.M.T}",
+            "module Z = Dep.L",
+            Refused,
+        ),
+        (
+            "module Z: {module N: {module type P = Dep.M.N.P\nmodule type Q = P}}",
+            "module Z = Dep.L",
+            Refused,
+        ),
+        (
+            "module Z: {module K = Dep.M.N}",
+            "module Z = Dep.L",
+            Refused,
+        ),
+        (
+            "module Z: {type n = Dep.M.N.n}",
+            "module Z = Dep.L.K",
+            Refused,
+        ),
+        (
+            "module Z: {module N: {type n = Dep.M.N.n\nlet y: Dep.M.t}}",
+            "module Z = Dep.A",
+            Accepted,
+        ),
+        (
+            "module Z: {module type T = Dep.M.T}",
+            "module Z = Dep.A",
+            Accepted,
+        ),
+        (
+            "module Z: {module N: {module type P = Dep.M.N.P\nmodule type Q = P}}",
+            "module Z = Dep.A",
+            Accepted,
+        ),
+        (
+            "module Z: {module K = Dep.M.N}",
+            "module Z = Dep.A",
+            Accepted,
+        ),
+        (
+            "module Z: {type n = Dep.M.N.n}",
+            "module Z = Dep.A.K",
+            Accepted,
+        ),
+        (
+            "module Z: {type t\nmodule N: {type n\nlet y: t}\nlet z: t}\nmodule O: {module K = Z.N}",
+            "module Z = Dep.M\nmodule O = {module K = Dep.M.N}",
+            Accepted,
+        ),
+        (
+            "module Z: {type t\nmodule N: {type n\nlet y: t}\nlet z: t}\nmodule O: {module K = Z.N}",
+            "module Z = Dep.M\nmodule O = {module K = Dep.L.N}",
+            Refused,
+        ),
+        (
+            "module Z: {type t\nmodule N: {type n\nlet y: t}\nlet z: t}\nmodule O: {module K = Z.N}",
+            "module Z = Dep.M\nmodule O = {module K = Dep.A.K}",
+            Accepted,
+        ),
+        (
+            "module Z: {module N: {module type P}}\nmodule type R = Z.N.P",
+            "module Z = Dep.M\nmodule type R = Dep.M.N.P",
+            Accepted,
+        ),
+        (
+            "module Z: {module N: {module type P}}\nmodule type R = Z.N.P",
+            "module Z = Dep.M\nmodule type R = Dep.L.N.P",
+            Refused,
+        ),
+        (
+            "module Z: {module N: {module type P}}\nmodule type R = Z.N.P",
+            "module Z = Dep.M\nmodule type R = Dep.A.N.P",
+            Accepted,
+        ),
+        (
+            "module type R = {module Z: {type n}\nmodule K = Z}",
+            "module type R = {module Z = Dep.M.N\nmodule K = Z}",
+            Refused,
+        ),
+        (
+            "module type R = {module Z: {type n}\nmodule K = Z}",
+            "module type R = {module Z = Dep.M.N\nmodule K = Dep.L.N}",
+            Refused,
+        ),
+    ] {
+        let mut library = Library::new(&[(
+            "Low",
+            "module type S = {type t\nmodule N: {type n\nlet y: t\nmodule type P\nmodule type Q = P}\nmodule type T = {type u\nlet x: t\nlet v: u}\nmodule K = N\nlet z: t}",
+        )]);
+        library
+            .add_interface(
+                "Dep",
+                "module M: Low.S\nmodule L: Low.S\nmodule A = M",
+                &old_options(),
+            )
+            .expect("accepted");
+        let (verdict, answer) = verdict_in(library, interface, implementation);
+        if verdict != expected {
+            wrong.push(format!("{interface}\n--\n{implementation}\n{answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n====\n"));
 }
 
 /// Without an interface all of a module type is exported.
@@ -2601,8 +3058,7 @@ fn types_inside_of_modules_of_one_module_type_are_not_one() {
         let compiled =
             compile_source_in_process(program, file, name, &both(), registry, false, None);
         let answer = last();
-        let declined = Some(Ok(Err(Stop::Declined(Declined::AbstractModule))));
-        if compiled.is_ok() || answer != declined {
+        if compiled.is_ok() || answer != Some(Ok(Err(Stop::Error))) {
             wrong.push(format!("{program}\n  {answer:?}"));
         }
     }
@@ -3502,9 +3958,76 @@ fn nothing_expands_through_a_hidden_module() {
             "module M = {@internal.local module A = {module type T = {let x: int}}\nmodule type S = A.T}",
             Refused,
         ),
+        // Two spellings of one hidden path are one type or module type.
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\ntype s = D.u",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = D.u\ntype s = G.u",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\ntype s = D.v",
+            Refused,
+        ),
+        (
+            "",
+            "type t = int\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\ntype s = D.u",
+            Refused,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.M.w\ntype s = D.M.w",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D.M\nmodule K = D\ntype t = G.w\ntype s = K.M.w",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\nlet x: t\nlet y: t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\nlet x: D.u = 1\nlet y: G.u = 2",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\nlet x: t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\nlet x: Dep.u = 1",
+            Refused,
+        ),
+        (
+            "",
+            "module type S\nmodule type R = S",
+            "@internal.local module A = {type u = int\nmodule type T = {let x: int}\nmodule B = {type w = u}}\n@internal.local module D = A\nmodule G = D\nmodule type S = G.T\nmodule type R = D.T",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module A = {type u = int\nmodule type T = {let x: int}\nmodule B = {type w = u}}\nmodule D = A.B\nmodule G = D\ntype t = G.w\ntype s = D.w",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module A = {type u = int\nmodule type T = {let x: int}\nmodule B = {type w = u}}\n@internal.local module D = A\nmodule G = D\nmodule K = G\ntype t = G.u\ntype s = K.u",
+            Accepted,
+        ),
     ] {
         let mut library = Library::new(&[]);
-        let interface_of_dep = "type t = int\ntype v = V | W(int)\nlet k: t\nmodule type S = {let x: int}\nmodule type Z\nmodule I: {type t = int\nmodule type S = {let x: int}}\nmodule J = I";
+        let interface_of_dep = "type t = int\ntype v = V | W(int)\nlet k: t\nmodule type S = {let x: int}\nmodule type Z\nmodule I: {type t = int\nmodule type S = {let x: int}}\nmodule J = I\ntype u = int\nmodule M: {type w = int}";
         library
             .add_interface("Dep", interface_of_dep, &old_options())
             .expect("accepted");
@@ -3609,7 +4132,7 @@ fn a_module_that_an_alias_leads_to_is_not_bound_again() {
 
 /// Which module an alias leads to, through a module type of another unit: an alias in it
 /// that starts at a unit leads to one module; a module whose type is found through such an
-/// alias is still one for each module of the module type, and declines.
+/// alias is still one for each module of the module type.
 #[test]
 fn an_inclusion_knows_the_module_an_alias_in_a_module_type_leads_to() {
     let low = "module type T = {type t = C}\nmodule M = {type t = C}";
@@ -3621,25 +4144,24 @@ module X: R = {module L = Low\nmodule K = {type t = C}}
 module Y: R = {module L = Low\nmodule K = {type t = C}}
 module Wi = W.I\nmodule Vi = V.I
 module Xk = X.K\nmodule Yk = Y.K";
-    // `None`: declined. OCaml refuses the first of these and accepts the second.
     for (interface, implementation, expected) in [
-        (
-            "module J: {type t = C}",
-            "module J = Mid.Wi",
-            Some(Accepted),
-        ),
-        ("module J = Mid.Vi", "module J = Mid.Wi", Some(Accepted)),
-        ("module J = Mid.Yk", "module J = Mid.Xk", None),
-        ("module J = Mid.Xk", "module J = Mid.Xk", None),
+        ("module J: {type t = C}", "module J = Mid.Wi", Accepted),
+        ("module J = Mid.Vi", "module J = Mid.Wi", Accepted),
+        ("module J = Mid.Yk", "module J = Mid.Xk", Refused),
+        ("module J = Mid.Xk", "module J = Mid.Xk", Accepted),
     ] {
         let library = Library::new(&[("Low", low), ("Mid", mid)]);
         let (verdict, answer) = verdict_in(library, interface, implementation);
         let answer = match answer {
-            Some(Ok(Ok(()))) => Some(verdict),
-            Some(Ok(Err(Stop::Declined(Declined::AbstractModule)))) => None,
+            Some(Ok(Ok(()))) => Accepted,
+            Some(Ok(Err(Stop::Error))) => Refused,
             answer => panic!("{interface} / {implementation}: {answer:?}"),
         };
-        assert_eq!(answer, expected, "{interface} / {implementation}");
+        assert_eq!(
+            (verdict, answer),
+            (expected, expected),
+            "{interface} / {implementation}"
+        );
     }
 }
 
@@ -3779,10 +4301,12 @@ fn an_alias_of_another_unit_keeps_modules_of_one_module_type_apart() {
         let (file, name) = ("User.res", "User");
         let compiled = compile_source_in_process(user, file, name, &both(), registry, false, None);
         let answer = last();
-        let known = mid.contains("module I = Low.M");
+        // The ascription of a module of the unit itself has no form yet.
+        let own = user.contains("module W: S");
         let as_expected = match &answer {
-            Some(Ok(Ok(()))) => known,
-            Some(Ok(Err(Stop::Declined(_)))) => !known,
+            Some(Ok(Ok(()))) => accepted && !own,
+            Some(Ok(Err(Stop::Error))) => !accepted && !own,
+            Some(Ok(Err(Stop::Declined(_)))) => own,
             _ => false,
         };
         if compiled.is_ok() != accepted || !as_expected {
@@ -3795,11 +4319,10 @@ fn an_alias_of_another_unit_keeps_modules_of_one_module_type_apart() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Two modules of one named module type are two modules. What is inside of them has one row
-/// for both, so an alias of that declines.
+/// Two modules of one named module type are two modules, and so are those inside of them,
+/// which have one row for both.
 #[test]
 fn modules_of_one_module_type_are_not_one() {
-    let abstract_module = Err(Stop::Declined(Declined::AbstractModule));
     for (interface, implementation, expected, answer) in [
         ("module N = Dep.X", "module N = Dep.X", Accepted, Ok(())),
         (
@@ -3809,30 +4332,19 @@ fn modules_of_one_module_type_are_not_one() {
             Err(Stop::Error),
         ),
         ("module N = Dep.W", "module N = Dep.X", Accepted, Ok(())),
-        (
-            "module N = Dep.X.Y",
-            "module N = Dep.X.Y",
-            Accepted,
-            abstract_module,
-        ),
+        ("module N = Dep.X.Y", "module N = Dep.X.Y", Accepted, Ok(())),
         (
             "module N = Dep.X.Y",
             "module N = Dep.Z.Y",
-            Accepted,
-            abstract_module,
+            Refused,
+            Err(Stop::Error),
         ),
-        // The interface is walked: its path names the module of another unit.
-        (
-            "module N = Far.N",
-            "module N = Far.N",
-            Accepted,
-            abstract_module,
-        ),
+        ("module N = Far.N", "module N = Far.N", Accepted, Ok(())),
         (
             "module N = Far.N",
             "module N = Far.P",
             Refused,
-            abstract_module,
+            Err(Stop::Error),
         ),
     ] {
         let dep = "module type S = {module Y: {}}\nmodule X: S = {module Y = {}}\nmodule Z: S = {module Y = {}}\nmodule W = X";

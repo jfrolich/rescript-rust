@@ -4,7 +4,7 @@
 
 use super::bridge::forms::Missing;
 use super::bridge::rows::missing;
-use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
+use super::decl_oracle::{Library, NewSide, Published, Verdict, old_options, parsed, unit_of};
 use super::report_tests::{
     compare_reports, new_reports, reports_of, todays_reports, todays_reports_with,
 };
@@ -1747,23 +1747,142 @@ fn a_bare_name_is_not_read_from_the_alias_before_it() {
 /// Each program below `module N = M`: accepted or refused as by OCaml, which each was
 /// run with, and otherwise as by today's checker.
 fn below_an_alias(module: &str, programs: &[&str]) {
-    let library = Library::new(&[]);
+    as_todays(&Library::new(&[]), module, programs);
+}
+
+/// The same of programs that can name the units of `library`.
+fn as_todays(library: &Library, module: &str, programs: &[&str]) {
     let mut side = library.worker();
     let mut wrong = Vec::new();
     for program in programs {
         let text = format!("{module}{program}");
-        let old = today(&library, &text);
+        let old = today(library, &text);
         let new = new(&mut side, &text);
         match (old, &new) {
             (true, Ok(())) => {
                 let through = &mut LetThrough::default();
-                wrong.extend(difference(&library, &mut side, &text, through));
+                wrong.extend(difference(library, &mut side, &text, through));
             }
             (false, Err(Stop::Error)) => {}
             _ => wrong.push(format!("{program}\n  today {old}, new {new:?}")),
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Each module of a named module type has types of its own, and so has each module in it;
+/// what a signature names of the one around it is read in the module that has that one.
+const NAMED_MODULES: &str = "module type S = {type t = A | B(int)\ntype r = {a: int, b: t}\ntype u\ntype v = array<u>\ntype p = private int\ntype q = private [> #a]\nlet x: u\nlet l: v\nlet i: p\nlet w: q\nlet f: 'a => 'a\nexception E(u)\nmodule K: {type k\nlet y: u\nlet z: k}\nmodule J = K\nmodule type I = {let c: u\ntype own}\nmodule C: I}\nmodule X: S\nmodule Y: S\nmodule A = X\nmodule type T = {type o\nmodule type In = {type n\nlet g: o\nlet h: n}\nmodule M: In\nmodule N: In}\nmodule P: T\nmodule Q: T\nmodule Via: P.In\nmodule Lit: {module L: S}\nlet same: X.u\nlet deep: P.M.n";
+
+/// Whether OCaml accepts each, with [`NAMED_MODULES`] as `Dep`.
+#[test]
+fn a_module_of_a_named_module_type_has_its_own_types() {
+    let mut library = Library::new(&[]);
+    library
+        .add_interface("Dep", NAMED_MODULES, &old_options())
+        .expect("accepted");
+    let programs: &[(bool, &str)] = &[
+        (true, "let a = [Dep.X.x, Dep.X.x]"),
+        (false, "let a = [Dep.X.x, Dep.Y.x]"),
+        (true, "let a = [Dep.X.x, Dep.A.x]"),
+        (false, "let a = [Dep.A.x, Dep.Y.x]"),
+        (true, "let a = [Dep.X.x, Dep.same]"),
+        (false, "let a = [Dep.Y.x, Dep.same]"),
+        (true, "module N = Dep.X\nlet a = [N.x, Dep.X.x, Dep.A.x]"),
+        (false, "module N = Dep.X\nlet a = [N.x, Dep.Y.x]"),
+        (true, "module D = Dep\nlet a = [D.X.x, Dep.X.x]"),
+        (false, "module D = Dep\nlet a = [D.X.x, Dep.Y.x]"),
+        (true, "open Dep.X\nlet a = [x, Dep.X.x]"),
+        (false, "open Dep.X\nlet b = x\nopen Dep.Y\nlet a = [x, b]"),
+        (true, "let a = [Dep.X.l, [Dep.X.x]]"),
+        (false, "let a = [Dep.X.l, [Dep.Y.x]]"),
+        (true, "let a = (Dep.X.l: array<Dep.A.u>)"),
+        (true, "let a = [Dep.X.K.y, Dep.X.x]"),
+        (false, "let a = [Dep.X.K.y, Dep.Y.x]"),
+        (true, "let a = [Dep.X.K.z, Dep.X.J.z]"),
+        (false, "let a = [Dep.X.K.z, Dep.Y.K.z]"),
+        (false, "let a = [Dep.X.J.z, Dep.Y.J.z]"),
+        (true, "let a = [Dep.A.J.z, Dep.X.K.z]"),
+        (true, "module N = Dep.X.J\nlet a = [N.z, Dep.X.K.z]"),
+        (false, "module N = Dep.X.J\nlet a = [N.z, Dep.Y.K.z]"),
+        (true, "let a = [Dep.X.C.c, Dep.X.x]"),
+        (false, "let a = [Dep.X.C.c, Dep.Y.x]"),
+        (true, "let a = [Dep.Y.C.c, Dep.Y.K.y]"),
+        (true, "let a = [Dep.P.M.g, Dep.P.N.g]"),
+        (false, "let a = [Dep.P.M.g, Dep.Q.M.g]"),
+        (false, "let a = [Dep.P.M.h, Dep.P.N.h]"),
+        (true, "let a = [Dep.P.M.h, Dep.deep]"),
+        (false, "let a = [Dep.Q.M.h, Dep.deep]"),
+        (true, "let a = [Dep.Via.g, Dep.P.M.g]"),
+        (false, "let a = [Dep.Via.g, Dep.Q.M.g]"),
+        (false, "let a = [Dep.Via.h, Dep.P.M.h]"),
+        (false, "let a = [Dep.Lit.L.x, Dep.X.x]"),
+        (true, "let a = [Dep.Lit.L.x, Dep.Lit.L.K.y]"),
+        (true, "let a = [Dep.X.A, Dep.X.B(1)]"),
+        (false, "let a = [Dep.X.A, Dep.Y.A]"),
+        (true, "let a = [Dep.X.A, Dep.A.A]"),
+        (
+            true,
+            "let f = x => switch x {| Dep.X.A => 1 | Dep.X.B(n) => n}",
+        ),
+        (
+            false,
+            "let f = x => switch x {| Dep.X.A => 1 | Dep.Y.B(n) => n}",
+        ),
+        (
+            true,
+            "let f = (x: Dep.X.t) => switch x {| A => 1 | B(n) => n}",
+        ),
+        (
+            true,
+            "let f = (x: Dep.A.t) => switch x {| Dep.X.A => 1 | B(n) => n}",
+        ),
+        (true, "let a = {Dep.X.a: 1, b: A}"),
+        (false, "let a = {Dep.X.a: 1, b: Dep.Y.A}"),
+        (true, "let f = (r: Dep.X.r) => [r.b, Dep.A.A]"),
+        (false, "let f = (r: Dep.X.r) => [r.b, Dep.Y.A]"),
+        (false, "let f = r => (r.Dep.X.a, r.Dep.Y.a)"),
+        (true, "let a = (Dep.X.i :> int)"),
+        (false, "let a: int = Dep.X.i"),
+        (true, "let a = [Dep.X.i, Dep.A.i]"),
+        (false, "let a = [Dep.X.i, Dep.Y.i]"),
+        (true, "let a = (Dep.X.w :> [> #a])"),
+        (false, "let a = [Dep.X.w, Dep.Y.w]"),
+        (true, "let a = [Dep.X.w, Dep.A.w]"),
+        (true, "let a = (Dep.X.f(1), Dep.X.f(\"a\"))"),
+        (true, "let a = Dep.X.E(Dep.X.x)"),
+        (false, "let a = Dep.X.E(Dep.Y.x)"),
+        (true, "let a = [Dep.A.E(Dep.X.x), Dep.Y.E(Dep.Y.x)]"),
+        (false, "let f = (x: Dep.X.nope) => x"),
+        (false, "let a = Dep.X.nope"),
+        (false, "let a = Dep.X.K.nope"),
+        (true, "open Dep\nlet a = [X.x, A.x, same]"),
+        (true, "type t = Dep.X.t = A | B(int)"),
+        (false, "type t = Dep.X.t = A | B(string)"),
+        (true, "type t = Dep.X.t = A | B(int)\nlet a = [A, Dep.A.A]"),
+        (false, "let f = (x: Dep.S.t) => x"),
+        (
+            true,
+            "module M = {let c = Dep.X.x\ntype z = Dep.X.u}\nmodule N = M\nlet a = [N.c, (Dep.A.x: N.z)]",
+        ),
+        (
+            true,
+            "module M = {module D = Dep.X\nlet c = D.x}\nmodule N = M\nlet a = [N.c, N.D.x, Dep.X.x]",
+        ),
+        (
+            false,
+            "module M = {module D = Dep.X\nlet c = D.x}\nmodule N = M\nlet a = [N.c, N.D.x, Dep.Y.x]",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for &(accepted, program) in programs {
+        if today(&library, program) != accepted {
+            wrong.push(program);
+        }
+    }
+    assert!(wrong.is_empty(), "today's is not OCaml's: {wrong:#?}");
+    let programs: Vec<&str> = programs.iter().map(|program| program.1).collect();
+    as_todays(&library, "", &programs);
 }
 
 /// The spelling through an alias is an abbreviation of the type, whatever that is: a
@@ -2168,4 +2287,199 @@ fn what_leaves_a_scope_through_an_alias_is_not_accepted() {
         assert_eq!(new(&mut side, &text), Err(Stop::Error), "{program}");
         assert!(!today(&library, &text), "{program}");
     }
+}
+
+/// What a value names of the module around its own is that module as it is declared, by
+/// whatever alias the value is reached; what its own module declares has the path as it is
+/// written, up to an alias inside of it. The types are those OCaml's errors print.
+#[test]
+fn a_type_of_the_module_around_is_named_where_it_is_declared() {
+    let mut library = Library::new(&[]);
+    let interface = "module type S = {type t\nmodule K: {type k\nlet a: t\nlet b: k\nmodule N: {let c: t\nlet d: k}\nmodule M = N}\nmodule J = K\nlet e: t}\nmodule X: S\nmodule Q = X\nmodule P: {module Z: S}\nmodule L: {type t\nmodule K: {type k\nlet a: t\nlet b: k\nmodule N: {let c: t\nlet d: k}\nmodule M = N}\nmodule J = K\nlet e: t}\nmodule R = L";
+    library
+        .add_interface("C", interface, &old_options())
+        .expect("accepted");
+    let mut side = library.worker();
+    let aliases = "module Vc = C\nmodule V0 = C.X\nmodule V1 = C.Q\nmodule VK = C.X.K\nmodule VJ = C.X.J\nmodule W0 = Vc.X\nmodule WK = Vc.X.K\nmodule WJ = Vc.X.J\nmodule L0 = C.L\nmodule LK = C.L.K\nmodule LJ = C.L.J\nmodule L1 = C.R\nmodule VV = V0\n";
+    let expected: &[(&str, &[&str])] = &[
+        (
+            "C.X.t",
+            &[
+                "C.X.e",
+                "C.X.K.a",
+                "C.X.J.a",
+                "C.X.K.N.c",
+                "C.X.K.M.c",
+                "C.Q.K.a",
+                "C.Q.J.a",
+                "C.Q.K.N.c",
+                "C.Q.K.M.c",
+                "Vc.X.K.a",
+                "Vc.X.J.a",
+                "Vc.X.K.N.c",
+                "Vc.X.K.M.c",
+                "Vc.Q.K.a",
+                "Vc.Q.J.a",
+                "Vc.Q.K.N.c",
+                "Vc.Q.K.M.c",
+                "V0.K.a",
+                "V0.J.a",
+                "V0.K.N.c",
+                "V0.K.M.c",
+                "V1.K.a",
+                "V1.J.a",
+                "V1.K.N.c",
+                "V1.K.M.c",
+                "W0.K.a",
+                "W0.J.a",
+                "W0.K.N.c",
+                "W0.K.M.c",
+                "VV.K.a",
+                "VV.J.a",
+                "VV.K.N.c",
+                "VV.K.M.c",
+                "VK.a",
+                "VK.N.c",
+                "VJ.a",
+                "VJ.N.c",
+                "WK.a",
+                "WK.N.c",
+                "WJ.a",
+                "WJ.N.c",
+            ],
+        ),
+        (
+            "C.X.K.k",
+            &[
+                "C.X.K.b",
+                "C.X.J.M.d",
+                "C.Q.J.M.d",
+                "Vc.X.J.M.d",
+                "Vc.Q.J.M.d",
+                "V0.J.M.d",
+                "V1.J.M.d",
+                "W0.J.M.d",
+                "VV.J.M.d",
+                "VK.M.d",
+                "VJ.M.d",
+                "WK.M.d",
+                "WJ.M.d",
+            ],
+        ),
+        ("C.X.J.k", &["C.X.J.b"]),
+        ("C.Q.t", &["C.Q.e"]),
+        ("C.Q.K.k", &["C.Q.K.b"]),
+        ("C.Q.J.k", &["C.Q.J.b"]),
+        ("Vc.X.t", &["Vc.X.e"]),
+        ("Vc.X.K.k", &["Vc.X.K.b"]),
+        ("Vc.X.J.k", &["Vc.X.J.b"]),
+        ("Vc.Q.t", &["Vc.Q.e"]),
+        ("Vc.Q.K.k", &["Vc.Q.K.b"]),
+        ("Vc.Q.J.k", &["Vc.Q.J.b"]),
+        ("V0.t", &["V0.e"]),
+        ("V0.K.k", &["V0.K.b"]),
+        ("V0.J.k", &["V0.J.b"]),
+        ("V1.t", &["V1.e"]),
+        ("V1.K.k", &["V1.K.b"]),
+        ("V1.J.k", &["V1.J.b"]),
+        ("W0.t", &["W0.e"]),
+        ("W0.K.k", &["W0.K.b"]),
+        ("W0.J.k", &["W0.J.b"]),
+        ("VV.t", &["VV.e"]),
+        ("VV.K.k", &["VV.K.b"]),
+        ("VV.J.k", &["VV.J.b"]),
+        ("Vc.P.Z.t", &["Vc.P.Z.e"]),
+        (
+            "C.P.Z.t",
+            &["Vc.P.Z.K.a", "Vc.P.Z.J.a", "Vc.P.Z.K.N.c", "Vc.P.Z.K.M.c"],
+        ),
+        ("Vc.P.Z.K.k", &["Vc.P.Z.K.b"]),
+        ("Vc.P.Z.J.k", &["Vc.P.Z.J.b"]),
+        ("C.P.Z.K.k", &["Vc.P.Z.J.M.d"]),
+        (
+            "C.L.t",
+            &[
+                "C.L.e",
+                "C.L.K.a",
+                "C.L.J.a",
+                "C.L.K.N.c",
+                "C.L.K.M.c",
+                "C.R.K.a",
+                "C.R.J.a",
+                "C.R.K.N.c",
+                "C.R.K.M.c",
+                "Vc.L.K.a",
+                "Vc.L.J.a",
+                "Vc.L.K.N.c",
+                "Vc.L.K.M.c",
+                "Vc.R.K.a",
+                "Vc.R.J.a",
+                "Vc.R.K.N.c",
+                "Vc.R.K.M.c",
+                "L0.K.a",
+                "L0.J.a",
+                "L0.K.N.c",
+                "L0.K.M.c",
+                "L1.K.a",
+                "L1.J.a",
+                "L1.K.N.c",
+                "L1.K.M.c",
+                "LK.a",
+                "LK.N.c",
+                "LJ.a",
+                "LJ.N.c",
+            ],
+        ),
+        (
+            "C.L.K.k",
+            &[
+                "C.L.K.b",
+                "C.L.J.M.d",
+                "C.R.J.M.d",
+                "Vc.L.J.M.d",
+                "Vc.R.J.M.d",
+                "L0.J.M.d",
+                "L1.J.M.d",
+                "LK.M.d",
+                "LJ.M.d",
+            ],
+        ),
+        ("C.L.J.k", &["C.L.J.b"]),
+        ("C.R.t", &["C.R.e"]),
+        ("C.R.K.k", &["C.R.K.b"]),
+        ("C.R.J.k", &["C.R.J.b"]),
+        ("Vc.L.t", &["Vc.L.e"]),
+        ("Vc.L.K.k", &["Vc.L.K.b"]),
+        ("Vc.L.J.k", &["Vc.L.J.b"]),
+        ("Vc.R.t", &["Vc.R.e"]),
+        ("Vc.R.K.k", &["Vc.R.K.b"]),
+        ("Vc.R.J.k", &["Vc.R.J.b"]),
+        ("L0.t", &["L0.e"]),
+        ("L0.K.k", &["L0.K.b"]),
+        ("L0.J.k", &["L0.J.b"]),
+        ("L1.t", &["L1.e"]),
+        ("L1.K.k", &["L1.K.b"]),
+        ("L1.J.k", &["L1.J.b"]),
+        ("VK.k", &["VK.b"]),
+        ("VJ.k", &["VJ.b"]),
+        ("WK.k", &["WK.b"]),
+        ("WJ.k", &["WJ.b"]),
+        ("LK.k", &["LK.b"]),
+        ("LJ.k", &["LJ.b"]),
+    ];
+    let mut wrong = Vec::new();
+    for (ty, values) in expected {
+        for value in *values {
+            let found = new_values(
+                &mut side,
+                &format!("{aliases}let z = {value}"),
+                Ways::default(),
+            );
+            let found = format!("{found:?}");
+            if !found.contains(&format!("(^{ty})")) && !found.contains(&format!("({ty})")) {
+                wrong.push(format!("{value}: {ty}, not {found}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

@@ -1047,7 +1047,6 @@ impl<'a> Walker<'a> {
                 annot.scopes.use_modules(modules, path, loc);
                 Ok((name, Some(table)))
             }
-            Ok(ModuleShape::Abstract(_)) => Err(Stop::Declined(Declined::AbstractModule)),
             Ok(ModuleShape::Functor) => {
                 let error = PathError {
                     kind: PathErrorKind::Functor,

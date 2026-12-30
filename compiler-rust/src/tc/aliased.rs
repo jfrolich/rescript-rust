@@ -12,9 +12,10 @@ use super::foreign::{
     DeclaredParams, ForeignTypes, Named, alias_row, name_variant, push_row, static_variant,
 };
 use super::graph::{CONSTR, NONE, Ty};
-use super::instance::Given;
-use super::names::{ModuleStep, TypeTarget};
-use super::scope::{Scopes, UnitSource};
+use super::instance::{Given, Prototype};
+use super::module_place::ModulePlace;
+use super::names::{ModuleStep, StepKind, TypeTarget};
+use super::scope::{Binder, Scopes, UnitSource};
 use super::segment::{EXTENDED, ExtraDescriptor, VariantRow};
 use super::unify::Checker;
 use super::Declined;
@@ -172,9 +173,8 @@ struct Route {
     target: TypeTarget,
     /// Its declaration for a type of this unit.
     declared: u32,
-    /// `Prototype::unit` and `Prototype::signature` of that module.
-    unit: u32,
-    signature: u32,
+    /// That module.
+    read: Prototype,
 }
 
 impl ForeignTypes {
@@ -440,9 +440,7 @@ impl ForeignTypes {
         for at in (0..self.own.steps.len()).rev() {
             instance = self.instances.enter(instance, self.own.steps[at]);
         }
-        if self.instances.signature(instance) == NONE {
-            self.instances.read(instance, route.unit, route.signature);
-        }
+        self.instances.read(instance, route.read);
         match route.target {
             TypeTarget::Declared { .. } if route.declared == NONE => {
                 let target = route.target;
@@ -469,13 +467,20 @@ impl ForeignTypes {
                 declaration: NONE,
             },
             declared: type_index,
-            unit: NONE,
-            signature: NONE,
+            read: Prototype {
+                place: ModulePlace::Own(Binder(NONE)),
+                unit: NONE,
+                signature: NONE,
+                around: NONE,
+                of: NONE,
+            },
         };
         let mut structure;
         if info.flags & LOCAL != 0 {
             structure = self.own.structure_of(type_index);
-            route.signature = self.own.structures[structure as usize].table;
+            let own = self.own.structures[structure as usize];
+            route.read.place = ModulePlace::Own(Binder(own.module));
+            route.read.signature = own.table;
         } else {
             let instance = match self.own.row(type_index) {
                 Some(row) => {
@@ -497,8 +502,7 @@ impl ForeignTypes {
             };
             // A type of another unit that no alias renames.
             let instance = self.instances.instances.get(instance as usize)?;
-            let read = self.instances.prototypes[instance.prototype as usize];
-            (route.unit, route.signature) = (read.unit, read.signature);
+            route.read = self.instances.prototypes[instance.prototype as usize];
             let mut module = self.instances.modules[instance.module as usize];
             loop {
                 #[cfg(test)]
@@ -506,7 +510,7 @@ impl ForeignTypes {
                 self.own.steps.push(ModuleStep {
                     unit: module.unit,
                     item: module.item,
-                    alias: false,
+                    kind: StepKind::Plain,
                 });
                 if module.parent == NONE {
                     break;
@@ -531,7 +535,7 @@ impl ForeignTypes {
             self.own.steps.push(ModuleStep {
                 unit: NONE,
                 item: around.module,
-                alias: false,
+                kind: StepKind::Plain,
             });
             structure = around.outer;
         }

@@ -149,9 +149,8 @@ fn a_type_behind_the_aliases_of_a_unit_has_ocamls_name() {
 }
 
 /// `module type of` copies a signature with its stamps, so `M` has a binder in `W` and one in
-/// the copy, and `A.M.o` is not `W.M.o`. Each comes with what OCaml's GenType writes. Of a
-/// module typed by name the new checker cannot tell the types of the module type yet (R6d):
-/// it leaves the unit to today's, also behind an alias.
+/// the copy, and `A.M.o` is not `W.M.o`. Each comes with what OCaml's GenType writes, also of a
+/// module typed by name, and behind an alias.
 #[test]
 fn a_type_of_a_copied_signature_is_that_of_its_module() {
     let _alone = alone();
@@ -160,7 +159,7 @@ fn a_type_of_a_copied_signature_is_that_of_its_module() {
         ("module A: module type of W = W", Road::New),
         (
             "module type T = module type of W\nmodule A: T = W",
-            Road::Old,
+            Road::New,
         ),
     ] {
         let mid = format!(

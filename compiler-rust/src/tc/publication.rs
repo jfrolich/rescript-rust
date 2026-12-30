@@ -1188,7 +1188,7 @@ impl Publisher {
     /// Whether [`Publisher::components`] is the path of every type entered: false when a
     /// type, or the alias it is spelled through, is declared in a module type. 1 step a
     /// type and a module of [`Instances::modules`], [`Places::has_path`], and
-    /// `Places::new` once a worker and unit.
+    /// `Places::new` once a worker and unit; a binary search an alias.
     ///
     /// [`Instances::modules`]: super::instance::Instances::modules
     pub(super) fn names_all(&mut self, scopes: &Scopes, foreign: &ForeignTypes) -> bool {
@@ -1198,6 +1198,8 @@ impl Publisher {
             super::steps::tick();
             if name.unit != NONE
                 || scopes.binders.kind[name.item as usize] != BinderKind::ModuleAlias
+                // The path it is written with is one of these too.
+                || foreign.written_as(name.item) != NONE
             {
                 continue;
             }
@@ -1238,7 +1240,7 @@ impl Publisher {
     }
 
     /// The names in the path [`Publisher::foreign_path`] writes, the last one
-    /// first and the unit at the end. `aliases` are `WalkState::alias_names`. One binary
+    /// first and the unit at the end. `aliases` are `ForeignTypes::alias_names`. One binary
     /// search of the types entered, then `Publisher::module_components`.
     pub(super) fn components<'s>(
         &mut self,
@@ -1845,11 +1847,21 @@ fn write_signature(
                             publisher.signed[own as usize].slot,
                         ))
                     }
-                    Built::Path(_) if form.is_type => Some(ModuleTypeRow::Ident(
-                        publisher.type_name_path(source.names, out, &w.alias_names, binder),
-                    )),
+                    Built::Path(_) if form.is_type => {
+                        Some(ModuleTypeRow::Ident(publisher.type_name_path(
+                            source.names,
+                            out,
+                            &source.names.foreign.alias_names,
+                            binder,
+                        )))
+                    }
                     Built::Path(_) => Some(ModuleTypeRow::Alias {
-                        path: publisher.alias_path(source.names, out, &w.alias_names, binder),
+                        path: publisher.alias_path(
+                            source.names,
+                            out,
+                            &source.names.foreign.alias_names,
+                            binder,
+                        ),
                         present: false,
                     }),
                     Built::Abstract => None,

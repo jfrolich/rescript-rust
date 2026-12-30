@@ -1707,6 +1707,16 @@ impl PersistentEnv {
             .map(|value| (smol_str::SmolStr::new(cache_key), value))
     }
 
+    /// The loaded units but for `own`.
+    #[cfg(debug_assertions)]
+    fn loaded_beside(&self, own: &Arc<PersStruct>) -> Vec<Arc<PersStruct>> {
+        let cache = self.cache.lock().unwrap();
+        (cache.values().flatten())
+            .filter(|unit| !Arc::ptr_eq(unit, own))
+            .cloned()
+            .collect()
+    }
+
     /// The already-loaded persistent structure of `name`, without loading it.
     pub(crate) fn loaded_pers_struct(&self, name: &str) -> Option<Arc<PersStruct>> {
         self.cache_lookup_entry(name).and_then(|(_, loaded)| loaded)
@@ -1852,7 +1862,9 @@ impl PersistentEnv {
             .and_then(|opt| opt)
             .map(|ps| {
                 #[cfg(debug_assertions)]
-                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena);
+                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena, || {
+                    self.loaded_beside(&ps)
+                });
                 portable_types::publish_signature(ps.as_ref(), ctx, arena, publication, false).0
             })
     }
@@ -1871,7 +1883,9 @@ impl PersistentEnv {
             .and_then(|opt| opt)
             .map(|ps| {
                 #[cfg(debug_assertions)]
-                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena);
+                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena, || {
+                    self.loaded_beside(&ps)
+                });
                 let (pps, comparison) = portable_types::publish_signature(
                     ps.as_ref(), ctx, arena, publication, true,
                 );

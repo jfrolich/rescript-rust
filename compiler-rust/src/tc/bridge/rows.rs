@@ -300,6 +300,7 @@ pub(crate) fn missing(checked: &mut Checked<'_>, unit: &Unit<'_>) -> Option<Miss
     }
     let worker = checked.worker();
     if !(worker.publisher).names_all(&worker.scopes, &worker.st.foreign) {
+        debug_assert!(false, "{} has a type without a path", unit.name);
         return Some(Missing::Unnamed);
     }
     match checked.report(unit) {
@@ -401,6 +402,10 @@ pub(crate) fn tree<T: Tree>(
             ItemForm::Module => {
                 let &binder = place.modules.as_slice().first().expect("a binder a module");
                 let private = held.scopes.binders.used[binder.0 as usize] & HIDDEN != 0;
+                #[cfg(debug_assertions)]
+                if private {
+                    builder.types.note_hidden(binder);
+                }
                 if !private {
                     let item = place.published.next().expect("a module is published");
                     place.signature.push(item);

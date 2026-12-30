@@ -2,12 +2,11 @@ runtime Include 12
 runtime Module 2
 runtime Newtype 4
 runtime PackageType 1
-tests/tests AbstractModule 5
 tests/tests ExtensibleType 19
 tests/tests FunctorApplication 1
 tests/tests GadtMatch 3
 tests/tests Include 45
-tests/tests Module 151
+tests/tests Module 153
 tests/tests ModuleType 32
 tests/tests NamedVariant 2
 tests/tests Newtype 18

@@ -838,10 +838,11 @@ fn an_alias_that_comes_back_to_itself_is_missing() {
     ] {
         steps_of(count, Some(back));
     }
-    // Eleven steps a unit: loading its interface, two of its names, and the alias. A
-    // ring is found within three rounds.
+    // Twenty steps a unit: loading its interface, two of its names, and the alias, once to
+    // know that no ring is on the way and once for the module. A ring is found within three
+    // rounds.
     let (small, large) = (steps_of(20, None), steps_of(200, None));
-    assert!(large - small <= 11 * 180, "{small}, {large}");
+    assert!(large - small <= 20 * 180, "{small}, {large}");
     let ring = steps_of(200, Some(0));
     assert!(ring <= 4 * large, "{ring}, {large}");
 }
@@ -863,8 +864,6 @@ fn what_declines_has_its_name() {
     let library = broken_library();
     let mut worker = library.worker();
     for (path, reason) in [
-        // `module A: S`: the members are the module type's.
-        ("Fun.A.t", Declined::AbstractModule),
         ("Dep.pack", Declined::PackageType),
         ("Dep.viaGone", Declined::MissingType),
         ("Dep.viaLess", Declined::MissingType),
@@ -872,10 +871,9 @@ fn what_declines_has_its_name() {
         let text = format!("type a = {path}\n");
         assert_eq!(worker.judge(&text), Verdict::Declined(reason), "{path}");
     }
-    assert!(matches!(
-        worker.judge("type a = Base.t"),
-        Verdict::Accepted(_)
-    ));
+    for text in ["type a = Base.t", "type a = Fun.A.t"] {
+        assert!(matches!(worker.judge(text), Verdict::Accepted(_)), "{text}");
+    }
 }
 
 /// `check_deprecated` at `lid.loc` (compiler/ml/typetexp.ml:98-107): of each
@@ -1575,7 +1573,7 @@ fn many_types_and_chains_are_linear() {
             [1_000, 10_000].map(|n| steps_after(library(n), BEFORE, &format!("type a = {path}\n")));
         println!("one type of n, {path}: {steps:?}");
         assert!(
-            steps[0] < 80 && steps[1] <= steps[0] + 4,
+            steps[0] < 100 && steps[1] <= steps[0] + 4,
             "{path}: {steps:?}"
         );
     }

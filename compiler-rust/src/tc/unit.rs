@@ -1034,7 +1034,6 @@ impl Worker {
                 self.scopes.opens[open as usize].path = path;
                 Ok(())
             }
-            ModuleShape::Abstract(_) => Err(Stop::Declined(Declined::AbstractModule)),
             // `Structure_expected`.
             ModuleShape::Functor => Err(Stop::Error),
         }

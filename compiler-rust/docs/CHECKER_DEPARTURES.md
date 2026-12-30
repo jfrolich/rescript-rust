@@ -30909,6 +30909,24 @@ reports a unit that has it.
   line, and warns with it. Held by
   `a_member_of_a_deprecated_unit_behind_its_name_has_todays_fault`.
 
+- **AA-3, today's fault, to be repaired.** A value of a module whose type is that of the module
+  around it, through an alias of the unit:
+
+  ```rescript
+  // Dep.resi
+  module type S = {type t; module K: {let x: t}}
+  module M: S
+  // Case.res
+  module V = Dep
+  let x = V.M.K.x
+  ```
+
+  OCaml and the new checker publish `x: Dep.M.t`: the item names `M` as it is declared
+  (`prefix_idents`, compiler/ml/env.ml:1506-1555). Today's checker publishes `V.M.t`. The types
+  are equal and so is the JavaScript; the fingerprint is not. Of 3,000 generated programs with
+  such modules 87 differ so, in 112 values. OCaml's error text has the new checker's spelling for
+  each. Held by `a_type_of_the_module_around_is_named_where_it_is_declared`.
+
 ## AB — a type that has the name of a private row
 
 - **AB-1, kept.** A private open row `u` has a type `u#row` beside it, which nobody writes
@@ -31023,3 +31041,30 @@ reports a unit that has it.
   with `{t with desc = ..}`, which keeps the level of the record's node. That one is generic,
   and `generalize` does not go on below a generic node, so the parameter in the argument
   stays one variable for all uses. The first use gives it a type.
+
+## AD — a type of a hidden module, read from another unit
+
+- **AD-1, kept.** OCaml can crash on a value whose type is declared in a hidden module of another
+  unit; both Rust checkers accept it.
+
+  ```rescript
+  // Lib.res
+  module K = {type t = Red | Blue}
+  @internal.local module H = K
+  let hid = (_x: int) => H.Red
+  // U.res
+  let a = Lib.hid(1)
+  ```
+
+  OCaml ends with `Fatal error: exception Ctype.Unify` at `U`, and accepts it with five unrelated
+  `let`s before it. Whether it crashes depends on the numbers its identifiers happen to have. Of 21
+  programs (three libraries, seven uses) 6 crash; with 5, 20, 60 or 200 such `let`s before the use
+  OCaml accepts all 21. A program that is accepted or not by its unrelated items has no verdict to
+  match, so the one OCaml gives to the longer program is taken for both.
+
+## AE — what a unit is recorded to have read
+
+- **AE-1, kept.** In `{...Dep.K.mr, Dep.K2.a: 1}`, where `K2` is an alias of `K`, the new checker
+  also records a read of `K2.r`, the type its label belongs to. Today's records only `K.r`. No read
+  is missing; the unit is checked once more when only `K2` changes. The one difference of this kind
+  in the readers of 172 accepted programs with modules of a named module type.

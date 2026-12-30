@@ -2009,17 +2009,32 @@ pub enum SignaturePublicationMode {
 }
 
 /// Fail if the signature a compile publishes names an item nothing around
-/// the name binds (`published_names`). One serialization and one walk, in
-/// debug builds.
+/// the name binds (`published_names`). A hidden module of the unit is no
+/// fault, nor is a name that a unit of `loaded` publishes unbound: the type
+/// of a value of that unit takes it along, and OCaml accepts the reader.
+/// `loaded` is asked for only when there is such a name. One serialization
+/// and one walk, in debug builds; then one of each loaded unit.
 #[cfg(debug_assertions)]
 pub(super) fn assert_published_names_bound(
     ps: &PersStruct,
     ctx: &TypeContext,
     arena: Option<&crate::parse_arena::ParseArena>,
+    loaded: impl FnOnce() -> Vec<Arc<PersStruct>>,
 ) {
-    let (sig, graph, _) =
-        serialize_signature(&ps.ps_sig, ctx, arena, &mut PortableFileNames::default());
-    let unbound = super::published_names::unbound_paths(&sig, &graph);
+    let unbound_of = |sig: &Signature, arena: Option<&ParseArena>, hidden: &[crate::ident::Ident]| {
+        let (sig, graph, _) =
+            serialize_signature(sig, ctx, arena, &mut PortableFileNames::default());
+        super::published_names::unbound_paths(&sig, &graph, hidden)
+    };
+    let mut unbound = unbound_of(&ps.ps_sig, arena, &ctx.hidden_modules());
+    if !unbound.is_empty() {
+        let one = |id: crate::ident::Ident| (id.stamp(), id.name_atom());
+        for unit in loaded() {
+            let theirs = unbound_of(&unit.ps_sig, None, &[]);
+            unbound.retain(|(_, id)| !theirs.iter().any(|(_, known)| one(*known) == one(*id)));
+        }
+    }
+    let unbound = Vec::from_iter(unbound.into_iter().map(|(what, _)| what));
     assert!(
         unbound.is_empty(),
         "{} publishes names no item of it binds: {unbound:?}",

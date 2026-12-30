@@ -902,6 +902,9 @@ pub struct TypeContext {
     /// How many value, type and extension constructor pairs inclusion
     /// checks compared in this unit (see [`Self::note_inclusion_item`]).
     inclusion_items: Cell<u32>,
+    /// The modules of the unit that no signature has (see [`Self::note_hidden_module`]).
+    #[cfg(debug_assertions)]
+    hidden_modules: RefCell<Vec<crate::ident::Ident>>,
     /// `Ctype.passive_variants` (ctype.ml:2060).
     passive_variants: Cell<bool>,
     /// `Ctype.rigid_variants` (ctype.ml:2013), set by `expand_head_rigid`.
@@ -1455,6 +1458,8 @@ impl TypeContext {
             gadt_instance_scopes: RefCell::new(Vec::new()),
             bound_universals: Cell::new(false),
             inclusion_items: Cell::new(0),
+            #[cfg(debug_assertions)]
+            hidden_modules: RefCell::default(),
             passive_variants: Cell::new(false),
             rigid_variants: Cell::new(false),
             simple_abbrevs: Cell::new(AbbrevMemoRef(1)),
@@ -3078,6 +3083,20 @@ impl TypeContext {
     pub(crate) fn note_inclusion_item(&self) {
         self.inclusion_items
             .set(self.inclusion_items.get().wrapping_add(1));
+    }
+
+    /// Record a module of the unit marked `@internal.local`, which its signature leaves out
+    /// (`rescript_hide`, compiler/ml/typemod.ml:58) while other items may still name it: what
+    /// `published_names::unbound_paths` may not report.
+    #[cfg(debug_assertions)]
+    pub(crate) fn note_hidden_module(&self, id: crate::ident::Ident) {
+        self.hidden_modules.borrow_mut().push(id);
+    }
+
+    /// The modules [`Self::note_hidden_module`] recorded.
+    #[cfg(debug_assertions)]
+    pub(crate) fn hidden_modules(&self) -> std::cell::Ref<'_, [crate::ident::Ident]> {
+        std::cell::Ref::map(self.hidden_modules.borrow(), Vec::as_slice)
     }
 
     /// The count [`Self::note_inclusion_item`] keeps. One load.

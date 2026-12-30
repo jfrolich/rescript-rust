@@ -564,9 +564,6 @@ pub struct WalkState {
     pub extensions: Vec<Binder>,
     /// The binder of each module, in the order of the items.
     pub modules: Vec<Binder>,
-    /// The binder of each alias of this unit whose path goes through another alias, or is
-    /// one, and the instance that is its path. The binders rise.
-    pub alias_names: Vec<(u32, u32)>,
     pub js_names: JsNames,
     /// The comparison of the last re-export with what it repeats. (R6f)
     pub repeated: Declarations,
@@ -823,7 +820,6 @@ impl WalkState {
             item_ends,
             extensions,
             modules,
-            alias_names,
             js_names: _,
             repeated,
             fixed_rows,
@@ -873,7 +869,6 @@ impl WalkState {
         item_ends.clear();
         extensions.clear();
         modules.clear();
-        alias_names.clear();
         ended.reset();
         repeated.reset();
         fixed_rows.clear();

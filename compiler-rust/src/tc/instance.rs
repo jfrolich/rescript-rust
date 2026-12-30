@@ -8,21 +8,28 @@
 //! is copied but the type that is named.
 
 use super::graph::NONE;
-use super::names::ModuleStep;
+use super::module_place::ModulePlace;
+use super::names::{ModuleStep, StepKind};
 use crate::fast_hash::AHashMap;
 
-/// A signature as it was read: 12 bytes.
+/// A signature as it was read, and the module that has it: 32 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
 pub struct Prototype {
+    /// That module, or the module type.
+    pub place: ModulePlace,
     /// The unit that declares its items, or [`NONE`] for this one.
     pub unit: u32,
-    /// The signature that lists them in that unit, or the `TableId` of this one.
+    /// The signature that lists them in that unit, or the `TableId` of this one; [`NONE`]
+    /// for an abstract module type, `module_place::FUNCTOR` for a functor.
     /// Not a table for both: a manifest that names a type through a module does not
     /// import the members of the module.
     pub signature: u32,
-    /// The prototype it stands in, or [`NONE`].
-    pub outer: u32,
+    /// The instance ([`How::New`]) the signature is written in: what it names and does not
+    /// list is read there. [`NONE`] when that is there once.
+    pub around: u32,
+    /// The instance ([`How::New`]) of that module: itself, or for an alias what it leads
+    /// to; [`NONE`] when the types are as they are declared.
+    pub of: u32,
 }
 
 /// A module with the items of a prototype: 16 bytes. Where an instance is asked
@@ -30,7 +37,7 @@ pub struct Prototype {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Instance {
-    /// [`NONE`] until a type is read from an alias.
+    /// [`NONE`] until something is read from it.
     pub prototype: u32,
     /// The instance of the module before it on its path, or [`NONE`].
     pub outer: u32,
@@ -131,11 +138,12 @@ impl Instances {
     }
 
     /// The instance of a module on a path, `outer` that of the module before it:
-    /// `outer` itself ([`NONE`]) while no module on the way was an alias. From the
-    /// first alias on 1 step and one probe, and a second probe the first time a module
+    /// `outer` itself ([`NONE`]) while no module on the way was an alias or of a named
+    /// module type. A module below an alias is what the alias makes it; one of a new
+    /// module is new, but for an alias. From the first of these on 1 step and one probe, and a second probe the first time a module
     /// is used; nothing before it.
     pub fn enter(&mut self, outer: u32, step: ModuleStep) -> u32 {
-        if outer == NONE && !step.alias {
+        if outer == NONE && step.kind == StepKind::Plain {
             return NONE;
         }
         #[cfg(test)]
@@ -144,9 +152,16 @@ impl Instances {
         if let Some(&known) = self.found.get(&key) {
             return known;
         }
-        let parent = match outer {
-            NONE => NONE,
-            outer => self.instances[outer as usize].module,
+        let (parent, below) = match outer {
+            NONE => (NONE, How::New),
+            outer => {
+                let outer = self.instances[outer as usize];
+                (outer.module, outer.how)
+            }
+        };
+        let how = match step.kind {
+            StepKind::Alias => How::Same,
+            StepKind::Plain | StepKind::New => below,
         };
         self.modules.push(ModuleName {
             parent,
@@ -157,41 +172,44 @@ impl Instances {
             prototype: NONE,
             outer,
             module: self.modules.len() as u32 - 1,
-            how: How::Same,
+            how,
         });
         self.found.insert(key, instance);
         self.found_keys.push(key);
         instance
     }
 
-    /// Amortized O(1), once an instance: the items of `instance` are those of
-    /// `signature` of `unit`, which stands in no other prototype.
-    pub fn read(&mut self, instance: u32, unit: u32, signature: u32) {
-        let prototype = self.add_prototype(Prototype {
-            unit,
-            signature,
-            outer: NONE,
-        });
-        let row = &mut self.instances[instance as usize];
-        debug_assert_eq!(row.prototype, NONE, "a module is read once");
-        row.prototype = prototype;
+    /// Amortized O(1): `instance` is the module of `prototype`. Nothing when it was read.
+    pub fn read(&mut self, instance: u32, prototype: Prototype) {
+        if self.instances[instance as usize].prototype == NONE {
+            let prototype = self.add_prototype(prototype);
+            self.instances[instance as usize].prototype = prototype;
+        }
+    }
+
+    /// O(1): what [`Instances::read`] was told; `None` before it, and for no instance.
+    pub fn read_as(&self, instance: u32) -> Option<Prototype> {
+        let row = self.instances.get(instance as usize)?;
+        self.prototypes.get(row.prototype as usize).copied()
+    }
+
+    /// O(1): `instance` has types of its own.
+    pub fn is_new(&self, instance: u32) -> bool {
+        let row = self.instances.get(instance as usize);
+        row.is_some_and(|row| row.how == How::New)
     }
 
     /// O(1): the signature of [`Instances::read`], [`NONE`] before it, and for no
     /// instance.
     pub fn signature(&self, instance: u32) -> u32 {
-        let row = self.instances.get(instance as usize);
-        let prototype = row.map_or(NONE, |row| row.prototype);
-        let prototype = self.prototypes.get(prototype as usize);
-        prototype.map_or(NONE, |prototype| prototype.signature)
+        self.read_as(instance)
+            .map_or(NONE, |prototype| prototype.signature)
     }
 
     /// O(1): [`Instances::signature`] when it is a `signatures` row of `unit`, else
     /// [`NONE`]: that of a module of this unit is a `TableId`.
     pub fn signature_in(&self, instance: u32, unit: u32) -> u32 {
-        let row = self.instances.get(instance as usize);
-        let prototype = row.and_then(|row| self.prototypes.get(row.prototype as usize));
-        match prototype {
+        match self.read_as(instance) {
             Some(prototype) if unit != NONE && prototype.unit == unit => prototype.signature,
             _ => NONE,
         }
@@ -274,7 +292,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<Prototype>(), 12);
+        assert_eq!(std::mem::size_of::<Prototype>(), 32);
         assert_eq!(std::mem::size_of::<Instance>(), 16);
         assert_eq!(std::mem::size_of::<ModuleName>(), 12);
         assert_eq!(std::mem::size_of::<How>(), 1);
@@ -283,9 +301,11 @@ mod tests {
 
     fn two(all: &mut Instances) -> [u32; 2] {
         let prototype = all.add_prototype(Prototype {
+            place: ModulePlace::Unit(NONE),
             unit: NONE,
             signature: NONE,
-            outer: NONE,
+            around: NONE,
+            of: NONE,
         });
         [How::New, How::Read].map(|how| {
             all.add(Instance {

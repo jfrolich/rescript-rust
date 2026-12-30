@@ -40,7 +40,7 @@ pub(crate) struct Types<'a> {
     extras: &'a Extras,
     scopes: &'a Scopes,
     foreign: &'a ForeignTypes,
-    /// `WalkState::alias_names`.
+    /// `ForeignTypes::alias_names`.
     aliases: &'a [(u32, u32)],
     publisher: &'a mut Publisher,
     /// By node of the worker: its node in `ctx`, or [`UNMADE`].
@@ -203,7 +203,7 @@ impl<'a> Types<'a> {
             extras: &c.extras,
             scopes,
             foreign: &st.foreign,
-            aliases: &w.alias_names,
+            aliases: &st.foreign.alias_names,
             publisher,
             components: Vec::new(),
             children: Vec::new(),
@@ -223,6 +223,12 @@ impl<'a> Types<'a> {
     /// starts at [`next_stamp`]. O(1) and one lookup of the name.
     pub(crate) fn ident(&self, binder: Binder) -> Ident {
         own_ident(self.scopes, binder)
+    }
+
+    /// Tell the context of a hidden module of the unit (`TypeContext::note_hidden_module`).
+    #[cfg(debug_assertions)]
+    pub(crate) fn note_hidden(&self, binder: Binder) {
+        self.ctx.note_hidden_module(self.ident(binder));
     }
 
     /// How many type indices there are. O(1).
