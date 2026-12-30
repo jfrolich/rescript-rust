@@ -4840,8 +4840,22 @@ fn type_pattern_with_existentials_at_level(
     result
 }
 
+/// What `typed` types, after which the warnings are those before it again: the scopes
+/// its patterns opened ([`type_pattern_inner`]) end with it. O(1) and `typed`.
+fn ending_scopes<'a, T>(
+    tctx: &mut TypeCheckContext<'a>,
+    state: &mut PatternState,
+    typed: impl FnOnce(&mut TypeCheckContext<'a>, &mut PatternState) -> T,
+) -> T {
+    let outer = state.outer_warnings.take();
+    let result = typed(tctx, state);
+    crate::types::typemod::exit_warning_scope(tctx, state.outer_warnings.take());
+    state.outer_warnings = outer;
+    result
+}
+
 /// One side of an or-pattern, typed `Inside_or` (typecore.ml:1817, 1825): the warning
-/// attributes in it end with it. O(1) and [`type_pattern_inner`].
+/// attributes in it end with it. [`ending_scopes`] and [`type_pattern_inner`].
 fn type_or_side(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -4855,11 +4869,9 @@ fn type_or_side(
         mode: PatternMode::InsideOr,
         ..options
     };
-    let outer = state.outer_warnings.take();
-    let result = type_pattern_inner(tctx, env, side, expected_ty, options, state, explode);
-    crate::types::typemod::exit_warning_scope(tctx, state.outer_warnings.take());
-    state.outer_warnings = outer;
-    result
+    ending_scopes(tctx, state, |tctx, state| {
+        type_pattern_inner(tctx, env, side, expected_ty, options, state, explode)
+    })
 }
 
 /// Inner pattern type checking with explode level.
@@ -4874,8 +4886,8 @@ fn type_pattern_inner(
 ) -> TypeCoreResult<Pattern> {
     // `type_pat` (typecore.ml:1349-1353) types what follows a pattern in its
     // continuation, so within the scope of its warning attributes: they hold for the
-    // patterns after it too, up to the end of the whole pattern or of the side of an
-    // or-pattern (1817, 1825, 1914).
+    // patterns after it too, up to the end of the whole pattern, of the side of an
+    // or-pattern (1817, 1825, 1914) or of the record it is a field of (1782-1787).
     if !pat.ppat_attributes.is_empty() {
         let (arena, attributes) = (tctx.arena, &pat.ppat_attributes);
         let before = crate::types::typemod::enter_warning_scope(tctx, arena, attributes)?;
@@ -5361,19 +5373,24 @@ fn type_pattern_inner(
         PD::Ppat_record(inner) => {
             let (ref fields, ref closed_flag, ref record_rest) = **inner;
             // Record pattern: {name, age}
-            type_pattern_record(
-                tctx,
-                env,
-                loc,
-                tctx.arena.pat_field_list(*fields),
-                *closed_flag,
-                record_rest.as_ref(),
-                expected_ty,
-                options,
-                state,
-                explode,
-                pat,
-            )
+            let fields = tctx.arena.pat_field_list(*fields);
+            let typed = |tctx: &mut TypeCheckContext<'_>, state: &mut PatternState| {
+                type_pattern_record(
+                    tctx,
+                    env,
+                    loc,
+                    fields,
+                    *closed_flag,
+                    record_rest.as_ref(),
+                    expected_ty,
+                    options,
+                    state,
+                    explode,
+                    pat,
+                )
+            };
+            // What follows a record is typed outside of its fields (typecore.ml:1782-1787).
+            ending_scopes(tctx, state, typed)
         }
 
         PD::Ppat_constraint(inner) => {

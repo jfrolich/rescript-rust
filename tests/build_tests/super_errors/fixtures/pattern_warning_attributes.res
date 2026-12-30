@@ -1,5 +1,5 @@
 // The warning attributes of a pattern hold for it and for the patterns after it, up to the
-// end of the whole pattern, or of the side of an or-pattern. Every `loud` and every `2` has
+// end of the whole pattern, of the side of an or-pattern, or of the record it is in. Every `loud` and every `2` has
 // a warning, every `quiet` and every `1` has none.
 @deprecated("use int") type old = int
 type r = {a: option<int>, b: option<int>}
@@ -55,6 +55,26 @@ let inside = x => {
   let louder: old = 2
   loud + quiet + quieter + louder
 }
+
+type box<'a> = {value: 'a}
+type pair<'a, 'b> = {first: 'a, second: 'b}
+let record = x =>
+  switch x {
+  | ({value: @warning("-3") (quiet: old)}, (loud: old)) => quiet + loud
+  }
+let records = x =>
+  switch x {
+  | {first: {first: @warning("-3") (quiet: old), second: (quieter: old)}, second: (loud: old)} =>
+    quiet + quieter + loud
+  }
+let recordOfItsOwn = x =>
+  switch x {
+  | (@warning("-3") {value: (quiet: old)}, (quieter: old)) => quiet + quieter
+  }
+let recordTurnedOn = x =>
+  switch x {
+  | (@warning("-3") _, {value: @warning("+3") (loud: old)}, (quiet: old)) => loud + quiet
+  }
 
 @@warning("-3")
 let off = (quiet: old) => quiet
