@@ -94,6 +94,20 @@ for name in a b; do
 done
 success "A build waits for a package another project builds"
 
+# What changes in the configuration during the wait counts too.
+hold_a three-again
+run build b > b.log 2>&1 &
+second=$!
+waits b.log 'A build of b'
+cp b/rescript.json b.json
+sed 's/\.b\.mjs/.changed.mjs/' b.json > b/rescript.json
+let_a_finish
+wait "$second" || { cat b.log; error 'The build of b failed'; exit 1; }
+[ -f p/src/X.changed.mjs ] || { cat b.log; error 'b used the configuration from before it waited'; exit 1; }
+cp b.json b/rescript.json
+build b 'With its own suffix'
+success "A build that waited reads the configurations again"
+
 # A check writes nothing and waits for nobody; a clean waits.
 hold_a four
 run build --check-only b > check.log 2>&1 || { cat check.log; error 'The check of b failed'; exit 1; }
