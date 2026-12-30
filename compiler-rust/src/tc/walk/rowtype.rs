@@ -238,7 +238,7 @@ impl Annot<'_> {
 
     /// The next item of the innermost node: its types start at the top of the
     /// value stack. O(1).
-    fn next_item(&mut self) {
+    pub(super) fn next_item(&mut self) {
         let values = self.st.values.len() as u32;
         let top = self.st.rows_open.top_mut();
         top.item += 1;
@@ -467,7 +467,7 @@ impl Annot<'_> {
     /// is an object whose fields end in `Tnil` (`Opened_object`,
     /// `Not_an_object`, `Unbound_type_constructor_2`). O(fields), 1 step each,
     /// the expansion and [`Annot::add`].
-    fn inherit_fields(&mut self, loc: u32) -> Result<(), Refusal> {
+    pub(super) fn inherit_fields(&mut self, loc: u32) -> Result<(), Refusal> {
         let (whole, head) = self.inherited_type(ErrorKind::NotAnObject, loc)?;
         let node = self.c.g.nodes[head.0 as usize];
         if self.extra(node) != Some(ExtraDescriptor::Object) {

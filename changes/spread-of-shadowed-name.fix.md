@@ -1,0 +1,1 @@
+- Accept the spread of a record whose type has the name of the types it is an abbreviation of, as with `type t = t` in a module in a module. It was refused as the spread of an object.

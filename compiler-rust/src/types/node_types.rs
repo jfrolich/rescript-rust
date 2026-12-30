@@ -5,6 +5,7 @@ use super::context::TypeContext;
 use super::ctype::{expand_head, lookup_type_decl_for_path};
 use super::decl::{ConstructorArguments, LabelDeclaration, TypeKind};
 use super::env::Env;
+use super::path::Path;
 use super::tast_iterator::{self as ti, TastIterator};
 use super::type_expr::{RowField, TypeDesc, TypeExprRef};
 use super::typedtree::{
@@ -293,6 +294,35 @@ impl Text<'_> {
         self.out.push(')');
     }
 
+    /// The declaration of `path` in `env`, or its text.
+    fn path(&mut self, path: &Path) {
+        let ctx = self.ctx;
+        let Some((env, arena)) = self.env else {
+            self.out.push_str(&path.name());
+            return;
+        };
+        let place = |path: &Path| {
+            let found = lookup_type_decl_for_path(ctx, env, path)?;
+            let at = ctx.resolve_loc(found.type_loc).loc_start;
+            // Each road interns the name of the file in a table of its own.
+            let own = arena.own_file_name(at.file_name).map(str::to_string);
+            let file = own
+                .or_else(|| ctx.resolve_cmi_longident_component(at.file_name))
+                .unwrap_or_else(|| at.file_name.raw().to_string());
+            Some(format!("{}@{file}:{}:{}", path.last(), at.line, at.cnum))
+        };
+        let owner = || path.parent().and_then(|owner| place(&owner));
+        let text = match (place(path), owner()) {
+            (Some(at), _) => at,
+            // The inline record of a constructor, `t.A`.
+            (None, Some(at)) => format!("{at}.{}", path.last()),
+            // That of an exception, or a type nobody declares. The module of an exception is
+            // in the constructor beside it, which the lowering reads.
+            (None, None) => path.last().to_string(),
+        };
+        self.out.push_str(&text);
+    }
+
     fn ty(&mut self, ty: TypeExprRef) {
         let ctx = self.ctx;
         let ty = ctx.repr(ty);
@@ -331,22 +361,7 @@ impl Text<'_> {
             }
             TypeDesc::Ttuple(types) => self.list(ctx.type_list(types).iter().collect()),
             TypeDesc::Tconstr { path, args, .. } => {
-                let declared = self.env.and_then(|(env, arena)| {
-                    let found = lookup_type_decl_for_path(ctx, env, path)?;
-                    Some((ctx.resolve_loc(found.type_loc).loc_start, arena))
-                });
-                match declared {
-                    Some((at, arena)) => {
-                        // Each road interns the name of the file in a table of its own.
-                        let own = arena.own_file_name(at.file_name).map(str::to_string);
-                        let file = own
-                            .or_else(|| ctx.resolve_cmi_longident_component(at.file_name))
-                            .unwrap_or_else(|| at.file_name.raw().to_string());
-                        let (line, cnum) = (at.line, at.cnum);
-                        write!(self.out, "{}@{file}:{line}:{cnum}", path.last()).expect("a string");
-                    }
-                    None => self.out.push_str(&path.name()),
-                }
+                self.path(path);
                 self.list(ctx.type_list(args).iter().collect());
             }
             TypeDesc::Tpoly { body, vars } => {

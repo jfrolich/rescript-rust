@@ -1,0 +1,80 @@
+Warning number 30
+  /.../fixtures/Cross_constructor_of_spread/Source.res:1:10
+
+  1 │ type a = P | Q({x: int})
+  2 │ module Sub = {
+  3 │   type s = R(int) | S
+
+  the constructor P is defined in both types b and c.
+
+
+  Warning number 30
+  /.../fixtures/Cross_constructor_of_spread/Source.res:1:10
+
+  1 │ type a = P | Q({x: int})
+  2 │ module Sub = {
+  3 │   type s = R(int) | S
+
+  the constructor P is defined in both types b and c.
+
+
+  Warning number 30
+  /.../fixtures/Cross_constructor_of_spread/Source.res:3:12-17
+
+  1 │ type a = P | Q({x: int})
+  2 │ module Sub = {
+  3 │   type s = R(int) | S
+  4 │ }
+  5 │ 
+
+  the constructor R is defined in both types d and e.
+
+
+  Warning number 34
+  /.../fixtures/Cross_constructor_of_spread/User.res:2:1-14
+
+  1 │ type rec b = P and c = | ...Source.a | D
+  2 │ type rec d = R and e = | ...Source.Sub.s
+  3 │ 
+
+  unused type d.
+
+
+  Warning number 34
+  /.../fixtures/Cross_constructor_of_spread/User.res:2:16-40
+
+  1 │ type rec b = P and c = | ...Source.a | D
+  2 │ type rec d = R and e = | ...Source.Sub.s
+  3 │ 
+
+  unused type e.
+
+
+  Warning number 37
+  /.../fixtures/Cross_constructor_of_spread/User.res:2:16-40
+
+  1 │ type rec b = P and c = | ...Source.a | D
+  2 │ type rec d = R and e = | ...Source.Sub.s
+  3 │ 
+
+  unused constructor R.
+
+
+  Warning number 37
+  /.../fixtures/Cross_constructor_of_spread/User.res:2:16-40
+
+  1 │ type rec b = P and c = | ...Source.a | D
+  2 │ type rec d = R and e = | ...Source.Sub.s
+  3 │ 
+
+  unused constructor S.
+
+
+  Warning number 37
+  /.../fixtures/Cross_constructor_of_spread/User.res:2:1-14
+
+  1 │ type rec b = P and c = | ...Source.a | D
+  2 │ type rec d = R and e = | ...Source.Sub.s
+  3 │ 
+
+  unused constructor R.

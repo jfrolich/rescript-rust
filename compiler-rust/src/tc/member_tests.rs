@@ -117,6 +117,8 @@ pub(super) fn word(kind: ErrorKind) -> &'static str {
         }
         ErrorKind::WrongName | ErrorKind::NameTypeMismatch => "name",
         ErrorKind::ConstructorArityMismatch => "arity",
+        ErrorKind::InlinedRecordEscape => "escape",
+        ErrorKind::InlinedRecordExpected => "expected",
         ErrorKind::InvalidInterval => "interval",
         ErrorKind::OrPatternVariables => "or-pattern",
         ErrorKind::OrPatternTypeClash => "or-clash",
@@ -131,7 +133,9 @@ pub(super) fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::RestUnboxed => "rest unboxed",
         ErrorKind::RestArray => "rest array",
         ErrorKind::RestMutableSource => "rest mutable",
-        ErrorKind::LabelMultiplyDefined => "label twice",
+        ErrorKind::LabelMultiplyDefined | ErrorKind::DuplicateLabel => "label twice",
+        ErrorKind::RepeatedRuntimeName => "as twice",
+        ErrorKind::ObjectSpreadWithField => "object spread",
         ErrorKind::DictKeyMultiplyDefined => "key twice",
         ErrorKind::PolymorphicLabel => "polymorphic",
         ErrorKind::LabelNotMutable | ErrorKind::ObjectFieldNotMutable => "mutable",
@@ -346,6 +350,44 @@ impl Both {
     }
 }
 
+/// What is expected of a condition, a bound, a value of a template or an `if` without
+/// `else` is generic (`Predef.type_unit ()`, compiler/ml/predef.ml:119): the cases of a
+/// `switch` there each have a node of their own. The signatures are those of OCaml's `.cmi`.
+/// Wrong body: `Walker::predef` without the level, which gives `h()` and `a` one node.
+#[test]
+fn an_expected_base_type_is_copied_for_each_use() {
+    let library = Library::new(&[]);
+    let side = library.worker();
+    let mut both = Both { library, side };
+    let inner = "switch h { | Some(h) => h() | None => a }";
+    for (around, ty, result) in [
+        ("if b { X }", "unit", "unit"),
+        ("if X { () }", "bool", "unit"),
+        ("assert(X)", "bool", "unit"),
+        ("while X { () }", "bool", "unit"),
+        ("for _ in X to 3 { () }", "int", "unit"),
+        ("for _ in 0 to X { () }", "int", "unit"),
+        ("switch 1 { | _ if X => 1 | _ => 2 }", "bool", "int"),
+        ("`x${X}`", "string", "string"),
+        ("`x${\"\"}${X}`", "string", "string"),
+    ] {
+        let text = format!("let f = (h, a, b: bool) => {}", around.replace('X', inner));
+        let expected = format!(
+            "value f: &0((&1(option<&2((&3(unit)) => &4({ty}))>), &5({ty}), &6(bool)) => &7({result}))"
+        );
+        let today = both.today(&text, &[]);
+        let Answer::Values(found) = &today else {
+            panic!("{text}: {today:?}");
+        };
+        assert_eq!(found.trim(), expected, "{text}");
+        assert_eq!(
+            both.new_answer(&text, &[], Ways::default()),
+            today,
+            "{text}"
+        );
+    }
+}
+
 /// Two types of another unit with a member of one name: both are found, the
 /// latest first. Wrong body: one row a name in the published table.
 #[test]
@@ -432,6 +474,8 @@ fn exceptions_of_another_unit() {
         ("exception G = Two.E".into(), false),
         ("exception E(int)\nlet v = [E(1), F({x: 1})]".into(), true),
         ("let v = Two.Nope".into(), false),
+        ("let v = R({y: 1})".into(), true),
+        ("let v = x => switch x { | R(_) => 1 | _ => 2 }".into(), true),
         ("type r = {a: exn}\nlet v = {a: Two.N}".into(), false),
     ] {
         let today = both.today(&text, &opens);
@@ -445,8 +489,6 @@ fn exceptions_of_another_unit() {
         }
     }
     for (text, reason) in [
-        ("let v = R({y: 1})", "InlineRecord"),
-        ("let v = x => switch x { | R(_) => 1 | _ => 2 }", "InlineRecord"),
         ("let v = x => switch x { | G(n) => n | _ => 2 }", "GadtMatch"),
         ("exception H = G\nlet v = 1", "GadtMatch"),
         ("exception H('a): exn\nlet v = 1", "GadtMatch"),

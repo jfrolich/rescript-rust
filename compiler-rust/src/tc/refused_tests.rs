@@ -114,6 +114,12 @@ const PLACES: &[&str] = &[
     "let f = () => { exception E(@); 1 }",
     "let f = (x: (@ as 'w)) => x",
     "let f = (x: arr<int>) => {let z = x; (z: @)}",
+    "exception E({x: @})",
+    "exception E({y: int, x?: @})",
+    "let f = () => { exception E({x: @}); 1 }",
+    "type t0 = A | B({x: @})",
+    "type rec t0 = A | B({x: @}): t0",
+    "exception E({...r, y: @})",
 ];
 
 /// The place of `written`, which starts at the column `from` of the line `line`.
@@ -284,6 +290,57 @@ fn a_refusal_below_a_warning_attribute_has_ocamls_error() {
         assert_eq!(both.today(text, &[]), expected, "{text}");
         for ways in WAYS {
             assert_eq!(both.new_answer(text, &[], ways), expected, "{text}");
+        }
+    }
+}
+
+/// The labels of an inline record are refused with OCaml's error, those of an exception
+/// as an item and below an expression too, which has no group to keep it. (R6e)
+#[test]
+fn a_refused_inline_record_has_ocamls_error() {
+    let mut both = Both::over(&[("Aa", "type t = int\nmodule M = {type u = int}\n")]);
+    const TYPES: &str = "type o = {\"a\": int}\ntype i = int\n";
+    for (labels, kind) in [
+        ("x: ‹Aa.zz›", UnboundType),
+        ("x?: ‹Aa.zz›", UnboundType),
+        ("x: ‹Aa.M.zz›", UnboundType),
+        ("x: ‹Aa.N.t›", UnboundModule),
+        ("x: ‹Zz.t›", UnboundModule),
+        ("x: ‹Aa.t<int>›", TypeArityMismatch),
+        ("...‹Aa.zz›", UnboundType),
+        ("...‹Aa.zz›, x: int", UnboundType),
+        ("...‹i›", NotAnObject),
+        ("...o, ...‹i›", NotAnObject),
+        ("x: int, ‹x›: int", DuplicateLabel),
+        ("x: int, ‹@as›(\"x\") y: int", DuplicateLabel),
+        ("x: int, y: int, @as(\"x\") ‹y›: int", DuplicateLabel),
+        ("...o, x: int, ‹x›: int", DuplicateLabel),
+        ("...o, x: int, ‹@as›(\"x\") y: int", DuplicateLabel),
+        ("@as(\"a\") ‹@as›(\"b\") x: int", RepeatedRuntimeName),
+        ("‹b: int›, ...o", ObjectSpreadWithField),
+        ("...o, ‹b?: int›, c: int", ObjectSpreadWithField),
+    ] {
+        let (before, rest) = labels.split_once('‹').expect(labels);
+        let (named, after) = rest.split_once('›').expect(labels);
+        let labels = labels.replace(['‹', '›'], "");
+        for item in [
+            "exception E({@})",
+            "let f = () => { exception E({@}); 1 }",
+            "module M = { exception E({@}) }",
+            "type t = A | B({@})",
+            "type t = {@}",
+        ] {
+            let from = item.find('@').expect("a place") + before.len();
+            let text = format!("{TYPES}{}\n", item.replace('@', &labels));
+            let expected = refused(kind, place_in(3, from, named));
+            assert_eq!(both.today(&text, &[]), expected, "{text}");
+            for ways in WAYS {
+                assert_eq!(
+                    both.new_answer(&text, &[], ways),
+                    expected,
+                    "{text}: {after}"
+                );
+            }
         }
     }
 }

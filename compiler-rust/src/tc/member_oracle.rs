@@ -1966,7 +1966,7 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 64] = [
+pub(crate) const KINDS: [(&str, &str); 66] = [
     // Of an annotation, also in a declaration (compiler/ml/typetexp.ml:800-1020).
     ("This type constructor,", "unbound type"),
     ("should be an instance of type", "type mismatch"),
@@ -2000,6 +2000,8 @@ pub(crate) const KINDS: [(&str, &str); 64] = [
     ("of this or-pattern has type", "or-clash"),
     ("is bound several times", "bound twice"),
     ("is defined several times", "label twice"),
+    ("Duplicate @as annotation", "as twice"),
+    ("You cannot mix a record field", "object spread"),
     ("is matched several times in this dict", "key twice"),
     ("This variant constructor", "arity"),
     ("does not belong to type", "name"),

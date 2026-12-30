@@ -25,10 +25,12 @@ first_source=./src/WatchReadersFirst.res
 second_source=./src/WatchReadersSecond.res
 first_output=./src/WatchReadersFirst.mjs
 second_output=./src/WatchReadersSecond.mjs
+spread_source=./src/WatchReadersSpread.res
+spread_output=./src/WatchReadersSpread.mjs
 
 cleanup_sources() {
-  rm -f "$base_source" "$first_source" "$second_source" \
-    ./src/WatchReadersBase.mjs "$first_output" "$second_output"
+  rm -f "$base_source" "$first_source" "$second_source" "$spread_source" \
+    ./src/WatchReadersBase.mjs "$first_output" "$second_output" "$spread_output"
 }
 
 fail() {
@@ -39,9 +41,10 @@ fail() {
   exit 1
 }
 
-echo 'let flag = true' > "$base_source"
+printf 'let flag = true\ntype size = int\ntype kind = A | B\n' > "$base_source"
 echo 'let first = if WatchReadersBase.flag { 838 } else { 2 }' > "$first_source"
 echo 'let second = if WatchReadersBase.flag { 839 } else { 3 }' > "$second_source"
+printf 'type t = | ...WatchReadersBase.kind | C\nlet size: WatchReadersBase.size = 1\nlet a = A\n' > "$spread_source"
 
 rewatch_bg watch > rewatch.log 2>&1 &
 success "Watcher Started"
@@ -68,7 +71,7 @@ else
   fail "Expected the new value to recompile one module, got: $compiled"
 fi
 
-next_build sh -c "printf 'let flag = false\nlet unread = 1\n' > '$base_source'"
+next_build sh -c "printf 'let flag = false\ntype size = int\ntype kind = A | B\nlet unread = 1\n' > '$base_source'"
 compiled=$(grep "^Compiled" rewatch.log | tail -n 1)
 if [ "$compiled" = "Compiled 3 modules" ] \
   && grep -q "let first = 2" "$first_output" \
@@ -78,6 +81,17 @@ else
   error "Expected the changed constant to recompile both readers, got: $compiled"
   cat "$first_output" "$second_output"
   fail "Readers were not recompiled"
+fi
+
+# The reader names another type of the module too, which does not change.
+next_build sh -c "printf 'let flag = false\ntype size = int\ntype kind = | @as(\"k\") A | B\nlet unread = 1\n' > '$base_source'"
+compiled=$(grep "^Compiled" rewatch.log | tail -n 1)
+if [ "$compiled" = "Compiled 2 modules" ] && grep -q 'let a = "k"' "$spread_output"; then
+  success "A changed variant recompiles the module that spreads it"
+else
+  error "Expected the changed variant to recompile its reader, got: $compiled"
+  cat "$spread_output"
+  fail "The module that spreads the variant was not recompiled"
 fi
 
 completed_builds=$(grep -c "Finished .*compilation" rewatch.log || true)

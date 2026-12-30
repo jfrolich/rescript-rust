@@ -16,6 +16,7 @@ use crate::types::env::Env;
 use crate::types::env_lazy::{constructors_of_type_path, label_family};
 use crate::types::path::{Path, PathView};
 use crate::types::typecore::module_type_label_family;
+use crate::types::variant_runtime::{Block, ConstructorCase};
 use std::sync::Arc;
 
 /// The members of the types one unit builds, reads or matches, described by the
@@ -57,20 +58,22 @@ impl<'a> Descriptions<'a> {
 
     /// The label at `position` of record `owner`, a type index with the path
     /// `path`. Its `lbl_res` and `lbl_arg` are those of the declaration: a caller
-    /// that needs the types of a use puts them in a copy. O(1), and
-    /// one copy the first time for a label. The first time for a type of the unit 1 step a
-    /// label; for one of another unit, whose labels the module it is in describes once for
-    /// all units, one lookup and a fill of 8 bytes a label.
+    /// that needs the types of a use puts them in a copy. `inline`: the constructor
+    /// whose inline record it is. O(1), and
+    /// one copy the first time for a label. The first time for a type of the unit or an
+    /// inline record 1 step a label; for one of another unit, whose labels the module it is
+    /// in describes once for all units, one lookup and a fill of 8 bytes a label.
     pub(crate) fn label(
         &mut self,
         owner: u32,
         path: Path,
         position: u32,
+        inline: Option<&ConstructorDescription>,
     ) -> &Arc<LabelDescription> {
         let first = &mut self.first[owner as usize];
         if *first == NONE {
             *first = self.records.len() as u32;
-            let all = family(self.ctx, self.env, path);
+            let all = family(self.ctx, self.env, path, inline);
             let start = self.labels.len();
             self.labels.resize(start + all.len(), None);
             self.records.push(Record {
@@ -109,20 +112,60 @@ impl<'a> Descriptions<'a> {
         &self.constructors[(*first + position) as usize]
     }
 
-    /// The representation of the record type `path`, for `{}`. One lookup.
-    pub(crate) fn representation(&self, path: Path) -> RecordRepresentation {
-        match &declaration(self.ctx, self.env, path).type_kind {
+    /// The field with the tag of a constructor with an inline record, which a `...rest`
+    /// of it leaves out (`runtime_excluded_labels`, compiler/ml/typecore_record_rest.ml:
+    /// 103-111). `None` for an exception and an untagged one. O(1).
+    pub(crate) fn tag_field(&self, constructor: &ConstructorDescription) -> Option<String> {
+        let declared = inline_declaration(constructor);
+        let TypeKind::TypeRecord(_, RecordRepresentation::RecordInlined { representation, .. }) =
+            &declared.type_kind
+        else {
+            return None;
+        };
+        match representation.representation(self.ctx) {
+            ConstructorCase::Block(Block::Tagged(block)) => {
+                Some(block.tag_name.unwrap_or_else(|| "TAG".to_string()))
+            }
+            ConstructorCase::Block(Block::Untagged { .. }) | ConstructorCase::Constant(_) => None,
+        }
+    }
+
+    /// The representation of the record type `path`, or of the inline record of
+    /// `inline`, for `{}`. One lookup.
+    pub(crate) fn representation(
+        &self,
+        path: Path,
+        inline: Option<&ConstructorDescription>,
+    ) -> RecordRepresentation {
+        let declared = match inline {
+            Some(constructor) => inline_declaration(constructor),
+            None => declaration(self.ctx, self.env, path),
+        };
+        match &declared.type_kind {
             TypeKind::TypeRecord(_, representation) => representation.clone(),
             _ => unreachable!("`{{}}` is of a record"),
         }
     }
 }
 
+/// The declaration of the inline record of a constructor. O(1).
+fn inline_declaration(constructor: &ConstructorDescription) -> TypeDeclarationRef<'_> {
+    let declared = constructor.cstr_inlined.as_deref();
+    TypeDeclarationRef::Borrowed(declared.expect("an inline record"))
+}
+
 /// The labels of the record type `path`, as [`Descriptions::label`] says. A type of the unit
 /// is an identifier wherever it is declared (`Types::path`): a path with a dot is another
 /// unit's.
-fn family(ctx: &TypeContext, env: &Env, path: Path) -> Arc<Vec<LabelDescription>> {
-    if let PathView::Pdot(..) = path.view() {
+fn family(
+    ctx: &TypeContext,
+    env: &Env,
+    path: Path,
+    inline: Option<&ConstructorDescription>,
+) -> Arc<Vec<LabelDescription>> {
+    if let PathView::Pdot(..) = path.view()
+        && inline.is_none()
+    {
         #[cfg(test)]
         crate::tc::steps::tick();
         let mut units = in_process_module_resolution_env(ctx);
@@ -130,7 +173,10 @@ fn family(ctx: &TypeContext, env: &Env, path: Path) -> Arc<Vec<LabelDescription>
         let labels = stored.and_then(|stored| ctx.label_family(stored));
         return labels.unwrap_or_else(|| panic!("no labels of {}", path.name()));
     }
-    let declared = declaration(ctx, env, path);
+    let declared = match inline {
+        Some(constructor) => inline_declaration(constructor),
+        None => declaration(ctx, env, path),
+    };
     let result = ctx.new_generic_constr(path, declared.type_params.clone());
     let all = label_family(result, &declared, declared.type_private, ctx, |_| {})
         .expect("a label is of a record");

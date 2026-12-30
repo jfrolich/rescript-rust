@@ -56,6 +56,8 @@ pub struct OwnTypes {
     bodies: Vec<(u32, Ty)>,
     /// Each `t#row` and its `t`. Both ascend.
     fixed: Vec<[u32; 2]>,
+    /// The inline records of constructors, which are no items of a module. Ascending.
+    inlined: Vec<u32>,
     /// In the order of the type indices.
     pub rows: Vec<OwnType>,
     /// Scratch of [`ForeignTypes::route`]: the modules from the one an alias stands for
@@ -74,6 +76,7 @@ impl OwnTypes {
             groups,
             bodies,
             fixed,
+            inlined,
             rows,
             steps,
             params,
@@ -83,6 +86,7 @@ impl OwnTypes {
         groups.clear();
         bodies.clear();
         fixed.clear();
+        inlined.clear();
         rows.clear();
         steps.clear();
         params.clear();
@@ -117,6 +121,16 @@ impl OwnTypes {
     /// `row` is the `t#row` of `owner`. O(1).
     pub fn fixed(&mut self, row: u32, owner: u32) {
         self.fixed.push([row, owner]);
+    }
+
+    /// `type_index` is an inline record. O(1).
+    pub fn inlined(&mut self, type_index: u32) {
+        self.inlined.push(type_index);
+    }
+
+    /// Whether it is one. A binary search.
+    fn is_inlined(&self, type_index: u32) -> bool {
+        self.inlined.binary_search(&type_index).is_ok()
     }
 
     /// The parameters of a type of a module, and its manifest when it has one: kept when
@@ -391,7 +405,9 @@ impl ForeignTypes {
                 CONSTR => node.a,
                 _ => named_variant(c, node.head, node.a).map_or(NONE, |row| row.name),
             };
-            if name != NONE && self.route(c, table, name).is_some() {
+            if name != NONE
+                && (self.own.is_inlined(name) || self.route(c, table, name).is_some())
+            {
                 c.g.work.truncate(base);
                 return true;
             }
@@ -414,6 +430,9 @@ impl ForeignTypes {
         mut instance: u32,
         type_index: u32,
     ) -> Result<u32, Declined> {
+        if self.own.is_inlined(type_index) {
+            return Err(Declined::ModulePath);
+        }
         let table = self.instances.signature(instance);
         let Some(route) = self.route(c, table, type_index) else {
             return Ok(type_index);

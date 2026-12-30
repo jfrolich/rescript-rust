@@ -30913,3 +30913,101 @@ reports a unit that has it.
   With the written type in an item of its own before the private one,
   `type \"t#row" = int` and `type t = private [> #a]`, OCaml and both checkers refuse the unit with
   the same message; after it, all accept it and publish the same.
+
+## AC — an object in a record that is spread with an argument
+
+- **AC-1, both checkers accept, kept.** A record with a parameter is spread with a type
+  put in for it, and one of its fields is an object:
+
+  ```rescript
+  type a<'t> = {o: {"m": 't}}
+  type b = {...a<int>}
+  let v: b = {o: {"m": 1}}
+  let f = (v: b): {"m": int} => v.o
+  let g = (v: b): int => v.o["m"]
+  ```
+
+  OCaml refuses `v` and `f`, `{"m": int}` against itself, and stops with an assertion at
+  `g` (compiler/ml/typecore.ml:2559). Its substitution takes the empty binder off the
+  type of the object's field (compiler/ml/record_type_spread.ml:37), which every other
+  object has. Written out, `type b = {o: {"m": int}}`, it accepts all three.
+
+  OCaml also refuses the spread type against itself written out, in an interface, in a
+  module type or as `type u = b = {o: {"m": int}}`.
+
+  Both of ours keep the binder, so a spread type is the type written out, and `g` is an
+  `int`. Keeping it refuses nothing that OCaml accepts; AC-2 and AC-4 are other faults of the
+  same substitution, and there it does.
+
+- **AC-2, both checkers refuse, kept.** A parameter that occurs below the binder of a
+  polymorphic field keeps its variance when the record is spread. In OCaml it has none:
+
+  ```rescript
+  type r<'a> = {u: 'z. 'z => 'a}
+  type t<'b> = {...r<'b>}
+  let v: t<int> = {u: _ => 1}
+  let w = (v :> t<string>)
+  let s: string = w.u(0)
+  Console.log(s->String.toUpperCase)
+  ```
+
+  OCaml accepts this program, and its JavaScript stops under node with
+  "TypeError: s.toUpperCase is not a function". Both of ours refuse the coercion, as
+  OCaml does with `type t<'b> = {u: 'z. 'z => 'b}` written out. OCaml also accepts both
+  `t<+'b>` and `t<-'b>` for `u: 'z. ('z, 'a) => 'a`, and generalizes a type variable that
+  is weak, so that this program is accepted and a string can be read where an `int` was
+  put:
+
+  ```rescript
+  type r<'a> = {set: 'z. ('z, 'a) => unit, get: 'z. 'z => option<'a>}
+  type t<'b> = {...r<'b>}
+  let mk = () => {
+    let c = ref(None)
+    {set: (_, x) => c := Some(x), get: _ => c.contents}
+  }
+  let b = mk()
+  ```
+
+  Ours refuse `b`: "contains type variables that cannot be generalized". The same for an
+  inline record, and for a spread of an abbreviation of `r`.
+
+  *Cause, from reading; no OCaml was patched to prove it.* In
+  `| Tpoly (t, tl) -> {t with desc = Tpoly (loop t, ..)}`
+  (compiler/ml/record_type_spread.ml:38) the inner `t` hides the outer one, so the copied
+  binder has the id of the type inside it. `compute_variance` (compiler/ml/typedecl.ml:1076-1083)
+  knows the types it has visited by id, and stops at the type inside. A parameter that also
+  occurs outside a binder has the variance it has there.
+
+- **AC-3, both checkers accept, kept.** An argument of a spread that has a parameter inside
+  it, for a field that has another type around it:
+
+  ```rescript
+  type s<'a> = {b: array<'a>}
+  type t<'a> = {...s<('a, int)>}
+  let f = (v: t<string>) => v.b
+  let g = (v: t<float>) => v.b
+  let id = (v: t<'a>) => v
+  let p = id({b: [("", 1)]})
+  let q = id({b: [(1.5, 1)]})
+  ```
+
+  OCaml refuses `g`: its type "contains type variables that cannot be generalized". It
+  refuses two values, a `t<string>` and a `t<float>`, and `q` as well. Written out,
+  `type t<'a> = {b: array<('a, int)>}`, it accepts all of them, as ours do.
+
+- **AC-4, both checkers refuse, kept.** The same fault accepts a value of another type:
+
+  ```rescript
+  type s<'a> = {b: array<'a>}
+  type t<'a> = {...s<('a, int)>}
+  let f = (v: t<string>) => v.b
+  let bad: array<(float, int)> = f({b: [("", 1)]})
+  ```
+
+  OCaml accepts `bad`, in which a string is read as a float. Both of ours refuse `""`, as
+  all three do when `t` is written out.
+
+  *Cause of both.* `substitute_types` (compiler/ml/record_type_spread.ml:11-19) makes a node
+  with `{t with desc = ..}`, which keeps the level of the record's node. That one is generic,
+  and `generalize` does not go on below a generic node, so the parameter in the argument
+  stays one variable for all uses. The first use gives it a type.

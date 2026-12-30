@@ -429,8 +429,6 @@ fn what_is_not_built_declines_under_its_name() {
     use Declined::*;
     let mut side = NewSide::new();
     for (body, reason) in [
-        ("{...k, x: int}", RecordSpread),
-        ("{x: int, ...k}", RecordSpread),
         ("{x: int, y: 'a. ('a as 'b) => 'b}", PolyType),
         ("{x: int, y: module(S)}", PackageType),
     ] {
@@ -440,12 +438,6 @@ fn what_is_not_built_declines_under_its_name() {
         ] {
             assert_eq!(side.judge(&text), Verdict::Declined(reason), "{text}");
         }
-    }
-    for (text, reason) in [
-        ("type t = {x: int, y: {z: int}}", InlineRecord),
-        ("type rec t = {x: int, y: {z: t}}", InlineRecord),
-    ] {
-        assert_eq!(side.judge(text), Verdict::Declined(reason), "{text}");
     }
 }
 

@@ -1,0 +1,1 @@
+- `exception E({...r})` and `type t += A({...r})` now give the constructor the fields of the record `r`. Building or matching it was refused with "The field x is not part of the record argument for the E constructor".

@@ -26,7 +26,7 @@ use super::rowtype::RowState;
 use super::{Error, ErrorKind};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
-use crate::parser::ast::{ArgLabel, CoreTypeDesc, TypeArg};
+use crate::parser::ast::{ArgLabel, ClosedFlag, CoreTypeDesc, TypeArg};
 use crate::parser::longident::Longident;
 
 /// What the walk leaves for one annotation node, indexed by its
@@ -1067,7 +1067,7 @@ impl Annot<'_> {
     ///
     /// Cost: that of the annotation, the 3 steps of [`Annot::find_type`],
     /// [`Annot::open_warnings`] and one node.
-    pub fn transl_optional(&mut self, root: CoreTypeIdx) -> Result<Ty, Refusal> {
+    pub fn transl_optional(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Refusal> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
         let written = self.arena.get_core_type(root);
@@ -1088,8 +1088,9 @@ impl Annot<'_> {
             };
             return Err(refused(kind, loc));
         }
+        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
         let before = self.sizes();
-        let ty = self.transl_type(root, Policy::Fixed)?;
+        let ty = self.transl_type(root, policy)?;
         let base = self.st.values.len();
         self.st.values.push(ty);
         let result = self.constructor(type_index, base);
@@ -1097,7 +1098,43 @@ impl Annot<'_> {
         self.st.values.truncate(base);
         // The argument and the whole stand at `styp`.
         let ty = result.map_err(|_misfit| refused(ErrorKind::TypeMismatch, loc))?;
-        self.globalize(true)?;
+        self.globalize(fixed)?;
+        if self.may_fix(before) {
+            self.fix_univars(before[0]);
+        }
+        Ok(ty)
+    }
+
+    /// The object that a record of spreads alone is when one of them is of no
+    /// record (compiler/ml/typedecl.ml:706-728): `{..t, ..u}` with each of
+    /// `spread` inherited, translated as [`Annot::transl_simple_type`] does under
+    /// the fixed policy. The tree has no such node. The cost of the annotations and
+    /// of `Annot::inherit_fields`. (R6e)
+    pub fn transl_spread_object(
+        &mut self,
+        spread: &[CoreTypeIdx],
+        fixed: bool,
+    ) -> Result<Ty, Refusal> {
+        self.st.vars.drop_univars();
+        self.st.vars.forget_used();
+        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
+        let before = self.sizes();
+        let base = self.st.values.len();
+        self.enter_row(&[]);
+        for &written in spread {
+            let ty = self.transl_type(written, policy)?;
+            self.st.values.push(ty);
+            let loc = self.arena.get_core_type(written).ptyp_loc.0;
+            if let Err(stop) = self.inherit_fields(loc) {
+                self.st.values.clear();
+                self.st.rows_open.clear();
+                return Err(stop);
+            }
+            self.next_item();
+        }
+        let ty = self.leave_object(ClosedFlag::Closed);
+        self.st.values.truncate(base);
+        self.globalize(fixed)?;
         if self.may_fix(before) {
             self.fix_univars(before[0]);
         }

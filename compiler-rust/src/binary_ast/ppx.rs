@@ -165,11 +165,14 @@ fn prim_to_be_encoded(name: &str) -> bool {
     !first_char_special(name)
 }
 
-/// Check if an external declaration has ReScript FFI attributes
+/// Whether an attribute makes a declaration an FFI external
+/// (`Ast_attributes.external_attrs`, compiler/frontend/ast_attributes.ml:36-52).
+/// `@gentype.import` is one of them, but not of [`EXTERNAL_ATTRS`]: it stays on the
+/// declaration, for gentype.
 fn has_external_attrs(attrs: &[Attribute], arena: &ParseArena) -> bool {
     attrs.iter().any(|(attr_name, _payload)| {
         let name = arena.get_string(attr_name.txt);
-        EXTERNAL_ATTRS.contains(&name)
+        EXTERNAL_ATTRS.contains(&name) || matches!(name, "genType.import" | "gentype.import")
     })
 }
 

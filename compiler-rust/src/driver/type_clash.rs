@@ -383,24 +383,14 @@ fn extract_string_constant(ctx: &TypeContext, text: &str) -> Option<String> {
     }
 }
 
-/// `Typecore.extract_concrete_typedecl`.
-fn extract_concrete_typedecl(
+/// `Ctype.extract_concrete_typedecl`: the declaration alone.
+fn concrete_typedecl(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
 ) -> Option<crate::types::TypeDeclaration> {
-    let mut current = ctx.repr(ty);
-    loop {
-        let path = match &*ctx.borrow_desc(current) {
-            TypeDesc::Tconstr { path, .. } => *path,
-            _ => return None,
-        };
-        let decl = crate::types::ctype::lookup_type_decl_for_path_pub(ctx, env, &path)?;
-        if !matches!(decl.type_kind, crate::types::decl::TypeKind::TypeAbstract) {
-            return Some(decl);
-        }
-        current = ctx.repr(crate::types::ctype::expand_head_once(ctx, env, current)?);
-    }
+    let (_, _, decl) = crate::types::ctype::extract_concrete_typedecl(ctx, env, ty)?;
+    Some(decl)
 }
 
 fn head_path(ctx: &TypeContext, ty: TypeExprRef) -> Option<Path> {
@@ -759,7 +749,7 @@ fn print_let_unwrap_help(ppf: &mut Ppf<'_>, kind: u8) {
 }
 
 fn is_record_type(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> bool {
-    extract_concrete_typedecl(ctx, env, ty)
+    concrete_typedecl(ctx, env, ty)
         .is_some_and(|d| matches!(d.type_kind, crate::types::decl::TypeKind::TypeRecord(..)))
 }
 
@@ -819,7 +809,7 @@ fn print_object_vs_record_hint(
 }
 
 fn is_variant_type(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> bool {
-    extract_concrete_typedecl(ctx, env, ty)
+    concrete_typedecl(ctx, env, ty)
         .is_some_and(|d| matches!(d.type_kind, crate::types::decl::TypeKind::TypeVariant(..)))
 }
 
@@ -1145,7 +1135,7 @@ fn print_extra_type_clash_help_by_types(
     if is(&p1, predef::path_string()) && p2.is_some() && is_variant_type(ctx, env, b2) {
         let text = extract_text_at_loc(arena, source, loc);
         if let Some(string_value) = extract_string_constant(ctx, &text)
-            && let Some(decl) = extract_concrete_typedecl(ctx, env, b2)
+            && let Some(decl) = concrete_typedecl(ctx, env, b2)
             && let crate::types::decl::TypeKind::TypeVariant(constructors, layout) = &decl.type_kind
         {
             let layout = ctx.with_variant_layout(*layout, |l| l.clone());

@@ -68,6 +68,18 @@ let v1 = One({a: "", b: 1, c: None, d: None})
 let v2 = Two({a: "", b: "1", c: None, d: None})
 let v3 = Three({a: "", b: true, c: None, d: None})
 
+// The arguments of an abbreviation go to the parameters of the record as written.
+type pair<'first, 'second> = {first: 'first, second: 'second}
+type swapped<'p, 'q> = pair<'q, 'p>
+type swappedSpread = {...swapped<int, string>}
+let swappedSpread: swappedSpread = {first: 1, second: "b"}
+
+// The binder of a polymorphic field has its own variable, also with the name of a parameter.
+type own<'z> = {value: 'z, identity: 'z. 'z => 'z}
+type ownSpread = {...own<int>}
+let ownSpread: ownSpread = {value: 1, identity: x => x}
+let ownIdentity = ownSpread.identity("")
+
 // A record of a module of this file, also through an alias of the module. The type of a
 // field is one of the module.
 module Original = {

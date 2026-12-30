@@ -632,6 +632,10 @@ fn owners(side: &NewSide) -> Vec<Owner> {
     let mut owners = Vec::new();
     for type_index in 0..types {
         let row = worker.decls.row_of(type_index);
+        if worker.decls.is_inline(type_index) {
+            // Described with its constructor.
+            continue;
+        }
         let foreign = row.kind == NOT_LOCAL;
         let (kind, first, len) = match foreign {
             false => (row.kind, row.members, row.member_len),
@@ -676,7 +680,7 @@ fn compared_members(side: &mut NewSide, unit: &Unit<'_>, registry: &ModuleRegist
                 };
                 compared[usize::from(owner.foreign)] += 1;
                 if owner.kind == RECORD {
-                    let label = descriptions.label(owner.type_index, path, position);
+                    let label = descriptions.label(owner.type_index, path, position, None);
                     assert_eq!(label.lbl_name.as_str(), name);
                     assert_eq!(label.lbl_pos, at as i32);
                     assert_eq!(label.lbl_optional, flags & MEMBER_OPTIONAL != 0);
@@ -753,14 +757,14 @@ fn descriptions_are_linear() {
                 let path = Types::new(&mut side.worker, ctx).path(owner);
                 let mut descriptions = Descriptions::new(ctx, env, count);
                 let one = steps::scope(|| match record {
-                    true => drop(descriptions.label(owner, path, n / 2).clone()),
+                    true => drop(descriptions.label(owner, path, n / 2, None).clone()),
                     false => drop(descriptions.constructor(owner, path, n / 2).clone()),
                 });
                 assert_eq!(one, u64::from(n) + u64::from(record));
                 one + steps::scope(|| {
                     for position in (0..n).chain(0..n) {
                         match record {
-                            true => drop(descriptions.label(owner, path, position).clone()),
+                            true => drop(descriptions.label(owner, path, position, None).clone()),
                             false => drop(descriptions.constructor(owner, path, position).clone()),
                         }
                     }

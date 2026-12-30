@@ -1,0 +1,9 @@
+{
+  "name": "spread_of_attributes",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  }
+}

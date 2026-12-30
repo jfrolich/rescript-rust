@@ -74,12 +74,11 @@ fn a_module_with_annotations_compiles_as_todays() {
     for opens in [&[][..], &["Far"][..]] {
         annotated(&library, &gentyped(opens), &texts, Road::New);
     }
-    // The new checker has no inline record yet.
     let inline = "module M0 = {\n  type t = int\n}\nmodule M = {\n  \
         type t<'a> = A({x: 'a, y?: int}) | B(array<'a>)\n  \
         @genType type u<'b> = {c: t<'b>, d: array<M0.t>}\n  \
         @genType type v = E({f: t<int>, g: M0.t})\n  @genType let g = x => A({x: x})\n}";
-    annotated(&library, &gentyped(&[]), &[inline], Road::Old);
+    annotated(&library, &gentyped(&[]), &[inline], Road::New);
 }
 
 /// The file the new road writes for `text`.

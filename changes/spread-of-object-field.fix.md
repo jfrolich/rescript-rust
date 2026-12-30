@@ -1,0 +1,1 @@
+- Fix a compiler crash on reading an object's field through a record spread with a type argument: `type r<'a> = {o: {"m": 'a}}`, `type t = {...r<int>}` and `v.o["m"]`.

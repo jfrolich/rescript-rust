@@ -44,7 +44,7 @@ impl<'a> Walker<'a> {
     /// and [`Walker::statement`].
     pub(super) fn enter_while(&mut self, node: ExprIdx, condition: ExprIdx, walk: Walk) -> Flow {
         self.push_frame(node, FrameKind::While, walk);
-        let bool = self.nullary(BOOL);
+        let bool = self.predef(BOOL);
         self.child(condition, walk.expect(bool))
     }
 
@@ -77,7 +77,7 @@ impl<'a> Walker<'a> {
     /// [`Walker::statement`].
     pub(super) fn enter_for(&mut self, node: ExprIdx, low: ExprIdx, walk: Walk) -> Flow {
         self.push_frame(node, FrameKind::For, walk);
-        let int = self.nullary(INT);
+        let int = self.predef(INT);
         self.child(low, walk.expect(int))
     }
 
@@ -92,7 +92,7 @@ impl<'a> Walker<'a> {
         self.w.frames[frame].state += 1;
         match open.state {
             0 => {
-                let int = self.nullary(INT);
+                let int = self.predef(INT);
                 Ok(self.child(high, open.walk.expect(int)))
             }
             1 => {

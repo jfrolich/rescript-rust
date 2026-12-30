@@ -12,6 +12,7 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
+use super::declared::Places;
 use super::derived::DerivedRows;
 use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
@@ -321,6 +322,9 @@ pub enum ErrorKind {
     NameTypeMismatch,
     /// `a`: how many arguments are written.
     ConstructorArityMismatch,
+    /// `Inlined_record_escape` and `Inlined_record_expected`. (R6e)
+    InlinedRecordEscape,
+    InlinedRecordExpected,
     InvalidInterval,
     /// `a`: the `Name`, as of the next.
     OrPatternVariables,
@@ -376,7 +380,7 @@ pub enum ErrorKind {
     TaggedTemplateNonTag,
     /// `exception F = C` where `C` is no exception; at `C`.
     RebindWrongType,
-    /// `exception X([> #a])`; at the exception.
+    /// `exception X([> #a])`, and a variable a spread leaves; at the exception.
     UnboundVariableInExtension,
     /// A second exception of one name among the items of a unit; `a`: the `Name`.
     RepeatedExtension,
@@ -394,6 +398,13 @@ pub enum ErrorKind {
     NameOfVariable,
     /// `Repeated_parameter`.
     RepeatedParameter,
+    // The labels of a declaration (compiler/ml/typedecl.ml:172-229). (R6e)
+    /// `Duplicate_label`, a name at run time too. `a`: the `Name`.
+    DuplicateLabel,
+    /// `Duplicated_bs_as`: a second `@as` of a name.
+    RepeatedRuntimeName,
+    /// `Object_spread_with_record_field`, at the field. `a`: its `Name`.
+    ObjectSpreadWithField,
     PolyvarLiteralOverflow,
     /// `a`: the `Name`, as of the next.
     UndefinedMethod,
@@ -614,6 +625,8 @@ pub struct WalkState {
     pub possible: Possible,
     /// Scratch of a coercion.
     pub coercion: Coercion,
+    /// Scratch of `Known`.
+    pub places: Places,
     /// `exhaust`'s tables; `None` while a match is checked and before the first.
     pub exhaust: Option<Box<Exhaust>>,
     /// What rows of `WarningKind::Match` say.
@@ -817,6 +830,7 @@ impl WalkState {
             odd_names,
             // `Checker::subtype` empties it.
             coercion: _,
+            places: _,
             exports,
             deprecated,
             arities,

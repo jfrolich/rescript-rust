@@ -640,7 +640,7 @@ fn an_annotated_unit_with_a_missing_form_takes_the_old_road() {
         "@genType let x = 1\nlet y = (z: [#a]) => (z :> [#a | #b])",
         "@genType let y = (z: [#a]) => (z :> [#a | #b])",
         // The checker declines it.
-        "@genType type t = C({x: int})",
+        "@genType type t = ..",
     ];
     annotated(&library, &gentyped(&[]), &texts, Road::Old);
 }

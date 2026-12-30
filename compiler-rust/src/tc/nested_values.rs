@@ -12,7 +12,7 @@
 //! by one. No build but one of `both` runs it.
 
 use super::canonical::exact_signature;
-use super::decl::{Decls, PREDEFINED, ROW_OF};
+use super::decl::{Decls, EXN, PREDEFINED, ROW_OF};
 use super::foreign::ForeignType;
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
@@ -72,7 +72,14 @@ impl Compared {
             .collect::<Vec<_>>();
         let new = new
             .iter()
-            .map(|row| line(row.loc, row.error, &row.warning))
+            .map(|row| {
+                let mut line = line(row.loc, row.error, &row.warning);
+                if let Some(elsewhere) = row.elsewhere {
+                    let offsets = elsewhere.offsets.filter(|_| arena.stores_locations());
+                    line.place = offsets.map_or_else(String::new, |[start, end]| format!("{start}-{end}"));
+                }
+                line
+            })
             .collect::<Vec<_>>();
         let further = compare_rows(&today, &new).map_err(|difference| {
             format!("{filename}: the warnings of the new checker differ, {difference}")
@@ -456,7 +463,16 @@ impl<'a> Printer<'a> {
             }
             None => match self.types.get(type_index as usize) {
                 Some(path) if !path.is_empty() => out.push_str(path),
-                _ => out.push_str(self.scopes.names.text(self.decls.row_of(type_index).name)),
+                _ => {
+                    if let Some(member) = self.decls.constructor_of(type_index) {
+                        let owner = self.decls.place_of(&self.c.g, member).0;
+                        if owner != EXN {
+                            self.write_name(out, owner);
+                            out.push('.');
+                        }
+                    }
+                    out.push_str(self.scopes.names.text(self.decls.row_of(type_index).name))
+                }
             },
         }
     }
@@ -753,6 +769,7 @@ mod tests {
             loc,
             error,
             warning: Warning::UnusedOpen { name: name.into() },
+            elsewhere: None,
         };
         let today = |rows: &[Reported]| -> Vec<TypeCoreWarning> {
             let row = |row: &Reported| TypeCoreWarning {

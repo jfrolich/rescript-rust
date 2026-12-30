@@ -4,15 +4,15 @@ use super::super::decl::{predefined_index, variable};
 use super::super::exhaust::{Case, Partial};
 use super::super::expand::ExpandMode;
 use super::super::foreign::Origin;
-use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
+use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, Ty, VAR};
 use super::super::name_table::Name;
 use super::super::pattern::{constructor, is_var, literal};
 use super::super::scope::{Binder, BinderKind, Key, Namespace, RECURSIVE, Resolved, ResolvedKind};
 use super::super::{Declined, Stop};
 use super::typetexp::{AnnotState, Refusal};
 use super::{
-    Error, ErrorKind, Flow, FrameKind, JSX_COMPONENT, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk,
-    Walker, rules,
+    Error, ErrorKind, Flow, FrameKind, JSX_COMPONENT, NONEXPANSIVE, RECORD_ALLOWED,
+    RECORD_REQUIRED, Scheme, Typed, UNUSED, Walk, Walker, rules,
 };
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx, PatIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, FunParam, Loc, PexpFun};
@@ -41,6 +41,20 @@ impl<'a> Walker<'a> {
         walk: Walk,
     ) -> Result<Flow, Stop> {
         let (item, scheme) = self.used_value(lid.txt, lid.loc.0, walk.flags)?;
+        // 2644-2654.
+        let ty = self.annot.c.g.repr(self.w.schemes[scheme as usize].ty);
+        let head = self.annot.c.g.nodes[ty.0 as usize];
+        let inline = head.tag() == CONSTR && self.decls.is_inline(head.a);
+        let required = walk.flags & RECORD_REQUIRED != 0;
+        let escapes = match inline {
+            true => !required && walk.flags & RECORD_ALLOWED == 0,
+            // Another type is a clash below.
+            false => required && matches!(head.tag(), VAR | CONSTR),
+        };
+        if escapes {
+            let loc = self.location(node);
+            return Err(self.refuse(ErrorKind::InlinedRecordEscape, loc, NONE));
+        }
         let rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
         let typed = Typed {
             ty: self.use_scheme(scheme),
@@ -271,6 +285,15 @@ impl<'a> Walker<'a> {
         })
     }
 
+    /// A predefined type without parameters as something is expected to have it: generic,
+    /// as `Predef.type_unit ()` is (compiler/ml/predef.ml:119), so that each expression
+    /// that is given it has a node of its own. One node.
+    pub(super) fn predef(&mut self, type_index: u32) -> Ty {
+        let ty = self.nullary(type_index);
+        self.annot.c.g.nodes[ty.0 as usize].level = GENERIC;
+        ty
+    }
+
     /// `Pexp_ifthenelse` and `Pexp_ternary` (compiler/ml/typecore.ml:3292-3331),
     /// and a `switch` of the cases `true` and `false`, which the front end rewrites
     /// to one (`boolean_match_arms`; compiler/frontend/bs_builtin_ppx.ml:210-243).
@@ -287,7 +310,7 @@ impl<'a> Walker<'a> {
         walk: Walk,
     ) -> Result<Flow, Stop> {
         self.push_frame(node, FrameKind::If, walk);
-        let bool = self.nullary(BOOL);
+        let bool = self.predef(BOOL);
         Ok(self.child(condition, walk.expect(bool)))
     }
 
@@ -312,7 +335,7 @@ impl<'a> Walker<'a> {
         match (open.state, second) {
             (0, Some(_)) => Ok(self.child(first, open.walk.expect(open.walk.expected))),
             (0, None) => {
-                let unit = self.nullary(UNIT);
+                let unit = self.predef(UNIT);
                 Ok(self.child(first, open.walk.expect(unit)))
             }
             (1, None) => {

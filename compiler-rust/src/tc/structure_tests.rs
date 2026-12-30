@@ -1660,7 +1660,6 @@ module N = M
             Err(Stop::Declined(reason)) => {
                 let expected = match program {
                     _ if program.contains("N.Int(n)") => Declined::GadtMatch,
-                    _ if program.contains(":>") => Declined::Coercion,
                     _ => panic!("{reason:?}: {program}"),
                 };
                 assert_eq!(reason, expected, "{program}");

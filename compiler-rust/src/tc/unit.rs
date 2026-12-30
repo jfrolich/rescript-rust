@@ -29,10 +29,10 @@ use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::diagnostics::WarningConfig;
 use crate::parse_arena::{ExprIdx, LidentIdx, ModExprIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
-    ExtensionConstructor, Loc, ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag,
-    RecFlag, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration,
-    TypeDeclarationOrigin, TypeKind, ValueBinding, ValueDescription,
+    Attribute, Attributes, ConstructorArguments, CoreTypeDesc, ExtensionConstructor, Loc,
+    ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag, RecFlag, SignatureItem,
+    SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration, TypeKind, ValueBinding,
+    ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -260,12 +260,9 @@ pub fn scan_group(arena: &ParseArena, group: &[TypeDeclaration]) -> Result<(), D
 /// `Arity` is a declaration of more than
 /// 65,535 parameters or a constructor of more arguments than that: an arity
 /// is 16 bits. What an annotation of the declaration has is the walk's to
-/// decline. O(1) plus the members and the aliases around a
-/// private manifest; 1 step a member.
+/// decline. O(1) plus the constructors and the aliases around a
+/// private manifest; 1 step a constructor.
 fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Declined> {
-    if declaration.ptype_origin == TypeDeclarationOrigin::Inline_record_definition {
-        return Err(Declined::InlineRecord);
-    }
     if u16::try_from(declaration.ptype_params.len()).is_err() {
         return Err(Declined::Arity);
     }
@@ -284,45 +281,19 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
         }
     }
     match &declaration.ptype_kind {
-        TypeKind::Ptype_abstract => {}
+        TypeKind::Ptype_abstract | TypeKind::Ptype_record(_) => {}
         TypeKind::Ptype_open => return Err(Declined::ExtensibleType),
         TypeKind::Ptype_variant(constructors) => {
             for constructor in constructors {
                 #[cfg(test)]
                 super::steps::tick();
-                unbuilt_constructor(arena, constructor)?;
-            }
-        }
-        TypeKind::Ptype_record(labels) => {
-            for label in labels {
-                #[cfg(test)]
-                super::steps::tick();
-                if arena.get_string(label.pld_name.txt) == "..." {
-                    return Err(Declined::RecordSpread);
+                if let ConstructorArguments::Pcstr_tuple(arguments) = &constructor.pcd_args
+                    && u16::try_from(arguments.len()).is_err()
+                {
+                    return Err(Declined::Arity);
                 }
             }
         }
-    }
-    Ok(())
-}
-
-/// [`unbuilt`] of a constructor. O(1).
-fn unbuilt_constructor(
-    arena: &ParseArena,
-    constructor: &ConstructorDeclaration,
-) -> Result<(), Declined> {
-    if arena
-        .get_string(constructor.pcd_name.txt)
-        .starts_with("...")
-    {
-        return Err(Declined::VariantSpread);
-    }
-    match &constructor.pcd_args {
-        ConstructorArguments::Pcstr_record(_) => return Err(Declined::InlineRecord),
-        ConstructorArguments::Pcstr_tuple(arguments) if u16::try_from(arguments.len()).is_err() => {
-            return Err(Declined::Arity);
-        }
-        ConstructorArguments::Pcstr_tuple(_) => {}
     }
     Ok(())
 }

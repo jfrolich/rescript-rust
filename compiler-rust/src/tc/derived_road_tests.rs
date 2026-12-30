@@ -7,10 +7,10 @@ use super::derived_tests::{Generator, InlineRecords, OWNER, front, tagged_librar
 use super::r5c_fork_tests::{
     Road, Same, both, both_or_refused, declarations_with, interfaced_with, options, outcome,
 };
-use super::{Declined, Stop, steps};
+use super::{Stop, steps};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
 use crate::binary_ast::derive::plan::{Obligation, ObligationIdx};
-use crate::driver::checker_probe::{Answer, Parsed, attempts, compiled, finished, kept, read};
+use crate::driver::checker_probe::{Parsed, attempts, compiled, finished, kept, read};
 use crate::driver::{CheckerChoice, CompilerOptions, compile_source_in_process};
 use crate::js_ir::ModuleFormat;
 use crate::types::printtyp::Printtyp;
@@ -47,7 +47,7 @@ pub(super) const UNITS: &[&str] = &[
 ];
 
 /// Variants with inline records: one field and more, optional, with attributes, and in each
-/// direction. The new checker declines an inline record still, so today's compiles them.
+/// direction.
 const INLINE: &[&str] = &[
     "@spice type t = A({x: int})",
     "@spice type t = A({x: int, y?: string}) | B | C({x: array<int>}) | D(int, string)",
@@ -57,17 +57,6 @@ const INLINE: &[&str] = &[
     "@spice type r = {x: int, y: string}\n@spice type t = A({y: int, x: r}) | B({x: string, y?: r})\nlet v = t_encode(A({y: 1, x: {x: 2, y: \"\"}}))\nlet w = x => switch x { | A({y}) => y | B({x}) => Array.length([x]) }",
 ];
 
-/// Whether a unit with an inline record that compiles goes by the new road; the old one is
-/// for `Declined::InlineRecord` alone.
-fn inline_by_new(road: Road, answer: &Option<Answer>, text: &str) -> bool {
-    let declined = Some(Ok(Err(Stop::Declined(Declined::InlineRecord))));
-    assert!(
-        road == Road::New || *answer == declined,
-        "{answer:?}\n{text}"
-    );
-    road == Road::New
-}
-
 #[test]
 fn an_inline_record_with_codecs_compiles_as_todays() {
     let tagged = tagged_library();
@@ -76,7 +65,7 @@ fn an_inline_record_with_codecs_compiles_as_todays() {
         for text in INLINE {
             match both(&library.registry, deriving(CheckerChoice::Old), false, text) {
                 Ok(Same { road, answer, .. }) => {
-                    inline_by_new(road, &answer, text);
+                    assert_eq!(road, Road::New, "{answer:?}\n{text}");
                 }
                 Err(difference) => panic!("{difference}"),
             }
@@ -147,7 +136,7 @@ fn a_generated_derived_item_compiles_as_todays() {
 
 /// Variants with inline records: the unit, the unit behind an interface with the same
 /// declarations and behind one that hides them, and a second unit that reads it as each
-/// road published it. `TC_COUNT` units from seed `TC_FROM` on.
+/// road published it. All that is accepted goes by the new road. `TC_COUNT` units from seed `TC_FROM` on.
 #[test]
 fn a_generated_inline_record_compiles_as_todays() {
     use CheckerChoice::{New, Old};
@@ -155,8 +144,7 @@ fn a_generated_inline_record_compiles_as_todays() {
     let (from, count): (u64, u64) = (number("TC_FROM", 0), number("TC_COUNT", 100));
     let tagged = tagged_library();
     let library = || Library::new(&[("Lib", &tagged), ("Owner", OWNER)]);
-    // Accepted, by the new road, of those with a reader by the new road.
-    let (mut accepted, mut by_new, mut readers) = (0u32, 0, 0);
+    let mut accepted = 0u32;
     let mut wrong = Vec::new();
     for seed in from..from + count {
         // The type pool of one build has no room for the libraries of two thousand seeds.
@@ -174,7 +162,7 @@ fn a_generated_inline_record_compiles_as_todays() {
             Ok(Same { error: Some(_), .. }) => continue,
             Ok(Same { road, answer, .. }) => {
                 accepted += 1;
-                by_new += u32::from(inline_by_new(road, &answer, &unit));
+                assert_eq!(road, Road::New, "{answer:?}\n{unit}");
             }
             Err(difference) => {
                 wrong.push(format!("seed {seed}\n{difference}"));
@@ -209,16 +197,13 @@ fn a_generated_inline_record_compiles_as_todays() {
         for same in [old, new] {
             match same {
                 Ok(Same { road, answer, .. }) => {
-                    readers += u32::from(inline_by_new(road, &answer, &reader));
+                    assert_eq!(road, Road::New, "{answer:?}\n{reader}");
                 }
                 Err(difference) => wrong.push(format!("seed {seed}, the reader\n{difference}")),
             }
         }
     }
-    println!(
-        "{count} units, {accepted} accepted, {by_new} by the new road, {readers} readers of {}",
-        2 * accepted
-    );
+    println!("{count} units, {accepted} accepted");
     let differ = wrong.len();
     wrong.truncate(3);
     assert!(differ == 0, "{differ} differ:\n{}", wrong.join("\n\n"));
