@@ -115,6 +115,7 @@ fi
 ./compile/39-package-of-two-roots.sh &&
 ./compile/40-record-many-packages.sh &&
 ./compile/41-package-of-three-roots.sh &&
+./compile/42-random-roots.sh &&
 ./compile/43-killed-build.sh &&
 
 # GenType tests
