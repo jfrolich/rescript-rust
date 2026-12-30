@@ -146,6 +146,7 @@ pub(super) fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::PrivateType => "private",
         ErrorKind::RecordSyntaxOnDict | ErrorKind::FieldAccessOnDict => "dict",
         ErrorKind::UnboundType => "unbound type",
+        ErrorKind::UnboundModuleType => "unbound module type",
         ErrorKind::TypeMismatch => "type mismatch",
         ErrorKind::AliasTypeMismatch => "alias",
         ErrorKind::TypeArityMismatch => "type arity",
@@ -475,7 +476,10 @@ fn exceptions_of_another_unit() {
         ("exception E(int)\nlet v = [E(1), F({x: 1})]".into(), true),
         ("let v = Two.Nope".into(), false),
         ("let v = R({y: 1})".into(), true),
-        ("let v = x => switch x { | R(_) => 1 | _ => 2 }".into(), true),
+        (
+            "let v = x => switch x { | R(_) => 1 | _ => 2 }".into(),
+            true,
+        ),
         ("type r = {a: exn}\nlet v = {a: Two.N}".into(), false),
     ] {
         let today = both.today(&text, &opens);
@@ -489,7 +493,10 @@ fn exceptions_of_another_unit() {
         }
     }
     for (text, reason) in [
-        ("let v = x => switch x { | G(n) => n | _ => 2 }", "GadtMatch"),
+        (
+            "let v = x => switch x { | G(n) => n | _ => 2 }",
+            "GadtMatch",
+        ),
         ("exception H = G\nlet v = 1", "GadtMatch"),
         ("exception H('a): exn\nlet v = 1", "GadtMatch"),
     ] {
@@ -513,39 +520,118 @@ fn a_case_names_nothing_in_the_others() {
     let types = "type couple = (int, string)\ntype num = int\ntype text = string\n\
                  type other = string\ntype row = {n: int, s: string}\ntype il = list<int>";
     for (text, answer) in [
-        (r#"switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }"#, "int"),
-        (r#"switch (1, "b") { | (_: couple) => 7 | (x, _) => x | ('a', _) => 1 }"#, "int"),
-        (r#"switch (1, "b") { | (x, _) => x | (_: couple) => 7 | ('a', _) => 1 }"#, "char"),
-        (r#"switch (1, "b") { | (x, _) => x | ('a', _) => 1 | (_: couple) => 7 }"#, "char"),
-        (r#"switch (1, "b") { | ('a', _) => 1 | (_: couple) => 7 | (x, _) => x }"#, "int"),
-        (r#"switch (1, "b") { | ('a', _) => 1 | (x, _) => x | (_: couple) => 7 }"#, "char"),
-        (r#"switch list{"b"} { | (_: list<other>) => "" | list{x, ...list{(_: text)}} => x | _ => "" }"#, "text"),
-        (r#"switch list{"b"} { | list{x, ...list{(_: text)}} => x | (_: list<other>) => "" | _ => "" }"#, "text"),
-        (r#"switch ["b"] { | (_: array<other>) => "" | [x, (_: text)] => x | _ => "" }"#, "text"),
-        (r#"switch ("b", 1) { | ((_: other), _) => "" | ((_: text), 1) => "" | (x, _) => x }"#, "other"),
-        (r#"switch ("b", 1) { | ((_: other), _) => "" | (x, _) if true => x | ((y: text), _) => y }"#, "other"),
-        (r#"switch ((1, ""), 1) { | ((_: couple), _) => 1 | (('a', _), _) => 1 | ((x, _), _) => x }"#, "int"),
-        (r#"switch Some((1, "")) { | (_: option<couple>) => 1 | Some('a', _) => 1 | Some(x, _) => x | None => 2 }"#, "int"),
-        (r#"() => switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }"#, "(&1(unit)) => &2(int)"),
-        (r#"switch {n: 1, s: ""} { | {n: 'a'} => 1 | {n: x} => x }"#, "int"),
-        (r#"switch {n: 1, s: ""} { | (_: row) => 1 | {n: 'a'} => 1 | {n: x} => x }"#, "int"),
-        (r#"switch (list{1}, list{1}) { | (_: (il, il)) => list{} | (list{_, ...(l: list<num>)}, x) => x | (_, y) => y }"#, "il"),
+        (
+            r#"switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }"#,
+            "int",
+        ),
+        (
+            r#"switch (1, "b") { | (_: couple) => 7 | (x, _) => x | ('a', _) => 1 }"#,
+            "int",
+        ),
+        (
+            r#"switch (1, "b") { | (x, _) => x | (_: couple) => 7 | ('a', _) => 1 }"#,
+            "char",
+        ),
+        (
+            r#"switch (1, "b") { | (x, _) => x | ('a', _) => 1 | (_: couple) => 7 }"#,
+            "char",
+        ),
+        (
+            r#"switch (1, "b") { | ('a', _) => 1 | (_: couple) => 7 | (x, _) => x }"#,
+            "int",
+        ),
+        (
+            r#"switch (1, "b") { | ('a', _) => 1 | (x, _) => x | (_: couple) => 7 }"#,
+            "char",
+        ),
+        (
+            r#"switch list{"b"} { | (_: list<other>) => "" | list{x, ...list{(_: text)}} => x | _ => "" }"#,
+            "text",
+        ),
+        (
+            r#"switch list{"b"} { | list{x, ...list{(_: text)}} => x | (_: list<other>) => "" | _ => "" }"#,
+            "text",
+        ),
+        (
+            r#"switch ["b"] { | (_: array<other>) => "" | [x, (_: text)] => x | _ => "" }"#,
+            "text",
+        ),
+        (
+            r#"switch ("b", 1) { | ((_: other), _) => "" | ((_: text), 1) => "" | (x, _) => x }"#,
+            "other",
+        ),
+        (
+            r#"switch ("b", 1) { | ((_: other), _) => "" | (x, _) if true => x | ((y: text), _) => y }"#,
+            "other",
+        ),
+        (
+            r#"switch ((1, ""), 1) { | ((_: couple), _) => 1 | (('a', _), _) => 1 | ((x, _), _) => x }"#,
+            "int",
+        ),
+        (
+            r#"switch Some((1, "")) { | (_: option<couple>) => 1 | Some('a', _) => 1 | Some(x, _) => x | None => 2 }"#,
+            "int",
+        ),
+        (
+            r#"() => switch (1, "b") { | (_: couple) => 7 | ('a', _) => 1 | (x, _) => x }"#,
+            "(&1(unit)) => &2(int)",
+        ),
+        (
+            r#"switch {n: 1, s: ""} { | {n: 'a'} => 1 | {n: x} => x }"#,
+            "int",
+        ),
+        (
+            r#"switch {n: 1, s: ""} { | (_: row) => 1 | {n: 'a'} => 1 | {n: x} => x }"#,
+            "int",
+        ),
+        (
+            r#"switch (list{1}, list{1}) { | (_: (il, il)) => list{} | (list{_, ...(l: list<num>)}, x) => x | (_, y) => y }"#,
+            "il",
+        ),
         (r#"switch 1 { | (_: num) => 1 | 'a' => 1 | x => x }"#, "num"),
-        (r#"switch 1 { | 'a' => 1 | (_: num) => 1 | x => x }"#, "char"),
-        (r#"(c: couple) => switch c { | ('a', _) => 1 | (x, _) => x }"#, "(&1(couple)) => &2(char)"),
-        (r#"switch ((1, "b"), 1) { | (((_: couple) as z), 1) | (z, 2) => {let (a, _) = z; a} | (('a', _), _) => 1 | ((x, _), _) => x }"#, "int"),
-        (r#"switch [Some((1, "b"))] { | [Some((_: couple) | (_, "q"))] => 7 | [Some(('a', _))] => 1 | [Some((x, _))] => x | _ => 2 }"#, "int"),
-        (r#"switch [Shapes.P((1, "b"))] { | [Within.P(_)] => Shapes.P((1, "b")) | [x, Over.P(_)] => x | _ => Shapes.P((1, "b")) }"#, "Over.pairs"),
-        (r#"switch [{Shapes.x: 1, y: ""}] { | [{Within.x: 1}] => {Shapes.x: 1, y: ""} | [x, {Over.x: 1}] => x | _ => {Shapes.x: 1, y: ""} }"#, "Over.r4"),
+        (
+            r#"switch 1 { | 'a' => 1 | (_: num) => 1 | x => x }"#,
+            "char",
+        ),
+        (
+            r#"(c: couple) => switch c { | ('a', _) => 1 | (x, _) => x }"#,
+            "(&1(couple)) => &2(char)",
+        ),
+        (
+            r#"switch ((1, "b"), 1) { | (((_: couple) as z), 1) | (z, 2) => {let (a, _) = z; a} | (('a', _), _) => 1 | ((x, _), _) => x }"#,
+            "int",
+        ),
+        (
+            r#"switch [Some((1, "b"))] { | [Some((_: couple) | (_, "q"))] => 7 | [Some(('a', _))] => 1 | [Some((x, _))] => x | _ => 2 }"#,
+            "int",
+        ),
+        (
+            r#"switch [Shapes.P((1, "b"))] { | [Within.P(_)] => Shapes.P((1, "b")) | [x, Over.P(_)] => x | _ => Shapes.P((1, "b")) }"#,
+            "Over.pairs",
+        ),
+        (
+            r#"switch [{Shapes.x: 1, y: ""}] { | [{Within.x: 1}] => {Shapes.x: 1, y: ""} | [x, {Over.x: 1}] => x | _ => {Shapes.x: 1, y: ""} }"#,
+            "Over.r4",
+        ),
         // An or-pattern that binds a variable makes two parts one.
-        (r#"{let q: ((int, text), (int, other)) = ((1, ""), (1, "")); switch q { | (x, _) | (_, x) if false => "" | ((_, y), _) => y | _ => "" }}"#, "text"),
+        (
+            r#"{let q: ((int, text), (int, other)) = ((1, ""), (1, "")); switch q { | (x, _) | (_, x) if false => "" | ((_, y), _) => y | _ => "" }}"#,
+            "text",
+        ),
         // A guard and a body come after the types of all cases are one.
-        (r#"switch (1, "b") { | c if {let _: couple = c; false} => {let (a, _): (num, text) = c; let _ = a; 7} | (2, _) => 1 | (x, _) => x }"#, "int"),
+        (
+            r#"switch (1, "b") { | c if {let _: couple = c; false} => {let (a, _): (num, text) = c; let _ = a; 7} | (2, _) => 1 | (x, _) => x }"#,
+            "int",
+        ),
     ] {
         let text = format!("{types}\nlet v = {text}");
         let expected = Answer::Values(format!("value v: &0({answer})"));
         assert_eq!(both.today(&text, &[]), expected, "{text}");
-        assert_eq!(both.new_answer(&text, &[], Ways::default()), expected, "{text}");
+        assert_eq!(
+            both.new_answer(&text, &[], Ways::default()),
+            expected,
+            "{text}"
+        );
     }
 }
 
@@ -556,9 +642,18 @@ fn a_case_names_nothing_in_the_others() {
 fn an_or_pattern_joins_nothing_in_the_other_cases() {
     let mut both = Both::new();
     for (text, place) in [
-        ("switch q { | (x, _) | (_, x) if false => 1 | (_, #a) => 2 | _ => 3 }", "2:54-60"),
-        ("switch q { | (_ as x, _) | (_, _ as x) if false => 1 | (_, #a) => 2 | _ => 3 }", "2:64-70"),
-        ("switch q { | ((x, _) | (_, x)) as z if false => 1 | (_, #a) => 2 | _ => 3 }", "2:61-67"),
+        (
+            "switch q { | (x, _) | (_, x) if false => 1 | (_, #a) => 2 | _ => 3 }",
+            "2:54-60",
+        ),
+        (
+            "switch q { | (_ as x, _) | (_, _ as x) if false => 1 | (_, #a) => 2 | _ => 3 }",
+            "2:64-70",
+        ),
+        (
+            "switch q { | ((x, _) | (_, x)) as z if false => 1 | (_, #a) => 2 | _ => 3 }",
+            "2:61-67",
+        ),
         (
             "switch (q, q) { | ((x, _) | (_, x), (y, _) | (_, y)) if false => 1 | ((_, #a), _) => 2 | _ => 3 }",
             "2:78-89",
@@ -567,8 +662,14 @@ fn an_or_pattern_joins_nothing_in_the_other_cases() {
             "switch (q, q) { | ((x, _), _) | (_, (_, x)) if false => 1 | (_, (_, #a)) => 2 | _ => 3 }",
             "2:69-80",
         ),
-        ("switch q { | ((_, _) | (_, _)) as z if false => 1 | (_, #a) => 2 | _ => 3 }", ""),
-        ("switch q { | ((#a(_) | #c) as x, _) if false => 1 | (_, #a) => 2 | _ => 3 }", ""),
+        (
+            "switch q { | ((_, _) | (_, _)) as z if false => 1 | (_, #a) => 2 | _ => 3 }",
+            "",
+        ),
+        (
+            "switch q { | ((#a(_) | #c) as x, _) if false => 1 | (_, #a) => 2 | _ => 3 }",
+            "",
+        ),
     ] {
         let text = format!("let q: ([> #a(int)], [> #b]) = (#a(1), #b)\nlet v = {text}");
         let today = both.today(&text, &[]);
@@ -577,7 +678,11 @@ fn an_or_pattern_joins_nothing_in_the_other_cases() {
             _ => "",
         };
         assert_eq!(refused, place, "{text}: {today:?}");
-        assert_eq!(both.new_answer(&text, &[], Ways::default()), today, "{text}");
+        assert_eq!(
+            both.new_answer(&text, &[], Ways::default()),
+            today,
+            "{text}"
+        );
     }
 }
 

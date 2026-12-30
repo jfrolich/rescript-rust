@@ -59,7 +59,13 @@ const BOTH: &[(&str, Says)] = &[
     ("exception ENN({f: int})", Nothing),
     ("@deprecated exception ENN", Nothing),
     ("exception ENN = Some", Walk(Stop::Error)),
-    ("module type SNN = {}", Scan(Declined::ModuleType)),
+    ("module type SNN = {}", Nothing),
+    ("module type SNN = {let x: nothing}", Walk(Stop::Error)),
+    ("module type SNN = Nope", Walk(Stop::Error)),
+    (
+        "module type SNN = (X: {}) => {}",
+        Scan(Declined::ModuleType),
+    ),
     // `module type of` copies a signature with its identifiers. Who takes one of these rows
     // away gives the types of the copy their own binder (`publication::assert_one_binder`) and
     // adds the units that read them to `a_copied_signature_has_types_of_its_own`.
@@ -140,12 +146,15 @@ const IMPLEMENTATION: &[(&str, Says)] = &[
 const INTERFACE: &[(&str, Says)] = &[
     ("let xNN: int", Value),
     ("let twice: int", Value),
-    ("module MNN: {}", Scan(Declined::Module)),
-    ("module MNN = N", Scan(Declined::Module)),
+    ("module MNN: {}", Nothing),
+    ("module MNN: {let x: nothing}", Walk(Stop::Error)),
+    ("module MNN: S", Scan(Declined::ModuleType)),
+    ("module MNN: (X: {}) => {}", Scan(Declined::ModuleType)),
+    ("module MNN = N", Walk(Stop::Error)),
     ("module rec MNN: S", Scan(Declined::RecursiveModule)),
     ("include S", Scan(Declined::Include)),
     // As above.
-    ("module MNN: module type of W", Scan(Declined::Module)),
+    ("module MNN: module type of W", Scan(Declined::ModuleType)),
     ("include module type of W", Scan(Declined::Include)),
 ];
 
@@ -423,7 +432,7 @@ fn generated_files_stop_at_the_first_reason() {
         state ^= state << 17;
         (state % n as u64) as usize
     };
-    for file in 0..12_000 {
+    for file in 0..15_000 {
         let interface = file % 2 == 1;
         let own = if interface { INTERFACE } else { IMPLEMENTATION };
         // Some files have checked items only, some no reason of the tree.

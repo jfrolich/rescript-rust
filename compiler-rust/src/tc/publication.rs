@@ -21,12 +21,12 @@ use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, Param, TUPLE, Ty, 
 use super::name_table::Name;
 use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
 use super::scope::{
-    Binder, BinderKind, HIDDEN, Key, Resolved, ResolvedKind, Scopes, TableId, UnitSlot,
+    Binder, BinderKind, HIDDEN, Key, Namespace, Resolved, ResolvedKind, Scopes, TableId, UnitSlot,
 };
 use super::segment::{self, *};
 use super::segment_writer::{Writer, push, tail};
 use super::unify::Checker;
-use super::unit::{Group, Item, Items, Unit, Worker, exported};
+use super::unit::{Built, Group, Item, Items, Unit, Worker, exported};
 use super::walk::WalkState;
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
@@ -168,8 +168,10 @@ impl Places {
                             places.owners[own as usize] = item.declaration;
                         }
                     }
-                    SignatureKind::ModuleType | SignatureKind::Class | SignatureKind::ClassType => {
+                    SignatureKind::ModuleType => {
+                        places.modules[item.declaration as usize].signature = signature;
                     }
+                    SignatureKind::Class | SignatureKind::ClassType => {}
                 }
             }
         }
@@ -230,7 +232,8 @@ struct Signed {
     /// Its row of `signatures`; [`NONE`] when it is in a hidden module, which no
     /// signature has (`rescript_hide`, compiler/ml/typemod.ml:52).
     slot: u32,
-    /// Its path from the unit on.
+    /// Its path from the unit on; [`NONE`] for a module type and what is in one, which no
+    /// path leads into.
     rooted: u32,
 }
 
@@ -384,7 +387,9 @@ impl Publisher {
                     place: NONE,
                 });
                 let binders = &scopes.binders;
-                if binders.kind[binder as usize] != BinderKind::Module {
+                let kind = binders.kind[binder as usize];
+                let named = matches!(kind, BinderKind::Module | BinderKind::ModuleType);
+                if !named || binders.payload[binder as usize] == NONE {
                     continue;
                 }
                 let table = TableId(binders.payload[binder as usize]);
@@ -593,6 +598,35 @@ impl Publisher {
             .scopes
             .module_step(target)
             .expect("a module of a unit");
+        match step.unit {
+            NONE => self.own_module_path(worker, out, step.item),
+            unit => self.module_path(worker, out, unit, step.item),
+        }
+    }
+
+    /// The path row of what `binder`, a name for a module type, stands for, as it was
+    /// written. That of the paths it calls.
+    fn type_name_path(
+        &mut self,
+        worker: Named<'_>,
+        out: &mut impl PathRows,
+        names: &[(u32, u32)],
+        binder: u32,
+    ) -> u32 {
+        let target = Resolved(worker.scopes.binders.payload[binder as usize]);
+        if let Ok(at) = names.binary_search_by_key(&binder, |&(name, _)| name) {
+            let instance = worker.foreign.instances.instances[names[at].1 as usize];
+            let parent = self.spelling_path(worker, out, instance.module);
+            let key = match target.kind() {
+                ResolvedKind::Import(row) => worker.scopes.imported_members[row as usize].key,
+                _ => worker.scopes.binders.key[target.0 as usize],
+            };
+            return out.dot(parent, worker.scopes.names.text(Key(key).name()));
+        }
+        let step = worker
+            .scopes
+            .module_step(target)
+            .expect("no unit is a module type");
         match step.unit {
             NONE => self.own_module_path(worker, out, step.item),
             unit => self.module_path(worker, out, unit, step.item),
@@ -1754,8 +1788,10 @@ fn write_signature(
     if signed.inside != NONE && !w.fixed_rows.is_empty() {
         let key = Key(source.names.scopes.binders.key[signed.module as usize]);
         let parent = publisher.signed[signed.inside as usize].rooted;
-        let rooted = out.dot(parent, source.names.scopes.names.text(key.name()));
-        publisher.signed[at as usize].rooted = rooted;
+        if parent != NONE && key.namespace() == Namespace::Module as u32 {
+            let rooted = out.dot(parent, source.names.scopes.names.text(key.name()));
+            publisher.signed[at as usize].rooted = rooted;
+        }
     }
     let rooted = publisher.signed[at as usize].rooted;
     let decls = source.names.decls;
@@ -1783,7 +1819,8 @@ fn write_signature(
         let (recursive, declarations) = match items.item(unit.arena, at) {
             Item::Types(recursive, declarations) => (recursive, declarations),
             Item::Nothing | Item::Warnings(_) | Item::Evaluated(..) | Item::Open(_) => continue,
-            Item::Module(binding) => {
+            item @ (Item::Module(_) | Item::ModuleOf(_) | Item::ModuleType(_)) => {
+                let form = item.module(unit.arena).expect("a module");
                 let &Binder(binder) = modules.next().expect("a binder a module");
                 let binders = &source.names.scopes.binders;
                 if binders.used[binder as usize] & HIDDEN != 0 {
@@ -1799,18 +1836,23 @@ fn write_signature(
                 let path = push(&mut out.w.rows.paths, PathRow::Ident(ident));
                 let own = publisher.own_module(binder);
                 publisher.modules[own].ident = path;
-                let module_type = match binders.kind[binder as usize] {
-                    BinderKind::Module => {
-                        let node = binding.pmb_expr.0;
+                let module_type = match form.built {
+                    Built::Structure(node) => {
                         let at = publisher.nodes.partition_point(|&(known, _)| known < node);
                         let (known, own) = publisher.nodes[at];
                         debug_assert_eq!(known, node);
-                        ModuleTypeRow::Signature(publisher.signed[own as usize].slot)
+                        Some(ModuleTypeRow::Signature(
+                            publisher.signed[own as usize].slot,
+                        ))
                     }
-                    _ => ModuleTypeRow::Alias {
+                    Built::Path(_) if form.is_type => Some(ModuleTypeRow::Ident(
+                        publisher.type_name_path(source.names, out, &w.alias_names, binder),
+                    )),
+                    Built::Path(_) => Some(ModuleTypeRow::Alias {
                         path: publisher.alias_path(source.names, out, &w.alias_names, binder),
                         present: false,
-                    },
+                    }),
+                    Built::Abstract => None,
                 };
                 // Its place, as today's checker writes it in the module around it
                 // (`md_path`): the fingerprint has it.
@@ -1820,20 +1862,34 @@ fn write_signature(
                 };
                 publisher.modules[own].place = place;
                 let row = ModuleRow {
-                    module_type: push(&mut out.w.rows.module_types, module_type),
-                    attributes: out.attributes(&binding.pmb_attributes),
-                    loc: out.loc(binding.pmb_loc.0),
-                    path: place,
+                    module_type: module_type
+                        .map_or(NONE, |row| push(&mut out.w.rows.module_types, row)),
+                    attributes: out.attributes(form.attributes),
+                    loc: out.loc(form.loc),
+                    // A signature is published without it.
+                    path: match items {
+                        Items::Implementation(_) => place,
+                        Items::Interface(_) => path,
+                    },
                 };
                 let declaration = push(&mut out.w.rows.modules, row);
                 out.w.rows.ordered_items.push(SignatureItemRow {
                     ident,
                     declaration,
-                    kind: SignatureKind::Module,
-                    status: ItemStatus::Recursive(RecStatus::Not),
+                    kind: match form.is_type {
+                        true => SignatureKind::ModuleType,
+                        false => SignatureKind::Module,
+                    },
+                    status: match form.is_type {
+                        true => ItemStatus::Ordinary,
+                        false => ItemStatus::Recursive(RecStatus::Not),
+                    },
                 });
-                out.w
-                    .export(out.table, name, ExportKind::Module, declaration, order);
+                let kind = match form.is_type {
+                    true => ExportKind::ModuleType,
+                    false => ExportKind::Module,
+                };
+                out.w.export(out.table, name, kind, declaration, order);
                 continue;
             }
             item @ (Item::Values(..) | Item::Declared(..) | Item::Derived(_)) => {
@@ -1934,7 +1990,7 @@ fn write_signature(
             // `t#row` is named through the unit, as every reader sees it: only then
             // is a row that ends in it `t` (`is_constr_row ~allow_ident:false`,
             // compiler/ml/btype.ml:218-223).
-            let path = if at < row_types {
+            let path = if at < row_types && rooted != NONE {
                 PathRow::Dot {
                     parent: rooted,
                     name: out.w.string(text),

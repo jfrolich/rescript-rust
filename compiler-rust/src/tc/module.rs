@@ -112,10 +112,26 @@ impl Scopes {
         Ok(self.enter_module(item, BinderKind::ModuleAlias, found.item.0))
     }
 
+    /// `module type S = {..}` with the items `items`, abstract for [`NONE`], or with `name`
+    /// `module type T = S` where `items` is the [`Resolved`] of `S`
+    /// (`Env.enter_modtype`). No one is told that nobody uses it. 2 steps.
+    pub fn bind_module_type(&mut self, name: Name, loc: u32, is_name: bool, items: u32) -> Binder {
+        let kind = match is_name {
+            true => BinderKind::ModuleTypeName,
+            false => BinderKind::ModuleType,
+        };
+        let key = Key::new(name, Namespace::ModuleType);
+        let binder = self.binders.push(key, items, loc, kind);
+        self.bind(binder);
+        binder
+    }
+
     /// The module `path` names, it and the modules before it used at `loc`
     /// (`Typetexp.lookup_module`). `modules` is left with all of them, in
     /// order. On `Err` those before the failing one are used, as OCaml reports
-    /// a deprecated one before the error; `modules` has only these.
+    /// a deprecated one before the error; `modules` has only these. `Err` too for a module
+    /// inside of one of a named module type ([`Scopes::lookup_path`]), which the caller
+    /// declines.
     pub fn use_module(
         &mut self,
         path: &[Name],
@@ -203,7 +219,7 @@ impl Scopes {
         let at = binder.0 as usize;
         match self.binders.kind[at] {
             BinderKind::Type => return self.mark_type(binder),
-            BinderKind::Module if self.binders.payload[at] != NONE => {
+            BinderKind::Module | BinderKind::ModuleType if self.binders.payload[at] != NONE => {
                 tables.push(TableId(self.binders.payload[at]));
             }
             _ => {}
@@ -244,6 +260,7 @@ impl Scopes {
         }
         if item.hidden {
             self.binders.used[binder.0 as usize] |= HIDDEN;
+            self.hidden_modules.push(binder);
         }
         if item.arm {
             self.arm_module(binder);

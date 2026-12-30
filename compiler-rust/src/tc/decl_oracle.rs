@@ -30,7 +30,9 @@ use crate::cmi::persistent_env::{
 };
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
-use crate::driver::{CompilerOptions, compile_source_in_process};
+use crate::driver::{
+    CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
+};
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::StructureItem;
 use crate::parser::{Parser, module};
@@ -2282,12 +2284,12 @@ impl Library {
         let compiled =
             compile_source_in_process(text, &file, name, options, registry, false, None)
                 .map_err(|error| error.to_string())?;
-        let unit = compiled.pers_struct.expect("a published unit");
-        self.publish(name, file, unit);
+        self.publish(name, file, compiled.pers_struct.expect("a published unit"));
         Ok(())
     }
 
-    /// [`Library::add`] of the interface `text`.
+    /// The interface of a unit: what the others see of it, and its implementation is
+    /// compared with.
     pub fn add_interface(
         &mut self,
         name: &str,
@@ -2296,20 +2298,13 @@ impl Library {
     ) -> Result<(), String> {
         let file = format!("{name}.resi");
         let registry = &self.registry;
-        let done = crate::driver::typecheck_interface_source_in_process(
-            text, &file, name, options, registry,
-        )
-        .map_err(|error| error.to_string())?;
-        self.publish(name, file, done.pers_struct.expect("a published unit"));
+        let checked = typecheck_interface_source_in_process(text, &file, name, options, registry)
+            .map_err(|error| error.to_string())?;
+        self.publish(name, file, checked.pers_struct.expect("a published unit"));
         Ok(())
     }
 
-    fn publish(
-        &mut self,
-        name: &str,
-        file: String,
-        unit: Arc<crate::cmi::portable_types::PortablePersStruct>,
-    ) {
+    fn publish(&mut self, name: &str, file: String, unit: Arc<PortablePersStruct>) {
         self.segments.retain(|(other, _)| other != name);
         self.segments.push((name.to_string(), segment_of(name, &unit)));
         self.registry.register_module_arc(

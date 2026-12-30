@@ -519,7 +519,8 @@ fn todays_answer(library: &Library, opens: &[String], text: &str) -> Result<Vec<
         warning_specs: vec!["-a+4+8+11+12+25+56+57+112".to_string()],
         ..Default::default()
     };
-    let reports = report_tests::todays_answer(library, &options, text).map_err(|_error| ())?;
+    let reports =
+        report_tests::todays_answer(library, &options, text, false).map_err(|_error| ())?;
     let reports = reports.into_iter();
     Ok(reports
         .map(|(number, text)| format!("{number} {text}"))

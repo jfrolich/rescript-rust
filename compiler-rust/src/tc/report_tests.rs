@@ -109,20 +109,33 @@ pub(super) fn todays_reports_with(
     options: &CompilerOptions,
     text: &str,
 ) -> Vec<String> {
-    let reports = todays_answer(library, options, text);
+    todays_reports_of(library, options, text, false)
+}
+
+/// [`todays_reports_with`] of a unit that has an interface in `library`, or not.
+pub(super) fn todays_reports_of(
+    library: &Library,
+    options: &CompilerOptions,
+    text: &str,
+    has_interface: bool,
+) -> Vec<String> {
+    let reports = todays_answer(library, options, text, has_interface);
     let reports = reports.unwrap_or_else(|error| panic!("{text}: {error}"));
     reports.into_iter().map(|(_, report)| report).collect()
 }
 
-/// The number and the text of each warning, or the error.
+/// The number and the text of each warning, or the error. `has_interface`: `library` has
+/// that of the unit.
 pub(super) fn todays_answer(
     library: &Library,
     options: &CompilerOptions,
     text: &str,
+    has_interface: bool,
 ) -> Result<Vec<(String, String)>, String> {
     let registry = &library.registry;
+    let (file, name) = ("Case.res", "Case");
     let compiled =
-        compile_source_in_process(text, "Case.res", "Case", options, registry, false, None)
+        compile_source_in_process(text, file, name, options, registry, has_interface, None)
             .map_err(|error| error.to_string())?;
     let mut plain = String::new();
     let mut parts = compiled.warnings.split('\u{1b}');

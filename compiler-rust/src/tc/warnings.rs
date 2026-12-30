@@ -263,7 +263,8 @@ impl Scopes {
             BinderKind::Label
             | BinderKind::ExtensionName
             | BinderKind::FunctorParameter
-            | BinderKind::ModuleType => {
+            | BinderKind::ModuleType
+            | BinderKind::ModuleTypeName => {
                 unreachable!("never armed")
             }
         }
