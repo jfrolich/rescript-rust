@@ -384,9 +384,10 @@ impl<'a> Walker<'a> {
     /// The loop of [`Walker::composite`] over the frames above `bottom`.
     ///
     /// The attributes of a part hold for what is typed after it too, to the end of the
-    /// pattern or of the side of an or-pattern: OCaml types the rest in the continuation
-    /// of the part, inside its scope (`type_pat`, compiler/ml/typecore.ml:1349-1353;
-    /// 1817 and 1825 for the sides).
+    /// pattern, of the side of an or-pattern or of the record it is a field of: OCaml
+    /// types the rest in the continuation of the part, inside its scope (`type_pat`,
+    /// compiler/ml/typecore.ml:1349-1353; 1817 and 1825 for the sides, 1782-1787 for a
+    /// record, whose own attributes hold on).
     fn patterns(
         &mut self,
         bottom: usize,
@@ -1183,7 +1184,8 @@ impl<'a> Walker<'a> {
     // ----- Records -----
 
     /// `Ppat_record` (1702-1771) up to its first field. Slots: the type of the
-    /// record; the type of the field being typed; two a field in the order of the
+    /// record; the type of the field being typed; how many scopes of warnings were
+    /// open before the fields; two a field in the order of the
     /// declaration, its member and its place among the fields written, which its
     /// pool index replaces; the variables of the field being typed.
     ///
@@ -1205,7 +1207,8 @@ impl<'a> Walker<'a> {
             None => variable(&mut self.annot.c.g),
         };
         self.labels(fields.iter().map(|field| field.lid), known, false, loc)?;
-        self.w.values.extend_from_slice(&[record.0, NONE]);
+        let depth = self.annot.scopes.warning_sets.depth();
+        self.w.values.extend_from_slice(&[record.0, NONE, depth]);
         self.sort_labels();
         for at in (self.field_slots()..self.w.values.len()).step_by(2) {
             if fields[self.w.values[at + 1] as usize].opt {
@@ -1383,6 +1386,8 @@ impl<'a> Walker<'a> {
             }
             self.w.pats.lists.push(binder);
         }
+        let depth = self.w.values[base + 2];
+        self.annot.scopes.warning_sets.leave_to(depth);
         self.leave_pattern();
         let pat = self.row(
             PatKind::Record,
@@ -2138,7 +2143,7 @@ pub fn constructor(g: &mut Graph, type_index: u32, arguments: &[Ty]) -> Ty {
 /// The slots of a constructor's or a tag's frame before its parts.
 const CONSTRUCT_PARTS: usize = 2;
 /// The slots of a record's frame before its fields.
-const RECORD_FIELDS: usize = 2;
+const RECORD_FIELDS: usize = 3;
 /// The slots of a dict's frame before its entries.
 const DICT_ENTRIES: usize = 2;
 /// The bit of `WalkState::named`: the name is bound in the left part of an
