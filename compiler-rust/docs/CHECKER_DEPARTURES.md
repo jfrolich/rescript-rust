@@ -30645,6 +30645,18 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
   allows this and no more. A further text it lets through is logged as
   `tc-further-text`. Test: `an_operand_says_its_warnings_once`.
 
+  Seen in a fingerprint too: a written open row that a match in the right operand closes.
+
+  ```rescript
+  let f = (a: [> #a]) => 1 + (switch a {| #a => 1})
+  ```
+
+  Both checkers publish `[#a] => int`. Today's has typed the match a second time, on the row that is
+  closed already, and the row ends in nil; in the new checker it ends in a variable, as in both for
+  the same match in a left operand. So the two roads publish different fingerprints. The types print
+  the same, and in the generated programs that have it the JavaScript, its map and what other units
+  read of them are equal. *Not read:* which end OCaml's `.cmi` has.
+
 ## X — the place of a derived codec
 
 - **X-1, kept.** The codecs of a plan that holds have no place in the source; those of the general
