@@ -222,6 +222,37 @@ impl Roots {
         }
     }
 
+    /// The files of `modules` may not be of the text that a root compiled last.
+    /// `root` has compiled them now, and the next build of each other root does.
+    /// `record` is the one before this build. Cost: O(roots * modules of the
+    /// package), after a build that did not end only.
+    pub fn not_compiled(
+        &mut self,
+        package: &Package,
+        root: &BuildRoot,
+        record: &PackageState,
+        modules: &AHashSet<String>,
+    ) {
+        let own = key(package, root);
+        for (key, row) in &mut self.rows {
+            if *key == own || row.hash.is_empty() {
+                continue;
+            }
+            let texts = row.texts.take().unwrap_or_else(|| {
+                let texts: Vec<String> = record.texts().map(|(_, text)| text).collect();
+                texts.join("\n")
+            });
+            let kept: Vec<&str> = texts
+                .lines()
+                .filter(|line| {
+                    line.split_once(' ')
+                        .is_none_or(|(_, module)| !modules.contains(module))
+                })
+                .collect();
+            row.texts = Some(kept.join("\n"));
+        }
+    }
+
     /// The rows for a package whose record is cleaned: the files are still
     /// there, and every root compiles again.
     pub fn without_hashes(mut self) -> Self {

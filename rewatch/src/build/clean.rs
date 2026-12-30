@@ -139,6 +139,7 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
         if record.changed {
             build::state_db::write_record(record.package, Some(record.previous), &record.new);
         }
+        build_state.unfinished.recorded(record.package);
         drop_in_background(record.new);
     });
 }
@@ -225,6 +226,8 @@ pub fn read_previous_in_process_build(
         build_state.get_root_config(),
         build_state.source_map_command,
     );
+    let packages = build_state.build_state.packages.values();
+    build_state.unfinished = build::unfinished::Unfinished::read(packages);
     let current = in_process_source_paths(build_state);
     // A check has no lock, and a record is read over several connections: it
     // takes the ids before the first, so a write in between shows afterwards.

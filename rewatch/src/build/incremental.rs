@@ -255,6 +255,18 @@ fn compiled_unowned(
     modules.join("\n")
 }
 
+/// Whether the record of `module` does not hold for this build although it
+/// names the inputs as they are: a build that did not end may have written its
+/// JavaScript, or its owner has to compile it. Cost: O(1).
+fn must_compile(build_state: &BuildCommandState, module_name: &str) -> bool {
+    owner_must_compile(build_state, module_name)
+        || build_state.get_module(module_name).is_some_and(|module| {
+            build_state
+                .unfinished
+                .contains(&module.package_name, module_name)
+        })
+}
+
 /// Whether this build owns `module` and the last build that compiled it did
 /// not (see [`compiled_unowned`]). Cost: O(1).
 fn owner_must_compile(build_state: &BuildCommandState, module_name: &str) -> bool {
@@ -630,6 +642,9 @@ pub fn current_record(
         let compiled = changed.is_none_or(|changed| !changed.is_empty());
         if compiled || !stored.roots.configured_as(package, root) {
             record.roots.taken_over(package, root, stored);
+        }
+        if let Some(modules) = build_state.unfinished.found(package_name) {
+            record.roots.not_compiled(package, root, stored, modules);
         }
     }
     record
@@ -1612,7 +1627,7 @@ pub fn everything_up_to_date(build_state: &mut BuildCommandState) -> bool {
         *inputs == ModuleInputs::AsRead
             && recorded_by_clean_build(build_state, module_name)
             && !has_unreplayable_warnings(build_state, module_name)
-            && !owner_must_compile(build_state, module_name)
+            && !must_compile(build_state, module_name)
     });
     if up_to_date {
         restore_warnings(build_state, &|_| true);
@@ -1702,7 +1717,7 @@ pub fn plan(build_state: &mut BuildCommandState) {
             || references_new_module
             || import_removed
             || unreplayable_warnings
-            || owner_must_compile(build_state, module_name)
+            || must_compile(build_state, module_name)
             || located
         {
             stale.insert(module_name.clone());
@@ -1861,6 +1876,18 @@ pub fn recorded_elsewhere(build_state: &BuildCommandState) -> bool {
         .record_ids
         .par_iter()
         .any(|(name, id)| state_db::record_id(&build_state.packages[name]) != *id)
+}
+
+/// Whether a watcher cannot go on from the records it keeps: another build wrote
+/// one, or one was killed after it began to write JavaScript, of which no record
+/// says anything. Ask it under the locks of the packages.
+/// Cost: one row read and one look for a file per package.
+pub fn built_elsewhere(build_state: &BuildCommandState) -> bool {
+    recorded_elsewhere(build_state)
+        || build_state
+            .packages
+            .par_iter()
+            .any(|(_, package)| super::unfinished::is_left(package))
 }
 
 /// Whether the previous build left every recorded import consistent (see

@@ -646,6 +646,32 @@ enum CompileProgress {
     Stalled,
 }
 
+/// Note that the JavaScript of `modules` may be written from now on (see
+/// [`super::unfinished`]). Cost: O(modules), one small file for each package.
+fn note_unfinished<'a>(
+    build_state: &mut BuildCommandState,
+    modules: impl Iterator<Item = &'a String>,
+) {
+    let mut by_package: AHashMap<String, Vec<&str>> = AHashMap::new();
+    for module_name in modules {
+        if let Some(module) = build_state.get_module(module_name)
+            && !module.is_mlmap()
+        {
+            match by_package.get_mut(&module.package_name) {
+                Some(modules) => modules.push(module_name),
+                None => {
+                    by_package.insert(module.package_name.clone(), vec![module_name]);
+                }
+            }
+        }
+    }
+    for (package_name, modules) in by_package {
+        if let Some(package) = build_state.build_state.packages.get(&package_name) {
+            build_state.unfinished.add(package, &modules);
+        }
+    }
+}
+
 #[instrument(name = "build.compile", skip_all)]
 pub fn compile(
     build_state: &mut BuildCommandState,
@@ -831,6 +857,9 @@ pub fn compile(
 
         let mut stored_asts_snapshot = build_state.take_stored_asts(&round_universe);
         let compile_universe = Arc::new(std::mem::take(&mut round_universe));
+        if !build_state.in_memory_only && !build_state.check_only {
+            note_unfinished(build_state, compile_universe.difference(&registry_only));
+        }
         let module_costs = compute_module_costs(&compile_universe, &stored_asts_snapshot);
         let priorities =
             compute_critical_path_priorities(&compile_universe, &build_state.build_state, &module_costs);

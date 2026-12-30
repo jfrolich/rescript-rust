@@ -114,6 +114,7 @@ fi
 ./compile/38-save-during-build.sh &&
 ./compile/39-package-of-two-roots.sh &&
 ./compile/40-record-many-packages.sh &&
+./compile/43-killed-build.sh &&
 
 # GenType tests
 ./gentype/01-gentype-project-root.sh &&
@@ -148,6 +149,7 @@ fi
 ./watch/37-watch-nested-source-folder.sh &&
 ./watch/38-watch-beside-another-project.sh &&
 ./watch/39-watch-folder-named-before-it-is-made.sh &&
+./watch/41-killed-build-beside-a-watcher.sh &&
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&

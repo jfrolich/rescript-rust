@@ -1259,9 +1259,9 @@ fn watch_loop(
         // The records and the outputs are then not those of the last build here:
         // read everything again.
         if needs_compile_type == CompileType::Incremental
-            && build::incremental::recorded_elsewhere(&build_state)
+            && build::incremental::built_elsewhere(&build_state)
         {
-            log::debug!("another build recorded some of the packages -> full compile");
+            log::debug!("another build wrote some of the packages -> full compile");
             needs_compile_type = CompileType::Full;
         }
         log::debug!("doing {needs_compile_type:?}");
