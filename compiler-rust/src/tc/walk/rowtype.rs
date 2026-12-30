@@ -252,9 +252,8 @@ impl Annot<'_> {
     /// parts: the types of a tag's groups, a group of several being a tuple
     /// that has no node of the tree (compiler/ml/typetexp.ml:467-474), then the
     /// tag itself; an inherited type, then its tags. So the errors are found in
-    /// OCaml's order. A tag whose attribute changes the warnings declines
-    /// before its types. 1 step an item, and a tag's or an inherited type's
-    /// own cost.
+    /// OCaml's order. The types of a tag are entered in the scope of its warning
+    /// attributes. 1 step an item, and a tag's or an inherited type's own cost.
     pub(super) fn row_child(
         &mut self,
         fields: &[RowField],
