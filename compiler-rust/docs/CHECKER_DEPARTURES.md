@@ -31061,3 +31061,10 @@ reports a unit that has it.
   programs (three libraries, seven uses) 6 crash; with 5, 20, 60 or 200 such `let`s before the use
   OCaml accepts all 21. A program that is accepted or not by its unrelated items has no verdict to
   match, so the one OCaml gives to the longer program is taken for both.
+
+## AE — what a unit is recorded to have read
+
+- **AE-1, kept.** In `{...Dep.K.mr, Dep.K2.a: 1}`, where `K2` is an alias of `K`, the new checker
+  also records a read of `K2.r`, the type its label belongs to. Today's records only `K.r`. No read
+  is missing; the unit is checked once more when only `K2` changes. The one difference of this kind
+  in the readers of 172 accepted programs with modules of a named module type.
