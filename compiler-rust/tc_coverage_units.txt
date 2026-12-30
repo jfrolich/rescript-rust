@@ -166,7 +166,7 @@ tests/tests Compiled tests/dependencies/rescript-react/src/RescriptReactErrorBou
 tests/tests Compiled tests/dependencies/rescript-react/src/RescriptReactRouter.res
 tests/tests Compiled tests/dependencies/rescript-react/src/RescriptReactRouter.resi
 tests/tests Compiled tests/tests/src/AsInUncurriedExternals.res
-tests/tests Checked tests/tests/src/Coercion.res
+tests/tests Compiled tests/tests/src/Coercion.res
 tests/tests Include tests/tests/src/DerivingAccessorsCurried.res
 tests/tests Compiled tests/tests/src/DictInference.res
 tests/tests Compiled tests/tests/src/DictInternalRepresentation.res
@@ -296,8 +296,8 @@ tests/tests Module tests/tests/src/child_of_alias_and_top_module.res
 tests/tests ModuleType tests/tests/src/child_of_alias_and_top_module_test.res
 tests/tests Compiled tests/tests/src/chn_test.res
 tests/tests Compiled tests/tests/src/class_type_ffi_test.res
-tests/tests Checked tests/tests/src/coerce_spread_inline_record_test.res
-tests/tests Checked tests/tests/src/coercion_context_accepted.res
+tests/tests Compiled tests/tests/src/coerce_spread_inline_record_test.res
+tests/tests Compiled tests/tests/src/coercion_context_accepted.res
 tests/tests Module tests/tests/src/coercion_module_alias_test.res
 tests/tests Compiled tests/tests/src/compare_test.res
 tests/tests Compiled tests/tests/src/complete_parmatch_test.res
@@ -603,7 +603,7 @@ tests/tests Module tests/tests/src/gpr_5071_test.res
 tests/tests Compiled tests/tests/src/gpr_5169_test.res
 tests/tests Compiled tests/tests/src/gpr_5218_test.res
 tests/tests Compiled tests/tests/src/gpr_5280_optimize_test.res
-tests/tests Checked tests/tests/src/gpr_5557.res
+tests/tests Compiled tests/tests/src/gpr_5557.res
 tests/tests Compiled tests/tests/src/gpr_5753.res
 tests/tests Compiled tests/tests/src/gpr_658.res
 tests/tests Compiled tests/tests/src/gpr_7012_test.res
@@ -679,7 +679,7 @@ tests/tests AbstractModule tests/tests/src/inner_call.res
 tests/tests ModuleType tests/tests/src/inner_define.res
 tests/tests Module tests/tests/src/inner_define.resi
 tests/tests Compiled tests/tests/src/int_overflow_test.res
-tests/tests Checked tests/tests/src/int_poly_var_test.res
+tests/tests Compiled tests/tests/src/int_poly_var_test.res
 tests/tests Compiled tests/tests/src/int_range_boundary_test.res
 tests/tests Compiled tests/tests/src/int_range_test.res
 tests/tests Compiled tests/tests/src/int_switch_test.res
@@ -808,7 +808,7 @@ tests/tests Checked tests/tests/src/obj_literal_ppx_test.res
 tests/tests Compiled tests/tests/src/obj_magic_test.res
 tests/tests Compiled tests/tests/src/obj_type_test.res
 tests/tests Module tests/tests/src/object_mutability_pin.res
-tests/tests Checked tests/tests/src/object_poly_field.res
+tests/tests Compiled tests/tests/src/object_poly_field.res
 tests/tests Compiled tests/tests/src/object_poly_field.resi
 tests/tests Compiled tests/tests/src/object_type_spreads.res
 tests/tests Include tests/tests/src/offset.res
@@ -901,7 +901,7 @@ tests/tests RecursiveModule tests/tests/src/rec_module_test.res
 tests/tests ModuleType tests/tests/src/recmodule.res
 tests/tests ModuleType tests/tests/src/recmodule_inner_alias.res
 tests/tests Compiled tests/tests/src/recmodule_inner_alias_test.res
-tests/tests Checked tests/tests/src/record_coercion_mutable_test.res
+tests/tests Compiled tests/tests/src/record_coercion_mutable_test.res
 tests/tests Compiled tests/tests/src/record_copy_purity.res
 tests/tests ExtensibleType tests/tests/src/record_debug_test.res
 tests/tests ExtensibleType tests/tests/src/record_extension_test.res
@@ -990,7 +990,7 @@ tests/tests Include tests/tests/src/stdlib/Stdlib_TempTests.res
 tests/tests Compiled tests/tests/src/stdlib/Stdlib_TemporalTests.res
 tests/tests Include tests/tests/src/stdlib/Stdlib_TestSuite.res
 tests/tests Compiled tests/tests/src/stdlib/Stdlib_TestTests.res
-tests/tests Checked tests/tests/src/stdlib/Stdlib_TypedArrayTests.res
+tests/tests Compiled tests/tests/src/stdlib/Stdlib_TypedArrayTests.res
 tests/tests Compiled tests/tests/src/stdlib/Test.res
 tests/tests Include tests/tests/src/stdlib/intl/Stdlib_IntlTests.res
 tests/tests Compiled tests/tests/src/stdlib/intl/Stdlib_Intl_CollatorTest.res
@@ -1113,7 +1113,7 @@ tests/tests Compiled tests/tests/src/try_finally_test.res
 tests/tests Compiled tests/tests/src/tuple_alloc.res
 tests/tests Compiled tests/tests/src/tuple_match_exception_test.res
 tests/tests Newtype tests/tests/src/type_abbreviation_chain.res
-tests/tests Checked tests/tests/src/type_coercion_free_vars.res
+tests/tests Compiled tests/tests/src/type_coercion_free_vars.res
 tests/tests Compiled tests/tests/src/type_disambiguate.res
 tests/tests Newtype tests/tests/src/typeof_test.res
 tests/tests Compiled tests/tests/src/unboxed_attribute.res
@@ -1156,7 +1156,7 @@ tests/tests Compiled tests/tests/src/untagged_bool_literals_test.res
 tests/tests Compiled tests/tests/src/untagged_bool_payload_test.res
 tests/tests Module tests/tests/src/untagged_builtin_alias_test.res
 tests/tests Checked tests/tests/src/untagged_default_arm_test.res
-tests/tests Checked tests/tests/src/untagged_file_blob_test.res
+tests/tests Compiled tests/tests/src/untagged_file_blob_test.res
 tests/tests Compiled tests/tests/src/untagged_hidden_payload_test.res
 tests/tests Compiled tests/tests/src/untagged_hidden_payload_test.resi
 tests/tests Compiled tests/tests/src/untagged_loop_control_test.res
@@ -1171,12 +1171,12 @@ tests/tests Compiled tests/tests/src/untagged_variants_spec_test.res
 tests/tests Compiled tests/tests/src/update_record_test.res
 tests/tests Newtype tests/tests/src/value_binding_constraint.res
 tests/tests Compiled tests/tests/src/variance_constrained_parameter.res
-tests/tests Checked tests/tests/src/variance_fixpoint_chain.res
+tests/tests Compiled tests/tests/src/variance_fixpoint_chain.res
 tests/tests ModuleType tests/tests/src/variance_mark_mid_chain.res
 tests/tests Module tests/tests/src/variant.res
 tests/tests Module tests/tests/src/variant_constructor_as_spelling_test.res
 tests/tests Compiled tests/tests/src/variant_drops_parameter_source.res
-tests/tests Checked tests/tests/src/variant_drops_parameter_test.res
+tests/tests Compiled tests/tests/src/variant_drops_parameter_test.res
 tests/tests Module tests/tests/src/variant_to_primitive_coercion_accepted.res
 tests/tests Compiled tests/tests/src/variantsMatching.res
 tests/tests Compiled tests/tests/src/weak_variable_interface_instantiation.res
