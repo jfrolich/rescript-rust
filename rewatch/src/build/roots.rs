@@ -299,6 +299,29 @@ impl Roots {
         roots
     }
 
+    /// The row of `root` with the layouts it had at its last build and has no
+    /// more; no row when there are none. Cost: O(layouts).
+    pub fn earlier_layouts(&self, package: &Package, root: &BuildRoot) -> Self {
+        let mut earlier = Self::default();
+        let key = key(package, root);
+        if let Some(row) = self.rows.get(&key) {
+            let layouts: Vec<&str> = row
+                .layouts
+                .lines()
+                .filter(|layout| root.layouts.lines().all(|current| current != *layout))
+                .collect();
+            if !layouts.is_empty() {
+                let row = Root {
+                    layouts: layouts.join("\n"),
+                    sources: row.sources.clone(),
+                    ..Root::default()
+                };
+                earlier.rows.insert(key, row);
+            }
+        }
+        earlier
+    }
+
     /// The rows after a build of `sources` from `root`.
     /// Cost: that of [`Self::without_gone_sources`], and one lookup on disk for
     /// each other root.

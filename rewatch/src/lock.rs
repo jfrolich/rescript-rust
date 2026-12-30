@@ -2,6 +2,7 @@ use fs2::FileExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant, SystemTime};
@@ -87,6 +88,8 @@ impl std::fmt::Display for Error {
 pub struct LockGuard {
     pub pid: u32,
     location: PathBuf,
+    /// Whether the PID marker is a file of its own, removed with the lock.
+    own_marker: bool,
     _file: File,
 }
 
@@ -101,7 +104,7 @@ impl LockGuard {
 impl Drop for LockGuard {
     /// Remove the PID marker; the file, dropped after this, releases the lock.
     fn drop(&mut self) {
-        if holder(&self.location) == Some(self.pid) {
+        if self.own_marker && holder(&self.location) == Some(self.pid) {
             let _ = fs::remove_file(&self.location);
         }
     }
@@ -122,6 +125,17 @@ impl LockKind {
             LockKind::Build => "build.lock",
             LockKind::Package => "package.lock",
         }
+    }
+}
+
+impl LockKind {
+    /// Whether the process id stands in a file of its own. Not for a package: a
+    /// build takes the lock of each, and making and removing a file costs more
+    /// than all else about a lock. Its id stays in the guard after the release,
+    /// which nobody reads while the lock is free. Windows lets nobody read a
+    /// locked file, so there every lock has the file.
+    fn has_own_marker(&self) -> bool {
+        cfg!(windows) || !matches!(self, LockKind::Package)
     }
 }
 
@@ -244,6 +258,10 @@ impl Marker {
     }
 }
 
+/// The longest a wait sleeps before it asks for the lock again. It starts at a
+/// millisecond: a build that has nothing to compile takes only a few.
+const LONGEST_PAUSE: Duration = Duration::from_millis(16);
+
 /// How often a build that waits for a package writes the marker of its project's
 /// lock again (see [`Wait`]).
 const RENEWAL: Duration = Duration::from_secs(1);
@@ -303,7 +321,9 @@ struct Patience<'a> {
 /// The files of a lock, open and not locked.
 struct LockFile {
     guard: File,
+    /// The file with the process id of the holder.
     location: PathBuf,
+    own_marker: bool,
 }
 
 enum Attempt {
@@ -313,22 +333,37 @@ enum Attempt {
 }
 
 impl LockFile {
-    /// Cost: two file system calls.
+    /// Cost: one file system call, more in a folder without artifacts.
     fn open(kind: LockKind, folder: &Path) -> std::io::Result<Self> {
         let lib_dir = lock_dir(folder);
-        fs::create_dir_all(&lib_dir)?;
         // Keep the advisory-lock inode separate from the PID marker. Watch shutdown
         // removes the marker as a signal, so locking that removable file would let a
         // second process create and lock a different inode while the first still ran.
-        let guard = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lib_dir.join(format!(".{}.guard", kind.file_name())))?;
+        let path = lib_dir.join(format!(".{}.guard", kind.file_name()));
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+        };
+        let guard = match open() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&lib_dir)?;
+                open()?
+            }
+            opened => opened?,
+        };
+        let own_marker = kind.has_own_marker();
         Ok(LockFile {
             guard,
-            location: lib_dir.join(kind.file_name()),
+            location: if own_marker {
+                lib_dir.join(kind.file_name())
+            } else {
+                path
+            },
+            own_marker,
         })
     }
 
@@ -342,10 +377,16 @@ impl LockFile {
         // The exclusive lock itself is kernel state on the open file;
         // the PID is informational, so it is not synced.
         let pid = process::id();
-        fs::write(&self.location, pid.to_string())?;
+        if self.own_marker {
+            fs::write(&self.location, pid.to_string())?;
+        } else {
+            // One write over the id of the last holder, which is never longer.
+            (&self.guard).write_all(format!("{pid:<10}").as_bytes())?;
+        }
         Ok(Attempt::Taken(LockGuard {
             pid,
             location: self.location,
+            own_marker: self.own_marker,
             _file: self.guard,
         }))
     }
@@ -361,6 +402,7 @@ impl LockFile {
     ) -> Result<LockGuard, Error> {
         let mut wait: Option<Wait> = None;
         let mut renewed = Instant::now();
+        let mut pause = Duration::from_millis(1);
         loop {
             let marker = Marker::read(&self.location);
             let holder = marker.map(|marker| marker.pid);
@@ -399,7 +441,8 @@ impl LockFile {
                 );
                 wait.reported = true;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(pause);
+            pause = (2 * pause).min(LONGEST_PAUSE);
             match self.try_take().map_err(Error::WritingLockfile)? {
                 Attempt::Taken(guard) => return Ok(guard),
                 Attempt::Held(file) => self = file,
