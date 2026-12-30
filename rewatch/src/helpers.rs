@@ -415,6 +415,8 @@ fn clock_gap(modified: SystemTime, now: SystemTime) -> ClockGap {
 /// [`CLOCK_TICK`]. `None` when the file system keeps whole seconds and the
 /// file was written in the current ones: nothing recorded may then say that the
 /// file is as it was read. Git treats such entries of its index the same way.
+/// No integration test sees the wait: a save within a tick of the one before,
+/// with the read between them, cannot be timed from outside.
 /// Cost: O(1), one look at the clock.
 pub fn time_before_read(modified: SystemTime) -> Option<SystemTime> {
     match clock_gap(modified, SystemTime::now()) {
