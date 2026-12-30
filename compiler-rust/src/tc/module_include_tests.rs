@@ -3502,9 +3502,76 @@ fn nothing_expands_through_a_hidden_module() {
             "module M = {@internal.local module A = {module type T = {let x: int}}\nmodule type S = A.T}",
             Refused,
         ),
+        // Two spellings of one hidden path are one type or module type.
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\ntype s = D.u",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = D.u\ntype s = G.u",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\ntype s = D.v",
+            Refused,
+        ),
+        (
+            "",
+            "type t = int\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\ntype s = D.u",
+            Refused,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.M.w\ntype s = D.M.w",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module D = Dep\nmodule G = D.M\nmodule K = D\ntype t = G.w\ntype s = K.M.w",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\nlet x: t\nlet y: t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\nlet x: D.u = 1\nlet y: G.u = 2",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\nlet x: t",
+            "@internal.local module D = Dep\nmodule G = D\ntype t = G.u\nlet x: Dep.u = 1",
+            Refused,
+        ),
+        (
+            "",
+            "module type S\nmodule type R = S",
+            "@internal.local module A = {type u = int\nmodule type T = {let x: int}\nmodule B = {type w = u}}\n@internal.local module D = A\nmodule G = D\nmodule type S = G.T\nmodule type R = D.T",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module A = {type u = int\nmodule type T = {let x: int}\nmodule B = {type w = u}}\nmodule D = A.B\nmodule G = D\ntype t = G.w\ntype s = D.w",
+            Accepted,
+        ),
+        (
+            "",
+            "type t\ntype s = t",
+            "@internal.local module A = {type u = int\nmodule type T = {let x: int}\nmodule B = {type w = u}}\n@internal.local module D = A\nmodule G = D\nmodule K = G\ntype t = G.u\ntype s = K.u",
+            Accepted,
+        ),
     ] {
         let mut library = Library::new(&[]);
-        let interface_of_dep = "type t = int\ntype v = V | W(int)\nlet k: t\nmodule type S = {let x: int}\nmodule type Z\nmodule I: {type t = int\nmodule type S = {let x: int}}\nmodule J = I";
+        let interface_of_dep = "type t = int\ntype v = V | W(int)\nlet k: t\nmodule type S = {let x: int}\nmodule type Z\nmodule I: {type t = int\nmodule type S = {let x: int}}\nmodule J = I\ntype u = int\nmodule M: {type w = int}";
         library
             .add_interface("Dep", interface_of_dep, &old_options())
             .expect("accepted");
