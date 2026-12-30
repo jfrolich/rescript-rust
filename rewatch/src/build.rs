@@ -362,7 +362,7 @@ fn get_compiler_info_with_mode(
 #[allow(clippy::too_many_arguments)]
 #[instrument(name = "build.initialize", skip_all)]
 pub fn initialize_build(
-    lock: &BuildLock,
+    lock: &mut BuildLock,
     no_timing: bool,
     filter: &Option<regex::Regex>,
     show_progress: bool,
@@ -387,10 +387,46 @@ pub fn initialize_build(
     )
 }
 
+/// How often a build that waited for a package starts again because the
+/// project then has other packages.
+const PACKAGES_CHANGED_LIMIT: usize = 3;
+
+/// The packages of the project at `path`, read by `read`, with their locks
+/// taken when there is a `lock`. After waiting for another build the
+/// configurations are read again, for they can be other ones by then; the new
+/// context comes back too. Cost: that of `read`, once more after a wait.
+pub(crate) fn read_and_lock_packages(
+    lock: Option<&mut BuildLock>,
+    path: &Path,
+    project_context: &ProjectContext,
+    read: impl Fn(&ProjectContext) -> Result<ahash::AHashMap<String, packages::Package>>,
+) -> Result<(
+    Option<ProjectContext>,
+    ahash::AHashMap<String, packages::Package>,
+)> {
+    let mut packages = read(project_context)?;
+    let mut read_again = None;
+    let Some(lock) = lock else {
+        return Ok((read_again, packages));
+    };
+    for _ in 0..=PACKAGES_CHANGED_LIMIT {
+        // It does not wait for packages it holds already.
+        if !lock.take_packages(packages::folders(&packages))? {
+            return Ok((read_again, packages));
+        }
+        let context = ProjectContext::new(path)?;
+        packages = read(&context)?;
+        read_again = Some(context);
+    }
+    Err(anyhow!(
+        "The dependencies of the project kept changing while this build waited for other builds"
+    ))
+}
+
 /// Without a lock the build only checks: it writes and removes nothing.
 #[allow(clippy::too_many_arguments)]
 fn initialize_build_with_mode(
-    lock: Option<&BuildLock>,
+    lock: Option<&mut BuildLock>,
     no_timing: bool,
     filter: &Option<regex::Regex>,
     show_progress: bool,
@@ -408,20 +444,35 @@ fn initialize_build_with_mode(
         prod
     )
     .entered();
-    let project_context = ProjectContext::new(path)?;
+    let mut project_context = ProjectContext::new(path)?;
     let timing_clean_start = Instant::now();
     // Hashing the compiler binary is independent of package discovery, so
     // overlap the two.
     let (compiler, packages) = std::thread::scope(|scope| {
         let compiler = scope.spawn(|| get_compiler_info_with_mode(&project_context, check_only));
-        let packages = packages::make(filter, &project_context, show_progress, prod, features.as_ref());
+        let packages = read_and_lock_packages(lock, path, &project_context, |context| {
+            packages::read(
+                context,
+                show_progress,
+                prod,
+                packages::UnusableDependencies::Fail,
+            )
+        })
+        .and_then(|(context, packages)| {
+            let packages = packages::scan(filter, packages, prod, features.as_ref())?;
+            Ok((context, packages))
+        });
         let compiler = compiler
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         (compiler, packages)
     });
-    let compiler = compiler?;
-    let mut packages = packages?;
+    let mut compiler = compiler?;
+    let (read_again, mut packages) = packages?;
+    if let Some(context) = read_again {
+        compiler = get_compiler_info_with_mode(&context, check_only)?;
+        project_context = context;
+    }
     for package in packages.values_mut() {
         package.check_only = check_only;
     }
@@ -1196,7 +1247,7 @@ fn unknown_config_field_diagnostic(package_name: &str, field_name: &str) -> Stri
 /// The error of a build that did not get its lock.
 pub fn could_not_start(error: crate::lock::Error) -> anyhow::Error {
     match error {
-        crate::lock::Error::ProjectFolderMissing(_) => error.into(),
+        crate::lock::Error::ProjectFolderMissing(_) | crate::lock::Error::Stopped => error.into(),
         error => anyhow!("Could not start ReScript build: {error}"),
     }
 }
@@ -1223,9 +1274,9 @@ pub fn build(
     .entered();
     let timing_total = Instant::now();
     phase_mark("build-start");
-    let run = |lock: Option<&BuildLock>| {
+    let run = |mut lock: Option<&mut BuildLock>| {
         let mut build_state = initialize_build_with_mode(
-            lock,
+            lock.as_deref_mut(),
             no_timing,
             filter,
             show_progress,
@@ -1240,7 +1291,7 @@ pub fn build(
         build_state.dump = dump;
 
         match incremental_build(
-            lock,
+            lock.as_deref(),
             &mut build_state,
             no_timing,
             true,
@@ -1282,8 +1333,8 @@ pub fn build(
     if check_only {
         run(None)
     } else {
-        let lock = BuildLock::take(path).map_err(could_not_start)?;
-        run(Some(&lock))
+        let mut lock = BuildLock::take(path).map_err(could_not_start)?;
+        run(Some(&mut lock))
     }
 }
 

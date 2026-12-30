@@ -5,7 +5,7 @@ use crate::config::{self, SourceMapCommand};
 use crate::helpers;
 use crate::helpers::StrippedVerbatimPath;
 use crate::lock::{self, BuildLock, LockKind};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use console::Term;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -360,6 +360,15 @@ fn record_and_run_after_build(
         && let Err(error) = cmd::run(command.clone())
     {
         log::error!("After-build command failed: {error:#}");
+    }
+}
+
+/// Say why a build did not get its locks; a watcher tries again. Nothing is
+/// said when it was told to stop.
+fn report_lock_error(error: impl Into<anyhow::Error>) {
+    let error = error.into();
+    if !matches!(error.downcast_ref(), Some(lock::Error::Stopped)) {
+        eprintln!("Could not start ReScript build: {error:#}");
     }
 }
 
@@ -1202,16 +1211,31 @@ fn watch_loop(
         if needs_compile_type == CompileType::None {
             continue;
         }
-        // One hold for the whole build, until it is recorded. Without the lock
-        // the changes stay pending, and the next turn tries again.
-        let lock = match BuildLock::wait(path, &|| stop_requested(&stop_status).is_some()) {
+        // One hold for the whole build, until it is recorded. Without the locks
+        // the changes stay pending, and the next turn tries again. A full build
+        // takes those of the packages itself, when it has read which there are.
+        let stopped = || stop_requested(&stop_status).is_some();
+        let locked = BuildLock::wait(path, &stopped).and_then(|mut lock| {
+            if needs_compile_type == CompileType::Incremental {
+                lock.take_packages(build::packages::folders(&build_state.packages))?;
+            }
+            Ok(lock)
+        });
+        let mut lock = match locked {
             Ok(lock) => lock,
-            Err(lock::Error::Stopped) => continue,
             Err(error) => {
-                eprintln!("{:#}", build::could_not_start(error));
+                report_lock_error(error);
                 continue;
             }
         };
+        // The records and the outputs are then not those of the last build here:
+        // read everything again.
+        if needs_compile_type == CompileType::Incremental
+            && build::incremental::recorded_elsewhere(&build_state)
+        {
+            log::debug!("another build recorded some of the packages -> full compile");
+            needs_compile_type = CompileType::Full;
+        }
         log::debug!("doing {needs_compile_type:?}");
 
         match needs_compile_type {
@@ -1268,7 +1292,7 @@ fn watch_loop(
                     // recorded build (every build was recorded when it finished) to remove
                     // what deleted sources and configuration changes left behind.
                     let mut next_build_state = build::initialize_build(
-                        &lock,
+                        &mut lock,
                         false,
                         filter,
                         show_progress,
@@ -1330,6 +1354,10 @@ fn watch_loop(
                         if should_clear_screen(clear_screen, show_progress, plain_output) {
                             print_build_failed_footer();
                         }
+                    }
+                    Err(error) if error.is::<lock::Error>() => {
+                        report_lock_error(error);
+                        continue;
                     }
                     Err(error) => {
                         // Keep source edits on the full initialization path until the current
@@ -1440,26 +1468,34 @@ pub fn start(
 
     // One hold until the build is recorded: initialization removes what earlier
     // builds left.
-    let lock = match BuildLock::wait(path, &|| stop_requested(&stop_status).is_some()) {
-        Err(lock::Error::Stopped) => {
+    let stopped = || stop_requested(&stop_status).is_some();
+    let initialized = BuildLock::wait(path, &stopped)
+        .map_err(build::could_not_start)
+        .and_then(|mut lock| {
+            let build_state = build::initialize_build(
+                &mut lock,
+                false,
+                filter,
+                show_progress,
+                path,
+                plain_output,
+                warn_error.clone(),
+                prod,
+                features.clone(),
+                SourceMapCommand::Watch,
+            )
+            .context("Could not initialize build")?;
+            Ok((lock, build_state))
+        });
+    let (lock, mut build_state) = match (initialized, stop_requested(&stop_status)) {
+        (Err(error), Some(status))
+            if matches!(error.downcast_ref(), Some(lock::Error::Stopped)) =>
+        {
             exit_watch(show_progress, "\nExiting...");
-            return stop_requested(&stop_status).ok_or_else(|| anyhow!("Stopped without a signal"));
+            return Ok(status);
         }
-        lock => lock.map_err(build::could_not_start)?,
+        (initialized, _) => initialized?,
     };
-    let mut build_state = build::initialize_build(
-        &lock,
-        false,
-        filter,
-        show_progress,
-        path,
-        plain_output,
-        warn_error.clone(),
-        prod,
-        features.clone(),
-        SourceMapCommand::Watch,
-    )
-    .with_context(|| "Could not initialize build")?;
 
     // Runtime overrides can name a symlink; normalize once before both
     // watch registration and constructing the source-directory index.

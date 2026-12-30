@@ -121,6 +121,7 @@ tests/tests/src/**/*.js
 
 # rewatch build lock guards
 .build.lock.guard
+.package.lock.guard
 
 # Amp orb portal registrations
 .amp/portals/*

@@ -1,7 +1,7 @@
 use fs2::FileExt;
+use std::collections::BTreeMap;
 use std::fs;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 
 pub enum Error {
     Locked(u32),
+    /// Another project builds a package both use.
+    PackageLocked {
+        package: String,
+        pid: u32,
+    },
     WritingLockfile(std::io::Error),
     ProjectFolderMissing(std::path::PathBuf),
     /// The caller of [`BuildLock::wait`] no longer wants the lock.
@@ -33,6 +38,9 @@ impl std::fmt::Display for Error {
             Error::Locked(pid) => {
                 format!("A ReScript build is already running. The process ID (PID) is {pid}")
             }
+            Error::PackageLocked { package, pid } => format!(
+                "Another ReScript build is building package '{package}'. The process ID (PID) is {pid}"
+            ),
             Error::WritingLockfile(e) => format!("Could not write lockfile: \n {e}"),
             // Most often a mistyped command, which reads as a folder.
             Error::ProjectFolderMissing(path) => format!(
@@ -67,6 +75,8 @@ impl Drop for LockGuard {
 pub enum LockKind {
     Watch,
     Build,
+    /// Of one package, for a build of any project that uses it.
+    Package,
 }
 
 impl LockKind {
@@ -74,6 +84,7 @@ impl LockKind {
         match self {
             LockKind::Watch => "watch.lock",
             LockKind::Build => "build.lock",
+            LockKind::Package => "package.lock",
         }
     }
 }
@@ -88,15 +99,18 @@ pub fn lock_dir(project_folder: &Path) -> std::path::PathBuf {
 /// keeps: a lock's PID marker, its guard, or another build system's takeover
 /// marker and candidates (rewatch-ocaml's `Build_artifacts.is_lock_file`).
 pub fn is_lock_file(name: &str) -> bool {
-    [LockKind::Build, LockKind::Watch].iter().any(|kind| {
-        let lock = kind.file_name();
-        name == lock
-            || name.strip_suffix(".takeover") == Some(lock)
-            || name
-                .strip_prefix('.')
-                .and_then(|name| name.strip_suffix(".guard"))
-                == Some(lock)
-    }) || name.starts_with(".build-lock-")
+    [LockKind::Build, LockKind::Watch, LockKind::Package]
+        .iter()
+        .any(|kind| {
+            let lock = kind.file_name();
+            name == lock
+                || name.strip_suffix(".takeover") == Some(lock)
+                || name
+                    .strip_prefix('.')
+                    .and_then(|name| name.strip_suffix(".guard"))
+                    == Some(lock)
+        })
+        || name.starts_with(".build-lock-")
         || name.starts_with(".watch-lock-")
 }
 
@@ -126,85 +140,86 @@ impl Wait {
 }
 
 fn get(kind: LockKind, folder: &str) -> Result<LockGuard, Error> {
-    get_unless(kind, Path::new(folder), &|| false)
-}
-
-/// Take the lock, waiting for another holder unless `stopped` answers yes or
-/// the lock is a watcher's.
-fn get_unless(
-    kind: LockKind,
-    project_folder: &Path,
-    stopped: &dyn Fn() -> bool,
-) -> Result<LockGuard, Error> {
+    let project_folder = Path::new(folder);
     if !project_folder.exists() {
         return Err(Error::ProjectFolderMissing(project_folder.to_path_buf()));
     }
+    acquire(kind, project_folder, None, &|| false).map(|(guard, _)| guard)
+}
 
-    let lib_dir = lock_dir(project_folder);
+/// Take the lock in `folder`, and say whether it had to wait. It waits for
+/// another holder unless `stopped` answers yes or the lock is a watcher's.
+/// `package` is the name of the package whose lock it is, for the messages.
+/// Cost: O(1), four file system calls, when the lock is free.
+fn acquire(
+    kind: LockKind,
+    folder: &Path,
+    package: Option<&str>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(LockGuard, bool), Error> {
+    let lib_dir = lock_dir(folder);
     let location = lib_dir.join(kind.file_name());
     let pid = process::id();
 
-    if let Err(e) = fs::create_dir_all(&lib_dir) {
-        return Err(Error::WritingLockfile(e));
-    }
+    fs::create_dir_all(&lib_dir).map_err(Error::WritingLockfile)?;
 
     // Keep the advisory-lock inode separate from the PID marker. Watch shutdown
     // removes the marker as a signal, so locking that removable file would let a
     // second process create and lock a different inode while the first still ran.
-    let guard_path = lib_dir.join(format!(".{}.guard", kind.file_name()));
-    let mut guard_file = match OpenOptions::new()
+    let guard_file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&guard_path)
-    {
-        Ok(file) => file,
-        Err(e) => return Err(Error::WritingLockfile(e)),
-    };
+        .open(lib_dir.join(format!(".{}.guard", kind.file_name())))
+        .map_err(Error::WritingLockfile)?;
 
+    let locked = |pid: Option<u32>| {
+        let pid = pid.unwrap_or(0);
+        match package {
+            Some(package) => Error::PackageLocked {
+                package: package.to_string(),
+                pid,
+            },
+            None => Error::Locked(pid),
+        }
+    };
     let mut wait: Option<Wait> = None;
     loop {
         match guard_file.try_lock_exclusive() {
             Ok(()) => {
                 // The exclusive lock itself is kernel state on the open file;
-                // the PID written here is informational, so it is not synced
-                // (on macOS `sync_data` is a full-device flush).
-                if let Err(e) = guard_file.set_len(0).and_then(|()| {
-                    guard_file.seek(SeekFrom::Start(0))?;
-                    guard_file.write_all(pid.to_string().as_bytes())
-                }) {
-                    return Err(Error::WritingLockfile(e));
-                }
-                if let Err(e) = fs::write(&location, pid.to_string()) {
-                    return Err(Error::WritingLockfile(e));
-                }
-                return Ok(LockGuard {
+                // the PID is informational, so it is not synced.
+                fs::write(&location, pid.to_string()).map_err(Error::WritingLockfile)?;
+                let guard = LockGuard {
                     pid,
                     location,
                     _file: guard_file,
-                });
+                };
+                return Ok((guard, wait.is_some()));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let holder = holder(&location);
                 if matches!(kind, LockKind::Watch) {
-                    return Err(Error::Locked(holder.unwrap_or(0)));
+                    return Err(locked(holder));
                 }
                 if stopped() {
                     return Err(Error::Stopped);
                 }
                 let now = Instant::now();
                 let wait = wait.get_or_insert_with(|| {
-                    match holder {
-                        Some(pid) => {
-                            println!("Waiting for other build to finish... (process ID {pid})")
+                    let what = match package {
+                        Some(package) => {
+                            format!("the build of package '{package}' by another project")
                         }
-                        None => println!("Waiting for other build to finish..."),
-                    }
+                        None => "other build".to_string(),
+                    };
+                    let who = holder.map_or_else(String::new, |pid| format!(" (process ID {pid})"));
+                    println!("Waiting for {what} to finish...{who}");
                     Wait { holder, since: now }
                 });
                 if wait.is_over(holder, now) {
-                    return Err(Error::Locked(wait.holder.unwrap_or(0)));
+                    return Err(locked(wait.holder));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -219,7 +234,7 @@ fn exit_with(error: Error, locked: impl FnOnce(u32) -> String) -> ! {
     match error {
         Error::Locked(pid) => eprintln!("{}", locked(pid)),
         Error::ProjectFolderMissing(_) => eprintln!("{error}"),
-        Error::WritingLockfile(_) | Error::Stopped => {
+        Error::WritingLockfile(_) | Error::PackageLocked { .. } | Error::Stopped => {
             eprintln!("Could not start ReScript build: {error}")
         }
     }
@@ -249,24 +264,86 @@ pub fn get_clean_lock_or_exit(folder: &str) -> LockGuard {
     }
 }
 
-/// The build lock of a project. Whoever starts a build or a clean takes it, in
-/// one place, and holds it from before the first look at the records and
-/// outputs until the last record is written. The functions below take it as a
-/// parameter: taking it again would wait for this very process.
-#[must_use = "dropping the lock lets another build start"]
-pub struct BuildLock {
+/// The locks of a build: that of its project, and one of every package it reads
+/// and writes, which builds of other projects may use too. Whoever starts a
+/// build or a clean takes them, in one place, and holds them from before the
+/// first look at the records, sources and outputs until the last record is
+/// written. The functions below take them as a parameter: taking them again
+/// would wait for this very process.
+///
+/// Every process takes its project's lock first and then those of the packages
+/// in the order of their real paths, so no two wait for each other. For the
+/// same reason nothing waits for a lock inside work of the thread pool.
+#[must_use = "dropping the locks lets another build start"]
+pub struct BuildLock<'a> {
+    // Dropped in this order: the project's lock last.
+    packages: Vec<LockGuard>,
+    /// The packages asked for: real path and name. One in a folder that cannot
+    /// be written has no guard.
+    taken: BTreeMap<PathBuf, String>,
+    stopped: &'a dyn Fn() -> bool,
     _root: LockGuard,
 }
 
-impl BuildLock {
-    pub fn take(folder: &Path) -> Result<BuildLock, Error> {
-        Self::wait(folder, &|| false)
+impl BuildLock<'static> {
+    /// The lock of the project in `folder`, without its packages.
+    pub fn take(folder: &Path) -> Result<Self, Error> {
+        BuildLock::wait(folder, &|| false)
+    }
+}
+
+impl<'a> BuildLock<'a> {
+    /// [`BuildLock::take`], giving up with [`Error::Stopped`] when `stopped`
+    /// answers yes while another build holds a lock.
+    pub fn wait(folder: &Path, stopped: &'a dyn Fn() -> bool) -> Result<Self, Error> {
+        if !folder.exists() {
+            return Err(Error::ProjectFolderMissing(folder.to_path_buf()));
+        }
+        let (root, _) = acquire(LockKind::Build, folder, None, stopped)?;
+        Ok(BuildLock {
+            packages: Vec::new(),
+            taken: BTreeMap::new(),
+            stopped,
+            _root: root,
+        })
     }
 
-    /// [`BuildLock::take`], giving up with [`Error::Stopped`] when `stopped`
-    /// answers yes while another build holds the lock.
-    pub fn wait(folder: &Path, stopped: &dyn Fn() -> bool) -> Result<BuildLock, Error> {
-        get_unless(LockKind::Build, folder, stopped).map(|root| BuildLock { _root: root })
+    /// Hold the locks of exactly these packages, named by real path, and say
+    /// whether that had to wait for another build. The locks of other packages
+    /// are released first: one more must not be taken out of order. A package
+    /// whose folder cannot be written has no lock: a build that must write
+    /// there fails on that, and one that only reads must not.
+    /// Cost: O(packages), nothing when they are held already.
+    pub fn take_packages(&mut self, packages: BTreeMap<PathBuf, String>) -> Result<bool, Error> {
+        if self.taken.keys().eq(packages.keys()) {
+            return Ok(false);
+        }
+        self.packages.clear();
+        self.taken.clear();
+        let mut waited = false;
+        let mut warned = false;
+        for (folder, name) in &packages {
+            match acquire(LockKind::Package, folder, Some(name), self.stopped) {
+                Ok((guard, had_to_wait)) => {
+                    waited |= had_to_wait;
+                    self.packages.push(guard);
+                }
+                Err(Error::WritingLockfile(error)) => {
+                    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+                    if matches!(error.kind(), PermissionDenied | ReadOnlyFilesystem) || warned {
+                        log::debug!("No lock for package {name}: {error}");
+                    } else {
+                        warned = true;
+                        log::warn!(
+                            "Could not lock package {name}: {error}. Do not build another project that uses it now."
+                        );
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.taken = packages;
+        Ok(waited)
     }
 }
 
@@ -307,6 +384,8 @@ mod tests {
             "watch.lock",
             ".build.lock.guard",
             ".watch.lock.guard",
+            "package.lock",
+            ".package.lock.guard",
             "watch.lock.takeover",
             ".build-lock-1234.tmp",
             ".watch-lock-1234.tmp",
@@ -512,5 +591,90 @@ mod tests {
         assert!(!wait.is_over(None, at(TIMEOUT_SECONDS + 1)));
         assert!(!wait.is_over(Some(2), at(2 * TIMEOUT_SECONDS - 1)));
         assert!(wait.is_over(Some(2), at(2 * TIMEOUT_SECONDS)));
+    }
+
+    fn package(folder: &Path, name: &str) -> (PathBuf, String) {
+        (folder.to_path_buf(), name.to_string())
+    }
+
+    #[test]
+    fn the_locks_of_packages_keep_another_project_out() {
+        let dirs: Vec<TempDir> = (0..4).map(|_| TempDir::new().unwrap()).collect();
+        let [a, b, shared, other] = [0, 1, 2, 3].map(|index| dirs[index].path());
+        let mut first = BuildLock::take(a).unwrap();
+        // The root is a package too: its two locks are different files.
+        let packages = BTreeMap::from([package(a, "a"), package(shared, "shared")]);
+        assert!(!first.take_packages(packages.clone()).unwrap());
+        assert!(!first.take_packages(packages).unwrap());
+        assert_eq!(first.packages.len(), 2);
+
+        let mut second = BuildLock::wait(b, &|| true).unwrap();
+        assert!(matches!(
+            second.take_packages(BTreeMap::from([package(shared, "shared")])),
+            Err(Error::Stopped)
+        ));
+
+        // Another set lets the ones before go.
+        assert!(
+            !first
+                .take_packages(BTreeMap::from([package(other, "other")]))
+                .unwrap()
+        );
+        assert!(
+            !second
+                .take_packages(BTreeMap::from([package(shared, "shared")]))
+                .unwrap()
+        );
+        drop(second);
+        assert!(!lock_dir(shared).join("package.lock").exists());
+        assert!(lock_dir(shared).join(".package.lock.guard").exists());
+    }
+
+    /// Projects that name the same packages in another order do not wait for
+    /// each other for ever.
+    #[test]
+    fn builds_with_the_same_packages_take_turns() {
+        let dirs: Vec<TempDir> = (0..5).map(|_| TempDir::new().unwrap()).collect();
+        let building = std::sync::atomic::AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for root in 0..3 {
+                let (dirs, building) = (&dirs, &building);
+                scope.spawn(move || {
+                    for turn in 0..5 {
+                        let mut shared =
+                            [package(dirs[3].path(), "x"), package(dirs[4].path(), "y")];
+                        if (root + turn) % 2 == 0 {
+                            shared.reverse();
+                        }
+                        let mut lock = BuildLock::take(dirs[root].path()).unwrap();
+                        lock.take_packages(BTreeMap::from(shared)).unwrap();
+                        assert_eq!(
+                            building.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                            0
+                        );
+                        thread::sleep(Duration::from_millis(1));
+                        building.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_that_cannot_be_written_has_no_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().unwrap();
+        let read_only = TempDir::new().unwrap();
+        let mode =
+            |mode| fs::set_permissions(read_only.path(), fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let writable = fs::create_dir(read_only.path().join("probe")).is_ok();
+        let mut lock = BuildLock::take(root.path()).unwrap();
+        let waited = lock.take_packages(BTreeMap::from([package(read_only.path(), "package")]));
+        mode(0o755);
+        assert!(!waited.unwrap());
+        // The superuser can write everywhere.
+        assert_eq!(lock.packages.len(), usize::from(writable));
     }
 }

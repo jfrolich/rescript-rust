@@ -458,6 +458,10 @@ pub struct BuildCommandState {
     // What the previous in-process build recorded (see `incremental`). Read
     // during initialization, in-process builds only.
     pub previous_in_process: Option<super::incremental::PreviousInProcessBuild>,
+    /// The id of the record read for each package (see `state_db::record_id`),
+    /// `None` for a package that had none. A package whose record this build
+    /// may not read is left out.
+    pub record_ids: AHashMap<String, Option<String>>,
     /// Readers of the packages' stored interfaces, for a check-only build
     /// (see `incremental::recorded_js_metadata`).
     pub recorded_cores: Mutex<AHashMap<String, Arc<super::state_db::InterfaceCores>>>,
@@ -602,6 +606,7 @@ impl BuildCommandState {
             package_compiler_options: Mutex::new(AHashMap::new()),
             features,
             previous_in_process: None,
+            record_ids: AHashMap::new(),
             recorded_cores: Mutex::new(AHashMap::new()),
             in_memory_only: false,
             incremental_plan: false,

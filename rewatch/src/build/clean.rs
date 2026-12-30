@@ -202,6 +202,12 @@ pub fn read_previous_in_process_build(
 ) -> usize {
     let root = BuildRoot::of(build_state.get_root_config());
     let current = in_process_source_paths(build_state);
+    let mut record_ids: AHashMap<String, Option<String>> = build_state
+        .packages
+        .keys()
+        .filter(|name| !skip.contains(*name))
+        .map(|name| (name.clone(), None))
+        .collect();
     let mut removed = 0;
     let mut deleted_modules = AHashSet::new();
     let mut previous = build::incremental::PreviousInProcessBuild::default();
@@ -212,6 +218,7 @@ pub fn read_previous_in_process_build(
         .filter_map(|(name, package)| build::state_db::read(package).map(|state| (name, state)))
         .collect();
     for (package_name, state) in states {
+        record_ids.insert(package_name.clone(), state.record_id().map(str::to_string));
         let package = &build_state.packages[package_name];
         let current_paths: AHashSet<&PathBuf> = current
             .get(package_name)
@@ -256,6 +263,7 @@ pub fn read_previous_in_process_build(
     }
     build_state.deleted_modules = deleted_modules;
     build_state.previous_in_process = Some(previous);
+    build_state.record_ids = record_ids;
     removed
 }
 
@@ -269,7 +277,7 @@ pub fn cleanup_after_build(build_state: &BuildCommandState) {
 
 #[instrument(name = "clean.clean", skip_all)]
 pub fn clean(
-    _lock: &BuildLock,
+    lock: &mut BuildLock,
     path: &Path,
     show_progress: bool,
     plain_output: bool,
@@ -281,14 +289,17 @@ pub fn clean(
     // artifacts can be removed, even for features the user hasn't enabled for this build.
     // A dependency that cannot be used, such as one not installed yet, holds
     // nothing a build wrote: it is skipped and the other packages cleaned.
-    let packages = packages::make_with(
-        &None,
-        &project_context,
-        show_progress,
-        prod,
-        None,
-        packages::UnusableDependencies::Skip,
-    )?;
+    let (read_again, packages) =
+        build::read_and_lock_packages(Some(lock), path, &project_context, |context| {
+            packages::read(
+                context,
+                show_progress,
+                prod,
+                packages::UnusableDependencies::Skip,
+            )
+        })?;
+    let project_context = read_again.unwrap_or(project_context);
+    let packages = packages::scan(&None, packages, prod, None)?;
 
     let timing_clean_compiler_assets = Instant::now();
     if !plain_output && show_progress {

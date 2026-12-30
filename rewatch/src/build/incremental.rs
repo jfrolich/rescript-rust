@@ -1634,6 +1634,17 @@ fn module_set_digest(build_state: &BuildCommandState) -> String {
     hasher.finalize().to_hex()[..16].to_string()
 }
 
+/// Whether another build wrote the record of a package since this build state
+/// read it: a watcher keeps the records it read between its builds. Ask it
+/// under the locks of the packages, or the answer may be old at once.
+/// Cost: one row read per package.
+pub fn recorded_elsewhere(build_state: &BuildCommandState) -> bool {
+    build_state
+        .record_ids
+        .par_iter()
+        .any(|(name, id)| state_db::record_id(&build_state.packages[name]) != *id)
+}
+
 /// Whether the previous build left every recorded import consistent (see
 /// `plan`): it finished without errors in every package of this build, and
 /// built the same modules.

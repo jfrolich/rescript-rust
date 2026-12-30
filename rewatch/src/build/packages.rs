@@ -1192,13 +1192,8 @@ impl FeatureRequest {
     }
 }
 
-/// Make turns a folder, that should contain a config, into a tree of Packages.
-/// It does so in two steps:
-/// 1. Get all the packages parsed, and take all the source folders from the config
-/// 2. Take the (by then deduplicated) packages, and find all the '.res' and
-///    interface files.
-///
-/// The two step process is there to reduce IO overhead.
+/// The packages of a project with their source files: [`read`], then [`scan`].
+/// A build takes the locks of the packages between the two.
 #[instrument(name = "packages.make", skip_all)]
 pub fn make(
     filter: &Option<regex::Regex>,
@@ -1207,26 +1202,24 @@ pub fn make(
     prod: bool,
     cli_features: Option<&Vec<String>>,
 ) -> Result<AHashMap<String, Package>> {
-    make_with(
-        filter,
+    let packages = read(
         project_context,
         show_progress,
         prod,
-        cli_features,
         UnusableDependencies::Fail,
-    )
+    )?;
+    scan(filter, packages, prod, cli_features)
 }
 
-/// [`make`], doing with unusable dependencies what `unusable` says.
-pub fn make_with(
-    filter: &Option<regex::Regex>,
+/// The packages as their configurations describe them, each folder once. No
+/// source folder is read. Cost: O(packages and their dependencies).
+pub fn read(
     project_context: &ProjectContext,
     show_progress: bool,
     prod: bool,
-    cli_features: Option<&Vec<String>>,
     unusable: UnusableDependencies,
 ) -> Result<AHashMap<String, Package>> {
-    let mut map = read_packages(project_context, prod, unusable).inspect_err(|_| {
+    read_packages(project_context, prod, unusable).inspect_err(|_| {
         if show_progress {
             println!(
                 "{} {} Error building package tree.",
@@ -1234,13 +1227,30 @@ pub fn make_with(
                 CROSS
             );
         }
-    })?;
+    })
+}
 
-    let active_features = compute_active_features(&map, cli_features, prod)?;
+/// The real path and the name of every package. Cost: O(packages), sorted.
+pub fn folders(packages: &AHashMap<String, Package>) -> BTreeMap<PathBuf, String> {
+    packages
+        .values()
+        .map(|package| (package.path.clone(), package.name.clone()))
+        .collect()
+}
+
+/// Add the source files of the active features to the packages [`read`] gave.
+/// Cost: O(files in the source folders).
+pub fn scan(
+    filter: &Option<regex::Regex>,
+    mut packages: AHashMap<String, Package>,
+    prod: bool,
+    cli_features: Option<&Vec<String>>,
+) -> Result<AHashMap<String, Package>> {
+    let active_features = compute_active_features(&packages, cli_features, prod)?;
 
     // Drop source directories whose feature tag is not in the package's active set.
     // Untagged source dirs remain; they're included regardless of the feature selection.
-    for (package_name, package) in map.iter_mut() {
+    for (package_name, package) in packages.iter_mut() {
         if let Some(active) = active_features.get(package_name) {
             package
                 .source_folders
@@ -1248,9 +1258,7 @@ pub fn make_with(
         }
     }
 
-    /* Once we have the deduplicated packages, we can add the source files for each - to minimize
-     * the IO */
-    extend_with_children(filter, map, prod)
+    extend_with_children(filter, packages, prod)
 }
 
 #[instrument(name = "packages.parse_packages", skip_all)]

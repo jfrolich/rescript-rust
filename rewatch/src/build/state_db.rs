@@ -21,7 +21,7 @@ use super::packages::Package;
 use super::roots::{Root, Roots};
 use ahash::AHashMap;
 use rayon::prelude::*;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -196,6 +196,11 @@ pub struct PackageState {
 }
 
 impl PackageState {
+    /// The id the record had when it was read (see [`record_id`]).
+    pub fn record_id(&self) -> Option<&str> {
+        self.meta.get(META_RECORD_ID).map(String::as_str)
+    }
+
     /// Which text the recorded compile of each module was of: the module after
     /// a digest of the paths and times of its sources and of whether it
     /// compiled. A module that moved keeps its time, and those that import it
@@ -227,7 +232,11 @@ impl PackageState {
     /// Whether this is what a clean leaves (see
     /// `compiler_info::verify_compiler_info_with`): the roots, and no build.
     pub fn is_cleaned(&self) -> bool {
-        self.sources.is_empty() && self.meta.keys().all(|key| key == META_GENTYPE)
+        self.sources.is_empty()
+            && self
+                .meta
+                .keys()
+                .all(|key| key == META_GENTYPE || key == META_RECORD_ID)
     }
 }
 
@@ -418,6 +427,38 @@ pub const META_BUILD_OK: &str = "build_ok";
 /// The extension of the files genType writes, empty without genType (see
 /// `roots::Roots::gentype`).
 const META_GENTYPE: &str = "gentype_extension";
+/// The identity of the record: a new random one whenever a build writes the
+/// record, so an unchanged id says that no other build wrote it since it was
+/// read. A start time cannot say that: two builds can start in one clock tick,
+/// or with the clock set back.
+const META_RECORD_ID: &str = "record_id";
+
+/// An id no other record has: 128 bits. It stays in the build state, which is
+/// not published, and enters no digest of an interface or of an output.
+/// Cost: O(1).
+fn new_record_id() -> String {
+    use std::hash::BuildHasher;
+    // A thread's first `RandomState` has 128 bits from the system's random
+    // source as its keys, and each later one other keys counted up from those.
+    let half = || {
+        std::collections::hash_map::RandomState::new()
+            .hash_one((SystemTime::now(), std::process::id()))
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
+/// The id of the package's record, `None` when there is no readable one.
+/// Cost: O(1), one row read.
+pub fn record_id(package: &Package) -> Option<String> {
+    let conn = open_existing(&path(package))?;
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![META_RECORD_ID],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()?
+}
 
 /// Run SQLite's process-wide initialization once, before any connection is
 /// opened. Opening the per-package databases from several worker threads at
@@ -724,10 +765,11 @@ pub fn write_meta(package: &Package, entries: &[(&str, String)]) {
 }
 
 /// Replace the package's build record with `new`, writing only the rows that
-/// differ from `previous` (what was read at the start of the build). A build that
-/// has none, as the retry with source locations, is compared with what is stored:
-/// the rows of a source that is gone must not stay. Metadata keys not in `new` are
-/// kept.
+/// differ from `previous` (what was read at the start of the build). Without
+/// one, as in the retry with source locations, it is compared with what is
+/// stored: the rows of a source that is gone must not stay. Metadata keys not in
+/// `new` are kept. The caller holds the package's lock since it read `previous`,
+/// so the stored record is still that one.
 pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &PackageState) {
     let stored;
     let previous = match previous {
@@ -790,6 +832,7 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
                     new.roots.gentype.as_deref().unwrap_or_default()
                 ])?;
             }
+            set_meta.execute(params![META_RECORD_ID, new_record_id()])?;
 
             let mut delete_root = tx.prepare("DELETE FROM roots WHERE config = ?1")?;
             let mut set_root = tx.prepare(
@@ -1061,6 +1104,27 @@ mod tests {
         state
     }
 
+    fn read_without_id(package: &Package) -> Option<PackageState> {
+        let mut state = read(package)?;
+        assert!(state.meta.remove(META_RECORD_ID).is_some());
+        Some(state)
+    }
+
+    #[test]
+    fn every_write_gives_the_record_another_id() {
+        let dir = TempDir::new().unwrap();
+        let package = test_package(dir.path());
+        assert_eq!(record_id(&package), None);
+        write_record(&package, None, &state(1, None));
+        let first = read(&package).unwrap();
+        assert_eq!(record_id(&package).as_deref(), first.record_id());
+        // Nothing to write.
+        write_record(&package, Some(&first), &state(1, None));
+        assert_eq!(record_id(&package).as_deref(), first.record_id());
+        write_record(&package, Some(&first), &state(2, None));
+        assert_ne!(record_id(&package).as_deref(), first.record_id());
+    }
+
     #[test]
     fn obsolete_schema_is_rebuilt() {
         let dir = TempDir::new().unwrap();
@@ -1098,7 +1162,7 @@ mod tests {
         let package = test_package(dir.path());
         let first = state(1_700_000_000_123_456_789, Some("warning"));
         write_record(&package, None, &first);
-        assert_eq!(read(&package).as_ref(), Some(&first));
+        assert_eq!(read_without_id(&package).as_ref(), Some(&first));
 
         let mut second = state(1_700_000_001_000_000_000, None);
         second.sources.remove(Path::new("src/A.resi"));
@@ -1114,8 +1178,8 @@ mod tests {
                 gentype_declarations: false,
             },
         );
-        write_record(&package, Some(&first), &second);
-        assert_eq!(read(&package).as_ref(), Some(&second));
+        write_record(&package, read(&package).as_ref(), &second);
+        assert_eq!(read_without_id(&package).as_ref(), Some(&second));
     }
 
     #[test]

@@ -26,8 +26,9 @@ then
   exit 1
 fi
 
-# Count compiled files in the cleaned project
-compiler_assets=$(find node_modules/rescript-nodejs/lib/rescript -type f -name '*.*' 2>/dev/null | wc -l | tr -d '[:space:]')
+# Count compiled files in the cleaned project. The guard of the package's lock
+# stays: another build may be waiting for it.
+compiler_assets=$(find node_modules/rescript-nodejs/lib/rescript -type f -name '*.*' ! -name '.package.lock.guard' 2>/dev/null | wc -l | tr -d '[:space:]')
 if [ $compiler_assets -eq 0 ];
 then
   success "compiler assets from node_modules cleaned"

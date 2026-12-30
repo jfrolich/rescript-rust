@@ -145,10 +145,12 @@ fi
 ./watch/35-watch-folders.sh &&
 ./watch/36-watch-filter.sh &&
 ./watch/37-watch-nested-source-folder.sh &&
+./watch/38-watch-beside-another-project.sh &&
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&
 ./lock/02-build-lock-is-held.sh &&
+./lock/03-package-locks.sh &&
 
 # Suffix tests
 ./suffix/01-custom-suffix.sh &&

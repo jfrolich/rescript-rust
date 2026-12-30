@@ -67,6 +67,28 @@ an interface changed cannot be told there, because its digest holds the module
 system of the root. A package that one root builds has no `texts`, and a build
 that compiles nothing writes none.
 
+## Builds beside each other
+
+A build holds the lock of its root (`build.lock`) and one of every package
+(`package.lock`), from before it looks at the first record, source and output
+until it has written the last record. So a build of another root that uses one
+of the packages waits, and then finds a record that fits the files. The locks
+are taken in one order, the root first and then the packages by real path, which
+excludes two builds that wait for each other. They are the kernel's locks on
+`.build.lock.guard` and `.package.lock.guard`, files nobody deletes; the other
+files only name the process. A package in a folder that cannot be written has
+none.
+
+The packages are known only after the configurations are read. A build that had
+to wait reads them again, and starts again with other locks when the packages
+are other ones.
+
+A watcher holds the locks for each build, not between them, and keeps the
+records it read. Every write of a record gives it a new random id (`record_id`).
+A watcher that, under the locks, finds another id than it read makes a full
+build, which reads every record again. Editor tooling that asks a watcher
+between its builds reads the records without a lock.
+
 ## Which outputs a build removes
 
 A package can be built from several roots, each with its own suffix and output
