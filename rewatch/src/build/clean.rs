@@ -105,7 +105,7 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
                 Some(previous) => &previous.state,
                 // The package was cleaned, or this is the retry with locations.
                 None => {
-                    read = build::state_db::read(package).unwrap_or_default();
+                    read = build::state_db::read(package).filter(|_| !crate::helpers::wrong(24)).unwrap_or_default();
                     &read
                 }
             };
@@ -124,7 +124,9 @@ pub fn write_in_process_record(build_state: &BuildCommandState) {
                     record.meta.insert(key.to_string(), value);
                 }
             }
-            remove_obsolete_outputs(package, &stored.roots, &record.roots);
+            if !crate::helpers::wrong(26) {
+                remove_obsolete_outputs(package, &stored.roots, &record.roots);
+            }
             build::state_db::write_record(package, Some(stored), &record);
             drop_in_background(record);
         });
@@ -154,6 +156,7 @@ fn remove_obsolete_outputs(package: &Package, previous: &Roots, current: &Roots)
         let file = package.path.join(output);
         let gentype = previous.gentype.as_deref();
         if gentype.is_some_and(|extension| output.to_string_lossy().ends_with(extension))
+            && !crate::helpers::wrong(25)
             && !written_by_gentype(&file)
         {
             continue;
@@ -238,7 +241,7 @@ pub fn read_previous_in_process_build(
         }
         // Not only when the build is recorded: one that stops at a syntax error
         // is not. The sources only other roots have are looked at there.
-        if outputs == PreviousOutputs::Remove && removed > removed_before {
+        if !crate::helpers::wrong(19) && outputs == PreviousOutputs::Remove && removed > removed_before {
             let sources = state.sources.keys().filter(|path| current_paths.contains(path));
             let sources = roots::implementations(sources);
             let kept = state.roots.without_gone_sources(package, &sources);
@@ -247,7 +250,7 @@ pub fn read_previous_in_process_build(
         // No build is recorded, only the files of earlier ones: the same as no
         // record. A watcher whose build was one of two side by side finds this
         // too, and its next build then reads everything (`written_since`).
-        if state.is_cleaned() {
+        if state.is_cleaned() && !crate::helpers::wrong(21) {
             continue;
         }
         previous.packages.insert(

@@ -369,6 +369,11 @@ pub fn get_ast_path(source_file: &Path) -> PathBuf {
     PathBuf::from(format!("{basename}{extension}"))
 }
 
+/// A deliberate fault of this probe.
+pub fn wrong(n: u32) -> bool {
+    std::env::var("RB_WRONG").is_ok_and(|value| value == n.to_string())
+}
+
 /// How long the clock of a file system may stand still. Linux takes file times
 /// from a clock that moves every 1 to 10 ms, Windows from one of up to 15.6 ms.
 const CLOCK_TICK: Duration = Duration::from_millis(16);
@@ -422,6 +427,9 @@ pub fn time_before_read(modified: SystemTime) -> Option<SystemTime> {
     match clock_gap(modified, SystemTime::now()) {
         ClockGap::Passed => Some(modified),
         ClockGap::Wait(rest) => {
+            if wrong(27) {
+                return Some(modified);
+            }
             std::thread::sleep(rest);
             Some(modified)
         }

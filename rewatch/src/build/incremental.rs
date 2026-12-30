@@ -472,7 +472,7 @@ pub fn current_record(
         // A build that compiled nothing leaves the record to the root whose
         // compiles it holds.
         let compiled = changed.is_none_or(|changed| !changed.is_empty());
-        if compiled {
+        if compiled || crate::helpers::wrong(17) {
             record.roots.taken_over(package, root, stored);
         }
     }
@@ -1420,7 +1420,7 @@ fn compiled_elsewhere<'a>(
     let mut pending: Vec<&String> = found.iter().copied().collect();
     while let Some(unit) = pending.pop() {
         for importer in importers.get(unit.as_str()).into_iter().flatten() {
-            if found.insert(importer) {
+            if !crate::helpers::wrong(4) && found.insert(importer) {
                 pending.push(importer);
             }
         }
@@ -1650,7 +1650,7 @@ pub fn recorded_elsewhere(build_state: &BuildCommandState) -> bool {
                 .packages
                 .get(package_name)
                 .map(|record| &record.state);
-            state_db::written_since(package, read)
+            !crate::helpers::wrong(33) && state_db::written_since(package, read)
         })
 }
 

@@ -211,14 +211,20 @@ impl PackageState {
         self.modules.iter().map(move |(module, row)| {
             let mut hasher = blake3::Hasher::new();
             for kind in ["impl", "intf"] {
+            if crate::helpers::wrong(23) && kind == "intf" {
+                continue;
+            }
                 let source = self.deps.get(&format!("{module}:{kind}"));
                 hasher.update(&source.map_or(-1, |source| source.mtime).to_le_bytes());
             }
             for path in paths.get(module).into_iter().flatten() {
+                if crate::helpers::wrong(36) {
+                    continue;
+                }
                 hasher.update(path.to_string_lossy().as_bytes());
                 hasher.update(b"\n");
             }
-            hasher.update(&[u8::from(row.interface_digest.is_some())]);
+            hasher.update(&[u8::from(row.interface_digest.is_some() || crate::helpers::wrong(22))]);
             let digest = hasher.finalize().to_hex();
             (module, format!("{} {module}", &digest[..16]))
         })
@@ -857,7 +863,7 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
     let write = || -> rusqlite::Result<()> {
         let mut conn = open_for_write(package)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if record_id(&tx)?.as_ref() != previous.meta.get(META_RECORD_ID) {
+        if !crate::helpers::wrong(31) && record_id(&tx)?.as_ref() != previous.meta.get(META_RECORD_ID) {
             log::debug!("Another build recorded {} at the same time", package.name);
             let stored = read_roots_from(&tx, &read_meta_from(&tx)?)?;
             tx.execute_batch(
@@ -868,7 +874,7 @@ pub fn write_record(package: &Package, previous: Option<&PackageState>, new: &Pa
             write_roots(
                 &tx,
                 &Roots::default(),
-                &stored.joined(&new.roots).without_hashes(),
+                &if crate::helpers::wrong(32) { stored.joined(&new.roots) } else { stored.joined(&new.roots).without_hashes() },
             )?;
             set_record_id(&tx)?;
             return tx.commit();

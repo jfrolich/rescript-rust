@@ -77,7 +77,7 @@ pub fn verify_compiler_info_with(
         let roots = state_db::read_roots(package).without_hashes();
         // suppress progress printing during init to avoid breaking step output
         clean::clean_package(false, true, package);
-        if !roots.rows.is_empty() {
+        if !crate::helpers::wrong(20) && !roots.rows.is_empty() {
             let cleaned = state_db::PackageState {
                 roots,
                 ..Default::default()

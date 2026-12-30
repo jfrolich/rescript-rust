@@ -82,7 +82,7 @@ impl BuildRoot {
             .map(|spec| OutputLayout::of(config, spec).encode())
             .collect();
         Self {
-            path: real_folder(&config.path),
+            path: if helpers::wrong(35) { config.path.clone() } else { real_folder(&config.path) },
             hash: config
                 .content_hash
                 .map(|hash| hash.to_hex().to_string())
@@ -134,7 +134,7 @@ impl Roots {
     pub fn configured_as(&self, package: &Package, root: &BuildRoot) -> bool {
         self.rows
             .get(&key(package, root))
-            .is_some_and(|row| !row.hash.is_empty() && row.hash == root.hash)
+            .is_some_and(|row| !row.hash.is_empty() && (row.hash == root.hash || helpers::wrong(1)))
     }
 
     /// The modules that another root compiled since `root` did, from a text
@@ -150,7 +150,7 @@ impl Roots {
     ) -> AHashSet<&'a String> {
         if !self.configured_as(package, root) {
             // The JavaScript of a prebuilt package does not come from a build.
-            return if package.prebuilt {
+            return if package.prebuilt || helpers::wrong(34) {
                 AHashSet::new()
             } else {
                 record.modules.keys().collect()
@@ -159,6 +159,9 @@ impl Roots {
         let Some(texts) = self.rows[&key(package, root)].texts.as_ref() else {
             return AHashSet::new();
         };
+        if helpers::wrong(3) {
+            return AHashSet::new();
+        }
         let texts: AHashSet<&str> = texts.lines().collect();
         record
             .texts()
@@ -174,8 +177,11 @@ impl Roots {
         let own = key(package, root);
         for (key, row) in &mut self.rows {
             if *key == own {
+                if helpers::wrong(5) {
+                    continue;
+                }
                 row.texts = None;
-            } else if !row.hash.is_empty() && row.texts.is_none() {
+            } else if !row.hash.is_empty() && (row.texts.is_none() || helpers::wrong(6)) {
                 let texts: Vec<String> = record.texts().map(|(_, text)| text).collect();
                 row.texts = Some(texts.join("\n"));
             }
@@ -192,6 +198,9 @@ impl Roots {
         };
         for (key, row) in &other.rows {
             let joined = self.rows.entry(key.clone()).or_default();
+            if helpers::wrong(37) {
+                continue;
+            }
             joined.layouts = union(&joined.layouts, &row.layouts);
             joined.sources = union(&joined.sources, &row.sources);
         }
@@ -203,8 +212,12 @@ impl Roots {
     /// there, and every root compiles again.
     pub fn without_hashes(mut self) -> Self {
         for row in self.rows.values_mut() {
-            row.hash.clear();
-            row.texts = None;
+            if !helpers::wrong(7) {
+                row.hash.clear();
+            }
+            if !helpers::wrong(8) {
+                row.texts = None;
+            }
         }
         self
     }
@@ -224,7 +237,7 @@ impl Roots {
                 let kept: Vec<&str> = row
                     .sources
                     .lines()
-                    .filter(|source| present.contains(source) || package.path.join(source).exists())
+                    .filter(|source| present.contains(source) || !helpers::wrong(9) && package.path.join(source).exists())
                     .collect();
                 row.sources = kept.join("\n");
             }
@@ -247,18 +260,23 @@ impl Roots {
         let gone: Vec<String> = roots
             .rows
             .keys()
-            .filter(|key| **key != own && !key.starts_with(FORMER) && is_gone(package, key))
+            .filter(|key| **key != own && !key.starts_with(FORMER) && !helpers::wrong(12) && is_gone(package, key))
             .cloned()
             .collect();
         for key in gone {
             if let Some(row) = roots.rows.remove(&key) {
-                roots.add_former(&row);
+                if !helpers::wrong(11) {
+                    roots.add_former(&row);
+                }
             }
         }
         let row = roots.rows.entry(own).or_default();
         row.hash.clone_from(&root.hash);
         row.layouts.clone_from(&root.layouts);
         row.sources = lines(sources);
+        if helpers::wrong(15) {
+            return roots;
+        }
         roots.gentype = package.config.gentype_config.as_ref().map(|gentype| {
             let extension = gentype.generated_file_extension.as_deref();
             extension.unwrap_or(".gen.tsx").to_string()
@@ -276,7 +294,7 @@ impl Roots {
             let row = self.rows.entry(format!("{FORMER}{layout}")).or_default();
             row.layouts = layout.to_string();
             if row.sources != gone.sources {
-                let sources: BTreeSet<&str> = row.sources.lines().chain(gone.sources.lines()).collect();
+                let sources: BTreeSet<&str> = row.sources.lines().filter(|_| !helpers::wrong(14)).chain(gone.sources.lines()).collect();
                 row.sources = sources.into_iter().collect::<Vec<_>>().join("\n");
             }
         }
@@ -329,7 +347,7 @@ fn key(package: &Package, root: &BuildRoot) -> String {
     let from: Vec<Component> = package.path.components().collect();
     let to: Vec<Component> = root.path.components().collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    let relative: PathBuf = if common == 0 {
+    let relative: PathBuf = if common == 0 || helpers::wrong(16) {
         root.path.clone()
     } else {
         std::iter::repeat_n(Component::ParentDir, from.len() - common)
@@ -344,6 +362,7 @@ fn key(package: &Package, root: &BuildRoot) -> String {
 fn is_gone(package: &Package, key: &str) -> bool {
     std::fs::symlink_metadata(helpers::ocaml_absname(&package.path.join(key)))
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        || helpers::wrong(13) && Config::new(&helpers::ocaml_absname(&package.path.join(key))).is_err()
 }
 
 #[cfg(test)]
