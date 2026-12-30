@@ -15,7 +15,7 @@
 
 use super::bridge::to_old::Externals;
 use super::decl::Decls;
-use super::expand::TypeInfo;
+use super::expand::{ABBREV, ALIAS, PRIVATE, TypeInfo};
 use super::foreign::{Named, Origin, declined, is_deprecated};
 use super::graph::{NONE, Ty};
 use super::module::Structure;
@@ -23,8 +23,8 @@ use super::name_table::Name;
 use super::names::{ModulePlace, ModuleTypePlace, TypeTarget};
 use super::same_declaration::{Declarations, Have, HaveException, says_deprecated};
 use super::scope::{
-    Binder, BinderKind, HIDDEN, Key, Namespace, POSITIVE, Resolved, ResolvedKind, Scopes, TableId,
-    UNIT_MASK, UnitSource, WarningKind,
+    Binder, BinderKind, Binders, HIDDEN, Key, Namespace, POSITIVE, Resolved, ResolvedKind, Scopes,
+    TableId, UNIT_MASK, UnitSource, WarningKind,
 };
 use super::segment::{
     EXTENSION_PAYLOAD, ModuleRow, ModuleTypeRow, PathRow, Range, Segment, SignatureKind,
@@ -35,6 +35,7 @@ use super::walk::WalkState;
 use super::walk::typetexp::AnnotState;
 use super::walk::value::arity;
 use super::{Declined, Stop};
+use crate::fast_hash::AHashMap;
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::PrimitiveRepr;
 use crate::types::decl::{PrimKind, PrimitiveDescription};
@@ -118,8 +119,8 @@ impl Level {
     }
 }
 
-/// The item `name` of `table`, or of the unit for [`NONE`]. What is `%%private` is in a
-/// module whose name nobody can write. 1 step, or `Scopes::search`.
+/// The item `name` of `table`, or of the unit for [`NONE`]; a hidden module is none. 1 step,
+/// or `Scopes::search`.
 fn member_of(
     scopes: &Scopes,
     have: Structure,
@@ -129,7 +130,9 @@ fn member_of(
 ) -> Option<Resolved> {
     let key = Key::new(name, namespace);
     if table == NONE {
-        return scopes.declared_in(have, key).map(Resolved::binder);
+        let found = scopes.declared_in(have, key);
+        let shown = found.filter(|found| scopes.binders.used[found.0 as usize] & HIDDEN == 0);
+        return shown.map(Resolved::binder);
     }
     let table = TableId(table);
     let row = scopes.search(table, key)?;
@@ -144,6 +147,24 @@ const NAMED_TYPE: u32 = NONE - 2;
 
 /// In [`Includes::pairs`]: two modules of a module type of which one is an alias.
 const ONE_ALIAS: u32 = NONE - 3;
+
+/// How a module or module type of the unit stands to its hidden modules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Behind {
+    No,
+    /// In one, or one itself.
+    Inside,
+    /// An alias or a name that leads through one.
+    Through,
+}
+
+/// The path of a module that no hidden one is on, or none that is an alias or comes before
+/// one: what it leads to says the rest.
+const SHOWN: u32 = 0;
+
+/// The path of a module in a hidden one, or of that itself, with no alias on it: what is in
+/// it is what it declares.
+const DIRECT: u32 = 1;
 
 /// A [`Level`] whose items are being compared.
 #[derive(Clone, Copy)]
@@ -359,7 +380,7 @@ fn named_by(tables: &mut Tables<'_>, at: [u32; 2]) -> Result<Option<[u32; 2]>, S
     let place = scopes.published_place(unit, parent, &mut **units);
     let place = place.map_err(|error| Stop::Declined(declined(error.kind)))?;
     let (of, signature) = match place {
-        ModulePlace::Own(_) => unreachable!("a path of another unit"),
+        ModulePlace::Own(_) | ModulePlace::Hidden(_) => unreachable!("a path of another unit"),
         ModulePlace::Unit(of) => (of, 0),
         ModulePlace::Declared { unit: of, row } => {
             let pools = &scopes.units[of as usize].segment.signature;
@@ -378,8 +399,8 @@ fn named_by(tables: &mut Tables<'_>, at: [u32; 2]) -> Result<Option<[u32; 2]>, S
 }
 
 /// Where the module type `at` ([`declared_at`]) leads to. The cost of
-/// `Scopes::module_type_place`.
-fn place_at(tables: &mut Tables<'_>, at: [u32; 2]) -> Result<ModuleTypePlace, Stop> {
+/// `Scopes::module_type_place`. That of a name of the unit itself says [`Includes::place_at`].
+fn followed_at(tables: &mut Tables<'_>, at: [u32; 2]) -> Result<ModuleTypePlace, Stop> {
     let Tables { scopes, units, .. } = tables;
     let [unit, row] = at;
     let place = if unit == NONE {
@@ -544,9 +565,16 @@ pub struct Includes {
     given_places: Vec<[u32; 3]>,
     /// The unit's first binder.
     first: u32,
-    /// The hidden modules of the unit (`rescript_hide`, compiler/ml/typemod.ml:58), each as
-    /// the binders in it with its own last, once an alias was asked for.
-    hidden: Option<Vec<[u32; 2]>>,
+    /// By binder, from the unit's first on, how it stands to the hidden modules of the unit;
+    /// empty for a unit without one. [`Includes::hide`].
+    behind: Vec<Behind>,
+    /// The types that are abstract meanwhile, and what they were.
+    hidden_rows: Vec<(u32, TypeInfo)>,
+    /// By instance: the path at which its module stops, or [`SHOWN`].
+    stopped: Vec<u32>,
+    /// The paths that stop at a hidden module, numbered above [`DIRECT`]: the path before the last
+    /// component, and the unit and declaration of that. The first is an alias.
+    hidden_paths: AHashMap<(u32, [u32; 2]), u32>,
     /// By binder, from the unit's first on: its place among the runtime items of its
     /// structure, or [`NONE`].
     positions: Vec<u32>,
@@ -579,7 +607,10 @@ impl Includes {
             units,
             given_places,
             first,
-            hidden,
+            behind,
+            hidden_rows,
+            stopped,
+            hidden_paths,
             positions,
             places,
             externals,
@@ -601,7 +632,10 @@ impl Includes {
         units.clear();
         given_places.clear();
         *first = 0;
-        *hidden = None;
+        behind.clear();
+        debug_assert!(hidden_rows.is_empty(), "shown again");
+        stopped.clear();
+        hidden_paths.clear();
         positions.clear();
         places.clear();
         externals.clear();
@@ -628,6 +662,20 @@ impl Includes {
         want: Wanted,
     ) -> Result<(), Stop> {
         self.reset();
+        self.first = have.first;
+        self.hide(tables);
+        let answer = self.include_shown(tables, have, want);
+        self.show(tables.c);
+        answer
+    }
+
+    /// [`Includes::include`] once nothing leads through a hidden module.
+    fn include_shown(
+        &mut self,
+        tables: &mut Tables<'_>,
+        have: Structure,
+        want: Wanted,
+    ) -> Result<(), Stop> {
         self.pair(tables, have, want)?;
         self.positions
             .resize((tables.scopes.binders.len() - have.first) as usize, NONE);
@@ -707,79 +755,206 @@ impl Includes {
         Ok(())
     }
 
-    /// Whether the module `have` is an alias whose path starts at a hidden module, or goes on
-    /// to one through other aliases: the signature that is compared does not have it, and
-    /// `Env.normalize_path` stops there (compiler/ml/includemod.ml:208, 226). O(1) for a unit
-    /// without a hidden module, once the modules are listed (1 step each, and a sort of those). Else 1 step an alias on the way
-    /// and a module of its path, each once, and a search in the hidden ones.
-    fn leads_through_hidden(&mut self, tables: &Tables<'_>, have: Resolved) -> bool {
-        let ResolvedKind::Binder(have) = have.kind() else {
-            return false;
-        };
-        let binders = &tables.scopes.binders;
-        let hidden = self.hidden.get_or_insert_with(|| {
-            let ended = &tables.w.ended;
-            let all = tables.w.modules.iter().chain(&ended.modules);
-            let hidden = all.filter(|module| {
-                #[cfg(test)]
-                super::steps::tick();
-                binders.used[module.0 as usize] & HIDDEN != 0
-            });
-            let runs = hidden.map(|&Binder(module)| {
-                let first = match binders.kind[module as usize] {
-                    BinderKind::Module => {
-                        let table = binders.payload[module as usize];
-                        let structures = &ended.structures;
-                        let at = structures.partition_point(|row| row.table.0 < table);
-                        structures[at].first_binder
-                    }
-                    _ => module,
-                };
-                [first, module]
-            });
-            // One inside of another is no run of its own.
-            let mut runs: Vec<[u32; 2]> = runs.collect();
-            runs.sort_unstable();
-            runs.dedup_by(|inner, outer| inner[1] <= outer[1]);
-            runs
-        });
+    /// Nothing leads through a hidden module of the unit (`rescript_hide`,
+    /// compiler/ml/typemod.ml:58) while the unit is compared: OCaml compares in the
+    /// environment of the signature, which does not have it (compiler/ml/includemod.ml:280).
+    /// A type in one is abstract until [`Includes::show`], and so is one spelled through an
+    /// alias that is one or is in one; [`Includes::behind`] says it of modules and module
+    /// types.
+    ///
+    /// Cost: O(1) for a unit without a hidden module. Else 1 step a binder, an instance and a
+    /// type spelled through an alias.
+    fn hide(&mut self, tables: &mut Tables<'_>) {
+        let hidden = &tables.scopes.hidden_modules;
         if hidden.is_empty() {
-            return false;
+            return;
         }
-        // A module comes after those it leads to: the last one first, and each is taken once.
-        let instances = &tables.st.foreign.instances;
-        let names = &tables.w.alias_names;
-        let mut way = std::collections::BinaryHeap::from([have.0]);
-        while let Some(at) = way.pop() {
+        let binders = &tables.scopes.binders;
+        // The binders in each, with its own last. Of those in one another the outermost.
+        let mut runs: Vec<[u32; 2]> = Vec::new();
+        for &Binder(module) in hidden {
             #[cfg(test)]
             super::steps::tick();
-            while way.peek() == Some(&at) {
-                way.pop();
-            }
-            let run = hidden.partition_point(|run| run[0] <= at);
-            if run > 0 && at <= hidden[run - 1][1] {
-                return true;
-            }
-            if binders.kind[at as usize] != BinderKind::ModuleAlias {
-                continue;
-            }
-            if let ResolvedKind::Binder(target) = Resolved(binders.payload[at as usize]).kind() {
-                way.push(target.0);
-            }
-            if let Ok(name) = names.binary_search_by_key(&at, |row| row.0) {
-                let instance = instances.instances[names[name].1 as usize];
-                let mut row = instances.modules[instance.module as usize];
-                while row.parent != NONE {
-                    #[cfg(test)]
-                    super::steps::tick();
-                    row = instances.modules[row.parent as usize];
+            let first = match binders.kind[module as usize] {
+                BinderKind::Module => {
+                    let table = binders.payload[module as usize];
+                    let structures = &tables.w.ended.structures;
+                    let at = structures.partition_point(|row| row.table.0 < table);
+                    structures[at].first_binder
                 }
-                if row.unit == NONE {
-                    way.push(row.item);
-                }
+                _ => module,
+            };
+            while runs.last().is_some_and(|inner| inner[0] >= first) {
+                runs.pop();
+            }
+            runs.push([first, module]);
+        }
+        let unit = binders.len() as usize - self.first as usize;
+        self.behind.resize(unit, Behind::No);
+        for [first, module] in runs {
+            for binder in first..=module {
+                #[cfg(test)]
+                super::steps::tick();
+                self.behind[(binder - self.first) as usize] = Behind::Inside;
             }
         }
-        false
+        // A path comes after those of the modules on it, as they are written.
+        let foreign = &tables.st.foreign;
+        for row in &foreign.instances.instances {
+            #[cfg(test)]
+            super::steps::tick();
+            let around = match row.outer {
+                NONE => SHOWN,
+                outer => self.stopped[outer as usize],
+            };
+            let module = foreign.instances.modules[row.module as usize];
+            let own = module.unit == NONE;
+            let stopped = if around > DIRECT {
+                self.hidden_path(around, [module.unit, module.item])
+            } else if own {
+                self.stops_module(binders, tables.w, module.item)
+            } else {
+                SHOWN
+            };
+            self.stopped.push(stopped);
+        }
+        let mut types: Vec<(u32, u32)> = Vec::new();
+        for at in 0..self.behind.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let binder = self.first + at as u32;
+            let payload = binders.payload[binder as usize];
+            match binders.kind[binder as usize] {
+                BinderKind::Type if self.behind[at] == Behind::Inside => {
+                    types.push((payload, NONE));
+                }
+                BinderKind::ModuleAlias | BinderKind::ModuleTypeName
+                    if self.behind[at] == Behind::No
+                        && (self.leads_through_hidden(Resolved(payload))
+                            || self.written(tables.w, binder) != SHOWN) =>
+                {
+                    self.behind[at] = Behind::Through;
+                }
+                _ => {}
+            }
+        }
+        // The first type of a path, by the path.
+        let mut first: AHashMap<u32, u32> = AHashMap::default();
+        let own = foreign.own.rows.iter();
+        let own = own.map(|row| (row.instance, [NONE, row.declared], row.type_index));
+        let other = foreign.rows.iter();
+        let other = other.map(|row| (row.instance, [row.unit, row.declaration], row.type_index));
+        for (instance, declared, type_index) in own.chain(other) {
+            #[cfg(test)]
+            super::steps::tick();
+            let around = match instance {
+                NONE => SHOWN,
+                instance => self.stopped[instance as usize],
+            };
+            if around != SHOWN {
+                let one = match around {
+                    DIRECT => declared[1],
+                    _ => {
+                        let path = self.hidden_path(around, declared);
+                        *first.entry(path).or_insert(type_index)
+                    }
+                };
+                types.push((type_index, if one == type_index { NONE } else { one }));
+            }
+        }
+        for (at, same) in types {
+            let row = &mut tables.c.types.rows[at as usize];
+            self.hidden_rows.push((at, *row));
+            row.manifest = same;
+            row.flags &= !(ABBREV | PRIVATE | ALIAS);
+            if same != NONE {
+                row.flags |= ALIAS;
+            }
+        }
+        if !self.hidden_rows.is_empty() {
+            tables.c.cleanup_abbrev();
+        }
+    }
+
+    /// Where the path stops that the alias `binder`, or the modules in the path that the name
+    /// of a module type `binder`, is written with: a row of [`Includes::stopped`], [`SHOWN`]
+    /// when no alias is on it. One binary search.
+    fn written(&self, w: &WalkState, binder: u32) -> u32 {
+        let names = &w.alias_names;
+        let at = names.binary_search_by_key(&binder, |row| row.0);
+        at.map_or(SHOWN, |at| self.stopped[names[at].1 as usize])
+    }
+
+    /// Where the path of module `binder` of the unit stops, that no path comes before. One
+    /// binary search.
+    fn stops_module(&mut self, binders: &Binders, w: &WalkState, binder: u32) -> u32 {
+        let is_alias = binders.kind[binder as usize] == BinderKind::ModuleAlias;
+        if self.is_inside(binder) {
+            return match is_alias {
+                true => self.hidden_path(SHOWN, [NONE, binder]),
+                false => DIRECT,
+            };
+        }
+        let written = self.written(w, binder);
+        if written != SHOWN || !is_alias {
+            return written;
+        }
+        match Resolved(binders.payload[binder as usize]).kind() {
+            // An alias would be on the path as it is written.
+            ResolvedKind::Binder(target) if self.is_behind(target.0) => DIRECT,
+            _ => SHOWN,
+        }
+    }
+
+    /// The path of `item`, a unit and what it declares, in the module of path `around`.
+    /// Amortized O(1).
+    fn hidden_path(&mut self, around: u32, item: [u32; 2]) -> u32 {
+        let around = if around == DIRECT { SHOWN } else { around };
+        let next = self.hidden_paths.len() as u32 + DIRECT + 1;
+        *self.hidden_paths.entry((around, item)).or_insert(next)
+    }
+
+    /// Whether `binder` is a hidden module of the unit, or in one. O(1).
+    fn is_inside(&self, binder: u32) -> bool {
+        self.behind[(binder - self.first) as usize] == Behind::Inside
+    }
+
+    /// The end of [`Includes::hide`]. An expansion that was kept meanwhile is one still: a
+    /// type of two spellings leads to its first. 1 step a type.
+    fn show(&mut self, c: &mut Checker) {
+        for (at, row) in self.hidden_rows.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            c.types.rows[at as usize] = row;
+        }
+    }
+
+    /// Whether the module or module type `binder` is in a hidden module, or leads through
+    /// one: `Env.normalize_path` stops there (compiler/ml/env.ml:991-1019). O(1).
+    fn is_behind(&self, binder: u32) -> bool {
+        let at = binder.checked_sub(self.first);
+        let behind = at.and_then(|at| self.behind.get(at as usize));
+        behind.is_some_and(|&behind| behind != Behind::No)
+    }
+
+    /// [`Includes::is_behind`] of a module that is compared.
+    fn leads_through_hidden(&self, have: Resolved) -> bool {
+        matches!(have.kind(), ResolvedKind::Binder(have) if self.is_behind(have.0))
+    }
+
+    /// Where module type `binder` of the unit, a name that is [`Includes::is_behind`], stops:
+    /// its path, when that goes through a hidden module as it is written, and no other name
+    /// comes before that. Two are one when the aliases on them that are shown lead to one
+    /// (`Env.normalize_path_prefix None`, compiler/ml/includemod.ml:270). One binary search.
+    fn stops_at(&mut self, tables: &Tables<'_>, binder: u32) -> Option<u32> {
+        if !self.is_behind(binder) {
+            return None;
+        }
+        let around = self.written(tables.w, binder);
+        let target = Resolved(tables.scopes.binders.payload[binder as usize]);
+        let item = declared_at(tables.scopes, target);
+        let stops = around != SHOWN || item[0] == NONE && self.is_inside(item[1]);
+        stops.then(|| self.hidden_path(around, item))
     }
 
     /// Two aliases (compiler/ml/includemod.ml:204-228): whether they lead to one module. A
@@ -799,7 +974,7 @@ impl Includes {
             unreachable!("`WANTED_ALIAS`")
         };
         let is_alias = self.open.len() > 1 || is_alias(tables.scopes, own);
-        let same = is_alias && !self.leads_through_hidden(tables, own) && {
+        let same = is_alias && !self.leads_through_hidden(own) && {
             let Tables { scopes, units, .. } = tables;
             let have = scopes.module_place(own, &mut **units);
             let want = scopes.published_place(pair.unit, path, &mut **units);
@@ -842,7 +1017,7 @@ impl Includes {
     /// `modtype_infos` (compiler/ml/includemod.ml:410-424) when one of the two is a name or
     /// abstract. Any is included in one that is abstract, and that in itself alone; two
     /// names are equal when they lead to one module type. `declaration` is the wanted row
-    /// of `SignaturePools::modules`. Cost: `Scopes::module_type_place` of both.
+    /// of `SignaturePools::modules`. Cost: [`Includes::place_at`] of both.
     fn named_type(
         &mut self,
         tables: &mut Tables<'_>,
@@ -853,11 +1028,7 @@ impl Includes {
         let (item, own) = (pair.item, pair.have.item());
         let pools = &pair.segment.signature;
         let module_type = pools.modules[declaration as usize].module_type;
-        let Tables { scopes, units, .. } = tables;
-        let place = |place: Result<ModuleTypePlace, super::names::PathError>| {
-            place.map_err(|error| Stop::Declined(declined(error.kind)))
-        };
-        let have = place(scopes.module_type_place(own, &mut **units))?;
+        let have = self.place_at(tables, declared_at(tables.scopes, own))?;
         let refused = Mismatch::ModuleType { have: own, item };
         if reverse {
             // Nothing is asked by one that is abstract. One that is written out was found
@@ -878,13 +1049,15 @@ impl Includes {
             // It is written out, and the other is abstract.
             return Err(self.refuse(refused));
         };
-        let want = place(scopes.published_type_place(pair.unit, path, &mut **units))?;
+        let Tables { scopes, units, .. } = tables;
+        let want = scopes.published_type_place(pair.unit, path, &mut **units);
+        let want = want.map_err(|error| Stop::Declined(declined(error.kind)))?;
         let want = match want.place {
             // A module type of the wanted signature is the one the unit has for it.
             ModulePlace::Declared { unit, row } if unit == pair.unit => {
                 let own = self.paired_modules[row as usize];
                 debug_assert_ne!(own, NONE, "the name comes after its module type");
-                place(scopes.module_type_place(Resolved(own), &mut **units))?
+                self.place_at(tables, declared_at(tables.scopes, Resolved(own)))?
             }
             _ => want,
         };
@@ -992,6 +1165,33 @@ impl Includes {
         c.cleanup_abbrev();
     }
 
+    /// Where the module type `at` ([`declared_at`]) leads to, which is nowhere through a
+    /// hidden module. The cost of [`followed_at`], or 1 step a name of the unit on the way
+    /// and [`Includes::stops_at`].
+    fn place_at(&mut self, tables: &mut Tables<'_>, at: [u32; 2]) -> Result<ModuleTypePlace, Stop> {
+        let [unit, mut binder] = at;
+        if unit != NONE || !self.is_behind(binder) {
+            return followed_at(tables, at);
+        }
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            if let Some(path) = self.stops_at(tables, binder) {
+                return Ok(ModuleTypePlace {
+                    place: ModulePlace::Hidden(path),
+                    items: NONE,
+                });
+            }
+            binder = tables.scopes.binders.payload[binder as usize];
+        }
+    }
+
+    /// Whether the module type `at` ([`declared_at`]) is a name that goes through a hidden
+    /// module as it is written. [`Includes::stops_at`].
+    fn stops(&mut self, tables: &Tables<'_>, at: [u32; 2]) -> bool {
+        at[0] == NONE && self.stops_at(tables, at[1]).is_some()
+    }
+
     /// Reversed, whether the module type `own` of the unit, a name, leads to its wanted one,
     /// `modules` row `declaration`, by what the wanted names say. Two that are written out
     /// were found equal the other way. Cost: 1 step a name on the way, each with a binary
@@ -1002,18 +1202,31 @@ impl Includes {
         own: Resolved,
         declaration: u32,
     ) -> Result<bool, Stop> {
-        let Some(mut at) = named_by(tables, declared_at(tables.scopes, own))? else {
-            return Ok(true);
-        };
+        let mut at = declared_at(tables.scopes, own);
+        let stops = self.stops(tables, at);
+        if !stops {
+            match named_by(tables, at)? {
+                Some(next) => at = next,
+                None => return Ok(true),
+            }
+        }
         let have = loop {
+            // Its own path, whatever the wanted one of its name is.
+            if stops {
+                break self.place_at(tables, at)?;
+            }
             #[cfg(test)]
             super::steps::tick();
             if let Some(row) = self.turned_name(at) {
                 break self.wanted_name(tables, row)?;
             }
-            match named_by(tables, at)? {
+            let next = match self.stops(tables, at) {
+                true => None,
+                false => named_by(tables, at)?,
+            };
+            match next {
                 Some(next) => at = next,
-                None => break place_at(tables, at)?,
+                None => break self.place_at(tables, at)?,
             }
         };
         let want = self.wanted_name(tables, declaration)?;
@@ -1032,7 +1245,7 @@ impl Includes {
     /// Where the wanted module type `row` leads to by the wanted names: outside of the
     /// module type that is compared, to what the unit has for it.
     fn wanted_name(&mut self, tables: &mut Tables<'_>, row: u32) -> Result<ModuleTypePlace, Stop> {
-        let found = place_at(tables, [self.unit, row])?;
+        let found = followed_at(tables, [self.unit, row])?;
         let ModulePlace::Declared { unit, row } = found.place else {
             return Ok(found);
         };
@@ -1043,7 +1256,7 @@ impl Includes {
         let at = declared_at(tables.scopes, own);
         match self.turned_name(at) {
             Some(_) => Ok(found),
-            None => place_at(tables, at),
+            None => self.place_at(tables, at),
         }
     }
 
@@ -1393,7 +1606,7 @@ impl Includes {
                                 inner = ONE_ALIAS;
                             } else {
                                 inner = self.levels.len() as u32;
-                                let unbound = self.leads_through_hidden(tables, resolved);
+                                let unbound = self.leads_through_hidden(resolved);
                                 let inside = self.level(tables, resolved, signature)?;
                                 self.levels.push(Level {
                                     exact: level.exact,
@@ -1447,6 +1660,7 @@ impl Includes {
                 return Ok(Level::new(table, signature));
             }
             ModulePlace::Unit(unit) => (unit, None),
+            ModulePlace::Hidden(_) => unreachable!("a module type"),
             ModulePlace::Declared { unit, row } => (unit, Some(row)),
         };
         let pools = &scopes.units[unit as usize].segment.signature;
@@ -1489,9 +1703,8 @@ impl Includes {
                 return Err(Stop::Declined(Declined::ModuleType));
             }
         };
-        let Tables { scopes, units, .. } = tables;
-        let own = scopes.module_type_place(have, &mut **units);
-        let own = own.map_err(|error| Stop::Declined(declined(error.kind)))?;
+        let own = self.place_at(tables, declared_at(tables.scopes, have))?;
+        let scopes = &mut *tables.scopes;
         if own.items == NONE {
             return Ok(None);
         }

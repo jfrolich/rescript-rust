@@ -124,6 +124,9 @@ pub enum ModulePlace {
     Unit(u32),
     /// A `signature.modules` row of `unit` that is no alias.
     Declared { unit: u32, row: u32 },
+    /// Nothing, for a module type whose name in this unit goes through a hidden module when
+    /// the unit is compared with its interface: a path of `Includes::hidden_paths`.
+    Hidden(u32),
 }
 
 /// What the name of a module type leads to once every name is followed: two are one module

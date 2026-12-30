@@ -3,11 +3,12 @@
 //! implementation.
 
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
+use super::expand::ExpandMode;
 use super::graph::NONE;
 use super::include::{How, Included, Includes, Mismatch, Tables, Wanted};
 use super::module::Structure;
 use super::name_table::Name;
-use super::scope::{POSITIVE, Resolved, ResolvedKind, Scopes, USED};
+use super::scope::{BinderKind, POSITIVE, Resolved, ResolvedKind, Scopes, USED};
 use super::unit::Unit;
 use super::walk::ErrorKind;
 use super::{Stop, steps};
@@ -54,6 +55,15 @@ fn included<T>(
         log: worker.scopes.frozen.log,
         first: worker.scopes.frozen.binders,
     };
+    let types = worker.c.types.rows.clone();
+    // Expansions that the walk may leave behind.
+    for at in whole.first as usize..worker.scopes.binders.used.len() {
+        if worker.scopes.binders.kind[at] == BinderKind::Let {
+            let scheme = worker.scopes.binders.payload[at];
+            let ty = worker.w.schemes[scheme as usize].ty;
+            let _expanded = worker.c.expand_head(ty, ExpandMode::Safe);
+        }
+    }
     let mut tables = Tables {
         c: &mut worker.c,
         scopes: &mut worker.scopes,
@@ -69,6 +79,8 @@ fn included<T>(
         signature,
     };
     let answer = includes.include(&mut tables, whole, want);
+    // What is abstract meanwhile is what it was.
+    assert_eq!(side.worker.c.types.rows[..types.len()], types, "{have}");
     let read = read(side, &includes);
     side.worker.reset();
     assert_eq!(side.worker.st.foreign.live(), 0, "{have}");
@@ -716,6 +728,22 @@ fn a_value_names_the_types_of_the_structure() {
     assert_eq!(shown(&mut side_of(f), other), "differs f");
     let hidden = "type t = int\ntype u = t\nlet f = (x: u) => x";
     assert_eq!(shown(&mut side_of(f), hidden), "= f@0");
+}
+
+/// A hidden module is none of the structure, and its types are abstract no longer than the
+/// two are compared.
+#[test]
+fn a_hidden_module_is_missing() {
+    let hidden = "@internal.local module A = {type u = int}\nmodule B = A";
+    assert_eq!(shown(&mut side_of("module A = {}"), hidden), "missing 1");
+    let array = "@internal.local module A = {type g<'a> = array<'a>}\nlet x: A.g<int> = [1]";
+    assert_eq!(shown(&mut side_of("let x = [1]"), array), "differs x");
+    let types = format!("{hidden}\ntype t = B.u\nlet x: A.u = 1");
+    assert_eq!(shown(&mut side_of("let x = 1"), &types), "differs x");
+    assert_eq!(
+        shown(&mut side_of("let y = 1"), &(types + "\nlet y = 2")),
+        "y@2"
+    );
 }
 
 /// Warning 3 for what the structure deprecates and the signature does not, before the

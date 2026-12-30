@@ -2722,6 +2722,764 @@ fn an_alias_of_a_hidden_module_is_not_included() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Nothing leads through a hidden module when a unit is compared with its interface: no type,
+/// module type or module in it or behind an alias of it is what it is outside
+/// (compiler/ml/includemod.ml:280). A path is itself, by whatever alias that is shown it is
+/// written, and a hidden module that is wanted is missing. The verdicts are OCaml's.
+/// The new checker alone: a debug build of today's stops at an alias of a hidden module ("an
+/// alias has components of its own", types/typecore.rs).
+#[test]
+fn nothing_expands_through_a_hidden_module() {
+    let module = "@internal.local module A = {type u = int\ntype w = K | L(int)\ntype b\nmodule type T = {let x: int}\nmodule type N = T\nmodule type Q = Dep.Z\nmodule C = {type q = string\nmodule type T = {let x: int}}\nmodule D = C\nmodule I = Dep\nlet z: u = 1\nexternal mk: int => b = \"%identity\"}\n";
+    let alias = "@internal.local module A = Dep\n";
+    let more = "@internal.local module A = {type u = int\ntype v = {a: int}\ntype w = K | L(int)\ntype b\nmodule type T = {let x: int}\nmodule type N = T\nmodule C = {let y = 1\ntype q = string\nmodule type T = {let x: int}}\nexception E(int)\nlet z: u = 1\nexternal mk: int => b = \"%identity\"}\n";
+    let wide = "@internal.local module A = {type u = int\ntype p = private int\ntype g<'a> = array<'a>\ntype g2<'a> = g<'a>\ntype i = [#a]\ntype q = private [> #a]\nmodule type T = {let x: int}\nmodule type N = T\nexternal mk: int => p = \"%identity\"\nexternal mo: int => i = \"%identity\"}\n";
+    let mut wrong = Vec::new();
+    for (hidden, interface, body, expected) in [
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module type R = A.T\nmodule type S = A.T",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module B = A\nmodule type R = A.T\nmodule type S = B.T",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module B = A\nmodule type R = B.T\nmodule type S = A.T",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module type R = A.T\nmodule type S = A.N",
+            Refused,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module type R = A.C.T\nmodule type S = A.D.T",
+            Refused,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module B = A\nmodule type R = A.D.T\nmodule type S = B.D.T",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module type R = A.C.T\nmodule type S = A.T",
+            Refused,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module B = A.D\nmodule type R = A.D.T\nmodule type S = B.T",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module B = A.C\nmodule type R = A.D.T\nmodule type S = B.T",
+            Refused,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module B = A.C\nmodule type R = A.C.T\nmodule type S = B.T",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module type R = A.I.S\nmodule type S = Dep.S",
+            Refused,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module type R = A.I.S\nmodule type S = A.I.S",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module B = A.I\nmodule type R = B.S\nmodule type S = A.I.S",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "open A\nmodule type R = T\nmodule type S = A.T",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type S = R",
+            "module type R = A.Q\nmodule type S = A.Q",
+            Accepted,
+        ),
+        (module, "module type S", "module type S = A.Q", Accepted),
+        (module, "module type S = {}", "module type S = A.Q", Refused),
+        (
+            alias,
+            "module type R\nmodule type S = R",
+            "module type R = A.S\nmodule type S = A.S",
+            Accepted,
+        ),
+        (
+            alias,
+            "module type R\nmodule type S = R",
+            "module type R = A.S\nmodule type S = Dep.S",
+            Refused,
+        ),
+        (
+            alias,
+            "module type S = Dep.S",
+            "module type S = A.S",
+            Refused,
+        ),
+        (
+            alias,
+            "module type S = Dep.Z",
+            "module type S = A.Z",
+            Refused,
+        ),
+        (
+            alias,
+            "module type R\nmodule type S = R",
+            "module type R = A.I.S\nmodule type S = A.I.S",
+            Accepted,
+        ),
+        (
+            alias,
+            "module type R\nmodule type S = R",
+            "module type R = A.I.S\nmodule type S = Dep.I.S",
+            Refused,
+        ),
+        (
+            alias,
+            "module type R\nmodule type S = R",
+            "module type R = A.J.S\nmodule type S = A.I.S",
+            Refused,
+        ),
+        (
+            alias,
+            "module type R\nmodule type S = R",
+            "module B = A\nmodule type R = B.J.S\nmodule type S = A.J.S",
+            Accepted,
+        ),
+        (
+            alias,
+            "module type R\nmodule type S = R",
+            "module B = A.I\nmodule type R = B.S\nmodule type S = A.I.S",
+            Accepted,
+        ),
+        (
+            "",
+            "module type R\nmodule type S = R",
+            "@internal.local module A = Dep\n@internal.local module A2 = Dep\nmodule type R = A.S\nmodule type S = A2.S",
+            Refused,
+        ),
+        (
+            "",
+            "module type R\nmodule type S = R",
+            "@internal.local module A = Dep\n@internal.local module A2 = A\nmodule type R = A.S\nmodule type S = A2.S",
+            Refused,
+        ),
+        (
+            alias,
+            "module type R\nmodule type S = R",
+            "open A\nmodule type R = S\nmodule type S = Dep.S",
+            Refused,
+        ),
+        (
+            alias,
+            "module type R\nmodule type S = R",
+            "open A\nmodule type R = Z\nmodule type S = A.Z",
+            Accepted,
+        ),
+        (
+            "",
+            "module type R\nmodule type S = R",
+            "module type V = {let x: int}\nmodule type R = V\nmodule type S = R",
+            Accepted,
+        ),
+        (
+            module,
+            "module type M = {module type S}",
+            "module type M = {module type S = A.T}",
+            Refused,
+        ),
+        (
+            module,
+            "module type R\nmodule type M = {module type S = R}",
+            "module type R = A.T\nmodule type M = {module type S = A.T}",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type M = {module type S = R\nmodule type P = S}",
+            "module type R = A.T\nmodule type M = {module type S = A.T\nmodule type P = A.T}",
+            Accepted,
+        ),
+        (
+            module,
+            "module type R\nmodule type M = {module type S = R\nmodule type P = S}",
+            "module type R = A.T\nmodule type M = {module type S = A.T\nmodule type P = A.C.T}",
+            Refused,
+        ),
+        (
+            module,
+            "type t\nlet x: t",
+            "module B = A\ntype t = A.u\nlet x: B.u = 1",
+            Accepted,
+        ),
+        (
+            module,
+            "type t\nlet x: t",
+            "module B = A\ntype t = A.w\nlet x = B.K",
+            Accepted,
+        ),
+        (
+            module,
+            "type t\nlet x: t",
+            "module B = A\ntype t = B.u\nlet x: B.u = 1",
+            Accepted,
+        ),
+        (
+            module,
+            "type t\nlet x: t",
+            "open A\ntype t = A.u\nlet x: u = 1",
+            Accepted,
+        ),
+        (
+            module,
+            "type t\nlet x: t",
+            "type t = A.D.q\nlet x: A.C.q = \"\"",
+            Refused,
+        ),
+        (
+            module,
+            "type t\nlet x: t",
+            "type t = A.D.q\nlet x: A.D.q = \"\"",
+            Accepted,
+        ),
+        (
+            module,
+            "type t\nlet x: t",
+            "module B = A.C\ntype t = B.q\nlet x: A.C.q = \"\"",
+            Accepted,
+        ),
+        (
+            alias,
+            "type t\nlet x: t",
+            "type t = A.t\nlet x: A.t = 1",
+            Accepted,
+        ),
+        (
+            alias,
+            "type t\nlet x: t",
+            "type t = A.t\nlet x: Dep.t = 1",
+            Refused,
+        ),
+        (alias, "type t = Dep.t", "type t = A.t", Refused),
+        (alias, "type t = Dep.v", "type t = A.v", Refused),
+        (alias, "let x: Dep.v", "let x = A.V", Refused),
+        (alias, "let x: Dep.t", "let x: A.t = 1", Refused),
+        (alias, "let x: int", "let x: A.t = 1", Refused),
+        (alias, "let x: Dep.t", "let x = A.k", Refused),
+        (alias, "let x: Dep.t", "open A\nlet x = k", Refused),
+        (alias, "let x: Dep.t", "open A\nlet x: t = 1", Refused),
+        (
+            alias,
+            "let x: Dep.t",
+            "module B = A.I\nlet x: B.t = 1",
+            Refused,
+        ),
+        (
+            alias,
+            "type t = Dep.v = V | W(int)",
+            "type t = A.v = V | W(int)",
+            Refused,
+        ),
+        (
+            alias,
+            "type t = V | W(int)",
+            "type t = A.v = V | W(int)",
+            Accepted,
+        ),
+        (
+            module,
+            "type t = K | L(int)",
+            "type t = A.w = K | L(int)",
+            Accepted,
+        ),
+        (
+            "",
+            "type v = int",
+            "module M = {@internal.local module A = {type u = int\nmodule type T = {let x: int}}\ntype t = A.u\nmodule type S = A.T\nmodule B = A\nlet x: t = 1}\ntype v = M.t",
+            Refused,
+        ),
+        (
+            "",
+            "type v\nlet x: v",
+            "module M = {@internal.local module A = {type u = int\nmodule type T = {let x: int}}\ntype t = A.u\nmodule type S = A.T\nmodule B = A\nlet x: t = 1}\ntype v = M.t\nlet x = M.x",
+            Accepted,
+        ),
+        (
+            "",
+            "module type P = {let x: int}",
+            "module M = {@internal.local module A = {type u = int\nmodule type T = {let x: int}}\ntype t = A.u\nmodule type S = A.T\nmodule B = A\nlet x: t = 1}\nmodule type P = M.S",
+            Refused,
+        ),
+        (
+            "",
+            "module N: {let x: int}",
+            "module M = {@internal.local module A = {type u = int\nmodule type T = {let x: int}}\ntype t = A.u\nmodule type S = A.T\nmodule B = A\nlet x: t = 1}\nmodule N = M",
+            Refused,
+        ),
+        (
+            "",
+            "module W: {}",
+            "module M = {@internal.local module A = Dep\nmodule B = A\nlet y = 1}\nmodule W = M.B",
+            Refused,
+        ),
+        (
+            "",
+            "module W: {}",
+            "module M = {@internal.local module A = Dep\nmodule B = A\nlet y = 1}\nmodule V = M\nmodule W = V.B",
+            Refused,
+        ),
+        (
+            "",
+            "module W: {let y: int}",
+            "module M = {@internal.local module A = Dep\nlet y = 1}\nmodule V = M\nmodule W = V",
+            Accepted,
+        ),
+        (wide, "let x: array<int>", "let x: A.g<int> = [1]", Refused),
+        (wide, "let x: array<int>", "let x: A.g2<int> = [1]", Refused),
+        (
+            wide,
+            "type t\nlet x: t",
+            "module B = A\ntype t = A.g2<int>\nlet x: B.g2<int> = [1]",
+            Accepted,
+        ),
+        (
+            wide,
+            "type t<'a>\nlet x: t<int>",
+            "module B = A\ntype t<'a> = A.g2<'a>\nlet x: B.g2<int> = [1]",
+            Accepted,
+        ),
+        (
+            wide,
+            "type t<'a>\nlet x: t<string>",
+            "module B = A\ntype t<'a> = A.g2<'a>\nlet x: B.g2<int> = [1]",
+            Refused,
+        ),
+        (wide, "type t = private int", "type t = A.p", Refused),
+        (
+            wide,
+            "type t = private int",
+            "type t = private A.p",
+            Refused,
+        ),
+        (wide, "let x: int", "let x: A.p = A.mk(1)", Refused),
+        (
+            wide,
+            "type t = private int\nlet x: t",
+            "type t = private A.p\nlet x = A.mk(1)",
+            Refused,
+        ),
+        (
+            wide,
+            "type t = private int",
+            "type t = private A.u",
+            Refused,
+        ),
+        (wide, "type t = private [> #a]", "type t = A.q", Refused),
+        (
+            wide,
+            "module type Q\nmodule type X = {module type S = Q}",
+            "module type Q = A.T\nmodule type R = A.T\nmodule type X = {module type S = R}",
+            Accepted,
+        ),
+        (
+            wide,
+            "module type Q\nmodule type X = {module type S = Q}",
+            "module type Q = A.N\nmodule type R = A.N\nmodule type X = {module type S = R}",
+            Accepted,
+        ),
+        (
+            wide,
+            "module type Q\nmodule type X = {module type S = Q}",
+            "module type Q = A.N\nmodule type R = A.T\nmodule type X = {module type S = R}",
+            Refused,
+        ),
+        (
+            wide,
+            "module type Q\nmodule type X = {module type S = Q}",
+            "module type Q = A.T\nmodule type R = A.T\nmodule type R2 = R\nmodule type X = {module type S = R2}",
+            Accepted,
+        ),
+        (
+            wide,
+            "module type X = {module type S = {let x: int}}",
+            "module type R = A.T\nmodule type X = {module type S = R}",
+            Refused,
+        ),
+        (
+            wide,
+            "module type X = {module type S = {let x: int}}",
+            "module type R = A.T\nmodule type R2 = R\nmodule type X = {module type S = R2}",
+            Refused,
+        ),
+        (
+            wide,
+            "let f: array<int> => array<int>",
+            "let f = (x: A.g<int>) => {let y: array<int> = x\ny}",
+            Refused,
+        ),
+        (
+            wide,
+            "let f: array<int> => array<int>",
+            "let f = (x: A.g2<int>) => {let y: array<int> = x\ny}",
+            Refused,
+        ),
+        (
+            wide,
+            "type b<'a> = {mutable v: 'a}\nlet x: b<array<int>>",
+            "type b<'a> = {mutable v: 'a}\nlet x: b<A.g<int>> = {v: [1]}",
+            Refused,
+        ),
+        (
+            wide,
+            "let f: int => int",
+            "let f = (x: A.u) => {let y: int = x\ny}",
+            Refused,
+        ),
+        (
+            wide,
+            "let f: array<int> => array<int>",
+            "external k: (A.g<int>, array<int>) => int = \"k\"\nlet f = x => {let y: array<int> = x\nlet z: A.g<int> = x\nlet w = [x, y, z]\ny}",
+            Refused,
+        ),
+        (
+            wide,
+            "let f: (array<int>, int) => int",
+            "let f = (x: A.g<int>, i) => switch x {| [a] => a | _ => i}",
+            Refused,
+        ),
+        (
+            wide,
+            "let f: (array<int>, int) => int",
+            "let f = (x: A.g2<int>, i) => switch x {| [a] => a | _ => i}",
+            Refused,
+        ),
+        (
+            wide,
+            "type b<'a> = {mutable v: 'a}\nlet x: b<array<int>>",
+            "type b<'a> = {mutable v: 'a}\nlet x: b<A.g<int>> = {v: [1]}\nlet _ = (x.v: array<int>)",
+            Refused,
+        ),
+        (
+            wide,
+            "type b<'a> = {mutable v: 'a}\nlet x: b<array<int>>",
+            "type b<'a> = {mutable v: 'a}\nlet x: b<A.g2<int>> = {v: [1]}\nlet _ = {let y: array<int> = x.v\ny}",
+            Refused,
+        ),
+        (
+            wide,
+            "let x: array<int>",
+            "let x: A.g<int> = [1]\nlet _ = switch x {| [a] => a | _ => 0}",
+            Refused,
+        ),
+        (
+            wide,
+            "type b<'a> = {mutable v: 'a}\nlet x: b<int>",
+            "type b<'a> = {mutable v: 'a}\nlet x: b<A.u> = {v: 1}\nlet _ = (x.v: int)",
+            Refused,
+        ),
+        (
+            wide,
+            "let f: array<int> => int",
+            "let f = (x: A.g<int>) => switch x {| [a] => a | _ => 0}\nlet _ = f([1])",
+            Refused,
+        ),
+        (module, "module A: {}", "let x = 1", Refused),
+        (module, "let q: string\nmodule A: {}", "let q = 1", Refused),
+        (module, "module A = Dep", "let x = 1", Refused),
+        (
+            "",
+            "type t = int\nmodule type S = {let x: int}\nlet x: int",
+            "module V = {type u = int\nmodule type T = {let x: int}}\n@internal.local module A = {type u = int}\nmodule B = V\ntype t = B.u\nmodule type S = B.T\nlet x: V.u = 1",
+            Accepted,
+        ),
+        (
+            "",
+            "type t = int\nlet x: int",
+            "%%private(let k = 1)\ntype u = int\ntype t = u\nlet x: t = k",
+            Accepted,
+        ),
+        (
+            module,
+            "let x: int\nlet y: int",
+            "let x: int = 1\nlet y = {let z: A.u = 2\n(z :> int)}",
+            Accepted,
+        ),
+        (
+            module,
+            "let f: int => int",
+            "let f = (x: int) => {let y: A.u = x\ny}",
+            Refused,
+        ),
+        (
+            module,
+            "let f: int => int",
+            "let f = x => {let _: A.u = x\nx}",
+            Refused,
+        ),
+        (
+            module,
+            "let f: int => int",
+            "let f = (x: A.u) => {let _: int = x\nx}",
+            Refused,
+        ),
+        (
+            more,
+            "module type S = {let x: int}",
+            "module type S = A.T",
+            Refused,
+        ),
+        (
+            more,
+            "module type R = {let x: int}",
+            "module type S = A.T\nmodule type R = S",
+            Refused,
+        ),
+        (
+            more,
+            "module type S = {let x: int}",
+            "module type S = A.N",
+            Refused,
+        ),
+        (
+            more,
+            "module type S = {let x: int}",
+            "module type S = A.C.T",
+            Refused,
+        ),
+        (
+            more,
+            "module M: {module type S = {let x: int}}",
+            "module M = {module type S = A.T}",
+            Refused,
+        ),
+        (
+            more,
+            "module type M = {module type S = {let x: int}}",
+            "module type M = {module type S = A.T}",
+            Refused,
+        ),
+        (
+            more,
+            "module type S = {let x: int}",
+            "open A\nmodule type S = T",
+            Refused,
+        ),
+        (more, "module type S", "module type S = A.T", Accepted),
+        (
+            more,
+            "module B: {}\nmodule type S = {let x: int}",
+            "module B = A\nmodule type S = B.T",
+            Refused,
+        ),
+        (
+            more,
+            "module type S = {let x: int}",
+            "module B = A\nmodule type S = B.T",
+            Refused,
+        ),
+        (
+            more,
+            "module type R = {let x: int}\nmodule type S = R",
+            "module type R = {let x: int}\nmodule type S = A.T",
+            Refused,
+        ),
+        (
+            more,
+            "module type R\nmodule type S = R",
+            "module type R = A.T\nmodule type S = A.T",
+            Accepted,
+        ),
+        (
+            more,
+            "module type R\nmodule type S = R",
+            "module type R = A.T\nmodule type S = R",
+            Accepted,
+        ),
+        (more, "type t = int", "type t = A.u", Refused),
+        (more, "type t", "type t = A.u", Accepted),
+        (more, "let x: int", "let x: A.u = 1", Refused),
+        (more, "let x: int", "let x = A.z", Refused),
+        (
+            more,
+            "module M: {let x: int}",
+            "module M = {let x = A.z}",
+            Refused,
+        ),
+        (
+            more,
+            "type t = int\nlet x: t",
+            "type t = A.u\nlet x: t = 1",
+            Refused,
+        ),
+        (
+            more,
+            "type t\nlet x: t",
+            "type t = A.u\nlet x: A.u = 1",
+            Accepted,
+        ),
+        (
+            more,
+            "type t\nlet x: t",
+            "type t = A.w\nlet x = A.K",
+            Accepted,
+        ),
+        (
+            more,
+            "type t\nlet x: t",
+            "type t = A.b\nlet x = A.mk(1)",
+            Accepted,
+        ),
+        (
+            more,
+            "type t = K | L(int)",
+            "type t = A.w = K | L(int)",
+            Accepted,
+        ),
+        (more, "type t = P(int)", "type t = P(A.u)", Refused),
+        (more, "type t = {f: int}", "type t = {f: A.u}", Refused),
+        (more, "exception X(int)", "exception X(A.u)", Refused),
+        (more, "type t = private int", "type t = A.u", Refused),
+        (
+            more,
+            "type t = private int",
+            "type t = private A.u",
+            Refused,
+        ),
+        (more, "type t = string", "type t = A.C.q", Refused),
+        (more, "type t = int", "module B = A\ntype t = B.u", Refused),
+        (
+            more,
+            "type t = string",
+            "module B = A.C\ntype t = B.q",
+            Refused,
+        ),
+        (
+            more,
+            "module B: {}\ntype t = string",
+            "module B = A.C\ntype t = B.q",
+            Refused,
+        ),
+        (
+            more,
+            "let x: array<int>",
+            "let x: array<A.u> = [1]",
+            Refused,
+        ),
+        (
+            more,
+            "module type S = {let x: int}",
+            "module type S = {let x: A.u}",
+            Refused,
+        ),
+        (
+            more,
+            "module type S = {type t = int}",
+            "module type S = {type t = A.u}",
+            Refused,
+        ),
+        (
+            more,
+            "module M: {type t = int}",
+            "module M = {type t = A.u}",
+            Refused,
+        ),
+        (more, "module M: {let y: int}", "module M = A.C", Refused),
+        (more, "type t = [#a]", "type t = A.C.q", Refused),
+        (
+            more,
+            "external f: int => int = \"%identity\"",
+            "external f: A.u => int = \"%identity\"",
+            Refused,
+        ),
+        (
+            more,
+            "let f: int => int",
+            "external f: A.u => int = \"%identity\"",
+            Refused,
+        ),
+        (
+            "",
+            "module M: {type t = int}",
+            "module M = {@internal.local module A = {type u = int}\ntype t = A.u}",
+            Refused,
+        ),
+        (
+            "",
+            "module M: {let x: int}",
+            "module M = {@internal.local module A = {type u = int}\nlet x: A.u = 1}",
+            Refused,
+        ),
+        (
+            "",
+            "module M: {module type S = {let x: int}}",
+            "module M = {@internal.local module A = {module type T = {let x: int}}\nmodule type S = A.T}",
+            Refused,
+        ),
+    ] {
+        let mut library = Library::new(&[]);
+        let interface_of_dep = "type t = int\ntype v = V | W(int)\nlet k: t\nmodule type S = {let x: int}\nmodule type Z\nmodule I: {type t = int\nmodule type S = {let x: int}}\nmodule J = I";
+        library
+            .add_interface("Dep", interface_of_dep, &old_options())
+            .expect("accepted");
+        library
+            .add_interface("Case", interface, &old_options())
+            .expect("accepted");
+        let implementation = format!("{hidden}{body}");
+        let (arena, structure) = parsed(&implementation);
+        let unit = Unit {
+            has_interface: true,
+            ..unit_of(&arena, &structure)
+        };
+        let mut side = library.worker();
+        // Twice: the types are what they were after the first time.
+        for _ in 0..2 {
+            let checked = side.worker.check_unit(&unit, &mut side.units);
+            let answer = checked.map(|_| ());
+            side.worker.reset();
+            let same = match expected {
+                Accepted => answer == Ok(()),
+                _ => answer == Err(Stop::Error),
+            };
+            if !same {
+                wrong.push(format!(
+                    "{interface}\n / {implementation}\n  {expected:?} {answer:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A structure has one module of a name, hidden or included ones too, and no exception of it:
 /// a path from the unit leads to one module (`rows::coercion`).
 #[test]
@@ -3694,6 +4452,29 @@ fn compare_steps() {
         let text = text.replace("module M", "module type M");
         steps_of(&text, &text)
     };
+    let lines = |n: u32, line: &dyn Fn(u32) -> String| (0..n).map(line).collect::<String>();
+    // Its types and module types, named by its own path and through aliases of it.
+    let hidden = |n| {
+        let inside = |at| format!("type t{at} = int\nmodule type T{at} = {{}}\n");
+        let named = |at| {
+            format!(
+                "module B{at} = H\ntype a{at} = B{at}.t{at}\nlet x{at}: H.t{at} = 1\nmodule type S{at} = B{at}.T{at}\n"
+            )
+        };
+        let shown = |at| format!("type a{at}\nlet x{at}: a{at}\nmodule type S{at}\n");
+        let inside = lines(n, &inside);
+        let implementation = format!("@internal.local module H = {{{inside}}}\n");
+        steps_of(&lines(n, &shown), &(implementation + &lines(n, &named)))
+    };
+    let hidden_in_hidden = |n: u32| {
+        let first = lines(n, &|at| {
+            format!("@internal.local module H{at} = {{type t = int\n")
+        });
+        steps_of(
+            "let x: int",
+            &(first + &"}".repeat(n as usize) + "\nlet x = 1"),
+        )
+    };
     let sizes = |n: u32| {
         [
             types(beside(n, " =", ": int")),
@@ -3703,6 +4484,8 @@ fn compare_steps() {
                 &items(&mut (0..n), of.0, of.1),
                 &items(&mut (0..n).rev(), is.0, is.1),
             ),
+            hidden(n),
+            hidden_in_hidden(n / 10),
         ]
     };
     for (small, large) in sizes(400).into_iter().zip(sizes(4_000)) {

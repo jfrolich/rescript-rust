@@ -260,6 +260,7 @@ impl Scopes {
         }
         if item.hidden {
             self.binders.used[binder.0 as usize] |= HIDDEN;
+            self.hidden_modules.push(binder);
         }
         if item.arm {
             self.arm_module(binder);

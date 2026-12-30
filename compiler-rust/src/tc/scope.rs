@@ -750,6 +750,8 @@ pub const ARMED_IGNORED: u32 = 1 << 29;
 pub struct Scopes {
     pub names: NameTable,
     pub binders: Binders,
+    /// The [`HIDDEN`] modules of the unit, in the order they ended.
+    pub hidden_modules: Vec<Binder>,
 
     /// Every scope of the unit, in the order entered.
     pub scopes: Vec<Scope>,
@@ -1040,6 +1042,7 @@ impl Scopes {
             open.flags &= !OPEN_USED;
         }
         self.binders.truncate(frozen.binders);
+        self.hidden_modules.clear();
         self.binders.js_others = false;
         self.scopes.truncate(frozen.scopes as usize);
         self.layers.truncate(frozen.layers as usize);
