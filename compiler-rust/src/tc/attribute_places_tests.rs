@@ -192,7 +192,7 @@ fn todays_checker_reads_every_place() {
 }
 
 /// Programs of the table the new checker does not decline: more is a gain.
-const CHECKED: u32 = 0;
+const CHECKED: u32 = 444;
 
 /// The new checker has OCaml's rows, or it declines the unit.
 #[test]
