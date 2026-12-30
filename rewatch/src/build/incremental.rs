@@ -808,6 +808,7 @@ pub fn load_stored(build_state: &BuildCommandState, modules: &AHashSet<String>) 
                 .push(module_name.as_str());
         }
     }
+    let root_config = std::sync::Arc::new(build_state.get_root_config().clone());
     // Each module's extras (alias rewrites and GenType declarations) are
     // registered now; its core (signature and JS metadata) is read from the
     // database and decoded when a compile first looks the module up.
@@ -825,8 +826,18 @@ pub fn load_stored(build_state: &BuildCommandState, modules: &AHashSet<String>) 
             };
             let mut extras = state_db::read_interface_extras(package, &modules);
             let cores = std::sync::Arc::new(state_db::InterfaceCores::new(package));
+            let (package_root, root_config) = (package.path.clone(), root_config.clone());
             let fetch: rescript_compiler::cmi::persistent_env::CoreFetcher =
-                std::sync::Arc::new(move |module: &str| cores.read(module));
+                std::sync::Arc::new(move |module: &str| {
+                    let bytes = cores.read(module)?;
+                    let mut core = rescript_compiler::cmi::stored_module::decode_core(&bytes)?;
+                    super::compile::set_outputs_of_root(
+                        &mut core.info,
+                        &package_root,
+                        &root_config,
+                    );
+                    Some(core)
+                });
             modules
                 .into_iter()
                 .map(|module_name| (module_name.to_string(), extras.remove(module_name), fetch.clone()))

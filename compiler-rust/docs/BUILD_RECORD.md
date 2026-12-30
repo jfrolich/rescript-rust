@@ -63,8 +63,8 @@ each module it had compiled (`texts`). Its next build compiles the modules that
 were compiled from another text since, and all that import one of them. The path
 of a source is part of its text, because the modules that import it name it. A
 root that has no row, because it is new or was away, has compiled none. Whether
-an interface changed cannot be told there, because its digest holds the module
-system of the root. A package that one root builds has no `texts`, and a build
+an interface changed is not kept there, so the importers are compiled too. A
+package that one root builds has no `texts`, and a build
 that compiles nothing writes none.
 
 ## Builds beside each other
@@ -104,6 +104,10 @@ between its builds reads the records without a lock.
 A check takes no lock: it writes nothing and must not wait for a build. Before
 it reports anything it compares the ids of the records it read, and starts
 again, at most three times, when another build wrote one meanwhile.
+
+Where the JavaScript of a module goes is the root's to say, so an interface
+digest leaves it out, and a stored interface that is loaded gets it from the root
+of the build that loads it.
 
 ## Which outputs a build removes
 

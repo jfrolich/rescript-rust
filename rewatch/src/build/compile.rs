@@ -2353,12 +2353,11 @@ fn js_output_suffix_for_registry(root_config: &config::Config) -> Option<String>
 /// root package spec, the module system, the directory its JavaScript goes to
 /// relative to the package root, and the suffix.
 fn package_outputs(
-    package: &packages::Package,
+    package_root: &Path,
     root_config: &config::Config,
     source_abs: &Path,
 ) -> Vec<rescript_compiler::cmi::persistent_env::CmjPackageInfo> {
     use rescript_compiler::cmi::persistent_env::{CmjPackageInfo, CmjPackageModuleSystem};
-    let package_root = Path::new(&package.path);
     let Ok(source_rel) = source_abs.strip_prefix(package_root) else {
         return Vec::new();
     };
@@ -2366,7 +2365,8 @@ fn package_outputs(
         .get_package_specs()
         .iter()
         .map(|spec| {
-            let js_path = js_output_path_for_spec(package, source_rel, root_config, spec);
+            let js_path =
+                super::roots::OutputLayout::of(root_config, spec).output(package_root, source_rel);
             let dir = js_path
                 .parent()
                 .and_then(|dir| dir.strip_prefix(package_root).ok())
@@ -2388,9 +2388,24 @@ fn package_outputs(
 pub(crate) fn configure_snapshot_module(
     info: &mut InMemoryModuleInfo, package: &packages::Package, root_config: &config::Config,
 ) {
-    info.package_outputs = Arc::new(package_outputs(package, root_config, &info.source_path));
     info.package_name = Some(package.name.clone().into());
     info.package_root = Some(Arc::new(package.path.clone()));
+    set_outputs_of_root(info, &package.path, root_config);
+}
+
+/// Set where the module's JavaScript goes to what the root of this build says.
+/// A stored module has what the last root that compiled it said.
+/// Cost: O(package specs + path bytes).
+pub(crate) fn set_outputs_of_root(
+    info: &mut InMemoryModuleInfo,
+    package_root: &Path,
+    root_config: &config::Config,
+) {
+    info.package_outputs = Arc::new(package_outputs(
+        package_root,
+        root_config,
+        &info.source_path,
+    ));
     info.js_output_suffix = js_output_suffix_for_registry(root_config).map(Into::into);
 }
 
@@ -2405,7 +2420,7 @@ fn in_memory_module_info_for_package(
     cmj_export_lambdas: rescript_compiler::lambda::CmjExportLambdas,
     is_runtime: bool,
 ) -> InMemoryModuleInfo {
-    let package_outputs = package_outputs(package, root_config, &source_path);
+    let package_outputs = package_outputs(&package.path, root_config, &source_path);
     InMemoryModuleInfo::new(source_path, is_pure, cmj_export_constants, is_runtime)
         .with_package_outputs(package_outputs)
         .with_cmj_export_arities(cmj_export_arities)

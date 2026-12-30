@@ -204,9 +204,9 @@ impl PackageState {
     /// Which text the recorded compile of each module was of: the module after
     /// a digest of the paths and times of its sources and of whether it
     /// compiled. A module that moved keeps its time, and those that import it
-    /// name its new path. What it imported is not in the digest, because that
-    /// of an interface differs between roots with other module systems (see
-    /// `incremental::compiled_elsewhere`).
+    /// name its new path. Whether its interface
+    /// changed is not kept, so all that import it count as compiled elsewhere too
+    /// (see `incremental::compiled_elsewhere`).
     /// Cost: O(modules and sources of the package).
     pub fn texts(&self) -> impl Iterator<Item = (&String, String)> {
         let mut paths: AHashMap<&String, Vec<&Path>> = AHashMap::new();

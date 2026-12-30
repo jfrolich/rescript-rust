@@ -150,6 +150,17 @@ build second
 grep -q 'Compiled 0 modules' "$root/out" || { cat "$root/out"; error 'Two builds of the same text undo each other'; exit 1; }
 success "Each project compiles an edit of the package"
 
+# A module of a project is compiled against the package as the other project
+# left it: with the other module system, but the same interface.
+printf 'let value = "six"\n' > "$root/shared/src/Shared.res"
+build first
+build second
+printf 'Console.log2(1, Shared.value)\n' > "$root/first/src/Main.res"
+build first
+grep -q 'Compiled 1 module$' "$root/out" || { cat "$root/out"; error 'The package is compiled again for an edit of its user'; exit 1; }
+runs js 'An edit of a module of the first project'
+success "An edit in one project compiles that module only"
+
 # A project that is built through a link is the same project.
 ln -s first "$root/link"
 build first
