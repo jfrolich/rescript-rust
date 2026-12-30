@@ -78,9 +78,12 @@ waits for one package holds the locks of no others, so no two builds wait for
 each other and a build in the queue holds up no other project. The locks are the
 kernel's, on `.build.lock.guard` and `.package.lock.guard`, files nobody
 deletes. The process id of the holder is only for messages and for the refusal
-below: for a package it stands in the guard, where it stays after the release
-(on Windows, where a locked file cannot be read, in `package.lock`), for a
-project in `build.lock`. A package in a folder that cannot be written has none.
+below: for a package it stands in the guard, and is cleared at the release (on
+Windows, where a locked file cannot be read, it stands in `package.lock`), for a
+project in `build.lock`. A build that is killed leaves its id in the guard.
+Until the next holder has written its own, a build that the killed one had
+started could be refused for it instead of waiting. A package in a folder that
+cannot be written has no lock.
 Every lock is an open file, so a build raises its limit of open files to
 the number of its packages and 512 more, and stops when the system does not
 allow it one for a package.

@@ -2,7 +2,7 @@ use fs2::FileExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
@@ -108,13 +108,23 @@ pub struct LockGuard {
     location: PathBuf,
     /// Whether the PID marker is a file of its own, removed with the lock.
     own_marker: bool,
-    _file: File,
+    file: File,
+}
+
+/// Write `pid` into the guard of a lock this process holds, over what is there:
+/// one write, so nobody reads half an id. Cost: two file system calls.
+fn write_pid(mut guard: &File, pid: &str) -> std::io::Result<()> {
+    guard.rewind()?;
+    guard.write_all(format!("{pid:<10}").as_bytes())
 }
 
 impl Drop for LockGuard {
     /// Remove the PID marker; the file, dropped after this, releases the lock.
     fn drop(&mut self) {
-        if self.own_marker && holder(&self.location) == Some(self.pid) {
+        if !self.own_marker {
+            // The next holder has the lock before it writes its id.
+            let _ = write_pid(&self.file, "");
+        } else if holder(&self.location) == Some(self.pid) {
             let _ = fs::remove_file(&self.location);
         }
     }
@@ -141,9 +151,9 @@ impl LockKind {
 impl LockKind {
     /// Whether the process id stands in a file of its own. Not for a package: a
     /// build takes the lock of each, and making and removing a file costs more
-    /// than all else about a lock. Its id stays in the guard after the release,
-    /// which nobody reads while the lock is free. Windows lets nobody read a
-    /// locked file, so there every lock has the file.
+    /// than all else about a lock. Its id stands in the guard, where that of a
+    /// killed build stays; nobody reads it while the lock is free. Windows lets
+    /// nobody read a locked file, so there every lock has the file.
     fn has_own_marker(&self) -> bool {
         cfg!(windows) || !matches!(self, LockKind::Package)
     }
@@ -350,7 +360,7 @@ impl LockFile {
         })
     }
 
-    /// Take the lock if it is free. Cost: two file system calls.
+    /// Take the lock if it is free. Cost: three file system calls.
     fn try_take(self) -> std::io::Result<Attempt> {
         match self.guard.try_lock_exclusive() {
             Ok(()) => {}
@@ -363,14 +373,13 @@ impl LockFile {
         if self.own_marker {
             fs::write(&self.location, pid.to_string())?;
         } else {
-            // One write over the id of the last holder, which is never longer.
-            (&self.guard).write_all(format!("{pid:<10}").as_bytes())?;
+            write_pid(&self.guard, &pid.to_string())?;
         }
         Ok(Attempt::Taken(LockGuard {
             pid,
             location: self.location,
             own_marker: self.own_marker,
-            _file: self.guard,
+            file: self.guard,
         }))
     }
 
@@ -861,6 +870,21 @@ mod tests {
             released.store(true, std::sync::atomic::Ordering::SeqCst);
             drop(holder);
         });
+    }
+
+    /// The process id in a free guard would be taken for that of the next holder.
+    #[test]
+    fn a_released_package_names_no_process() {
+        let dirs: Vec<TempDir> = (0..2).map(|_| TempDir::new().unwrap()).collect();
+        let marker = LockFile::open(LockKind::Package, dirs[1].path())
+            .unwrap()
+            .location;
+        let mut lock = BuildLock::take(dirs[0].path()).unwrap();
+        lock.take_packages(BTreeMap::from([package(dirs[1].path(), "package")]))
+            .unwrap();
+        assert_eq!(holder(&marker), Some(process::id()));
+        drop(lock);
+        assert_eq!(holder(&marker), None);
     }
 
     fn package(folder: &Path, name: &str) -> (PathBuf, String) {
