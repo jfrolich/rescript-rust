@@ -115,6 +115,30 @@ const PLACES: &[(&str, &str, [&str; 4])] = &[
     ("pat_field", "type r = {a: int}\nlet f = ({a: § (x: old)}) => x", ["", "3!@5:35-37", "22@5:25-27 3@5:34-36", "3@5:19-21"]),
     ("pat_catch", "let f = () => try 1 catch {| § Failure((_: string)) => (1: old)}", ["3@4:73-75", "3@4:75-77", "22@4:41-43 3@4:74-76", "3@4:59-61"]),
     ("attr_switch", "let f = x => § switch x {| (y: old) => y}", ["", "3!@4:47-49", "22@4:25-27 3@4:46-48", "3@4:31-33"]),
+    ("pat_record_field_after", "type rb<'a> = {b: 'a}\nlet f = x => switch x {| ({b: § _}, (_: old)) => 1}", ["3@5:54-56", "3@5:56-58", "22@5:42-44 3@5:55-57", "3@5:40-42"]),
+    ("pat_record_field_later", "type r2<'a, 'c> = {b: 'a, c: 'c}\nlet f = x => switch x {| {b: § _, c: (_: old)} => 1}", ["", "3!@5:57-59", "22@5:41-43 3@5:56-58", "3@5:41-43"]),
+    ("pat_record_own_after", "type rb<'a> = {b: 'a}\nlet f = x => switch x {| (§ {b: _}, (_: old)) => 1}", ["", "3!@5:56-58", "22@5:38-40 3@5:55-57", "3@5:40-42"]),
+    ("pat_record_in_field", "type r2<'a, 'c> = {b: 'a, c: 'c}\nlet f = x => switch x {| {b: {b: § _, c: _}, c: (_: old)} => 1}", ["3@5:66-68", "3@5:68-70", "22@5:45-47 3@5:67-69", "3@5:52-54"]),
+    ("let_record_in", "type rb<'a> = {b: 'a}\nlet f = r => {\n§ let {b} = {b: (r: old)}\nb\n}", ["", "3!@6:36-38", "22@6:12-14 3@6:35-37", "3@6:20-22"]),
+    ("pat_two_then_after", "let f = x => switch x {| (§ _, @warning(\"-9\") _) => (1: old)}", ["3@4:70-72", "3@4:72-74", "22@4:38-40 3@4:71-73", "3@4:56-58"]),
+    ("pat_or_two_then_after", "let f = x => switch x {| ((§ 1, @warning(\"-9\") _) | (2, (_: old))) => 1 | _ => 2}", ["3@4:74-76", "3@4:76-78", "22@4:39-41 3@4:75-77", "3@4:60-62"]),
+    ("pat_record_end_of_let", "type rb<'a> = {b: 'a}\nlet f = x => {\nlet {b: § _} = x\n(1: old)\n}", ["3@7:5-7", "3@7:5-7", "22@6:20-22 3@7:5-7", "3@7:5-7"]),
+    ("rec_transition", "§ @warning(\"+3\") module rec M: {let x: old} = {let x = 1}", ["", "3!@4:55-57", "22@4:12-14 3@4:54-56 22@4:12-14", "3@4:39-41"]),
+    ("rec_transition_after", "@warning(\"+3\") § module rec M: {let x: old} = {let x = 1}", ["3@4:53-55", "3!@4:55-57", "22@4:27-29 3@4:54-56 22@4:27-29", "3@4:39-41"]),
+    ("approx_open", "module rec M: {\n§ open D.I\nlet x: t0} = {let x = 1}", ["", "3!@5:23-25", "22@5:12-14 3@5:22-24", "3@5:7-9"]),
+    ("approx_open_psig", "module type S = {\nmodule rec M: {\n§ open D.I\nlet x: t0}\n}", ["", "3!@6:23-25", "22@6:12-14 3@6:22-24", "3@6:7-9"]),
+    ("approx_open_on", "module rec M: {\n§ @warning(\"+3\") open D.I\nlet x: t0} = {let x = 1}", ["", "3!@5:38-40", "22@5:12-14 3@5:37-39", "3@5:22-24"]),
+    ("approx_open_on_psig", "module type S = {\nmodule rec M: {\n§ @warning(\"+3\") open D.I\nlet x: t0}\n}", ["", "3!@6:38-40", "22@6:12-14 3@6:37-39", "3@6:22-24"]),
+    ("approx_modtype_open", "module rec M: {module type T = {\n§ @warning(\"+3\") open D.I\nlet x: t0}} = {module type T = {let x: int}}", ["", "3!@5:38-40", "22@5:12-14 3@5:37-39", "3@5:22-24"]),
+    ("approx_open_22", "module rec M: {\n§ @warning(\"+22\") open D.I\nlet x: t0} = {let x = 1}", ["", "3!@5:39-41", "22@5:12-14 3@5:38-40", "3@5:23-25"]),
+    ("unused_param", "let f = (@warning(\"-27\") x, y) => § (1: old)", ["27@4:29", "3!@4:56-58 27@4:29", "22@4:46-48 3@4:55-57 27@4:29", "3@4:40-42 27@4:29"]),
+    ("unused_case", "let f = z => switch z {| @warning(\"-27\") Some(x) => § (1: old) | Some(y) => 2 | None => 3}", ["27@4:84 11@4:79-85", "3!@4:74-76 27@4:86 11@4:81-87", "22@4:64-66 3@4:73-75 27@4:85 11@4:80-86", "3@4:58-60 27@4:70 11@4:65-71"]),
+    ("partial_let", "let f = () => {\n@warning(\"-8\") let Some(x) = Some(1)\n§ (x: old)\n}", ["", "3!@6:22-24", "22@6:12-14 3@6:21-23", "3@6:6-8"]),
+    ("unused_let_on", "@warning(\"-26-27\") let f = () => {\n@warning(\"+26\") let x = 1\n§ (2: old)\n}", ["26@5:21", "3!@6:22-24 26@5:21", "22@6:12-14 3@6:21-23 26@5:21", "3@6:6-8 26@5:21"]),
+    ("unused_let_off", "let f = () => {\n@warning(\"-26\") let x = 1\n§ (2: old)\n}", ["", "3!@6:22-24", "22@6:12-14 3@6:21-23", "3@6:6-8"]),
+    ("unused_rec", "let f = () => {\n@warning(\"-39\") let rec g = x => x\n§ (g(1): old)\n}", ["", "3!@6:25-27", "22@6:12-14 3@6:24-26", "3@6:9-11"]),
+    ("type_binder", "let f = (§ type a, x: old) => x", ["34@4:9-44", "3!@4:38-40 34@4:9-46", "22@4:21-23 3@4:37-39 34@4:9-45", "3@4:22-24 34@4:9-30"]),
+    ("type_binder_after", "let f = (§ type a, @warning(\"+3\") type b, x: old) => x", ["3@4:59-61 34@4:9-67 34@4:9-67", "3!@4:61-63 34@4:9-69 34@4:9-69", "22@4:21-23 3@4:60-62 34@4:9-68 34@4:9-68", "3@4:45-47 34@4:9-53 34@4:9-53"]),
 ];
 
 /// Calls `check` with each text, its name and OCaml's rows; panics with what it says.
@@ -192,7 +216,7 @@ fn todays_checker_reads_every_place() {
 }
 
 /// Programs of the table the new checker does not decline: more is a gain.
-const CHECKED: u32 = 444;
+const CHECKED: u32 = 612;
 
 /// The new checker has OCaml's rows, or it declines the unit.
 #[test]
