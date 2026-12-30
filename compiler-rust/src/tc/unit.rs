@@ -27,12 +27,12 @@ use super::walk::{Error, ErrorKind, Leaving, WalkState, Walker};
 use super::{Declined, Stop};
 use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::diagnostics::WarningConfig;
-use crate::parse_arena::{ExprIdx, LidentIdx, ModExprIdx, ParseArena};
+use crate::parse_arena::{ExprIdx, LidentIdx, ModExprIdx, ModTypeIdx, ParseArena};
 use crate::parser::ast::{
     Attribute, Attributes, ConstructorArguments, CoreTypeDesc, ExtensionConstructor, Loc,
-    ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag, RecFlag, SignatureItem,
-    SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration, TypeKind, ValueBinding,
-    ValueDescription,
+    ModuleBinding, ModuleDeclaration, ModuleExprDesc, ModuleTypeDeclaration, ModuleTypeDesc,
+    OpenDescription, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc, StringLoc,
+    StructureItem, StructureItemDesc, TypeDeclaration, TypeKind, ValueBinding, ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -69,6 +69,10 @@ pub enum Item<'a> {
     Declared(&'a ValueDescription, u32),
     /// `module M = ..` whose right side is a path or a structure (`built_module`).
     Module(&'a ModuleBinding),
+    /// `module M: {..}` or `module M = N` of an interface (`built_module_type`).
+    ModuleOf(&'a ModuleDeclaration),
+    /// `module type S = {..}`, `module type T = S`, `module type A` of an interface.
+    ModuleType(&'a ModuleTypeDeclaration),
     Open(&'a OpenDescription),
     /// A derived item, which has a plan and no syntax.
     Derived(DerivedIdx),
@@ -89,10 +93,16 @@ impl<'a> Items<'a> {
     }
 
     /// The items of the structure `node`, a module expression of the unit whose items
-    /// these are; themselves for [`NONE`]. O(1).
+    /// these are, or with [`SIGNATURE`] a module type of it; themselves for [`NONE`]. O(1).
     pub(super) fn inside(self, arena: &'a ParseArena, node: u32) -> Items<'a> {
         if node == NONE {
             return self;
+        }
+        if node & SIGNATURE != 0 {
+            return match &arena.get_mod_type(ModTypeIdx(node & !SIGNATURE)).pmty_desc {
+                ModuleTypeDesc::Pmty_signature(items) => Items::Interface(items),
+                _ => unreachable!("a signature"),
+            };
         }
         match &arena.get_mod_expr(ModExprIdx(node)).pmod_desc {
             ModuleExprDesc::Pmod_structure(items) => Items::Implementation(items),
@@ -139,7 +149,9 @@ impl<'a> Items<'a> {
                 StructureItemDesc::Pstr_exception(declared) => return Item::Exception(declared),
                 StructureItemDesc::Pstr_module(binding) => return module_item(arena, binding),
                 StructureItemDesc::Pstr_recmodule(_) => Declined::RecursiveModule,
-                StructureItemDesc::Pstr_modtype(_) => Declined::ModuleType,
+                StructureItemDesc::Pstr_modtype(declared) => {
+                    return module_type_item(arena, declared);
+                }
                 StructureItemDesc::Pstr_open(open) => return Item::Open(open),
                 StructureItemDesc::Pstr_include(_) => Declined::Include,
                 StructureItemDesc::Pstr_extension(_) | StructureItemDesc::Pstr_raw(_) => {
@@ -157,9 +169,13 @@ impl<'a> Items<'a> {
                 }
                 SignatureItemDesc::Psig_typext(_) => Declined::ExtensibleType,
                 SignatureItemDesc::Psig_exception(declared) => return Item::Exception(declared),
-                SignatureItemDesc::Psig_module(_) => Declined::Module,
+                SignatureItemDesc::Psig_module(declared) => {
+                    return declared_module(arena, declared);
+                }
                 SignatureItemDesc::Psig_recmodule(_) => Declined::RecursiveModule,
-                SignatureItemDesc::Psig_modtype(_) => Declined::ModuleType,
+                SignatureItemDesc::Psig_modtype(declared) => {
+                    return module_type_item(arena, declared);
+                }
                 SignatureItemDesc::Psig_open(open) => return Item::Open(open),
                 SignatureItemDesc::Psig_include(_) => Declined::Include,
                 SignatureItemDesc::Psig_extension(_) => Declined::ExtensionItem,
@@ -180,23 +196,131 @@ fn floating<'a>(arena: &ParseArena, attribute: &'a Attribute) -> Item<'a> {
     }
 }
 
-/// The right side of a module that is built.
+/// The bit of a structure's node (`Items::inside`) that says a module type and not a
+/// module expression.
+const SIGNATURE: u32 = 1 << 31;
+
+/// Whether the structure `node` is a module type (`Items::inside`). O(1).
+pub(super) fn is_signature(node: u32) -> bool {
+    node != NONE && node & SIGNATURE != 0
+}
+
+/// The right side of a module or module type that is built.
+#[derive(Clone, Copy)]
 pub(super) enum Built<'a> {
+    /// A module type that has none.
+    Abstract,
     Path(&'a Loc<LidentIdx>),
-    Structure,
+    /// Its node, for `Items::inside`.
+    Structure(u32),
+}
+
+/// A module or module type that is an item, of an implementation or an interface.
+#[derive(Clone, Copy)]
+pub(super) struct ModuleForm<'a> {
+    pub name: &'a StringLoc,
+    pub loc: u32,
+    pub attributes: &'a Attributes,
+    pub built: Built<'a>,
+    pub is_type: bool,
+    /// The attributes of its right side, whose warnings are changed inside of it
+    /// (compiler/ml/typemod.ml:728, 1257).
+    pub inner: &'a [Attribute],
+}
+
+impl<'a> Item<'a> {
+    /// The module or module type this item is, `None` for an item of another kind. O(1), and
+    /// [`built_module`].
+    pub(super) fn module(self, arena: &'a ParseArena) -> Option<ModuleForm<'a>> {
+        let of_type = |node| &*arena.get_mod_type(node).pmty_attributes;
+        let (name, loc, attributes, inner, built) = match self {
+            Item::Module(binding) => (
+                &binding.pmb_name,
+                binding.pmb_loc,
+                &binding.pmb_attributes,
+                &*arena.get_mod_expr(binding.pmb_expr).pmod_attributes,
+                built_module(arena, binding.pmb_expr),
+            ),
+            Item::ModuleOf(declared) => (
+                &declared.pmd_name,
+                declared.pmd_loc,
+                &declared.pmd_attributes,
+                of_type(declared.pmd_type),
+                built_module_type(arena, declared.pmd_type),
+            ),
+            Item::ModuleType(declared) => (
+                &declared.pmtd_name,
+                declared.pmtd_loc,
+                &declared.pmtd_attributes,
+                declared.pmtd_type.map_or(&[][..], of_type),
+                named_module_type(arena, declared),
+            ),
+            _ => return None,
+        };
+        Some(ModuleForm {
+            name,
+            loc: loc.0,
+            attributes,
+            built: built.expect("`Items::item` declined it"),
+            is_type: matches!(self, Item::ModuleType(_)),
+            inner,
+        })
+    }
 }
 
 /// What `node` is, or why it is not built. O(1).
 pub(super) fn built_module(arena: &ParseArena, node: ModExprIdx) -> Result<Built<'_>, Declined> {
     match &arena.get_mod_expr(node).pmod_desc {
         ModuleExprDesc::Pmod_ident(lid) => Ok(Built::Path(lid)),
-        ModuleExprDesc::Pmod_structure(_) => Ok(Built::Structure),
+        ModuleExprDesc::Pmod_structure(_) => Ok(Built::Structure(node.0)),
         ModuleExprDesc::Pmod_functor(_)
         | ModuleExprDesc::Pmod_apply(..)
         | ModuleExprDesc::Pmod_constraint(..)
         | ModuleExprDesc::Pmod_unpack(_)
         | ModuleExprDesc::Pmod_extension(_)
         | ModuleExprDesc::Pmod_await(_) => Err(Declined::Module),
+    }
+}
+
+/// [`built_module`] of the type of a module in an interface.
+fn built_module_type(arena: &ParseArena, node: ModTypeIdx) -> Result<Built<'_>, Declined> {
+    match &arena.get_mod_type(node).pmty_desc {
+        ModuleTypeDesc::Pmty_alias(lid) => Ok(Built::Path(lid)),
+        ModuleTypeDesc::Pmty_signature(_) => Ok(Built::Structure(node.0 | SIGNATURE)),
+        ModuleTypeDesc::Pmty_ident(_)
+        | ModuleTypeDesc::Pmty_functor(_)
+        | ModuleTypeDesc::Pmty_with(_)
+        | ModuleTypeDesc::Pmty_typeof(_)
+        | ModuleTypeDesc::Pmty_extension(_) => Err(Declined::ModuleType),
+    }
+}
+
+fn declared_module<'a>(arena: &ParseArena, declared: &'a ModuleDeclaration) -> Item<'a> {
+    match built_module_type(arena, declared.pmd_type) {
+        Ok(_) => Item::ModuleOf(declared),
+        Err(reason) => Item::Declined(reason),
+    }
+}
+
+/// The right side of a named module type.
+fn named_module_type<'a>(
+    arena: &'a ParseArena,
+    declared: &ModuleTypeDeclaration,
+) -> Result<Built<'a>, Declined> {
+    let Some(node) = declared.pmtd_type else {
+        return Ok(Built::Abstract);
+    };
+    match &arena.get_mod_type(node).pmty_desc {
+        ModuleTypeDesc::Pmty_ident(lid) => Ok(Built::Path(lid)),
+        ModuleTypeDesc::Pmty_alias(_) => Err(Declined::ModuleType),
+        _ => built_module_type(arena, node),
+    }
+}
+
+fn module_type_item<'a>(arena: &ParseArena, declared: &'a ModuleTypeDeclaration) -> Item<'a> {
+    match named_module_type(arena, declared) {
+        Ok(_) => Item::ModuleType(declared),
+        Err(reason) => Item::Declined(reason),
     }
 }
 
@@ -236,6 +360,8 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
             | Item::Declared(..)
             | Item::Exception(_)
             | Item::Module(_)
+            | Item::ModuleOf(_)
+            | Item::ModuleType(_)
             | Item::Open(_)
             | Item::Derived(_)
             | Item::Warnings(_)
@@ -520,7 +646,8 @@ impl Worker {
 
     /// The variables of the `let`s that are `@deprecated` with the binders an inclusion
     /// tells: only another unit sees that attribute, and the interface is one
-    /// (compiler/ml/typemod.ml:1444-1469). 1 step a variable, and a sort.
+    /// (compiler/ml/typemod.ml:1444-1469). Those of its modules are told of already. 1 step a
+    /// variable, and a sort.
     pub(super) fn tell_deprecated_lets(&mut self) {
         if self.w.deprecated.is_empty() {
             return;
@@ -542,7 +669,8 @@ impl Worker {
     /// code of the unit does not see the interface, and it is not logged as read.
     ///
     /// Its error has the place of the item, or none: `Includes::mismatch` says whether
-    /// the interface or the file has it. Cost: `Includes::include`. (R6f)
+    /// the interface or the file has it. Below a module it is the file
+    /// (`better_candidate_loc`, compiler/ml/includemod.ml:728). Cost: `Includes::include`. (R6f)
     fn include_interface(
         &mut self,
         unit: &Unit<'_>,
@@ -569,18 +697,24 @@ impl Worker {
             scopes: &mut self.scopes,
             decls: &mut self.decls,
             st: &mut self.st,
-            schemes: &self.w.schemes,
+            w: &self.w,
             units: source,
             arena: unit.arena,
             items: unit.items,
-            arities: &self.w.arities,
         };
         let answer = self.includes.include(&mut tables, have, want);
         self.scopes.warning_sets.current = last;
         if answer == Err(Stop::Error) {
             let binder = match self.includes.mismatch {
+                _ if self.includes.in_module => NONE,
                 Some(Mismatch::Value { have, .. } | Mismatch::Type { have, .. }) => have.0,
-                Some(Mismatch::Missing { .. } | Mismatch::Exception { .. }) | None => NONE,
+                Some(
+                    Mismatch::Missing { .. }
+                    | Mismatch::Exception { .. }
+                    | Mismatch::Module { .. }
+                    | Mismatch::ModuleType { .. },
+                )
+                | None => NONE,
             };
             let loc = self.scopes.binders.loc.get(binder as usize);
             self.w.error = Some(Error {

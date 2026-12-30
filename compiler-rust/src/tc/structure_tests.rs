@@ -1882,6 +1882,27 @@ fn an_external_below_an_alias_has_its_rule() {
     );
 }
 
+/// What a declaration or a rest pattern asks of a type below an alias. The last three hold
+/// themselves and are refused.
+#[test]
+fn what_a_declaration_asks_of_a_type_below_an_alias() {
+    let module = "module M = {type r = {a: int, @as(\"z\") b: string, c?: int}\ntype s = {@as(\"z\") b: string, c?: int}\n@unboxed type u = S(string) | I(int)\ntype w = {x: int}\ntype arr = array<int>\ntype a<'x> = ('x, int)\ntype b<'x> = 'x\ntype d<'x> = int}\nmodule N = M\n";
+    below_an_alias(
+        module,
+        &[
+            "let f = ({a, ...N.s as rest}: M.r) => (a, rest)",
+            "let f = ({a, ...N.s as rest}: N.r) => (a, rest)",
+            "@unboxed type a = A(N.u)",
+            "@unboxed type a = A(N.w) | B(N.arr)",
+            "type rec t = T(N.a<t>)",
+            "type rec t = N.d<t>",
+            "type rec t = N.a<t>",
+            "type rec t = N.b<t>",
+            "type rec t = {x: N.b<u>} and u = N.a<u>",
+        ],
+    );
+}
+
 /// What a match below an alias says of values that are one at run time.
 #[test]
 fn a_match_below_an_alias_knows_the_values_at_run_time() {
@@ -1964,6 +1985,31 @@ fn a_fragile_match_names_the_module_of_its_type() {
         ),
         (
             "let f = {MODlet g = x => switch x {| M.X => 1 | _ => 2}\n1}",
+            "M.k",
+        ),
+        // Below an alias, by the module that declares it.
+        (
+            "MODmodule N = M\nlet f = x => switch x {| N.X => 1 | _ => 2}",
+            "M.k",
+        ),
+        (
+            "MODmodule N = M\nmodule O = N\nlet f = (x: O.k) => switch x {| X => 1 | _ => 2}",
+            "M.k",
+        ),
+        (
+            "MODmodule N = M\nopen N\nlet f = x => switch x {| X => 1 | _ => 2}",
+            "M.k",
+        ),
+        (
+            "module Q = {MOD}\nmodule R = Q\nlet f = x => switch x {| R.M.X => 1 | _ => 2}",
+            "Q.M.k",
+        ),
+        (
+            "MODlet f = {module L = M\nx => switch x {| L.X => 1 | _ => 2}}",
+            "M.k",
+        ),
+        (
+            "MODmodule N = M\ntype z = N.k = X | Y\nlet f = (x: z) => switch x {| X => 1 | _ => 2}",
             "M.k",
         ),
     ] {

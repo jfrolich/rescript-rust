@@ -28,14 +28,8 @@ interface="type t<'a> = {x: 'a}
 let v: t<int>"
 implementation="type t<'a> = {x: 'a}
 let v = {x: 1}"
-module="
-module M: {
-  let n: int
-}"
-body="
-module M = {
-  let n = 1
-}"
+extensible="
+type e = .."
 printf '%s\n' "$interface" > src/Base.resi
 printf '%s\n' "$implementation" > src/Base.res
 printf 'let r = Base.v.x\n' > src/Reader.res
@@ -60,8 +54,9 @@ state() {
   wait_for_pattern_count "$log" 'Finished .*compilation' "$builds" 60
   compiled=$(grep '^Compiled' "$log" | tail -n 1)
   echo "$file: $(road "$file"), $compiled"
-  [[ $(road "$file") == "$expected_road" ]]
-  [[ -z $expected || $compiled == "Compiled $expected" ]]
+  # The shell of macOS does not stop at a `[[ .. ]]` that is false.
+  [[ $(road "$file") == "$expected_road" ]] || return 1
+  [[ -z $expected || $compiled == "Compiled $expected" ]] || return 1
   for checker in new old; do
     clean="$work/clean-$builds-$checker"
     mkdir -p "$clean/src"
@@ -82,14 +77,15 @@ builds=1
 state Base.resi tc-compiled '5 modules'
 state Plain.res tc-compiled '5 modules'
 
-# The interface gets a module, which only the old checker has, and loses it again.
-edit src/Base.res "$implementation$body"
+# The interface gets an extensible type, which the new checker leaves to the old one, and
+# loses it again.
+edit src/Base.res "$implementation$extensible"
 state Base.resi tc-compiled '1 module'
 # What Reader reads is the same, but the other checker stores it differently: Reader is
 # compiled once more, and Second, which reads Reader, is not.
-edit src/Base.resi "$interface$module"
+edit src/Base.resi "$interface$extensible"
 state Base.resi tc-declined '2 modules'
-edit src/Base.resi "$interface$module
+edit src/Base.resi "$interface$extensible
 // the same"
 state Base.resi tc-declined '1 module'
 edit src/Base.resi "$interface"

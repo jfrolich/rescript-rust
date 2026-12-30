@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::Stop;
 use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MEMBER_ARGS_SHIFT, MEMBER_INLINE, MEMBER_MUTABLE, MEMBER_OPTIONAL,
     MEMBER_RESULT, MEMBER_WARNS, MEMBER_WARNS_QUIETLY, MemberRow, NOT_LOCAL, OPEN, PRIVATE, RECORD,
@@ -27,7 +26,7 @@ use super::graph::{CONSTR, NONE, Node, Ty, VAR};
 use super::include::Tables;
 use super::name_table::{Name, NameTable};
 use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
-use super::scope::{Binder, DEPRECATED, POSITIVE, PRIVATIZE, Scopes, WarningKind};
+use super::scope::{Binder, DEPRECATED, POSITIVE, PRIVATIZE, Resolved, Scopes, WarningKind};
 use super::segment::{
     ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENDED,
     ExtraDescriptor, LiteralRow, RecordRepresentationRow, RowFieldKind, RuntimeConstructorRow,
@@ -35,6 +34,7 @@ use super::segment::{
 };
 use super::unify::Checker;
 use super::walk::typetexp::Annot;
+use super::{Declined, Stop};
 use crate::types::variant_runtime::{Block, BlockType, ConstructorCase, LiteralTag, ValueShape};
 
 /// One way in which two declarations differ (`type_mismatch`), in the order OCaml
@@ -108,10 +108,63 @@ enum Aligned {
 /// what values that has.
 type Case = (LiteralTag, Option<BlockType>);
 
+/// Where the constructors and labels of a [`Shape`] are declared.
+#[derive(Clone, Copy)]
+enum Members {
+    /// In another unit, and nothing here names it.
+    Unnamed,
+    /// In this unit: the first of their binders.
+    Own(u32),
+    /// In another unit whose module the unit has under a name: the item of the type.
+    Import(Resolved),
+}
+
+/// Which way two declarations are compared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Include,
+    /// The two sides of an inclusion swapped (`check_modtype_equiv`,
+    /// compiler/ml/includemod.ml:426), while the rows of the types say what the wanted
+    /// declarations do. `manifest`: that of the wanted declaration, not strengthened.
+    Reverse {
+        manifest: Ty,
+    },
+    /// `~equality:true`: what a re-export repeats.
+    Repeat,
+}
+
+/// The side of an inclusion that has the types.
+#[derive(Clone, Copy)]
+pub enum Have {
+    /// A type of the unit.
+    Own { type_index: u32 },
+    /// A declaration of another unit that a module of this one shows.
+    Import {
+        type_index: u32,
+        origin: Origin,
+        declaration: u32,
+        item: Resolved,
+    },
+}
+
+/// The side of an inclusion that has the exceptions: a row of `Decls::members`, or one of
+/// another unit's `extensions`.
+#[derive(Clone, Copy)]
+pub enum HaveException<'s> {
+    Own(u32),
+    Import {
+        origin: Origin,
+        segment: &'s Segment,
+        extension: u32,
+    },
+}
+
 /// A declaration while it is compared, of the unit or of another.
 struct Shape {
-    /// Its type index when it is one of the unit, or [`NONE`].
+    /// The type index this unit has for it, or [`NONE`]: the wanted one, and one that a
+    /// re-export repeats.
     own: u32,
+    source: Members,
     kind: u8,
     /// [`PRIVATE`], [`IMMEDIATE`] and [`RECORD_ARRAY`].
     flags: u8,
@@ -159,6 +212,7 @@ impl Default for Shape {
     fn default() -> Self {
         Self {
             own: NONE,
+            source: Members::Unnamed,
             kind: ABSTRACT,
             flags: 0,
             arity: 0,
@@ -182,6 +236,7 @@ impl Shape {
     fn clear(&mut self) {
         let Shape {
             own,
+            source,
             kind,
             flags,
             arity,
@@ -198,6 +253,7 @@ impl Shape {
             variances,
         } = self;
         *own = NONE;
+        *source = Members::Unnamed;
         *kind = ABSTRACT;
         *flags = 0;
         *arity = 0;
@@ -301,6 +357,8 @@ impl Shape {
         self.clear();
         let row = tables.decls.rows[type_index as usize];
         self.own = type_index;
+        let [_, first] = tables.decls.uses.binders[type_index as usize];
+        self.source = Members::Own(first);
         self.kind = row.kind;
         self.flags = row.flags & (PRIVATE | IMMEDIATE);
         if row.kind == RECORD && row.flags & STATED == 0 {
@@ -350,6 +408,16 @@ impl Shape {
         let first = tables.c.types.variances[type_index as usize] as usize;
         self.variances
             .extend_from_slice(&tables.c.types.occurs[first..first + self.arity]);
+    }
+
+    /// What `Mtype.strengthen_sig` makes of a type of a module that is a private
+    /// abbreviation: a public one of the type itself (compiler/ml/mtype.ml:54-69). One
+    /// without a manifest is compared with itself in [`Declarations::manifests`]. O(1).
+    fn strengthen(&mut self, c: &mut Checker) {
+        if self.kind == ABSTRACT && self.private() && self.manifest.0 != NONE {
+            self.flags &= !PRIVATE;
+            self.manifest = own_type(&mut c.g, self.own, self.params());
+        }
     }
 
     /// The declaration `declaration` of another unit. 1 step a member and one name
@@ -608,10 +676,9 @@ pub(super) fn says_deprecated(scopes: &Scopes, binder: Binder) -> bool {
 /// Each constructor of the type is used (`Env.mark_constructor_used`); nothing asks for
 /// those of another unit. 1 step each.
 fn mark(tables: &mut Tables<'_>, shape: &Shape, usage: u8) {
-    if shape.own == NONE {
+    let Members::Own(first) = shape.source else {
         return;
-    }
-    let [_, first] = tables.decls.uses.binders[shape.own as usize];
+    };
     for at in 0..shape.members.len() as u32 {
         #[cfg(test)]
         super::steps::tick();
@@ -642,8 +709,9 @@ impl Declarations {
         right.clear();
     }
 
-    /// Whether type `have` of the unit is what declaration `declaration` of another
-    /// unit asks for; `differences` says why not. OCaml's order: each test only when
+    /// Whether type `have` is what declaration `declaration` of another
+    /// unit asks for; `differences` says why not. `in_module`: its module is strengthened
+    /// ([`Shape::strengthen`]). OCaml's order: each test only when
     /// those before it hold, the members with all their differences. The constructors
     /// of `have` are marked once both are variants (616-630).
     ///
@@ -653,16 +721,71 @@ impl Declarations {
     pub fn include(
         &mut self,
         tables: &mut Tables<'_>,
-        have: u32,
+        have: Have,
+        in_module: bool,
         origin: Origin,
         declaration: u32,
     ) -> Result<bool, Stop> {
         self.reset();
+        self.read_have(tables, have)?;
+        if in_module {
+            self.have.strengthen(tables.c);
+        }
         let segment = tables.scopes.units[origin.unit as usize].segment.clone();
-        self.have.read(tables, have);
         self.want
             .translate(tables, &mut self.roots, origin, &segment, declaration)?;
-        self.compare(tables, NONE, false)
+        self.compare(tables, NONE, Direction::Include)
+    }
+
+    /// [`Declarations::include`] the other way: whether the wanted declaration is what
+    /// type `have` asks for, and its cost, while the rows of the types say what the wanted
+    /// declarations do ([`ForeignTypes::restate`](super::foreign::ForeignTypes::restate)).
+    /// When `have` states something about its values
+    /// at run time and the wanted one, a variant or record, does not, it declines.
+    pub fn reverse(
+        &mut self,
+        tables: &mut Tables<'_>,
+        have: Have,
+        in_module: bool,
+        origin: Origin,
+        declaration: u32,
+    ) -> Result<bool, Stop> {
+        self.reset();
+        self.read_have(tables, have)?;
+        if let Have::Own { type_index } = have {
+            self.have.shape = tables.decls.shape(type_index).clone();
+        }
+        let own = self.have.own;
+        std::mem::swap(&mut self.have, &mut self.want);
+        let segment = tables.scopes.units[origin.unit as usize].segment.clone();
+        self.have
+            .translate(tables, &mut self.roots, origin, &segment, declaration)?;
+        self.have.own = own;
+        let manifest = self.have.manifest;
+        if in_module {
+            self.have.strengthen(tables.c);
+        }
+        self.compare(tables, NONE, Direction::Reverse { manifest })
+    }
+
+    /// The declaration `have` into [`Declarations::have`].
+    fn read_have(&mut self, tables: &mut Tables<'_>, have: Have) -> Result<(), Stop> {
+        match have {
+            Have::Own { type_index } => self.have.read(tables, type_index),
+            Have::Import {
+                type_index,
+                origin,
+                declaration,
+                item,
+            } => {
+                let segment = tables.scopes.units[origin.unit as usize].segment.clone();
+                self.have
+                    .translate(tables, &mut self.roots, origin, &segment, declaration)?;
+                self.have.own = type_index;
+                self.have.source = Members::Import(item);
+            }
+        }
+        Ok(())
     }
 
     /// `check_coherence` (compiler/ml/typedecl.ml:901-926): whether type `own` of the
@@ -725,17 +848,17 @@ impl Declarations {
             let kind = WarningKind::DeprecatedInclusion;
             tables.scopes.warn(kind, loc, binder, 0);
         }
-        self.compare(tables, loc, true)
+        self.compare(tables, loc, Direction::Repeat)
     }
 
-    /// Whether the exception `have`, a row of `Decls::members`, has the arguments of row
-    /// `extension` of `segment`, a unit's. The unit has none with a stated result. 1 step,
-    /// the translation of the arguments and one `Checker::equal`, and of an inline record
-    /// what `Declarations::records` takes.
+    /// Whether the exception `have` has the arguments of row `extension` of `segment`, a
+    /// unit's. The unit has none with a stated result; two of other units that both have one
+    /// decline. 1 step, the translation of the arguments and one `Checker::equal`, and of an
+    /// inline record what `Declarations::records` takes.
     pub fn exception(
         &mut self,
         tables: &mut Tables<'_>,
-        have: u32,
+        have: HaveException<'_>,
         origin: Origin,
         segment: &Segment,
         extension: u32,
@@ -745,14 +868,57 @@ impl Declarations {
         self.reset();
         let pools = &segment.signature;
         let wanted = pools.extensions[extension as usize];
-        let member = tables.decls.members[have as usize];
-        if wanted.result != NONE {
-            return Ok(false);
-        }
-        let inline = member.flags & MEMBER_INLINE != 0;
+        let inline = match have {
+            HaveException::Own(have) => {
+                if wanted.result != NONE {
+                    return Ok(false);
+                }
+                let member = tables.decls.members[have as usize];
+                let inline = member.flags & MEMBER_INLINE != 0;
+                match inline {
+                    true => self.have.read_fields(tables.decls, tables.c, have, 0),
+                    false => self
+                        .left
+                        .extend_from_slice(&tables.decls.types[member.types()]),
+                }
+                inline
+            }
+            HaveException::Import {
+                origin,
+                segment,
+                extension,
+            } => {
+                let pools = &segment.signature;
+                let own = pools.extensions[extension as usize];
+                if !own.exception {
+                    return Err(Stop::Declined(Declined::ExtensibleType));
+                }
+                match (own.result != NONE, wanted.result != NONE) {
+                    (false, false) => {}
+                    (true, true) => return Err(Stop::Declined(Declined::GadtMatch)),
+                    _ => return Ok(false),
+                }
+                let own = pools.constructor_arguments[own.arguments as usize];
+                match own {
+                    ConstructorArgumentsRow::Tuple(own) => {
+                        self.roots.extend(own.start..own.start + own.len);
+                    }
+                    ConstructorArgumentsRow::Record(labels) => {
+                        let (have, roots) = (&mut self.have, &mut self.roots);
+                        have.translate_fields(tables, roots, segment, labels, [0, 0]);
+                    }
+                }
+                self.have.roots(tables, origin, &self.roots)?;
+                self.roots.clear();
+                let inline = matches!(own, ConstructorArgumentsRow::Record(_));
+                if !inline {
+                    self.left.extend_from_slice(&self.have.types);
+                }
+                inline
+            }
+        };
         let roots = match pools.constructor_arguments[wanted.arguments as usize] {
             ConstructorArgumentsRow::Record(labels) if inline => {
-                self.have.read_fields(tables.decls, tables.c, have, 0);
                 let (want, roots) = (&mut self.want, &mut self.roots);
                 want.translate_fields(tables, roots, segment, labels, [0, 0]);
                 self.want.roots(tables, origin, &self.roots)?;
@@ -762,21 +928,24 @@ impl Declarations {
             ConstructorArgumentsRow::Tuple(roots) if !inline => roots,
             _ => return Ok(false),
         };
-        if roots.len != member.flags >> MEMBER_ARGS_SHIFT {
+        if roots.len as usize != self.left.len() {
             return Ok(false);
         }
         self.roots.extend(roots.start..roots.start + roots.len);
         self.want.roots(tables, origin, &self.roots)?;
-        self.left
-            .extend_from_slice(&tables.decls.types[member.types()]);
         self.right.extend_from_slice(&self.want.types);
         Ok(self.equal(tables))
     }
 
     /// Whether `have` is what `want` asks for, with the differences. Warning 3 of the
-    /// constructors is at `loc`; with `equality` those of `want` are used.
-    fn compare(&mut self, tables: &mut Tables<'_>, loc: u32, equality: bool) -> Result<bool, Stop> {
-        let difference = self.difference(tables, loc, equality)?;
+    /// constructors is at `loc`; with [`Direction::Repeat`] those of `want` are used.
+    fn compare(
+        &mut self,
+        tables: &mut Tables<'_>,
+        loc: u32,
+        direction: Direction,
+    ) -> Result<bool, Stop> {
+        let difference = self.difference(tables, loc, direction)?;
         self.differences.extend(difference);
         Ok(self.differences.is_empty())
     }
@@ -786,7 +955,7 @@ impl Declarations {
         &mut self,
         tables: &mut Tables<'_>,
         loc: u32,
-        equality: bool,
+        direction: Direction,
     ) -> Result<Option<Difference>, Stop> {
         let (have, want) = (&self.have, &self.want);
         let arity = have.arity;
@@ -801,13 +970,20 @@ impl Declarations {
         if private && !want_private && !opaque && !(wanted_abstract && own_kind != ABSTRACT) {
             return Ok(Some(Difference::Privacy));
         }
-        if let Some(difference) = self.manifests(tables) {
+        if let Some(difference) = self.manifests(tables, direction) {
             return Ok(Some(difference));
         }
         let (have, want) = (&self.have, &self.want);
         // `compare_runtime_annotations`: what the unit's type is at run time.
-        if want.shape != ValueShape::Unstated {
-            let own = own_type(&mut tables.c.g, have.own, have.params());
+        if want.shape != ValueShape::Unstated && want.shape != have.shape {
+            // Reversed, what the unit's type states is not what is wanted.
+            let own = match (direction, have.kind) {
+                (Direction::Include | Direction::Repeat, _) => {
+                    own_type(&mut tables.c.g, have.own, have.params())
+                }
+                (Direction::Reverse { manifest }, ABSTRACT) => manifest,
+                (Direction::Reverse { .. }, _) => return Err(Stop::Declined(Declined::ModuleType)),
+            };
             let mut annot = Annot {
                 c: &mut *tables.c,
                 scopes: &mut *tables.scopes,
@@ -815,7 +991,12 @@ impl Declarations {
                 st: &mut *tables.st,
                 units: &mut *tables.units,
             };
-            if !tables.decls.has_shape(&mut annot, own, &want.shape)? {
+            let same = match own {
+                // Nothing is seen of an abstract type.
+                Ty(NONE) => want.shape == ValueShape::NeverUndefined,
+                own => tables.decls.has_shape(&mut annot, own, &want.shape)?,
+            };
+            if !same {
                 return Ok(Some(match want.shape {
                     ValueShape::NeverUndefined => Difference::NotUndefined,
                     _ => Difference::RuntimeAnnotation,
@@ -838,7 +1019,7 @@ impl Declarations {
                     false => PRIVATIZE,
                 };
                 mark(tables, have, usage);
-                if equality {
+                if direction == Direction::Repeat {
                     mark(tables, want, POSITIVE);
                 }
                 self.variants(tables, loc);
@@ -898,7 +1079,7 @@ impl Declarations {
     }
 
     /// The parameters and the manifests (includecore.ml:568-586).
-    fn manifests(&mut self, tables: &mut Tables<'_>) -> Option<Difference> {
+    fn manifests(&mut self, tables: &mut Tables<'_>, direction: Direction) -> Option<Difference> {
         let (have, manifest) = (self.have.manifest, self.want.manifest);
         self.parameters();
         if manifest.0 == NONE || have.0 == NONE {
@@ -916,7 +1097,7 @@ impl Declarations {
         }
         // `check_super` (156-166): against a private manifest, that of the unit is
         // expanded until the two are equal, through private types too.
-        if let Some(same) = self.private_row(tables, have, manifest) {
+        if let Some(same) = self.private_row(tables, have, manifest, direction) {
             return (!same).then_some(Difference::Manifest);
         }
         self.right.push(manifest);
@@ -947,19 +1128,30 @@ impl Declarations {
     /// such pair. The parameters stand in `left` and `right`, and stay there when the
     /// answer is `None`.
     ///
-    /// Cost: three expansions, two calls of `Checker::equal`, 1 step a tag or field and
+    /// Cost: three expansions, a call of `Checker::equal`, 1 step a tag or field and
     /// their sort.
-    fn private_row(&mut self, tables: &mut Tables<'_>, have: Ty, want: Ty) -> Option<bool> {
+    fn private_row(
+        &mut self,
+        tables: &mut Tables<'_>,
+        have: Ty,
+        want: Ty,
+        direction: Direction,
+    ) -> Option<bool> {
         let c = &mut *tables.c;
         let left = c.expand_head(have, ExpandMode::Safe).ok()?;
         let right = c.expand_head(want, ExpandMode::Safe).ok()?;
         let more = c.row_rest(right)?;
         let end = c.g.nodes[more.0 as usize];
-        if end.tag() != CONSTR || tables.decls.row_of(end.a).kind == NOT_LOCAL {
+        if end.tag() != CONSTR {
             return None;
         }
-        let row = c.expand_head(more, ExpandMode::Safe).ok()?;
-        c.row_rest(row)?;
+        // Reversed it is the `t#row` itself, when the declaration writes its row out: a name
+        // of another private row is no such pair (`is_absrow`, 78-85).
+        let reversed = matches!(direction, Direction::Reverse { .. }) && c.row_rest(want).is_some();
+        if !reversed {
+            let row = c.expand_head(more, ExpandMode::Safe).ok()?;
+            c.row_rest(row)?;
+        }
         let nodes = [left, right].map(|ty| {
             let ty = c.g.repr(ty);
             c.g.nodes[ty.0 as usize]
@@ -969,17 +1161,13 @@ impl Declarations {
         if variants != [true; 2] && objects != [true; 2] {
             return None;
         }
-        self.left.push(have);
-        self.right.push(more);
-        let same = self.equal(tables);
-        self.left.pop();
-        self.right.pop();
-        Some(
-            same && match variants[0] {
-                true => self.private_variant(tables, nodes),
-                false => self.private_object(tables, nodes),
-            },
-        )
+        // OCaml asks first whether `have` is what the row ends in (92, 131). It is: that is
+        // the `t` whose own manifest `have` is, or it itself. The parameters are compared
+        // with the tags and the fields.
+        Some(match variants[0] {
+            true => self.private_variant(tables, nodes),
+            false => self.private_object(tables, nodes),
+        })
     }
 
     /// The tags of two variants of [`Declarations::private_row`] (94-129).
@@ -1080,14 +1268,15 @@ impl Declarations {
             let wanted = self.want.members[want as usize];
             let says = MEMBER_WARNS | MEMBER_WARNS_QUIETLY;
             if member.flags & says != 0 && wanted.flags & says == 0 {
-                // Both have the name; a type of another unit has no binder.
-                let (own, at) = match self.have.own {
-                    NONE => (self.want.own, want),
-                    own => (own, have),
+                // Both have the name; a type that a re-export repeats may have no binder.
+                let (a, b) = match (self.have.source, self.want.source) {
+                    (Members::Own(first), _) => (first + have, 0),
+                    (Members::Import(item), _) => (item.0, have + 1),
+                    (Members::Unnamed, Members::Own(first)) => (first + want, 0),
+                    (Members::Unnamed, _) => unreachable!("one of them has a name"),
                 };
-                let [_, first] = tables.decls.uses.binders[own as usize];
                 let kind = WarningKind::DeprecatedInclusion;
-                tables.scopes.warn(kind, loc, first + at, 0);
+                tables.scopes.warn(kind, loc, a, b);
             }
             let number = |member: MemberRow| member.flags >> MEMBER_ARGS_SHIFT;
             let inline = [member, wanted].map(|member| member.flags & MEMBER_INLINE != 0);

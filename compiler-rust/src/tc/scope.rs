@@ -131,8 +131,11 @@ pub enum BinderKind {
     ModuleAlias,
     /// A functor's parameter. Payload: its [`TableId`].
     FunctorParameter,
-    /// A module type. Payload: its row.
+    /// A module type. Payload: the [`TableId`] of its items, or [`NONE`] when it is
+    /// abstract.
     ModuleType,
+    /// `module type T = S`. Payload: the [`Resolved`] of `S`.
+    ModuleTypeName,
 }
 
 impl BinderKind {
@@ -157,7 +160,7 @@ impl BinderKind {
             BinderKind::Module | BinderKind::ModuleAlias | BinderKind::FunctorParameter => {
                 Namespace::Module
             }
-            BinderKind::ModuleType => Namespace::ModuleType,
+            BinderKind::ModuleType | BinderKind::ModuleTypeName => Namespace::ModuleType,
         }
     }
 }
@@ -246,7 +249,8 @@ impl BinderKind {
             | BinderKind::Index
             | BinderKind::Label
             | BinderKind::FunctorParameter
-            | BinderKind::ModuleType => JsField::No,
+            | BinderKind::ModuleType
+            | BinderKind::ModuleTypeName => JsField::No,
         }
     }
 }
@@ -701,7 +705,8 @@ pub enum WarningKind {
     External,
     /// Warning 3 of an inclusion: an item is deprecated and what is asked for does not say
     /// so. At the file for the interface of the unit, at the declaration for a re-export.
-    /// `a`: the binder of the item, or of what repeats it. (R6f)
+    /// `a`: the item, or what repeats it, as a [`Resolved`]; `b`: 0, or one more than the
+    /// number of the constructor, which is deprecated, of that type of another unit. (R6f)
     DeprecatedInclusion,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
@@ -745,6 +750,8 @@ pub const ARMED_IGNORED: u32 = 1 << 29;
 pub struct Scopes {
     pub names: NameTable,
     pub binders: Binders,
+    /// The [`HIDDEN`] modules of the unit, in the order they ended.
+    pub hidden_modules: Vec<Binder>,
 
     /// Every scope of the unit, in the order entered.
     pub scopes: Vec<Scope>,
@@ -1035,6 +1042,7 @@ impl Scopes {
             open.flags &= !OPEN_USED;
         }
         self.binders.truncate(frozen.binders);
+        self.hidden_modules.clear();
         self.binders.js_others = false;
         self.scopes.truncate(frozen.scopes as usize);
         self.layers.truncate(frozen.layers as usize);
@@ -1282,6 +1290,26 @@ impl Scopes {
         };
         let first = row.first as usize;
         (&pool[..first + row.len as usize], first)
+    }
+
+    /// How many values, types, exceptions, modules and module types `table` has, two of one
+    /// name as one and the `t#row` of a type not counted. 1 step a member.
+    pub fn count_items(&self, table: TableId) -> u32 {
+        let (pool, first) = self.rows(table);
+        let mut last = NONE;
+        let items = pool[first..].iter().filter(|member| {
+            #[cfg(test)]
+            super::steps::tick();
+            let again = std::mem::replace(&mut last, member.key) == member.key;
+            let key = Key(member.key);
+            let kind = key.namespace();
+            !again
+                && kind != Namespace::Constructor as u32
+                && kind != Namespace::Label as u32
+                && !(kind == Namespace::Type as u32
+                    && self.names.text(key.name()).ends_with("#row"))
+        });
+        items.count() as u32
     }
 
     /// The binding a lookup of `key` finds (`IdTbl.find_name`,

@@ -16940,10 +16940,9 @@ offer_unit_to_checker
     `publish`. Those are, until their steps: a unit with any warning (step C), and
     one whose output needs every type (below).
     A type the tree cannot name is asked as well (`Publisher::names_all`, `Missing::Unnamed`): one that another
-    unit declares in a module type. The walk declines a path to it (`Scopes::lookup_path`). What is left is a type spelled
-    through an alias of its module, `module K = W.J` with `W: S` and `J` declared in `S`: the row of the
-    declaration is entered with it, and has no path (R6d). It is also what keeps a path the walk lets through from
-    being a crash. It is 1 step
+    unit declares in a module type. The walk declines a path to it (`Scopes::lookup_path`), also through an alias of its module, `module K = W.J` with
+    `W: S` and `J` declared in `S` (`Scopes::follow`). So no unit is known that it keeps: it is what keeps a path the
+    walk lets through from being a crash. It is 1 step
     a type, and the modules around the types are walked once a worker.
 
     *Any warning* is what `Checked::report` (118) says, asked before `publish`: a unit with a
@@ -17711,6 +17710,7 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - The kernel sees ordinary rows, and asks nothing of an instance: the types a manifest names are entered with it (decision 43).
     - *Measured* (instructions a line, the same line without an alias taken off): a value through an alias costs 61 at a use, 68 before; at its FIRST use in the unit 438, 384 before.
       For the tuning pass of the core: where the 54 come from is not known. A guess: `given` and `found` each have a list of keys, emptied at the end of the unit, where one list was enough.
+      Also for it: a chain of aliases of a module of this unit, each used beside the one before (`module M2 = M1`, `[M2.w, M1.w]`), is n x n, for each comparison follows the chain: 76,070, 272,170 and 1,024,370 steps at 200, 400 and 800.
 291. **Two sources of nodes, one rule.** A type of a prototype of this unit is copied from the graph, one of another unit is translated from its segment by `ForeignTypes::fill`, which has the context already
     (`named_in`). Both ask `type_of` which row a name gets. `Spelling` became `Instance` with `How::Same`, and `spelled` and its key went to `instance.rs` (part 1, for aliases of another unit). Part 2 does it for this unit: `N.pair` for `module M = {type t; type pair = (t, t)}` is `(N.t, N.t)`.
     *A type of this unit under an instance* (`src/tc/aliased.rs`). Keys are (instance, type index); an instance has one signature, so they do not meet those of another unit's declarations.
@@ -17721,7 +17721,7 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     - *A value* gets a scheme of its own when its type names something that moves; else it is the declared one. A variable that is not generic is shared. The pass is one step a node.
     - *Members* belong to the instance's type (`N.A` is an `N.t`), their types moved. The use is counted on the declared one: a type used through `N` only is a used type of `M` (34, 37, 69).
     - *What it was declared as* (its layout, its runtime names, its binders) is asked of the declared type: `OwnTypes::declared`. An exception with arguments has a row in each instance.
-    - *Today's checker differs from OCaml* in the third rule: it renames `M.o` in an item of `M.I` to `N.o`. The new one follows OCaml. Owed: warning 4 of such a type declines, as that of a type of another unit does.
+    - *Today's checker differs from OCaml* in the third rule: it renames `M.o` in an item of `M.I` to `N.o`. The new one follows OCaml. Warning 4 names such a type by the module that declares it, as OCaml does (`get_type_path`, parmatch.ml:408).
 292. **What a type is in an instance.** `module` is the path the types have (293).
 
     | `How` | Made by | a type without a manifest, a record, a variant | an abbreviation |
@@ -17756,6 +17756,17 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     and the environment number that decision 261 proposes for a module type are not needed, nor a row to put back: that answers its question (3). The arms it does not have are ours, in `include.rs` beside the others:
     a module type in a signature (`check_modtype_equiv`, both ways, and both must be the identity, so the order counts); functors (parameter the other way, includemod.ml:247), with `How::Functor { argument, result }` for the coercion; an alias (includemod.ml:206: never of a parameter).
     `included` needs no `Walker`: it has a struct of the checker, scopes, declarations, annotations, schemes and units. How a pair of packages reaches it: 299.
+    *Built (step 2a)*: `module M: {..}` in an interface, and modules that are structures on both sides, as deep as they are. The types of ALL levels are paired before the first item is compared, since `let y: M.t` names one of a level inside; what a level misses is told when
+    the level is reached, so an error in an earlier item comes first. A value that a later one hides has a place in the unit and none in a module (typemod.ml:1309). A mismatch below a module is at the file (`better_candidate_loc`, includemod.ml:728). A module that changes nothing is
+    `How::AsIs`; another is `How::Module`, a run of rows of its own.
+    *Aliases (step 2b).* An alias that is wanted as a structure is compared as the module it leads to (`Scopes::module_place`), whose own types stand for the wanted ones, since `strengthen` gives them that module's path; its rows are `How::Alias`. A wanted alias asks whether both lead to one module; a module of
+    the interface on the way is the one the unit has for it. A structure of the unit is no alias, one inside of a module is an alias of itself (`strengthen_decl`, mtype.ml:93-97). `N.t` for an alias `N` of the interface is the type the unit has for its target. A private abbreviation of a module is compared as itself (`strengthen_sig`, mtype.ml:54-69).
+    *A module of another unit (step 2b2)* that is wanted item by item: what gives an item is a `Resolved`, a binder or a row of `Scopes::imported_members`. Its types are entered as any type of that unit and stand for the wanted ones, its declarations are translated, and its places are those of its
+    published signature. Nothing of it is marked as used. A module of a named module type declines until 2d.
+    *Named module types (step 2c).* `module type S = {..}` is walked as the signature of a module is, and its binder has the table; `T = S` keeps the `Resolved` of `S`; an abstract one has nothing. `check_modtype_equiv` is the inclusion of 2a and then the same pairs with the two sides swapped, since the
+    stand-ins have made both one numbering. Swapped, OCaml has the wanted signature in its environment, so while that lasts the row of each paired type says what the WANTED declaration says (`ForeignTypes::restate`), and is put back after it: `type u; type t = u` is `type t; type u = t`, and not `type t = int; type u = t`. The names of module types are followed the same way (`Includes::leads_back`), and each private row ends in a new `t#row` while that lasts, since the wanted signature has its own. The types of the module type itself are not strengthened, those of a module in it are, both ways (includemod.ml:412-420). Nothing may be left over, and the runtime items keep their order. A nested one is compared again
+    only when it told something, as OCaml tells it again; so the cost stays linear. Names are compared by where they lead (`Scopes::module_type_place`). Two different signatures of which the wanted one is a name decline (`ModuleType`): that needs the instance `Read` of 2d. In a module type no constructor and no
+    exception is told as never built (`is_in_signature`, env.ml:1826).
 298. **`module rec`** (`transl_recmodule_modtypes`, typemod.ml:950; `check_recmodule_inclusion`, 1091). Three steps, on ONE set of type rows.
     - *Shapes*: names, kinds and arities of the types of each module type, warnings off; every type abstract (`approx_modtype`). A module of the group reached before it has a shape is `RECURSIVE_MODULE`.
     - *Two readings* of the module types: the first against abstract rows, which refuses `[A.t | #b]` for `A.t = [#a]` of the same group; the second against what the first found. Marks and warnings are the second's only: a deprecated `Old.t` in a module type of a group warns once. That program goes into the oracle. Then the cycles (`check_recmod_typedecls`).
@@ -17855,6 +17866,10 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
 303. **The numbers of items taken from another unit.** The list left open for `module type of` (a path, an alias, a functor's result, an application, an unpacked module, a named module type, a whole unit) has one answer here: a copied item is a binder of THIS unit, and 105
     numbers what a unit publishes by its position in it. No number is read from a segment and none is written from one. The rows of all seven routes are compared in one test: every item's identifier is the writer's own, and a name for an outer item leads to that item.
 304. **What the lowering reads**: a coercion row for each ascription, application, `include` and package (264), the functor or alias a path names, and whether an alias is of a parameter, which makes it a value (`Mta_present`). No type is asked for again.
+
+305. **The coercion of a unit whose interface shows modules** (`bridge/rows/coercion.rs`). It is applied after the last item of the unit, so the module an alias leads to is written as a path from the unit (`M.A`), or from another unit, at every depth. OCaml writes it as it is named beside the alias (`A`) and lists the modules of each structure to bind them again (`id_pos_list`, translmod.ml:120); those lists stay empty here. A coercion inside of a module (an ascription) is applied before the modules around it are bound: whoever builds it needs another start for the path, or the lists. An alias that leads through a hidden module is refused (`Includes::leads_through_hidden`).
+
+306. **Hidden modules in an inclusion** (`Includes::hide`, tc/include.rs). OCaml compares in the environment of the signature, which has no hidden module (compiler/ml/includemod.ml:280, typemod.ml:58). One pass before the comparison makes each type abstract that is in a hidden module or spelled through one, and marks the modules and module types that lead through one; `show` puts the types back. A path is itself by whatever shown alias it is written (`Env.normalize_path_prefix None`, includemod.ml:270), so the types of one path lead to the first of them. A unit without a hidden module pays one test. What a binder is a name of says `leads_to` alone, which asks its kind first: a module type written out in a hidden module leads nowhere else, and is reached before the module that has it is told as missing.
 
 **The order that decides a message.**
 

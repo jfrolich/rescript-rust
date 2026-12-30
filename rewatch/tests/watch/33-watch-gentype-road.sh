@@ -68,7 +68,8 @@ edit() {
 
 builds=1
 state compiled Base Alias Unused Output
-[[ ! -e src/Output.gen.tsx && ! -e src/Unused.gen.tsx ]]
+# The shell of macOS does not stop at a `[[ .. ]]` that is false.
+[[ ! -e src/Output.gen.tsx && ! -e src/Unused.gen.tsx ]] || exit 1
 success "Without an annotation every module is compiled by the new checker"
 
 edit src/Output.res '@genType let id = (x: Alias.t<int>) => x'
@@ -86,7 +87,7 @@ success "With a form the new road lacks the old checker compiles the annotated m
 
 edit src/Output.res 'let id = (x: Alias.t<int>) => x'
 state compiled Output
-[[ ! -e src/Output.gen.tsx ]]
+[[ ! -e src/Output.gen.tsx ]] || exit 1
 edit src/Alias.res "type t<'c> = Base.t<'c>"
 state compiled Alias
 success "Without it the new checker compiles them again"

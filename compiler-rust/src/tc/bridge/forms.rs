@@ -44,6 +44,11 @@ pub(crate) enum Missing {
     Regexp,
     Todo,
     LocalModule,
+    /// A module with `@internal.local` that is an alias, or has a type or a module in it: nothing
+    /// publishes their declarations. `%%private(..)` takes none of them.
+    HiddenModule,
+    /// A module of an interface, on either side, or a module type.
+    Module,
     Extension,
     /// What no function here sees, `Rows::unbridged`.
     Unbridged,
@@ -371,10 +376,11 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
         Item::Open(open) => return Ok(ItemForm::Open(open)),
-        Item::Module(_) => return Ok(ItemForm::Module),
+        Item::Module(_) | Item::ModuleOf(_) => return Ok(ItemForm::Module),
         Item::Exception(declared) => return Ok(ItemForm::Exception(declared)),
         Item::Derived(item) => return Ok(ItemForm::Derived(item)),
         Item::Nothing | Item::Warnings(_) => return Ok(ItemForm::Nothing),
+        Item::ModuleType(_) => Missing::Module,
         Item::Declined(_) => Missing::Item,
     })
 }

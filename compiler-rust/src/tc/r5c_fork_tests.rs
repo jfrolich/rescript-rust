@@ -793,6 +793,7 @@ fn what_is_behind_a_named_module_type_goes_by_the_old_road() {
         "let f = () => {module X = Mid.W.I\nX.one}",
         // An alias in `S` of a module of `S`, and an alias of it outside.
         "let a = Mid.L.K.C",
+        "open Mid.L\nlet a = K.C",
         "let a = Aside.J.v",
         "let a = Aside.N.v",
     ] {
@@ -825,7 +826,7 @@ fn an_alias_of_what_is_behind_a_named_module_type_compiles_as_todays() {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
-    use Missing::{LocalModule, PatternSpread};
+    use Missing::{HiddenModule, LocalModule, Module, PatternSpread};
     let library = Library::new(&[
         (
             "Far",
@@ -886,11 +887,28 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ),
         // An alias publishes nothing, a local one neither.
         ("let f = () => {module M = Far\n1}", LocalModule),
+        ("module type S = {let x: int}\nlet y = 1", Module),
+        ("@internal.local module A = Far", HiddenModule),
+        (
+            "@internal.local module A = {type t = B}\nlet y = 1",
+            HiddenModule,
+        ),
+        (
+            "module M = {@internal.local module A = {module B = {let x = 1}}\nlet y = A.B.x}",
+            HiddenModule,
+        ),
+        ("module M = {module type S = {}}\nlet y = 1", Module),
     ];
-    for (text, missing) in texts {
+    let interfaces = [
+        ("module type S = {let x: int}", Module),
+        ("module type S", Module),
+    ];
+    let texts = texts.map(|(text, missing)| (false, text, missing));
+    let interfaces = interfaces.map(|(text, missing)| (true, text, missing));
+    for (interface, text, missing) in texts.into_iter().chain(interfaces) {
         let _ = kept();
         let options = options(CheckerChoice::Old, &[], "-a");
-        match compared(&library.registry, options, false, text, None) {
+        match compared(&library.registry, options, interface, text, None) {
             Ok(road) => assert!(road == Road::Old, "{text}"),
             Err(difference) => panic!("{difference}"),
         }
@@ -1777,6 +1795,7 @@ const ORDERS: &[&str] = &[
     "@val external v: [#Linear | #Exponential | #z] => int = \"v\"",
     "let v: {\"z\": int, \"b\": string, \"a\": [#z | #b | #a]}\ntype t = {\"z\": int, \"b\": int}",
     "let f: ({..@set \"z\": int, \"b\": string, \"a\": int} as 'a) => 'a",
+    "module M: {\n  type t = [#z | #b | #a]\n  let v: t\n  let w: [#x | #w]\n}\nmodule A = M\nlet w: [A.t | #y]",
 ];
 
 /// An interface is not normalized (compiler/ml/typemod.ml:1865), its values neither: the
@@ -1794,14 +1813,13 @@ fn an_interface_keeps_the_order_of_its_tags() {
         }
     }
     none_differs(&wrong);
-    // The old road alone has an object or a module in an interface yet: the form that brings
+    // The old road alone has a module type in an interface yet: the form that brings
     // one moves its text to [`ORDERS`].
     by_the_old_road(
         &library,
         true,
         &[
             "module type S = {\n  let v: [#z | #b | #a]\n}\nmodule M: S\nmodule F: (X: S) => {\n  let w: [#x | #y | #w]\n}",
-            "module M: {\n  type t = [#z | #b | #a]\n  let v: t\n  let w: [#x | #w]\n}\nmodule A = M\nlet w: [A.t | #y]",
         ],
     );
 }
@@ -2935,7 +2953,7 @@ fn a_record_in_a_module_of_the_unit_compiles_as_todays() {
         }
     }
     none_differs(&wrong);
-    // An interface that shows a module is declined.
+    // With an interface that shows the module, which has no form yet, the implementation has one.
     let texts = [
         "module M: {type r = {a: int, b?: int}\nlet x: r}\nlet y: M.r",
         "module M = {type r = {a: int, b?: int}\nlet x = {a: 1}}\nlet y = {...M.x, b: 2}",
@@ -2943,7 +2961,8 @@ fn a_record_in_a_module_of_the_unit_compiles_as_todays() {
     ];
     let [old, new] = [CheckerChoice::Old, CheckerChoice::New]
         .map(|checker| interfaced([checker; 2], ModuleFormat::EsModule, "-a", texts));
-    assert!(old.0.is_ok() && old == new, "{old:#?}\n{new:#?}");
+    assert!(old.0.is_ok() && old.0 == new.0, "{old:#?}\n{new:#?}");
+    assert!(new.1);
 }
 
 /// The labels of a record of another unit are described once for all units: one that is not
@@ -4097,6 +4116,432 @@ fn an_implementation_and_its_interface_compile_as_todays() {
         }
     }
     none_differs(&wrong);
+}
+
+/// An implementation whose interface shows modules: items in another order, left out, and
+/// externals that are shown as values, in structures and through aliases of the unit and of
+/// others. The interface goes by the old road.
+#[test]
+fn a_module_of_an_interface_is_coerced_as_todays() {
+    use CheckerChoice::{New, Old};
+    let low = "type f = F(int)\nlet far = F(1)\nmodule I = {let j = 1\nlet k = 2\nexternal h: int => int = \"h\"}\nmodule L = I\nexternal g: int => int = \"g\"\nlet last = 3";
+    let mut wrong = Vec::new();
+    for (interface, implementation, reader) in [
+        // The path of an alias from the unit: names of it are bound again where they may be.
+        (
+            "module M: {module B: {let x: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A}\nexception M(int)",
+            "let y = (Case.M.B.x)",
+        ),
+        (
+            "module M: {module K: {module B: {let x: int}}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule K = {module M = {module A = {let x = num(\"9\")}}\nmodule B = A}}",
+            "let y = (Case.M.K.B.x)",
+        ),
+        (
+            "module M: {let w: int\nmodule B: {let x: int}\nlet z: int}",
+            "external num: string => int = \"Number\"\nmodule M = {let z = num(\"0\")\nmodule A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A\nlet w = num(\"5\")}",
+            "let y = (Case.M.w, Case.M.B.x, Case.M.z)",
+        ),
+        (
+            "module M: {let b: int\nmodule N: {let q: int\nlet p: int}\nlet a: int}",
+            "external num: string => int = \"Number\"\nmodule M = {let a = num(\"1\")\nmodule N = {let p = num(\"3\")\nlet q = num(\"4\")}\nlet b = num(\"2\")\nlet c = num(\"9\")}",
+            "let y = (Case.M.b, Case.M.N.q, Case.M.N.p, Case.M.a)",
+        ),
+        (
+            "module M: {module K: {module B: {let x: int}}}",
+            "external num: string => int = \"Number\"\nmodule M = {module K = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A}}",
+            "let y = Case.M.K.B.x",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {module C = {let y = num(\"2\")\nlet x = num(\"1\")}}\nmodule B = A.C}",
+            "let y = Case.M.B.x",
+        ),
+        (
+            "module M: {module B: {let x: int}}",
+            "external num: string => int = \"Number\"\nmodule A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule M = {module B = A}",
+            "let y = Case.M.B.x",
+        ),
+        (
+            "module B: {let x: int}",
+            "external num: string => int = \"Number\"\nmodule A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A",
+            "let y = Case.B.x",
+        ),
+        (
+            "module C: {let x: int}",
+            "external num: string => int = \"Number\"\nmodule A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A\nmodule C = B",
+            "let y = Case.C.x",
+        ),
+        (
+            "module M: {module B: {let x: int}\nmodule A: {let y: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A}",
+            "let y = (Case.M.B.x, Case.M.A.y)",
+        ),
+        (
+            "module M: {module B: {let y: int\nlet x: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule B = A}",
+            "let y = Case.M.B.x",
+        ),
+        (
+            "module N: {module B: {let x: int}}",
+            "external num: string => int = \"Number\"\nmodule M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule K = {let k = num(\"7\")\nmodule B = A}}\nmodule N = M.K",
+            "let y = Case.N.B.x",
+        ),
+        (
+            "module T: {module N: {module B: {let x: int}}}",
+            "external num: string => int = \"Number\"\nmodule T = {module M = {module A = {let y = num(\"2\")\nlet x = num(\"1\")}\nmodule K = {let k = num(\"7\")\nmodule B = A}}\nmodule N = M.K}",
+            "let y = Case.T.N.B.x",
+        ),
+        (
+            "module M: {let a: int\nlet b: int}\nlet c: int",
+            "external num: string => int = \"Number\"\nmodule M = {let a = num(\"1\")\nlet b = num(\"2\")}\nlet c = M.a",
+            "let y = (Case.M.b, Case.c)",
+        ),
+        (
+            "module N: {let far: Low.f}",
+            "module N = Low",
+            "let y = Case.N.far",
+        ),
+        (
+            "module N: {let last: int\nlet far: Low.f}",
+            "module N = Low",
+            "let y = (Case.N.last, Case.N.far)",
+        ),
+        (
+            "module M: {module N: {let k: int}}",
+            "module M = {let a = 1\nmodule N = Low.I}",
+            "let y = Case.M.N.k",
+        ),
+        (
+            "module N: {module I: {let k: int}}",
+            "module N = Low",
+            "let y = Case.N.I.k",
+        ),
+        (
+            "module N: {module L: {let k: int}}",
+            "module O = Low\nmodule N = O",
+            "let y = Case.N.L.k",
+        ),
+        (
+            "module N = Low\nmodule I = Low.I",
+            "module N = Low\nmodule I = N.I\nlet x = 1",
+            "let y = (Case.N.last, Case.I.k)",
+        ),
+        (
+            "module N: {let g: int => int\nmodule I: {let h: int => int}}",
+            "module N = Low",
+            "let y = Case.N.g(Case.N.I.h(1))",
+        ),
+        (
+            "module M: {let f: int => int\nlet x: int}",
+            "external num: string => int = \"Number\"\nmodule M = {let x = num(\"1\")\n@module(\"m\") external f: int => int = \"g\"}",
+            "let y = Case.M.f(Case.M.x)",
+        ),
+        (
+            "module M: {let add: (int, int) => int\nmodule K: {let id: int => int}}\nlet z: int",
+            "module M = {external add: (int, int) => int = \"%addint\"\nmodule K = {let hidden = 1\nexternal id: 'a => 'a = \"%identity\"}}\nlet z = M.add(1, 2)",
+            "let y = Case.M.add(Case.M.K.id(1), Case.z)",
+        ),
+        (
+            "module M: {external f: int => int = \"g\"\nlet x: int}",
+            "module M = {let h = 2\nexternal f: int => int = \"g\"\nlet x = f(h)}",
+            "let y = Case.M.f(Case.M.x)",
+        ),
+        (
+            "module M: {type t\nexception E(int)\nlet x: t}\nlet y: M.t",
+            "module M = {let h = 1\ntype t = A | B(int)\nexception E(int)\nexception Hidden\nlet x = B(h)}\nlet y = M.A",
+            "let y = switch Case.M.E(1) {| Case.M.E(n) => n | _ => 0}",
+        ),
+        (
+            "module M: {type r = {a: int, b?: int}\nlet x: r}\nlet y: M.r",
+            "module M = {type r = {a: int, b?: int}\nlet h = {a: 1}\nlet x = {...h, b: 2}}\nlet y = {...M.x, a: 3}",
+            "let y = {...Case.y, a: Case.M.x.a}",
+        ),
+        (
+            "module M: {let x: string\nlet z: int}",
+            "external num: string => int = \"Number\"\nmodule M = {let x = num(\"1\")\nlet z = x\nlet x = \"a\"}",
+            "let y = (Case.M.x, Case.M.z)",
+        ),
+        (
+            "module M: {let y: array<int>}",
+            "external num: string => int = \"Number\"\n@internal.local module P = {let p = num(\"1\")}\nmodule M = {@internal.local module Q = {let q = num(\"3\")}\nmodule H = {let x = P.p}\nlet y = [H.x, Q.q]}",
+            "let y = Case.M.y",
+        ),
+    ] {
+        let texts = [interface, implementation, reader];
+        for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
+            let compile = |roads| {
+                let library = Library::new(&[("Low", low)]);
+                interfaced_with(
+                    library,
+                    |checker| options(checker, &[], "-a"),
+                    roads,
+                    format,
+                    texts,
+                )
+            };
+            let (old, _) = compile([Old, Old]);
+            for roads in [[New, New], [Old, New]] {
+                let (pair, new) = compile(roads);
+                if !new || pair != old || pair.is_err() {
+                    wrong.push(format!(
+                        "{texts:?}\n--- by the new road: {new}, {:?}\n--- old\n{old:#?}\n--- {roads:?}\n{pair:#?}", kept()
+                    ));
+                }
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// An external of a relative path is at its place in the source map, also when no places are
+/// published (`interfaced_with`).
+#[test]
+fn an_external_of_a_relative_path_has_todays_place() {
+    use CheckerChoice::{New, Old};
+    for [interface, implementation] in [
+        [
+            "@module(\"./native.mjs\") external mm: int => int = \"half\"",
+            "let a = 1\n@module(\"./native.mjs\") external mm: int => int = \"half\"\nlet b = mm(a)",
+        ],
+        [
+            "let mm: int => int",
+            "let a = 1\n@module(\"./native.mjs\") external mm: int => int = \"half\"",
+        ],
+        [
+            "let z: int",
+            "module Q = {let a = 1\n@module(\"./native.mjs\") external mm: int => int = \"half\"}\nlet z = Q.mm(2)",
+        ],
+        [
+            "module Q: {@module(\"./native.mjs\") external mm: int => int = \"half\"}",
+            "module Q = {let a = 1\n@module(\"./native.mjs\") external mm: int => int = \"half\"}",
+        ],
+    ] {
+        let texts = [interface, implementation, "let y = 1"];
+        let (old, _) = interfaced([Old, Old], ModuleFormat::EsModule, "-a", texts);
+        let (new, by_new) = interfaced([New, New], ModuleFormat::EsModule, "-a", texts);
+        assert!(by_new && old.is_ok(), "{texts:?}");
+        assert_eq!(new, old, "{texts:?}");
+    }
+}
+
+/// An interface with modules: structures at any depth and aliases. What it publishes, its
+/// fingerprint and its reads.
+#[test]
+fn an_interface_with_modules_compiles_as_todays() {
+    let low = "type f = F(int)\nmodule I = {type j = J}";
+    let library = Library::new(&[("Low", low)]);
+    let mut wrong = Vec::new();
+    for text in [
+        "module Zed: {let zz: int\nlet a: string}\nmodule Bob: {let k: int}",
+        "module M: {type t = A | B(int)\ntype r = {z: t, a?: int}\nlet x: r\nexception E(t)}\nlet y: M.t\ntype u = M.r",
+        "module M: {module N: {module O: {type t<'a> = {b: 'a, a: int}\nlet f: t<'x> => 'x}\nlet g: O.t<int> => int}\nlet h: N.O.t<string>}",
+        "module N = Low\nmodule I = Low.I\nlet x: N.f\nlet y: I.j",
+        "module A: {type t}\nmodule B = A\nlet x: B.t\nmodule C: {module D = B\nlet y: D.t}",
+        "module M: {type t = private int\ntype p = private A | B\ntype row = private [> #b | #a]\nlet x: row}",
+        "module M: {external f: int => int = \"f\"\n@deprecated(\"no\") let x: int}\n@deprecated(\"old\") module Q: {let y: int}",
+        "module M: {open Low\nlet x: f\nmodule K: {open I\nlet y: j}}",
+        "open Low\nmodule M: {let x: f}\nmodule K = I",
+        "module M: {type rec t = A(u) and u = B(t) | C\nlet x: [#z(t) | #a(u)]\nlet o: {\"z\": t, \"a\": u}}",
+        "/** Doc */\nmodule M: {/** in */ let x: int}\nmodule Empty: {}",
+        "type t = int\nmodule M: {type t = string\nlet x: t}\nlet y: t\nlet z: M.t",
+        "module M: @warning(\"-3\") {let x: int}",
+        "module M: {@@warning(\"-3\")\nlet x: int}",
+    ] {
+        for keep_locs in [false, true] {
+            let options = CompilerOptions {
+                keep_locs,
+                ..options(CheckerChoice::Old, &[], "-a")
+            };
+            match compared(&library.registry, options, true, text, None) {
+                Ok(Road::Old) => wrong.push(format!("{text}\n--- by the old road: {:?}", kept())),
+                Ok(_) => {}
+                Err(difference) => wrong.push(difference),
+            }
+        }
+    }
+    none_differs(&wrong);
+}
+
+/// The steps of an implementation and its interface are linear in the modules, side by side
+/// and in one another, in the externals of another unit that are shown as values, and in the
+/// aliases beside a hidden module.
+#[test]
+fn a_module_of_an_interface_is_linear() {
+    let thread = std::thread::Builder::new().stack_size(1 << 30);
+    let run = thread.spawn(coercion_steps).expect("a thread");
+    run.join().expect("linear");
+}
+
+fn coercion_steps() {
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    let steps_of = |low: &str, interface: &str, implementation: &str| {
+        let library = Library::new(&[("Low", low)]);
+        let texts = [interface, implementation, "let y = 1"];
+        let roads = [CheckerChoice::New; 2];
+        let base = |checker| options(checker, &[], "-a");
+        let mut library = Some(library);
+        steps::scope(|| {
+            let library = library.take().expect("one run");
+            let (pair, new) = interfaced_with(library, base, roads, ModuleFormat::EsModule, texts);
+            assert!(new && pair.is_ok(), "{interface}");
+        })
+    };
+    let sizes = |n: usize| {
+        let deep = n / 10;
+        [
+            steps_of(
+                "let x = 1",
+                &lines(n, &|at| {
+                    format!("module M{at}: {{let y: int\nlet x: int}}\n")
+                }),
+                &lines(n, &|at| {
+                    format!("module M{at} = {{let x = 1\nlet y = 2}}\n")
+                }),
+            ),
+            steps_of(
+                "let x = 1",
+                &(lines(deep, &|at| format!("module M{at}: {{"))
+                    + "let x: int"
+                    + &"}".repeat(deep)),
+                &(lines(deep, &|at| format!("module M{at} = {{let y{at} = 1\n"))
+                    + "let x = 1"
+                    + &"}".repeat(deep)),
+            ),
+            steps_of(
+                &lines(n, &|at| format!("external e{at}: int => int = \"e{at}\"\n")),
+                &format!(
+                    "module N: {{{}}}",
+                    lines(n, &|at| format!("let e{at}: int => int\n"))
+                ),
+                "module N = Low",
+            ),
+            steps_of(
+                "let y = 1\nlet x = 1",
+                &lines(n, &|at| format!("module B{at}: {{let x: int}}\n")),
+                &("@internal.local module H = {let h = 1}\n".to_string()
+                    + &lines(n, &|at| format!("module B{at} = Low\n"))),
+            ),
+        ]
+    };
+    for (at, (small, large)) in sizes(100).into_iter().zip(sizes(1_000)).enumerate() {
+        println!("{at}: {small:?} {large:?}");
+        assert!(large <= 14 * small, "{at}: {small:?} {large:?}");
+    }
+}
+
+/// Of two externals of one name in an interface the later is the one another unit has.
+#[test]
+fn the_later_external_of_a_name_is_coerced_as_todays() {
+    use CheckerChoice::{New, Old};
+    let compile = |roads| {
+        let plain = options(Old, &[], "-a");
+        let twice = "external f: int => int = \"one\"\nexternal f: int => int = \"two\"";
+        let mut library = Library::new(&[]);
+        library.add_interface("Low", twice, &plain).expect(twice);
+        let texts = [
+            "module N: {let f: int => int}",
+            "module N = Low",
+            "let y = Case.N.f(1)",
+        ];
+        let base = |checker| options(checker, &[], "-a");
+        interfaced_with(library, base, roads, ModuleFormat::EsModule, texts)
+    };
+    let (old, _) = compile([Old, Old]);
+    let (new, by_new) = compile([New, New]);
+    assert!(by_new);
+    assert_eq!(new, old);
+    assert!(new.unwrap().javascript.contains("two("));
+}
+
+/// The programs of `INTERFACED`, a file of lists `[library, interface, implementation,
+/// reader, the unit OCaml refuses or "", number]`: both roads publish, read and write the same.
+#[test]
+#[ignore = "for programs from outside, which OCaml has compiled"]
+fn interfaced_programs_of_a_file_compile_as_todays() {
+    use CheckerChoice::{New, Old};
+    let file = std::env::var("INTERFACED").expect("a file");
+    let file = std::fs::read_to_string(file).expect("a file");
+    let programs: Vec<[String; 6]> = serde_json::from_str(&file).expect("lists");
+    let (mut wrong, mut roads) = (Vec::new(), [0; 3]);
+    for [low, interface, implementation, reader, refused, number] in &programs {
+        if !refused.is_empty() {
+            continue;
+        }
+        let compile = |roads| {
+            let mut library = Library::new(&[(
+                "Eff",
+                "@module(\"./native.mjs\") external num: int => int = \"num\"\n@module(\"./native.mjs\") external show: 'a => unit = \"show\"",
+            )]);
+            let plain = options(Old, &[], "-a");
+            let name = format!("L{number}");
+            library.add(&name, low, &plain).expect(low);
+            let case = format!("C{number}.");
+            let texts = [interface, implementation, &reader.replace(&case, "Case.")];
+            let texts = texts.map(String::as_str);
+            let base = |checker| options(checker, &[], "-a");
+            interfaced_with(library, base, roads, ModuleFormat::EsModule, texts)
+        };
+        let (old, _) = compile([Old, Old]);
+        let _ = kept();
+        let (new, by_new) = compile([New, New]);
+        roads[usize::from(by_new)] += 1;
+        roads[2] += usize::from(!by_new && kept() != Some(Missing::HiddenModule));
+        if old != new {
+            wrong.push(format!("{number}\n--- old\n{old:#?}\n--- new\n{new:#?}"));
+        }
+    }
+    println!("old, new, old for another reason: {roads:?}");
+    none_differs(&wrong);
+    assert_eq!(roads[2], 0);
+}
+
+/// A module that leads to a hidden one is missing, also when both files write out a module
+/// type of it, which the comparison reaches first. The texts are OCaml's.
+#[test]
+fn a_module_that_leads_to_a_hidden_one_is_unbound() {
+    use CheckerChoice::New;
+    const HIDDEN: &str = "@internal.local module A = {module type T = {let x: int}\nmodule type Q = Far.S\nmodule C = {module type T = {let x: int}}}\n";
+    const T: &str = "{module type T = {let x: int}}";
+    for (interface, body, path) in [
+        (
+            format!("module D: {T}"),
+            "module D = A",
+            "In module D: Unbound module A",
+        ),
+        (
+            "module D: {module type Q = {let one: int}}".into(),
+            "module D = A",
+            "In module D: Unbound module A",
+        ),
+        (
+            format!("module D: {T}"),
+            "module D = A.C",
+            "In module D: Unbound module A.C",
+        ),
+        (
+            format!("module D: {T}"),
+            "module B = A\nmodule D = B",
+            "In module D: Unbound module A",
+        ),
+        (
+            format!("module O: {{module D: {T}}}"),
+            "module O = {module D = A}",
+            "In module O.D: Unbound module A",
+        ),
+    ] {
+        let library = Library::new(&[("Far", "module type S = {let one: int}")]);
+        let body = format!("{HIDDEN}{body}");
+        let texts = [interface.as_str(), &body, "let y = 1"];
+        let base = |checker| options(checker, &[], "-a");
+        let (done, _) = interfaced_with(library, base, [New, New], ModuleFormat::EsModule, texts);
+        let Err(error) = done else {
+            panic!("accepted: {body}");
+        };
+        let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(error.contains(path), "{body}\n{error}");
+    }
 }
 
 /// A warning of the lowering, at the external that the interface shows as a value: the unit

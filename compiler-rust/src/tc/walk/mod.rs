@@ -277,6 +277,8 @@ pub enum ErrorKind {
     // Annotations (`Typetexp.error`).
     /// `a`: `names::PathError::word`.
     UnboundType,
+    /// The same of a module type.
+    UnboundModuleType,
     TypeArityMismatch,
     UnboundTypeVariable,
     InvalidVariableName,

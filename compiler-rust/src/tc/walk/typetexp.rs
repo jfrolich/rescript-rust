@@ -10,15 +10,13 @@
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
 use super::super::Declined;
-use super::super::expand::PLAIN_PARAMS;
 use super::super::decl_constraints::same_head;
+use super::super::expand::PLAIN_PARAMS;
 use super::super::foreign::{self, DeclaredParams, ForeignTypes, Named, Pattern};
 use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
 use super::super::names::{PathError, PathErrorKind};
-use super::super::scope::{
-    BinderKind, Found, Key, Namespace, ResolvedKind, Scopes, UnitSource,
-};
+use super::super::scope::{BinderKind, Found, Key, Namespace, ResolvedKind, Scopes, UnitSource};
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::{Checker, Clash};
 use super::attributes::Messages;
@@ -585,7 +583,7 @@ impl Annot<'_> {
     }
 
     /// The type a name alone finds in scope. 1 step, plus the open layers.
-    fn find_in_scope(&mut self, key: Key, loc: u32) -> Result<Found, Refusal> {
+    pub(super) fn find_in_scope(&mut self, key: Key, loc: u32) -> Result<Found, Refusal> {
         let unbound = PathError {
             kind: PathErrorKind::Unbound,
             component: 0,
@@ -602,8 +600,7 @@ impl Annot<'_> {
     fn use_type(&mut self, found: Found, last: Key, loc: u32) -> Result<(u32, u32), Refusal> {
         // What the open hides is not read here: `find_type` reports
         // nothing of it (the shadowing warning is a row of `use_found`).
-        self.scopes
-            .use_path(&self.st.modules, found, last, loc);
+        self.scopes.use_path(&self.st.modules, found, last, loc);
         match found.item.kind() {
             ResolvedKind::Binder(binder)
                 if self.scopes.binders.kind[binder.0 as usize] == BinderKind::Type =>
@@ -657,21 +654,20 @@ impl Annot<'_> {
         if instance == NONE {
             return Ok(type_index);
         }
-        foreign
-            .own_type(
-                self.c,
-                declared,
-                self.scopes,
-                self.units,
-                instance,
-                type_index,
-            )
+        foreign.own_type(
+            self.c,
+            declared,
+            self.scopes,
+            self.units,
+            instance,
+            type_index,
+        )
     }
 
     /// The [`Name`] of the last component of a path; a functor application
     /// declines (`Declined::FunctorApplication`). O(1): one
     /// [`StrNames::name`].
-    fn component(&mut self, lid: &Longident) -> Result<Name, Declined> {
+    pub(super) fn component(&mut self, lid: &Longident) -> Result<Name, Declined> {
         match lid {
             Longident::Lident(text) | Longident::Ldot(_, text) => {
                 Ok(self.st.strs.name(self.arena, &mut self.scopes.names, *text))
@@ -821,7 +817,10 @@ impl Annot<'_> {
             ArgLabel::Labelled(label) => (label, 0),
             ArgLabel::Optional(label) => (label, 1),
         };
-        let name = self.st.strs.name(self.arena, &mut self.scopes.names, label.txt);
+        let name = self
+            .st
+            .strs
+            .name(self.arena, &mut self.scopes.names, label.txt);
         (name.0 << 1 | optional, label.loc.0)
     }
 
@@ -872,13 +871,20 @@ impl Annot<'_> {
         for row in rows.clone() {
             #[cfg(test)]
             super::super::steps::tick();
-            let Pattern { node, parent, at, same } = self.st.declared.patterns[row];
+            let Pattern {
+                node,
+                parent,
+                at,
+                same,
+            } = self.st.declared.patterns[row];
             let value = if parent == NONE {
                 self.st.values[(args + at) as usize]
             } else {
                 let above = self.st.values[first + parent as usize];
                 let above = self.c.g.nodes[above.0 as usize];
-                self.c.child(above, at).expect("a structure of the shape has the child")
+                self.c
+                    .child(above, at)
+                    .expect("a structure of the shape has the child")
             };
             let value = self.c.g.repr(value);
             self.st.values.push(value);
@@ -886,7 +892,8 @@ impl Annot<'_> {
             let fits = if same != NONE {
                 let other = self.st.values[first + same as usize];
                 let [left, right] = [other, value].map(|ty| self.c.g.nodes[ty.0 as usize]);
-                let one = left.tag() == CONSTR && left.arity() == 0 && same_head(self.c, left, right);
+                let one =
+                    left.tag() == CONSTR && left.arity() == 0 && same_head(self.c, left, right);
                 if one && other != value {
                     // What the unification of the two leaves.
                     self.c.g.link(value, other);
@@ -897,7 +904,8 @@ impl Annot<'_> {
                 }
                 other == value || one
             } else {
-                declared.tag() == VAR || same_head(self.c, self.c.g.nodes[value.0 as usize], declared)
+                declared.tag() == VAR
+                    || same_head(self.c, self.c.g.nodes[value.0 as usize], declared)
             };
             if !fits {
                 return None;
@@ -1017,15 +1025,22 @@ impl Annot<'_> {
     /// They wait again, now the last ones, so the first that [`Annot::force`] takes
     /// (compiler/ml/typecore.ml:1874). O(variables of the annotation).
     pub fn release(&mut self, start: u32) {
-        self.st.delayed.extend(self.st.set_aside.drain(start as usize..));
+        self.st
+            .delayed
+            .extend(self.st.set_aside.drain(start as usize..));
     }
 
     /// [`Annot::force`] of the variables set aside from `start` on, which stay:
     /// both ways of a coercion ask for it (compiler/ml/typecore.ml:3598, 3609).
     pub fn force_aside(&mut self, start: u32) -> Result<(), Refusal> {
-        debug_assert!(self.st.delayed.is_empty(), "an expression leaves nothing waiting");
+        debug_assert!(
+            self.st.delayed.is_empty(),
+            "an expression leaves nothing waiting"
+        );
         let from = start as usize;
-        self.st.delayed.extend_from_slice(&self.st.set_aside[from..]);
+        self.st
+            .delayed
+            .extend_from_slice(&self.st.set_aside[from..]);
         self.force()
     }
 
@@ -1044,7 +1059,11 @@ impl Annot<'_> {
         // 737-738.
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
-        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
+        let policy = if fixed {
+            Policy::Fixed
+        } else {
+            Policy::Extensible
+        };
         let before = self.sizes();
         let ty = self.transl_type(root, policy)?;
         self.globalize(fixed)?;
@@ -1088,7 +1107,11 @@ impl Annot<'_> {
             };
             return Err(refused(kind, loc));
         }
-        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
+        let policy = if fixed {
+            Policy::Fixed
+        } else {
+            Policy::Extensible
+        };
         let before = self.sizes();
         let ty = self.transl_type(root, policy)?;
         let base = self.st.values.len();
@@ -1117,7 +1140,11 @@ impl Annot<'_> {
     ) -> Result<Ty, Refusal> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
-        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
+        let policy = if fixed {
+            Policy::Fixed
+        } else {
+            Policy::Extensible
+        };
         let before = self.sizes();
         let base = self.st.values.len();
         self.enter_row(&[]);
@@ -1204,7 +1231,13 @@ impl Annot<'_> {
             }
             _ => unreachable!("{NOT_A_FRAME}"),
         };
-        self.set_row(node, CoreTypeRow { ty, type_index: NONE });
+        self.set_row(
+            node,
+            CoreTypeRow {
+                ty,
+                type_index: NONE,
+            },
+        );
         Ok(ty)
     }
 
@@ -1251,7 +1284,10 @@ impl Annot<'_> {
         if at >= vars.declared_heads.len() {
             vars.declared_heads.resize(at + 1, NONE);
         }
-        debug_assert_eq!(vars.declared_heads[at], NONE, "a declared variable is added once");
+        debug_assert_eq!(
+            vars.declared_heads[at], NONE,
+            "a declared variable is added once"
+        );
         vars.declared_heads[at] = vars.declared.len() as u32;
         vars.declared.push(UsedVar { name, ty, loc });
     }
@@ -1264,6 +1300,9 @@ fn unbound_path(last: Key, error: PathError, loc: u32) -> Refusal {
     let (kind, a) = match (error.kind, last.namespace()) {
         (PathErrorKind::Unbound, ns) if ns == Namespace::Value as u32 => {
             (ErrorKind::UnboundValue, last.name().0)
+        }
+        (PathErrorKind::Unbound, ns) if ns == Namespace::ModuleType as u32 => {
+            (ErrorKind::UnboundModuleType, error.word())
         }
         (PathErrorKind::Unbound, _) => (ErrorKind::UnboundType, error.word()),
         _ => (ErrorKind::UnboundModule, error.word()),
@@ -1466,11 +1505,20 @@ impl Annot<'_> {
                 let args = arena.type_list(*list);
                 let repeated = arity > 1
                     && args.len() == 1
-                    && matches!(arena.get_core_type(args[0]).ptyp_desc, CoreTypeDesc::Ptyp_any);
+                    && matches!(
+                        arena.get_core_type(args[0]).ptyp_desc,
+                        CoreTypeDesc::Ptyp_any
+                    );
                 if !repeated && args.len() != arity as usize {
                     return Err(refused(ErrorKind::TypeArityMismatch, core.ptyp_loc.0));
                 }
-                self.set_row(node, CoreTypeRow { ty: Ty(NONE), type_index });
+                self.set_row(
+                    node,
+                    CoreTypeRow {
+                        ty: Ty(NONE),
+                        type_index,
+                    },
+                );
                 self.push_frame(node, type_index);
                 return Ok(());
             }
@@ -1538,7 +1586,11 @@ impl Annot<'_> {
                     let name = self.st.strs.name(arena, &mut self.scopes.names, var.txt);
                     let ty = self.new_var(validate_name(arena.get_string(var.txt), name));
                     // `loc` is written with the head the row replaces below.
-                    self.st.vars.univars.push(UsedVar { name, ty, loc: NONE });
+                    self.st.vars.univars.push(UsedVar {
+                        name,
+                        ty,
+                        loc: NONE,
+                    });
                 }
                 let vars = &mut self.st.vars;
                 for row in (first..vars.univars.len()).rev() {
@@ -1581,40 +1633,47 @@ impl Annot<'_> {
     fn child(&mut self, frame: Frame) -> Result<Option<CoreTypeIdx>, Refusal> {
         let arena = self.arena;
         let next = frame.next as usize;
-        Ok(match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
-            CoreTypeDesc::Ptyp_alias(alias) => (next == 0).then_some(alias.0),
-            CoreTypeDesc::Ptyp_poly(poly) => (next == 0).then_some(poly.1),
-            CoreTypeDesc::Ptyp_variant(variant) => {
-                let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
-                return self.row_child(&variant.0, variant.2.is_some(), loc);
-            }
-            CoreTypeDesc::Ptyp_object(object) => return self.object_child(&object.0),
-            CoreTypeDesc::Ptyp_tuple(list) => arena.type_list(*list).get(next).copied(),
-            CoreTypeDesc::Ptyp_constr((_, list)) => match arena.type_list(*list) {
-                // One `_`: as many times as the type has parameters (the
-                // arity was checked when the node was entered).
-                [any] if matches!(arena.get_core_type(*any).ptyp_desc, CoreTypeDesc::Ptyp_any) => {
-                    let arity = usize::from(self.c.types.info(frame.type_index).arity);
-                    (next < arity).then_some(*any)
+        Ok(
+            match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
+                CoreTypeDesc::Ptyp_alias(alias) => (next == 0).then_some(alias.0),
+                CoreTypeDesc::Ptyp_poly(poly) => (next == 0).then_some(poly.1),
+                CoreTypeDesc::Ptyp_variant(variant) => {
+                    let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
+                    return self.row_child(&variant.0, variant.2.is_some(), loc);
                 }
-                args => args.get(next).copied(),
-            },
-            CoreTypeDesc::Ptyp_arrow(arrow) => {
-                let (first, ret, _) = &**arrow;
-                let params = arrow_params(arena, first);
-                match params.get(next) {
-                    Some(param) => {
-                        if param.fixed.is_some() {
-                            let loc = arena.get_core_type(param.typ).ptyp_loc.0;
-                            return Err(refused(ErrorKind::FixedArgument, loc));
-                        }
-                        Some(param.typ)
+                CoreTypeDesc::Ptyp_object(object) => return self.object_child(&object.0),
+                CoreTypeDesc::Ptyp_tuple(list) => arena.type_list(*list).get(next).copied(),
+                CoreTypeDesc::Ptyp_constr((_, list)) => match arena.type_list(*list) {
+                    // One `_`: as many times as the type has parameters (the
+                    // arity was checked when the node was entered).
+                    [any]
+                        if matches!(
+                            arena.get_core_type(*any).ptyp_desc,
+                            CoreTypeDesc::Ptyp_any
+                        ) =>
+                    {
+                        let arity = usize::from(self.c.types.info(frame.type_index).arity);
+                        (next < arity).then_some(*any)
                     }
-                    None => (next == params.len()).then_some(*ret),
+                    args => args.get(next).copied(),
+                },
+                CoreTypeDesc::Ptyp_arrow(arrow) => {
+                    let (first, ret, _) = &**arrow;
+                    let params = arrow_params(arena, first);
+                    match params.get(next) {
+                        Some(param) => {
+                            if param.fixed.is_some() {
+                                let loc = arena.get_core_type(param.typ).ptyp_loc.0;
+                                return Err(refused(ErrorKind::FixedArgument, loc));
+                            }
+                            Some(param.typ)
+                        }
+                        None => (next == params.len()).then_some(*ret),
+                    }
                 }
-            }
-            _ => unreachable!("{NOT_A_FRAME}"),
-        })
+                _ => unreachable!("{NOT_A_FRAME}"),
+            },
+        )
     }
 
     /// Leave `frame`, whose children's nodes are the top of
@@ -1640,108 +1699,112 @@ impl Annot<'_> {
         let level = self.c.g.level;
         let base = frame.base as usize;
         let count = (self.st.values.len() - base) as u32;
-        Ok(match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
-            CoreTypeDesc::Ptyp_tuple(_) => {
-                let b = self.c.g.lists.len() as u32;
-                self.c.g.lists.extend_from_slice(&self.st.values[base..]);
-                self.c.g.push(Node {
-                    head: TUPLE | count << 8,
-                    level,
-                    a: 0,
-                    b,
-                })
-            }
-            // typetexp.ml:372-385 for a type with `PLAIN_PARAMS`: the
-            // instance of each parameter is a fresh variable, and
-            // `unify_var` of it with the argument is `update_level`
-            // (compiler/ml/ctype.ml:2748-2767, 584-640). No node is made
-            // for the instance (CHECKER_REWRITE 10.2, decision 5).
-            // Without the bit (CHECKER_REWRITE 10.2, decision 5) the node
-            // is made and then `Annot::unify_params` runs (typetexp.ml:
-            // 373-389).
-            CoreTypeDesc::Ptyp_constr((_, list)) => {
-                self.constructor(frame.type_index, base).map_err(|Misfit(at)| {
-                    // One `_` stands for every argument.
-                    let args = arena.type_list(*list);
-                    let at = match at {
-                        NONE => CoreTypeIdx(frame.node),
-                        at => args[(at as usize).min(args.len() - 1)],
-                    };
-                    refused(ErrorKind::TypeMismatch, arena.get_core_type(at).ptyp_loc.0)
-                })?
-            }
-            CoreTypeDesc::Ptyp_arrow(arrow) => {
-                let (first, _, _) = &**arrow;
-                let params = arrow_params(arena, first);
-                let b = self.c.g.params.len() as u32;
-                for (at, param) in params.iter().enumerate() {
-                    let mut ty = self.st.values[base + at];
-                    let (label, loc) = self.label(&param.lbl);
-                    if matches!(param.lbl, ArgLabel::Optional(_)) {
-                        let list = self.c.g.lists.len() as u32;
-                        self.c.g.lists.push(Ty(NONE));
-                        self.c.g.lists.push(ty);
-                        ty = self.c.g.push(Node {
-                            head: CONSTR | 1 << 8,
-                            level,
-                            a: self.st.option,
-                            b: list,
-                        });
-                    }
-                    self.c.g.params.push(Param { ty, label, loc });
+        Ok(
+            match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
+                CoreTypeDesc::Ptyp_tuple(_) => {
+                    let b = self.c.g.lists.len() as u32;
+                    self.c.g.lists.extend_from_slice(&self.st.values[base..]);
+                    self.c.g.push(Node {
+                        head: TUPLE | count << 8,
+                        level,
+                        a: 0,
+                        b,
+                    })
                 }
-                let result = self.st.values[base + params.len()];
-                self.c.g.push(Node {
-                    head: ARROW | (params.len() as u32) << 8,
-                    level,
-                    a: result.0,
-                    b,
-                })
-            }
-            // typetexp.ml:402-427 after the aliased type: the slots are
-            // the variable, for a new alias its `Name`, then the aliased
-            // type's node.
-            CoreTypeDesc::Ptyp_alias(_) => {
-                let var = self.st.values[base];
-                let ty = self.st.values[self.st.values.len() - 1];
-                // 403, 413: a clash is `Alias_type_mismatch`.
-                if self.c.unify_var(var, ty).is_err() {
+                // typetexp.ml:372-385 for a type with `PLAIN_PARAMS`: the
+                // instance of each parameter is a fresh variable, and
+                // `unify_var` of it with the argument is `update_level`
+                // (compiler/ml/ctype.ml:2748-2767, 584-640). No node is made
+                // for the instance (CHECKER_REWRITE 10.2, decision 5).
+                // Without the bit (CHECKER_REWRITE 10.2, decision 5) the node
+                // is made and then `Annot::unify_params` runs (typetexp.ml:
+                // 373-389).
+                CoreTypeDesc::Ptyp_constr((_, list)) => {
+                    self.constructor(frame.type_index, base)
+                        .map_err(|Misfit(at)| {
+                            // One `_` stands for every argument.
+                            let args = arena.type_list(*list);
+                            let at = match at {
+                                NONE => CoreTypeIdx(frame.node),
+                                at => args[(at as usize).min(args.len() - 1)],
+                            };
+                            refused(ErrorKind::TypeMismatch, arena.get_core_type(at).ptyp_loc.0)
+                        })?
+                }
+                CoreTypeDesc::Ptyp_arrow(arrow) => {
+                    let (first, _, _) = &**arrow;
+                    let params = arrow_params(arena, first);
+                    let b = self.c.g.params.len() as u32;
+                    for (at, param) in params.iter().enumerate() {
+                        let mut ty = self.st.values[base + at];
+                        let (label, loc) = self.label(&param.lbl);
+                        if matches!(param.lbl, ArgLabel::Optional(_)) {
+                            let list = self.c.g.lists.len() as u32;
+                            self.c.g.lists.push(Ty(NONE));
+                            self.c.g.lists.push(ty);
+                            ty = self.c.g.push(Node {
+                                head: CONSTR | 1 << 8,
+                                level,
+                                a: self.st.option,
+                                b: list,
+                            });
+                        }
+                        self.c.g.params.push(Param { ty, label, loc });
+                    }
+                    let result = self.st.values[base + params.len()];
+                    self.c.g.push(Node {
+                        head: ARROW | (params.len() as u32) << 8,
+                        level,
+                        a: result.0,
+                        b,
+                    })
+                }
+                // typetexp.ml:402-427 after the aliased type: the slots are
+                // the variable, for a new alias its `Name`, then the aliased
+                // type's node.
+                CoreTypeDesc::Ptyp_alias(_) => {
+                    let var = self.st.values[base];
+                    let ty = self.st.values[self.st.values.len() - 1];
+                    // 403, 413: a clash is `Alias_type_mismatch`.
+                    if self.c.unify_var(var, ty).is_err() {
+                        let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
+                        return Err(refused(ErrorKind::AliasTypeMismatch, loc));
+                    }
+                    if count == 2 {
+                        // 407: the used name's branch answers the aliased type.
+                        ty
+                    } else {
+                        // 417-426: `instance env t`, and its proxy, when it is
+                        // a variable without a name, or a universal one, takes
+                        // the alias's name as written (no `validate_name`).
+                        let name = self.st.values[base + 1].0;
+                        let var = self.instance(var);
+                        let proxy = self.proxy(var);
+                        let found = self.c.g.nodes[proxy.0 as usize];
+                        if found.tag() == VAR && found.a == NONE {
+                            self.c.g.write(proxy, Node { a: name, ..found });
+                        } else if found.head & EXTENDED != 0
+                            && self.c.extras.descriptors[found.a as usize]
+                                == ExtraDescriptor::Univar(NONE)
+                        {
+                            let a = self.c.extras.univar(name);
+                            self.c.g.write(proxy, Node { a, ..found });
+                        }
+                        var
+                    }
+                }
+                CoreTypeDesc::Ptyp_poly(poly) => {
                     let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
-                    return Err(refused(ErrorKind::AliasTypeMismatch, loc));
+                    self.leave_poly(base, poly.0.len(), loc)?
                 }
-                if count == 2 {
-                    // 407: the used name's branch answers the aliased type.
-                    ty
-                } else {
-                    // 417-426: `instance env t`, and its proxy, when it is
-                    // a variable without a name, or a universal one, takes
-                    // the alias's name as written (no `validate_name`).
-                    let name = self.st.values[base + 1].0;
-                    let var = self.instance(var);
-                    let proxy = self.proxy(var);
-                    let found = self.c.g.nodes[proxy.0 as usize];
-                    if found.tag() == VAR && found.a == NONE {
-                        self.c.g.write(proxy, Node { a: name, ..found });
-                    } else if found.head & EXTENDED != 0
-                        && self.c.extras.descriptors[found.a as usize] == ExtraDescriptor::Univar(NONE)
-                    {
-                        let a = self.c.extras.univar(name);
-                        self.c.g.write(proxy, Node { a, ..found });
-                    }
-                    var
+                CoreTypeDesc::Ptyp_variant(variant) => {
+                    let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
+                    self.leave_row(variant.1, loc)?
                 }
-            }
-            CoreTypeDesc::Ptyp_poly(poly) => {
-                let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
-                self.leave_poly(base, poly.0.len(), loc)?
-            }
-            CoreTypeDesc::Ptyp_variant(variant) => {
-                let loc = arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_loc.0;
-                self.leave_row(variant.1, loc)?
-            }
-            CoreTypeDesc::Ptyp_object(object) => self.leave_object(object.1),
-            _ => unreachable!("{NOT_A_FRAME}"),
-        })
+                CoreTypeDesc::Ptyp_object(object) => self.leave_object(object.1),
+                _ => unreachable!("{NOT_A_FRAME}"),
+            },
+        )
     }
 
     /// typetexp.ml:550-571, the polymorphic arm after its body, whose
@@ -1842,10 +1905,12 @@ impl Annot<'_> {
     fn globalize_rows(&mut self, fixed: bool) -> Result<(), Refusal> {
         if self.st.vars.used.len() > 1 {
             let names = &self.scopes.names;
-            self.st
-                .vars
-                .used
-                .sort_unstable_by(|left, right| names.text(left.name).as_bytes().cmp(names.text(right.name).as_bytes()));
+            self.st.vars.used.sort_unstable_by(|left, right| {
+                names
+                    .text(left.name)
+                    .as_bytes()
+                    .cmp(names.text(right.name).as_bytes())
+            });
         }
         let global = self.st.vars.global_level;
         for row in 0..self.st.vars.used.len() {

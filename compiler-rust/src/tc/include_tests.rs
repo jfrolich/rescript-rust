@@ -3,11 +3,12 @@
 //! implementation.
 
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
+use super::expand::ExpandMode;
 use super::graph::NONE;
-use super::include::{How, Includes, Mismatch, Tables, Wanted};
+use super::include::{How, Included, Includes, Mismatch, Tables, Wanted};
 use super::module::Structure;
 use super::name_table::Name;
-use super::scope::{POSITIVE, Scopes, USED};
+use super::scope::{BinderKind, POSITIVE, Resolved, ResolvedKind, Scopes, USED};
 use super::unit::Unit;
 use super::walk::ErrorKind;
 use super::{Stop, steps};
@@ -54,26 +55,58 @@ fn included<T>(
         log: worker.scopes.frozen.log,
         first: worker.scopes.frozen.binders,
     };
+    let types = worker.c.types.rows.clone();
+    // Expansions that the walk may leave behind.
+    for at in whole.first as usize..worker.scopes.binders.used.len() {
+        if worker.scopes.binders.kind[at] == BinderKind::Let {
+            let scheme = worker.scopes.binders.payload[at];
+            let ty = worker.w.schemes[scheme as usize].ty;
+            let _expanded = worker.c.expand_head(ty, ExpandMode::Safe);
+        }
+    }
     let mut tables = Tables {
         c: &mut worker.c,
         scopes: &mut worker.scopes,
         decls: &mut worker.decls,
         st: &mut worker.st,
-        schemes: &worker.w.schemes,
+        w: &worker.w,
         units: &mut side.units,
         arena: &arena,
         items: unit.items,
-        arities: &worker.w.arities,
     };
     let want = Wanted {
         unit: unit_index,
         signature,
     };
     let answer = includes.include(&mut tables, whole, want);
+    // What is abstract meanwhile is what it was.
+    assert_eq!(side.worker.c.types.rows[..types.len()], types, "{have}");
     let read = read(side, &includes);
     side.worker.reset();
     assert_eq!(side.worker.st.foreign.live(), 0, "{have}");
     (answer, read)
+}
+
+/// `rows` of a coercion, those of a module that changes in braces.
+fn coercion(includes: &Includes, rows: &[Included], name: &dyn Fn(u32) -> String) -> String {
+    let rows = rows.iter().map(|row| {
+        let external = matches!(row.how, How::External(_));
+        assert_eq!(external, row.position == NONE);
+        let name_of = name(row.have.0);
+        match row.how {
+            How::External(_) => format!("{name_of}!"),
+            How::AsIs => format!("{name_of}@{}", row.position),
+            How::Alias(NONE) => format!("{name_of}@{}=", row.position),
+            How::Module(at) | How::Alias(at) => {
+                let run = includes.modules[at as usize];
+                let inner = &includes.inner[run.start as usize..][..run.len as usize];
+                let inner = coercion(includes, inner, name);
+                let alias = if let How::Alias(_) = row.how { "=" } else { "" };
+                format!("{name_of}@{}{alias}{{{inner}}}", row.position)
+            }
+        }
+    });
+    rows.collect::<Vec<_>>().join(" ")
 }
 
 /// The coercion as `name@position`, `!` after an external that becomes a value; or
@@ -81,10 +114,21 @@ fn included<T>(
 fn shown(side: &mut NewSide, have: &str) -> String {
     let (answer, shown) = included(side, have, |side, includes| {
         let scopes = &side.worker.scopes;
-        let name = |binder: u32| text(scopes, scopes.binders.key[binder as usize]);
+        let name = |item: u32| {
+            let key = match Resolved(item).kind() {
+                ResolvedKind::Import(row) => scopes.imported_members[row as usize].key,
+                _ => scopes.binders.key[item as usize],
+            };
+            text(scopes, key)
+        };
         match includes.mismatch {
             Some(Mismatch::Missing { count, .. }) => format!("missing {count}"),
-            Some(Mismatch::Value { have, .. } | Mismatch::Exception { have, .. }) => {
+            Some(
+                Mismatch::Value { have, .. }
+                | Mismatch::Exception { have, .. }
+                | Mismatch::Module { have, .. }
+                | Mismatch::ModuleType { have, .. },
+            ) => {
                 format!("differs {}", name(have.0))
             }
             Some(Mismatch::Type { .. }) => {
@@ -94,15 +138,7 @@ fn shown(side: &mut NewSide, have: &str) -> String {
                     .join(" ")
             }
             None => {
-                let rows = includes.rows.iter().map(|row| {
-                    let external = matches!(row.how, How::External(_));
-                    assert_eq!(external, row.position == NONE);
-                    match external {
-                        true => format!("{}!", name(row.have.0)),
-                        false => format!("{}@{}", name(row.have.0), row.position),
-                    }
-                });
-                let rows = rows.collect::<Vec<_>>().join(" ");
+                let rows = coercion(includes, &includes.rows, &name);
                 match includes.identity {
                     true => format!("= {rows}"),
                     false => rows,
@@ -809,6 +845,22 @@ fn a_value_names_the_types_of_the_structure() {
     assert_eq!(shown(&mut side_of(f), hidden), "= f@0");
 }
 
+/// A hidden module is none of the structure, and its types are abstract no longer than the
+/// two are compared.
+#[test]
+fn a_hidden_module_is_missing() {
+    let hidden = "@internal.local module A = {type u = int}\nmodule B = A";
+    assert_eq!(shown(&mut side_of("module A = {}"), hidden), "missing 1");
+    let array = "@internal.local module A = {type g<'a> = array<'a>}\nlet x: A.g<int> = [1]";
+    assert_eq!(shown(&mut side_of("let x = [1]"), array), "differs x");
+    let types = format!("{hidden}\ntype t = B.u\nlet x: A.u = 1");
+    assert_eq!(shown(&mut side_of("let x = 1"), &types), "differs x");
+    assert_eq!(
+        shown(&mut side_of("let y = 1"), &(types + "\nlet y = 2")),
+        "y@2"
+    );
+}
+
 /// Warning 3 for what the structure deprecates and the signature does not, before the
 /// comparison and in the order of the signature.
 #[test]
@@ -1099,6 +1151,17 @@ fn a_refused_inclusion_has_the_place_of_the_item() {
             format!("{R}\nexception E(string)"),
             None,
         ),
+        // Below a module the place is the file.
+        (
+            "module M = {let x = 1}",
+            "module M = {let x = \"a\"}".to_string(),
+            None,
+        ),
+        (
+            "module M = {type t = A}\nlet y = 1",
+            "module M = {type t = A}\nlet y = \"a\"".to_string(),
+            Some("y"),
+        ),
         (
             "let r: cell<opt<int>> = {contents: N}\nlet t = 1\nlet u = 1",
             R.to_string(),
@@ -1123,6 +1186,146 @@ fn a_refused_inclusion_has_the_place_of_the_item() {
         assert_eq!(found, place, "{text}");
         side.worker.reset();
     }
+}
+
+/// The items of another unit's module have the places they have in that unit, where an
+/// external has none.
+#[test]
+fn the_coercion_of_a_module_of_another_unit_has_its_places() {
+    let dep = "external f: int => int = \"f\"\nlet a = 1\nexception E\ntype t = A\nmodule I = {let p = 1\nlet q = 2}\nmodule L = I\nlet last = \"z\"";
+    let mut wrong = Vec::new();
+    for (want, have, expected) in [
+        (
+            "module N = {let last = \"\"\nexception E}",
+            "module N = Dep",
+            "N@0={last@4 E@1}",
+        ),
+        (
+            "module N = {module I = {let q = 1}\nlet a = 1\nmodule L = {let q = 1}}",
+            "let z = 1\nmodule N = Dep",
+            "N@1={I@2{q@1} a@0 L@3={q@1}}",
+        ),
+        (
+            "module N = {let f = (x: int) => x\nlet a = 1}",
+            "module N = Dep",
+            "N@0={f! a@0}",
+        ),
+        (
+            "module N = {let p = 1\nlet q = 1}",
+            "module N = Dep.L",
+            "N@0=",
+        ),
+        (
+            "module N = {let a = 1\nexception E\nmodule I = {let p = 1\nlet q = 2}\nmodule L = I\nlet last = \"\"}",
+            "module N = Dep",
+            "N@0=",
+        ),
+        (
+            "module N = {let a = 1\nmodule I = {let r = 1}}",
+            "module N = Dep",
+            "missing 1",
+        ),
+        (
+            "module N = {let last = 1}",
+            "module N = Dep",
+            "differs last",
+        ),
+        (
+            "module N = {let a = 1}\nmodule P = {let a = 1}",
+            "module N = Dep\nmodule P = Far",
+            "N@0={a@0} P@1={a@1}",
+        ),
+    ] {
+        let far = "let last = 1\nlet a = 1";
+        let mut side = Library::new(&[("Want", want), ("Dep", dep), ("Far", far)]).worker();
+        let found = shown(&mut side, have);
+        if found != expected {
+            wrong.push(format!("{want}\n / {have}\n  {found}, not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A module that keeps its items in their places changes nothing, however deep, and one
+/// that does not says where each is. A value that a later one hides has no place in a
+/// module.
+#[test]
+fn the_coercion_of_a_module_is_inside_of_it() {
+    let mut wrong = Vec::new();
+    for (want, have, expected) in [
+        ("module M = {let x = 1}", "module M = {let x = 2}", "= M@0"),
+        (
+            "module M = {let x = 1}",
+            "module M = {let y = 2\nlet x = 2}",
+            "M@0{x@1}",
+        ),
+        (
+            "module M = {let x = 1}",
+            "module M = {let x = 2\nlet x = 3}",
+            "= M@0",
+        ),
+        (
+            "module M = {let x = 1}",
+            "let z = 0\nmodule M = {type t = A\nlet x = 2}",
+            "M@1",
+        ),
+        (
+            "module M = {let a = 1\nmodule N = {let x = 1}\nlet b = 1}\nlet c = 1",
+            "let c = 1\nmodule M = {let b = 1\nmodule N = {let w = 1\nlet x = 1}\nlet a = 1}",
+            "M@1{a@2 N@1{x@1} b@0} c@0",
+        ),
+        (
+            "module A = {let x = 1}\nmodule B = {let x = 1}",
+            "module A = {let v = 1\nlet x = 1}\nmodule B = {let x = 1\nlet v = 1}",
+            "A@0{x@1} B@1{x@0}",
+        ),
+        (
+            "module M = {let f = (x: int) => x\nexception E}",
+            "module M = {external f: int => int = \"f\"\nexception E}",
+            "M@0{f! E@0}",
+        ),
+        (
+            "module M = {let x = 1}",
+            "module M = {module N = {let x = 1}}",
+            "missing 1",
+        ),
+        (
+            "module M = {let x = 1}",
+            "module M = {let x = \"a\"}",
+            "differs x",
+        ),
+        (
+            "module N = {let x = 1}",
+            "module M = {let x = 1}\nmodule N = M",
+            "N@1=",
+        ),
+        (
+            "module N = {let x = 1}",
+            "module M = {let y = 1\nlet x = 1}\nmodule N = M",
+            "N@1={x@1}",
+        ),
+        (
+            "module M = {}\nmodule N = M",
+            "module M = {}\nmodule N = M",
+            "= M@0 N@1",
+        ),
+        (
+            "module N = {module I = {}\nmodule J = {}}",
+            "module M = {module I = {}\nmodule J = I}\nmodule N = M",
+            "N@1={I@0 J@1=}",
+        ),
+        (
+            "module M = {}\nmodule N = M",
+            "module N = {}\nmodule M = N",
+            "differs N",
+        ),
+    ] {
+        let found = shown(&mut side_of(want), have);
+        if found != expected {
+            wrong.push(format!("{want}\n / {have}\n  {found}, not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The runtime items of a module in the order of their binders are those of OCaml's
@@ -1205,5 +1408,5 @@ fn an_inclusion_is_linear_in_its_items() {
 fn sizes() {
     assert_eq!(std::mem::size_of::<Wanted>(), 8);
     assert_eq!(std::mem::size_of::<How>(), 8);
-    assert_eq!(std::mem::size_of::<super::include::Included>(), 20);
+    assert_eq!(std::mem::size_of::<Included>(), 20);
 }

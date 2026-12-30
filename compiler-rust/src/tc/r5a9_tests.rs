@@ -123,6 +123,18 @@ const MODULES: &[&str] = &[
     "module M = {type t<'a> = L('a)\ntype u = t<int>\ntype h = [#a | #b]\ntype o = {\"k\": u}\nlet mk = x => L(x)}\nmodule N = M\ntype v = (N.u, N.h, N.o)\nlet f = N.mk\nlet g = (x: N.o) => x\nlet h: N.h = #a",
     "module M = {type t = private [> #a]\nlet f = (x: t) => x}\nmodule N = M\nlet g = N.f\ntype u = N.t",
     "module M = {type t = T\nexception E(t)}\nmodule N = M\nlet f = x => switch x {| N.E(y) => y | _ => N.T}",
+    // A name in one module is written from there, and in the next from that.
+    "module M = {type o = O | O2\ntype t = A | B(o)\ntype r = {a: o, mutable b?: int, @as(\"z\") c: string}}\nmodule R2 = {module T2 = M\nlet tt = T2.O}\nmodule R3 = {let v3 = {R2.T2.a: M.O, c: \"x\"}\nmodule T3 = M\nlet tt = T3.O2}",
+    // Module types, and names for them.
+    "module type S = {type t = A | B(int)\nlet x: t\nexternal f: int => t = \"%f\"\nexception E(t)}\ntype t = T\nlet y = T",
+    "module M = {}\nmodule type S = {module N: {type t\nlet x: t}\nmodule type T = {let y: N.t}\nlet z: N.t}\nmodule N = {let a = 1}",
+    "type o = O\nmodule type S = {type t = O2 | P(o)\ntype u<'a> = {a: 'a, t: t}}\nmodule type T = S\nmodule type U = T",
+    "module M = {module type S = {let x: int}\nmodule type T = S}\nmodule N = M\nmodule type A = M.S\nmodule type B = N.S\nmodule type C = N.T",
+    "module M = {module type S = {let x: int}}\nopen M\nmodule type T = S\nmodule N = {module type T = T\nmodule type U = S}",
+    "module M = {type t = private [> #a]\nmodule type S = {type t = private [> #a]\nlet x: t\nmodule N: {type t = private [> #b]\nlet y: t}\nlet z: N.t}\nlet f = (x: t) => x}",
+    "@deprecated(\"d\") module type S = {@deprecated(\"e\") let x: int\n/** doc */ type t}\n/** doc */ module type E = {}",
+    "module type S = {type t}\nmodule S = {type t = X}\ntype s = S.t\nlet x = S.X",
+    "module M = {type t = T}\nmodule type S = {module A = M\nlet x: A.t\nopen M\nlet y: t}",
 ];
 
 #[test]
