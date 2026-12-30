@@ -6,6 +6,7 @@ use crate::build::roots::{self, BuildRoot, Roots};
 use crate::config::Config;
 use crate::helpers;
 use crate::helpers::emojis::*;
+use crate::lock::BuildLock;
 use crate::project_context::ProjectContext;
 use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
@@ -267,7 +268,13 @@ pub fn cleanup_after_build(build_state: &BuildCommandState) {
 }
 
 #[instrument(name = "clean.clean", skip_all)]
-pub fn clean(path: &Path, show_progress: bool, plain_output: bool, prod: bool) -> Result<()> {
+pub fn clean(
+    _lock: &BuildLock,
+    path: &Path,
+    show_progress: bool,
+    plain_output: bool,
+    prod: bool,
+) -> Result<()> {
     let project_context = ProjectContext::new(path)?;
     // `clean` always acts on the full set of source directories regardless of which features are
     // active. We explicitly pass `None` so every tagged source folder is included and its

@@ -4,8 +4,8 @@ use crate::cmd;
 use crate::config::{self, SourceMapCommand};
 use crate::helpers;
 use crate::helpers::StrippedVerbatimPath;
-use crate::lock::LockKind;
-use anyhow::{Context, Result};
+use crate::lock::{self, BuildLock, LockKind};
+use anyhow::{Context, Result, anyhow};
 use console::Term;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -81,11 +81,6 @@ fn read_by_build(modified: std::time::SystemTime, known: std::time::SystemTime) 
 }
 
 type WatchPaths = Vec<(PathBuf, RecursiveMode)>;
-type StartupBuildResult = (
-    BuildCommandState,
-    Vec<RegisteredWatch>,
-    Option<(Instant, build::CompilationOutcome)>,
-);
 
 fn is_rescript_file(path_buf: &Path) -> bool {
     let extension = path_buf.extension().and_then(|ext| ext.to_str());
@@ -350,8 +345,25 @@ fn sources_changed(
     false
 }
 
-fn finish_successful_watch_compile(
-    after_build: Option<String>,
+/// Record a build and let its lock go. Then run the after-build command, which
+/// may build this project or one that shares a package with it: it would wait
+/// for a lock this process holds.
+fn record_and_run_after_build(
+    lock: BuildLock,
+    build_state: &mut BuildCommandState,
+    succeeded: bool,
+    after_build: &Option<String>,
+) {
+    build::record_and_release(lock, build_state);
+    if succeeded
+        && let Some(command) = after_build
+        && let Err(error) = cmd::run(command.clone())
+    {
+        log::error!("After-build command failed: {error:#}");
+    }
+}
+
+fn report_successful_watch_compile(
     timing_total: Instant,
     show_progress: bool,
     plain_output: bool,
@@ -359,11 +371,6 @@ fn finish_successful_watch_compile(
     compilation_kind: Option<&str>,
     outcome: build::CompilationOutcome,
 ) {
-    if let Some(a) = after_build
-        && let Err(error) = cmd::run(a)
-    {
-        log::error!("After-build command failed: {error:#}");
-    }
     let timing_total_elapsed = timing_total.elapsed();
     if show_progress {
         if plain_output {
@@ -1192,9 +1199,20 @@ fn watch_loop(
             }
         }
 
-        if needs_compile_type != CompileType::None {
-            log::debug!("doing {needs_compile_type:?}");
+        if needs_compile_type == CompileType::None {
+            continue;
         }
+        // One hold for the whole build, until it is recorded. Without the lock
+        // the changes stay pending, and the next turn tries again.
+        let lock = match BuildLock::wait(path, &|| stop_requested(&stop_status).is_some()) {
+            Ok(lock) => lock,
+            Err(lock::Error::Stopped) => continue,
+            Err(error) => {
+                eprintln!("{:#}", build::could_not_start(error));
+                continue;
+            }
+        };
+        log::debug!("doing {needs_compile_type:?}");
 
         match needs_compile_type {
             CompileType::Incremental => {
@@ -1206,6 +1224,7 @@ fn watch_loop(
                 release_tooling_registry(&mut build_state, &mut registry);
                 let timing_total = Instant::now();
                 let result = build::incremental_build(
+                    Some(&lock),
                     &mut build_state,
                     false,
                     false,
@@ -1214,10 +1233,10 @@ fn watch_loop(
                     plain_output,
                 );
 
+                let succeeded = result.is_ok();
                 match result {
                     Ok(result) => {
-                        finish_successful_watch_compile(
-                            after_build.clone(),
+                        report_successful_watch_compile(
                             timing_total,
                             show_progress,
                             plain_output,
@@ -1233,7 +1252,7 @@ fn watch_loop(
                     }
                 }
 
-                build::record_and_release(&mut build_state);
+                record_and_run_after_build(lock, &mut build_state, succeeded, &after_build);
                 needs_compile_type = CompileType::None;
             }
             CompileType::Full => {
@@ -1244,60 +1263,60 @@ fn watch_loop(
 
                 release_tooling_registry(&mut build_state, &mut registry);
                 let timing_total = Instant::now();
-                // Reinitialization runs cleanup for previous build artifacts, so full rebuilds need
-                // the same build lock boundary as regular `rescript build`.
-                let rebuild = build::with_build_lock(
-                    path,
-                    || -> anyhow::Result<Result<build::CompilationOutcome, String>> {
-                        // Reinitialization compares the sources and outputs on disk with the
-                        // recorded build (every build was recorded when it finished) to remove
-                        // what deleted sources and configuration changes left behind.
-                        let mut next_build_state = build::initialize_build(
-                            false,
-                            filter,
-                            show_progress,
-                            path,
-                            plain_output,
-                            build_state.get_warn_error_override(),
-                            prod,
-                            features.clone(),
-                            SourceMapCommand::Watch,
-                        )
-                        .context("Could not initialize build")?;
-                        // Match notify's canonical event paths (notably /var versus
-                        // /private/var on macOS), without filesystem work per event.
-                        next_build_state.build_state.compiler_info.runtime_path =
-                            next_build_state.compiler_info.runtime_path.canonicalize()?;
-                        next_build_state.revoked_snapshots = build_state.revoked_snapshots;
-                        initialization_failed = false;
+                let rebuild = (|| -> anyhow::Result<Result<build::CompilationOutcome, String>> {
+                    // Reinitialization compares the sources and outputs on disk with the
+                    // recorded build (every build was recorded when it finished) to remove
+                    // what deleted sources and configuration changes left behind.
+                    let mut next_build_state = build::initialize_build(
+                        &lock,
+                        false,
+                        filter,
+                        show_progress,
+                        path,
+                        plain_output,
+                        build_state.get_warn_error_override(),
+                        prod,
+                        features.clone(),
+                        SourceMapCommand::Watch,
+                    )
+                    .context("Could not initialize build")?;
+                    // Match notify's canonical event paths (notably /var versus
+                    // /private/var on macOS), without filesystem work per event.
+                    next_build_state.build_state.compiler_info.runtime_path =
+                        next_build_state.compiler_info.runtime_path.canonicalize()?;
+                    next_build_state.revoked_snapshots = build_state.revoked_snapshots;
+                    initialization_failed = false;
 
-                        // Full rebuilds can be triggered by editor atomic saves that surface as rename events.
-                        // Preserve warning state for unchanged modules so their warnings are re-emitted after the
-                        // fresh build state replaces the previous one.
-                        carry_forward_compile_state(&build_state, &mut next_build_state);
-                        build_state = next_build_state;
+                    // Full rebuilds can be triggered by editor atomic saves that surface as rename events.
+                    // Preserve warning state for unchanged modules so their warnings are re-emitted after the
+                    // fresh build state replaces the previous one.
+                    carry_forward_compile_state(&build_state, &mut next_build_state);
+                    build_state = next_build_state;
 
-                        // Re-register watches based on the new build state
-                        warn_missing_source_folders(&build_state);
-                        let next_watch_paths = compute_watch_paths(&build_state, path);
-                        current_watches =
-                            update_watches(watcher, std::mem::take(&mut current_watches), &next_watch_paths);
+                    // Re-register watches based on the new build state
+                    warn_missing_source_folders(&build_state);
+                    let next_watch_paths = compute_watch_paths(&build_state, path);
+                    current_watches = update_watches(
+                        watcher,
+                        std::mem::take(&mut current_watches),
+                        &next_watch_paths,
+                    );
 
-                        let result = build::incremental_build_without_lock(
-                            &mut build_state,
-                            false,
-                            false,
-                            show_progress,
-                            false,
-                            plain_output,
-                        );
-                        Ok(result.map_err(|e| e.to_string()))
-                    },
-                );
+                    let result = build::incremental_build(
+                        Some(&lock),
+                        &mut build_state,
+                        false,
+                        false,
+                        show_progress,
+                        false,
+                        plain_output,
+                    );
+                    Ok(result.map_err(|e| e.to_string()))
+                })();
+                let succeeded = matches!(rebuild, Ok(Ok(_)));
                 match rebuild {
                     Ok(Ok(result)) => {
-                        finish_successful_watch_compile(
-                            after_build.clone(),
+                        report_successful_watch_compile(
                             timing_total,
                             show_progress,
                             plain_output,
@@ -1330,7 +1349,7 @@ fn watch_loop(
                     }
                 }
                 if !initialization_failed {
-                    build::record_and_release(&mut build_state);
+                    record_and_run_after_build(lock, &mut build_state, succeeded, &after_build);
                 }
                 needs_compile_type = CompileType::None;
                 source_index = None;
@@ -1419,48 +1438,52 @@ pub fn start(
         }
     };
 
-    // Initialization can clean previous build artifacts, so it has to be serialized
-    // with the initial compile too.
-    let (mut build_state, current_watches, initial_compile_result): StartupBuildResult =
-        build::with_build_lock(path, || {
-            let mut build_state = build::initialize_build(
-                false,
-                filter,
-                show_progress,
-                path,
-                plain_output,
-                warn_error.clone(),
-                prod,
-                features.clone(),
-                SourceMapCommand::Watch,
-            )
-            .with_context(|| "Could not initialize build")?;
+    // One hold until the build is recorded: initialization removes what earlier
+    // builds left.
+    let lock = match BuildLock::wait(path, &|| stop_requested(&stop_status).is_some()) {
+        Err(lock::Error::Stopped) => {
+            exit_watch(show_progress, "\nExiting...");
+            return stop_requested(&stop_status).ok_or_else(|| anyhow!("Stopped without a signal"));
+        }
+        lock => lock.map_err(build::could_not_start)?,
+    };
+    let mut build_state = build::initialize_build(
+        &lock,
+        false,
+        filter,
+        show_progress,
+        path,
+        plain_output,
+        warn_error.clone(),
+        prod,
+        features.clone(),
+        SourceMapCommand::Watch,
+    )
+    .with_context(|| "Could not initialize build")?;
 
-            // Runtime overrides can name a symlink; normalize once before both
-            // watch registration and constructing the source-directory index.
-            build_state.build_state.compiler_info.runtime_path =
-                build_state.compiler_info.runtime_path.canonicalize()?;
+    // Runtime overrides can name a symlink; normalize once before both
+    // watch registration and constructing the source-directory index.
+    build_state.build_state.compiler_info.runtime_path =
+        build_state.compiler_info.runtime_path.canonicalize()?;
 
-            // Compute and register targeted watches based on source folders.
-            warn_missing_source_folders(&build_state);
-            let current_watches = register_watches(&mut watcher, &compute_watch_paths(&build_state, path));
+    // Compute and register targeted watches based on source folders.
+    warn_missing_source_folders(&build_state);
+    let current_watches = register_watches(&mut watcher, &compute_watch_paths(&build_state, path));
 
-            let timing_total = Instant::now();
-            let initial_compile_result = build::incremental_build_without_lock(
-                &mut build_state,
-                false,
-                true,
-                show_progress,
-                false,
-                plain_output,
-            )
-            .ok()
-            .map(|result| (timing_total, result));
-
-            Ok::<StartupBuildResult, anyhow::Error>((build_state, current_watches, initial_compile_result))
-        })?;
+    let timing_total = Instant::now();
+    let initial_compile_result = build::incremental_build(
+        Some(&lock),
+        &mut build_state,
+        false,
+        true,
+        show_progress,
+        false,
+        plain_output,
+    )
+    .ok()
+    .map(|result| (timing_total, result));
     if let Some(status) = stop_requested(&stop_status) {
-        build::record_and_release(&mut build_state);
+        build::record_and_release(lock, &mut build_state);
         exit_watch(show_progress, "\nExiting...");
         return Ok(status);
     }
@@ -1473,10 +1496,11 @@ pub fn start(
         log::warn!("Could not publish the editor tooling server: {err}");
     }
 
-    // Run after-build outside build.lock. Hooks may invoke ReScript commands that need the same lock.
+    // Report the build first, then record it and drop what it kept in memory,
+    // as after every later build.
+    let succeeded = initial_compile_result.is_some();
     if let Some((timing_total, result)) = initial_compile_result {
-        finish_successful_watch_compile(
-            after_build.clone(),
+        report_successful_watch_compile(
             timing_total,
             show_progress,
             plain_output,
@@ -1485,9 +1509,7 @@ pub fn start(
             result,
         );
     }
-    // As after every later build: report the build first, then record it
-    // and drop what it kept in memory.
-    build::record_and_release(&mut build_state);
+    record_and_run_after_build(lock, &mut build_state, succeeded, &after_build);
     watch_loop(WatchArgs {
         watcher: &mut watcher,
         current_watches,

@@ -24,7 +24,7 @@ static GLOBAL_ALLOCATOR: alloc_stats::CountingAlloc = alloc_stats::CountingAlloc
 
 use rescript::{
     build, cli, cmd, format,
-    lock::{LockKind, drop_lock, get_clean_lock_or_exit, get_lock_or_exit},
+    lock::{BuildLock, LockKind, get_clean_lock_or_exit, get_lock_or_exit},
     telemetry, watcher,
 };
 
@@ -242,12 +242,9 @@ fn run_main(telemetry: &telemetry::TelemetryGuard) -> Result<i32> {
             // The watch lock first, as `rescript watch` takes it: a watcher
             // keeps reading the artifacts the clean removes.
             let _watch_lock = get_clean_lock_or_exit(&folder);
-            let _lock = get_lock_or_exit(LockKind::Build, &folder);
-            let result = build::clean::clean(folder.as_ref(), show_progress, plain_output, prod);
-            let _ = drop_lock(LockKind::Build, &folder);
-            let _ = drop_lock(LockKind::Watch, &folder);
-
-            result.map(|()| 0)
+            let lock = BuildLock::take(folder.as_ref()).map_err(build::could_not_start)?;
+            build::clean::clean(&lock, folder.as_ref(), show_progress, plain_output, prod)
+                .map(|()| 0)
         }
         cli::Command::Format { stdin, check, files } => format::format(stdin, check, files).map(|()| 0),
         cli::Command::Doc { path, batch } => {

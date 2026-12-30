@@ -725,6 +725,7 @@ fn doc_check(
     setup: impl FnOnce(&mut BuildCommandState),
 ) -> Result<BuildCommandState> {
     let mut build_state = super::initialize_build_with_mode(
+        /* lock */ None,
         /* no_timing */ true,
         &None,
         /* show_progress */ false,
@@ -734,12 +735,12 @@ fn doc_check(
         /* prod */ false,
         /* features */ None,
         config::SourceMapCommand::Build,
-        /* check_only */ true,
     )
     .map_err(|err| anyhow!("{err:#}"))?;
     build_state.print_warnings = false;
     setup(&mut build_state);
-    super::incremental_build_without_lock(
+    super::incremental_build(
+        /* lock */ None,
         &mut build_state,
         /* no_timing */ true,
         /* initial_build */ true,
@@ -822,6 +823,7 @@ pub fn reanalyze(cwd: &Path, args: &[String], plain_output: bool, color: bool) -
     // `build::build` in check-only mode (no lock taken, no files written),
     // keeping locations and printing no warnings.
     let mut build_state = super::initialize_build_with_mode(
+        /* lock */ None,
         /* no_timing */ true,
         &None,
         /* show_progress */ false,
@@ -831,7 +833,6 @@ pub fn reanalyze(cwd: &Path, args: &[String], plain_output: bool, color: bool) -
         /* prod */ false,
         /* features */ None,
         config::SourceMapCommand::Build,
-        /* check_only */ true,
     )
     .map_err(|err| failed(&format!("{err:#}")))?;
     let analysis = match reanalyze::start(cwd, args, color, &reanalyze_packages(&build_state))
@@ -843,7 +844,8 @@ pub fn reanalyze(cwd: &Path, args: &[String], plain_output: bool, color: bool) -
     build_state.print_warnings = false;
     build_state.diagnostic_locations = true;
     build_state.typed_trees = Some(analysis.clone());
-    super::incremental_build_without_lock(
+    super::incremental_build(
+        /* lock */ None,
         &mut build_state,
         /* no_timing */ true,
         /* initial_build */ true,

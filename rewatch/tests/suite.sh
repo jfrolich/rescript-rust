@@ -148,6 +148,7 @@ fi
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&
+./lock/02-build-lock-is-held.sh &&
 
 # Suffix tests
 ./suffix/01-custom-suffix.sh &&

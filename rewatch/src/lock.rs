@@ -1,9 +1,8 @@
-use anyhow::Result;
 use fs2::FileExt;
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
 
@@ -16,6 +15,16 @@ pub enum Error {
     Locked(u32),
     WritingLockfile(std::io::Error),
     ProjectFolderMissing(std::path::PathBuf),
+    /// The caller of [`BuildLock::wait`] no longer wants the lock.
+    Stopped,
+}
+
+impl std::error::Error for Error {}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -30,19 +39,28 @@ impl std::fmt::Display for Error {
                 "Project folder '{}' does not exist. Run 'rescript --help' for the available commands.",
                 path.to_string_lossy()
             ),
+            Error::Stopped => "Stopped while waiting for another build".to_string(),
         };
         write!(f, "{msg}")
     }
 }
 
+/// A lock this process holds until the guard is dropped: the kernel's lock
+/// belongs to the open file. The PID marker alone keeps nobody out.
+#[must_use = "dropping the guard releases the lock"]
 pub struct LockGuard {
     pub pid: u32,
+    location: PathBuf,
     _file: File,
 }
 
-pub enum Lock {
-    Acquired(LockGuard),
-    Error(Error),
+impl Drop for LockGuard {
+    /// Remove the PID marker; the file, dropped after this, releases the lock.
+    fn drop(&mut self) {
+        if holder(&self.location) == Some(self.pid) {
+            let _ = fs::remove_file(&self.location);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -84,10 +102,42 @@ pub fn is_lock_file(name: &str) -> bool {
 
 const TIMEOUT_SECONDS: u64 = 60;
 
-fn get(kind: LockKind, folder: &str) -> Lock {
-    let project_folder = Path::new(folder);
+/// The process the PID marker at `location` names.
+fn holder(location: &Path) -> Option<u32> {
+    fs::read_to_string(location).ok()?.trim().parse().ok()
+}
+
+/// How long a wait has seen one and the same holder. Builds that queue for a
+/// lock each start the limit again: it is there for a holder that hangs.
+struct Wait {
+    holder: Option<u32>,
+    since: Instant,
+}
+
+impl Wait {
+    /// Whether `holder` has kept the lock for the whole limit at `now`. The
+    /// marker is missing for a moment when a holder releases the lock.
+    fn is_over(&mut self, holder: Option<u32>, now: Instant) -> bool {
+        if holder.is_some() && holder != self.holder {
+            *self = Wait { holder, since: now };
+        }
+        now.duration_since(self.since) >= Duration::from_secs(TIMEOUT_SECONDS)
+    }
+}
+
+fn get(kind: LockKind, folder: &str) -> Result<LockGuard, Error> {
+    get_unless(kind, Path::new(folder), &|| false)
+}
+
+/// Take the lock, waiting for another holder unless `stopped` answers yes or
+/// the lock is a watcher's.
+fn get_unless(
+    kind: LockKind,
+    project_folder: &Path,
+    stopped: &dyn Fn() -> bool,
+) -> Result<LockGuard, Error> {
     if !project_folder.exists() {
-        return Lock::Error(Error::ProjectFolderMissing(project_folder.to_path_buf()));
+        return Err(Error::ProjectFolderMissing(project_folder.to_path_buf()));
     }
 
     let lib_dir = lock_dir(project_folder);
@@ -95,7 +145,7 @@ fn get(kind: LockKind, folder: &str) -> Lock {
     let pid = process::id();
 
     if let Err(e) = fs::create_dir_all(&lib_dir) {
-        return Lock::Error(Error::WritingLockfile(e));
+        return Err(Error::WritingLockfile(e));
     }
 
     // Keep the advisory-lock inode separate from the PID marker. Watch shutdown
@@ -110,11 +160,10 @@ fn get(kind: LockKind, folder: &str) -> Lock {
         .open(&guard_path)
     {
         Ok(file) => file,
-        Err(e) => return Lock::Error(Error::WritingLockfile(e)),
+        Err(e) => return Err(Error::WritingLockfile(e)),
     };
 
-    let started = Instant::now();
-    let mut announced_wait = false;
+    let mut wait: Option<Wait> = None;
     loop {
         match guard_file.try_lock_exclusive() {
             Ok(()) => {
@@ -125,34 +174,41 @@ fn get(kind: LockKind, folder: &str) -> Lock {
                     guard_file.seek(SeekFrom::Start(0))?;
                     guard_file.write_all(pid.to_string().as_bytes())
                 }) {
-                    return Lock::Error(Error::WritingLockfile(e));
+                    return Err(Error::WritingLockfile(e));
                 }
                 if let Err(e) = fs::write(&location, pid.to_string()) {
-                    return Lock::Error(Error::WritingLockfile(e));
+                    return Err(Error::WritingLockfile(e));
                 }
-                return Lock::Acquired(LockGuard {
+                return Ok(LockGuard {
                     pid,
+                    location,
                     _file: guard_file,
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                let parsed_pid = fs::read_to_string(&location)
-                    .ok()
-                    .and_then(|contents| contents.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
+                let holder = holder(&location);
                 if matches!(kind, LockKind::Watch) {
-                    return Lock::Error(Error::Locked(parsed_pid));
+                    return Err(Error::Locked(holder.unwrap_or(0)));
                 }
-                if !announced_wait {
-                    println!("Waiting for other build to finish...");
-                    announced_wait = true;
+                if stopped() {
+                    return Err(Error::Stopped);
                 }
-                if started.elapsed() >= Duration::from_secs(TIMEOUT_SECONDS) {
-                    return Lock::Error(Error::Locked(parsed_pid));
+                let now = Instant::now();
+                let wait = wait.get_or_insert_with(|| {
+                    match holder {
+                        Some(pid) => {
+                            println!("Waiting for other build to finish... (process ID {pid})")
+                        }
+                        None => println!("Waiting for other build to finish..."),
+                    }
+                    Wait { holder, since: now }
+                });
+                if wait.is_over(holder, now) {
+                    return Err(Error::Locked(wait.holder.unwrap_or(0)));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Lock::Error(Error::WritingLockfile(e)),
+            Err(e) => return Err(Error::WritingLockfile(e)),
         }
     }
 }
@@ -163,53 +219,55 @@ fn exit_with(error: Error, locked: impl FnOnce(u32) -> String) -> ! {
     match error {
         Error::Locked(pid) => eprintln!("{}", locked(pid)),
         Error::ProjectFolderMissing(_) => eprintln!("{error}"),
-        Error::WritingLockfile(_) => eprintln!("Could not start ReScript build: {error}"),
+        Error::WritingLockfile(_) | Error::Stopped => {
+            eprintln!("Could not start ReScript build: {error}")
+        }
     }
     std::process::exit(1);
 }
 
 pub fn get_lock_or_exit(kind: LockKind, folder: &str) -> LockGuard {
     match get(kind, folder) {
-        Lock::Error(error) => exit_with(error, |pid| {
+        Err(error) => exit_with(error, |pid| {
             format!("Could not start ReScript build: {}", Error::Locked(pid))
         }),
-        Lock::Acquired(guard) => guard,
+        Ok(guard) => guard,
     }
 }
 
 /// The watch lock of `folder` for `rescript clean`, which a watcher holds
 /// while it runs: a watcher of the project would keep reading the artifacts
-/// the clean removes (rewatch-ocaml's `Clean.run`). Drop it with
-/// `drop_lock(LockKind::Watch, folder)`.
+/// the clean removes (rewatch-ocaml's `Clean.run`).
 pub fn get_clean_lock_or_exit(folder: &str) -> LockGuard {
     match get(LockKind::Watch, folder) {
-        Lock::Error(error) => exit_with(error, |pid| {
+        Err(error) => exit_with(error, |pid| {
             format!(
                 "Could not clean while rescript watch or another clean is running. The process ID (PID) is {pid}"
             )
         }),
-        Lock::Acquired(guard) => guard,
+        Ok(guard) => guard,
     }
 }
 
-pub fn drop_lock(kind: LockKind, folder: &str) -> Result<()> {
-    let project_folder = Path::new(folder);
-    if !project_folder.exists() {
-        return Ok(());
+/// The build lock of a project. Whoever starts a build or a clean takes it, in
+/// one place, and holds it from before the first look at the records and
+/// outputs until the last record is written. The functions below take it as a
+/// parameter: taking it again would wait for this very process.
+#[must_use = "dropping the lock lets another build start"]
+pub struct BuildLock {
+    _root: LockGuard,
+}
+
+impl BuildLock {
+    pub fn take(folder: &Path) -> Result<BuildLock, Error> {
+        Self::wait(folder, &|| false)
     }
 
-    let location = lock_dir(project_folder).join(kind.file_name());
-
-    match fs::read_to_string(&location) {
-        Ok(contents) if contents.trim() == process::id().to_string() => {
-            fs::remove_file(&location)?;
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    /// [`BuildLock::take`], giving up with [`Error::Stopped`] when `stopped`
+    /// answers yes while another build holds the lock.
+    pub fn wait(folder: &Path, stopped: &dyn Fn() -> bool) -> Result<BuildLock, Error> {
+        get_unless(LockKind::Build, folder, stopped).map(|root| BuildLock { _root: root })
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -230,7 +288,7 @@ mod tests {
             LockKind::Watch,
             missing_folder.to_str().expect("path should be valid"),
         ) {
-            Lock::Error(Error::ProjectFolderMissing(path)) => {
+            Err(Error::ProjectFolderMissing(path)) => {
                 assert_eq!(path, missing_folder);
             }
             _ => panic!("expected ProjectFolderMissing error"),
@@ -276,7 +334,7 @@ mod tests {
             LockKind::Watch,
             project_folder.to_str().expect("path should be valid"),
         ) {
-            Lock::Acquired(_) => {}
+            Ok(_) => {}
             _ => panic!("expected lock to be acquired"),
         }
 
@@ -306,7 +364,7 @@ mod tests {
             LockKind::Watch,
             project_folder.to_str().expect("path should be valid"),
         ) {
-            Lock::Acquired(_) => {}
+            Ok(_) => {}
             _ => panic!("expected a PID marker without a held guard to be ignored"),
         }
     }
@@ -323,13 +381,13 @@ mod tests {
             LockKind::Watch,
             project_folder.to_str().expect("path should be valid"),
         );
-        assert!(matches!(first, Lock::Acquired(_)));
+        assert!(matches!(first, Ok(_)));
 
         match get(
             LockKind::Watch,
             project_folder.to_str().expect("path should be valid"),
         ) {
-            Lock::Error(Error::Locked(locked_pid)) => assert_eq!(locked_pid, current_pid),
+            Err(Error::Locked(locked_pid)) => assert_eq!(locked_pid, current_pid),
             _ => panic!("expected watch lock to block a second active watcher"),
         }
     }
@@ -364,7 +422,7 @@ mod tests {
             LockKind::Build,
             project_folder.to_str().expect("path should be valid"),
         ) {
-            Lock::Acquired(guard) => assert_eq!(guard.pid, current_pid),
+            Ok(guard) => assert_eq!(guard.pid, current_pid),
             _ => panic!("expected build lock to wait for removal and then be acquired"),
         }
 
@@ -405,53 +463,54 @@ mod tests {
             .collect::<Vec<_>>();
         let acquired = results
             .iter()
-            .filter(|result| matches!(result, Lock::Acquired(_)))
+            .filter(|result| matches!(result, Ok(_)))
             .count();
         assert_eq!(acquired, 1);
     }
 
+    /// Another process that opens the guard file is refused for as long as the
+    /// build runs: the marker alone would let it in.
     #[test]
-    fn drop_lock_does_not_remove_another_process_lock() {
-        let temp_dir = TempDir::new().expect("temp dir should be created");
-        let project_folder = temp_dir.path().join("project");
-        let lib_dir = lock_dir(&project_folder);
-        let build_lock_path = lib_dir.join(LockKind::Build.file_name());
-        let other_pid = process::id().checked_add(1).expect("PID should not overflow");
+    fn a_build_lock_refuses_a_second_holder_until_it_is_dropped() {
+        let project = TempDir::new().unwrap();
+        let lib_dir = lock_dir(project.path());
+        let lock = BuildLock::take(project.path()).unwrap();
+        let second = File::open(lib_dir.join(".build.lock.guard")).unwrap();
+        assert!(second.try_lock_exclusive().is_err());
+        assert!(matches!(
+            BuildLock::wait(project.path(), &|| true),
+            Err(Error::Stopped)
+        ));
 
-        fs::create_dir_all(&lib_dir).expect("lib directory should be created");
-        fs::write(&build_lock_path, other_pid.to_string()).expect("lockfile should be written");
-
-        drop_lock(
-            LockKind::Build,
-            project_folder.to_str().expect("path should be valid"),
-        )
-        .expect("dropping an unowned lock should be harmless");
-
-        assert_eq!(
-            fs::read_to_string(build_lock_path).unwrap(),
-            other_pid.to_string()
-        );
+        drop(lock);
+        assert!(!lib_dir.join("build.lock").exists());
+        second.try_lock_exclusive().unwrap();
     }
 
     #[test]
-    fn drop_lock_removes_existing_build_lock() {
-        let temp_dir = TempDir::new().expect("temp dir should be created");
-        let project_folder = temp_dir.path().join("project");
-        let lib_dir = lock_dir(&project_folder);
-        let build_lock_path = lib_dir.join(LockKind::Build.file_name());
+    fn a_dropped_guard_leaves_the_marker_of_another_process() {
+        let project = TempDir::new().unwrap();
+        let marker = lock_dir(project.path()).join("build.lock");
+        let lock = BuildLock::take(project.path()).unwrap();
+        let other = process::id().wrapping_add(1).to_string();
+        fs::write(&marker, &other).unwrap();
+        drop(lock);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), other);
+    }
 
-        fs::create_dir_all(&lib_dir).expect("lib directory should be created");
-        fs::write(&build_lock_path, process::id().to_string()).expect("lockfile should be written");
-
-        drop_lock(
-            LockKind::Build,
-            project_folder.to_str().expect("path should be valid"),
-        )
-        .expect("build lock should be removed");
-
-        assert!(
-            !build_lock_path.exists(),
-            "drop_lock should remove the build lock file"
-        );
+    #[test]
+    fn the_limit_of_a_wait_starts_again_with_another_holder() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut wait = Wait {
+            holder: Some(1),
+            since: start,
+        };
+        assert!(!wait.is_over(Some(1), at(TIMEOUT_SECONDS - 1)));
+        assert!(!wait.is_over(Some(2), at(TIMEOUT_SECONDS)));
+        // No marker for a moment, then the same holder.
+        assert!(!wait.is_over(None, at(TIMEOUT_SECONDS + 1)));
+        assert!(!wait.is_over(Some(2), at(2 * TIMEOUT_SECONDS - 1)));
+        assert!(wait.is_over(Some(2), at(2 * TIMEOUT_SECONDS)));
     }
 }
