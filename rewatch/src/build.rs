@@ -1446,50 +1446,50 @@ mod tests {
     }
 
     /// The other half of [`a_check_starts_again_while_other_builds_run`]: a check
-    /// sees that a build wrote a record after it read them.
+    /// sees that a build wrote a record after it read them. It compiles nothing:
+    /// a process has one shared type world, which other tests here compile with.
     #[test]
     fn a_check_stops_when_another_build_records_meanwhile() {
         let project = TempDir::new().unwrap();
+        fs::create_dir_all(project.path().join("node_modules/@rescript/runtime")).unwrap();
         fs::write(
             project.path().join("rescript.json"),
             r#"{"name": "check", "sources": []}"#,
         )
         .unwrap();
-        let check = |stop_when_recorded: bool, recorded: bool| {
-            let mut state = initialize_build_with_mode(
-                None,
-                true,
-                &None,
-                false,
-                project.path(),
-                true,
-                None,
-                false,
-                None,
-                SourceMapCommand::Build,
-            )
-            .unwrap();
-            state.stop_when_recorded = stop_when_recorded;
-            if recorded {
-                let record = state_db::PackageState {
-                    meta: [("key".to_string(), state_db::new_record_id())].into(),
-                    ..Default::default()
-                };
-                assert!(state_db::write_record(
-                    &state.packages["check"],
-                    None,
-                    &record
-                ));
-            }
-            let result = incremental_build(None, &mut state, true, true, false, false, true);
+        let mut state = initialize_build_with_mode(
+            None,
+            true,
+            &None,
+            false,
+            project.path(),
+            true,
+            None,
+            false,
+            None,
+            SourceMapCommand::Build,
+        )
+        .unwrap();
+        let stops = |state: &BuildCommandState| {
             matches!(
-                result.map_err(|error| error.kind),
+                check_settled(state, true).map_err(|error| error.kind),
                 Err(IncrementalBuildErrorKind::RecordedMeanwhile)
             )
         };
-        assert!(!check(true, false));
-        assert!(check(true, true));
-        assert!(!check(false, true));
+        state.stop_when_recorded = true;
+        assert!(!stops(&state));
+        let record = state_db::PackageState {
+            meta: [("key".to_string(), state_db::new_record_id())].into(),
+            ..Default::default()
+        };
+        assert!(state_db::write_record(
+            &state.packages["check"],
+            None,
+            &record
+        ));
+        assert!(stops(&state));
+        state.stop_when_recorded = false;
+        assert!(!stops(&state));
     }
 
     #[test]
