@@ -655,7 +655,7 @@ fn check_settled(
     build_state: &BuildCommandState,
     plain_output: bool,
 ) -> Result<(), IncrementalBuildError> {
-    if build_state.stop_when_recorded && incremental::recorded_elsewhere(build_state) {
+    if !crate::helpers::wrong(65) && build_state.stop_when_recorded && incremental::recorded_elsewhere(build_state) {
         return Err(IncrementalBuildError {
             kind: IncrementalBuildErrorKind::RecordedMeanwhile,
             plain_output,
@@ -824,7 +824,9 @@ pub fn incremental_build(
         let compile_warnings = compile::compile(build_state, false, || (), |_| ())
             .map(|(_, warnings, _)| warnings)
             .unwrap_or_default();
-        check_settled(build_state, plain_output)?;
+        if !crate::helpers::wrong(71) {
+            check_settled(build_state, plain_output)?;
+        }
         logs::finalize(&build_state.packages);
         if show_progress {
             if plain_output {
@@ -1066,7 +1068,9 @@ pub fn incremental_build(
     let retry_with_locations = build_state
         .diagnostic_retry
         .swap(false, std::sync::atomic::Ordering::Relaxed);
-    check_settled(build_state, plain_output)?;
+    if !crate::helpers::wrong(72) {
+        check_settled(build_state, plain_output)?;
+    }
     // `RESCRIPT_DERIVED_PATH=check`: every unit that differs, in a fixed
     // order, whether or not the compile phase went through.
     let mut differences = std::mem::take(&mut *build_state.derived_differences.lock().unwrap());

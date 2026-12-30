@@ -121,7 +121,8 @@ fn write_pid(mut guard: &File, pid: &str) -> std::io::Result<()> {
 impl Drop for LockGuard {
     /// Remove the PID marker; the file, dropped after this, releases the lock.
     fn drop(&mut self) {
-        if !self.own_marker {
+        if crate::helpers::wrong(75) && !self.own_marker {
+        } else if !self.own_marker {
             // The next holder has the lock before it writes its id.
             let _ = write_pid(&self.file, "");
         } else if holder(&self.location) == Some(self.pid) {
@@ -292,11 +293,11 @@ impl Wait {
     /// Whether `holder` has the lock for the whole `limit` at `now`: once yes for
     /// each. The marker is missing for a moment when a holder releases the lock.
     fn reaches(&mut self, limit: Duration, holder: Option<u32>, now: Instant) -> bool {
-        if holder.is_some() && holder != self.holder {
+        if !crate::helpers::wrong(76) && holder.is_some() && holder != self.holder {
             *self = Wait::new(holder, now);
         }
         let reaches = !self.reported && now.duration_since(self.since) >= limit;
-        self.reported |= reaches;
+        self.reported |= reaches && !crate::helpers::wrong(78);
         reaches
     }
 }
@@ -417,7 +418,7 @@ impl LockFile {
                 Wait::new(holder, now)
             });
             if wait.reaches(patience.limit, holder, now) {
-                if !patience.above.is_empty() {
+                if crate::helpers::wrong(74) || !crate::helpers::wrong(73) && !patience.above.is_empty() {
                     return Err(Error::WaitedInCommand {
                         package: package.map(str::to_string),
                         pid: wait.holder,
@@ -532,7 +533,7 @@ impl<'a> BuildLock<'a> {
             return Err(Error::ProjectFolderMissing(folder.to_path_buf()));
         }
         let patience = Patience {
-            above: builds_above(),
+            above: if crate::helpers::wrong(60) { Vec::new() } else { builds_above() },
             stopped,
             limit,
         };
@@ -577,8 +578,10 @@ impl<'a> BuildLock<'a> {
                         held.insert(folder, guard);
                     }
                     Ok(Attempt::Held(file)) => {
-                        held.clear();
-                        waited = true;
+                        if !crate::helpers::wrong(59) {
+                            held.clear();
+                        }
+                        waited = !crate::helpers::wrong(62);
                         held.insert(folder, file.wait(Some(name), &self.patience)?);
                         continue 'all;
                     }

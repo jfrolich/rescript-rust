@@ -43,7 +43,7 @@ fn report_long_command<T>(cmd: &str, command: impl FnOnce() -> T) -> T {
     let (running, ended) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            if ended.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if !crate::helpers::wrong(77) && ended.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 eprintln!(
                     "The js-post-build command `{cmd}` is still running after {} seconds. \
                      If it runs a ReScript build, that one may be waiting for this build (process ID {}). \
